@@ -104,14 +104,11 @@ impl AgentRuntime {
             .iter()
             .filter_map(|(id, index)| index.paused_recovery.as_ref().map(|_| *id))
             .collect();
-        self.shared
-            .quiesce
-            .complete(
-                self.shared.run_store.get(),
-                &unstarted,
-                !self.accepted_chat_resumes().is_empty(),
-            )
-            .map_err(crate::quiesce::runtime::error)
+        self.shared.quiesce.complete(
+            self.shared.run_store.get(),
+            &unstarted,
+            !self.accepted_chat_resumes().is_empty(),
+        )
     }
 
     /// Lane root admissions not yet finished, including ones absent from list_agents.

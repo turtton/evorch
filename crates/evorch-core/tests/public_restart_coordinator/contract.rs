@@ -76,6 +76,105 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 }
 
 #[tokio::test]
+async fn public_commit_refuses_saved_archive_while_sidebar_projection_is_deferred() {
+    use evorch_core::restart::public::RecipeThreadLedger;
+    use workbench_host::areas::workspace::WorkspaceArea;
+    use workbench_protocol::{
+        commands::CommandResult,
+        ids::ThreadId as WireThread,
+        namespaces::workspace::{
+            FamilyIdentity, SetFamilyArchived, WorkspaceCommand, WorkspaceResult,
+        },
+    };
+    use workspace_state::{ProjectId, SidebarStore, ThreadId, ThreadRecord};
+    let f = Fixture::new().await;
+    let writer = f.host.storage_writer().clone();
+    let config = f.host.storage_config().clone();
+    let sidebar_path = f.root().join("archive-fixture-sidebar.json");
+    let store = SidebarStore::new(sidebar_path.clone());
+    let mut document = workspace_state::SidebarDocument::default();
+    let project = ProjectId::new("p");
+    let thread = ThreadId::new("archive-race");
+    document
+        .sidebar
+        .add_project(project.clone(), "p", f.root())
+        .unwrap();
+    document
+        .sidebar
+        .threads
+        .push(ThreadRecord::new(thread.clone(), project, "thread"));
+    document.sidebar.refresh_derived();
+    let family = document.sidebar.lane_family_revision(&thread).unwrap();
+    store.write(&store.lock().unwrap(), &document).unwrap();
+    let area =
+        WorkspaceArea::with_store(store, None, vec![], None, |_| false).with_mirror(writer.clone());
+    area.declare_saved().unwrap();
+    *f.recipes.3.lock().unwrap() = Some((
+        std::collections::BTreeMap::from([(
+            "archive-race".into(),
+            RecipeThreadLedger {
+                lane: None,
+                thread: None,
+            },
+        )]),
+        writer.clone(),
+    ));
+
+    let db = rusqlite::Connection::open(&config.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_archive BEFORE UPDATE ON threads \
+        WHEN NEW.archived = 1 BEGIN SELECT RAISE(ABORT, 'projection fault'); END;",
+    )
+    .unwrap();
+    let request = f.request("pending-projection").await;
+    let command_context = workbench_host::provenance::local_desktop();
+    let commit_writer = writer.clone();
+    *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+        let reply = area
+            .command(
+                WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                    thread: WireThread::new("archive-race").unwrap(),
+                    archived: true,
+                    expected_family: FamilyIdentity {
+                        key: WireThread::new(family.key.to_string()).unwrap(),
+                        membership_epoch: family.membership_epoch,
+                    },
+                    expected_revision: Revision(family.archive_revision),
+                }),
+                &command_context,
+            )
+            .unwrap();
+        assert!(matches!(
+            *reply.result.unwrap(),
+            CommandResult::Workspace(WorkspaceResult::Applied(_))
+        ));
+        let store = SidebarStore::new(sidebar_path);
+        let saved = store.read(&store.lock().unwrap()).unwrap();
+        assert!(saved.sidebar.resolve_states()[&thread].archived);
+        assert!(
+            commit_writer.observe_thread_ledger().is_none(),
+            "pending save must not be treated as current"
+        );
+    }));
+    let error = result(&f, request).await.unwrap_err();
+    assert!(
+        error.message.contains("thread/archive ledger changed"),
+        "{error:?}"
+    );
+    let mirrored: bool = db
+        .query_row(
+            "SELECT archived FROM threads WHERE thread_id='archive-race'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!mirrored);
+    f.assert_running_untouched();
+    db.execute_batch("DROP TRIGGER deny_archive").unwrap();
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn graph_revision_lock_covers_gate_transition_against_a_competing_collector() {
     let f = Fixture::new().await;
     let graphs = f.graphs.clone();
@@ -416,6 +515,15 @@ async fn recipe_binding_aba_after_inspect_refuses_before_gate_and_transaction() 
 
 #[tokio::test]
 async fn unchanged_publish_and_turn_completion_during_audit_can_commit() {
+    ordinary_progress_can_commit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_after_refresh_retries_final_commit_under_the_same_audit() {
+    ordinary_progress_can_commit(true).await;
+}
+
+async fn ordinary_progress_can_commit(at_final_compare: bool) {
     let mut f = Fixture::new().await;
     let mut events = f.host.runtime.event_bus().subscribe();
     let run = f
@@ -432,7 +540,7 @@ async fn unchanged_publish_and_turn_completion_during_audit_can_commit() {
             },
         )
         .unwrap();
-    let waiting = |event| {
+    let waiting = move |event| {
         matches!(event, event_bus::EventKind::Lifecycle(
         event_bus::LifecycleEvent::AgentRunStateChanged { run_id, to: event_bus::AgentRunPhase::Waiting, .. }
     ) if run_id == run.to_string())
@@ -450,19 +558,46 @@ async fn unchanged_publish_and_turn_completion_during_audit_can_commit() {
         },
     );
     let request = f.request("normal-progress").await;
-    f.port.hold.store(2, Ordering::SeqCst);
-    let response = f.submit(command(request)).unwrap();
-    f.event(2, "normal-progress").await;
-    f.recipes.1.replace(Default::default());
-    f.host
-        .runtime
-        .send_message(run, "another turn".into())
-        .unwrap();
-    while !waiting(events.recv().await.unwrap().kind) {}
-    f.port.release();
+    let runtime = f.host.runtime.clone();
+    let table = f.recipes.1.clone();
+    let progress = async move {
+        table.replace(Default::default());
+        runtime.send_message(run, "another turn".into()).unwrap();
+        while !waiting(events.recv().await.unwrap().kind) {}
+    };
+    let response = if at_final_compare {
+        let (release, start) = tokio::sync::oneshot::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let progress = tokio::spawn(async move {
+            start.await.unwrap();
+            progress.await;
+            done.send(()).unwrap();
+        });
+        *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+            tokio::task::block_in_place(|| {
+                release.send(()).unwrap();
+                finished.recv().unwrap();
+            });
+        }));
+        let response = f.submit(command(request)).unwrap();
+        progress.await.unwrap();
+        response
+    } else {
+        f.port.hold.store(2, Ordering::SeqCst);
+        let response = f.submit(command(request)).unwrap();
+        f.event(2, "normal-progress").await;
+        progress.await;
+        f.port.release();
+        response
+    };
     response.await.unwrap().unwrap();
     let attempt = f.core.snapshot().id.unwrap();
     f.core.wait_sealed(attempt).await.unwrap();
+    assert_eq!(
+        attempt.generation(),
+        1,
+        "re-observation did not allocate an attempt"
+    );
     f.shutdown().await;
 }
 

@@ -4,6 +4,7 @@
 use crate::restart::public::{
     ObservedRecipes, RecipeLedgers, RecipeSource, RecipeThreadLedger, RecipeThreadState, Recipes,
 };
+use crate::restart::{PreparationCause, PreparationCauseReason};
 use runtime::{
     AgentRuntime, RestartRecipeMember, RunId,
     quiesce::{CORE_RECOVERY_SETTINGS_REFERENCE, RecoveryRecipe, ResumePolicy},
@@ -69,7 +70,10 @@ impl HostRecipeSource {
             })?;
         inventory_unchanged(expected, &current)
     }
-    async fn collect_current(&self) -> Result<ObservedRecipes, AdminFailure> {
+    async fn collect_current(
+        &self,
+        cause: &mut Option<PreparationCause>,
+    ) -> Result<ObservedRecipes, AdminFailure> {
         let bindings = self.bindings()?;
         let initial = self
             .runtime
@@ -129,6 +133,11 @@ impl HostRecipeSource {
                     .and_then(|l| l.thread.as_ref())
                     .is_some_and(|row| row.archived)
             {
+                *cause = Some(PreparationCause::new(
+                    member.run,
+                    Some(thread),
+                    Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
+                ));
                 return Err(archived_child_without_authority(member.run, thread));
             }
         }
@@ -198,7 +207,14 @@ impl HostRecipeSource {
 }
 impl RecipeSource for HostRecipeSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
-        Box::pin(self.collect_current())
+        Box::pin(async { self.collect_current(&mut None).await })
+    }
+
+    fn collect_for_preparation<'a>(
+        &'a self,
+        cause: &'a mut Option<PreparationCause>,
+    ) -> AdminIo<'a, ObservedRecipes> {
+        Box::pin(self.collect_current(cause))
     }
 
     fn verify_ledgers(
@@ -231,7 +247,9 @@ impl RecipeSource for HostRecipeSource {
                     Ok(())
                 })
                 .await?;
-            observed.with_current(|| ()).ok_or_else(changed)?;
+            if !observed.is_current() {
+                return Err(changed());
+            }
             Ok(Some(observed))
         })
     }

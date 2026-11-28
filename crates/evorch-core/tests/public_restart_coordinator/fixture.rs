@@ -36,12 +36,20 @@ pub struct RecipesSource(
     pub Mutex<Recipes>,
     pub workbench_host::lane::BindingTable,
     pub Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+    pub Mutex<Option<(RecipeLedgers, storage::StorageHandle)>>,
 );
 impl RecipeSource for RecipesSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         let bindings = self.1.observe();
         let recipes = self.0.lock().unwrap().clone();
         let pause = self.2.lock().unwrap().take();
+        let ledgers = self
+            .3
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(ledgers, _)| ledgers.clone())
+            .unwrap_or_default();
         Box::pin(async move {
             if let Some((entered, release)) = pause {
                 entered.wait().await;
@@ -50,7 +58,7 @@ impl RecipeSource for RecipesSource {
             Ok(ObservedRecipes {
                 recipes,
                 bindings,
-                ledgers: Default::default(),
+                ledgers,
             })
         })
     }
@@ -59,6 +67,13 @@ impl RecipeSource for RecipesSource {
         expected: RecipeLedgers,
     ) -> AdminIo<'_, Option<storage::ThreadLedgerObservation>> {
         Box::pin(async move {
+            if let Some((ledgers, writer)) = &*self.3.lock().unwrap() {
+                assert_eq!(ledgers, &expected);
+                return writer
+                    .observe_thread_ledger()
+                    .map(Some)
+                    .ok_or_else(conflict);
+            }
             assert!(expected.is_empty());
             Ok(None)
         })

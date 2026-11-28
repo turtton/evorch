@@ -221,6 +221,8 @@ impl WorkspaceArea {
         let runtime = handles.runtime.clone();
         let reader = runtime.clone();
         let source = handles.source("workspace").ok();
+        // A prior core may have saved the file and exited without projecting it.
+        handles.storage.sidebar_ledger_save_started();
         Ok(Self {
             inner: Some(Service {
                 store: SidebarStore::new(handles.config_dir.join("sidebar.json")),
@@ -440,6 +442,7 @@ impl WorkspaceArea {
     #[must_use]
     pub fn with_mirror(mut self, handle: storage::StorageHandle) -> Self {
         if let Some(service) = self.inner.as_mut() {
+            handle.sidebar_ledger_save_started();
             service.mirror = Some(handle);
         }
         self
@@ -676,6 +679,7 @@ impl Service {
         }
         document.sidebar.refresh_derived();
         let snapshot = self.repair_membership(&mut document.sidebar)?;
+        self.start_sidebar_ledger_save();
         self.store
             .write(&lock, &document)
             .map_err(|e| e.to_string())?;
@@ -721,6 +725,7 @@ impl Service {
             .map_err(|e| internal(&e))?;
         let repaired = document != before;
         if repaired {
+            self.start_sidebar_ledger_save();
             self.store
                 .write(&lock, &document)
                 .map_err(|e| internal(&e.to_string()))?;
@@ -894,6 +899,7 @@ impl Service {
         }
         let done = self.apply(command, &mut document, &*deleted)?;
         if document.sidebar != before {
+            self.start_sidebar_ledger_save();
             self.store
                 .write(&lock, &document)
                 .map_err(store_rejection)?;
@@ -1548,6 +1554,13 @@ fn now_nanos() -> i64 {
 }
 
 impl Service {
+    fn start_sidebar_ledger_save(&self) {
+        if let Some(mirror) = &self.mirror {
+            mirror.sidebar_ledger_save_started();
+            self.needs_projection.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn retention(
         &self,
         document: &SidebarDocument,
@@ -1598,8 +1611,12 @@ impl Service {
                     .is_some_and(|s| s.is_resolved())
             });
             match mirror.project_sidebar_threads(Self::upserts(document), current.fence, can_ack) {
-                Ok(_) => {
-                    self.needs_projection.store(!can_ack, Ordering::Relaxed);
+                Ok(skipped) => {
+                    let projected = can_ack && skipped == 0;
+                    if projected {
+                        mirror.sidebar_ledger_projection_acknowledged();
+                    }
+                    self.needs_projection.store(!projected, Ordering::Relaxed);
                     return;
                 }
                 Err(storage::StorageError::LaneManagement(
@@ -1613,11 +1630,12 @@ impl Service {
                             return;
                         }
                     };
-                    if document != &before
-                        && let Err(error) = self.store.write(lock, document)
-                    {
-                        tracing::warn!(%error, "sidebar membership save is deferred; not ACKed");
-                        return;
+                    if document != &before {
+                        self.start_sidebar_ledger_save();
+                        if let Err(error) = self.store.write(lock, document) {
+                            tracing::warn!(%error, "sidebar membership save is deferred; not ACKed");
+                            return;
+                        }
                     }
                 }
                 Err(error) => {

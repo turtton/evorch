@@ -526,6 +526,14 @@ impl AgentRuntime {
         &self,
         preflight: RestartPreflight,
     ) -> Result<RestartAttempt, RuntimeError> {
+        self.begin_preflighted_restart_quiesce_with_ledger(preflight, None)
+    }
+
+    pub fn begin_preflighted_restart_quiesce_with_ledger(
+        &self,
+        preflight: RestartPreflight,
+        ledger: Option<&storage::ThreadLedgerObservation>,
+    ) -> Result<RestartAttempt, RuntimeError> {
         // Same external registration exclusion as ordinary planned admission.
         let _registration = self.external_admission_guard()?;
         if !Weak::ptr_eq(&preflight.runtime, &Arc::downgrade(&self.shared)) {
@@ -543,7 +551,7 @@ impl AgentRuntime {
             return Err(RuntimeError::RestartObservationChanged);
         }
         self.check_restart_preparation()?;
-        self.begin_restart_quiesce_guarded(true, &_registration)
+        self.begin_restart_quiesce_guarded(true, &_registration, ledger)
     }
     /// Production capture consumes the capability minted by the host drain gate.
     /// A raw dispatch fence cannot manufacture host admission evidence:

@@ -15,8 +15,10 @@ use workbench_host::bootstrap::{
 };
 
 mod diagnostic;
+use diagnostic::{FailureCause, classify_failure};
 pub use diagnostic::{
-    PreparationCause, PreparationDiagnostic, PreparationFailure, PreparationStage,
+    PreparationCause, PreparationCauseReason, PreparationDiagnostic, PreparationFailure,
+    PreparationStage,
 };
 mod finalization;
 #[cfg(target_os = "linux")]
@@ -243,6 +245,13 @@ impl RestartCoordinator {
         if phase == RestartPhase::FailedClosed {
             state.cancel_reason = None;
         }
+        if state.phase != phase
+            && matches!(phase, RestartPhase::FailedClosed | RestartPhase::Running)
+            && let Some(diagnostic) = state.diagnostics.back()
+            && diagnostic.attempt.generation == state.generation
+        {
+            tracing::warn!(?diagnostic, "restart preparation terminated");
+        }
         state.phase = phase;
         state.revision = state.revision.wrapping_add(1);
         self.0.changed.send_replace(state.revision);
@@ -278,15 +287,16 @@ impl RestartCoordinator {
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         preparation_limit: std::time::Duration,
     ) -> Result<RestartId, RuntimeError> {
-        self.request_with_source(recipes, preparation_limit, None, None)
+        self.request_with_source(recipes, preparation_limit, None, None, None)
     }
-    fn request_with_source(
+    pub(crate) fn request_with_source(
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         preparation_limit: std::time::Duration,
         #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
         #[cfg(not(target_os = "linux"))] _: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+        ledger: Option<&storage::ThreadLedgerObservation>,
     ) -> Result<RestartId, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if matches!(
@@ -323,6 +333,10 @@ impl RestartCoordinator {
         if let Err(error) = self.0.runtime.check_restart_preparation() {
             self.0.gate.release_restart_admission();
             return Err(error);
+        }
+        if ledger.is_some_and(|ledger| !ledger.is_current()) {
+            self.0.gate.release_restart_admission();
+            return Err(RuntimeError::RestartLedgerChanged);
         }
         state.cancel_reason = None;
         state.generation = state
@@ -443,11 +457,12 @@ impl RestartCoordinator {
                 self.reopened(state);
             }
             Status::Failed | Status::Superseded => {
-                let reason = if self.0.runtime.check_restart_preparation().is_err() {
-                    PreparationFailure::Storage
-                } else {
-                    PreparationFailure::DrainFailed
-                };
+                let reason = self
+                    .0
+                    .runtime
+                    .restart_failure()
+                    .as_ref()
+                    .map_or(PreparationFailure::DrainFailed, classify_failure);
                 self.record_preparation_failure(state, reason, None);
                 state.worker = None;
                 state.sealed = None;
@@ -535,16 +550,12 @@ impl RestartCoordinator {
                                 Err(error) => {
                                     // A concurrent direct Stop may have invalidated prepare.
                                     // Atomically fail only an active attempt, then observe again.
-                                    let reason = if state.preparation_stage == PreparationStage::StorageSeal
-                                        || self.0.runtime.check_restart_preparation().is_err()
-                                    {
-                                        PreparationFailure::Storage
-                                    } else {
-                                        PreparationFailure::DrainFailed
-                                    };
+                                    let reason = classify_failure(&error);
                                     // If Stop already won, synchronize without attributing
                                     // the obsolete prepare result to a drain failure.
-                                    if self.0.runtime.fail_restart_attempt(&attempt, error).is_ok() {
+                                    if self.0.runtime.fail_restart_attempt_with(&attempt, error).is_ok() {
+                                        let reason = self.0.runtime.restart_failure().as_ref()
+                                            .map_or(reason, classify_failure);
                                         self.record_preparation_failure(&mut state, reason, None);
                                     }
                                     self.synchronize_attempt(&mut state, &attempt);
@@ -607,8 +618,8 @@ impl RestartCoordinator {
         state.sealed = None;
     }
     fn reopened(&self, state: &mut State) {
-        if self.0.runtime.check_restart_preparation().is_err() {
-            self.record_preparation_failure(state, PreparationFailure::Storage, None);
+        if let Err(error) = self.0.runtime.check_restart_preparation() {
+            self.record_preparation_failure(state, classify_failure(&error), None);
             state.pauses = self.0.producers.iter().map(ProducerGate::pause).collect();
             self.0
                 .gate
@@ -692,7 +703,7 @@ impl RestartCoordinator {
         revision: Option<u64>,
         reason: Option<RestartCancelReason>,
         diagnostic: PreparationFailure,
-        run: Option<RunId>,
+        run: Option<FailureCause>,
     ) -> Result<(), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.id != Some(id)

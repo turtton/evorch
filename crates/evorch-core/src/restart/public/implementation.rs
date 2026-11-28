@@ -61,6 +61,12 @@ pub type RecipeLedgers = BTreeMap<String, RecipeThreadLedger>;
 /// Runtime preflight remains authoritative; this port cannot grant execution authority.
 pub trait RecipeSource: Send + Sync + 'static {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes>;
+    fn collect_for_preparation<'a>(
+        &'a self,
+        _cause: &'a mut Option<crate::restart::PreparationCause>,
+    ) -> AdminIo<'a, ObservedRecipes> {
+        self.collect()
+    }
     fn verify_ledgers(
         &self,
         expected: RecipeLedgers,
@@ -269,7 +275,6 @@ impl PublicRestartCoordinator {
             .gate
             .enter_admin_audit()
             .map_err(|_| conflict())?;
-        let mut recipes = Some(prepared.proof.recipes);
         let preparation_source = Some(Arc::new(RecipeSourceProof {
             source: self.recipes.clone(),
             bindings: prepared.proof.bindings.clone(),
@@ -278,43 +283,62 @@ impl PublicRestartCoordinator {
         }));
         let operation = binding.operation_id.clone();
         let timeout = prepared.target.timeout();
-        let id = self.graphs.admit(revision, &mut || {
+        if prepared.ledger_fence.is_none() && !prepared.proof.ledgers.is_empty() {
+            return Err(ledger_changed());
+        }
+        let mut progress_changed = false;
+        let mut recipes = Some(prepared.proof.recipes.clone());
+        let decision = self.graphs.admit(revision, &mut || {
             let recipes = recipes.take().ok_or_else(conflict)?;
-            let commit = || {
-                prepared
-                    .proof
-                    .bindings
-                    .with_current(|| {
-                        self.core
-                            .0
-                            .runtime
-                            .validate_restart_preflight(&prepared.proof.preflight, &recipes)
-                            .map_err(preflight_error)?;
-                        self.core
-                            .request_with_source(
-                                Some(recipes),
-                                timeout,
-                                preparation_source.clone(),
-                                Some(operation.clone()),
-                            )
-                            .map_err(|error| match error {
-                                runtime::RuntimeError::RestartRefusedByInvocations { running } => {
-                                    invocation_refusal(running)
-                                }
-                                runtime::RuntimeError::RestartRefusedByApprovals { pending } => {
-                                    approval_refusal(pending)
-                                }
-                                error => preflight_error(error),
-                            })
-                    })
-                    .ok_or_else(binding_changed)?
-            };
-            match &prepared.ledger_fence {
-                Some(fence) => fence.with_current(commit).ok_or_else(ledger_changed)?,
-                None if prepared.proof.ledgers.is_empty() => commit(),
-                None => Err(ledger_changed()),
+            prepared
+                .proof
+                .bindings
+                .with_current(|| {
+                    if let Err(error) = self
+                        .core
+                        .0
+                        .runtime
+                        .validate_restart_preflight(&prepared.proof.preflight, &recipes)
+                    {
+                        if prepared
+                            .ledger_fence
+                            .as_ref()
+                            .is_some_and(|ledger| !ledger.is_current())
+                        {
+                            return Err(ledger_changed());
+                        }
+                        progress_changed =
+                            matches!(error, runtime::RuntimeError::RestartObservationChanged);
+                        return Err(preflight_error(error));
+                    }
+                    self.core
+                        .request_with_source(
+                            Some(recipes),
+                            timeout,
+                            preparation_source.clone(),
+                            Some(operation.clone()),
+                            prepared.ledger_fence.as_ref(),
+                        )
+                        .map_err(|error| match error {
+                            runtime::RuntimeError::RestartRefusedByInvocations { running } => {
+                                invocation_refusal(running)
+                            }
+                            runtime::RuntimeError::RestartRefusedByApprovals { pending } => {
+                                approval_refusal(pending)
+                            }
+                            runtime::RuntimeError::RestartLedgerChanged => ledger_changed(),
+                            error => preflight_error(error),
+                        })
+                })
+                .ok_or_else(binding_changed)?
+        });
+        let id = match decision {
+            Err(error) if progress_changed => {
+                state.prepared.push_back(prepared);
+                return Err(admission.reobserve(error));
             }
-        })?;
+            other => other?,
+        };
         state.active = Some(Active { binding, id });
         state.cancelled = None;
         let core = self.core.clone();

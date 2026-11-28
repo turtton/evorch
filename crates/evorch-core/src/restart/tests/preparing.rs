@@ -216,6 +216,9 @@ async fn health_is_rechecked_after_natural_drain_before_attempt_creation() {
     assert!(core.wait_sealed(id).await.is_err());
     assert!(core.0.state.lock().unwrap().attempt.is_none());
     assert_eq!(core.snapshot().phase, RestartPhase::FailedClosed);
+    let diagnostic = core.preparation_diagnostic(id).unwrap();
+    assert_eq!(diagnostic.stage, PreparationStage::RecipeObservation);
+    assert_eq!(diagnostic.reason, PreparationFailure::Storage);
     db.execute_batch(
         "DROP TRIGGER reject_preparing_terminal; DROP TRIGGER reject_preparing_insert",
     )
@@ -493,6 +496,7 @@ mod observation_retry {
                 PREPARATION_LIMIT,
                 Some(source_proof(&host, source.clone())),
                 None,
+                None,
             )
             .unwrap();
         core.wait_sealed(id).await.unwrap();
@@ -525,6 +529,7 @@ mod observation_retry {
                 Some(recipes),
                 PREPARATION_LIMIT,
                 Some(source_proof(&host, source.clone())),
+                None,
                 None,
             )
             .unwrap();

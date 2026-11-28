@@ -17,7 +17,7 @@ const OBSERVATION_PAUSE: std::time::Duration = std::time::Duration::from_millis(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Observed {
     Begun(RestartAttempt),
-    Cancel(PreparationFailure, Option<RunId>),
+    Cancel(PreparationFailure, Option<FailureCause>),
     Again,
 }
 
@@ -122,7 +122,8 @@ impl RestartCoordinator {
             {
                 return Ok(observation_failure(&error));
             }
-            let observed = match expected.source.collect().await {
+            let mut cause = None;
+            let observed = match expected.source.collect_for_preparation(&mut cause).await {
                 Ok(observed) => observed,
                 Err(e) if super::public::ordinary_recipe_progress(&e) => {
                     return Ok(Observed::Again);
@@ -136,7 +137,7 @@ impl RestartCoordinator {
                         }
                         _ => PreparationFailure::RecipeUnavailable,
                     };
-                    return Ok(Observed::Cancel(reason, None));
+                    return Ok(Observed::Cancel(reason, cause.map(FailureCause::Recipe)));
                 }
             };
             if !expected.bindings.same_revision(&observed.bindings)
@@ -214,9 +215,15 @@ impl RestartCoordinator {
         } else {
             None
         };
+        #[cfg(not(target_os = "linux"))]
+        let ledger_fence = None;
+        #[cfg(target_os = "linux")]
+        if ledger_fence.is_none() && source.as_ref().is_some_and(|p| !p.ledgers.is_empty()) {
+            return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
+        }
         let begin = || {
-            // Ledger -> binding -> coordinator -> runtime registration locks use the same
-            // order as commit. No I/O/await lies inside this final transition.
+            // The runtime compares the ledger last, inside its memory-only
+            // transition. No writer lock encloses a runtime lock acquisition.
             let mut state = self.0.state.lock().unwrap();
             if state.id != Some(id) || state.phase != RestartPhase::PreparingDrains {
                 return Err(RuntimeError::RestartBusy);
@@ -225,7 +232,9 @@ impl RestartCoordinator {
                 return Ok(Observed::Cancel(PreparationFailure::Deadline, None));
             }
             let attempt = if let Some(preflight) = preflight {
-                self.0.runtime.begin_preflighted_restart_quiesce(preflight)
+                self.0
+                    .runtime
+                    .begin_preflighted_restart_quiesce_with_ledger(preflight, ledger_fence.as_ref())
             } else {
                 self.0.runtime.begin_restart_quiesce()
             };
@@ -251,12 +260,7 @@ impl RestartCoordinator {
             // Runtime's existing registration exclusion covers new live members;
             // this guard independently excludes host binding publication.
             let changed = || Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
-            let commit = || bindings.with_current(begin).unwrap_or_else(changed);
-            return match ledger_fence {
-                Some(fence) => fence.with_current(commit).unwrap_or_else(changed),
-                None if source.as_ref().is_none_or(|p| p.ledgers.is_empty()) => commit(),
-                None => changed(),
-            };
+            return bindings.with_current(begin).unwrap_or_else(changed);
         }
         begin()
     }
@@ -282,7 +286,9 @@ impl RestartCoordinator {
         };
         match drained {
             Ok(Ok(Observed::Begun(attempt))) => self.drive(id, attempt).await,
-            Ok(Ok(Observed::Cancel(reason, run))) => self.cancel_for_failure(id, reason, run),
+            Ok(Ok(Observed::Cancel(reason, cause))) => {
+                let _ = self.cancel_with_diagnostic(id, None, None, reason, cause);
+            }
             Err(_) => self.cancel_for_failure(id, PreparationFailure::Deadline, None),
             Ok(Ok(Observed::Again)) => unreachable!("observation loop returns a terminal result"),
             Ok(Err(error)) => {
@@ -290,13 +296,11 @@ impl RestartCoordinator {
                 if state.id != Some(id) || state.phase != RestartPhase::PreparingDrains {
                     return;
                 }
-                let reason = if self.0.runtime.check_restart_preparation().is_err() {
-                    PreparationFailure::Storage
-                } else {
-                    PreparationFailure::DrainFailed
-                };
+                let reason = classify_failure(&error);
                 let run = match error {
-                    RuntimeError::RestartRunUnavailable { run_id, .. } => Some(run_id),
+                    RuntimeError::RestartRunUnavailable { run_id, .. } => {
+                        Some(FailureCause::Run(run_id))
+                    }
                     _ => None,
                 };
                 self.record_preparation_failure(&mut state, reason, run);
@@ -327,12 +331,17 @@ pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> b
 #[cfg(target_os = "linux")]
 fn observation_failure(error: &RuntimeError) -> Observed {
     match error {
-        RuntimeError::RestartAuthorityChanged { run_id } => {
-            Observed::Cancel(PreparationFailure::MemberChanged, Some(*run_id))
+        RuntimeError::RestartLedgerChanged => {
+            Observed::Cancel(PreparationFailure::BindingChanged, None)
         }
-        RuntimeError::RestartRunUnavailable { run_id, .. } => {
-            Observed::Cancel(PreparationFailure::RecipeUnavailable, Some(*run_id))
-        }
-        _ => Observed::Cancel(PreparationFailure::Storage, None),
+        RuntimeError::RestartAuthorityChanged { run_id } => Observed::Cancel(
+            PreparationFailure::MemberChanged,
+            Some(FailureCause::Run(*run_id)),
+        ),
+        RuntimeError::RestartRunUnavailable { run_id, .. } => Observed::Cancel(
+            PreparationFailure::RecipeUnavailable,
+            Some(FailureCause::Run(*run_id)),
+        ),
+        _ => Observed::Cancel(classify_failure(error), None),
     }
 }

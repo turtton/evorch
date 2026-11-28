@@ -300,6 +300,7 @@ impl Fixture {
         assert!(db.restart_transactions().unwrap().is_empty());
         // Exercise the real public inspection boundary, not just collection.
         let core = RestartCoordinator::new(&self.boot);
+        let before = core.snapshot().revision;
         let epoch = InstanceEpoch(1);
         let targets = super::super::targets::build(
             self._dir.path().canonicalize().unwrap(),
@@ -341,7 +342,7 @@ impl Fixture {
         assert_eq!(failure.code, error.code);
         assert_eq!(failure.message, error.message);
         assert_eq!(core.snapshot().phase, RestartPhase::Running);
-        assert_eq!(core.snapshot().revision, 0);
+        assert_eq!(core.snapshot().revision, before);
         assert!(core.snapshot().id.is_none());
         assert!(db.restart_transactions().unwrap().is_empty());
         assert_eq!(self.calls(), calls);
@@ -977,6 +978,34 @@ async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_id
         )
         .unwrap();
     f.waiting(child).await;
+    let observed = f.source.collect().await.unwrap();
+    let preflight = f
+        .boot
+        .runtime
+        .prepare_restart_quiesce(&observed.recipes)
+        .unwrap();
+    let core = RestartCoordinator::new(&f.boot);
+    let (release, pending) = tokio::sync::oneshot::channel();
+    f.boot
+        .restart_preparing_services()
+        .evaluations
+        .spawn(async { pending.await.unwrap() })
+        .unwrap();
+    let operation = AdminId::new("archive-during-preparation").unwrap();
+    let attempt = core
+        .request_with_source(
+            Some(observed.recipes),
+            std::time::Duration::from_secs(300),
+            Some(Arc::new(crate::restart::public::RecipeSourceProof {
+                source: Arc::new(HostRecipeSource::new(&f.boot)),
+                bindings: observed.bindings,
+                ledgers: observed.ledgers,
+                preflight: Arc::new(preflight),
+            })),
+            Some(operation.clone()),
+            None,
+        )
+        .unwrap();
     f.boot
         .storage_writer()
         .upsert_threads_host(&[storage::threads::ThreadUpsert {
@@ -987,7 +1016,33 @@ async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_id
             ..Default::default()
         }])
         .unwrap();
-    f.rejected(&format!("unfinished child {child} of archived thread plain has no current execution authority; unarchive the thread or wait for the child to finish")).await;
+    release.send(()).unwrap();
+    assert!(core.wait_sealed(attempt).await.is_err());
+    let diagnostic = core.operation_diagnostic(&operation).unwrap();
+    use crate::restart::{PreparationCauseReason, PreparationFailure, PreparationStage};
+    assert_eq!(diagnostic.attempt, attempt);
+    assert_eq!(diagnostic.stage, PreparationStage::RecipeObservation);
+    assert_eq!(diagnostic.reason, PreparationFailure::RecipeUnavailable);
+    assert_eq!((diagnostic.total, diagnostic.omitted), (1, 0));
+    let [cause] = diagnostic.causes.as_slice() else {
+        panic!("{diagnostic:?}")
+    };
+    assert_eq!(cause.run, child);
+    assert_eq!(cause.thread.as_deref(), Some("plain"));
+    let reason = cause.reason.unwrap();
+    assert_eq!(
+        reason,
+        PreparationCauseReason::ArchivedChildWithoutAuthority
+    );
+    assert!(reason.remediation().contains("unarchive"));
+    assert!(diagnostic.retryable);
+    assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    drop(core);
+    let reason = format!(
+        "unfinished child {child} of archived thread plain has no current execution authority; unarchive the thread or wait for the child to finish"
+    );
+    // Inspecting again refuses before new admission and gives the same cause.
+    f.rejected(&reason).await;
     f.shutdown().await;
 }
 
@@ -1165,7 +1220,7 @@ async fn archive_commit_after_final_db_read_invalidates_the_memory_fence() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stamp.with_current(|| run), Some(run));
+    assert!(stamp.is_current());
 
     // Use the same projection path as a workspace archive command, then wait
     // for the writer ACK. Root, runtime proof and chat DB binding are unchanged.
@@ -1186,11 +1241,7 @@ async fn archive_commit_after_final_db_read_invalidates_the_memory_fence() {
             false,
         )
         .unwrap();
-    assert!(
-        stamp
-            .with_current(|| panic!("commit admitted stale archive evidence"))
-            .is_none()
-    );
+    assert!(!stamp.is_current());
     f.shutdown().await;
 }
 

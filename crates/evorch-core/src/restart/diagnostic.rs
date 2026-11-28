@@ -42,6 +42,52 @@ pub struct PreparationCause {
     pub run: RunId,
     pub thread: Option<String>,
     pub blocker: Option<RestartBlockerKind>,
+    pub reason: Option<PreparationCauseReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparationCauseReason {
+    ArchivedChildWithoutAuthority,
+}
+
+impl PreparationCauseReason {
+    pub fn remediation(self) -> &'static str {
+        match self {
+            Self::ArchivedChildWithoutAuthority => {
+                "unarchive the thread or wait for the child to finish before retrying"
+            }
+        }
+    }
+}
+
+impl PreparationCause {
+    pub(crate) fn new(
+        run: RunId,
+        thread: Option<&str>,
+        reason: Option<PreparationCauseReason>,
+    ) -> Self {
+        Self {
+            run,
+            thread: thread.map(|thread| {
+                let mut bounded = String::new();
+                for ch in thread.chars().filter(|c| !c.is_control()) {
+                    if bounded.len() + ch.len_utf8() > MAX_THREAD_BYTES {
+                        break;
+                    }
+                    bounded.push(ch);
+                }
+                bounded
+            }),
+            blocker: None,
+            reason,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FailureCause {
+    Run(RunId),
+    Recipe(PreparationCause),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +139,7 @@ impl RestartCoordinator {
         &self,
         state: &mut State,
         reason: PreparationFailure,
-        run: Option<RunId>,
+        reason_cause: Option<FailureCause>,
     ) {
         let Some(attempt) = state.id else {
             return;
@@ -118,6 +164,7 @@ impl RestartCoordinator {
                 .thread_of_live_run(run)
                 .filter(|t| t.len() <= MAX_THREAD_BYTES),
             blocker,
+            reason: None,
         };
         let (total, causes) = if let Some(approvals) = &pending {
             let runs: std::collections::BTreeSet<RunId> = approvals
@@ -131,8 +178,12 @@ impl RestartCoordinator {
                     .map(|run| cause(run, Some(RestartBlockerKind::ApprovalPending)))
                     .collect(),
             )
-        } else if let Some(run) = run {
-            (1, vec![cause(run, None)])
+        } else if let Some(reason_cause) = reason_cause {
+            let cause = match reason_cause {
+                FailureCause::Run(run) => cause(run, None),
+                FailureCause::Recipe(cause) => cause,
+            };
+            (1, vec![cause])
         } else {
             (
                 blockers.len(),
@@ -156,7 +207,6 @@ impl RestartCoordinator {
         if state.diagnostics.len() == MAX_DIAGNOSTICS {
             state.diagnostics.pop_front();
         }
-        tracing::warn!(?diagnostic, "restart preparation terminated");
         state.diagnostics.push_back(diagnostic);
     }
 
@@ -166,6 +216,13 @@ impl RestartCoordinator {
         reason: PreparationFailure,
         run: Option<RunId>,
     ) {
-        let _ = self.cancel_with_diagnostic(id, None, None, reason, run);
+        let _ = self.cancel_with_diagnostic(id, None, None, reason, run.map(FailureCause::Run));
+    }
+}
+
+pub(super) fn classify_failure(error: &RuntimeError) -> PreparationFailure {
+    match error {
+        RuntimeError::RestartStorage { .. } => PreparationFailure::Storage,
+        _ => PreparationFailure::DrainFailed,
     }
 }

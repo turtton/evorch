@@ -31,6 +31,10 @@ pub enum RuntimeError {
     /// observing it. Nothing was committed: the observation may be taken again.
     #[error("restart preparation observed a changed run set")]
     RestartObservationChanged,
+    #[error("restart thread or archive ledger changed")]
+    RestartLedgerChanged,
+    #[error("restart storage prerequisite failed: {reason}")]
+    RestartStorage { reason: String },
     #[error("restart authority or membership changed for {run_id}")]
     RestartAuthorityChanged { run_id: RunId },
     /// A specific live member cannot supply safe restart evidence.
