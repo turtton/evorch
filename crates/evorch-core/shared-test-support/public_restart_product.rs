@@ -253,8 +253,8 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
             )
             .await
             .expect("the uploader's handshake");
-            let image = upload(&uploader, "shot.png", "image/png").await;
-            let notes = upload(&uploader, "notes.txt", "text/plain").await;
+            let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 68).await;
+            let notes = upload(&uploader, "notes.txt", "text/plain", "ZGF0YQ==", 4).await;
             let mut follow_up = chat("queued", "words to edit later");
             if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
                 send.attachments = vec![image, notes];
@@ -425,8 +425,16 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
     }
 }
 
-/// Uploads a small file of `media_type` to the scenario's thread and returns its reference id.
-async fn upload(client: &WorkbenchClient, name: &str, media_type: &str) -> AttachmentId {
+const PNG_1X1: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=";
+
+async fn upload(
+    client: &WorkbenchClient,
+    name: &str,
+    media_type: &str,
+    data_base64: &str,
+    byte_length: u64,
+) -> AttachmentId {
     let conversation = |reply: CommandReply| match reply.result.map(|result| *result) {
         Some(CommandResult::Conversation(result)) => result,
         other => panic!("expected a conversation result, got {other:?}"),
@@ -439,7 +447,7 @@ async fn upload(client: &WorkbenchClient, name: &str, media_type: &str) -> Attac
                 client_upload_id: format!("upload-{name}"),
                 filename: name.into(),
                 media_type_hint: media_type.into(),
-                byte_length: 4,
+                byte_length,
             },
         ))
         .await
@@ -447,16 +455,20 @@ async fn upload(client: &WorkbenchClient, name: &str, media_type: &str) -> Attac
     let ConversationResult::AttachmentBegun { upload_id, .. } = conversation(begun) else {
         panic!("the upload begins");
     };
-    client
+    let appended = client
         .command(Command::Conversation(
             ConversationCommand::AppendAttachment {
                 upload_id: upload_id.clone(),
                 offset: 0,
-                data_base64: "ZGF0YQ==".into(),
+                data_base64: data_base64.into(),
             },
         ))
         .await
         .expect("the core takes the bytes");
+    let ConversationResult::AttachmentAppended { next_offset } = conversation(appended) else {
+        panic!("the bytes are appended");
+    };
+    assert_eq!(next_offset, byte_length);
     let finished = client
         .command(Command::Conversation(
             ConversationCommand::FinishAttachment { upload_id },
@@ -466,6 +478,7 @@ async fn upload(client: &WorkbenchClient, name: &str, media_type: &str) -> Attac
     let ConversationResult::AttachmentFinished(reference) = conversation(finished) else {
         panic!("the upload finishes");
     };
+    assert_eq!(reference.media_type, media_type);
     reference.id
 }
 

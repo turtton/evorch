@@ -117,5 +117,7 @@ fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
     assert_eq!(draft.text, "words to edit later");
     assert_eq!((draft.image_count, draft.attachment_count), (1, 2));
     assert_eq!(draft.state, InputReceiptState::Dropped);
+    assert_eq!(draft.submission_id, receipt.submission_id);
+    assert_eq!(draft.thread, receipt.thread);
     assert_eq!(Some(&draft.run), receipt.run.as_ref());
 }
