@@ -10,6 +10,7 @@ use fixture::*;
 use std::sync::atomic::Ordering;
 use workbench_host::admin::*;
 use workbench_protocol::{
+    errors::{ErrorCode, RetryAdvice},
     namespaces::lifecycle::{restart::*, *},
     wire::Revision,
 };
@@ -76,7 +77,7 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 }
 
 #[tokio::test]
-async fn public_commit_reobserves_writer_stamp_then_refuses_the_saved_archive() {
+async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_projected() {
     use workbench_host::areas::workspace::WorkspaceArea;
     use workbench_protocol::{
         commands::CommandResult,
@@ -87,6 +88,48 @@ async fn public_commit_reobserves_writer_stamp_then_refuses_the_saved_archive() 
     };
     use workspace_state::{ProjectId, SidebarStore, ThreadId, ThreadRecord};
     let f = Fixture::new().await;
+    let runtime = &f.host.runtime;
+    let mut events = runtime.event_bus().subscribe();
+    let config = runtime::RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let root = runtime
+        .delegate_chat(
+            "archive-race",
+            runtime::Role::Orchestrator,
+            "parent".into(),
+            config.clone(),
+        )
+        .unwrap();
+    let child = runtime
+        .delegate_background_as_child(root, runtime::Role::Worker, "unfinished child", config)
+        .unwrap();
+    let mut waiting = std::collections::BTreeSet::from([root.to_string(), child.to_string()]);
+    while !waiting.is_empty() {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: event_bus::AgentRunPhase::Waiting,
+            ..
+        }) = events.recv().await.unwrap().kind
+        {
+            waiting.remove(&run_id);
+        }
+    }
+    for run in [root, child] {
+        f.recipes.0.lock().unwrap().insert(
+            run,
+            runtime::quiesce::RecoveryRecipe {
+                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: runtime::quiesce::ResumePolicy::CoreOwned,
+                goal_id: None,
+                team: None,
+                lane: None,
+                descriptor: None,
+            },
+        );
+    }
     let writer = f.host.storage_writer().clone();
     let config = f.host.storage_config().clone();
     let sidebar_path = f.root().join("archive-fixture-sidebar.json");
@@ -153,10 +196,16 @@ async fn public_commit_reobserves_writer_stamp_then_refuses_the_saved_archive() 
         );
     }));
     let error = result(&f, request).await.unwrap_err();
-    assert!(
-        error.message.contains("thread/archive ledger changed"),
-        "{error:?}"
-    );
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.retry, RetryAdvice::Never);
+    for expected in [
+        &format!("unfinished child {child}"),
+        "archived thread archive-race",
+        "has no current execution authority",
+        "unarchive the thread or wait for the child to finish",
+    ] {
+        assert!(error.message.contains(expected), "{error:?}");
+    }
     let mirrored: bool = db
         .query_row(
             "SELECT archived FROM threads WHERE thread_id='archive-race'",

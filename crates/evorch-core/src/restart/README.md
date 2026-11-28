@@ -328,6 +328,14 @@ does not call lock-taking ProcessGroup/ledger cleanup.
 
 ## Tests and observation
 
+When a restart preparation is cancelled, look up its operation ID in
+`<state dir>/evorch/logs/core-<pid>.log`. The `evorch_core::restart_diagnostic`
+record is emitted once after reopen or failed-closed is decided. It lists the
+attempt, stage, reason, bounded run/thread causes and their remedies when known.
+The admin operation outcome still uses the existing Cancelled/Failed values.
+If Stop returns Busy while cancellation waits for the writer, retry Stop after
+the cancellation settles; a Busy response does not mean Stop was delivered.
+
 `tests/finalization/later/last/composition.rs` reuses the real stages 9–11
 subprocess/lifecycle fixture. Its tracing observer holds independently owned
 blocking workers with channels, never with sleeps. Web completion milestones use

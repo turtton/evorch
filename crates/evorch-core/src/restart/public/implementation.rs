@@ -17,7 +17,8 @@ pub use local::{LocalTargets, Requirements};
 pub(crate) use observation::compare_ledgers;
 use observation::*;
 pub(crate) use observation::{
-    RecipeSourceProof, first_changed_ledger, ledger_changed, ordinary_recipe_progress,
+    RecipeSourceProof, archived_child_for_ledger_change, first_changed_ledger, ledger_changed,
+    ordinary_recipe_progress,
 };
 use runtime::{RunId, quiesce::RecoveryRecipe};
 use std::{
@@ -473,20 +474,25 @@ impl AdminFacade for PublicRestartCoordinator {
         if request.expected_core_epoch != self.epoch {
             return Err(conflict());
         }
-        let mut state = self.state.lock().unwrap();
-        if state.cancelled.as_ref() == Some(request) {
-            return Ok(AdminOutcome::Cancelled);
-        }
-        let id = state
-            .active
-            .as_ref()
-            .filter(|a| public_id(a.id).as_ref() == Ok(&request.restart_id))
-            .map(|a| a.id)
-            .ok_or_else(conflict)?;
+        let id = {
+            let state = self.state.lock().unwrap();
+            if state.cancelled.as_ref() == Some(request) {
+                return Ok(AdminOutcome::Cancelled);
+            }
+            state
+                .active
+                .as_ref()
+                .filter(|a| public_id(a.id).as_ref() == Ok(&request.restart_id))
+                .map(|a| a.id)
+                .ok_or_else(conflict)?
+        };
         self.core
             .cancel_checked(id, Some(request.expected_revision.get()), None)
             .map_err(|_| conflict())?;
-        state.cancelled = Some(request.clone());
+        let mut state = self.state.lock().unwrap();
+        if state.active.as_ref().is_some_and(|active| active.id == id) {
+            state.cancelled = Some(request.clone());
+        }
         Ok(AdminOutcome::Cancelled)
     }
     fn status(&self, connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {

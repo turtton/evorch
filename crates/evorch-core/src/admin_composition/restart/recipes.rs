@@ -133,23 +133,15 @@ impl HostRecipeSource {
         // A captured parent must not accidentally grant its children fresh
         // authority. Check children first so an archived root cannot mask the
         // actual blocker with the generic missing-binding failure.
-        for member in &members {
-            if !member.lane
-                && member.active
-                && member.parent.is_some()
-                && let Some(thread) = &member.thread
-                && bindings
-                    .ledgers
-                    .get(thread)
-                    .is_some_and(|l| l.archive.is_archived())
-            {
-                *cause = Some(PreparationCause::new(
-                    member.run,
-                    Some(thread),
-                    Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
-                ));
-                return Err(archived_child_without_authority(member.run, thread));
-            }
+        if let Some(child) = PreparationCause::archived_child(&members, |thread| {
+            bindings
+                .ledgers
+                .get(thread)
+                .is_some_and(|l| l.archive.is_archived())
+        }) {
+            let failure = archived_child_without_authority(&child);
+            *cause = Some(child);
+            return Err(failure);
         }
         for member in &members {
             if member.team {
@@ -374,31 +366,16 @@ fn read_recipes(
         let expected = bindings.ledgers.get(thread).ok_or_else(binding_changed)?;
         let actual = read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?;
         if let Err(failure) = check_ledger(thread, Some(member.root), expected, &actual) {
-            let child = members.iter().find(|m| {
-                actual.archive.is_archived()
-                    && m.active
-                    && !m.lane
-                    && m.parent.is_some()
-                    && m.thread.as_deref() == Some(thread)
-            });
-            let diagnostic = child.map_or_else(
-                || {
-                    PreparationCause::new(
-                        member.root,
-                        Some(thread),
-                        Some(PreparationCauseReason::ThreadLedgerChanged),
-                    )
-                },
-                |m| {
-                    PreparationCause::new(
-                        m.run,
-                        Some(thread),
-                        Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
-                    )
-                },
+            if let Some(child) = PreparationCause::archived_child(members, |t| {
+                t == thread && actual.archive.is_archived()
+            }) {
+                return Ok(Err((archived_child_without_authority(&child), child)));
+            }
+            let diagnostic = PreparationCause::new(
+                member.root,
+                Some(thread),
+                Some(PreparationCauseReason::ThreadLedgerChanged),
             );
-            let failure =
-                child.map_or(failure, |m| archived_child_without_authority(m.run, thread));
             return Ok(Err((failure, diagnostic)));
         }
         check_lane(member, lane.as_ref())?;
@@ -567,17 +544,10 @@ fn conflict_for(run: RunId) -> AdminFailure {
         RetryAdvice::AfterResync,
     )
 }
-fn archived_child_without_authority(run: RunId, thread: &str) -> AdminFailure {
-    let thread: String = thread
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+fn archived_child_without_authority(cause: &PreparationCause) -> AdminFailure {
     WorkbenchError::new(
         ErrorCode::UnsupportedCapability,
-        format!(
-            "restart refused: unfinished child {run} of archived thread {thread} has no current execution authority; unarchive the thread or wait for the child to finish before retrying"
-        ),
+        format!("restart refused: {}", cause.archived_child_message()),
         RetryAdvice::Never,
     )
 }

@@ -1176,8 +1176,36 @@ fn request_with_recipe_source(
 
 #[tokio::test]
 async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_capture() {
+    exercise_archive_cancellation(false).await;
+}
+
+#[tokio::test]
+async fn writer_failure_leaves_archive_cancellation_failed_closed_without_a_stuck_stop_gate() {
+    exercise_archive_cancellation(true).await;
+}
+
+#[derive(Clone, Default)]
+struct DiagnosticOutput(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for DiagnosticOutput {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn exercise_archive_cancellation(fail_writer: bool) {
     use crate::restart::{PreparationFailure, PreparationStage};
+    use tracing_subscriber::layer::SubscriberExt;
     use workbench_host::{areas::workspace::WorkspaceArea, bootstrap::restart::CommandAccess};
+    let output = DiagnosticOutput::default();
+    let sink = output.clone();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(crate::logging::file_layer(move || sink.clone())),
+    );
     let mut f = Fixture::new().await;
     let root = f.registered_chat().await;
     let child = f
@@ -1240,20 +1268,95 @@ async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_c
         std::task::Poll::Ready(())
     })
     .await;
+
+    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
+    let intent = db.resume_intent(&root.to_string()).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&intent.payload).unwrap();
+    assert!(
+        intent.checkpoint.is_some(),
+        "cancel must invalidate a parked intent"
+    );
+    if fail_writer {
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_restart_cancellation BEFORE UPDATE ON resume_intents \
+                 BEGIN SELECT RAISE(ABORT, 'cancellation fault'); END;",
+            )
+            .unwrap();
+    }
+    let writer = f.boot.storage_writer();
+    let (entered, paused) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    writer.pause_writer_for_test(entered, resume).unwrap();
+    tokio::task::spawn_blocking(move || paused.recv().unwrap())
+        .await
+        .unwrap();
     barrier.release.send(()).unwrap();
     barrier.job.await.unwrap();
+    loop {
+        let status = core.snapshot().to_dto();
+        if status.phase == workbench_protocol::namespaces::lifecycle::RestartPhase::Cancelling {
+            assert!(status.restart_id.is_some());
+            break;
+        }
+        changed.changed().await.unwrap();
+    }
+    assert_eq!(
+        f.boot.runtime.stop(root, runtime::StopScope::Subtree),
+        Err(runtime::RuntimeError::RestartBusy)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.0.lock().unwrap())
+            .contains("restart preparation terminated"),
+        "terminal diagnostics must wait for the writer ACK"
+    );
+    release.send(()).unwrap();
     assert!(sealed.await.is_err());
     let diagnostic = core.operation_diagnostic(&operation).unwrap();
     assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
     assert_eq!(diagnostic.reason, PreparationFailure::BindingChanged);
-    assert!(diagnostic.retryable);
+    assert_eq!(diagnostic.retryable, !fail_writer);
     assert_eq!(diagnostic.causes[0].run, child);
     assert_eq!(diagnostic.causes[0].thread.as_deref(), Some("plain"));
     assert_eq!(
         diagnostic.causes[0].reason,
         Some(PreparationCauseReason::ArchivedChildWithoutAuthority)
     );
-    assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logged: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("restart preparation terminated"))
+        .collect();
+    assert_eq!(logged.len(), 1, "{text}");
+    let child = format!("{child}");
+    for expected in [
+        operation.as_str(),
+        attempt.public_id().as_str(),
+        "ArchivedChildWithoutAuthority",
+        &child,
+        "plain",
+        "unarchive the thread or wait for the child to finish before retrying",
+    ] {
+        assert!(
+            logged[0].contains(expected),
+            "missing {expected}: {logged:?}"
+        );
+    }
+    if fail_writer {
+        assert_eq!(core.snapshot().phase, RestartPhase::FailedClosed);
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_restart_cancellation")
+            .unwrap();
+    } else {
+        assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    }
+    f.boot
+        .runtime
+        .stop(root, runtime::StopScope::Subtree)
+        .unwrap();
+    f.boot.runtime.wait(root).await.unwrap();
     assert!(
         storage::Database::open(f.boot.storage_config())
             .unwrap()
@@ -1261,7 +1364,15 @@ async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_c
             .unwrap()
             .is_empty()
     );
-    f.shutdown().await;
+    if fail_writer {
+        let error = f.boot.shutdown().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<runtime::RuntimeError>(),
+            Some(runtime::RuntimeError::RestartStorage { .. })
+        ));
+    } else {
+        f.shutdown().await;
+    }
 }
 
 #[tokio::test]

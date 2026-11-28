@@ -64,6 +64,31 @@ impl PreparationCauseReason {
 }
 
 impl PreparationCause {
+    pub(crate) fn archived_child(
+        members: &[runtime::RestartRecipeMember],
+        is_archived: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        members.iter().find_map(|m| {
+            let thread = m.thread.as_deref()?;
+            (m.active && !m.lane && m.parent.is_some() && is_archived(thread)).then(|| {
+                Self::new(
+                    m.run,
+                    Some(thread),
+                    Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
+                )
+            })
+        })
+    }
+
+    pub(crate) fn archived_child_message(&self) -> String {
+        let thread = self.thread.as_deref().unwrap_or_default();
+        let advice = PreparationCauseReason::ArchivedChildWithoutAuthority.remediation();
+        format!(
+            "unfinished child {} of archived thread {thread} has no current execution authority; {advice}",
+            self.run
+        )
+    }
+
     pub(crate) fn new(
         run: RunId,
         thread: Option<&str>,
@@ -105,6 +130,36 @@ pub struct PreparationDiagnostic {
     /// Whether this attempt left admission open, not a promise that a later
     /// request will pass its independent preflight checks.
     pub retryable: bool,
+}
+
+impl PreparationDiagnostic {
+    pub(super) fn log_terminal(&self) {
+        let causes: Vec<_> = self
+            .causes
+            .iter()
+            .map(|cause| {
+                (
+                    cause.run.to_string(),
+                    cause.thread.as_deref(),
+                    cause.blocker,
+                    cause.reason,
+                    cause.reason.map(PreparationCauseReason::remediation),
+                )
+            })
+            .collect();
+        tracing::warn!(
+            target: crate::logging::RESTART_DIAGNOSTIC_TARGET,
+            operation_id = self.operation.as_ref().map(AdminId::as_str),
+            attempt_id = self.attempt.public_id().as_str(),
+            stage = ?self.stage,
+            reason = ?self.reason,
+            causes = ?causes,
+            total = self.total,
+            omitted = self.omitted,
+            retryable = self.retryable,
+            "restart preparation terminated"
+        );
+    }
 }
 
 impl RestartCoordinator {

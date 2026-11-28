@@ -51,7 +51,7 @@ impl PublicRestartCoordinator {
                 return Err(binding_changed());
             }
             if let Some(expected) = &ledgers {
-                compare_ledgers(expected, &observed.ledgers)?;
+                self.compare_current_ledgers(expected, &observed.ledgers)?;
             }
             if expected.is_some_and(|p| {
                 !crate::restart::preparing::same_members(&p.recipes, &observed.recipes)
@@ -142,7 +142,7 @@ impl PublicRestartCoordinator {
                     break;
                 }
                 Ok(LedgerVerification::Changed(actual)) => {
-                    compare_ledgers(&prepared.proof.ledgers, &actual)?;
+                    self.compare_current_ledgers(&prepared.proof.ledgers, &actual)?;
                     return Err(ledger_changed());
                 }
                 Err(e) if ordinary_recipe_progress(&e) => {
@@ -160,6 +160,25 @@ impl PublicRestartCoordinator {
         }
         state.prepared.push_back(prepared);
         Ok(())
+    }
+
+    fn compare_current_ledgers(
+        &self,
+        expected: &RecipeLedgers,
+        actual: &RecipeLedgers,
+    ) -> Result<(), AdminFailure> {
+        if expected != actual {
+            let members = self
+                .core
+                .0
+                .runtime
+                .restart_recipe_inventory()
+                .unwrap_or_default();
+            if let Some(cause) = archived_child_for_ledger_change(expected, actual, &members) {
+                return Err(refused(&cause.archived_child_message()));
+            }
+        }
+        compare_ledgers(expected, actual)
     }
 }
 
@@ -221,6 +240,17 @@ pub(crate) fn compare_ledgers(
         )));
     }
     Ok(())
+}
+
+pub(crate) fn archived_child_for_ledger_change(
+    expected: &RecipeLedgers,
+    actual: &RecipeLedgers,
+    members: &[runtime::RestartRecipeMember],
+) -> Option<crate::restart::PreparationCause> {
+    crate::restart::PreparationCause::archived_child(members, |thread| {
+        actual.get(thread) != expected.get(thread)
+            && actual.get(thread).is_some_and(|l| l.archive.is_archived())
+    })
 }
 
 pub(crate) fn ordinary_recipe_progress(error: &AdminFailure) -> bool {
