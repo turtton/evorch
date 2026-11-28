@@ -542,5 +542,9 @@ fn walk(root: &Path, dir: &Path, excluded: &[&Path], limit: usize, files: &mut V
 }
 
 #[cfg(test)]
+#[path = "mentions_index_tests.rs"]
+mod index_tests;
+
+#[cfg(test)]
 #[path = "mentions_tests.rs"]
 mod tests;
