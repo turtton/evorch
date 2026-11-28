@@ -29,7 +29,7 @@ pub use side_commands::{BtwCardView, CardState};
 use super::layout::main_paged_list;
 use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
-    Visibility,
+    FeatureRequest, Visibility,
 };
 use crate::core_client::run_tabs::RunPane;
 use crate::model::conversation_plan::{PlanState, ReadFailure, ReadKind};
@@ -220,25 +220,26 @@ impl ExecutionFeature {
         }
     }
 
-    /// An action of this feature is about to leave the frame. The withdrawal of an Edit is
-    /// held back, and its operation ended, when the selection or the composer changed since
-    /// Edit was pressed; everything else passes.
-    pub fn queue_admits(
+    pub fn queue_selected(&mut self, selected: Option<&ThreadId>) {
+        self.queued.observe(selected);
+    }
+
+    pub fn queue_withdrawal(
         &mut self,
-        action: &FeatureAction,
+        can_read: bool,
         selected: Option<&ThreadId>,
         current: impl Fn(&ThreadId) -> queued_input::Guard,
-    ) -> bool {
-        if action.feature != FeatureId::Execution
-            || !matches!(self.pending.get(&action.tag), Some(Pending::QueuedWithdraw))
-        {
-            return true;
-        }
-        let admitted = self.queued.admits_withdrawal(action.tag, selected, current);
-        if !admitted {
-            self.pending.remove(&action.tag);
-        }
-        admitted
+    ) -> Option<FeatureAction> {
+        let withdraw = self.queued.next_withdrawal(can_read, selected, current)?;
+        let tag = self.tag(Pending::QueuedWithdraw);
+        self.queued.sent(tag);
+        Some(FeatureAction {
+            feature: FeatureId::Execution,
+            tag,
+            request: FeatureRequest::Command(Command::Conversation(
+                ConversationCommand::WithdrawFollowUp(withdraw),
+            )),
+        })
     }
 
     pub fn btw_card(&self, thread: &ThreadId) -> Option<BtwCardView<'_>> {
@@ -397,26 +398,13 @@ impl ExecutionFeature {
     }
 
     fn send_queued(&mut self, ctx: &mut FeatureContext<'_>) {
-        let Some(outgoing) = self.queued.next_request(ctx.has(Capability::InputReceipts)) else {
-            return;
-        };
-        match outgoing {
-            queued_input::Outgoing::Read(query) => {
-                let tag = self.tag(Pending::QueuedRead);
-                ctx.query(
-                    tag,
-                    Query::Conversation(ConversationQuery::GetInputDraft(query)),
-                );
-                self.queued.sent(tag);
-            }
-            queued_input::Outgoing::Withdraw(withdraw) => {
-                let tag = self.tag(Pending::QueuedWithdraw);
-                ctx.command(
-                    tag,
-                    Command::Conversation(ConversationCommand::WithdrawFollowUp(withdraw)),
-                );
-                self.queued.sent(tag);
-            }
+        if let Some(query) = self.queued.next_read(ctx.has(Capability::InputReceipts)) {
+            let tag = self.tag(Pending::QueuedRead);
+            ctx.query(
+                tag,
+                Query::Conversation(ConversationQuery::GetInputDraft(query)),
+            );
+            self.queued.sent(tag);
         }
     }
 

@@ -704,10 +704,7 @@ fn apply_frame(
         }
     }
     for action in frame.actions {
-        // The last look at the selection and the composer before an Edit's withdrawal leaves.
-        if conversation::queue_admits(shared, selected.as_ref(), &frame.navigation, &action) {
-            enqueue(tx, shared, Action::Feature(action));
-        }
+        enqueue(tx, shared, Action::Feature(action));
     }
     for intent in frame.lanes {
         // A confirmation chosen from a thread's menu is drawn by the Lanes tab.
@@ -747,10 +744,11 @@ fn apply_navigation(
     selected: &mut Option<ThreadId>,
     navigation: Navigation,
 ) -> bool {
-    match navigation {
+    let opened = match navigation {
         Navigation::SelectProject(id) => {
             *project = Some(id);
             *selected = None;
+            false
         }
         Navigation::SelectThread {
             project: id,
@@ -759,6 +757,7 @@ fn apply_navigation(
             *project = Some(id);
             *selected = Some(thread.clone());
             enqueue(tx, shared, Action::History(thread, None, false));
+            false
         }
         Navigation::NewConversation(id) => {
             // One unsent conversation per project: opening it again returns to its draft.
@@ -769,10 +768,11 @@ fn apply_navigation(
                 .clone();
             *project = Some(id);
             *selected = Some(thread);
-            return true;
+            true
         }
-    }
-    false
+    };
+    conversation::queue_selected(shared, selected.as_ref());
+    opened
 }
 
 /// Once connected with nothing selected, select what the session file kept: its thread
@@ -1249,15 +1249,6 @@ impl CoreClientScreen {
                 effect,
             );
         }
-        let needs =
-            conversation::settle_queue(&mut shared, &mut self.conversation, self.selected.as_ref());
-        let receipts_asked = needs.receipts.is_some();
-        if let Some(thread) = needs.receipts {
-            enqueue(&self.actions, &mut shared, Action::Receipts(thread));
-        }
-        if needs.repaint || receipts_asked {
-            ui.ctx().request_repaint();
-        }
         self.theme.show(ui.ctx());
         let (model, search) = shared.features.workspace().map_or(
             (None, features::workspace::SearchView::empty()),
@@ -1287,6 +1278,19 @@ impl CoreClientScreen {
                 navigation,
             );
             shell::focus(&mut self.dock, shell::CoreTab::Conversation);
+        }
+        let needs = conversation::settle_queue(
+            &self.actions,
+            &mut shared,
+            &mut self.conversation,
+            self.selected.as_ref(),
+        );
+        let receipts_asked = needs.receipts.is_some();
+        if let Some(thread) = needs.receipts {
+            enqueue(&self.actions, &mut shared, Action::Receipts(thread));
+        }
+        if needs.repaint || receipts_asked {
+            ui.ctx().request_repaint();
         }
         // Closing a file tab or a reset layout drops its preview.
         self.local.sweep_files(ui.ctx(), &self.dock);

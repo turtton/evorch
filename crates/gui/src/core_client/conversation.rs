@@ -50,7 +50,7 @@ mod skills;
 mod slash;
 
 pub use queue::Reattach;
-pub(super) use queue::{admits as queue_admits, settle as settle_queue, start as start_queue};
+pub(super) use queue::{selected as queue_selected, settle as settle_queue, start as start_queue};
 
 const MAX_ANSWER_BYTES: usize = 4096;
 

@@ -97,6 +97,11 @@ impl Screen {
         nth: usize,
         draft: InputDraft,
     ) -> Vec<(u64, FeatureRequest)> {
+        self.press_and_read_without_drawing(button, nth, draft);
+        self.execution_requests()
+    }
+
+    fn request_draft(&mut self, button: &str, nth: usize, draft: &InputDraft) -> u64 {
         self.harness
             .get_all_by_label(button)
             .nth(nth)
@@ -113,13 +118,23 @@ impl Screen {
             panic!("one read of the words, got {} requests", sent.len());
         };
         assert_eq!(get.submission_id, draft.submission_id);
-        self.answer(
-            *tag,
+        *tag
+    }
+
+    fn reply_draft(&mut self, tag: u64, draft: InputDraft) {
+        self.shared.lock().unwrap().features.reply(
+            FeatureId::Execution,
+            tag,
             FeatureReply::Query(Ok(QueryReply::Conversation(ConversationReply::InputDraft(
                 draft,
             )))),
         );
-        self.execution_requests()
+    }
+
+    /// Reply without drawing a frame so the caller controls when it is handled.
+    fn press_and_read_without_drawing(&mut self, button: &str, nth: usize, draft: InputDraft) {
+        let tag = self.request_draft(button, nth, &draft);
+        self.reply_draft(tag, draft);
     }
 }
 
@@ -409,29 +424,6 @@ fn a_lost_withdrawal_reads_the_receipts_of_its_own_thread_after_reconnecting() {
     assert_eq!(screen.composer_text(), "");
 }
 
-impl Screen {
-    /// Presses `button` and hands the core's answer to the read of the words to the feature
-    /// without drawing a frame, so the caller decides what happens before the next one.
-    fn press_and_read_without_drawing(&mut self, button: &str, nth: usize, draft: InputDraft) {
-        self.harness
-            .get_all_by_label(button)
-            .nth(nth)
-            .unwrap()
-            .click();
-        let sent = self.execution_requests();
-        let [(tag, _)] = sent.as_slice() else {
-            panic!("one read of the words, got {} requests", sent.len());
-        };
-        self.shared.lock().unwrap().features.reply(
-            FeatureId::Execution,
-            *tag,
-            FeatureReply::Query(Ok(QueryReply::Conversation(ConversationReply::InputDraft(
-                draft,
-            )))),
-        );
-    }
-}
-
 // Given: an Edit whose words were read and whose composer was found unchanged by the frame
 //        that made the withdrawal due, but not yet sent
 // When: the person types before the next frame, whose pass builds the withdrawal
@@ -543,4 +535,60 @@ fn an_answer_and_a_thread_switch_in_one_frame_apply_to_no_composer() {
             .values()
             .all(|draft| draft.reattach.is_empty())
     );
+}
+
+#[test]
+fn a_thread_search_selection_preempts_a_due_withdrawal_or_restore_in_that_frame() {
+    for (button, draft) in [
+        ("Edit", draft_of("sub-a", "accepted", 2, 3)),
+        ("Restore", draft_of("sub-b", "dropped", 0, 0)),
+    ] {
+        let mut screen = queue_screen();
+        let tag = screen.request_draft(button, 0, &draft);
+        screen
+            .harness
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+        screen.harness.run_steps(3);
+        screen
+            .harness
+            .get_by_label(crate::core_client::thread_search::QUERY_LABEL)
+            .type_text("Refactor storage writer");
+        screen.harness.run_steps(2);
+        screen.reply_draft(tag, draft);
+        if button == "Edit" {
+            // The answer has made the withdrawal due; it must not leave on Enter's frame.
+            screen.harness.step();
+        }
+
+        screen.harness.key_press(egui::Key::Enter);
+        screen.harness.step();
+
+        assert_eq!(
+            screen
+                .harness
+                .state()
+                .selected
+                .as_ref()
+                .map(ThreadId::as_str),
+            Some("thr-2"),
+            "{button}: the search changed the selection in that frame"
+        );
+        assert!(
+            !screen
+                .execution_requests()
+                .iter()
+                .any(|(_, request)| is_withdraw(request)),
+            "{button}: no withdrawal may leave"
+        );
+        assert!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .drafts
+                .values()
+                .all(|draft| draft.text.is_empty()),
+            "{button}: no composer got the words"
+        );
+    }
 }

@@ -72,14 +72,6 @@ pub enum Intent {
     Dismiss,
 }
 
-/// What the next pass sends; the caller allocates the tag and reports it with
-/// [`QueuedInputs::sent`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outgoing {
-    Read(GetInputDraft),
-    Withdraw(WithdrawFollowUp),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
     Reading {
@@ -252,30 +244,30 @@ impl QueuedInputs {
         }
     }
 
-    /// The request this pass sends, if one is due. Without the capability the operation
-    /// ends here, saying so.
-    pub fn next_request(&mut self, can_read: bool) -> Option<Outgoing> {
+    /// The read this pass sends, if one is due.
+    pub fn next_read(&mut self, can_read: bool) -> Option<GetInputDraft> {
+        self.can_send(can_read, |phase| {
+            matches!(phase, Phase::Reading { tag: None })
+        })?;
         let op = self.op.as_ref()?;
-        let outgoing = match &op.phase {
-            Phase::Reading { tag: None } => Outgoing::Read(GetInputDraft {
-                thread: op.request.thread.clone(),
-                submission_id: op.request.submission.clone(),
-            }),
-            Phase::WithdrawDue(_) => Outgoing::Withdraw(WithdrawFollowUp {
-                thread: op.request.thread.clone(),
-                run: op.request.run.clone(),
-                submission_id: op.request.submission.clone(),
-            }),
-            _ => return None,
-        };
+        Some(GetInputDraft {
+            thread: op.request.thread.clone(),
+            submission_id: op.request.submission.clone(),
+        })
+    }
+
+    fn can_send(&mut self, can_read: bool, due: impl FnOnce(&Phase) -> bool) -> Option<()> {
+        if !due(&self.op.as_ref()?.phase) {
+            return None;
+        }
         if !can_read {
             self.fail("This core cannot give back the words of a queued input.");
             return None;
         }
-        Some(outgoing)
+        Some(())
     }
 
-    /// The request returned by [`Self::next_request`] left with `tag`.
+    /// The read or withdrawal left with `tag`.
     pub fn sent(&mut self, tag: u64) {
         let Some(op) = self.op.as_mut() else { return };
         op.phase = match std::mem::replace(&mut op.phase, Phase::Reading { tag: None }) {
@@ -426,7 +418,7 @@ impl QueuedInputs {
 
     /// Records the selection a frame shows now. A change, and a return to a thread, is a new
     /// selection epoch.
-    fn observe(&mut self, selected: Option<&ThreadId>) {
+    pub fn observe(&mut self, selected: Option<&ThreadId>) {
         if self.selected.as_ref() != selected {
             self.selected = selected.cloned();
             self.epoch += 1;
@@ -450,25 +442,25 @@ impl QueuedInputs {
             && !op.touched
     }
 
-    /// The withdrawal tagged `tag` is about to leave. False ends the operation instead: the
-    /// selection or the composer is no longer what the person pressed Edit on, so nothing may
-    /// be taken back that the composer would not get back. Any other tag is not this
-    /// operation's and passes.
-    pub fn admits_withdrawal(
+    /// A due withdrawal is only constructed at the point of enqueue, not in feature
+    /// maintenance, so navigation and composer edits in this frame are already visible.
+    pub fn next_withdrawal(
         &mut self,
-        tag: u64,
+        can_read: bool,
         selected: Option<&ThreadId>,
         current: impl Fn(&ThreadId) -> Guard,
-    ) -> bool {
-        let ours = matches!(
-            self.op.as_ref().map(|op| &op.phase),
-            Some(Phase::Withdrawing { tag: Some(sent), unknown: false, .. }) if *sent == tag
-        );
-        if !ours || self.fits(selected, current) {
-            return true;
+    ) -> Option<WithdrawFollowUp> {
+        self.can_send(can_read, |phase| matches!(phase, Phase::WithdrawDue(_)))?;
+        if !self.fits(selected, current) {
+            self.fail("The composer changed, so nothing was changed.");
+            return None;
         }
-        self.fail("The composer changed, so nothing was changed.");
-        false
+        let request = &self.op.as_ref()?.request;
+        Some(WithdrawFollowUp {
+            thread: request.thread.clone(),
+            run: request.run.clone(),
+            submission_id: request.submission.clone(),
+        })
     }
 
     /// The frame compares the composer with the guard of the operation: `selected` is the
@@ -644,7 +636,7 @@ mod tests {
     }
 
     fn read(queued: &mut QueuedInputs, state: InputReceiptState) {
-        assert!(matches!(queued.next_request(true), Some(Outgoing::Read(_))));
+        assert!(queued.next_read(true).is_some());
         queued.sent(1);
         queued.read_reply(1, draft(state));
     }
@@ -665,7 +657,11 @@ mod tests {
         let mut queued = selecting();
         assert!(queued.start(request(Kind::Restore)));
         read(&mut queued, InputReceiptState::Dropped);
-        assert!(queued.next_request(true).is_none());
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_none()
+        );
 
         let polled = queued.poll(Some(&thread()), unchanged);
 
@@ -687,7 +683,7 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         assert_eq!(queued.poll(Some(&thread()), unchanged), Poll::Nothing);
-        let Some(Outgoing::Withdraw(withdraw)) = queued.next_request(true) else {
+        let Some(withdraw) = queued.next_withdrawal(true, Some(&thread()), unchanged) else {
             panic!("the withdrawal is due once the composer was checked");
         };
         assert_eq!(withdraw.submission_id.as_str(), "s");
@@ -713,7 +709,11 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         let refused = FeatureError {
             code: Some(ErrorCode::Conflict),
@@ -753,7 +753,7 @@ mod tests {
 
         let mut queued = selecting();
         queued.start(request(Kind::Restore));
-        queued.next_request(true);
+        assert!(queued.next_read(true).is_some());
         queued.sent(1);
         queued.reset();
         queued.read_reply(1, draft(InputReceiptState::Dropped));
@@ -769,7 +769,11 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         queued.withdraw_reply(2, Ok(()));
 
@@ -803,7 +807,11 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         queued.poll(Some(&thread()), with_file);
         queued.withdraw_reply(2, Ok(()));
@@ -823,9 +831,11 @@ mod tests {
         read(&mut queued, InputReceiptState::Accepted);
         assert_eq!(queued.poll(Some(&thread()), unchanged), Poll::Nothing);
 
-        assert_eq!(queued.poll(Some(&thread()), typed_in), Poll::Nothing);
-
-        assert!(queued.next_request(true).is_none());
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), typed_in)
+                .is_none()
+        );
         assert!(queued.view().failure.is_some());
     }
 
@@ -838,10 +848,18 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         assert!(queued.withdraw_reply(2, Err(FeatureError::outcome_unknown("lost"))));
-        assert!(queued.next_request(true).is_none());
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_none()
+        );
         assert_eq!(queued.take_receipts_wanted(), None, "no new session yet");
 
         // The resolved reply for the same tag arrives right after the reset.
@@ -867,7 +885,11 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         queued.withdraw_reply(2, Err(FeatureError::outcome_unknown("lost")));
         queued.reset();
@@ -884,7 +906,11 @@ mod tests {
         queued.start(request(Kind::Edit));
         read(&mut queued, InputReceiptState::Accepted);
         queued.poll(Some(&thread()), unchanged);
-        queued.next_request(true);
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_some()
+        );
         queued.sent(2);
         let mut cache = Cache::default();
         cache.merge_receipt(receipt("withdrawn"));
@@ -960,7 +986,11 @@ mod tests {
         assert!(queued.view().busy.is_none());
         let message = queued.view().failure.unwrap().message;
         assert!(message.contains("could not be confirmed") && message.contains("offline"));
-        assert!(queued.next_request(true).is_none());
+        assert!(
+            queued
+                .next_withdrawal(true, Some(&thread()), unchanged)
+                .is_none()
+        );
         assert!(queued.start(request(Kind::Edit)));
     }
 
@@ -976,7 +1006,7 @@ mod tests {
         ] {
             let mut queued = selecting();
             queued.start(request(Kind::Edit));
-            queued.next_request(true);
+            assert!(queued.next_read(true).is_some());
             queued.sent(1);
             let error = FeatureError {
                 code,
@@ -1006,7 +1036,7 @@ mod tests {
     fn a_core_without_the_capability_ends_the_operation_at_once() {
         let mut queued = selecting();
         queued.start(request(Kind::Edit));
-        assert!(queued.next_request(false).is_none());
+        assert!(queued.next_read(false).is_none());
         assert!(queued.view().failure.is_some());
     }
 }

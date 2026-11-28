@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
+use workbench_protocol::handshake::Capability;
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::{commands::*, ids::*, views::*};
 
@@ -15,12 +16,12 @@ use super::{ConversationIo, ConversationPane};
 use crate::core_client::attachments::ClientAttachmentDraft;
 use crate::core_client::cache::ReceiptRead;
 use crate::core_client::connection::Action;
+use crate::core_client::features::FeatureId;
 use crate::core_client::features::execution::queued_input::{
     Guard, Intent, Kind, Poll, Polled, QueueView, Request, Stage,
 };
-use crate::core_client::features::{FeatureAction, Navigation};
 use crate::core_client::shell::Effect;
-use crate::core_client::{Draft, Shared};
+use crate::core_client::{Draft, Shared, enqueue};
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -130,41 +131,39 @@ pub(in crate::core_client) fn start(shared: &mut Shared, intent: Intent) {
     }
 }
 
-/// An action of the frame is about to be sent: the withdrawal of an Edit is checked once more
-/// against the selection the frame ends with (`navigation` is applied after the actions) and
-/// the composer as it is now, and is not sent when either changed.
-pub(in crate::core_client) fn admits(
+/// Record each navigation, even if another navigation returns to the same thread this frame.
+pub(in crate::core_client) fn selected(shared: &mut Shared, selected: Option<&ThreadId>) {
+    if let Some(execution) = shared.features.execution_mut() {
+        execution.queue_selected(selected);
+    }
+}
+
+fn send_withdrawal(
+    tx: &tokio::sync::mpsc::Sender<Action>,
     shared: &mut Shared,
     selected: Option<&ThreadId>,
-    navigation: &[Navigation],
-    action: &FeatureAction,
-) -> bool {
-    let after = navigation
-        .iter()
-        .fold(selected.cloned(), |_, navigation| match navigation {
-            Navigation::SelectThread { thread, .. } => Some(thread.clone()),
-            Navigation::SelectProject(_) | Navigation::NewConversation(_) => None,
-        });
-    let Shared {
-        drafts,
-        attachment_drafts,
-        loading_attachments,
-        attachment_epochs,
-        features,
-        ..
-    } = shared;
-    let Some(execution) = features.execution_mut() else {
-        return true;
+) {
+    if !shared
+        .features
+        .is_shown(FeatureId::Execution, shared.connected, &shared.capabilities)
+    {
+        return;
+    }
+    let can_read = shared.capabilities.contains(&Capability::InputReceipts);
+    let Some(execution) = shared.features.execution_mut() else {
+        return;
     };
-    execution.queue_admits(action, after.as_ref(), |thread| {
+    if let Some(action) = execution.queue_withdrawal(can_read, selected, |thread| {
         guard_of(
             thread,
-            drafts,
-            attachment_drafts,
-            loading_attachments,
-            attachment_epochs,
+            &shared.drafts,
+            &shared.attachment_drafts,
+            &shared.loading_attachments,
+            &shared.attachment_epochs,
         )
-    })
+    }) {
+        enqueue(tx, shared, Action::Feature(action));
+    }
 }
 
 /// Edit and Restore replace the composer, so they wait for an empty one with nothing being
@@ -381,13 +380,15 @@ fn edit_button(ui: &mut Ui, label: &str, enabled: bool, has_words: bool, hover: 
         .clicked()
 }
 
-/// Once per frame, after the effects: gives the operation the composer's look, and puts what
-/// it found in the composer. Returns what the operation wants of the connection.
+/// Once per frame, after navigation and composer effects. Send a withdrawal made due by a
+/// previous frame, then settle any result using the same current selection and composer.
 pub(in crate::core_client) fn settle(
+    tx: &tokio::sync::mpsc::Sender<Action>,
     shared: &mut Shared,
     pane: &mut ConversationPane,
     selected: Option<&ThreadId>,
 ) -> Needs {
+    send_withdrawal(tx, shared, selected);
     let (drafts, files, loading, epochs) = (
         &shared.drafts,
         &shared.attachment_drafts,
