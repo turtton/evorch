@@ -732,7 +732,7 @@ jobs:
   # the only job that may delete caches (actions: write).
   sccache-prune:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: product-artifact
+    needs: [product-artifact, release-expiry]
     permissions:
       contents: read
       actions: write
@@ -1251,6 +1251,14 @@ jobs:
   # the build of the CEF helper and renderer and to the CEF cells' step, so the
   # worker and Chromium cells keep the loader path they had before. This job only
   # restores the shared dependency cache; cache-save builds the same selections.
+  #
+  # sccache serves the library crates of the release build below from a
+  # runner-local archive (.github/actions/sccache, purpose expiry); the wrapper is
+  # set in the env of that one build step. The debug CEF helper and renderer do
+  # not use it. Every event restores the archive; only a main push, on its first
+  # attempt, saves a new generation once the evidence is uploaded, and only when
+  # scripts/sccache-ci.sh gate allows it. The job's permissions are unchanged: the
+  # decision reads the cache listing with the actions: read it has.
   release-expiry:
     needs: scope-gate
     # The artifact wait reads this run's jobs (actions: read); nothing else is
@@ -1304,6 +1312,12 @@ jobs:
       # chrome-sandbox is never used (ADR 0034).
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The sccache server starts right before the build it serves (after the
+      # rust-cache restore above), so it does not idle through the setup steps.
+      - id: sccache
+        uses: ./.github/actions/sccache
+        with:
+          purpose: expiry
       # Everything that compiles comes before the product artifact is installed
       # (`prepare` compiles and lists, it runs no cell): both release test binaries
       # in one invocation, whose listing must be exactly the cells the three groups
@@ -1311,9 +1325,19 @@ jobs:
       - name: Build the release expiry test binaries and check their cells (no product needed)
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
         run: |
           scripts/guard-cargo.sh prepare "$RUNNER_TEMP/release-expiry" -p evorch-core --release --features bootstrap-test-support --test core_expiry --test core_browser_expiry --locked
           scripts/release-expiry.sh check-inventory "$RUNNER_TEMP/release-expiry"
+      # Right after the last build the wrapper serves: the statistics, then the server stops.
+      - name: Record the sccache statistics and stop the server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
+        run: scripts/sccache-ci.sh finish expiry
       - name: Build the CEF helper and renderer of the CEF cells (no product needed)
         env:
           CARGO_TARGET_DIR: target/ci-shared
@@ -1367,3 +1391,16 @@ jobs:
           name: release-expiry-evidence
           if-no-files-found: error
           path: ${{ runner.temp }}/release-expiry-evidence
+      # A pull request only restored the archive above: it neither decides nor saves.
+      - name: Decide whether to save the sccache archive
+        id: sccache-gate
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sccache-ci.sh gate expiry >> "$GITHUB_OUTPUT"
+      - name: Save the sccache archive
+        if: ${{ steps.sccache-gate.outputs.save == 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.sccache.outputs.dir }}
+          key: ${{ steps.sccache.outputs.key }}

@@ -4,11 +4,13 @@
 # a main push is saved. The generations (the listing of saved archives and
 # their retirement) are scripts/sccache-generations.sh.
 #
-# Usage (purpose: product-release):
+# Usage (purpose: product-release or expiry):
 #   sccache-ci.sh plan <purpose>      print the action outputs: version, dir, size, prefix, key
 #   sccache-ci.sh start <purpose>     start the sccache server with the purpose's directory and limit
 #   sccache-ci.sh finish <purpose>    record the statistics, stop the server, measure the directory
-#   sccache-ci.sh gate <purpose>      decide whether the archive is saved (main push only)
+#   sccache-ci.sh gate <purpose>      decide whether the archive is saved (main push only);
+#                                     stdout is only `save=true|false` (it is appended to
+#                                     GITHUB_OUTPUT), the reason goes to the log and the summary
 #
 # The server is started with SCCACHE_DIR and SCCACHE_CACHE_SIZE; the build and
 # the finish step receive the same two values in their own env. Nothing here
@@ -33,12 +35,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 limit_mib() {
   case "$1" in
     product-release) echo 152 ;;
+    expiry) echo 184 ;;
     *) return 1 ;;
   esac
 }
 reserve_mib() {
   case "$1" in
     product-release) echo 160 ;;
+    expiry) echo 192 ;;
     *) return 1 ;;
   esac
 }
@@ -156,14 +160,18 @@ gate() {
       reason="generation g$max_gen is as new as this run (g$GITHUB_RUN_NUMBER)"
     fi
   fi
+  # GITHUB_OUTPUT receives `save` and nothing else: a reason may span several
+  # lines (the error of du or of gh), and a multi-line value written as
+  # `name=value` makes the runner fail to parse the file. The reason is one line
+  # in the log and in the summary.
   if [[ -n "$reason" ]]; then
+    reason=$(tr -s '\r\n\t ' ' ' <<< "$reason")
+    reason=${reason% }
     echo "save=false"
-    echo "reason=$reason"
     echo "sccache-ci: not a save candidate: $reason" >&2
     echo "sccache archive ($purpose): not a save candidate: $reason" >> "$summary"
   else
     echo "save=true"
-    echo "reason=ok"
     echo "sccache archive ($purpose): save candidate (the save step records the outcome)" >> "$summary"
   fi
 }
