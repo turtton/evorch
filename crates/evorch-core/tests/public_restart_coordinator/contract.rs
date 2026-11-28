@@ -78,15 +78,33 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 
 #[tokio::test]
 async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_projected() {
-    assert_saved_archive_refuses_with_child(false).await;
+    assert_saved_archive_refuses_with_child(ArchiveRace::FinalCommit).await;
 }
 
 #[tokio::test]
 async fn public_commit_reports_archived_child_even_with_an_unsettled_snapshot() {
-    assert_saved_archive_refuses_with_child(true).await;
+    assert_saved_archive_refuses_with_child(ArchiveRace::AfterAudit).await;
 }
 
-async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
+#[tokio::test]
+async fn public_inspect_reports_archived_child_without_a_prior_proof_during_snapshot_commit() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::FirstInspection).await;
+}
+
+#[tokio::test]
+async fn public_commit_exhaustion_checks_the_ledger_without_a_sixth_commit() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::FinalCommitBudget).await;
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveRace {
+    FirstInspection,
+    AfterAudit,
+    FinalCommit,
+    FinalCommitBudget,
+}
+
+async fn assert_saved_archive_refuses_with_child(race: ArchiveRace) {
     use workbench_host::areas::workspace::WorkspaceArea;
     use workbench_protocol::{
         commands::CommandResult,
@@ -161,6 +179,7 @@ async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
         WorkspaceArea::with_store(store, None, vec![], None, |_| false).with_mirror(writer.clone());
     area.declare_saved().unwrap();
     let unsettled_collections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let verifications = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     *f.recipes.3.lock().unwrap() = Some(ArchiveLedgerSource {
         thread: "archive-race".into(),
         reader: area.archive_reader().unwrap(),
@@ -168,6 +187,7 @@ async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
         writer: writer.clone(),
         runtime: runtime.clone(),
         unsettled_collections: unsettled_collections.clone(),
+        verifications: verifications.clone(),
     });
 
     let db = rusqlite::Connection::open(&config.db_path).unwrap();
@@ -208,23 +228,48 @@ async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
             "the failed projection may invalidate a stamp, but cannot poison later reads"
         );
     };
-    let error = if snapshot_in_progress {
-        f.port.hold.store(2, Ordering::SeqCst);
-        let reply = f.submit(command(request)).unwrap();
-        f.event(2, operation).await;
-        let pending = runtime.hold_snapshot_commit_for_test();
-        archive();
-        assert!(matches!(
-            runtime.restart_recipe_inventory(),
-            Err(runtime::RuntimeError::RestartObservationChanged)
-        ));
-        f.port.release();
-        let error = reply.await.unwrap().unwrap_err();
-        drop(pending);
-        error
-    } else {
-        *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(archive));
-        result(&f, request).await.unwrap_err()
+    let error = match race {
+        ArchiveRace::FirstInspection => {
+            let _pending = runtime.hold_snapshot_commit_for_test();
+            archive();
+            let error = result(&f, request).await.unwrap_err();
+            assert!(f.core.operation_diagnostic(&id(operation)).is_none());
+            error
+        }
+        ArchiveRace::AfterAudit => {
+            f.port.hold.store(2, Ordering::SeqCst);
+            let reply = f.submit(command(request)).unwrap();
+            f.event(2, operation).await;
+            let _pending = runtime.hold_snapshot_commit_for_test();
+            archive();
+            assert!(matches!(
+                runtime.restart_recipe_inventory(),
+                Err(runtime::RuntimeError::RestartObservationChanged)
+            ));
+            f.port.release();
+            reply.await.unwrap().unwrap_err()
+        }
+        ArchiveRace::FinalCommit | ArchiveRace::FinalCommitBudget => {
+            if matches!(race, ArchiveRace::FinalCommitBudget) {
+                let fence = writer
+                    .sidebar_projection_snapshot(vec!["archive-race".to_owned()])
+                    .unwrap()
+                    .fence;
+                // The fifth commit is the last allowed. The first four lose
+                // only the writer stamp, without changing any observed value.
+                for _ in 0..4 {
+                    let writer = writer.clone();
+                    let fence = fence.clone();
+                    f.graphs.before_commit(move || {
+                        writer
+                            .project_sidebar_threads(Vec::new(), fence, false)
+                            .unwrap();
+                    });
+                }
+            }
+            f.graphs.before_commit(archive);
+            result(&f, request).await.unwrap_err()
+        }
     };
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(error.retry, RetryAdvice::Never);
@@ -238,9 +283,16 @@ async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
     }
     assert_eq!(
         unsettled_collections.load(Ordering::SeqCst),
-        0,
-        "an actual ledger change must reject before attempting to collect new recipes"
+        usize::from(matches!(race, ArchiveRace::FirstInspection)),
+        "diagnose on the first stale observation, without retrying stale recipes"
     );
+    if matches!(race, ArchiveRace::FinalCommitBudget) {
+        assert_eq!(
+            verifications.load(Ordering::SeqCst),
+            5,
+            "the final diagnostic does not refresh the admission proof a sixth time"
+        );
+    }
     let mirrored: bool = db
         .query_row(
             "SELECT archived FROM threads WHERE thread_id='archive-race'",
@@ -268,10 +320,10 @@ async fn graph_revision_lock_covers_gate_transition_against_a_competing_collecto
         );
         checked.send(()).unwrap();
     });
-    *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+    f.graphs.before_commit(move || {
         enter.send(()).unwrap();
         check.recv().unwrap();
-    }));
+    });
     let request = f.request("atomic").await;
     result(&f, request).await.unwrap();
     competitor.join().unwrap();
@@ -653,12 +705,12 @@ async fn ordinary_progress_can_commit(at_final_compare: bool) {
             progress.await;
             done.send(()).unwrap();
         });
-        *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+        f.graphs.before_commit(move || {
             tokio::task::block_in_place(|| {
                 release.send(()).unwrap();
                 finished.recv().unwrap();
             });
-        }));
+        });
         let response = f.submit(command(request)).unwrap();
         progress.await.unwrap();
         response

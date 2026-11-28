@@ -36,9 +36,9 @@ impl PublicRestartCoordinator {
                 runtime
                     .check_restart_preflight_authority(&expected.preflight)
                     .map_err(preflight_error)?;
-                if i == 0 {
-                    self.check_known_ledgers(expected).await?;
-                }
+            }
+            if i != 0 || expected.is_some() {
+                self.check_ledger_refusal(ledgers.as_ref()).await?;
             }
             let observation = runtime.observe_restart_recipes();
             let observed = match self.recipes.collect().await {
@@ -96,20 +96,18 @@ impl PublicRestartCoordinator {
                 Err(error) => return Err(preflight_error(error)),
             }
         }
-        if let Some(expected) = expected {
-            self.check_known_ledgers(expected).await?;
-        }
+        self.check_ledger_refusal(ledgers.as_ref()).await?;
         Err(refused("normal progress exhausted the observation budget"))
     }
 
-    // Recipe collection requires a settled runtime inventory. A real archive
-    // change must remain diagnosable even when snapshots never settle.
-    async fn check_known_ledgers(&self, expected: &RecipeProof) -> Result<(), AdminFailure> {
-        if expected.ledgers.is_empty() {
-            return Ok(());
+    async fn check_ledger_refusal(
+        &self,
+        known: Option<&RecipeLedgers>,
+    ) -> Result<(), AdminFailure> {
+        match read_ledger_refusal(&self.core.0.runtime, &*self.recipes, known).await? {
+            Some(refusal) => Err(refusal.failure),
+            None => Ok(()),
         }
-        let actual = self.recipes.read_ledgers(expected.ledgers.clone()).await?;
-        self.compare_current_ledgers(&expected.ledgers, &actual)
     }
 
     pub(super) async fn refresh_prepared(
@@ -163,6 +161,8 @@ impl PublicRestartCoordinator {
                 }
                 Err(e) if ordinary_recipe_progress(&e) => {
                     if n + 1 == ADMISSION_OBSERVATIONS {
+                        self.check_ledger_refusal(Some(&prepared.proof.ledgers))
+                            .await?;
                         return Err(refused("ledger observation did not settle"));
                     }
                     prepared.proof = self.observe_preflight(Some(&prepared.proof)).await?;
@@ -183,18 +183,10 @@ impl PublicRestartCoordinator {
         expected: &RecipeLedgers,
         actual: &RecipeLedgers,
     ) -> Result<(), AdminFailure> {
-        if expected != actual {
-            let members = self
-                .core
-                .0
-                .runtime
-                .restart_recipe_diagnostic_members()
-                .unwrap_or_default();
-            if let Some(cause) = archived_child_for_ledger_change(expected, actual, &members) {
-                return Err(refused(&cause.archived_child_message()));
-            }
+        if let Some(refusal) = ledger_refusal(&self.core.0.runtime, Some(expected), actual) {
+            return Err(refusal.failure);
         }
-        compare_ledgers(expected, actual)
+        Ok(())
     }
 }
 
@@ -216,7 +208,7 @@ pub(crate) fn ledger_changed() -> AdminFailure {
 
 /// Root/thread identities are retained in the compared values, independent
 /// of the SQLite writer's process-local observation stamp.
-pub(crate) fn first_changed_ledger<'a>(
+fn first_changed_ledger<'a>(
     expected: &'a RecipeLedgers,
     actual: &'a RecipeLedgers,
 ) -> Option<(&'a str, Option<runtime::RunId>)> {
@@ -240,32 +232,103 @@ pub(crate) fn first_changed_ledger<'a>(
         })
 }
 
+#[cfg(test)]
 pub(crate) fn compare_ledgers(
     expected: &RecipeLedgers,
     actual: &RecipeLedgers,
 ) -> Result<(), AdminFailure> {
     if let Some((thread, run)) = first_changed_ledger(expected, actual) {
-        let thread: String = thread
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
-        let subject = run.map_or_else(|| thread.clone(), |run| format!("{thread}/{run}"));
-        return Err(refused(&format!(
-            "lane generation or thread/archive ledger changed: {subject}"
-        )));
+        return Err(ledger_change_error(thread, run));
     }
     Ok(())
 }
 
-pub(crate) fn archived_child_for_ledger_change(
-    expected: &RecipeLedgers,
+fn ledger_change_error(thread: &str, run: Option<RunId>) -> AdminFailure {
+    let thread: String = thread
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let subject = run.map_or_else(|| thread.clone(), |run| format!("{thread}/{run}"));
+    refused(&format!(
+        "lane generation or thread/archive ledger changed: {subject}"
+    ))
+}
+
+pub(crate) struct LedgerRefusal {
+    pub(crate) failure: AdminFailure,
+    pub(crate) cause: Option<crate::restart::PreparationCause>,
+}
+
+pub(crate) fn ledger_keys(expected: &RecipeLedgers) -> RecipeLedgerKeys {
+    expected
+        .iter()
+        .map(|(thread, ledger)| (thread.clone(), ledger.inspected_root))
+        .collect()
+}
+
+/// Without a prior observation, only check threads with an unfinished child;
+/// there are no prior values against which to claim a semantic change.
+/// Neither those identities nor the returned ledger values are proof to admit.
+pub(crate) async fn read_ledger_refusal(
+    runtime: &runtime::AgentRuntime,
+    source: &dyn RecipeSource,
+    expected: Option<&RecipeLedgers>,
+) -> Result<Option<LedgerRefusal>, AdminFailure> {
+    let keys = match expected {
+        Some(expected) => ledger_keys(expected),
+        None => runtime
+            .restart_recipe_diagnostic_members()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.active && !m.lane && m.parent.is_some())
+            .filter_map(|m| m.thread.map(|thread| (thread, None)))
+            .collect(),
+    };
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let actual = source.read_ledgers(keys).await?;
+    Ok(ledger_refusal(runtime, expected, &actual))
+}
+
+pub(crate) fn ledger_refusal(
+    runtime: &runtime::AgentRuntime,
+    expected: Option<&RecipeLedgers>,
     actual: &RecipeLedgers,
-    members: &[runtime::RestartRecipeDiagnosticMember],
-) -> Option<crate::restart::PreparationCause> {
-    crate::restart::PreparationCause::archived_child(members.iter().cloned(), |thread| {
-        actual.get(thread) != expected.get(thread)
-            && actual.get(thread).is_some_and(|l| l.archive.is_archived())
+) -> Option<LedgerRefusal> {
+    use crate::restart::{PreparationCause, PreparationCauseReason};
+    if expected == Some(actual) {
+        return None;
+    }
+    let members = runtime
+        .restart_recipe_diagnostic_members()
+        .unwrap_or_default();
+    if let Some(cause) = PreparationCause::archived_child(members.iter().cloned(), |thread| {
+        actual.get(thread).is_some_and(|l| l.archive.is_archived())
+            && expected.is_none_or(|expected| actual.get(thread) != expected.get(thread))
+    }) {
+        return Some(LedgerRefusal {
+            failure: refused(&cause.archived_child_message()),
+            cause: Some(cause),
+        });
+    }
+    let expected = expected?;
+    let (thread, root) = first_changed_ledger(expected, actual)?;
+    let root = root.or_else(|| {
+        members.iter().find_map(|m| {
+            (m.parent.is_none() && m.thread.as_deref() == Some(thread)).then_some(m.run)
+        })
+    });
+    Some(LedgerRefusal {
+        failure: ledger_change_error(thread, root),
+        cause: root.map(|root| {
+            PreparationCause::new(
+                root,
+                Some(thread),
+                Some(PreparationCauseReason::ThreadLedgerChanged),
+            )
+        }),
     })
 }
 

@@ -447,11 +447,17 @@ impl RestartCoordinator {
             let source = self.0.state.lock().unwrap().recipe_source.clone();
             if let Some(expected) = source {
                 self.preparation_stage(id, PreparationStage::SealedLedgerValidation);
-                match expected.source.read_ledgers(expected.ledgers.clone()).await {
-                    Ok(actual) if actual == expected.ledgers && expected.bindings.is_current() => {}
-                    Ok(actual) => {
-                        let cause = self
-                            .ledger_difference(&expected, &actual)
+                match public::read_ledger_refusal(
+                    &self.0.runtime,
+                    &*expected.source,
+                    Some(&expected.ledgers),
+                )
+                .await
+                {
+                    Ok(None) if expected.bindings.is_current() => {}
+                    Ok(refusal) => {
+                        let cause = refusal
+                            .and_then(|refusal| refusal.cause)
                             .map(FailureCause::Recipe);
                         return Err(PrepareError::Ledger(
                             PreparationFailure::BindingChanged,

@@ -1053,6 +1053,15 @@ async fn cli_like_non_conversation_root_is_not_promoted_by_a_binding() {
 
 #[tokio::test]
 async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_identity() {
+    assert_archive_during_preparation(false).await;
+}
+
+#[tokio::test]
+async fn admitted_archive_reports_child_after_cancel_even_with_an_unsettled_snapshot() {
+    assert_archive_during_preparation(true).await;
+}
+
+async fn assert_archive_during_preparation(snapshot_in_progress: bool) {
     let mut f = Fixture::new().await;
     let root = f.registered_chat().await;
     let child = f
@@ -1102,13 +1111,31 @@ async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_id
     f.archive("plain", true);
     let db = storage::Database::open(f.boot.storage_config()).unwrap();
     assert!(!db.thread("plain").unwrap().unwrap().archived);
+    let pending = snapshot_in_progress.then(|| f.boot.runtime.hold_snapshot_commit_for_test());
+    if snapshot_in_progress {
+        assert!(matches!(
+            f.boot.runtime.restart_recipe_inventory(),
+            Err(runtime::RuntimeError::RestartObservationChanged)
+        ));
+    }
     release.send(()).unwrap();
     assert!(core.wait_sealed(attempt).await.is_err());
     let diagnostic = core.operation_diagnostic(&operation).unwrap();
     use crate::restart::{PreparationCauseReason, PreparationFailure, PreparationStage};
     assert_eq!(diagnostic.attempt, attempt);
     assert_eq!(diagnostic.stage, PreparationStage::RecipeObservation);
-    assert_eq!(diagnostic.reason, PreparationFailure::RecipeUnavailable);
+    assert_eq!(
+        diagnostic.reason,
+        if snapshot_in_progress {
+            PreparationFailure::BindingChanged
+        } else {
+            PreparationFailure::RecipeUnavailable
+        }
+    );
+    assert_eq!(
+        core.preparation_diagnostic(attempt),
+        Some(diagnostic.clone())
+    );
     assert_eq!((diagnostic.total, diagnostic.omitted), (1, 0));
     let [cause] = diagnostic.causes.as_slice() else {
         panic!("{diagnostic:?}")
@@ -1123,6 +1150,7 @@ async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_id
     assert!(reason.remediation().contains("unarchive"));
     assert!(diagnostic.retryable);
     assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    drop(pending);
     drop(core);
     let reason = format!(
         "unfinished child {child} of archived thread plain has no current execution authority; unarchive the thread or wait for the child to finish"
@@ -1428,8 +1456,8 @@ impl RecipeSource for AfterVerification {
             Ok(verified)
         })
     }
-    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
-        self.source.read_ledgers(expected)
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
+        self.source.read_ledgers(keys)
     }
 }
 

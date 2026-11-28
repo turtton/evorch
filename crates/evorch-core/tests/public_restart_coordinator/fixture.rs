@@ -45,6 +45,7 @@ pub struct ArchiveLedgerSource {
     pub writer: storage::StorageHandle,
     pub runtime: runtime::AgentRuntime,
     pub unsettled_collections: Arc<AtomicUsize>,
+    pub verifications: Arc<AtomicUsize>,
 }
 impl ArchiveLedgerSource {
     fn read(&self) -> RecipeLedgers {
@@ -106,6 +107,7 @@ impl RecipeSource for RecipesSource {
     fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
         Box::pin(async move {
             if let Some(source) = &*self.3.lock().unwrap() {
+                source.verifications.fetch_add(1, Ordering::SeqCst);
                 let actual = source.read();
                 if actual != expected {
                     return Ok(LedgerVerification::Changed(actual));
@@ -120,9 +122,9 @@ impl RecipeSource for RecipesSource {
             Ok(LedgerVerification::Current(None))
         })
     }
-    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
         Box::pin(async move {
-            let observed = self
+            let mut observed = self
                 .3
                 .lock()
                 .unwrap()
@@ -130,9 +132,12 @@ impl RecipeSource for RecipesSource {
                 .map(ArchiveLedgerSource::read)
                 .unwrap_or_default();
             assert_eq!(
-                expected.keys().collect::<Vec<_>>(),
+                keys.keys().collect::<Vec<_>>(),
                 observed.keys().collect::<Vec<_>>()
             );
+            for (thread, root) in keys {
+                observed.get_mut(&thread).unwrap().inspected_root = root;
+            }
             Ok(observed)
         })
     }
@@ -140,14 +145,22 @@ impl RecipeSource for RecipesSource {
 // The same lock covers the live revision and the supplied gate transition.
 pub struct Graphs {
     pub state: Mutex<(Revision, u64)>,
-    pub transition_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    transition_hooks: Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
 }
 impl Default for Graphs {
     fn default() -> Self {
         Self {
             state: Mutex::new((Revision(1), 0)),
-            transition_hook: Mutex::new(None),
+            transition_hooks: Mutex::new(Default::default()),
         }
+    }
+}
+impl Graphs {
+    pub fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.transition_hooks
+            .lock()
+            .unwrap()
+            .push_back(Box::new(hook));
     }
 }
 impl UndisposedAdmission for Graphs {
@@ -160,7 +173,8 @@ impl UndisposedAdmission for Graphs {
         if live.0 != revision || live.1 != 0 {
             return Err(conflict());
         }
-        if let Some(hook) = self.transition_hook.lock().unwrap().take() {
+        let hook = self.transition_hooks.lock().unwrap().pop_front();
+        if let Some(hook) = hook {
             hook();
         }
         let result = transition();

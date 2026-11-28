@@ -17,8 +17,8 @@ pub use local::{LocalTargets, Requirements};
 pub(crate) use observation::compare_ledgers;
 use observation::*;
 pub(crate) use observation::{
-    RecipeSourceProof, archived_child_for_ledger_change, first_changed_ledger, ledger_changed,
-    ordinary_recipe_progress,
+    RecipeSourceProof, ledger_changed, ledger_keys, ledger_refusal, ordinary_recipe_progress,
+    read_ledger_refusal,
 };
 use runtime::{RunId, quiesce::RecoveryRecipe};
 use std::{
@@ -62,6 +62,7 @@ pub struct RecipeThreadState {
     pub superseded: bool,
 }
 pub type RecipeLedgers = BTreeMap<String, RecipeThreadLedger>;
+pub type RecipeLedgerKeys = BTreeMap<String, Option<RunId>>;
 #[derive(Debug)]
 pub enum LedgerVerification {
     Current(Option<storage::ThreadLedgerObservation>),
@@ -79,12 +80,12 @@ pub trait RecipeSource: Send + Sync + 'static {
     }
     fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification>;
 
-    /// Last comparison after all mutation-capable admissions have drained.
-    /// No stamp: only the values associated with this attempt may reject it.
-    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+    /// Read current values, including the archive authority, for these
+    /// threads. No stamp: callers use this to detect a refusal, not to admit.
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
         Box::pin(async move {
-            if expected.is_empty() {
-                Ok(expected)
+            if keys.is_empty() {
+                Ok(RecipeLedgers::new())
             } else {
                 Err(error(
                     ErrorCode::StorageUnavailable,
@@ -358,8 +359,19 @@ impl PublicRestartCoordinator {
         });
         let id = match decision {
             Err(error) if progress_changed => {
+                let runtime = self.core.0.runtime.clone();
+                let source = self.recipes.clone();
+                let ledgers = prepared.proof.ledgers.clone();
                 state.prepared.push_back(prepared);
-                return Err(admission.reobserve(error));
+                return Err(admission.reobserve(
+                    error,
+                    Box::pin(async move {
+                        match read_ledger_refusal(&runtime, &*source, Some(&ledgers)).await? {
+                            Some(refusal) => Err(refusal.failure),
+                            None => Ok(()),
+                        }
+                    }),
+                ));
             }
             other => other?,
         };

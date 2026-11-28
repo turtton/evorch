@@ -2,8 +2,8 @@
 //! No binding or execution authority is restored from a saved recipe.
 #![cfg(target_os = "linux")]
 use crate::restart::public::{
-    LedgerVerification, ObservedRecipes, RecipeLedgers, RecipeSource, RecipeThreadLedger,
-    RecipeThreadState, Recipes,
+    LedgerVerification, ObservedRecipes, RecipeLedgerKeys, RecipeLedgers, RecipeSource,
+    RecipeThreadLedger, RecipeThreadState, Recipes, ledger_keys,
 };
 use crate::restart::{PreparationCause, PreparationCauseReason};
 use runtime::{
@@ -245,7 +245,7 @@ impl RecipeSource for HostRecipeSource {
             }
             let changed = crate::restart::public::ledger_changed;
             let observed = self.writer.observe_thread_ledger();
-            let actual = self.read_ledgers(expected.clone()).await?;
+            let actual = self.read_ledgers(ledger_keys(&expected)).await?;
             if actual != expected {
                 return Ok(LedgerVerification::Changed(actual));
             }
@@ -256,10 +256,10 @@ impl RecipeSource for HostRecipeSource {
         })
     }
 
-    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
         Box::pin(async move {
-            if expected.is_empty() {
-                return Ok(expected);
+            if keys.is_empty() {
+                return Ok(RecipeLedgers::new());
             }
             let storage = self.storage.clone();
             let archive = self.archive.clone();
@@ -267,16 +267,15 @@ impl RecipeSource for HostRecipeSource {
                 .read(move || {
                     let db = open_database(&storage)?;
                     let archives = observe_archives(&db, archive.as_ref())?;
-                    expected
-                        .into_iter()
-                        .map(|(thread, expected)| {
+                    keys.into_iter()
+                        .map(|(thread, inspected_root)| {
                             let lane = db.lane_by_thread(&thread).map_err(|_| unavailable())?;
                             let ledger = read_ledger(
                                 &db,
                                 &thread,
                                 lane.as_ref(),
                                 &archives,
-                                expected.inspected_root,
+                                inspected_root,
                             )?;
                             Ok((thread, ledger))
                         })

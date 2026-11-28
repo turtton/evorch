@@ -62,7 +62,7 @@ pub struct CommitAdmission {
 
 enum CommitRegistration {
     Registered(AdminContinuation),
-    ObserveAgain,
+    ObserveAgain(AdminIo<'static, ()>),
 }
 
 impl CommitAdmission {
@@ -87,8 +87,10 @@ impl CommitAdmission {
 
     /// Signal that nothing committed and only ordinary runtime progress
     /// invalidated the final proof. The same audited request can try again.
-    pub fn reobserve(self, failure: AdminFailure) -> AdminFailure {
-        let _ = self.reply.send(CommitRegistration::ObserveAgain);
+    /// `diagnose` is read-only and runs only if no count-based retry remains,
+    /// with whatever time is left in the original observation budget.
+    pub fn reobserve(self, failure: AdminFailure, diagnose: AdminIo<'static, ()>) -> AdminFailure {
+        let _ = self.reply.send(CommitRegistration::ObserveAgain(diagnose));
         failure
     }
 }
@@ -573,20 +575,30 @@ impl AdminService {
                     Ok(CommitRegistration::Registered(continuation)) => {
                         break 'commit Ok(continuation);
                     }
-                    Ok(CommitRegistration::ObserveAgain)
+                    Ok(CommitRegistration::ObserveAgain(_))
                         if action == AdminAction::Request
                             && attempt < MAX_COMMIT_OBSERVATIONS
                             && tokio::time::Instant::now() < deadline =>
                     {
                         continue;
                     }
-                    _ => {
-                        break 'commit Err(match committed {
-                            Err(error) => (error, AuditOutcome::AbortedBeforeEffect),
-                            Ok(_) => (unknown(), AuditOutcome::Unknown),
-                        });
+                    Ok(CommitRegistration::ObserveAgain(diagnose))
+                        if action == AdminAction::Request
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, diagnose).await {
+                            break 'commit Err((
+                                self.refusal(&request.context, action, error),
+                                AuditOutcome::AbortedBeforeEffect,
+                            ));
+                        }
                     }
+                    _ => {}
                 }
+                break 'commit Err(match committed {
+                    Err(error) => (error, AuditOutcome::AbortedBeforeEffect),
+                    Ok(_) => (unknown(), AuditOutcome::Unknown),
+                });
             }
             unreachable!("final observation must return a commit decision")
         };

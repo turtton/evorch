@@ -72,9 +72,37 @@ impl RestartCoordinator {
         // capture or transaction exists yet). It is bounded in count and by the
         // request's own deadline; past either the request is cancelled.
         self.preparation_stage(id, PreparationStage::RecipeObservation);
-        for _ in 0..OBSERVATION_ATTEMPTS {
+        for n in 0..OBSERVATION_ATTEMPTS {
             match self.observe_and_begin(id, deadline).await? {
-                Observed::Again => tokio::time::sleep(OBSERVATION_PAUSE).await,
+                Observed::Again => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let source = self.0.state.lock().unwrap().recipe_source.clone();
+                        if let Some(source) = source {
+                            match public::read_ledger_refusal(
+                                &self.0.runtime,
+                                &*source.source,
+                                Some(&source.ledgers),
+                            )
+                            .await
+                            {
+                                Ok(Some(refusal)) => {
+                                    return Ok(Observed::Cancel(
+                                        PreparationFailure::BindingChanged,
+                                        refusal.cause.map(FailureCause::Recipe),
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    return Ok(Observed::Cancel(PreparationFailure::Storage, None));
+                                }
+                            }
+                        }
+                    }
+                    if n + 1 < OBSERVATION_ATTEMPTS {
+                        tokio::time::sleep(OBSERVATION_PAUSE).await;
+                    }
+                }
                 result => return Ok(result),
             }
         }
@@ -138,7 +166,7 @@ impl RestartCoordinator {
                         _ => PreparationFailure::RecipeUnavailable,
                     };
                     if reason == PreparationFailure::BindingChanged && cause.is_none() {
-                        cause = self.observe_ledger_cause(expected).await?;
+                        cause = self.observe_ledger_cause(expected).await;
                     }
                     return Ok(Observed::Cancel(reason, cause.map(FailureCause::Recipe)));
                 }
@@ -146,8 +174,13 @@ impl RestartCoordinator {
             if expected.ledgers != observed.ledgers {
                 return Ok(Observed::Cancel(
                     PreparationFailure::BindingChanged,
-                    self.ledger_difference(expected, &observed.ledgers)
-                        .map(FailureCause::Recipe),
+                    public::ledger_refusal(
+                        &self.0.runtime,
+                        Some(&expected.ledgers),
+                        &observed.ledgers,
+                    )
+                    .and_then(|refusal| refusal.cause)
+                    .map(FailureCause::Recipe),
                 ));
             }
             if !expected.bindings.same_revision(&observed.bindings) {
@@ -214,7 +247,8 @@ impl RestartCoordinator {
                 Ok(public::LedgerVerification::Changed(actual)) => {
                     return Ok(Observed::Cancel(
                         PreparationFailure::BindingChanged,
-                        self.ledger_difference(source, &actual)
+                        public::ledger_refusal(&self.0.runtime, Some(&source.ledgers), &actual)
+                            .and_then(|refusal| refusal.cause)
                             .map(FailureCause::Recipe),
                     ));
                 }
@@ -225,7 +259,7 @@ impl RestartCoordinator {
                     return Ok(Observed::Cancel(
                         PreparationFailure::BindingChanged,
                         self.observe_ledger_cause(source)
-                            .await?
+                            .await
                             .map(FailureCause::Recipe),
                     ));
                 }
@@ -288,42 +322,14 @@ impl RestartCoordinator {
     async fn observe_ledger_cause(
         &self,
         expected: &public::RecipeSourceProof,
-    ) -> Result<Option<PreparationCause>, RuntimeError> {
+    ) -> Option<PreparationCause> {
         // The original conflict remains authoritative even if this diagnostic
         // reread cannot recover its subject.
-        let actual = expected.source.read_ledgers(expected.ledgers.clone()).await;
-        Ok(actual
+        public::read_ledger_refusal(&self.0.runtime, &*expected.source, Some(&expected.ledgers))
+            .await
             .ok()
-            .and_then(|v| self.ledger_difference(expected, &v)))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn ledger_difference(
-        &self,
-        expected: &public::RecipeSourceProof,
-        actual: &public::RecipeLedgers,
-    ) -> Option<PreparationCause> {
-        let members = self
-            .0
-            .runtime
-            .restart_recipe_diagnostic_members()
-            .unwrap_or_default();
-        if let Some(cause) =
-            public::archived_child_for_ledger_change(&expected.ledgers, actual, &members)
-        {
-            return Some(cause);
-        }
-        let (thread, root) = public::first_changed_ledger(&expected.ledgers, actual)?;
-        let root = root.or_else(|| {
-            members.iter().find_map(|m| {
-                (m.parent.is_none() && m.thread.as_deref() == Some(thread)).then_some(m.run)
-            })
-        })?;
-        Some(PreparationCause::new(
-            root,
-            Some(thread),
-            Some(PreparationCauseReason::ThreadLedgerChanged),
-        ))
+            .flatten()
+            .and_then(|refusal| refusal.cause)
     }
 
     pub(super) async fn drive_preparing(&self, id: RestartId) {
