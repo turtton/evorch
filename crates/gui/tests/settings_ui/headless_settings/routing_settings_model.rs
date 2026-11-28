@@ -300,12 +300,18 @@ fn a_prefill_keeps_an_existing_route_and_refuses_a_blank_name() {
     config
         .routing
         .routes
-        .insert("existing".into(), existing.clone());
+        .insert("worker".into(), existing.clone());
     let mut model = RoutingSettingsModel::seed_from_config(&config);
-    model.add_prefill_route("existing", &config.agents);
+    let implicit_users = model.implicit_route_users.clone();
+    assert_eq!(implicit_users["worker"], ["worker"]);
+    model.add_prefill_route("worker", &config.agents);
+    assert_eq!(
+        model.implicit_route_users, implicit_users,
+        "a prefill keeps the users a route has by its role name"
+    );
     assert_eq!(model.routes, config.routing.routes);
-    assert_eq!(model.routes["existing"], existing);
-    assert!(model.expanded.contains("existing"));
+    assert_eq!(model.routes["worker"], existing);
+    assert!(model.expanded.contains("worker"));
     assert_eq!(model.pending_new_route, None);
     assert!(model.validation_error.is_none());
 

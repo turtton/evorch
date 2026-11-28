@@ -1082,6 +1082,33 @@ mod tests {
         assert!(prose.right() <= 8.0 + 200.0, "{prose:?}");
     }
 
+    // Given: a call whose input and result are plain text, opened
+    // Then: both are drawn as code, in the monospace font, not as prose
+    #[test]
+    fn an_opened_cards_input_and_output_are_drawn_as_code() {
+        use egui_kittest::kittest::Queryable;
+        let call = tool_row(
+            "r",
+            0,
+            serde_json::json!({"input": inline("const x = 1;")}),
+            inline("the result"),
+        );
+        let mut harness = harness(history(vec![call]));
+        harness.run_steps(3);
+        harness.get_by_label_contains("run_js").click();
+        harness.run_steps(3);
+        for text in ["const x = 1;", "the result"] {
+            let monospace = harness.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(shape)
+                if shape.galley.text().contains(text)
+                    && shape.galley.job.sections.iter().all(|section| {
+                        section.format.font_id.family == egui::FontFamily::Monospace
+                    }))
+            });
+            assert!(monospace, "{text} is drawn in monospace");
+        }
+    }
+
     // Given: thr's first messages, scrolled to the first, and an older page of opened tool calls
     // When: the page arrives, and the bodies of its calls arrive in a later frame
     // Then: the message stays where it was on screen after each
