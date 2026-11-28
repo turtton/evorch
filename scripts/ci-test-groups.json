@@ -1,7 +1,7 @@
 {
   "groups": {
     "runtime": {
-      "shards": 8,
+      "shards": 7,
       "packages": [
         "runtime",
         "evorch",
