@@ -62,3 +62,52 @@ pub fn child_path(path: NodePath, first: bool) -> NodePath {
     let offset = if first { 1 } else { 2 };
     NodePath::new(path.surface, NodeIndex(path.node.0 * 2 + offset))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_SIDEBAR_FRACTION, enforce_min_fraction_left_of};
+    use egui_dock::{DockState, Node, NodeIndex, NodePath, SurfaceIndex};
+
+    fn root_fraction(dock: &DockState<&'static str>) -> f32 {
+        let root = NodePath::new(SurfaceIndex::main(), NodeIndex::root());
+        match dock.node(root) {
+            Ok(Node::Horizontal(split)) | Ok(Node::Vertical(split)) => split.fraction,
+            other => panic!("expected a split root, got {other:?}"),
+        }
+    }
+
+    fn sidebar_left_at(fraction: f32) -> DockState<&'static str> {
+        let mut dock = DockState::new(vec!["conversation"]);
+        dock.main_surface_mut()
+            .split_left(NodeIndex::root(), fraction, vec!["sidebar"]);
+        dock
+    }
+
+    // Given: a horizontal split with the sidebar on its left, narrower than the minimum
+    // When: the minimum is enforced
+    // Then: the split is raised to the minimum, and nothing else changes
+    #[test]
+    fn a_narrow_sidebar_split_is_raised_to_the_minimum() {
+        let mut dock = sidebar_left_at(0.1);
+        enforce_min_fraction_left_of(&mut dock, |tab| *tab == "sidebar");
+        assert_eq!(root_fraction(&dock), MIN_SIDEBAR_FRACTION);
+    }
+
+    // Given: a sidebar already wider than the minimum
+    // Then: its fraction is kept
+    #[test]
+    fn a_sidebar_wider_than_the_minimum_keeps_its_fraction() {
+        let mut dock = sidebar_left_at(0.45);
+        enforce_min_fraction_left_of(&mut dock, |tab| *tab == "sidebar");
+        assert_eq!(root_fraction(&dock), 0.45);
+    }
+
+    // Given: a narrow split whose left side holds no sidebar tab
+    // Then: it is left alone
+    #[test]
+    fn a_split_without_a_sidebar_is_left_alone() {
+        let mut dock = sidebar_left_at(0.1);
+        enforce_min_fraction_left_of(&mut dock, |tab| *tab == "no-such-tab");
+        assert_eq!(root_fraction(&dock), 0.1);
+    }
+}

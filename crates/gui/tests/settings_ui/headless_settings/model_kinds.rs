@@ -121,3 +121,22 @@ fn changing_to_a_chat_only_profile_never_inserts_an_incompatible_default() {
         assert_eq!(model.routes["image"][count - 1], original);
     }
 }
+
+// Given: the image generator names a route that does not exist yet
+// When: role settings open routing settings to create it
+// Then: its first candidate is an image model of a profile that can generate images
+#[test]
+fn a_route_created_for_the_image_generator_starts_on_an_image_model() {
+    let mut config = config();
+    config.agents.roles.image_generator.models = vec![config::ChainEntryConfig::route("new-image")];
+    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    model.add_prefill_route("new-image", &config.agents);
+    assert_eq!(
+        model.routes["new-image"],
+        [config::RouteCandidateConfig {
+            profile: "openai".into(),
+            model: Some("gpt-image-1".into()),
+            auto: false,
+        }]
+    );
+}

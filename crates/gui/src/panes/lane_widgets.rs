@@ -737,4 +737,50 @@ mod tests {
         assert!(confirm.accesskit_node().is_disabled());
         harness.get_by_label(MEANING);
     }
+
+    // Given: the report statuses, the management policies and the lane attention tags
+    // Then: a ready report is only a claim, the routing line never promises a notification the
+    // window cannot deliver, each policy reads differently, and each tag has its own words
+    #[test]
+    fn a_ready_report_is_unverified_and_the_routing_words_promise_no_more_than_they_do() {
+        assert_eq!(status_label(LaneReportStatus::Ready), "ready (unverified)");
+        let statuses = [
+            LaneReportStatus::Working,
+            LaneReportStatus::Waiting,
+            LaneReportStatus::Blocked,
+            LaneReportStatus::Failed,
+        ];
+        assert!(
+            statuses
+                .iter()
+                .all(|status| !status_label(*status).contains("ready"))
+        );
+
+        let policies = [
+            LaneManagementPolicy::Attached,
+            LaneManagementPolicy::Summary,
+            LaneManagementPolicy::Detached,
+        ];
+        let without_delivery: Vec<_> = policies
+            .iter()
+            .map(|policy| routing_notice(*policy, false))
+            .collect();
+        assert!(
+            without_delivery
+                .iter()
+                .all(|line| *line == without_delivery[0])
+        );
+        assert!(without_delivery[0].contains("neither notified nor woken"));
+        let with_delivery: Vec<_> = policies
+            .iter()
+            .map(|policy| routing_notice(*policy, true))
+            .collect();
+        assert_ne!(with_delivery[0], with_delivery[1]);
+        assert_ne!(with_delivery[1], with_delivery[2]);
+        assert!(with_delivery[2].contains("never woken"));
+
+        assert_eq!(open_questions_line(0), None);
+        assert!(open_questions_line(1).unwrap().starts_with("1 question "));
+        assert!(open_questions_line(3).unwrap().starts_with("3 questions "));
+    }
 }

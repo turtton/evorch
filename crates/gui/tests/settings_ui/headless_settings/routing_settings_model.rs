@@ -155,3 +155,88 @@ fn seed_tracks_implicit_users_only_for_role_name_fallbacks() {
     assert!(explicit.implicit_route_users["worker"].is_empty());
     assert_eq!(explicit.route_users["worker"], ["worker"]);
 }
+
+fn candidate(profile: &str) -> RouteCandidateConfig {
+    RouteCandidateConfig {
+        profile: profile.into(),
+        model: None,
+        auto: false,
+    }
+}
+
+// Given: route drafts with a blank name, no candidate, an unknown profile or an empty one
+// When: a draft is validated for saving
+// Then: each is refused, a valid one is saved as it stands, and an invalid draft elsewhere does
+// not stop another route
+#[test]
+fn a_route_draft_is_refused_when_it_cannot_be_saved() {
+    let saved = fixture().routing.routes;
+    for (name, candidates) in [
+        (" ", vec![candidate("local")]),
+        ("worker", vec![]),
+        ("worker", vec![candidate("unknown")]),
+        ("worker", vec![RouteCandidateConfig::default()]),
+    ] {
+        let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+        model.routes = [(name.into(), candidates)].into();
+        assert!(model.validated_route(name, &saved).is_err(), "{name:?}");
+    }
+
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    assert_eq!(
+        model.validated_route("worker", &saved).expect("valid"),
+        ("worker".to_owned(), saved["worker"].clone())
+    );
+    model.routes.get_mut("other").unwrap().clear();
+    assert!(model.validated_route("other", &saved).is_err());
+    assert!(model.validated_route("worker", &saved).is_ok());
+}
+
+// Given: a saved route whose candidates are reordered and whose model override is blank
+// When: it is validated for saving
+// Then: the order is kept, the blank override becomes none and a typed model stays
+#[test]
+fn reordered_candidates_and_a_blank_override_are_saved_as_typed() {
+    let saved = fixture().routing.routes;
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let candidates = model.routes.get_mut("worker").expect("worker");
+    candidates.swap(0, 1);
+    candidates[0].model = Some("  ".into());
+    let (_, candidates) = model.validated_route("worker", &saved).expect("valid");
+    assert_eq!(candidates[0].model, None);
+    assert_eq!(candidates[1].model.as_deref(), Some("custom"));
+}
+
+// Given: a rename typed for a route, to a new name and to the name of another route
+// When: the draft is validated
+// Then: the new name keeps the candidates in their order, the old name is not used, and a name
+// another route holds, saved or drafted, is refused; renaming twice keeps only the latest
+#[test]
+fn a_renamed_route_keeps_its_candidates_and_cannot_take_another_routes_name() {
+    let saved = fixture().routing.routes;
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    model.rename_route("worker", "first").expect("first");
+    model.rename_route("worker", "latest").expect("latest");
+    assert_eq!(model.routes, saved, "a rename is a draft until it is saved");
+    let (name, candidates) = model.validated_route("worker", &saved).expect("valid");
+    assert_eq!((name.as_str(), &candidates), ("latest", &saved["worker"]));
+    assert_eq!(model.shown_name("worker"), "latest");
+
+    assert!(model.rename_route("worker", " ").is_err());
+    assert!(model.rename_route("worker", "other").is_err());
+    assert_eq!(model.shown_name("worker"), "latest");
+    assert!(model.validated_route("worker", &saved).is_ok());
+}
+
+// Given: a model that is seeded from a file with two routes and one profile
+// When: nothing is edited
+// Then: every route and its candidate order are held as read and nothing is marked as edited
+#[test]
+fn seeding_keeps_every_route_and_candidate_unedited() {
+    let config = fixture();
+    let model = RoutingSettingsModel::seed_from_config(&config);
+    assert_eq!(model.routes, config.routing.routes);
+    assert_eq!(model.profile_names, ["local"]);
+    assert!(model.dirty_routes().is_empty());
+    assert!(!model.route_is_dirty("worker"));
+}

@@ -1383,3 +1383,121 @@ fn the_bar_asks_for_refresh_and_unlink_when_they_are_pressed() {
         assert_eq!(asked, [expected], "{control}");
     }
 }
+
+fn with_checks(checks: Vec<CheckView>, complete: bool) -> ThreadPullRequest {
+    changed_snapshot(|snapshot| {
+        let facts = snapshot.facts.as_mut().unwrap();
+        facts.checks = checks;
+        facts.checks_complete = complete;
+    })
+}
+
+// Given: pull requests whose checks pass, fail, run, were cancelled, are partial or are absent
+// When: the glyph and the CI words are read
+// Then: each state has its own glyph and words; success is claimed only for a complete list of
+// passed checks, and an unlinked thread has neither glyph nor badge
+#[test]
+fn glyphs_and_ci_words_follow_the_checks_and_never_claim_success_without_them() {
+    let cases = [
+        (view(true), Some(PrGlyph::Passing), "CI passing 1/1"),
+        (
+            failing(view(true)),
+            Some(PrGlyph::Failing),
+            "CI failing 1/2",
+        ),
+        (
+            with_checks(vec![pending_check("build")], true),
+            Some(PrGlyph::Pending),
+            "CI running 0/1 done",
+        ),
+        (
+            with_checks(vec![check("a", "cancelled")], true),
+            Some(PrGlyph::Unknown),
+            "",
+        ),
+        (
+            with_checks(vec![check("a", "success")], false),
+            Some(PrGlyph::Unknown),
+            "",
+        ),
+        (
+            with_checks(vec![], true),
+            Some(PrGlyph::Unknown),
+            "No checks",
+        ),
+        (
+            changed_snapshot(|snapshot| snapshot.facts = None),
+            Some(PrGlyph::Unknown),
+            "Waiting for the first fetch",
+        ),
+    ];
+    for (shown, glyph, words) in cases {
+        assert_eq!(view::glyph(&shown), glyph, "{}", view::ci(&shown));
+        if !words.is_empty() {
+            assert_eq!(view::ci(&shown), words);
+        }
+    }
+    for neutral in ["neutral", "skipped"] {
+        let shown = with_checks(vec![check("a", neutral), check("b", "success")], true);
+        assert_eq!(view::glyph(&shown), Some(PrGlyph::Passing), "{neutral}");
+    }
+    for failed in ["timed_out", "startup_failure"] {
+        let shown = with_checks(vec![check("a", failed), pending_check("b")], false);
+        assert_eq!(view::glyph(&shown), Some(PrGlyph::Failing), "{failed}");
+    }
+
+    let unlinked = view(false);
+    assert_eq!(view::glyph(&unlinked), None);
+    assert_eq!(view::badge(&unlinked), None);
+    assert_eq!(view::badge(&view(true)).map(|badge| badge.number), Some(7));
+}
+
+// Given: an open pull request, a local checkout at the same commit, at another commit and
+// none, and a merged one without a checkout
+// When: the bar is built
+// Then: only a disagreement is warned about, in its own words; a merged branch may move on
+#[test]
+fn a_local_checkout_that_disagrees_is_warned_about() {
+    let mismatches = |shown: &ThreadPullRequest| {
+        view::bar_view(
+            shown,
+            view::BarShape {
+                expanded: true,
+                collapsible: true,
+                actions_enabled: true,
+                now_ns: now_ns(),
+            },
+        )
+        .unwrap()
+        .mismatches
+    };
+    let mut shown = view(true);
+    assert!(mismatches(&shown).is_empty());
+    shown.local_head = Some("bbbbbbbbbbbb".into());
+    assert_eq!(
+        mismatches(&shown),
+        [widgets::Mismatch::LocalHeadDiffers {
+            local: "bbbbbbbbbbbb".into(),
+            remote: HEAD.into()
+        }]
+    );
+    shown.local_head = None;
+    assert_eq!(
+        mismatches(&shown),
+        [widgets::Mismatch::NoLocalCheckout {
+            branch: "feat/x".into()
+        }]
+    );
+    assert!(has_label_containing(
+        &drawn_bar(shown.clone(), true),
+        "No local checkout on branch feat/x"
+    ));
+    let mut merged = changed_snapshot(|snapshot| {
+        snapshot.facts.as_mut().unwrap().state = PullRequestState::Merged;
+    });
+    merged.local_head = None;
+    assert!(
+        mismatches(&merged).is_empty(),
+        "a merged branch may move on"
+    );
+}
