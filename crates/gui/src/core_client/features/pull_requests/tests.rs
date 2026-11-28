@@ -1120,6 +1120,18 @@ fn has_label_containing(harness: &Harness<'static>, text: &str) -> bool {
     harness.query_all_by_label_contains(text).next().is_some()
 }
 
+/// Whether any node's label or value contains `word`, ignoring case.
+fn shows_word(harness: &Harness<'static>, word: &str) -> bool {
+    let word = word.to_lowercase();
+    harness.root().children_recursive().any(|node| {
+        let node = node.accesskit_node();
+        [node.label(), node.value()]
+            .into_iter()
+            .flatten()
+            .any(|text| text.to_lowercase().contains(&word))
+    })
+}
+
 // Given: a thread whose auto fix is on here and whose head fails CI
 // When: the bar is drawn, collapsed and expanded
 // Then: while the core's cooldown runs the bar says the remaining sends and minutes; once the
@@ -1579,7 +1591,7 @@ fn a_long_title_leaves_the_controls_in_reach_and_the_bar_never_shows_notice_word
         );
     }
     for word in NOTICE_WORDS {
-        assert!(!has_label_containing(&harness, word), "{word}");
+        assert!(!shows_word(&harness, word), "{word}");
     }
 }
 
@@ -1597,8 +1609,14 @@ fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wor
         .collect();
     buttons.sort();
     assert_eq!(buttons, ["Collapse pull request", "Refresh", "Unlink"]);
+    assert_eq!(
+        harness.query_all_by_role(Role::CheckBox).count(),
+        0,
+        "no Auto fix switch before the core has answered"
+    );
+    assert!(!shows_word(&harness, "Auto fix"));
     for word in NOTICE_WORDS {
-        assert!(!has_label_containing(&harness, word), "{word}");
+        assert!(!shows_word(&harness, word), "{word}");
     }
     assert!(!has_label(&harness, "Send to agent"));
 }

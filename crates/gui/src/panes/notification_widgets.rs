@@ -30,18 +30,23 @@ pub struct NotificationRowView<'a> {
     pub clickable: bool,
 }
 
-pub struct NotificationRowClicks {
+pub struct NotificationRowClicks<R> {
     pub summary: bool,
     pub rect: egui::Rect,
+    #[expect(
+        dead_code,
+        reason = "the result of the `trailing` closure is part of this widget's contract; the core client's rows add nothing after the summary, so no caller reads it yet"
+    )]
+    pub trailing: R,
 }
 
 /// One notification: the badge, "Unread" or "Read", the summary, then whatever
 /// `trailing` adds on the same wrapped line.
-pub fn notification_row(
+pub fn notification_row<R>(
     ui: &mut Ui,
     view: NotificationRowView<'_>,
-    trailing: impl FnOnce(&mut Ui),
-) -> NotificationRowClicks {
+    trailing: impl FnOnce(&mut Ui) -> R,
+) -> NotificationRowClicks<R> {
     let inner = ui.horizontal_wrapped(|ui| {
         status_pill(ui, view.label, view.accent, view.unread);
         ui.label(muted(if view.unread { "Unread" } else { "Read" }));
@@ -58,12 +63,13 @@ pub fn notification_row(
             ui.label(summary);
             false
         };
-        trailing(ui);
-        clicked
+        (clicked, trailing(ui))
     });
+    let (summary, trailing) = inner.inner;
     NotificationRowClicks {
-        summary: inner.inner,
+        summary,
         rect: inner.response.rect,
+        trailing,
     }
 }
 

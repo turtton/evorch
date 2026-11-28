@@ -651,10 +651,11 @@ fn a_thread_row_pins_its_own_family_and_offers_no_fork_pause_or_resume() {
 
 // Given: the Projects tab (a question on thr-1, approvals on thr-1 and its child thr-4), and
 //        the same tab when nothing waits for the person
-// Then: the question is named on thr-1's row once and the child's approval on its own row once,
-//       and without any question or approval no row carries an attention label
+// Then: the question's label and the approval's label are each drawn once (not once per row of
+//       the family), and without any question or approval no attention label is drawn at all.
+//       Which row carries each label is not asserted here.
 #[test]
-fn an_attention_label_is_drawn_once_on_the_row_that_owns_it_and_never_without_attention() {
+fn an_attention_label_is_counted_once_per_waiting_item_and_absent_without_attention() {
     let attention = |screen: &Screen, text: &str| {
         screen
             .harness
