@@ -1098,3 +1098,118 @@ fn a_failed_fetch_is_a_visible_status() {
     assert_eq!(view::ci(&shown), "CI unknown");
     drawn_bar(shown, false).get_by_label("Fetch failed (unauthenticated)");
 }
+
+fn pending_check(name: &str) -> CheckView {
+    CheckView {
+        name: name.into(),
+        kind: "check_run".into(),
+        status: "in_progress".into(),
+        conclusion: None,
+    }
+}
+
+fn unix_millis_in(offset_ms: i64) -> UnixMillis {
+    UnixMillis(u64::try_from(now_ns() / 1_000_000 + offset_ms).unwrap())
+}
+
+fn has_label(harness: &Harness<'static>, text: &str) -> bool {
+    harness.query_all_by_label(text).next().is_some()
+}
+
+fn has_label_containing(harness: &Harness<'static>, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).next().is_some()
+}
+
+// Given: a thread whose auto fix is on here and whose head fails CI
+// When: the bar is drawn, collapsed and expanded
+// Then: while the core's cooldown runs the bar says the remaining sends and minutes; once the
+// cooldown has passed neither is claimed as waiting
+#[test]
+fn the_bar_says_the_remaining_sends_and_the_cooldown() {
+    const MINUTE_MS: i64 = 60_000;
+    let mut cooling = failing(view(true));
+    cooling.auto_fix.as_mut().unwrap().cooldown_until = Some(unix_millis_in(7 * MINUTE_MS));
+    let mut elapsed = failing(view(true));
+    elapsed.auto_fix.as_mut().unwrap().cooldown_until = Some(unix_millis_in(-MINUTE_MS));
+    for expanded in [false, true] {
+        let shown = drawn_bar(cooling.clone(), expanded);
+        shown.get_by_label("2 left");
+        shown.get_by_label("cooldown 7m");
+        let over = drawn_bar(elapsed.clone(), expanded);
+        over.get_by_label("2 left");
+        assert!(!has_label_containing(&over, "cooldown"));
+    }
+}
+
+// Given: a failing head, with auto fix on here, that the bar does not send yet
+// When: the checks have not all finished / the head is not confirmed as the agent's push
+// Then: the bar says which of the two it waits for, keeps showing the CI failure, and says
+// neither of them for a finished check list on the agent's own head
+#[test]
+fn the_bar_says_why_auto_fix_does_not_send_yet() {
+    let mut unfinished = view(true);
+    unfinished
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .facts
+        .as_mut()
+        .unwrap()
+        .checks = vec![check("lint", "failure"), pending_check("build")];
+    let mut external = failing(view(true));
+    external.head_attribution = HeadAttribution::Unknown;
+    let own = failing(view(true));
+
+    for expanded in [false, true] {
+        let waiting = drawn_bar(unfinished.clone(), expanded);
+        waiting.get_by_label("Waiting for checks");
+        assert!(!has_label(&waiting, "External commit"));
+        assert!(
+            has_label_containing(&waiting, "CI failing"),
+            "the failure stays shown while auto fix waits"
+        );
+
+        let foreign = drawn_bar(external.clone(), expanded);
+        foreign.get_by_label("External commit");
+        assert!(!has_label(&foreign, "Waiting for checks"));
+
+        let ready = drawn_bar(own.clone(), expanded);
+        assert!(!has_label(&ready, "Waiting for checks"));
+        assert!(!has_label(&ready, "External commit"));
+    }
+}
+
+// Given: facts last fetched an hour ago whose newest fetch also failed
+// When: the bar is drawn collapsed and expanded
+// Then: both statuses are shown, neither hiding the other, with when the facts were fetched;
+// stale facts of a working fetch say only that they are stale, and fresh facts say neither
+#[test]
+fn staleness_and_a_failed_fetch_are_shown_together_collapsed_and_expanded() {
+    let old = unix_millis_in(-3_600 * 1_000);
+    let stale_and_failed = changed_snapshot(|snapshot| {
+        snapshot.fetched_at = Some(old);
+        snapshot.last_failure = fetch_failure();
+        snapshot.consecutive_failures = 1;
+    });
+    let stale_only = changed_snapshot(|snapshot| snapshot.fetched_at = Some(old));
+    for expanded in [false, true] {
+        let both = drawn_bar(stale_and_failed.clone(), expanded);
+        assert!(has_label(&both, "Stale"), "expanded {expanded}");
+        assert!(
+            has_label(&both, "Fetch failed (network)"),
+            "expanded {expanded}"
+        );
+        assert!(
+            has_label_containing(&both, "last fetched"),
+            "expanded {expanded}"
+        );
+
+        let stale = drawn_bar(stale_only.clone(), expanded);
+        assert!(has_label(&stale, "Stale"), "expanded {expanded}");
+        assert!(!has_label_containing(&stale, "Fetch failed"));
+
+        let fresh = drawn_bar(view(true), expanded);
+        assert!(!has_label(&fresh, "Stale"));
+        assert!(!has_label_containing(&fresh, "Fetch failed"));
+    }
+}

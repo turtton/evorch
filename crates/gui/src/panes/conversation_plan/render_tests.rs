@@ -110,7 +110,7 @@ mod panel {
     fn history_page(revision: u64, change_at_top: Option<PlanChange>) -> PlanHistoryPage {
         let top = revision;
         PlanHistoryPage {
-            plan_id: Some("plan-1".into()),
+            plan_id: (revision > 0).then(|| "plan-1".into()),
             revision: Revision(revision),
             entries: (top.saturating_sub(9).max(1)..=top)
                 .map(|at| PlanHistoryEntry {
@@ -135,6 +135,16 @@ mod panel {
     /// The plan of thread `t1` as the core would have answered every read (history oldest first,
     /// as the protocol sends it).
     fn plan(revision: u64, tasks: &[&str], newest_change: Option<PlanChange>) -> PlanState {
+        let nodes = u32::try_from(tasks.len()).unwrap();
+        plan_with_progress(revision, tasks, newest_change, progress(nodes))
+    }
+
+    fn plan_with_progress(
+        revision: u64,
+        tasks: &[&str],
+        newest_change: Option<PlanChange>,
+        progress: PlanProgress,
+    ) -> PlanState {
         let thread = ThreadId::new("t1").expect("thread id");
         let mut state = PlanState::default();
         state.set_thread(Some(thread.clone()));
@@ -147,14 +157,14 @@ mod panel {
                         thread: thread.clone(),
                         plan_id: (revision > 0).then(|| "plan-1".into()),
                         revision: Revision(revision),
-                        progress: progress(u32::try_from(tasks.len()).unwrap()),
+                        progress,
                         updated_at_unix_ms: None,
                     })),
                     ReadKind::Tree => {
                         ExecutionReply::ConversationPlanTree(Box::new(PlanTreePage {
                             plan_id: (revision > 0).then(|| "plan-1".into()),
                             revision: Revision(revision),
-                            progress: progress(u32::try_from(tasks.len()).unwrap()),
+                            progress,
                             nodes: tasks.iter().map(|id| node(id)).collect(),
                             next_cursor: None,
                         }))
@@ -277,6 +287,51 @@ mod panel {
                 .next()
                 .is_none()
         );
+    }
+
+    // Given: a plan whose weight is split unevenly over all five states
+    // When: the panel is drawn
+    // Then: the legend names each state with its own share of the weight, so a share is never
+    // read against another state's name
+    #[test]
+    fn the_legend_gives_each_states_share_of_the_servers_weight() {
+        let weighted_ppm = PlanStatusValues {
+            pending: 100_000,
+            in_progress: 200_000,
+            completed: 400_000,
+            blocked: 250_000,
+            interrupted: 50_000,
+        };
+        let progress = PlanProgress {
+            node_count: 5,
+            leaf_count: 5,
+            leaf_counts: PlanStatusValues {
+                pending: 1,
+                in_progress: 1,
+                completed: 1,
+                blocked: 1,
+                interrupted: 1,
+            },
+            weighted_ppm,
+        };
+        let harness = panel(plan_with_progress(
+            3,
+            &["a", "b", "c", "d", "e"],
+            None,
+            progress,
+        ));
+        for expected in [
+            "Pending weight: 10%",
+            "In progress weight: 20%",
+            "Completed weight: 40%",
+            "Blocked weight: 25%",
+            "Interrupted weight: 5%",
+        ] {
+            assert!(
+                harness.query_all_by_label(expected).next().is_some(),
+                "{expected}"
+            );
+        }
     }
 
     // Given: a plan with tasks and more than one page of history
