@@ -35,8 +35,13 @@ pub struct NotificationRowClicks {
     pub rect: egui::Rect,
 }
 
-/// One notification: the badge, "Unread" or "Read", then the summary on one wrapped line.
-pub fn notification_row(ui: &mut Ui, view: NotificationRowView<'_>) -> NotificationRowClicks {
+/// One notification: the badge, "Unread" or "Read", the summary, then whatever
+/// `trailing` adds on the same wrapped line.
+pub fn notification_row(
+    ui: &mut Ui,
+    view: NotificationRowView<'_>,
+    trailing: impl FnOnce(&mut Ui),
+) -> NotificationRowClicks {
     let inner = ui.horizontal_wrapped(|ui| {
         status_pill(ui, view.label, view.accent, view.unread);
         ui.label(muted(if view.unread { "Unread" } else { "Read" }));
@@ -46,13 +51,15 @@ pub fn notification_row(ui: &mut Ui, view: NotificationRowView<'_>) -> Notificat
         } else {
             summary.color(palette().TEXT_MUTED)
         };
-        if view.clickable {
+        let clicked = if view.clickable {
             ui.add(egui::Button::new(summary).frame(false).wrap())
                 .clicked()
         } else {
             ui.label(summary);
             false
-        }
+        };
+        trailing(ui);
+        clicked
     });
     NotificationRowClicks {
         summary: inner.inner,
@@ -80,6 +87,7 @@ mod tests {
                         summary: "Approval requested: shell",
                         clickable,
                     },
+                    |_| (),
                 );
                 if clicks.summary {
                     *clicked = Some(true);
