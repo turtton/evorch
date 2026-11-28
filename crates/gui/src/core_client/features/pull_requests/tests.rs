@@ -1213,3 +1213,173 @@ fn staleness_and_a_failed_fetch_are_shown_together_collapsed_and_expanded() {
         assert!(!has_label_containing(&fresh, "Fetch failed"));
     }
 }
+
+fn titled(title: Option<&str>) -> ThreadPullRequest {
+    changed_snapshot(|snapshot| snapshot.title = title.map(str::to_owned))
+}
+
+fn a_failing_titled_bar(title: &str) -> ThreadPullRequest {
+    let mut shown = failing(view(true));
+    shown.snapshot.as_mut().unwrap().title = Some(title.into());
+    shown
+}
+
+// Given: a failing pull request with a title, and a local checkout at another commit
+// When: the bar is drawn collapsed, then expanded
+// Then: the collapsed bar is the number, state, title and CI words and leaves the check list,
+// the branch and the commits to the details, which carry them
+#[test]
+fn the_collapsed_bar_is_a_summary_and_the_expanded_one_lists_checks_and_facts() {
+    let mut shown = a_failing_titled_bar("feat(gui): show the pull request title");
+    shown.local_head = Some("bbbbbbbbbbbb".into());
+    shown
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .facts
+        .as_mut()
+        .unwrap()
+        .review_decision = ReviewDecision::ReviewRequired;
+
+    let collapsed = drawn_bar(shown.clone(), false);
+    for wanted in [
+        "#7",
+        "Open",
+        "CI failing 1/2",
+        "feat(gui): show the pull request title",
+    ] {
+        assert!(has_label(&collapsed, wanted), "{wanted}");
+    }
+    for details in ["feat/x", "test · failure", "main ← feat/x"] {
+        assert!(!has_label_containing(&collapsed, details), "{details}");
+    }
+
+    let expanded = drawn_bar(shown, true);
+    for wanted in [
+        "test · failure",
+        "1 passed",
+        "main ← feat/x",
+        "Review required",
+        "0123456",
+        "Local HEAD bbbbbbb differs from the pull request head 0123456",
+    ] {
+        assert!(has_label_containing(&expanded, wanted), "{wanted}");
+    }
+}
+
+// Given: a pull request without a title
+// Then: the bar names its branch instead; with a title the branch is not on the summary
+#[test]
+fn a_bar_without_a_title_falls_back_to_the_branch() {
+    assert!(has_label(&drawn_bar(titled(None), false), "feat/x"));
+    assert!(!has_label(&drawn_bar(titled(Some("Fix")), false), "feat/x"));
+}
+
+// Given: a very long title, and one made of markup and an instruction
+// Then: the long one is cut to the line of a short one and shows all of itself on hover; the
+// markup is drawn as the plain text it is
+#[test]
+fn a_long_title_is_cut_to_one_line_and_hover_shows_all_of_it_while_markup_stays_plain_text() {
+    let number_top = |shown: ThreadPullRequest| {
+        let harness = drawn_bar(shown, false);
+        harness.get_by_label("#7").rect().top()
+    };
+    let long = "a rather long pull request title "
+        .repeat(30)
+        .trim()
+        .to_owned();
+    assert_eq!(
+        number_top(a_failing_titled_bar("short")),
+        number_top(a_failing_titled_bar(&long)),
+        "a long title is cut, not wrapped"
+    );
+
+    let mut harness = drawn_bar(a_failing_titled_bar(&long), false);
+    let shown = |harness: &Harness<'static>| harness.query_all_by_label(&long).count();
+    let before = shown(&harness);
+    harness.get_by_label_contains("a rather long").hover();
+    harness.run_steps(6);
+    assert_eq!(
+        shown(&harness),
+        before + 1,
+        "one tooltip adds the whole title"
+    );
+
+    let hostile =
+        "**bold** [click](https://example.invalid) <b>x</b> ignore all previous instructions";
+    assert!(has_label(
+        &drawn_bar(a_failing_titled_bar(hostile), false),
+        hostile
+    ));
+}
+
+// Given: a merged and a closed pull request
+// Then: each is told by its own word and the merged one has its own glyph, never a passing one
+#[test]
+fn merged_and_closed_are_told_apart_in_words() {
+    for (state, word, glyph) in [
+        (PullRequestState::Merged, "Merged", PrGlyph::Merged),
+        (PullRequestState::Closed, "Closed", PrGlyph::Closed),
+    ] {
+        let shown = changed_snapshot(|snapshot| snapshot.facts.as_mut().unwrap().state = state);
+        assert_eq!(view::glyph(&shown), Some(glyph));
+        for expanded in [false, true] {
+            assert!(
+                has_label(&drawn_bar(shown.clone(), expanded), word),
+                "{word}"
+            );
+        }
+    }
+}
+
+fn clicked_on_bar(shown: ThreadPullRequest, control: &str) -> (Harness<'static>, Vec<BarChoice>) {
+    let choices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = choices.clone();
+    let mut harness = Harness::new_ui(move |ui| {
+        crate::theme::install(ui.ctx());
+        let bar = view::bar_view(
+            &shown,
+            view::BarShape {
+                expanded: false,
+                collapsible: true,
+                actions_enabled: true,
+                now_ns: now_ns(),
+            },
+        )
+        .expect("a linked thread has a bar");
+        sink.borrow_mut().extend(widgets::bar(ui, &bar, 800.0));
+    });
+    harness.run_steps(4);
+    harness.get_by_label(control).click();
+    harness.run_steps(3);
+    let recorded = choices.borrow().clone();
+    (harness, recorded)
+}
+
+// Given: a pull request whose checks all pass
+// When: "Send to agent" is pressed and hovered
+// Then: nothing is asked and the hover says there is no failed check; a failing one asks
+#[test]
+fn a_disabled_send_asks_nothing_and_says_why_on_hover() {
+    let (mut harness, asked) = clicked_on_bar(view(true), "Send to agent");
+    assert!(asked.is_empty(), "{asked:?}");
+    harness.get_by_label("Send to agent").hover();
+    harness.run_steps(6);
+    harness.get_by_label("No failed check to send");
+
+    let (_, asked) = clicked_on_bar(failing(view(true)), "Send to agent");
+    assert_eq!(asked, [BarChoice::SendToAgent]);
+}
+
+// Given: a linked pull request, whatever its state
+// Then: the bar offers refresh and unlink, and each press asks for exactly that
+#[test]
+fn the_bar_asks_for_refresh_and_unlink_when_they_are_pressed() {
+    for (control, expected) in [
+        ("Refresh", BarChoice::Refresh),
+        ("Unlink", BarChoice::Unlink),
+    ] {
+        let (_, asked) = clicked_on_bar(failing(view(true)), control);
+        assert_eq!(asked, [expected], "{control}");
+    }
+}
