@@ -1245,8 +1245,8 @@ jobs:
   #
   # One job builds the release workspace once (it used to be built in three jobs)
   # while the product artifact job runs, then waits for the product, installs it
-  # and runs the six cells from the one prepared metadata: no cargo invocation
-  # follows the install (scripts/guard-cargo.sh). The CEF distribution reaches
+  # and runs the six cells from the one prepared metadata: nothing compiles
+  # after the install (scripts/guard-cargo.sh). The CEF distribution reaches
   # only what needs it: setup-cef does not export its environment, its paths go to
   # the build of the CEF helper and renderer and to the CEF cells' step, so the
   # worker and Chromium cells keep the loader path they had before. This job only
@@ -1348,7 +1348,7 @@ jobs:
       # The product artifact job runs beside this job (no `needs`): wait for its
       # success, take this run's artifact, check it was built from this commit,
       # then verify and install it. Nothing that runs a cell comes before this, and
-      # no cargo invocation comes after it.
+      # nothing compiles after it.
       - name: Wait for the product artifact job
         timeout-minutes: 31
         env:
