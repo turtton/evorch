@@ -190,6 +190,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         .start()
         .unwrap();
     let ready = product.wait_ready().expect("the product reports Ready");
+    eprintln!("public restart: predecessor ready");
     let pid_before = product.pid();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -217,6 +218,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         } else {
             until_waiting(&desktop, &mut events, &run).await;
         }
+        eprintln!("public restart: first turn observed (in_flight={in_flight})");
 
         let admin_client = connect(&ready.socket, "scenario-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&admin_client);
@@ -234,6 +236,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
             .await
             .expect("the request is accepted");
         assert_eq!(receipt.operation_id, operation);
+        eprintln!("public restart: operation accepted");
         // The run is in flight: the restart is under way but still before capture,
         // waiting for the safe point instead of cutting the turn.
         let status = admin.status().await.unwrap();
@@ -243,6 +246,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
             status.status.phase
         );
         gate.release();
+        eprintln!("public restart: waiting for successor Ready");
         let state = receipt.state;
         (run, epoch_before, state, (admin_client, events, desktop))
     });
@@ -267,6 +271,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
                 product.process.stderr()
             )
         });
+    eprintln!("public restart: successor ready");
     drop(keep_open);
     let socket = std::path::PathBuf::from(line["socket"].as_str().unwrap());
     assert_eq!(
@@ -304,6 +309,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         if !waiting_in_snapshot(&events, &run) {
             until_waiting(&desktop, &mut events, &run).await;
         }
+        eprintln!("public restart: restored run is waiting");
         for (submission, text) in [("second", "continue"), ("third", "continue again")] {
             let reply = desktop
                 .command(chat(submission, text))
@@ -315,6 +321,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
                 "the follow-up continues the captured run, not a cold conversation"
             );
             until_waiting(&desktop, &mut events, &run).await;
+            eprintln!("public restart: observed follow-up {submission}");
         }
         epoch_after
     });
@@ -324,6 +331,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         .map(|r| r.body)
         .collect();
     let remaining_scripts = provider.remaining_scripts();
+    eprintln!("public restart: stopping successor");
     let (report, footprint) = product.stop();
     assert!(report.success(), "{:?} {}", report.status, report.stderr);
     assert!(report.orphans.is_empty());

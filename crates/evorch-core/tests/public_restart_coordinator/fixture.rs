@@ -43,6 +43,8 @@ pub struct ArchiveLedgerSource {
     pub reader: workbench_host::areas::workspace::SidebarArchiveReader,
     pub storage: storage::StorageConfig,
     pub writer: storage::StorageHandle,
+    pub runtime: runtime::AgentRuntime,
+    pub unsettled_collections: Arc<AtomicUsize>,
 }
 impl ArchiveLedgerSource {
     fn read(&self) -> RecipeLedgers {
@@ -70,13 +72,25 @@ impl RecipeSource for RecipesSource {
         let bindings = self.1.observe();
         let recipes = self.0.lock().unwrap().clone();
         let pause = self.2.lock().unwrap().take();
-        let ledgers = self
-            .3
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(ArchiveLedgerSource::read)
-            .unwrap_or_default();
+        let ledgers = self.3.lock().unwrap().as_ref().map(|source| {
+            // Like the host collector, require a settled inventory before
+            // reading the recipes, but not on a diagnostic-only ledger read.
+            source
+                .runtime
+                .restart_recipe_inventory()
+                .map_err(|error| match error {
+                    runtime::RuntimeError::RestartObservationChanged => {
+                        source.unsettled_collections.fetch_add(1, Ordering::SeqCst);
+                        WorkbenchError::new(
+                            ErrorCode::Conflict,
+                            "fixture snapshot still changing",
+                            RetryAdvice::AfterResync,
+                        )
+                    }
+                    error => panic!("unexpected fixture inventory error: {error}"),
+                })?;
+            Ok::<_, AdminFailure>(source.read())
+        });
         Box::pin(async move {
             if let Some((entered, release)) = pause {
                 entered.wait().await;
@@ -85,7 +99,7 @@ impl RecipeSource for RecipesSource {
             Ok(ObservedRecipes {
                 recipes,
                 bindings,
-                ledgers,
+                ledgers: ledgers.transpose()?.unwrap_or_default(),
             })
         })
     }

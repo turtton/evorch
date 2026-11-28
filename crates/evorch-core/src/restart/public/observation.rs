@@ -25,7 +25,7 @@ impl PublicRestartCoordinator {
         let baseline = runtime.observe_restart_recipes();
         let mut binding = expected.map(|p| p.bindings.clone());
         let mut ledgers = expected.map(|p| p.ledgers.clone());
-        for _ in 0..ADMISSION_OBSERVATIONS {
+        for i in 0..ADMISSION_OBSERVATIONS {
             if binding.as_ref().is_some_and(|p| !p.is_current()) {
                 return Err(binding_changed());
             }
@@ -36,6 +36,9 @@ impl PublicRestartCoordinator {
                 runtime
                     .check_restart_preflight_authority(&expected.preflight)
                     .map_err(preflight_error)?;
+                if i == 0 {
+                    self.check_known_ledgers(expected).await?;
+                }
             }
             let observation = runtime.observe_restart_recipes();
             let observed = match self.recipes.collect().await {
@@ -93,7 +96,20 @@ impl PublicRestartCoordinator {
                 Err(error) => return Err(preflight_error(error)),
             }
         }
+        if let Some(expected) = expected {
+            self.check_known_ledgers(expected).await?;
+        }
         Err(refused("normal progress exhausted the observation budget"))
+    }
+
+    // Recipe collection requires a settled runtime inventory. A real archive
+    // change must remain diagnosable even when snapshots never settle.
+    async fn check_known_ledgers(&self, expected: &RecipeProof) -> Result<(), AdminFailure> {
+        if expected.ledgers.is_empty() {
+            return Ok(());
+        }
+        let actual = self.recipes.read_ledgers(expected.ledgers.clone()).await?;
+        self.compare_current_ledgers(&expected.ledgers, &actual)
     }
 
     pub(super) async fn refresh_prepared(

@@ -78,6 +78,15 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 
 #[tokio::test]
 async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_projected() {
+    assert_saved_archive_refuses_with_child(false).await;
+}
+
+#[tokio::test]
+async fn public_commit_reports_archived_child_even_with_an_unsettled_snapshot() {
+    assert_saved_archive_refuses_with_child(true).await;
+}
+
+async fn assert_saved_archive_refuses_with_child(snapshot_in_progress: bool) {
     use workbench_host::areas::workspace::WorkspaceArea;
     use workbench_protocol::{
         commands::CommandResult,
@@ -87,8 +96,8 @@ async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_proje
         },
     };
     use workspace_state::{ProjectId, SidebarStore, ThreadId, ThreadRecord};
-    let f = Fixture::new().await;
-    let runtime = &f.host.runtime;
+    let mut f = Fixture::new().await;
+    let runtime = f.host.runtime.clone();
     let mut events = runtime.event_bus().subscribe();
     let config = runtime::RunConfig {
         interactive: true,
@@ -151,11 +160,14 @@ async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_proje
     let area =
         WorkspaceArea::with_store(store, None, vec![], None, |_| false).with_mirror(writer.clone());
     area.declare_saved().unwrap();
+    let unsettled_collections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     *f.recipes.3.lock().unwrap() = Some(ArchiveLedgerSource {
         thread: "archive-race".into(),
         reader: area.archive_reader().unwrap(),
         storage: config.clone(),
         writer: writer.clone(),
+        runtime: runtime.clone(),
+        unsettled_collections: unsettled_collections.clone(),
     });
 
     let db = rusqlite::Connection::open(&config.db_path).unwrap();
@@ -164,10 +176,11 @@ async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_proje
         WHEN NEW.archived = 1 BEGIN SELECT RAISE(ABORT, 'projection fault'); END;",
     )
     .unwrap();
-    let request = f.request("pending-projection").await;
+    let operation = "pending-projection";
+    let request = f.request(operation).await;
     let command_context = workbench_host::provenance::local_desktop();
     let commit_writer = writer.clone();
-    *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+    let archive = move || {
         let stamp = commit_writer.observe_thread_ledger().unwrap();
         let reply = area
             .command(
@@ -194,8 +207,25 @@ async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_proje
             !stamp.is_current() && commit_writer.observe_thread_ledger().is_some(),
             "the failed projection may invalidate a stamp, but cannot poison later reads"
         );
-    }));
-    let error = result(&f, request).await.unwrap_err();
+    };
+    let error = if snapshot_in_progress {
+        f.port.hold.store(2, Ordering::SeqCst);
+        let reply = f.submit(command(request)).unwrap();
+        f.event(2, operation).await;
+        let pending = runtime.hold_snapshot_commit_for_test();
+        archive();
+        assert!(matches!(
+            runtime.restart_recipe_inventory(),
+            Err(runtime::RuntimeError::RestartObservationChanged)
+        ));
+        f.port.release();
+        let error = reply.await.unwrap().unwrap_err();
+        drop(pending);
+        error
+    } else {
+        *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(archive));
+        result(&f, request).await.unwrap_err()
+    };
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(error.retry, RetryAdvice::Never);
     for expected in [
@@ -206,6 +236,11 @@ async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_proje
     ] {
         assert!(error.message.contains(expected), "{error:?}");
     }
+    assert_eq!(
+        unsettled_collections.load(Ordering::SeqCst),
+        0,
+        "an actual ledger change must reject before attempting to collect new recipes"
+    );
     let mirrored: bool = db
         .query_row(
             "SELECT archived FROM threads WHERE thread_id='archive-race'",
