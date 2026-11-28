@@ -253,7 +253,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
             )
             .await
             .expect("the uploader's handshake");
-            let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 68).await;
+            let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 70).await;
             let notes = upload(&uploader, "notes.txt", "text/plain", "ZGF0YQ==", 4).await;
             let mut follow_up = chat("queued", "words to edit later");
             if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
@@ -425,8 +425,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
     }
 }
 
-const PNG_1X1: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=";
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg==";
 
 async fn upload(
     client: &WorkbenchClient,
