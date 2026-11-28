@@ -425,6 +425,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v83.sql"),
                     include_str!("../undo/undo_v82.sql"),
                     include_str!("../undo/undo_v81.sql"),
                     include_str!("../undo/undo_v80.sql"),
@@ -569,7 +570,9 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
     }
     let small = cost(10);
     let large = cost(100_000);
-    println!("owner-free v81+v82+v83: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
+    println!(
+        "owner-free v81+v82+v83: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)"
+    );
     // v83's five nullable ADD COLUMNs add 2 fixed frames to the 27 of v81+v82.
     assert!(small.0 > 0 && large.0 <= 29, "bounded empty-schema DDL");
     assert!(small.1 > 0, "profiler must observe owner-free DDL");
