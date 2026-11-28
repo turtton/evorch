@@ -34,8 +34,8 @@ use workbench_protocol::{
     handshake::{BuildInfo, LocalSurface},
     ids::*,
     namespaces::{
-        ConversationCommand, ConversationQuery, ConversationReply, ExecutionCommand,
-        ExecutionEvent,
+        ConversationCommand, ConversationQuery, ConversationReply, ConversationResult,
+        ExecutionCommand, ExecutionEvent,
         conversation::{GetInputDraft, InputDraft},
         lifecycle::{AdminId, AdminOperationState},
     },
@@ -177,7 +177,8 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
 
 /// [`drive_with`] for a run held at the provider with a follow-up queued behind it and then
 /// stopped, so the core drops the follow-up unread. The restart has to carry that over: the
-/// follow-up is read from the successor, over its own wire, after the restart.
+/// follow-up is read from the successor, over its own wire, after the restart. The follow-up
+/// carries an image and a text file.
 pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
     drive(artifact, true, true)
 }
@@ -241,11 +242,30 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
             until_waiting(&desktop, &mut events, &run).await;
         }
         if queued {
-            let queued = desktop
-                .command(chat("queued", "words to edit later"))
+            // Uploads are conversation commands, which a client asks for explicitly.
+            let mut config = client_config("scenario-uploader", LocalSurface::Desktop);
+            config
+                .optional_capabilities
+                .push(workbench_protocol::handshake::Capability::Conversation);
+            let uploader = WorkbenchClient::connect(
+                UnixTransport::connect(&ready.socket).await.unwrap(),
+                config,
+            )
+            .await
+            .expect("the uploader's handshake");
+            let image = upload(&uploader, "shot.png", "image/png").await;
+            let notes = upload(&uploader, "notes.txt", "text/plain").await;
+            let mut follow_up = chat("queued", "words to edit later");
+            if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
+                send.attachments = vec![image, notes];
+            }
+            let queued_reply = desktop
+                .command(follow_up)
                 .await
                 .expect("the core accepts the follow-up");
-            assert_eq!(queued.disposition, CommandDisposition::Accepted);
+            assert_eq!(queued_reply.disposition, CommandDisposition::Accepted);
+        }
+        if queued {
             // The run ends with the follow-up unread: the core drops it, which is the state
             // a person restores it from. The wait is for the core's own events.
             desktop
@@ -289,12 +309,16 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         assert_eq!(receipt.operation_id, operation);
         // The run is in flight: the restart is under way but still before capture,
         // waiting for the safe point instead of cutting the turn.
-        let status = admin.status().await.unwrap();
-        assert!(
-            queued || workbench_client::restart::intent::cancellable(status.status.phase),
-            "restart phase {:?}",
-            status.status.phase
-        );
+        // A run that was stopped has no turn for the restart to wait for, so the old core
+        // is not asked how far the restart got.
+        if !queued {
+            let status = admin.status().await.unwrap();
+            assert!(
+                workbench_client::restart::intent::cancellable(status.status.phase),
+                "restart phase {:?}",
+                status.status.phase
+            );
+        }
         gate.release();
         let state = receipt.state;
         (run, epoch_before, state, (admin_client, events, desktop))
@@ -399,6 +423,50 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         receipt_state,
         queued: queued_after,
     }
+}
+
+/// Uploads a small file of `media_type` to the scenario's thread and returns its reference id.
+async fn upload(client: &WorkbenchClient, name: &str, media_type: &str) -> AttachmentId {
+    let conversation = |reply: CommandReply| match reply.result.map(|result| *result) {
+        Some(CommandResult::Conversation(result)) => result,
+        other => panic!("expected a conversation result, got {other:?}"),
+    };
+    let begun = client
+        .command(Command::Conversation(
+            ConversationCommand::BeginAttachment {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("restart-thread").unwrap(),
+                client_upload_id: format!("upload-{name}"),
+                filename: name.into(),
+                media_type_hint: media_type.into(),
+                byte_length: 4,
+            },
+        ))
+        .await
+        .expect("the core begins the upload");
+    let ConversationResult::AttachmentBegun { upload_id, .. } = conversation(begun) else {
+        panic!("the upload begins");
+    };
+    client
+        .command(Command::Conversation(
+            ConversationCommand::AppendAttachment {
+                upload_id: upload_id.clone(),
+                offset: 0,
+                data_base64: "ZGF0YQ==".into(),
+            },
+        ))
+        .await
+        .expect("the core takes the bytes");
+    let finished = client
+        .command(Command::Conversation(
+            ConversationCommand::FinishAttachment { upload_id },
+        ))
+        .await
+        .expect("the core finishes the upload");
+    let ConversationResult::AttachmentFinished(reference) = conversation(finished) else {
+        panic!("the upload finishes");
+    };
+    reference.id
 }
 
 /// The follow-up dropped before the restart, as the successor lists it and gives its words

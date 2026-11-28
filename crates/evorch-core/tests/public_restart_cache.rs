@@ -109,11 +109,13 @@ fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
             preview.image_count,
             preview.attachment_count
         ),
-        ("words to edit later", false, 0, 0)
+        ("words to edit later", false, 1, 2),
+        "the successor counts the image and the file the person attached"
     );
     // Restore: the words come back whole, for the same input and run.
     let draft = queued.draft.expect("the successor gives the words back");
     assert_eq!(draft.text, "words to edit later");
+    assert_eq!((draft.image_count, draft.attachment_count), (1, 2));
     assert_eq!(draft.state, InputReceiptState::Dropped);
     assert_eq!(Some(&draft.run), receipt.run.as_ref());
 }
