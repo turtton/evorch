@@ -1129,8 +1129,7 @@ async fn accepted(
             && takes_files
         {
             discarded.extend(
-                s.attachment_drafts
-                    .remove(thread)
+                s.drop_attachment_drafts(thread)
                     .into_iter()
                     .flatten()
                     .filter_map(|file| file.upload_id),

@@ -70,6 +70,8 @@ pub struct Shared {
     pub new_conversations: BTreeMap<ProjectId, ThreadId>,
     pub sending: std::collections::BTreeSet<String>,
     pub loading_attachments: BTreeMap<String, usize>,
+    /// Counts the attachment operations of each thread's composer (see `touch_attachments`).
+    pub attachment_epochs: BTreeMap<String, u64>,
     pub outcome_unknown: std::collections::BTreeSet<String>,
     pub connected: bool,
     pub status: String,
@@ -92,7 +94,20 @@ impl Shared {
         if !self.can_discard_attachments(thread) {
             return None;
         }
+        self.drop_attachment_drafts(thread)
+    }
+
+    /// Takes every pending file of `thread`, as an accepted message does.
+    pub fn drop_attachment_drafts(&mut self, thread: &str) -> Option<Vec<ClientAttachmentDraft>> {
+        self.touch_attachments(thread);
         self.attachment_drafts.remove(thread)
+    }
+
+    /// An attachment operation of `thread` (a file added, removed, read or taken by a send):
+    /// an Edit or Restore that began before it no longer finds its composer as it was, even
+    /// when the files look the same again.
+    pub fn touch_attachments(&mut self, thread: &str) {
+        *self.attachment_epochs.entry(thread.to_owned()).or_default() += 1;
     }
     pub fn can_discard_attachments(&self, thread: &str) -> bool {
         can_discard_attachments(
@@ -127,6 +142,13 @@ impl Shared {
         thread: &str,
         file: AttachmentFile,
     ) -> &mut ClientAttachmentDraft {
+        let known = self
+            .attachment_drafts
+            .get(thread)
+            .is_some_and(|drafts| drafts.iter().any(|draft| draft.id == file.draft_id));
+        if !known {
+            self.touch_attachments(thread);
+        }
         let drafts = self.attachment_drafts.entry(thread.to_owned()).or_default();
         let position = drafts
             .iter()
@@ -613,6 +635,7 @@ impl CoreClientScreen {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(count) = shared.loading_attachments.get_mut(thread.as_str()) {
                 *count = count.saturating_sub(1);
+                shared.touch_attachments(thread.as_str());
             }
             match result.files {
                 Ok(files) => {
@@ -681,7 +704,10 @@ fn apply_frame(
         }
     }
     for action in frame.actions {
-        enqueue(tx, shared, Action::Feature(action));
+        // The last look at the selection and the composer before an Edit's withdrawal leaves.
+        if conversation::queue_admits(shared, selected.as_ref(), &frame.navigation, &action) {
+            enqueue(tx, shared, Action::Feature(action));
+        }
     }
     for intent in frame.lanes {
         // A confirmation chosen from a thread's menu is drawn by the Lanes tab.
@@ -1223,7 +1249,8 @@ impl CoreClientScreen {
                 effect,
             );
         }
-        let needs = conversation::settle_queue(&mut shared, &mut self.conversation);
+        let needs =
+            conversation::settle_queue(&mut shared, &mut self.conversation, self.selected.as_ref());
         let receipts_asked = needs.receipts.is_some();
         if let Some(thread) = needs.receipts {
             enqueue(&self.actions, &mut shared, Action::Receipts(thread));
@@ -1400,11 +1427,7 @@ fn apply_effect(
                     execution.ask_btw(thread, operation, question);
                 }
             }
-            shell::Effect::Queue(intent) => {
-                if let Some(execution) = shared.features.execution_mut() {
-                    execution.queue_intent(intent);
-                }
-            }
+            shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
             shell::Effect::CloseBtw(thread) => {
                 if let Some(execution) = shared.features.execution_mut() {
                     execution.close_btw(&thread);

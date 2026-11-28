@@ -408,3 +408,139 @@ fn a_lost_withdrawal_reads_the_receipts_of_its_own_thread_after_reconnecting() {
         .get_by_label_contains("could not be confirmed");
     assert_eq!(screen.composer_text(), "");
 }
+
+impl Screen {
+    /// Presses `button` and hands the core's answer to the read of the words to the feature
+    /// without drawing a frame, so the caller decides what happens before the next one.
+    fn press_and_read_without_drawing(&mut self, button: &str, nth: usize, draft: InputDraft) {
+        self.harness
+            .get_all_by_label(button)
+            .nth(nth)
+            .unwrap()
+            .click();
+        let sent = self.execution_requests();
+        let [(tag, _)] = sent.as_slice() else {
+            panic!("one read of the words, got {} requests", sent.len());
+        };
+        self.shared.lock().unwrap().features.reply(
+            FeatureId::Execution,
+            *tag,
+            FeatureReply::Query(Ok(QueryReply::Conversation(ConversationReply::InputDraft(
+                draft,
+            )))),
+        );
+    }
+}
+
+// Given: an Edit whose words were read and whose composer was found unchanged by the frame
+//        that made the withdrawal due, but not yet sent
+// When: the person types before the next frame, whose pass builds the withdrawal
+// Then: the withdrawal does not leave (the input stays queued), nothing reaches the composer
+//       and the queue says the composer changed
+#[test]
+fn typing_before_the_withdrawal_leaves_keeps_the_input_queued() {
+    let mut screen = queue_screen();
+    screen.press_and_read_without_drawing("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
+    screen.harness.step();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let draft = shared.drafts.entry("thr-1".into()).or_default();
+        draft.text = "typed meanwhile".into();
+        draft.revision += 1;
+    }
+
+    let sent = screen.execution_requests();
+
+    assert!(
+        !sent.iter().any(|(_, request)| is_withdraw(request)),
+        "no withdrawal may leave: {sent:?}"
+    );
+    assert_eq!(screen.composer_text(), "typed meanwhile");
+    screen.harness.get_by_label_contains("composer changed");
+}
+
+// Given: the same, with a file added and taken away again before the next frame
+// Then: the composer looks as before, but the withdrawal still does not leave
+#[test]
+fn an_attachment_added_and_removed_before_the_withdrawal_leaves_keeps_it_queued() {
+    let mut screen = queue_screen();
+    screen.press_and_read_without_drawing("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
+    screen.harness.step();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let file = AttachmentFile {
+            draft_id: "a.png".into(),
+            filename: "a.png".into(),
+            media_type: "image/png".into(),
+            bytes: vec![1],
+        };
+        shared.attachment_draft(ProjectId::new("proj-1").unwrap(), "thr-1", file);
+        assert!(shared.remove_attachment_draft("thr-1", "a.png").is_some());
+        assert!(!shared.attachment_drafts.contains_key("thr-1"));
+    }
+
+    let sent = screen.execution_requests();
+
+    assert!(
+        !sent.iter().any(|(_, request)| is_withdraw(request)),
+        "no withdrawal may leave: {sent:?}"
+    );
+    assert_eq!(screen.composer_text(), "");
+    screen.harness.get_by_label_contains("composer changed");
+}
+
+// Given: an Edit whose withdrawal succeeded
+// When: in the frame that gets the answer the person picks another thread in the sidebar
+// Then: the words reach no composer: the selection the answer meets is the new one
+#[test]
+fn an_answer_and_a_thread_switch_in_one_frame_apply_to_no_composer() {
+    let mut screen = queue_screen();
+    screen.press_and_read_without_drawing("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
+    screen.harness.run_steps(2);
+    let sent = screen.execution_requests();
+    let [(tag, request)] = sent.as_slice() else {
+        panic!("one withdrawal, got {sent:?}");
+    };
+    assert!(is_withdraw(request));
+    // The pointer presses on the other thread; the answer comes before the button is let go,
+    // which is the frame the click is handled in.
+    let at = {
+        let node = screen.harness.get_by_label("Refactor storage writer");
+        node.hover();
+        node.rect().center()
+    };
+    screen.harness.run_steps(2);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    screen.harness.event(button(true));
+    screen.harness.step();
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Execution,
+        *tag,
+        FeatureReply::Command(Ok(CommandReply::accepted())),
+    );
+    screen.harness.event(button(false));
+
+    screen.harness.step();
+
+    assert_eq!(
+        screen.harness.state().selected,
+        Some(ThreadId::new("thr-2").unwrap()),
+        "the click was handled in that frame"
+    );
+    let shared = screen.shared.lock().unwrap();
+    assert!(
+        shared.drafts.values().all(|draft| draft.text.is_empty()),
+        "no composer got the words"
+    );
+    assert!(
+        shared
+            .drafts
+            .values()
+            .all(|draft| draft.reattach.is_empty())
+    );
+}

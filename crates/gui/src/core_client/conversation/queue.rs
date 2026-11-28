@@ -18,6 +18,7 @@ use crate::core_client::connection::Action;
 use crate::core_client::features::execution::queued_input::{
     Guard, Intent, Kind, Poll, Polled, QueueView, Request, Stage,
 };
+use crate::core_client::features::{FeatureAction, Navigation};
 use crate::core_client::shell::Effect;
 use crate::core_client::{Draft, Shared};
 use crate::theme::icons;
@@ -65,26 +66,105 @@ fn plural(count: u32, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// How the composer of `thread` looks: what an Edit or Restore compares against.
+/// How the composer of `thread` looks now: what an Edit or Restore compares against, taken
+/// when the operation starts and again right before each of its side effects.
 pub(in crate::core_client) fn guard_of(
     thread: &ThreadId,
     drafts: &BTreeMap<String, Draft>,
     files: &BTreeMap<String, Vec<ClientAttachmentDraft>>,
     loading: &BTreeMap<String, usize>,
+    epochs: &BTreeMap<String, u64>,
 ) -> Guard {
+    let key = thread.as_str();
     Guard {
         thread: thread.clone(),
-        draft_revision: drafts
-            .get(thread.as_str())
-            .map_or(0, |draft| draft.revision),
+        draft_revision: drafts.get(key).map_or(0, |draft| draft.revision),
         files: files
-            .get(thread.as_str())
+            .get(key)
             .into_iter()
             .flatten()
             .map(|file| file.id.clone())
             .collect(),
-        loading: loading.get(thread.as_str()).copied().unwrap_or(0),
+        loading: loading.get(key).copied().unwrap_or(0),
+        attachments: epochs.get(key).copied().unwrap_or(0),
     }
+}
+
+/// What a button of the queue puts in its request: the guard is taken when the press is
+/// applied (see [`start`]), not when the row was drawn.
+fn unguarded(thread: &ThreadId) -> Guard {
+    Guard {
+        thread: thread.clone(),
+        draft_revision: 0,
+        files: Vec::new(),
+        loading: 0,
+        attachments: 0,
+    }
+}
+
+/// The press of Edit or Restore, applied with the composer as it is now.
+pub(in crate::core_client) fn start(shared: &mut Shared, intent: Intent) {
+    let Shared {
+        drafts,
+        attachment_drafts,
+        loading_attachments,
+        attachment_epochs,
+        features,
+        ..
+    } = shared;
+    let intent = match intent {
+        Intent::Start(mut request) => {
+            request.guard = guard_of(
+                &request.thread,
+                drafts,
+                attachment_drafts,
+                loading_attachments,
+                attachment_epochs,
+            );
+            Intent::Start(request)
+        }
+        other => other,
+    };
+    if let Some(execution) = features.execution_mut() {
+        execution.queue_intent(intent);
+    }
+}
+
+/// An action of the frame is about to be sent: the withdrawal of an Edit is checked once more
+/// against the selection the frame ends with (`navigation` is applied after the actions) and
+/// the composer as it is now, and is not sent when either changed.
+pub(in crate::core_client) fn admits(
+    shared: &mut Shared,
+    selected: Option<&ThreadId>,
+    navigation: &[Navigation],
+    action: &FeatureAction,
+) -> bool {
+    let after = navigation
+        .iter()
+        .fold(selected.cloned(), |_, navigation| match navigation {
+            Navigation::SelectThread { thread, .. } => Some(thread.clone()),
+            Navigation::SelectProject(_) | Navigation::NewConversation(_) => None,
+        });
+    let Shared {
+        drafts,
+        attachment_drafts,
+        loading_attachments,
+        attachment_epochs,
+        features,
+        ..
+    } = shared;
+    let Some(execution) = features.execution_mut() else {
+        return true;
+    };
+    execution.queue_admits(action, after.as_ref(), |thread| {
+        guard_of(
+            thread,
+            drafts,
+            attachment_drafts,
+            loading_attachments,
+            attachment_epochs,
+        )
+    })
 }
 
 /// Edit and Restore replace the composer, so they wait for an empty one with nothing being
@@ -94,16 +174,15 @@ fn composer_is_free(io: &ConversationIo<'_>, thread: &ThreadId) -> bool {
         .drafts
         .get(thread.as_str())
         .is_none_or(|draft| draft.text.trim().is_empty());
-    let guard = guard_of(
-        thread,
-        io.drafts,
-        io.attachment_drafts,
-        io.loading_attachments,
-    );
-    text_free
-        && guard.files.is_empty()
-        && guard.loading == 0
-        && !io.sending.contains(thread.as_str())
+    let files = io
+        .attachment_drafts
+        .get(thread.as_str())
+        .is_some_and(|files| !files.is_empty());
+    let loading = io
+        .loading_attachments
+        .get(thread.as_str())
+        .is_some_and(|count| *count > 0);
+    text_free && !files && !loading && !io.sending.contains(thread.as_str())
 }
 
 /// The "Re-attach N images" line under the attachments of the composer.
@@ -145,12 +224,7 @@ pub(super) fn queue_rows(
     view: &QueueView,
 ) -> Option<Effect> {
     let free = composer_is_free(io, thread) && view.busy.is_none() && io.connected;
-    let guard = guard_of(
-        thread,
-        io.drafts,
-        io.attachment_drafts,
-        io.loading_attachments,
-    );
+    let guard = unguarded(thread);
     let mut pressed = None;
     if let Some(ReceiptRead::Failed(reason)) = io.cache.receipt_read(thread.as_str()) {
         ui.horizontal(|ui| {
@@ -309,11 +383,16 @@ fn edit_button(ui: &mut Ui, label: &str, enabled: bool, has_words: bool, hover: 
 
 /// Once per frame, after the effects: gives the operation the composer's look, and puts what
 /// it found in the composer. Returns what the operation wants of the connection.
-pub(in crate::core_client) fn settle(shared: &mut Shared, pane: &mut ConversationPane) -> Needs {
-    let (drafts, files, loading) = (
+pub(in crate::core_client) fn settle(
+    shared: &mut Shared,
+    pane: &mut ConversationPane,
+    selected: Option<&ThreadId>,
+) -> Needs {
+    let (drafts, files, loading, epochs) = (
         &shared.drafts,
         &shared.attachment_drafts,
         &shared.loading_attachments,
+        &shared.attachment_epochs,
     );
     let Some(execution) = shared.features.execution_mut() else {
         return Needs::default();
@@ -322,7 +401,9 @@ pub(in crate::core_client) fn settle(shared: &mut Shared, pane: &mut Conversatio
         poll,
         wants_pass,
         receipts,
-    } = execution.queue_poll(|thread| guard_of(thread, drafts, files, loading));
+    } = execution.queue_poll(selected, |thread| {
+        guard_of(thread, drafts, files, loading, epochs)
+    });
     match poll {
         Poll::Nothing => {}
         Poll::Apply { request, words } => {

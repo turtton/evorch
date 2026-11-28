@@ -28,7 +28,8 @@ pub use side_commands::{BtwCardView, CardState};
 
 use super::layout::main_paged_list;
 use super::{
-    Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Visibility,
+    Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
+    Visibility,
 };
 use crate::core_client::run_tabs::RunPane;
 use crate::model::conversation_plan::{PlanState, ReadFailure, ReadKind};
@@ -208,14 +209,36 @@ impl ExecutionFeature {
     /// The frame compares the composer with what the operation started from.
     pub fn queue_poll(
         &mut self,
+        selected: Option<&ThreadId>,
         current: impl Fn(&ThreadId) -> queued_input::Guard,
     ) -> queued_input::Polled {
-        let poll = self.queued.poll(current);
+        let poll = self.queued.poll(selected, current);
         queued_input::Polled {
             poll,
             wants_pass: self.queued.wants_pass(),
             receipts: self.queued.take_receipts_wanted(),
         }
+    }
+
+    /// An action of this feature is about to leave the frame. The withdrawal of an Edit is
+    /// held back, and its operation ended, when the selection or the composer changed since
+    /// Edit was pressed; everything else passes.
+    pub fn queue_admits(
+        &mut self,
+        action: &FeatureAction,
+        selected: Option<&ThreadId>,
+        current: impl Fn(&ThreadId) -> queued_input::Guard,
+    ) -> bool {
+        if action.feature != FeatureId::Execution
+            || !matches!(self.pending.get(&action.tag), Some(Pending::QueuedWithdraw))
+        {
+            return true;
+        }
+        let admitted = self.queued.admits_withdrawal(action.tag, selected, current);
+        if !admitted {
+            self.pending.remove(&action.tag);
+        }
+        admitted
     }
 
     pub fn btw_card(&self, thread: &ThreadId) -> Option<BtwCardView<'_>> {
