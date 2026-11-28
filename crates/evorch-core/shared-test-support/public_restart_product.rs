@@ -34,11 +34,21 @@ use workbench_protocol::{
     handshake::{BuildInfo, LocalSurface},
     ids::*,
     namespaces::{
-        ConversationCommand, ExecutionEvent,
+        ConversationCommand, ConversationQuery, ConversationReply, ConversationResult,
+        ExecutionCommand, ExecutionEvent,
+        conversation::{GetInputDraft, InputDraft},
         lifecycle::{AdminId, AdminOperationState},
     },
-    views::RunPhase,
+    queries::{PageRequest, Query, QueryReply, ThreadQuery},
+    views::{InputReceipt, InputReceiptState, RunPhase},
 };
+
+/// What the successor says of a follow-up the run left unread before the restart.
+pub struct QueuedAfter {
+    pub receipt: Option<InputReceipt>,
+    /// The words read by id, or the refusal's code.
+    pub draft: Result<InputDraft, workbench_protocol::errors::ErrorCode>,
+}
 
 pub struct Evidence {
     pub pid_before: i32,
@@ -55,6 +65,8 @@ pub struct Evidence {
     pub extra_artifact_processes: usize,
     pub lifetime_free_while_running: bool,
     pub receipt_state: AdminOperationState,
+    /// Set by [`drive_queued_input`]: the follow-up as the successor shows it.
+    pub queued: Option<QueuedAfter>,
 }
 
 /// The mock joins its workers on drop, so a held response must be let go on every exit path.
@@ -160,6 +172,18 @@ fn ready_line(line: &str) -> Option<Value> {
 
 /// Starts the product, runs the whole scenario and takes the product back.
 pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
+    drive(artifact, in_flight, false)
+}
+
+/// [`drive_with`] for a run held at the provider with a follow-up queued behind it and then
+/// stopped, so the core drops the follow-up unread. The restart has to carry that over: the
+/// follow-up is read from the successor, over its own wire, after the restart. The follow-up
+/// carries an image and a text file.
+pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
+    drive(artifact, true, true)
+}
+
+fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence {
     let env = IsolatedEnv::new();
     let (gate, arrivals) = ResponseGate::new();
     let first = ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]);
@@ -219,6 +243,55 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
             until_waiting(&desktop, &mut events, &run).await;
         }
         eprintln!("public restart: first turn observed (in_flight={in_flight})");
+        if queued {
+            // Uploads are conversation commands, which a client asks for explicitly.
+            let mut config = client_config("scenario-uploader", LocalSurface::Desktop);
+            config
+                .optional_capabilities
+                .push(workbench_protocol::handshake::Capability::Conversation);
+            let uploader = WorkbenchClient::connect(
+                UnixTransport::connect(&ready.socket).await.unwrap(),
+                config,
+            )
+            .await
+            .expect("the uploader's handshake");
+            let image = upload(&uploader, "shot.png", "image/png", PNG_1X1, 70).await;
+            let notes = upload(&uploader, "notes.txt", "text/plain", "ZGF0YQ==", 4).await;
+            let mut follow_up = chat("queued", "words to edit later");
+            if let Command::Conversation(ConversationCommand::SendChat(send)) = &mut follow_up {
+                send.attachments = vec![image, notes];
+            }
+            let queued_reply = desktop
+                .command(follow_up)
+                .await
+                .expect("the core accepts the follow-up");
+            assert_eq!(queued_reply.disposition, CommandDisposition::Accepted);
+        }
+        if queued {
+            // The run ends with the follow-up unread: the core drops it, which is the state
+            // a person restores it from. The wait is for the core's own events.
+            desktop
+                .command(Command::Execution(ExecutionCommand::StopChat(
+                    ThreadTarget {
+                        thread: ThreadId::new("restart-thread").unwrap(),
+                    },
+                )))
+                .await
+                .expect("the core stops the run");
+            let (thread, id) = (
+                ThreadId::new("restart-thread").unwrap(),
+                SubmissionId::new("queued").unwrap(),
+            );
+            while receipt_of(&desktop, &thread, &id)
+                .await
+                .is_none_or(|r| r.state != InputReceiptState::Dropped)
+            {
+                events
+                    .next()
+                    .await
+                    .expect("the subscription lasts until the follow-up is dropped");
+            }
+        }
 
         let admin_client = connect(&ready.socket, "scenario-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&admin_client);
@@ -239,12 +312,16 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         eprintln!("public restart: operation accepted");
         // The run is in flight: the restart is under way but still before capture,
         // waiting for the safe point instead of cutting the turn.
-        let status = admin.status().await.unwrap();
-        assert!(
-            workbench_client::restart::intent::cancellable(status.status.phase),
-            "restart phase {:?}",
-            status.status.phase
-        );
+        // A run that was stopped has no turn for the restart to wait for, so the old core
+        // is not asked how far the restart got.
+        if !queued {
+            let status = admin.status().await.unwrap();
+            assert!(
+                workbench_client::restart::intent::cancellable(status.status.phase),
+                "restart phase {:?}",
+                status.status.phase
+            );
+        }
         gate.release();
         eprintln!("public restart: waiting for successor Ready");
         let state = receipt.state;
@@ -294,7 +371,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         .and_then(|guard| guard.lifetime_available())
         .unwrap_or(false);
 
-    let epoch_after = runtime.block_on(async {
+    let (epoch_after, queued_after) = runtime.block_on(async {
         let desktop = connect(&socket, "scenario-desktop-2", LocalSurface::Desktop).await;
         let epoch_after = desktop.server_hello().instance_epoch.0;
         let mut events = desktop
@@ -304,6 +381,9 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
             })
             .await
             .unwrap();
+        if queued {
+            return (epoch_after, Some(observe_queued(&desktop).await));
+        }
         // The successor reports Ready before it has finished restoring the run, so a
         // client may meet the run in the snapshot or by its event, never not at all.
         if !waiting_in_snapshot(&events, &run) {
@@ -323,7 +403,7 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
             until_waiting(&desktop, &mut events, &run).await;
             eprintln!("public restart: observed follow-up {submission}");
         }
-        epoch_after
+        (epoch_after, None)
     });
     let requests: Vec<Value> = provider
         .chat_requests()
@@ -349,6 +429,119 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
         extra_artifact_processes,
         lifetime_free_while_running,
         receipt_state,
+        queued: queued_after,
+    }
+}
+
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg==";
+
+async fn upload(
+    client: &WorkbenchClient,
+    name: &str,
+    media_type: &str,
+    data_base64: &str,
+    byte_length: u64,
+) -> AttachmentId {
+    let conversation = |reply: CommandReply| match reply.result.map(|result| *result) {
+        Some(CommandResult::Conversation(result)) => result,
+        other => panic!("expected a conversation result, got {other:?}"),
+    };
+    let begun = client
+        .command(Command::Conversation(
+            ConversationCommand::BeginAttachment {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("restart-thread").unwrap(),
+                client_upload_id: format!("upload-{name}"),
+                filename: name.into(),
+                media_type_hint: media_type.into(),
+                byte_length,
+            },
+        ))
+        .await
+        .expect("the core begins the upload");
+    let ConversationResult::AttachmentBegun { upload_id, .. } = conversation(begun) else {
+        panic!("the upload begins");
+    };
+    let appended = client
+        .command(Command::Conversation(
+            ConversationCommand::AppendAttachment {
+                upload_id: upload_id.clone(),
+                offset: 0,
+                data_base64: data_base64.into(),
+            },
+        ))
+        .await
+        .expect("the core takes the bytes");
+    let ConversationResult::AttachmentAppended { next_offset } = conversation(appended) else {
+        panic!("the bytes are appended");
+    };
+    assert_eq!(next_offset, byte_length);
+    let finished = client
+        .command(Command::Conversation(
+            ConversationCommand::FinishAttachment { upload_id },
+        ))
+        .await
+        .expect("the core finishes the upload");
+    let ConversationResult::AttachmentFinished(reference) = conversation(finished) else {
+        panic!("the upload finishes");
+    };
+    assert_eq!(reference.media_type, media_type);
+    reference.id
+}
+
+/// The follow-up dropped before the restart, as the successor lists it and gives its words
+/// back, asked over the successor's wire only.
+async fn observe_queued(client: &WorkbenchClient) -> QueuedAfter {
+    let thread = ThreadId::new("restart-thread").unwrap();
+    let submission = SubmissionId::new("queued").unwrap();
+    let receipt = receipt_of(client, &thread, &submission).await;
+    let draft = match client
+        .query(Query::Conversation(ConversationQuery::GetInputDraft(
+            GetInputDraft {
+                thread: thread.clone(),
+                submission_id: submission.clone(),
+            },
+        )))
+        .await
+    {
+        Ok(QueryReply::Conversation(ConversationReply::InputDraft(draft))) => Ok(draft),
+        Err(workbench_client::ClientError::Server(error)) => Err(error.code),
+        other => panic!("unexpected answer to the words of the input: {other:?}"),
+    };
+    QueuedAfter { receipt, draft }
+}
+
+/// The receipt of `submission` among the thread's, read page by page.
+async fn receipt_of(
+    client: &WorkbenchClient,
+    thread: &ThreadId,
+    submission: &SubmissionId,
+) -> Option<InputReceipt> {
+    let mut cursor = None;
+    loop {
+        let Ok(QueryReply::Conversation(ConversationReply::InputReceipts(page))) = client
+            .query(Query::Conversation(ConversationQuery::GetInputReceipts(
+                ThreadQuery {
+                    thread: thread.clone(),
+                    page: PageRequest {
+                        cursor: cursor.take(),
+                        ..Default::default()
+                    },
+                },
+            )))
+            .await
+        else {
+            panic!("the successor lists the thread's input receipts");
+        };
+        if let Some(found) = page
+            .items
+            .into_iter()
+            .find(|r| &r.submission_id == submission)
+        {
+            return Some(found);
+        }
+        cursor = page.next_cursor;
+        cursor.as_ref()?;
     }
 }
 

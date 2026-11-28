@@ -203,6 +203,7 @@ fn epoch_replacement_keeps_human_input_and_deduplicates_thread_events() {
         Draft {
             text: "unsent".into(),
             revision: 5,
+            ..Default::default()
         },
     );
     shared.attachment_drafts.insert(
@@ -253,6 +254,7 @@ fn older_history_prepends_but_refresh_replaces_without_reordering_old_pages() {
             text: index.to_string(),
         },
         tool: None,
+        presentation: None,
     };
     let page = |items| Page {
         items,

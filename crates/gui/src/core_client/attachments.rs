@@ -147,6 +147,7 @@ impl super::Shared {
         if drafts.is_empty() {
             self.attachment_drafts.remove(thread);
         }
+        self.touch_attachments(thread);
         Some(removed.upload_id)
     }
 }

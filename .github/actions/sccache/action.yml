@@ -1,0 +1,65 @@
+name: sccache
+description: >-
+  Prepare sccache for one purpose of CI: install the pinned version, restore the
+  newest compatible archive of that purpose into a runner-local directory and start
+  the server with that directory and its limit (scripts/sccache-ci.sh). It saves
+  nothing and exports no environment variable to the later steps: the compiler
+  wrapper belongs to the env of the build step that wants it, and a miss only
+  means the build starts from an empty local cache. Call it after the
+  rust-cache restore, with the Rust toolchain installed.
+inputs:
+  purpose:
+    description: The cache purpose (see scripts/sccache-ci.sh), for example product-release.
+    required: true
+outputs:
+  dir:
+    description: The local cache directory; the value of SCCACHE_DIR for the steps that use sccache.
+    value: ${{ steps.plan.outputs.dir }}
+  size:
+    description: The local size limit; the value of SCCACHE_CACHE_SIZE for those steps.
+    value: ${{ steps.plan.outputs.size }}
+  key:
+    description: The key a main push saves the archive under.
+    value: ${{ steps.plan.outputs.key }}
+  matched-key:
+    description: The key of the archive that was restored, empty on a miss.
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        PURPOSE: ${{ inputs.purpose }}
+      run: scripts/sccache-ci.sh plan "$PURPOSE" >> "$GITHUB_OUTPUT"
+    - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      with:
+        tool: sccache@${{ steps.plan.outputs.version }}
+        fallback: none
+    # Any archive of this purpose, toolchain and sccache version: the generation
+    # number is the only part of the key a restore ignores. A pull request has no
+    # key of its own to find, so the prefix is what it restores.
+    - id: restore
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.plan.outputs.dir }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
+    - shell: bash
+      env:
+        PURPOSE: ${{ inputs.purpose }}
+        SCCACHE_DIR: ${{ steps.plan.outputs.dir }}
+        SCCACHE_CACHE_SIZE: ${{ steps.plan.outputs.size }}
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        {
+          echo "### sccache restore ($PURPOSE)"
+          echo
+          if [ -n "$MATCHED_KEY" ]; then
+            echo "restored: \`$MATCHED_KEY\`"
+          else
+            echo "no compatible archive: the build starts from an empty local cache"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        scripts/sccache-ci.sh start "$PURPOSE"
