@@ -144,6 +144,13 @@ jobs:
       # failures, name collisions, timeout and interruption.
       - name: Reproduction wrapper regression tests
         run: scripts/tests/test_reproduce_under_limits.sh
+      # The sccache cache: the key, the server settings, the statistics and the
+      # decision to save (mock sccache, rustc and gh), and which generations the
+      # retirement may delete (fixtures in the shape of the cache listing API).
+      - name: sccache key, save decision and generation retirement
+        run: |
+          scripts/tests/test_sccache_ci.sh
+          scripts/tests/test_sccache_generations.sh
       # The cached .debs of apt-install are only installed after they verify against
       # the runner's Ubuntu archive keyring, and its failure paths (dpkg, apt-get,
       # an unverified cache, what may be saved) behave as documented.
@@ -330,9 +337,21 @@ jobs:
   # through EVORCH_PRODUCT_CORE_EXE / EVORCH_PRODUCT_MANIFEST and
   # EVORCH_PROCESS_GUARD_BUNDLE (crates/test-support/src/product_artifact.rs).
   # A test build never touches it.
+  #
+  # sccache serves the compilation of the library crates of that build from a
+  # runner-local archive (.github/actions/sccache, purpose product-release). Every
+  # run restores it after the rust-cache restore; only a main push, on its first
+  # attempt, saves a new generation, after the guard tests and the upload have
+  # succeeded and only when scripts/sccache-ci.sh gate allows it. The wrapper is
+  # set in the env of the build step alone.
   product-artifact:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The save decision lists this repository's caches (actions: read); nothing
+    # else is granted. The workflow has no top-level permissions.
+    permissions:
+      contents: read
+      actions: read
     env:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     steps:
@@ -349,7 +368,15 @@ jobs:
         with:
           shared-key: ${{ runner.os }}-product
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: sccache
+        uses: ./.github/actions/sccache
+        with:
+          purpose: product-release
       - name: Build and seal the product artifact
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
         run: |
           started=$SECONDS
           scripts/product-artifact.sh build "$RUNNER_TEMP/evorch-product" > /dev/null
@@ -368,6 +395,13 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # Right after the last build of the job: the statistics, then the server stops.
+      - name: Record the sccache statistics and stop the server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
+        run: scripts/sccache-ci.sh finish product-release
       - name: Guard artifact regression and mutation tests
         run: EVORCH_PROCESS_GUARD_BUNDLE="$RUNNER_TEMP/evorch-product/guard-bundle.json" scripts/tests/test_guard_artifact.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -379,6 +413,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: ${{ runner.temp }}/evorch-product
+      # A pull request only restored the archive above: it neither decides nor saves.
+      - name: Decide whether to save the sccache archive
+        id: sccache-gate
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sccache-ci.sh gate product-release >> "$GITHUB_OUTPUT"
+      - name: Save the sccache archive
+        if: ${{ steps.sccache-gate.outputs.save == 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.sccache.outputs.dir }}
+          key: ${{ steps.sccache.outputs.key }}
 
   # The workspace test suite, one job per crate group (scripts/ci-test-groups.json
   # is the single definition; the matrix below repeats its group names and shard
@@ -677,6 +724,28 @@ jobs:
           else
             echo "target/ci-shared is absent"
           fi
+
+  # Retires the superseded sccache generations (scripts/sccache-generations.sh)
+  # after a main push's writers: only the sccache entries of main, found by their
+  # whole key, and never the newest generation of a purpose. It is not part of
+  # the `ci` gate. The script is the one this main commit checked out, and this is
+  # the only job that may delete caches (actions: write).
+  sccache-prune:
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: product-artifact
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Retire superseded sccache generations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sccache-generations.sh prune
 
   # nix run / nix build が cargo test では拾えない sandbox 固有の失敗
   # (DNS resolver 初期化等) で壊れたまま main に入るのを防ぐ (2026-09-14 事象)。
