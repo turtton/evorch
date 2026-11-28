@@ -186,32 +186,52 @@ fn edit_puts_the_text_in_the_composer_only_after_the_withdrawal_succeeded() {
     screen.harness.get_by_label("Re-attach 1 file");
 }
 
-// Given: an Edit whose withdrawal is refused because the agent adopted the input
-// Then: the composer and the hint are unchanged and the queue says why
+// Given: an Edit whose withdrawal found no matching input (even if the receipt still says
+//        Accepted), or conflicted because the input had already been consumed
+// Then: the composer, hint and queue row are unchanged, and the notice does not assume delivery
 #[test]
-fn a_refused_withdrawal_leaves_the_composer_alone() {
-    let mut screen = queue_screen();
-    let next = screen.press_and_read("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
-    let [(tag, _)] = next.as_slice() else {
-        panic!()
-    };
-    let refused = FeatureError {
-        code: Some(ErrorCode::Conflict),
-        ..FeatureError::new("adopted")
-    };
+fn a_refused_withdrawal_leaves_the_composer_and_queue_alone() {
+    for (code, reason, notice) in [
+        (
+            ErrorCode::NotFound,
+            "unknown queued message",
+            "The input to take back was not found. Edit was not applied, and delivery could not be confirmed.",
+        ),
+        (
+            ErrorCode::Conflict,
+            "message already consumed or withdrawn",
+            "The input is no longer available to take back. Edit was not applied, and delivery could not be confirmed.",
+        ),
+    ] {
+        let mut screen = queue_screen();
+        let next = screen.press_and_read("Edit", 0, draft_of("sub-a", "accepted", 2, 3));
+        let [(tag, request)] = next.as_slice() else {
+            panic!("one withdrawal, got {} requests", next.len());
+        };
+        assert!(is_withdraw(request), "{request:?}");
+        let refused = FeatureError {
+            code: Some(code),
+            ..FeatureError::new(reason)
+        };
 
-    screen.answer(*tag, FeatureReply::Command(Err(refused)));
+        screen.answer(*tag, FeatureReply::Command(Err(refused)));
 
-    assert_eq!(screen.composer_text(), "");
-    screen
-        .harness
-        .get_by_label_contains("already took this input");
-    assert!(
-        screen
-            .harness
-            .query_by_label_contains("Re-attach")
-            .is_none()
-    );
+        assert_eq!(screen.composer_text(), "");
+        screen.harness.get_by_label(notice);
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Re-attach")
+                .is_none()
+        );
+        assert_eq!(
+            screen.shared.lock().unwrap().cache.receipts.get("sub-a"),
+            Some(&receipt("sub-a", "accepted", 2, 3)),
+        );
+        screen.harness.get_by_label_contains("Queued follow-up");
+        screen.harness.get_by_label_contains("words of sub-a");
+        screen.harness.get_by_label("Edit");
+    }
 }
 
 // Given: a dropped and an unknown follow-up

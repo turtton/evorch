@@ -561,8 +561,11 @@ fn read_failure(error: &FeatureError) -> String {
 
 fn withdraw_failure(error: &FeatureError) -> String {
     match error.code {
-        Some(ErrorCode::Conflict | ErrorCode::NotFound) => {
-            "The agent already took this input, so it cannot be taken back.".into()
+        Some(ErrorCode::NotFound) => {
+            "The input to take back was not found. Edit was not applied, and delivery could not be confirmed.".into()
+        }
+        Some(ErrorCode::Conflict) => {
+            "The input is no longer available to take back. Edit was not applied, and delivery could not be confirmed.".into()
         }
         _ => format!("The input could not be taken back: {}", error.message),
     }
@@ -717,7 +720,7 @@ mod tests {
         queued.sent(2);
         let refused = FeatureError {
             code: Some(ErrorCode::Conflict),
-            ..FeatureError::new("adopted")
+            ..FeatureError::new("message already consumed or withdrawn")
         };
 
         queued.withdraw_reply(2, Err(refused));
@@ -725,7 +728,12 @@ mod tests {
         assert_eq!(queued.poll(Some(&thread()), unchanged), Poll::Nothing);
         let view = queued.view();
         assert!(view.busy.is_none());
-        assert!(view.failure.unwrap().message.contains("already took"));
+        assert!(
+            view.failure
+                .unwrap()
+                .message
+                .contains("no longer available to take back")
+        );
     }
 
     // Given: the composer changed, the selection moved away and came back, or the
