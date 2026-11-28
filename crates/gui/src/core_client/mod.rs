@@ -45,6 +45,17 @@ use workspace_ui::KeyAction;
 pub struct Draft {
     pub text: String,
     pub revision: u64,
+    /// What a restored input carried that the person has to add again (E7).
+    pub reattach: conversation::Reattach,
+}
+
+impl Draft {
+    /// The draft is sent or dropped: no words, and nothing left to add again.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.revision += 1;
+        self.reattach = conversation::Reattach::default();
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +70,8 @@ pub struct Shared {
     pub new_conversations: BTreeMap<ProjectId, ThreadId>,
     pub sending: std::collections::BTreeSet<String>,
     pub loading_attachments: BTreeMap<String, usize>,
+    /// Counts the attachment operations of each thread's composer (see `touch_attachments`).
+    pub attachment_epochs: BTreeMap<String, u64>,
     pub outcome_unknown: std::collections::BTreeSet<String>,
     pub connected: bool,
     pub status: String,
@@ -81,7 +94,20 @@ impl Shared {
         if !self.can_discard_attachments(thread) {
             return None;
         }
+        self.drop_attachment_drafts(thread)
+    }
+
+    /// Takes every pending file of `thread`, as an accepted message does.
+    pub fn drop_attachment_drafts(&mut self, thread: &str) -> Option<Vec<ClientAttachmentDraft>> {
+        self.touch_attachments(thread);
         self.attachment_drafts.remove(thread)
+    }
+
+    /// An attachment operation of `thread` (a file added, removed, read or taken by a send):
+    /// an Edit or Restore that began before it no longer finds its composer as it was, even
+    /// when the files look the same again.
+    pub fn touch_attachments(&mut self, thread: &str) {
+        *self.attachment_epochs.entry(thread.to_owned()).or_default() += 1;
     }
     pub fn can_discard_attachments(&self, thread: &str) -> bool {
         can_discard_attachments(
@@ -116,6 +142,13 @@ impl Shared {
         thread: &str,
         file: AttachmentFile,
     ) -> &mut ClientAttachmentDraft {
+        let known = self
+            .attachment_drafts
+            .get(thread)
+            .is_some_and(|drafts| drafts.iter().any(|draft| draft.id == file.draft_id));
+        if !known {
+            self.touch_attachments(thread);
+        }
         let drafts = self.attachment_drafts.entry(thread.to_owned()).or_default();
         let position = drafts
             .iter()
@@ -602,6 +635,7 @@ impl CoreClientScreen {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(count) = shared.loading_attachments.get_mut(thread.as_str()) {
                 *count = count.saturating_sub(1);
+                shared.touch_attachments(thread.as_str());
             }
             match result.files {
                 Ok(files) => {
@@ -710,10 +744,11 @@ fn apply_navigation(
     selected: &mut Option<ThreadId>,
     navigation: Navigation,
 ) -> bool {
-    match navigation {
+    let opened = match navigation {
         Navigation::SelectProject(id) => {
             *project = Some(id);
             *selected = None;
+            false
         }
         Navigation::SelectThread {
             project: id,
@@ -722,6 +757,7 @@ fn apply_navigation(
             *project = Some(id);
             *selected = Some(thread.clone());
             enqueue(tx, shared, Action::History(thread, None, false));
+            false
         }
         Navigation::NewConversation(id) => {
             // One unsent conversation per project: opening it again returns to its draft.
@@ -732,10 +768,11 @@ fn apply_navigation(
                 .clone();
             *project = Some(id);
             *selected = Some(thread);
-            return true;
+            true
         }
-    }
-    false
+    };
+    conversation::queue_selected(shared, selected.as_ref());
+    opened
 }
 
 /// Once connected with nothing selected, select what the session file kept: its thread
@@ -829,6 +866,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             }
             image.uploading = true;
         }
+        Action::Receipts(thread) => shared.cache.receipts_loading(thread.as_str()),
         Action::History(thread, None, false) => {
             // No session can consume this read. The selected thread is asked for
             // after the next projection, even when selection happened offline.
@@ -881,6 +919,9 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     .attachment_draft(project, thread.as_str(), file)
                     .uploading = false;
             }
+            Action::Receipts(thread) => shared
+                .cache
+                .receipts_read(thread.as_str(), Err(QUEUE_FULL.into())),
             Action::History(thread, None, false) => shared.cache.history_not_asked(thread.as_str()),
             // The run's first page was not asked for: the next frame asks again.
             Action::History(_, Some(run), false) => shared.cache.forget_run(run.as_str()),
@@ -1183,6 +1224,7 @@ impl CoreClientScreen {
                 shell::Effect::Goal(_)
                     | shell::Effect::AskBtw { .. }
                     | shell::Effect::CloseBtw(_)
+                    | shell::Effect::Queue(_)
                     | shell::Effect::Lane(_)
                     | shell::Effect::PullRequest(_)
                     | shell::Effect::PullRequestChip(_)
@@ -1236,6 +1278,19 @@ impl CoreClientScreen {
                 navigation,
             );
             shell::focus(&mut self.dock, shell::CoreTab::Conversation);
+        }
+        let needs = conversation::settle_queue(
+            &self.actions,
+            &mut shared,
+            &mut self.conversation,
+            self.selected.as_ref(),
+        );
+        let receipts_asked = needs.receipts.is_some();
+        if let Some(thread) = needs.receipts {
+            enqueue(&self.actions, &mut shared, Action::Receipts(thread));
+        }
+        if needs.repaint || receipts_asked {
+            ui.ctx().request_repaint();
         }
         // Closing a file tab or a reset layout drops its preview.
         self.local.sweep_files(ui.ctx(), &self.dock);
@@ -1376,6 +1431,7 @@ fn apply_effect(
                     execution.ask_btw(thread, operation, question);
                 }
             }
+            shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
             shell::Effect::CloseBtw(thread) => {
                 if let Some(execution) = shared.features.execution_mut() {
                     execution.close_btw(&thread);
