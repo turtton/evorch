@@ -1034,10 +1034,9 @@ mod tests {
 
     // Given: a table wider than the pane, followed by a long unbroken paragraph and a short one
     // When: the transcript is drawn in a 200px pane
-    // Then: the paragraph wraps inside the pane instead of running on at the table's width
+    // Then: the paragraph wraps, and what is drawn of it stays inside the pane's inset
     #[test]
     fn prose_after_a_wide_table_wraps_inside_the_pane() {
-        use egui_kittest::kittest::Queryable;
         let table = format!(
             "| First | Second |\n| --- | --- |\n| {} | {} |",
             "wide".repeat(30),
@@ -1057,6 +1056,7 @@ mod tests {
             .with_size(egui::vec2(600.0, 1200.0))
             .build_ui_state(
                 |ui, state: &mut State| {
+                    crate::theme::install(ui.ctx());
                     ui.set_width(200.0);
                     let thread = ThreadId::new("thr").unwrap();
                     transcript(
@@ -1076,10 +1076,21 @@ mod tests {
                 state,
             );
         harness.run_steps(3);
-        let prose = harness.get_by_label(&long).rect();
-        let short = harness.get_by_label("short").rect();
-        assert!(prose.height() > 2.0 * short.height(), "{prose:?} {short:?}");
-        assert!(prose.right() <= 8.0 + 200.0, "{prose:?}");
+        let prose = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == long => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the paragraph is drawn");
+        assert!(prose.galley.rows.len() > 1, "the paragraph wraps");
+        let right = prose.pos.x + prose.galley.mesh_bounds.right();
+        assert!(
+            right <= 8.0 + 200.0 - crate::theme::tokens::SP_1,
+            "the drawn text reaches {right}, past the inset of the 200px pane"
+        );
     }
 
     // Given: a call whose input and result are plain text, opened

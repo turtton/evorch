@@ -593,47 +593,104 @@ fn a_thread_click_selects_it_and_loads_history() {
     assert_eq!(screen.harness.state().selected, Some(thr_2));
 }
 
-// Given: the Projects tab, whose roots offer a pin
-// When: the first one's ☆ is pressed
-// Then: the core is asked to pin that thread's family, and no row offers Fork or a menu
+// Given: the Projects tab at a wide and a narrow window, whose roots offer a pin
+// When: the ☆ of the row "Migrate the lane table" is pressed
+// Then: no row offers Fork, a menu, Pause or Resume at either width, and the core is asked to
+//       pin the family of that row's thread, not of another row
 #[test]
-fn a_thread_row_pins_its_family_and_offers_no_fork_control() {
+fn a_thread_row_pins_its_own_family_and_offers_no_fork_pause_or_resume() {
     use workbench_protocol::commands::Command;
     use workbench_protocol::namespaces::workspace::WorkspaceCommand;
-    let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.settle();
-    assert!(screen.harness.query_by_label("Fork").is_none());
-    assert!(screen.harness.query_by_label("⋯").is_none());
-    screen.harness.get_all_by_label("☆").next().unwrap().click();
-    let mut pinned = Vec::new();
-    for _ in 0..16 {
-        screen.harness.run_steps(1);
-        while let Ok(action) = screen.actions.try_recv() {
-            match action {
-                Action::Feature(FeatureAction {
-                    feature: FeatureId::Workspace,
-                    tag,
-                    request: FeatureRequest::Query(Query::Workspace(query)),
-                }) => {
-                    let reply = FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))));
-                    let mut shared = screen.shared.lock().unwrap();
-                    shared.features.reply(FeatureId::Workspace, tag, reply);
+    for size in [egui::vec2(1440.0, 900.0), egui::vec2(1024.0, 768.0)] {
+        let mut screen = screen(size);
+        screen.settle();
+        for absent in ["Fork", "⋯", "Pause", "Resume"] {
+            assert!(screen.harness.query_by_label(absent).is_none(), "{absent}");
+        }
+        let title = screen.harness.get_by_label("Migrate the lane table").rect();
+        let pin = screen
+            .harness
+            .get_all_by_label("☆")
+            .find(|pin| {
+                pin.rect().center().y > title.top() && pin.rect().center().y < title.bottom()
+            })
+            .expect("the row offers a pin");
+        pin.click();
+        let mut pinned = Vec::new();
+        for _ in 0..16 {
+            screen.harness.run_steps(1);
+            while let Ok(action) = screen.actions.try_recv() {
+                match action {
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace,
+                        tag,
+                        request: FeatureRequest::Query(Query::Workspace(query)),
+                    }) => {
+                        let reply = FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))));
+                        let mut shared = screen.shared.lock().unwrap();
+                        shared.features.reply(FeatureId::Workspace, tag, reply);
+                    }
+                    Action::Feature(FeatureAction {
+                        request: FeatureRequest::Command(Command::Workspace(command)),
+                        ..
+                    }) => pinned.push(command),
+                    _ => {}
                 }
-                Action::Feature(FeatureAction {
-                    request: FeatureRequest::Command(Command::Workspace(command)),
-                    ..
-                }) => pinned.push(command),
-                _ => {}
+            }
+            if !pinned.is_empty() {
+                break;
             }
         }
-        if !pinned.is_empty() {
-            break;
-        }
+        let [WorkspaceCommand::SetFamilyPinned(pin)] = pinned.as_slice() else {
+            panic!("one pin command: {pinned:?}");
+        };
+        assert_eq!(pin.thread.as_str(), "thr-7");
+        assert!(pin.pinned, "an unpinned root is pinned, not unpinned");
     }
-    let [WorkspaceCommand::SetFamilyPinned(pin)] = pinned.as_slice() else {
-        panic!("one pin command: {pinned:?}");
+}
+
+// Given: the Projects tab (a question on thr-1, approvals on thr-1 and its child thr-4), and
+//        the same tab when nothing waits for the person
+// Then: the question is named on thr-1's row once and the child's approval on its own row once,
+//       and without any question or approval no row carries an attention label
+#[test]
+fn an_attention_label_is_drawn_once_on_the_row_that_owns_it_and_never_without_attention() {
+    let attention = |screen: &Screen, text: &str| {
+        screen
+            .harness
+            .query_all_by_label(&format!("Thread attention: {text}"))
+            .count()
     };
-    assert!(pin.pinned, "an unpinned root is pinned, not unpinned");
+    let mut waiting = screen(egui::vec2(1440.0, 900.0));
+    waiting.settle();
+    assert_eq!(
+        attention(
+            &waiting,
+            "Answer needed: this thread has an unanswered question"
+        ),
+        1
+    );
+    assert_eq!(
+        attention(&waiting, "Approval needed: a tool call is waiting"),
+        1
+    );
+
+    let mut quiet = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::local::LocalPanes::new(Arc::new(crate::diff::FixtureDiffSource::empty()), None),
+        |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+        },
+    );
+    quiet.settle();
+    assert_eq!(
+        quiet
+            .harness
+            .query_all_by_label_contains("Thread attention:")
+            .count(),
+        0
+    );
 }
 
 // Given: the conversation of thr-1 with an empty draft, then drafts of 3, 10, 40 and 80 lines

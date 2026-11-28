@@ -90,8 +90,8 @@ pub fn parse_input(raw: &str) -> ComposerInput<'_> {
     }
 }
 
-/// [`completions`] limited to the commands named in `offered`, when given,
-/// still in declaration order.
+/// The commands whose name starts with the command word typed so far, limited to the ones
+/// named in `offered` when given, in declaration order. Nothing once the draft has whitespace.
 pub fn completions_among(raw: &str, offered: Option<&[&str]>) -> Vec<&'static SlashCommandSpec> {
     let Some(prefix) = raw.strip_prefix('/') else {
         return Vec::new();
@@ -105,7 +105,8 @@ pub fn completions_among(raw: &str, offered: Option<&[&str]>) -> Vec<&'static Sl
         .collect()
 }
 
-/// [`help_text`] limited to the commands named in `offered`, when given.
+/// Lists the commands in declaration order, without a trailing newline, limited to the ones
+/// named in `offered` when given.
 pub fn help_text_among(offered: Option<&[&str]>) -> String {
     SLASH_COMMANDS
         .iter()

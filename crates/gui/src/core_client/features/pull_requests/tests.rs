@@ -1550,6 +1550,20 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
     );
 }
 
+/// Wording of the agent-facing harness notice, which a person reading the bar must never see.
+const NOTICE_WORDS: [&str; 10] = [
+    "untrusted",
+    "Untrusted",
+    "external data",
+    "instruction",
+    "not from the user",
+    "data_not_instructions",
+    "harness-notice",
+    "ci-log-data",
+    "信頼",
+    "ユーザー発言",
+];
+
 // Given: a failing bar with auto fix on, whose title is very long, drawn expanded
 // Then: Send to agent, Unlink and Refresh stay inside the bar's width, and no label carries
 // the agent-facing wording of a harness notice (untrusted data, instructions, the wrapper)
@@ -1564,14 +1578,27 @@ fn a_long_title_leaves_the_controls_in_reach_and_the_bar_never_shows_notice_word
             "{control} runs off the bar: {rect:?}"
         );
     }
-    for word in [
-        "untrusted",
-        "Untrusted",
-        "external data",
-        "instruction",
-        "harness-notice",
-        "ci-log-data",
-    ] {
+    for word in NOTICE_WORDS {
         assert!(!has_label_containing(&harness, word), "{word}");
     }
+}
+
+// Given: a failing linked thread whose auto fix the core has not answered yet, drawn expanded
+// Then: the bar offers Refresh and Unlink and no other operation (nothing to send, no switch),
+// and none of its labels carries notice wording, in English or Japanese
+#[test]
+fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wording() {
+    let mut shown = failing(view(true));
+    shown.auto_fix = None;
+    let harness = drawn_bar(shown, true);
+    let mut buttons: Vec<String> = harness
+        .query_all_by_role(Role::Button)
+        .filter_map(|node| node.accesskit_node().label().map(|label| label.to_string()))
+        .collect();
+    buttons.sort();
+    assert_eq!(buttons, ["Collapse pull request", "Refresh", "Unlink"]);
+    for word in NOTICE_WORDS {
+        assert!(!has_label_containing(&harness, word), "{word}");
+    }
+    assert!(!has_label(&harness, "Send to agent"));
 }

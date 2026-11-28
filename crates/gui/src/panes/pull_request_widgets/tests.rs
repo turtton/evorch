@@ -96,6 +96,71 @@ fn a_check_label_nobody_knows_is_shown_as_it_is() {
     assert_eq!(verdict_of_labels(&[unknown], true), Verdict::Pending);
 }
 
+// Given: check lists mixing the finished and unfinished, every conclusion the facts carry, and
+// complete and partial lists
+// When: the verdict is taken over their labels
+// Then: a finished failure fails the list whether or not it is complete or others still run;
+// otherwise an unfinished check keeps it pending; otherwise an empty or partial list is unknown
+// (a partial list never passes); otherwise it passes only if every check passed
+#[test]
+fn the_verdict_over_labels_combines_completion_conclusion_and_the_lists_completeness() {
+    fn row<'a>(status: &'a str, conclusion: Option<&'a str>) -> CheckRow<'a> {
+        CheckRow {
+            name: "check",
+            status,
+            conclusion,
+        }
+    }
+    let done = |conclusion| row("completed", Some(conclusion));
+    let cases: Vec<(Vec<CheckRow<'_>>, bool, Verdict)> = vec![
+        (vec![], true, Verdict::Unknown),
+        (vec![], false, Verdict::Unknown),
+        (vec![done("success")], true, Verdict::Passing),
+        (vec![done("success")], false, Verdict::Unknown),
+        (
+            vec![done("success"), done("neutral"), done("skipped")],
+            true,
+            Verdict::Passing,
+        ),
+        (vec![done("failure")], true, Verdict::Failing),
+        (vec![done("failure")], false, Verdict::Failing),
+        (vec![done("timed_out")], true, Verdict::Failing),
+        (vec![done("startup_failure")], true, Verdict::Failing),
+        (
+            vec![row("in_progress", None), done("failure")],
+            false,
+            Verdict::Failing,
+        ),
+        (vec![row("in_progress", None)], true, Verdict::Pending),
+        (vec![row("queued", None)], false, Verdict::Pending),
+        (
+            vec![done("success"), row("in_progress", None)],
+            true,
+            Verdict::Pending,
+        ),
+        (
+            vec![row("in_progress", Some("failure"))],
+            true,
+            Verdict::Pending,
+        ),
+        (vec![done("cancelled")], true, Verdict::Unsettled),
+        (vec![row("completed", None)], true, Verdict::Unsettled),
+        (
+            vec![done("success"), done("action_required")],
+            true,
+            Verdict::Unsettled,
+        ),
+        (vec![done("cancelled")], false, Verdict::Unknown),
+    ];
+    for (checks, complete, expected) in cases {
+        assert_eq!(
+            verdict_of_labels(&checks, complete),
+            expected,
+            "{checks:?} complete={complete}"
+        );
+    }
+}
+
 fn link_button_disabled(input: &str, ready: bool) -> bool {
     let reading = Reading::unchecked(input);
     let mut text = input.to_owned();
