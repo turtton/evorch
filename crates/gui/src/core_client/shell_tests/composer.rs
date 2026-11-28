@@ -1097,6 +1097,32 @@ fn enter_waits_for_the_ime_composition_to_commit() {
     );
 }
 
+// Given: a focused composer
+// When: a slash prefix is typed one character at a time, and a space ends the completion
+// Then: the draft keeps what was typed and the composer keeps the focus through each step, so the
+//       next character still lands in it
+#[test]
+fn the_composer_keeps_its_focus_while_completions_come_and_go() {
+    let mut screen = composer();
+    for (typed, draft) in [("/", "/"), ("g", "/g"), ("o", "/go"), (" ", "/go ")] {
+        if draft == "/" {
+            screen.type_message(typed);
+        } else {
+            screen.harness.get_by_label("Message").type_text(typed);
+            screen.harness.run_steps(2);
+        }
+        assert_eq!(screen.draft("thr-1"), draft);
+        assert!(
+            screen
+                .harness
+                .ctx
+                .memory(|memory| memory.focused())
+                .is_some(),
+            "focus lost after {draft:?}"
+        );
+    }
+}
+
 // Given: "/" typed in the focused composer
 // When: a candidate is clicked, and in another try Shift+Tab then Enter are used
 // Then: the click fills the draft with that command; Shift+Tab moves the highlight backwards,
