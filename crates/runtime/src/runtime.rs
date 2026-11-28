@@ -47,7 +47,7 @@ pub use recovery_activation::{
 pub use restart_handoff::PlannedToolSchemaBoundary;
 pub use restart_transaction::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
-    RestartRecipeMember, RestartRecipeObservation,
+    RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
 };
 mod nested_orchestrator;
 mod output;

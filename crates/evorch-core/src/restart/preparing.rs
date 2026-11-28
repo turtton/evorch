@@ -306,7 +306,7 @@ impl RestartCoordinator {
         let members = self
             .0
             .runtime
-            .restart_recipe_inventory()
+            .restart_recipe_diagnostic_members()
             .unwrap_or_default();
         if let Some(cause) =
             public::archived_child_for_ledger_change(&expected.ledgers, actual, &members)
@@ -315,9 +315,9 @@ impl RestartCoordinator {
         }
         let (thread, root) = public::first_changed_ledger(&expected.ledgers, actual)?;
         let root = root.or_else(|| {
-            members
-                .iter()
-                .find_map(|m| (m.thread.as_deref() == Some(thread)).then_some(m.root))
+            members.iter().find_map(|m| {
+                (m.parent.is_none() && m.thread.as_deref() == Some(thread)).then_some(m.run)
+            })
         })?;
         Some(PreparationCause::new(
             root,

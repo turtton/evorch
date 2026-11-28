@@ -172,7 +172,7 @@ impl PublicRestartCoordinator {
                 .core
                 .0
                 .runtime
-                .restart_recipe_inventory()
+                .restart_recipe_diagnostic_members()
                 .unwrap_or_default();
             if let Some(cause) = archived_child_for_ledger_change(expected, actual, &members) {
                 return Err(refused(&cause.archived_child_message()));
@@ -245,9 +245,9 @@ pub(crate) fn compare_ledgers(
 pub(crate) fn archived_child_for_ledger_change(
     expected: &RecipeLedgers,
     actual: &RecipeLedgers,
-    members: &[runtime::RestartRecipeMember],
+    members: &[runtime::RestartRecipeDiagnosticMember],
 ) -> Option<crate::restart::PreparationCause> {
-    crate::restart::PreparationCause::archived_child(members, |thread| {
+    crate::restart::PreparationCause::archived_child(members.iter().cloned(), |thread| {
         actual.get(thread) != expected.get(thread)
             && actual.get(thread).is_some_and(|l| l.archive.is_archived())
     })

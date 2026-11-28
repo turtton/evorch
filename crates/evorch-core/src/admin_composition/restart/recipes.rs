@@ -133,12 +133,14 @@ impl HostRecipeSource {
         // A captured parent must not accidentally grant its children fresh
         // authority. Check children first so an archived root cannot mask the
         // actual blocker with the generic missing-binding failure.
-        if let Some(child) = PreparationCause::archived_child(&members, |thread| {
-            bindings
-                .ledgers
-                .get(thread)
-                .is_some_and(|l| l.archive.is_archived())
-        }) {
+        if let Some(child) =
+            PreparationCause::archived_child(members.iter().map(Into::into), |thread| {
+                bindings
+                    .ledgers
+                    .get(thread)
+                    .is_some_and(|l| l.archive.is_archived())
+            })
+        {
             let failure = archived_child_without_authority(&child);
             *cause = Some(child);
             return Err(failure);
@@ -366,9 +368,11 @@ fn read_recipes(
         let expected = bindings.ledgers.get(thread).ok_or_else(binding_changed)?;
         let actual = read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?;
         if let Err(failure) = check_ledger(thread, Some(member.root), expected, &actual) {
-            if let Some(child) = PreparationCause::archived_child(members, |t| {
-                t == thread && actual.archive.is_archived()
-            }) {
+            if let Some(child) =
+                PreparationCause::archived_child(members.iter().map(Into::into), |t| {
+                    t == thread && actual.archive.is_archived()
+                })
+            {
                 return Ok(Err((archived_child_without_authority(&child), child)));
             }
             let diagnostic = PreparationCause::new(

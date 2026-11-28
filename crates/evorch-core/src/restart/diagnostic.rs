@@ -65,10 +65,10 @@ impl PreparationCauseReason {
 
 impl PreparationCause {
     pub(crate) fn archived_child(
-        members: &[runtime::RestartRecipeMember],
+        members: impl IntoIterator<Item = runtime::RestartRecipeDiagnosticMember>,
         is_archived: impl Fn(&str) -> bool,
     ) -> Option<Self> {
-        members.iter().find_map(|m| {
+        members.into_iter().find_map(|m| {
             let thread = m.thread.as_deref()?;
             (m.active && !m.lane && m.parent.is_some() && is_archived(thread)).then(|| {
                 Self::new(

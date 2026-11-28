@@ -150,7 +150,7 @@ pub use runtime::{
 };
 pub use runtime::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
-    RestartRecipeMember, RestartRecipeObservation,
+    RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
 };
 pub use skill::{
     SkillDiagnostic, SkillEntry, SkillFrontmatter, SkillLoadError, SkillRegistry,
