@@ -1064,7 +1064,8 @@ mod tests {
 
     use super::{
         Attention, Hidden, RowAttention, RowStatus, ToolbarAction, ToolbarView, TrailingView,
-        TreeRails, attention_note, family_gap_before, nest, sidebar_toolbar, trailing_controls,
+        TreeRails, attention_note, family_gap_before, limit_families, nest, roll_up,
+        sidebar_toolbar, trailing_controls,
     };
 
     fn rows_at(depths: &[usize]) -> Vec<(usize, usize)> {
@@ -1350,5 +1351,71 @@ mod tests {
                 assert!(harness.query_by_label("☆").is_none());
             }
         }
+    }
+
+    fn ask(question: bool, approval: bool) -> Attention {
+        Attention {
+            question,
+            approval,
+            ..Attention::default()
+        }
+    }
+
+    // Given: a / a1 / a1x / a2 and b / b1, where a1x asks a question and b1 runs
+    // When: the rows are rolled up under a and under b
+    // Then: a hides a1, a1x and a2 (never itself or b's subtree) and carries the question but
+    // not b's work; b carries only b1; a row without descendants hides nothing
+    #[test]
+    fn a_collapsed_row_rolls_up_its_whole_subtree_and_stops_at_the_next_sibling() {
+        let rows = [
+            ((false, Attention::default()), 0),
+            ((false, Attention::default()), 1),
+            ((false, ask(true, false)), 2),
+            ((false, Attention::default()), 1),
+            ((false, Attention::default()), 0),
+            ((true, ask(false, true)), 1),
+        ];
+        let state = |row: &(bool, Attention)| *row;
+        assert_eq!(
+            roll_up(&rows, 0, state),
+            Hidden {
+                count: 3,
+                running: false,
+                attention: ask(true, false),
+            }
+        );
+        assert_eq!(
+            roll_up(&rows, 4, state),
+            Hidden {
+                count: 1,
+                running: true,
+                attention: ask(false, true),
+            }
+        );
+        assert_eq!(roll_up(&rows, 3, state), Hidden::default());
+    }
+
+    // Given: the families a(a-child), b and c(c-child)
+    // When: the list is limited to one family, with and without a flagged member beyond it
+    // Then: whole families are kept, a later family with a flagged member is kept as well, and
+    // the hidden families are counted
+    #[test]
+    fn the_family_limit_keeps_whole_families_and_flagged_ones_beyond_the_page() {
+        let rows = [("a", 0), ("a-child", 1), ("b", 0), ("c", 0), ("c-child", 1)];
+        fn names<'a>(rows: &[(&'a str, usize)]) -> Vec<&'a str> {
+            rows.iter().map(|(name, _)| *name).collect()
+        }
+
+        let (kept, hidden) = limit_families(&rows, 1, |_| false);
+        assert_eq!((names(&kept), hidden), (vec!["a", "a-child"], 2));
+
+        let (kept, hidden) = limit_families(&rows, 1, |name| *name == "c-child");
+        assert_eq!(
+            (names(&kept), hidden),
+            (vec!["a", "a-child", "c", "c-child"], 1)
+        );
+
+        let (kept, hidden) = limit_families(&rows, 5, |_| false);
+        assert_eq!((kept.len(), hidden), (rows.len(), 0));
     }
 }

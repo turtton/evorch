@@ -382,4 +382,133 @@ mod panel {
             vec![PlanPanelAction::Select(second.task_id)]
         );
     }
+
+    fn weighted(completed: u32, pending: u32, blocked: u32, leaves: u32) -> PlanProgress {
+        PlanProgress {
+            node_count: leaves,
+            leaf_count: leaves,
+            leaf_counts: PlanStatusValues {
+                completed: leaves - pending - blocked,
+                pending,
+                blocked,
+                ..PlanStatusValues::default()
+            },
+            weighted_ppm: PlanStatusValues {
+                completed,
+                pending: 1_000_000 - completed,
+                ..PlanStatusValues::default()
+            },
+        }
+    }
+
+    // Given: a plan of five tasks, two of them completed and one blocked, holding 40% of the
+    // weight completed
+    // When: the band is drawn
+    // Then: it gives the share, the completed count against all tasks and the blocked count,
+    // and reads as one sentence to assistive tools; with no blocked task it names none
+    #[test]
+    fn the_band_shows_the_servers_progress_counts_and_blocked_tasks() {
+        let tasks = ["a", "b", "c", "d", "e"];
+        let harness = band(plan_with_progress(
+            3,
+            &tasks,
+            None,
+            weighted(400_000, 2, 1, 5),
+        ));
+        for expected in [
+            "40%",
+            "Completed tasks: 2/5",
+            "Blocked: 1",
+            "Plan 40% complete, 2 of 5 tasks completed, 1 blocked",
+        ] {
+            assert!(
+                harness.query_all_by_label(expected).next().is_some(),
+                "{expected}"
+            );
+        }
+
+        let clean = band(plan_with_progress(
+            3,
+            &tasks,
+            None,
+            weighted(400_000, 3, 0, 5),
+        ));
+        assert!(
+            clean
+                .query_all_by_label_contains("Blocked")
+                .next()
+                .is_none()
+        );
+        assert!(
+            clean
+                .query_all_by_label("Plan 40% complete, 2 of 5 tasks completed")
+                .next()
+                .is_some()
+        );
+    }
+
+    // Given: a selected task with a blocker, a description and a result
+    // When: the panel is drawn
+    // Then: the detail names the task and shows the blocker above the description above the
+    // result, each with its text
+    #[test]
+    fn the_detail_shows_the_blocker_the_description_and_the_result_in_that_order() {
+        let mut state = plan(15, &["a", "b"], None);
+        state.select("b");
+        for request in state.requests(true) {
+            if request.kind == ReadKind::Task {
+                let node = workbench_protocol::namespaces::execution::plan::PlanNodeDetail {
+                    task_id: "b".into(),
+                    parent_id: None,
+                    position: 1,
+                    depth: 0,
+                    title: "Task b".into(),
+                    description: "Why this exists".into(),
+                    result: "What came out".into(),
+                    blocker: "Waiting for the review".into(),
+                    weight: 1,
+                    status: Some(PlanTaskStatus::Blocked),
+                    child_ids: Vec::new(),
+                    progress_ppm: PlanStatusValues::default(),
+                };
+                state.apply(
+                    request.kind,
+                    request.generation,
+                    Ok(ExecutionReply::ConversationPlanTask(Box::new(
+                        workbench_protocol::namespaces::execution::plan::PlanTaskRead {
+                            plan_id: "plan-1".into(),
+                            revision: Revision(15),
+                            node,
+                        },
+                    ))),
+                );
+            }
+        }
+        let harness = panel(state);
+        let top = |label: &str| harness.get_by_label(label).rect().top();
+        assert!(top("Blocker") < top("Description"));
+        assert!(top("Description") < top("Result"));
+        for text in ["Waiting for the review", "Why this exists", "What came out"] {
+            assert!(harness.query_all_by_label(text).next().is_some(), "{text}");
+        }
+    }
+
+    // Given: a history whose newest change removed a task that neither the tree nor the page
+    // knows a title for
+    // Then: the row names the task by its id, visibly and to a screen reader
+    #[test]
+    fn a_removed_task_is_named_in_the_history_by_its_id_when_no_title_is_saved() {
+        let removed = PlanChange::SubtreeRemoved {
+            task_id: "band-draft".into(),
+            task_ids: vec!["band-draft".into()],
+        };
+        let harness = panel(plan(15, &["a"], Some(removed)));
+        let row = harness.get_by_label_contains("Revision 15, Removed");
+        let text = {
+            let node = row.accesskit_node();
+            node.label().or_else(|| node.value()).unwrap_or_default()
+        };
+        assert!(text.ends_with(", band-draft"), "{text:?}");
+        assert!(harness.query_all_by_label("band-draft").next().is_some());
+    }
 }
