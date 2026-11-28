@@ -43,6 +43,15 @@
 #     distribution reaches only the CEF helper build and the CEF cells' step (never
 #     GITHUB_ENV; core and Chromium cells run without it). The shards, browser-e2e
 #     and cef-e2e no longer run them, and their SIGKILL cells stay.
+# 10. sccache (.github/actions/sccache, scripts/sccache-ci.sh): the wrapper is set
+#     only in the env of the build steps meant to use it, never on a job, in
+#     GITHUB_ENV or through CARGO_BUILD_RUSTC_WRAPPER; the shared composite
+#     restores and starts the server but neither saves nor writes GITHUB_ENV and
+#     calls only pinned actions; it comes after the rust-cache restore; the
+#     statistics step directly follows the build; only a main push, on its first
+#     attempt, decides and saves, after the guard tests and the upload; the one
+#     job that retires generations (sccache-prune) is the only one with
+#     actions: write and is not part of the `ci` gate.
 # Each check also fails on a mutated copy of the real files.
 # shellcheck disable=SC2016 # the workflow expression is matched literally
 set -euo pipefail
@@ -660,6 +669,204 @@ check_every_event() { # <ci.yml>
   return "$bad"
 }
 
+# --- sccache ----------------------------------------------------------------
+sccache_action=.github/actions/sccache/action.yml
+sccache_script=scripts/sccache-ci.sh
+# The steps that may set the compiler wrapper: "<job>|<step name>". A later
+# purpose adds its build steps here.
+sccache_wrapper_steps='product-artifact|Build and seal the product artifact'
+
+strip_comments() { grep -v '^[[:space:]]*#' "$1" || true; }
+
+# Index (1-based) of the first step of a job file that contains the needle.
+step_index() { # <job file> <needle>
+  awk -v needle="$2" '
+    function flush() { n++; if (!found && index(step, needle)) { print n; found = 1 } }
+    /^      - / { if (step != "") flush(); step = "" }
+    { step = step "\n" $0 }
+    END { if (step != "") flush(); exit !found }
+  ' "$1"
+}
+
+job_permissions() { # <job file>: the job's permissions as sorted "scope:level" words
+  awk '/^    permissions:/ { on = 1; next } on && /^      [a-z-]+: / { print $1 $2; next } on { exit }' "$1" | sort | tr '\n' ' '
+}
+
+check_sccache_action() { # <action.yml> <sccache-ci.sh>
+  local a=$1 script=$2 bad=0 body uses prev=0 line label
+  body=$(strip_comments "$a")
+  if grep -Eq 'GITHUB_ENV|cache/save|RUSTC_WRAPPER' <<< "$body"; then
+    echo "the sccache composite must not write GITHUB_ENV, save a cache or name a compiler wrapper" >&2
+    bad=1
+  fi
+  while read -r uses; do
+    [[ "$uses" == ./* || "$uses" =~ ^[^[:space:]]+@[0-9a-f]{40}$ ]] || { echo "the sccache composite calls an action that is not pinned by SHA: $uses" >&2; bad=1; }
+  done < <(grep -oE 'uses: [^ ]+' <<< "$body" | cut -d' ' -f2)
+  grep -qF 'tool: sccache@${{ steps.plan.outputs.version }}' <<< "$body" || { echo "the composite must install the version that the key names" >&2; bad=1; }
+  grep -qx '        fallback: none' <<< "$body" || { echo "the sccache install must not fall back to building from source" >&2; bad=1; }
+  grep -qx 'version=0.18.0' "$script" || { echo "$script must pin sccache 0.18.0" >&2; bad=1; }
+  grep -qF '        path: ${{ steps.plan.outputs.dir }}' <<< "$body" || { echo "the restore path must be the plan's directory" >&2; bad=1; }
+  grep -qF '        key: ${{ steps.plan.outputs.key }}' <<< "$body" || { echo "the restore key must be the plan's key" >&2; bad=1; }
+  if [[ "$(grep -c 'restore-keys:' <<< "$body")" != 1 ]] || ! grep -qxF '        restore-keys: ${{ steps.plan.outputs.prefix }}' <<< "$body"; then
+    echo "restore-keys must be the one line of the plan's prefix" >&2
+    bad=1
+  fi
+  if ! grep -qF '        SCCACHE_DIR: ${{ steps.plan.outputs.dir }}' <<< "$body" || ! grep -qF '        SCCACHE_CACHE_SIZE: ${{ steps.plan.outputs.size }}' <<< "$body"; then
+    echo "the server must be started with the plan's directory and limit" >&2
+    bad=1
+  fi
+  for label in 'scripts/sccache-ci.sh plan' 'taiki-e/install-action@' 'actions/cache/restore@' 'scripts/sccache-ci.sh start'; do
+    line=$(grep -nF -m1 -- "$label" <<< "$body" | cut -d: -f1 || true)
+    if [[ -z "$line" ]] || ((line <= prev)); then
+      echo "the sccache composite lacks or misorders: $label" >&2
+      bad=1
+    fi
+    prev=${line:-$prev}
+  done
+  return "$bad"
+}
+
+check_sccache_workflow() { # <ci.yml>
+  local ci=$1 dir f job bad=0 found expected step build fin line prev=0 label
+  dir=$(mktemp -d "$work/sccache-wf.XXXXXX")
+  split_jobs "$ci" "$dir"
+  # No job-level setting, no CARGO_BUILD_RUSTC_WRAPPER, nothing through GITHUB_ENV.
+  for f in "$dir"/*; do
+    if grep -Eq '^      (RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|SCCACHE_[A-Z_]+):' "$f"; then
+      echo "${f##*/}: the wrapper or an sccache setting is on the job" >&2
+      bad=1
+    fi
+  done
+  if grep -q 'CARGO_BUILD_RUSTC_WRAPPER' "$ci" .github/actions/*/action.yml .github/workflows/*.yml scripts/*.sh; then
+    echo "CARGO_BUILD_RUSTC_WRAPPER must not be used" >&2
+    bad=1
+  fi
+  if grep -Eq '(RUSTC_WRAPPER|SCCACHE_[A-Z_]+).*GITHUB_ENV|GITHUB_ENV.*(RUSTC_WRAPPER|SCCACHE_)' "$ci"; then
+    echo "the wrapper must not reach GITHUB_ENV" >&2
+    bad=1
+  fi
+  # RUSTC_WRAPPER only in the env of the intended steps.
+  found=$(for f in "$dir"/*; do
+    awk -v job="${f##*/}" '
+      function flush() { if (step ~ /RUSTC_WRAPPER/) { name = ""; if (match(step, /name: [^\n]*/)) name = substr(step, RSTART + 6, RLENGTH - 6); print job "|" name } }
+      /^      - / { flush(); step = "" }
+      { step = step "\n" $0 }
+      END { flush() }
+    ' "$f"
+  done | sort)
+  expected=$(sort <<< "$sccache_wrapper_steps")
+  if [[ "$found" != "$expected" ]]; then
+    echo "RUSTC_WRAPPER is set in: [$found], expected exactly [$expected]" >&2
+    bad=1
+  fi
+  if [[ "$(grep -h 'RUSTC_WRAPPER' "$dir"/* | sort -u)" != '          RUSTC_WRAPPER: sccache' ]]; then
+    echo "every RUSTC_WRAPPER must be a step env entry with the value sccache" >&2
+    bad=1
+  fi
+  # Only the intended jobs mention sccache at all (the other jobs and groups stay as they were).
+  if [[ "$(grep -lE 'actions/sccache|scripts/sccache-(ci|generations)\.sh|SCCACHE_|RUSTC_WRAPPER' "$dir"/* | sed 's|.*/||' | sort | tr '\n' ' ')" != 'product-artifact sccache-prune ' ]]; then
+    echo "sccache appears in jobs other than product-artifact and sccache-prune" >&2
+    bad=1
+  fi
+  if grep -q 'sccache' .github/workflows/core-gui-visual.yml; then
+    echo "core-gui-visual.yml must not use sccache" >&2
+    bad=1
+  fi
+  # The producer: the order of its steps, the env of the build, the statistics step right after it.
+  f="$dir/product-artifact"
+  [[ "$(job_permissions "$f")" == 'actions:read contents:read ' ]] || { echo "product-artifact permissions must be exactly contents: read and actions: read" >&2; bad=1; }
+  if grep -q 'GITHUB_ENV' "$f"; then echo "product-artifact must not write GITHUB_ENV" >&2; bad=1; fi
+  local -a order=(
+    'uses: Swatinem/rust-cache@'
+    'uses: ./.github/actions/sccache'
+    'name: Build and seal the product artifact'
+    'scripts/sccache-ci.sh finish product-release'
+    'scripts/tests/test_guard_artifact.sh'
+    'uses: actions/upload-artifact@'
+    'scripts/sccache-ci.sh gate product-release'
+    'uses: actions/cache/save@'
+  )
+  for label in "${order[@]}"; do
+    line=$(grep -nF -m1 -- "$label" "$f" | cut -d: -f1 || true)
+    if [[ -z "$line" ]]; then echo "product-artifact lacks: $label" >&2; bad=1; continue; fi
+    if ((line <= prev)); then echo "product-artifact: out of order: $label" >&2; bad=1; fi
+    prev=$line
+  done
+  step=$(step_with "$f" 'name: Build and seal the product artifact') || step=''
+  for label in '          RUSTC_WRAPPER: sccache' '          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}' \
+    '          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}' 'scripts/product-artifact.sh build'; do
+    grep -qF -- "$label" <<< "$step" || { echo "the product build step lacks: $label" >&2; bad=1; }
+  done
+  step=$(step_with "$f" 'uses: ./.github/actions/sccache') || step=''
+  grep -qE '^      - id: sccache$' <<< "$step" || { echo "the sccache composite step needs id: sccache" >&2; bad=1; }
+  grep -qF '          purpose: product-release' <<< "$step" || { echo "the product job must use the product-release purpose" >&2; bad=1; }
+  if grep -qE '^        if:' <<< "$step"; then echo "the sccache composite step must always run" >&2; bad=1; fi
+  build=$(step_index "$f" 'name: Build and seal the product artifact') || build=0
+  fin=$(step_index "$f" 'scripts/sccache-ci.sh finish product-release') || fin=0
+  if ((fin != build + 1)); then echo "the statistics step must directly follow the build step" >&2; bad=1; fi
+  step=$(step_with "$f" 'scripts/sccache-ci.sh finish product-release') || step=''
+  for label in '        if: always()' '          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}' '          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}'; do
+    grep -qF -- "$label" <<< "$step" || { echo "the statistics step lacks: $label" >&2; bad=1; }
+  done
+  # The decision and the save: main push, first attempt, after everything required succeeded.
+  step=$(step_with "$f" 'scripts/sccache-ci.sh gate product-release') || step=''
+  grep -qxF "        if: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}" <<< "$step" \
+    || { echo "the sccache decision step must run exactly for a main push, first attempt" >&2; bad=1; }
+  for label in '        id: sccache-gate' '          GH_TOKEN: ${{ github.token }}' '>> "$GITHUB_OUTPUT"'; do
+    grep -qF -- "$label" <<< "$step" || { echo "the sccache decision step lacks: $label" >&2; bad=1; }
+  done
+  step=$(step_with "$f" 'uses: actions/cache/save@') || step=''
+  grep -qxF "        if: \${{ steps.sccache-gate.outputs.save == 'true' }}" <<< "$step" \
+    || { echo "the sccache save step must run exactly when the decision says so" >&2; bad=1; }
+  for label in '          path: ${{ steps.sccache.outputs.dir }}' '          key: ${{ steps.sccache.outputs.key }}'; do
+    grep -qF -- "$label" <<< "$step" || { echo "the sccache save step lacks: $label" >&2; bad=1; }
+  done
+  if grep -qE 'always\(\)|failure\(\)|cancelled\(\)' <<< "$step"; then echo "the sccache save must run only after success" >&2; bad=1; fi
+  if [[ "$(grep -c 'actions/cache/save@' "$ci")" != 1 || "$(grep -c 'actions/cache/save@' "$f")" != 1 ]]; then
+    echo "the one cache save of the workflow is the sccache save of product-artifact" >&2
+    bad=1
+  fi
+  # The retirement job: the only one that may delete caches.
+  f="$dir/sccache-prune"
+  [[ -s "$f" ]] || { echo "no sccache-prune job" >&2; return 1; }
+  [[ "$(job_permissions "$f")" == 'actions:write contents:read ' ]] || { echo "sccache-prune permissions must be exactly contents: read and actions: write" >&2; bad=1; }
+  for job in "$dir"/*; do
+    [[ "${job##*/}" == sccache-prune ]] && continue
+    if grep -q 'actions: write' "$job"; then echo "${job##*/}: only sccache-prune may have actions: write" >&2; bad=1; fi
+  done
+  if sed -n '1,/^jobs:/p' "$ci" | grep -q '^permissions:'; then
+    echo "the workflow must have no top-level permissions" >&2
+    bad=1
+  fi
+  if grep -q 'pull_request_target' "$ci"; then echo "the workflow must not run on pull_request_target" >&2; bad=1; fi
+  [[ "$(grep -E '^    if:' "$f")" == "    if: \${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}" ]] \
+    || { echo "sccache-prune must run exactly for a main push that was not cancelled" >&2; bad=1; }
+  [[ "$(job_needs "$f")" == 'product-artifact ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact)" >&2; bad=1; }
+  if grep -E '^    needs:' "$dir/ci" | grep -q 'sccache-prune'; then echo "the ci gate must not need sccache-prune" >&2; bad=1; fi
+  [[ "$(grep -c '^      - ' "$f")" == 2 ]] || { echo "sccache-prune must be a checkout and the prune step only" >&2; bad=1; }
+  if grep -qE '^ *ref:' "$f"; then echo "sccache-prune must check out the main commit it runs for, not another ref" >&2; bad=1; fi
+  grep -qF '        run: scripts/sccache-generations.sh prune' "$f" || { echo "sccache-prune must run scripts/sccache-generations.sh prune" >&2; bad=1; }
+  grep -qF '          GH_TOKEN: ${{ github.token }}' "$f" || { echo "sccache-prune needs the workflow token" >&2; bad=1; }
+  return "$bad"
+}
+
+# The purposes CI uses are the purposes the scripts know: the key and limit table
+# of sccache-ci.sh and the generations the retirement looks at.
+check_sccache_purposes() { # <ci.yml> <sccache-ci.sh> <sccache-generations.sh>
+  local used table installed
+  used=$(sed -n 's/^          purpose: //p' "$1" | sort -u | tr '\n' ' ')
+  table=$(sed -n '/^limit_mib()/,/^}/s/^    \([a-z-]*\)) echo [0-9]* ;;$/\1/p' "$2" | sort -u | tr '\n' ' ')
+  installed=$(sed -n 's/^installed_purposes=(\(.*\))$/\1/p' "$3" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+  if [[ "$used" != "$table" || "$used" != "$installed" ]]; then
+    echo "purposes differ: ci.yml [$used], sccache-ci.sh [$table], sccache-generations.sh [$installed]" >&2
+    return 1
+  fi
+}
+
+check_one_sccache_composite() {
+  [[ "$(find .github/actions -mindepth 1 -maxdepth 1 -name '*sccache*' | wc -l | tr -d ' ')" == 1 ]]
+}
+
 ci=.github/workflows/ci.yml
 groups=scripts/ci-test-groups.json
 fails=0
@@ -695,6 +902,10 @@ ok "setup-cef exports its environment only when asked to" check_setup_cef_action
 ok "cache-save skips its recipe steps only on an exact hit" check_cache_hit "$ci"
 ok "the cache-hit condition runs the recipe unless the output is exactly true" check_cache_hit_truth "$ci"
 ok "every event runs the same suites and the embedded GUI verification is gone" check_every_event "$ci"
+ok "there is one sccache composite" check_one_sccache_composite
+ok "the sccache composite restores and starts, pinned, without saving or writing GITHUB_ENV" check_sccache_action "$sccache_action" "$sccache_script"
+ok "sccache: wrapper, order, statistics, save decision and retirement are wired as intended" check_sccache_workflow "$ci"
+ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes "$ci" "$sccache_script" scripts/sccache-generations.sh
 
 # The same checks reject drift.
 mutate() { # <name> <sed-script> <file>
@@ -924,6 +1135,103 @@ rejects "the pull request screenshots producer" check_every_event "$work/ci-prev
 
 mutate ci-cancel.yml 's/cancel-in-progress: .*/cancel-in-progress: true/' "$ci"
 rejects "cancelling main runs" check_scheduling "$work/ci-cancel.yml"
+
+# sccache: each mutation of the wiring is rejected.
+awk '/^  product-artifact:/ { on = 1 } on && /^      RUSTFLAGS:/ && !done { print; print "      RUSTC_WRAPPER: sccache"; done = 1; next } { print }' "$ci" > "$work/ci-sc-jobenv.yml"
+rejects "the wrapper on the job env" check_sccache_workflow "$work/ci-sc-jobenv.yml"
+awk '/^  product-artifact:/ { on = 1 } on && /^          RUSTC_WRAPPER: sccache$/ && !done { print; print "          CARGO_BUILD_RUSTC_WRAPPER: sccache"; done = 1; next } { print }' "$ci" > "$work/ci-sc-cbrw.yml"
+rejects "CARGO_BUILD_RUSTC_WRAPPER" check_sccache_workflow "$work/ci-sc-cbrw.yml"
+awk '/^  tests:/ { on = 1 } on && /^      - name: Remaining tests$/ && !done { print; print "        env:"; print "          RUSTC_WRAPPER: sccache"; done = 1; next } { print }' "$ci" > "$work/ci-sc-tests.yml"
+rejects "the wrapper on a test step" check_sccache_workflow "$work/ci-sc-tests.yml"
+awk '/^  release-expiry:/ { on = 1 } on && /^      - uses: actions\/checkout@/ && !done { print; print "      - uses: ./.github/actions/sccache"; print "        with:"; print "          purpose: product-release"; done = 1; next } { print }' "$ci" > "$work/ci-sc-expiry.yml"
+rejects "sccache in another job" check_sccache_workflow "$work/ci-sc-expiry.yml"
+mutate ci-sc-nowrapper.yml '/^          RUSTC_WRAPPER: sccache$/d' "$ci"
+rejects "a build step without the wrapper" check_sccache_workflow "$work/ci-sc-nowrapper.yml"
+mutate ci-sc-nodir.yml '0,/^          SCCACHE_DIR: \${{ steps.sccache.outputs.dir }}$/{//d}' "$ci"
+rejects "a build step without the cache directory" check_sccache_workflow "$work/ci-sc-nodir.yml"
+mutate ci-sc-envfile.yml 's|^        run: scripts/sccache-ci.sh finish product-release$|        run: scripts/sccache-ci.sh finish product-release \&\& echo RUSTC_WRAPPER=sccache >> "$GITHUB_ENV"|' "$ci"
+rejects "the wrapper written to GITHUB_ENV" check_sccache_workflow "$work/ci-sc-envfile.yml"
+# The composite comes after the rust-cache restore, never before it.
+awk '
+  { lines[++n] = $0 }
+  END {
+    in_job = 0
+    for (i = 1; i <= n; i++) {
+      if (lines[i] ~ /^  product-artifact:/) in_job = 1
+      if (in_job && lines[i] ~ /^      - uses: Swatinem\/rust-cache@/ && !moved) {
+        # print the composite (the four lines after the rust-cache step) first
+        for (j = i; j <= n; j++) if (lines[j] ~ /^      - id: sccache$/) break
+        for (k = j; k <= j + 3; k++) print lines[k]
+        moved = 1
+        mark_from = j; mark_to = j + 3
+      }
+      if (moved && i >= mark_from && i <= mark_to) continue
+      print lines[i]
+    }
+  }
+' "$ci" > "$work/ci-sc-order.yml"
+rejects "sccache prepared before the rust-cache restore" check_sccache_workflow "$work/ci-sc-order.yml"
+# The statistics step directly after the build, and its conditions.
+awk '/^      - name: Record the sccache statistics and stop the server$/ { skip = 1 } skip && /^      - name: Guard artifact regression/ { skip = 0 } !skip { print }' "$ci" > "$work/ci-sc-nostats.yml"
+rejects "no statistics step" check_sccache_workflow "$work/ci-sc-nostats.yml"
+mutate ci-sc-stats-if.yml '/^        if: always()$/d' "$ci"
+rejects "a statistics step that does not always run" check_sccache_workflow "$work/ci-sc-stats-if.yml"
+# Only a main push, first attempt, decides and saves; the save needs the decision.
+mutate ci-sc-pr-save.yml "s/if: \${{ github.event_name == 'push' \&\& github.ref == 'refs\/heads\/main' \&\& github.run_attempt == 1 }}/if: \${{ github.run_attempt == 1 }}/" "$ci"
+rejects "a pull request that decides and saves" check_sccache_workflow "$work/ci-sc-pr-save.yml"
+mutate ci-sc-attempt.yml "s/ \&\& github.run_attempt == 1 }}/ }}/" "$ci"
+rejects "a re-run that saves" check_sccache_workflow "$work/ci-sc-attempt.yml"
+mutate ci-sc-always-save.yml "s/if: \${{ steps.sccache-gate.outputs.save == 'true' }}/if: always()/" "$ci"
+rejects "a save that ignores the decision" check_sccache_workflow "$work/ci-sc-always-save.yml"
+mutate ci-sc-second-save.yml 's|^      - name: Save the sccache archive$|      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830\n        with:\n          path: x\n          key: y\n      - name: Save the sccache archive|' "$ci"
+rejects "a second cache save" check_sccache_workflow "$work/ci-sc-second-save.yml"
+awk '/^  sccache-prune:/ { on = 1 } on && /^          GH_TOKEN:/ && !done { done = 1; next } { print }' "$ci" > "$work/ci-sc-nogh.yml"
+rejects "a retirement step without the token" check_sccache_workflow "$work/ci-sc-nogh.yml"
+# Permissions: product-artifact reads, only sccache-prune deletes.
+awk '/^  product-artifact:/ { on = 1 } on && /^      actions: read$/ && !done { print "      actions: write"; done = 1; next } { print }' "$ci" > "$work/ci-sc-perm-producer.yml"
+rejects "a producer with actions: write" check_sccache_workflow "$work/ci-sc-perm-producer.yml"
+awk '/^  tests:/ { on = 1 } on && /^      actions: read$/ && !done { print "      actions: write"; done = 1; next } { print }' "$ci" > "$work/ci-sc-perm-tests.yml"
+rejects "the tests job with actions: write" check_sccache_workflow "$work/ci-sc-perm-tests.yml"
+awk '/^  sccache-prune:/ { on = 1 } on && /^      contents: read$/ && !done { print; print "      packages: write"; done = 1; next } { print }' "$ci" > "$work/ci-sc-perm-prune.yml"
+rejects "the retirement job with another permission" check_sccache_workflow "$work/ci-sc-perm-prune.yml"
+{ printf 'permissions:\n  actions: write\n'; cat "$ci"; } > "$work/ci-sc-perm-top.yml"
+rejects "workflow-level permissions" check_sccache_workflow "$work/ci-sc-perm-top.yml"
+mutate ci-sc-prune-pr.yml "s/    if: \${{ !cancelled() \&\& github.event_name == 'push' \&\& github.ref == 'refs\/heads\/main' }}/    if: \${{ !cancelled() }}/" "$ci"
+rejects "a retirement job that runs for pull requests" check_sccache_workflow "$work/ci-sc-prune-pr.yml"
+mutate ci-sc-prune-or.yml "s/    if: \${{ !cancelled() \&\& github.event_name == 'push' \&\& github.ref/    if: \${{ !cancelled() || github.event_name == 'push' \&\& github.ref/" "$ci"
+rejects "a retirement condition that joins with || instead of &&" check_sccache_workflow "$work/ci-sc-prune-or.yml"
+mutate ci-sc-gate-or.yml "s/if: \${{ github.event_name == 'push' \&\& github.ref == 'refs\/heads\/main' \&\& github.run_attempt == 1 }}/if: \${{ github.event_name == 'push' || github.ref == 'refs\/heads\/main' \&\& github.run_attempt == 1 }}/" "$ci"
+rejects "a decision condition that joins with || instead of &&" check_sccache_workflow "$work/ci-sc-gate-or.yml"
+mutate ci-sc-save-extra.yml "s/if: \${{ steps.sccache-gate.outputs.save == 'true' }}/if: \${{ steps.sccache-gate.outputs.save == 'true' || always() }}/" "$ci"
+rejects "a save condition widened with ||" check_sccache_workflow "$work/ci-sc-save-extra.yml"
+mutate ci-sc-prune-ref.yml 's|^          persist-credentials: false$|          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}|' "$ci"
+rejects "a retirement job that checks out another ref" check_sccache_workflow "$work/ci-sc-prune-ref.yml"
+mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry, sccache-prune]/' "$ci"
+rejects "the ci gate needing the retirement job" check_sccache_workflow "$work/ci-sc-prune-needs.yml"
+rejects "the ci gate needing the retirement job (scheduling)" check_scheduling "$work/ci-sc-prune-needs.yml"
+mutate ci-sc-prune-run.yml 's|run: scripts/sccache-generations.sh prune|run: gh cache delete --all|' "$ci"
+rejects "a retirement job that deletes by other means" check_sccache_workflow "$work/ci-sc-prune-run.yml"
+
+# The composite: nothing to GITHUB_ENV, no save, no wrapper, pinned, in order.
+mutate sc-action-env.yml 's|^        scripts/sccache-ci.sh start "\$PURPOSE"$|        scripts/sccache-ci.sh start "$PURPOSE"\n        echo SCCACHE_DIR=x >> "$GITHUB_ENV"|' "$sccache_action"
+rejects "a composite that writes GITHUB_ENV" check_sccache_action "$work/sc-action-env.yml" "$sccache_script"
+mutate sc-action-save.yml 's|^    - shell: bash$|    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830\n    - shell: bash|' "$sccache_action"
+rejects "a composite that saves" check_sccache_action "$work/sc-action-save.yml" "$sccache_script"
+mutate sc-action-wrapper.yml 's|^        MATCHED_KEY: |        RUSTC_WRAPPER: sccache\n        MATCHED_KEY: |' "$sccache_action"
+rejects "a composite that sets the wrapper" check_sccache_action "$work/sc-action-wrapper.yml" "$sccache_script"
+mutate sc-action-unpinned.yml 's|actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830|actions/cache/restore@v4|' "$sccache_action"
+rejects "a composite calling an unpinned action" check_sccache_action "$work/sc-action-unpinned.yml" "$sccache_script"
+mutate sc-action-fallback.yml '/^        fallback: none$/d' "$sccache_action"
+rejects "an install that may fall back to a source build" check_sccache_action "$work/sc-action-fallback.yml" "$sccache_script"
+mutate sc-action-keys.yml 's|^        restore-keys: \${{ steps.plan.outputs.prefix }}$|        restore-keys: \|\n          ${{ steps.plan.outputs.prefix }}\n          evorch-ci-sccache-v1-|' "$sccache_action"
+rejects "a composite with a second restore prefix" check_sccache_action "$work/sc-action-keys.yml" "$sccache_script"
+mutate sc-action-path.yml 's|^        path: \${{ steps.plan.outputs.dir }}$|        path: ${{ runner.temp }}/sccache|' "$sccache_action"
+rejects "a restore path that differs from the plan" check_sccache_action "$work/sc-action-path.yml" "$sccache_script"
+mutate sc-script-version.sh 's/^version=0.18.0$/version=0.19.0/' "$sccache_script"
+rejects "an sccache version other than the pinned one" check_sccache_action "$sccache_action" "$work/sc-script-version.sh"
+mutate sc-gen-purposes.sh 's/^installed_purposes=(product-release)$/installed_purposes=(product-release expiry)/' scripts/sccache-generations.sh
+rejects "a retirement that knows a purpose CI does not use" check_sccache_purposes "$ci" "$sccache_script" "$work/sc-gen-purposes.sh"
+
 
 if ((fails > 0)); then
   echo "$fails failure(s)" >&2
