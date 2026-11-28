@@ -215,15 +215,26 @@ fn reordered_candidates_and_a_blank_override_are_saved_as_typed() {
 fn a_renamed_route_keeps_its_candidates_and_cannot_take_another_routes_name() {
     let saved = fixture().routing.routes;
     let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    model.expanded.insert("worker".into());
+    let expanded = model.expanded.clone();
     model.rename_route("worker", "first").expect("first");
     model.rename_route("worker", "latest").expect("latest");
     assert_eq!(model.routes, saved, "a rename is a draft until it is saved");
     let (name, candidates) = model.validated_route("worker", &saved).expect("valid");
     assert_eq!((name.as_str(), &candidates), ("latest", &saved["worker"]));
     assert_eq!(model.shown_name("worker"), "latest");
+    assert_eq!(
+        model.expanded, expanded,
+        "a rename does not move the open card"
+    );
 
     assert!(model.rename_route("worker", " ").is_err());
     assert!(model.rename_route("worker", "other").is_err());
+    assert!(
+        model.rename_route("other", "latest").is_err(),
+        "another route cannot take a name that is only drafted"
+    );
+    assert!(model.rename_route("worker", "worker").is_ok());
     assert_eq!(model.shown_name("worker"), "latest");
     assert!(model.validated_route("worker", &saved).is_ok());
 }
@@ -239,4 +250,77 @@ fn seeding_keeps_every_route_and_candidate_unedited() {
     assert_eq!(model.profile_names, ["local"]);
     assert!(model.dirty_routes().is_empty());
     assert!(!model.route_is_dirty("worker"));
+}
+
+// Given: a role binding that names a route which does not exist yet, and a first provider profile
+// When: role settings open routing settings with that name through `add_prefill_route`
+// Then: the route is added with one candidate on the first profile and the default model, it is
+// the pending new route, the role that names it is its user, and it validates as it stands
+#[test]
+fn a_prefilled_route_starts_on_the_first_profile_and_names_the_roles_that_use_it() {
+    let mut config = Config::default();
+    config
+        .providers
+        .insert("first".into(), config::ProviderProfileConfig::default());
+    config.agents.explorer.models = vec![config::ChainEntryConfig::route("role-model")];
+    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    model.add_prefill_route("role-model", &config.agents);
+    let expected = vec![RouteCandidateConfig {
+        profile: "first".into(),
+        model: None,
+        auto: false,
+    }];
+    assert_eq!(model.routes["role-model"], expected);
+    assert_eq!(model.pending_new_route.as_deref(), Some("role-model"));
+    assert_eq!(model.route_users["role-model"], ["explorer"]);
+    assert!(model.validation_error.is_none());
+    assert_eq!(
+        model
+            .validated_route("role-model", &config.routing.routes)
+            .expect("the prefilled route can be saved"),
+        ("role-model".to_owned(), expected)
+    );
+}
+
+// Given: a route that already exists and a role binding that names it, and a blank name
+// When: each is prefilled through `add_prefill_route`
+// Then: the existing route is shown opened and keeps its candidates, no new route is pending,
+// and a blank name adds nothing and says why
+#[test]
+fn a_prefill_keeps_an_existing_route_and_refuses_a_blank_name() {
+    let mut config = Config::default();
+    config
+        .providers
+        .insert("original".into(), Default::default());
+    let existing = vec![RouteCandidateConfig {
+        profile: "original".into(),
+        model: Some("custom".into()),
+        auto: false,
+    }];
+    config
+        .routing
+        .routes
+        .insert("existing".into(), existing.clone());
+    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    model.add_prefill_route("existing", &config.agents);
+    assert_eq!(model.routes, config.routing.routes);
+    assert_eq!(model.routes["existing"], existing);
+    assert!(model.expanded.contains("existing"));
+    assert_eq!(model.pending_new_route, None);
+    assert!(model.validation_error.is_none());
+
+    model.add_prefill_route("  ", &config.agents);
+    assert_eq!(
+        model.routes, config.routing.routes,
+        "a blank name adds no route"
+    );
+    assert_eq!(model.pending_new_route, None);
+    assert!(
+        model
+            .validation_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Enter a non-blank, unique logical model name")),
+        "{:?}",
+        model.validation_error
+    );
 }

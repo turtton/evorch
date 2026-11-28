@@ -548,4 +548,28 @@ mod tests {
                 if !path.closed && path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::RED)
         )));
     }
+
+    // Given: a failure reason in Japanese that no template knows, and one already in English
+    // When: each is shown as a reason label
+    // Then: the Japanese one reads as the generic English line with the original on hover; the
+    // English one is shown as it is
+    #[test]
+    fn a_reason_in_another_language_is_english_with_the_original_on_hover() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let raw = "未知の保存エラー";
+        let mut harness = Harness::new_ui(|ui| {
+            super::reason_label(ui, egui::Color32::RED, raw);
+            super::reason_label_with(ui, egui::Color32::RED, "plain failure", |shown| {
+                format!("Could not save: {shown}")
+            });
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label(raw).is_none());
+        harness.get_by_label("Could not save: plain failure");
+        harness
+            .get_by_label(crate::model::failure_text::UNTRANSLATED)
+            .hover();
+        harness.run_steps(5);
+        harness.get_by_label(raw);
+    }
 }

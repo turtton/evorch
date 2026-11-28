@@ -98,6 +98,30 @@ fn harness(source: &'static str) -> Harness<'static> {
     harness
 }
 
+// Given: markdown that embeds a remote image
+// When: it is drawn
+// Then: no image loader accepts the remote address, so nothing is fetched from the network,
+//       while the local loader still accepts a local file's preview address
+#[test]
+fn a_remote_image_in_markdown_has_no_loader_that_would_fetch_it() {
+    let harness = harness("![remote](https://example.com/a.png)");
+    let remote = harness
+        .ctx
+        .try_load_image("https://example.com/a.png", egui::load::SizeHint::default());
+    assert!(matches!(
+        remote,
+        Err(egui::load::LoadError::NoMatchingImageLoader { .. })
+    ));
+    let local = harness.ctx.try_load_image(
+        "evorch-preview://file:///nonexistent/a.png",
+        egui::load::SizeHint::default(),
+    );
+    assert!(!matches!(
+        local,
+        Err(egui::load::LoadError::NoMatchingImageLoader { .. })
+    ));
+}
+
 fn text_shape(harness: &Harness<'_>, text: &str) -> egui::epaint::TextShape {
     harness
         .output()

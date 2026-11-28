@@ -1549,3 +1549,29 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
         "a merged branch may move on"
     );
 }
+
+// Given: a failing bar with auto fix on, whose title is very long, drawn expanded
+// Then: Send to agent, Unlink and Refresh stay inside the bar's width, and no label carries
+// the agent-facing wording of a harness notice (untrusted data, instructions, the wrapper)
+#[test]
+fn a_long_title_leaves_the_controls_in_reach_and_the_bar_never_shows_notice_wording() {
+    let title = "a rather long pull request title ".repeat(12);
+    let harness = drawn_bar(a_failing_titled_bar(&title), true);
+    for control in ["Send to agent", "Unlink", "Refresh"] {
+        let rect = harness.get_by_label(control).rect();
+        assert!(
+            rect.right() <= 800.0,
+            "{control} runs off the bar: {rect:?}"
+        );
+    }
+    for word in [
+        "untrusted",
+        "Untrusted",
+        "external data",
+        "instruction",
+        "harness-notice",
+        "ci-log-data",
+    ] {
+        assert!(!has_label_containing(&harness, word), "{word}");
+    }
+}
