@@ -18,6 +18,7 @@ pub enum PreparationStage {
     HostDrain,
     DispatchTailDrain,
     StorageSeal,
+    SealedLedgerValidation,
     TargetValidation,
     AuditMapping,
 }
@@ -48,6 +49,7 @@ pub struct PreparationCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparationCauseReason {
     ArchivedChildWithoutAuthority,
+    ThreadLedgerChanged,
 }
 
 impl PreparationCauseReason {
@@ -56,6 +58,7 @@ impl PreparationCauseReason {
             Self::ArchivedChildWithoutAuthority => {
                 "unarchive the thread or wait for the child to finish before retrying"
             }
+            Self::ThreadLedgerChanged => "inspect the current thread or lane before retrying",
         }
     }
 }

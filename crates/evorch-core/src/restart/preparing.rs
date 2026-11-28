@@ -137,12 +137,20 @@ impl RestartCoordinator {
                         }
                         _ => PreparationFailure::RecipeUnavailable,
                     };
+                    if reason == PreparationFailure::BindingChanged && cause.is_none() {
+                        cause = self.observe_ledger_cause(expected).await?;
+                    }
                     return Ok(Observed::Cancel(reason, cause.map(FailureCause::Recipe)));
                 }
             };
-            if !expected.bindings.same_revision(&observed.bindings)
-                || expected.ledgers != observed.ledgers
-            {
+            if expected.ledgers != observed.ledgers {
+                return Ok(Observed::Cancel(
+                    PreparationFailure::BindingChanged,
+                    self.ledger_difference(expected, &observed.ledgers)
+                        .map(FailureCause::Recipe),
+                ));
+            }
+            if !expected.bindings.same_revision(&observed.bindings) {
                 return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
             }
             // The members and what is done with each are fixed by the request. A
@@ -202,15 +210,26 @@ impl RestartCoordinator {
         #[cfg(target_os = "linux")]
         let ledger_fence = if let Some(source) = &source {
             match source.source.verify_ledgers(source.ledgers.clone()).await {
-                Ok(fence) => fence,
-                Err(error) => {
-                    let reason = if error.code == workbench_protocol::errors::ErrorCode::Conflict {
-                        PreparationFailure::BindingChanged
-                    } else {
-                        PreparationFailure::Storage
-                    };
-                    return Ok(Observed::Cancel(reason, None));
+                Ok(public::LedgerVerification::Current(fence)) => fence,
+                Ok(public::LedgerVerification::Changed(actual)) => {
+                    return Ok(Observed::Cancel(
+                        PreparationFailure::BindingChanged,
+                        self.ledger_difference(source, &actual)
+                            .map(FailureCause::Recipe),
+                    ));
                 }
+                Err(error) if super::public::ordinary_recipe_progress(&error) => {
+                    return Ok(Observed::Again);
+                }
+                Err(error) if error.code == workbench_protocol::errors::ErrorCode::Conflict => {
+                    return Ok(Observed::Cancel(
+                        PreparationFailure::BindingChanged,
+                        self.observe_ledger_cause(source)
+                            .await?
+                            .map(FailureCause::Recipe),
+                    ));
+                }
+                Err(_) => return Ok(Observed::Cancel(PreparationFailure::Storage, None)),
             }
         } else {
             None
@@ -219,7 +238,7 @@ impl RestartCoordinator {
         let ledger_fence = None;
         #[cfg(target_os = "linux")]
         if ledger_fence.is_none() && source.as_ref().is_some_and(|p| !p.ledgers.is_empty()) {
-            return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
+            return Ok(Observed::Again);
         }
         let begin = || {
             // The runtime compares the ledger last, inside its memory-only
@@ -263,6 +282,58 @@ impl RestartCoordinator {
             return bindings.with_current(begin).unwrap_or_else(changed);
         }
         begin()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn observe_ledger_cause(
+        &self,
+        expected: &public::RecipeSourceProof,
+    ) -> Result<Option<PreparationCause>, RuntimeError> {
+        // The original conflict remains authoritative even if this diagnostic
+        // reread cannot recover its subject.
+        let actual = expected.source.read_ledgers(expected.ledgers.clone()).await;
+        Ok(actual
+            .ok()
+            .and_then(|v| self.ledger_difference(expected, &v)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ledger_difference(
+        &self,
+        expected: &public::RecipeSourceProof,
+        actual: &public::RecipeLedgers,
+    ) -> Option<PreparationCause> {
+        let members = self
+            .0
+            .runtime
+            .restart_recipe_inventory()
+            .unwrap_or_default();
+        if let Some(child) = members.iter().find(|m| {
+            m.active
+                && !m.lane
+                && m.parent.is_some()
+                && m.thread.as_ref().is_some_and(|thread| {
+                    actual.get(thread) != expected.ledgers.get(thread)
+                        && actual.get(thread).is_some_and(|l| l.archive.is_archived())
+                })
+        }) {
+            return Some(PreparationCause::new(
+                child.run,
+                child.thread.as_deref(),
+                Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
+            ));
+        }
+        let (thread, root) = public::first_changed_ledger(&expected.ledgers, actual)?;
+        let root = root.or_else(|| {
+            members
+                .iter()
+                .find_map(|m| (m.thread.as_deref() == Some(thread)).then_some(m.root))
+        })?;
+        Some(PreparationCause::new(
+            root,
+            Some(thread),
+            Some(PreparationCauseReason::ThreadLedgerChanged),
+        ))
     }
 
     pub(super) async fn drive_preparing(&self, id: RestartId) {
@@ -331,9 +402,7 @@ pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> b
 #[cfg(target_os = "linux")]
 fn observation_failure(error: &RuntimeError) -> Observed {
     match error {
-        RuntimeError::RestartLedgerChanged => {
-            Observed::Cancel(PreparationFailure::BindingChanged, None)
-        }
+        RuntimeError::RestartLedgerChanged => Observed::Again,
         RuntimeError::RestartAuthorityChanged { run_id } => Observed::Cancel(
             PreparationFailure::MemberChanged,
             Some(FailureCause::Run(*run_id)),

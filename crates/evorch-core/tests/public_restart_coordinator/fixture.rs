@@ -36,8 +36,35 @@ pub struct RecipesSource(
     pub Mutex<Recipes>,
     pub workbench_host::lane::BindingTable,
     pub Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
-    pub Mutex<Option<(RecipeLedgers, storage::StorageHandle)>>,
+    pub Mutex<Option<ArchiveLedgerSource>>,
 );
+pub struct ArchiveLedgerSource {
+    pub thread: String,
+    pub reader: workbench_host::areas::workspace::SidebarArchiveReader,
+    pub storage: storage::StorageConfig,
+    pub writer: storage::StorageHandle,
+}
+impl ArchiveLedgerSource {
+    fn read(&self) -> RecipeLedgers {
+        use workbench_host::areas::workspace::SidebarThreadArchive;
+        let db = storage::Database::open(&self.storage).unwrap();
+        let archive = self
+            .reader
+            .observe(&db)
+            .unwrap()
+            .remove(&self.thread)
+            .unwrap_or(SidebarThreadArchive::Missing);
+        std::collections::BTreeMap::from([(
+            self.thread.clone(),
+            RecipeThreadLedger {
+                inspected_root: None,
+                thread: None,
+                lane: None,
+                archive,
+            },
+        )])
+    }
+}
 impl RecipeSource for RecipesSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         let bindings = self.1.observe();
@@ -48,7 +75,7 @@ impl RecipeSource for RecipesSource {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(ledgers, _)| ledgers.clone())
+            .map(ArchiveLedgerSource::read)
             .unwrap_or_default();
         Box::pin(async move {
             if let Some((entered, release)) = pause {
@@ -62,20 +89,37 @@ impl RecipeSource for RecipesSource {
             })
         })
     }
-    fn verify_ledgers(
-        &self,
-        expected: RecipeLedgers,
-    ) -> AdminIo<'_, Option<storage::ThreadLedgerObservation>> {
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
         Box::pin(async move {
-            if let Some((ledgers, writer)) = &*self.3.lock().unwrap() {
-                assert_eq!(ledgers, &expected);
-                return writer
+            if let Some(source) = &*self.3.lock().unwrap() {
+                let actual = source.read();
+                if actual != expected {
+                    return Ok(LedgerVerification::Changed(actual));
+                }
+                return source
+                    .writer
                     .observe_thread_ledger()
-                    .map(Some)
+                    .map(|stamp| LedgerVerification::Current(Some(stamp)))
                     .ok_or_else(conflict);
             }
             assert!(expected.is_empty());
-            Ok(None)
+            Ok(LedgerVerification::Current(None))
+        })
+    }
+    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+        Box::pin(async move {
+            let observed = self
+                .3
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(ArchiveLedgerSource::read)
+                .unwrap_or_default();
+            assert_eq!(
+                expected.keys().collect::<Vec<_>>(),
+                observed.keys().collect::<Vec<_>>()
+            );
+            Ok(observed)
         })
     }
 }

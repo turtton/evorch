@@ -487,16 +487,28 @@ impl AgentRuntime {
     ) -> Result<(), RuntimeError> {
         if !Weak::ptr_eq(&proof.runtime, &Arc::downgrade(&self.shared))
             || proof.recipes != serde_json::to_string(recipes).map_err(error)?
-            || self
-                .shared
-                .admissions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .any(|a| a.queued.is_some())
-            || !self.accepted_chat_resumes().is_empty()
         {
-            return Err(error("stale or foreign restart preflight"));
+            return Err(RuntimeError::RestartBusy);
+        }
+        let queued = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(run, a)| a.queued.is_some().then_some(*run))
+            .min();
+        if let Some(run_id) = queued {
+            return Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "RAM-only launch queued since inspection".into(),
+            });
+        }
+        if let Some((&run_id, _)) = self.accepted_chat_resumes().first_key_value() {
+            return Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "chat resume accepted since inspection".into(),
+            });
         }
         self.check_restart_preflight_authority(proof)?;
         if proof.intents != self.shared.quiesce.live_capture_intents()
@@ -968,6 +980,7 @@ fn validate_complete_graph(records: &[RunRecoveryRecord]) -> Result<(), RuntimeE
 #[cfg(test)]
 mod admission_observation_tests {
     use super::*;
+    use crate::runtime::admission::QueuedLaunch;
     struct Never;
     #[async_trait::async_trait]
     impl AgentModel for Never {
@@ -992,6 +1005,46 @@ mod admission_observation_tests {
             Arc::new(Never),
         )
     }
+
+    #[test]
+    fn a_queued_ram_only_launch_invalidates_preflight_with_run_identity() {
+        let rt = runtime();
+        let recipes = BTreeMap::new();
+        let proof = RestartPreflight {
+            runtime: Arc::downgrade(&rt.shared),
+            commits: rt.shared.quiesce.snapshot_commits(),
+            intents: rt.shared.quiesce.live_capture_intents(),
+            metadata: rt.restart_recipe_metadata(),
+            recipes: serde_json::to_string(&recipes).unwrap(),
+        };
+        rt.validate_restart_preflight(&proof, &recipes).unwrap();
+
+        let run_id = RunId::new(41);
+        let _execution = rt.reserve_admission(run_id, None);
+        rt.shared
+            .admissions
+            .lock()
+            .unwrap()
+            .get_mut(&run_id)
+            .unwrap()
+            .queued = Some(QueuedLaunch {
+            parent: None,
+            role: Role::Worker,
+            prompt: String::new(),
+            config: RunConfig::default(),
+            continuation: RunContinuation::Fresh,
+            review_seed: None,
+        });
+
+        assert_eq!(
+            rt.validate_restart_preflight(&proof, &recipes),
+            Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "RAM-only launch queued since inspection".into(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn commit_memory_proof_does_not_reopen_db_and_rejects_foreign_or_changed_recipes() {
         let root = tempfile::tempdir().unwrap();

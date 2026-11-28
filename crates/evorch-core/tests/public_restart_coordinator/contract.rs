@@ -76,8 +76,7 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 }
 
 #[tokio::test]
-async fn public_commit_refuses_saved_archive_while_sidebar_projection_is_deferred() {
-    use evorch_core::restart::public::RecipeThreadLedger;
+async fn public_commit_reobserves_writer_stamp_then_refuses_the_saved_archive() {
     use workbench_host::areas::workspace::WorkspaceArea;
     use workbench_protocol::{
         commands::CommandResult,
@@ -109,16 +108,12 @@ async fn public_commit_refuses_saved_archive_while_sidebar_projection_is_deferre
     let area =
         WorkspaceArea::with_store(store, None, vec![], None, |_| false).with_mirror(writer.clone());
     area.declare_saved().unwrap();
-    *f.recipes.3.lock().unwrap() = Some((
-        std::collections::BTreeMap::from([(
-            "archive-race".into(),
-            RecipeThreadLedger {
-                lane: None,
-                thread: None,
-            },
-        )]),
-        writer.clone(),
-    ));
+    *f.recipes.3.lock().unwrap() = Some(ArchiveLedgerSource {
+        thread: "archive-race".into(),
+        reader: area.archive_reader().unwrap(),
+        storage: config.clone(),
+        writer: writer.clone(),
+    });
 
     let db = rusqlite::Connection::open(&config.db_path).unwrap();
     db.execute_batch(
@@ -130,6 +125,7 @@ async fn public_commit_refuses_saved_archive_while_sidebar_projection_is_deferre
     let command_context = workbench_host::provenance::local_desktop();
     let commit_writer = writer.clone();
     *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+        let stamp = commit_writer.observe_thread_ledger().unwrap();
         let reply = area
             .command(
                 WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
@@ -152,8 +148,8 @@ async fn public_commit_refuses_saved_archive_while_sidebar_projection_is_deferre
         let saved = store.read(&store.lock().unwrap()).unwrap();
         assert!(saved.sidebar.resolve_states()[&thread].archived);
         assert!(
-            commit_writer.observe_thread_ledger().is_none(),
-            "pending save must not be treated as current"
+            !stamp.is_current() && commit_writer.observe_thread_ledger().is_some(),
+            "the failed projection may invalidate a stamp, but cannot poison later reads"
         );
     }));
     let error = result(&f, request).await.unwrap_err();

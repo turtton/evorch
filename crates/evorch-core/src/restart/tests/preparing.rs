@@ -419,10 +419,10 @@ mod observation_retry {
         fn verify_ledgers(
             &self,
             expected: crate::restart::public::RecipeLedgers,
-        ) -> AdminIo<'_, Option<storage::ThreadLedgerObservation>> {
+        ) -> AdminIo<'_, crate::restart::public::LedgerVerification> {
             Box::pin(async move {
                 assert!(expected.is_empty());
-                Ok(None)
+                Ok(crate::restart::public::LedgerVerification::Current(None))
             })
         }
     }

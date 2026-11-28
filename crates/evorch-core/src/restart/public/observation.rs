@@ -50,8 +50,8 @@ impl PublicRestartCoordinator {
             {
                 return Err(binding_changed());
             }
-            if ledgers.as_ref().is_some_and(|p| *p != observed.ledgers) {
-                return Err(refused("lane generation or thread/archive ledger changed"));
+            if let Some(expected) = &ledgers {
+                compare_ledgers(expected, &observed.ledgers)?;
             }
             if expected.is_some_and(|p| {
                 !crate::restart::preparing::same_members(&p.recipes, &observed.recipes)
@@ -131,10 +131,29 @@ impl PublicRestartCoordinator {
             }
             Err(error) => return Err(preflight_error(error)),
         }
-        prepared.ledger_fence = self
-            .recipes
-            .verify_ledgers(prepared.proof.ledgers.clone())
-            .await?;
+        for n in 0..ADMISSION_OBSERVATIONS {
+            match self
+                .recipes
+                .verify_ledgers(prepared.proof.ledgers.clone())
+                .await
+            {
+                Ok(LedgerVerification::Current(fence)) => {
+                    prepared.ledger_fence = fence;
+                    break;
+                }
+                Ok(LedgerVerification::Changed(actual)) => {
+                    compare_ledgers(&prepared.proof.ledgers, &actual)?;
+                    return Err(ledger_changed());
+                }
+                Err(e) if ordinary_recipe_progress(&e) => {
+                    if n + 1 == ADMISSION_OBSERVATIONS {
+                        return Err(refused("ledger observation did not settle"));
+                    }
+                    prepared.proof = self.observe_preflight(Some(&prepared.proof)).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let mut state = self.state.lock().unwrap();
         if state.prepared.len() == 32 {
             state.prepared.pop_front();
@@ -153,7 +172,55 @@ pub(super) fn binding_changed() -> AdminFailure {
 }
 
 pub(crate) fn ledger_changed() -> AdminFailure {
-    refused("lane generation or thread/archive ledger changed")
+    workbench_protocol::errors::WorkbenchError::new(
+        ErrorCode::Conflict,
+        "restart ledger observation changed; inspect again",
+        RetryAdvice::AfterResync,
+    )
+}
+
+/// Root/thread identities are retained in the compared values, independent
+/// of the SQLite writer's process-local observation stamp.
+pub(crate) fn first_changed_ledger<'a>(
+    expected: &'a RecipeLedgers,
+    actual: &'a RecipeLedgers,
+) -> Option<(&'a str, Option<runtime::RunId>)> {
+    expected
+        .iter()
+        .chain(actual.iter())
+        .find_map(|(thread, ledger)| {
+            let old = expected.get(thread);
+            let new = actual.get(thread);
+            (old != new).then(|| {
+                let root = old.or(new).unwrap_or(ledger);
+                let id = root
+                    .thread
+                    .as_ref()
+                    .and_then(|r| r.root.as_deref())
+                    .or_else(|| root.lane.as_ref().map(|l| l.1.as_str()))
+                    .and_then(|id| id.parse().ok())
+                    .or(root.inspected_root);
+                (thread.as_str(), id)
+            })
+        })
+}
+
+pub(crate) fn compare_ledgers(
+    expected: &RecipeLedgers,
+    actual: &RecipeLedgers,
+) -> Result<(), AdminFailure> {
+    if let Some((thread, run)) = first_changed_ledger(expected, actual) {
+        let thread: String = thread
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let subject = run.map_or_else(|| thread.clone(), |run| format!("{thread}/{run}"));
+        return Err(refused(&format!(
+            "lane generation or thread/archive ledger changed: {subject}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn ordinary_recipe_progress(error: &AdminFailure) -> bool {

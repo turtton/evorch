@@ -12,7 +12,6 @@ pub(crate) struct ThreadLedgerClock(Mutex<Ledger>);
 struct Ledger {
     generation: u64,
     writing: bool,
-    sidebar_pending: bool,
 }
 
 impl Ledger {
@@ -24,7 +23,7 @@ impl Ledger {
     }
 
     fn settled(&self) -> bool {
-        !self.writing && !self.sidebar_pending
+        !self.writing
     }
 }
 
@@ -78,28 +77,6 @@ impl Drop for WriteGuard<'_> {
 impl crate::StorageHandle {
     pub fn observe_thread_ledger(&self) -> Option<ThreadLedgerObservation> {
         self.thread_ledger_clock().observe()
-    }
-
-    /// Called by the host under the sidebar file lock, before saving. Keep the
-    /// observation unavailable across a failed save or deferred projection.
-    pub fn sidebar_ledger_save_started(&self) {
-        let mut state = self
-            .thread_ledger_clock()
-            .0
-            .lock()
-            .expect("thread ledger clock poisoned");
-        state.advance();
-        state.sidebar_pending = true;
-    }
-
-    /// Called under the same file lock only after a complete projection ACK.
-    pub fn sidebar_ledger_projection_acknowledged(&self) {
-        let mut state = self
-            .thread_ledger_clock()
-            .0
-            .lock()
-            .expect("thread ledger clock poisoned");
-        state.sidebar_pending = false;
     }
 }
 

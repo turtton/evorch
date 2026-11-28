@@ -2,7 +2,8 @@
 //! No binding or execution authority is restored from a saved recipe.
 #![cfg(target_os = "linux")]
 use crate::restart::public::{
-    ObservedRecipes, RecipeLedgers, RecipeSource, RecipeThreadLedger, RecipeThreadState, Recipes,
+    LedgerVerification, ObservedRecipes, RecipeLedgers, RecipeSource, RecipeThreadLedger,
+    RecipeThreadState, Recipes,
 };
 use crate::restart::{PreparationCause, PreparationCauseReason};
 use runtime::{
@@ -16,6 +17,7 @@ use std::{
 };
 use workbench_host::{
     admin::{AdminFailure, AdminIo, AdminReader},
+    areas::workspace::{SidebarArchiveReader, SidebarThreadArchive},
     bootstrap::BootstrappedHost,
     ingress::CommandHost,
     lane::BindingObservation,
@@ -29,6 +31,7 @@ pub struct HostRecipeSource {
     storage: storage::StorageConfig,
     reader: Arc<AdminReader>,
     writer: storage::StorageHandle,
+    archive: Option<SidebarArchiveReader>,
 }
 struct Bindings {
     observed: BindingObservation,
@@ -45,6 +48,11 @@ impl HostRecipeSource {
             storage: host.storage_config().clone(),
             reader: host.admin.reader().clone(),
             writer: host.storage_writer().clone(),
+            archive: host
+                .host
+                .lock()
+                .ok()
+                .and_then(|h| h.sidebar_archive_reader()),
         }
     }
     fn bindings(&self) -> Result<Bindings, AdminFailure> {
@@ -82,12 +90,14 @@ impl HostRecipeSource {
         // Lanes need not have a GUI/chat binding. Validate the canonical
         // root/generation ledger outside CommandHost.
         let storage = self.storage.clone();
+        let archive = self.archive.clone();
         let checked = initial.clone();
         let bindings = self
             .reader
             .read(move || {
                 let mut bindings = bindings;
                 let db = open_database(&storage)?;
+                let archives = observe_archives(&db, archive.as_ref())?;
                 for member in checked.iter().filter(|m| m.parent.is_none()) {
                     let thread = member
                         .thread
@@ -97,9 +107,10 @@ impl HostRecipeSource {
                         .lane_by_thread(thread)
                         .map_err(|_| unavailable_for(member.run))?;
                     check_lane(member, lane.as_ref())?;
-                    bindings
-                        .ledgers
-                        .insert(thread.to_owned(), read_ledger(&db, thread, lane.as_ref())?);
+                    bindings.ledgers.insert(
+                        thread.to_owned(),
+                        read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?,
+                    );
                 }
                 Ok(bindings)
             })
@@ -130,8 +141,7 @@ impl HostRecipeSource {
                 && bindings
                     .ledgers
                     .get(thread)
-                    .and_then(|l| l.thread.as_ref())
-                    .is_some_and(|row| row.archived)
+                    .is_some_and(|l| l.archive.is_archived())
             {
                 *cause = Some(PreparationCause::new(
                     member.run,
@@ -155,6 +165,18 @@ impl HostRecipeSource {
                 .thread
                 .as_ref()
                 .ok_or_else(|| unsupported(member.run, "unbound root"))?;
+            if bindings
+                .ledgers
+                .get(thread)
+                .is_some_and(|l| l.archive == SidebarThreadArchive::Unresolved)
+            {
+                *cause = Some(PreparationCause::new(
+                    member.root,
+                    Some(thread),
+                    Some(PreparationCauseReason::ThreadLedgerChanged),
+                ));
+                return Err(unsupported(member.root, "unresolved thread family"));
+            }
             if bindings.goals.contains_key(thread)
                 || (!member.lane && bindings.projects.contains_key(thread))
                 || bindings
@@ -181,12 +203,17 @@ impl HostRecipeSource {
         }
         let storage = self.storage.clone();
         let checked = members.clone();
+        let archive = self.archive.clone();
         let recipes = self
             .reader
-            .read(move || read_recipes(&storage, &bindings, &checked))
+            .read(move || read_recipes(&storage, &bindings, &checked, archive.as_ref()))
             .await;
         let recipes = match recipes {
-            Ok(recipes) => recipes,
+            Ok(Ok(recipes)) => recipes,
+            Ok(Err((failure, diagnostic))) => {
+                *cause = Some(diagnostic);
+                return Err(failure);
+            }
             // A run that finished a turn between the inventory and the read has a
             // newer snapshot than the one the inventory carries. That is a change
             // of the observation (observe again), not an unsupported run: only an
@@ -217,40 +244,51 @@ impl RecipeSource for HostRecipeSource {
         Box::pin(self.collect_current(cause))
     }
 
-    fn verify_ledgers(
-        &self,
-        expected: RecipeLedgers,
-    ) -> AdminIo<'_, Option<storage::ThreadLedgerObservation>> {
-        let storage = self.storage.clone();
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
         Box::pin(async move {
             if expected.is_empty() {
-                return Ok(None);
+                return Ok(LedgerVerification::Current(None));
             }
             let changed = crate::restart::public::ledger_changed;
-            let observed = self.writer.observe_thread_ledger().ok_or_else(changed)?;
+            let observed = self.writer.observe_thread_ledger();
+            let actual = self.read_ledgers(expected.clone()).await?;
+            if actual != expected {
+                return Ok(LedgerVerification::Changed(actual));
+            }
+            observed
+                .filter(|stamp| stamp.is_current())
+                .map(|stamp| LedgerVerification::Current(Some(stamp)))
+                .ok_or_else(changed)
+        })
+    }
+
+    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+        Box::pin(async move {
+            if expected.is_empty() {
+                return Ok(expected);
+            }
+            let storage = self.storage.clone();
+            let archive = self.archive.clone();
             self.reader
                 .read(move || {
                     let db = open_database(&storage)?;
-                    for (thread, expected) in expected {
-                        let lane = db.lane_by_thread(&thread).map_err(|_| unavailable())?;
-                        check_ledger(
-                            &thread,
-                            expected
-                                .thread
-                                .as_ref()
-                                .and_then(|row| row.root.as_ref())
-                                .and_then(|run| run.parse().ok()),
-                            &expected,
-                            &read_ledger(&db, &thread, lane.as_ref())?,
-                        )?;
-                    }
-                    Ok(())
+                    let archives = observe_archives(&db, archive.as_ref())?;
+                    expected
+                        .into_iter()
+                        .map(|(thread, expected)| {
+                            let lane = db.lane_by_thread(&thread).map_err(|_| unavailable())?;
+                            let ledger = read_ledger(
+                                &db,
+                                &thread,
+                                lane.as_ref(),
+                                &archives,
+                                expected.inspected_root,
+                            )?;
+                            Ok((thread, ledger))
+                        })
+                        .collect()
                 })
-                .await?;
-            if !observed.is_current() {
-                return Err(changed());
-            }
-            Ok(Some(observed))
+                .await
         })
     }
 }
@@ -291,7 +329,7 @@ fn open_database(storage: &storage::StorageConfig) -> Result<storage::Database, 
     if !storage.db_path.is_file() {
         return Err(unavailable());
     }
-    storage::Database::open(storage).map_err(|_| unavailable())
+    storage::Database::open_read_only(&storage.db_path).map_err(|_| unavailable())
 }
 fn check_lane(
     member: &RestartRecipeMember,
@@ -313,13 +351,17 @@ fn check_lane(
 fn unavailable_for(run: RunId) -> AdminFailure {
     unsupported(run, "source unavailable")
 }
+type RecipeRead = Result<ObservedRecipes, (AdminFailure, PreparationCause)>;
+
 fn read_recipes(
     storage: &storage::StorageConfig,
     bindings: &Bindings,
     members: &[RestartRecipeMember],
-) -> Result<ObservedRecipes, AdminFailure> {
+    archive: Option<&SidebarArchiveReader>,
+) -> Result<RecipeRead, AdminFailure> {
     // Do not create an empty DB and mistake a missing source for no runs.
     let db = open_database(storage)?;
+    let archives = observe_archives(&db, archive)?;
     let mut recipes = Recipes::new();
     for member in members {
         let thread = member
@@ -330,12 +372,35 @@ fn read_recipes(
             .lane_by_thread(thread)
             .map_err(|_| unavailable_for(member.run))?;
         let expected = bindings.ledgers.get(thread).ok_or_else(binding_changed)?;
-        check_ledger(
-            thread,
-            Some(member.run),
-            expected,
-            &read_ledger(&db, thread, lane.as_ref())?,
-        )?;
+        let actual = read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?;
+        if let Err(failure) = check_ledger(thread, Some(member.root), expected, &actual) {
+            let child = members.iter().find(|m| {
+                actual.archive.is_archived()
+                    && m.active
+                    && !m.lane
+                    && m.parent.is_some()
+                    && m.thread.as_deref() == Some(thread)
+            });
+            let diagnostic = child.map_or_else(
+                || {
+                    PreparationCause::new(
+                        member.root,
+                        Some(thread),
+                        Some(PreparationCauseReason::ThreadLedgerChanged),
+                    )
+                },
+                |m| {
+                    PreparationCause::new(
+                        m.run,
+                        Some(thread),
+                        Some(PreparationCauseReason::ArchivedChildWithoutAuthority),
+                    )
+                },
+            );
+            let failure =
+                child.map_or(failure, |m| archived_child_without_authority(m.run, thread));
+            return Ok(Err((failure, diagnostic)));
+        }
         check_lane(member, lane.as_ref())?;
         let record = db
             .run_context(&member.run.to_string())
@@ -402,26 +467,33 @@ fn read_recipes(
     if !bindings.observed.is_current() {
         return Err(binding_changed());
     }
-    Ok(ObservedRecipes {
+    Ok(Ok(ObservedRecipes {
         recipes,
         bindings: bindings.observed.clone(),
         ledgers: bindings.ledgers.clone(),
-    })
+    }))
 }
 fn read_ledger(
     db: &storage::Database,
     thread: &str,
     lane: Option<&storage::lanes::LaneRecord>,
+    archives: &BTreeMap<String, SidebarThreadArchive>,
+    inspected_root: Option<RunId>,
 ) -> Result<RecipeThreadLedger, AdminFailure> {
+    let archive = archives
+        .get(thread)
+        .cloned()
+        .unwrap_or(SidebarThreadArchive::Missing);
+    // Once a sidebar registration exists, compare its project authority, not
+    // whether the asynchronous projection has caught up to it.
+    let database_owns_project = archive == SidebarThreadArchive::Missing;
     let thread = db
         .thread(thread)
         .map_err(|_| unavailable())?
         .map(|row| RecipeThreadState {
             root: row.root_run_id,
-            project_id: row.project_id,
-            project_root: row.project_root,
-            archived: row.archived,
-            archive_revision: row.archive_revision,
+            project_id: row.project_id.filter(|_| database_owns_project),
+            project_root: row.project_root.filter(|_| database_owns_project),
             superseded: row.superseded,
         });
     let lane = lane.map(|row| {
@@ -432,7 +504,22 @@ fn read_ledger(
             row.management_revision,
         )
     });
-    Ok(RecipeThreadLedger { thread, lane })
+    Ok(RecipeThreadLedger {
+        inspected_root,
+        thread,
+        lane,
+        archive,
+    })
+}
+
+fn observe_archives(
+    db: &storage::Database,
+    archive: Option<&SidebarArchiveReader>,
+) -> Result<BTreeMap<String, SidebarThreadArchive>, AdminFailure> {
+    archive
+        .ok_or_else(unavailable)?
+        .observe(db)
+        .map_err(|_| unavailable())
 }
 fn check_ledger(
     thread: &str,
@@ -442,7 +529,7 @@ fn check_ledger(
 ) -> Result<(), AdminFailure> {
     let reason = if expected.lane != actual.lane {
         "lane identity, management revision or generation changed"
-    } else if expected.thread != actual.thread {
+    } else if expected.thread != actual.thread || expected.archive != actual.archive {
         "thread root, project or archive ledger changed"
     } else {
         return Ok(());

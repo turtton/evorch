@@ -372,7 +372,7 @@ impl RestartCoordinator {
         &self,
         id: RestartId,
         attempt: &RestartAttempt,
-    ) -> Result<SealedRestart, RuntimeError> {
+    ) -> Result<Option<SealedRestart>, RuntimeError> {
         self.preparation_stage(id, PreparationStage::ProducerDrain);
         for producer in &self.0.producers {
             producer.drained().await;
@@ -426,10 +426,39 @@ impl RestartCoordinator {
             return Err(RuntimeError::RestartRefusedByApprovals { pending });
         }
         self.preparation_stage(id, PreparationStage::StorageSeal);
-        self.0
+        let sealed = self
+            .0
             .gate
             .sealed(&self.0.runtime, id.generation, fence)
-            .await
+            .await?;
+        #[cfg(target_os = "linux")]
+        {
+            let source = self.0.state.lock().unwrap().recipe_source.clone();
+            if let Some(expected) = source {
+                self.preparation_stage(id, PreparationStage::SealedLedgerValidation);
+                match expected.source.read_ledgers(expected.ledgers.clone()).await {
+                    Ok(actual) if actual == expected.ledgers && expected.bindings.is_current() => {}
+                    Ok(actual) => {
+                        let cause = self
+                            .ledger_difference(&expected, &actual)
+                            .map(FailureCause::Recipe);
+                        let _ = self.cancel_with_diagnostic(
+                            id,
+                            None,
+                            None,
+                            PreparationFailure::BindingChanged,
+                            cause,
+                        );
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        self.cancel_for_failure(id, PreparationFailure::Storage, None);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(sealed))
     }
     // Called only in coordinator -> runtime order. Watch notifications are hints;
     // the opaque attempt is rechecked under runtime's lock on every observation.
@@ -541,11 +570,12 @@ impl RestartCoordinator {
                             None
                         } else {
                             match result {
-                                Ok(sealed) => {
+                                Ok(Some(sealed)) => {
                                     state.sealed = Some(sealed);
                                     self.publish(&mut state, RestartPhase::Sealed);
                                     None
                                 }
+                                Ok(None) => None,
                                 Err(RuntimeError::RestartRefusedByApprovals { pending }) => Some(pending),
                                 Err(error) => {
                                     // A concurrent direct Stop may have invalidated prepare.

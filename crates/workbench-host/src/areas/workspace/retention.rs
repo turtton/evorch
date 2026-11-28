@@ -177,6 +177,10 @@ impl Service {
             report.hold("StaleRevision");
             return Ok(());
         }
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = state.before_archive_save.take() {
+            hook();
+        }
         let done = Self::archive_transition(
             &mut document.sidebar,
             &key,
@@ -184,7 +188,6 @@ impl Service {
             now_ns.div_euclid(1_000_000_000),
         )
         .map_err(|_| "family archive failed")?;
-        self.start_sidebar_ledger_save();
         self.store
             .write(&lock, &document)
             .map_err(|_| "sidebar save failed")?;

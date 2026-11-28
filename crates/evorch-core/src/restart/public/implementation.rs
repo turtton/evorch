@@ -13,8 +13,12 @@ use core_launcher::handoff::{
     targets::{CaptureCheckedTarget, RestartTarget},
 };
 pub use local::{LocalTargets, Requirements};
+#[cfg(test)]
+pub(crate) use observation::compare_ledgers;
 use observation::*;
-pub(crate) use observation::{RecipeSourceProof, ledger_changed, ordinary_recipe_progress};
+pub(crate) use observation::{
+    RecipeSourceProof, first_changed_ledger, ledger_changed, ordinary_recipe_progress,
+};
 use runtime::{RunId, quiesce::RecoveryRecipe};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -44,19 +48,24 @@ pub struct ObservedRecipes {
 /// Relational identities, not last-update timestamps or mutable display data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipeThreadLedger {
+    pub inspected_root: Option<RunId>,
     pub lane: Option<(String, String, u64, u64)>,
     pub thread: Option<RecipeThreadState>,
+    pub archive: workbench_host::areas::workspace::SidebarThreadArchive,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipeThreadState {
     pub root: Option<String>,
     pub project_id: Option<String>,
     pub project_root: Option<String>,
-    pub archived: bool,
-    pub archive_revision: Option<u64>,
     pub superseded: bool,
 }
 pub type RecipeLedgers = BTreeMap<String, RecipeThreadLedger>;
+#[derive(Debug)]
+pub enum LedgerVerification {
+    Current(Option<storage::ThreadLedgerObservation>),
+    Changed(RecipeLedgers),
+}
 /// The integration supplies CURRENT recipes without changing CLI ownership policy.
 /// Runtime preflight remains authoritative; this port cannot grant execution authority.
 pub trait RecipeSource: Send + Sync + 'static {
@@ -67,10 +76,22 @@ pub trait RecipeSource: Send + Sync + 'static {
     ) -> AdminIo<'a, ObservedRecipes> {
         self.collect()
     }
-    fn verify_ledgers(
-        &self,
-        expected: RecipeLedgers,
-    ) -> AdminIo<'_, Option<storage::ThreadLedgerObservation>>;
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification>;
+
+    /// Last comparison after all mutation-capable admissions have drained.
+    /// No stamp: only the values associated with this attempt may reject it.
+    fn read_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, RecipeLedgers> {
+        Box::pin(async move {
+            if expected.is_empty() {
+                Ok(expected)
+            } else {
+                Err(error(
+                    ErrorCode::StorageUnavailable,
+                    "restart ledger reader unavailable",
+                ))
+            }
+        })
+    }
 }
 /// Hold the live Q2 collector's revision/empty-set lock through the supplied memory-only
 /// transition. A read followed by an unlocked comparison is NOT an implementation.
@@ -283,9 +304,6 @@ impl PublicRestartCoordinator {
         }));
         let operation = binding.operation_id.clone();
         let timeout = prepared.target.timeout();
-        if prepared.ledger_fence.is_none() && !prepared.proof.ledgers.is_empty() {
-            return Err(ledger_changed());
-        }
         let mut progress_changed = false;
         let mut recipes = Some(prepared.proof.recipes.clone());
         let decision = self.graphs.admit(revision, &mut || {
@@ -300,16 +318,18 @@ impl PublicRestartCoordinator {
                         .runtime
                         .validate_restart_preflight(&prepared.proof.preflight, &recipes)
                     {
-                        if prepared
-                            .ledger_fence
-                            .as_ref()
-                            .is_some_and(|ledger| !ledger.is_current())
-                        {
-                            return Err(ledger_changed());
-                        }
                         progress_changed =
                             matches!(error, runtime::RuntimeError::RestartObservationChanged);
                         return Err(preflight_error(error));
+                    }
+                    if (prepared.ledger_fence.is_none() && !prepared.proof.ledgers.is_empty())
+                        || prepared
+                            .ledger_fence
+                            .as_ref()
+                            .is_some_and(|l| !l.is_current())
+                    {
+                        progress_changed = true;
+                        return Err(ledger_changed());
                     }
                     self.core
                         .request_with_source(
@@ -326,7 +346,10 @@ impl PublicRestartCoordinator {
                             runtime::RuntimeError::RestartRefusedByApprovals { pending } => {
                                 approval_refusal(pending)
                             }
-                            runtime::RuntimeError::RestartLedgerChanged => ledger_changed(),
+                            runtime::RuntimeError::RestartLedgerChanged => {
+                                progress_changed = true;
+                                ledger_changed()
+                            }
                             error => preflight_error(error),
                         })
                 })
