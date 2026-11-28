@@ -51,6 +51,17 @@ impl RestartPhase {
         !matches!(self, Self::Running)
     }
 }
+
+enum PrepareError {
+    Runtime(RuntimeError),
+    #[cfg(target_os = "linux")]
+    Ledger(PreparationFailure, Option<FailureCause>),
+}
+impl From<RuntimeError> for PrepareError {
+    fn from(error: RuntimeError) -> Self {
+        Self::Runtime(error)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestartId {
     owner: uuid::Uuid,
@@ -104,7 +115,6 @@ struct State {
     evaluation_pause: Option<ProducerPause>,
     preparation_deadline: Option<tokio::time::Instant>,
     cancel_reason: Option<RestartCancelReason>,
-    cancellation_io: bool,
     preparation_stage: PreparationStage,
     operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
     diagnostics: std::collections::VecDeque<PreparationDiagnostic>,
@@ -205,7 +215,6 @@ impl RestartCoordinator {
                 evaluation_pause: None,
                 preparation_deadline: None,
                 cancel_reason: None,
-                cancellation_io: false,
                 preparation_stage: PreparationStage::EvaluationDrain,
                 operation: None,
                 diagnostics: Default::default(),
@@ -264,13 +273,7 @@ impl RestartCoordinator {
             id: state.id,
             phase: state.phase,
             revision: state.revision,
-            blockers: if state.cancellation_io {
-                // Cancellation owns the runtime checkpoint lock until the
-                // writer ACKs. These safe-point blockers no longer apply.
-                Vec::new()
-            } else {
-                self.0.runtime.restart_blockers()
-            },
+            blockers: self.0.runtime.restart_blockers(),
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
         }
@@ -380,7 +383,7 @@ impl RestartCoordinator {
         &self,
         id: RestartId,
         attempt: &RestartAttempt,
-    ) -> Result<Option<SealedRestart>, RuntimeError> {
+    ) -> Result<SealedRestart, PrepareError> {
         self.preparation_stage(id, PreparationStage::ProducerDrain);
         for producer in &self.0.producers {
             producer.drained().await;
@@ -394,7 +397,7 @@ impl RestartCoordinator {
         {
             let mut state = self.0.state.lock().unwrap();
             if state.id != Some(id) {
-                return Err(RuntimeError::RestartBusy);
+                return Err(RuntimeError::RestartBusy.into());
             }
             self.0.runtime.begin_restart_sealing(attempt)?;
             self.0
@@ -418,7 +421,7 @@ impl RestartCoordinator {
         {
             let state = self.0.state.lock().unwrap();
             if state.id != Some(id) {
-                return Err(RuntimeError::RestartBusy);
+                return Err(RuntimeError::RestartBusy.into());
             }
         }
         self.preparation_stage(id, PreparationStage::DispatchTailDrain);
@@ -431,7 +434,7 @@ impl RestartCoordinator {
             .map_err(|reason| RuntimeError::Model { reason })?;
         let pending = self.0.runtime.pending_approvals().len();
         if pending > 0 {
-            return Err(RuntimeError::RestartRefusedByApprovals { pending });
+            return Err(RuntimeError::RestartRefusedByApprovals { pending }.into());
         }
         self.preparation_stage(id, PreparationStage::StorageSeal);
         let sealed = self
@@ -450,19 +453,18 @@ impl RestartCoordinator {
                         let cause = self
                             .ledger_difference(&expected, &actual)
                             .map(FailureCause::Recipe);
-                        self.cancel_after_seal(id, PreparationFailure::BindingChanged, cause)
-                            .await;
-                        return Ok(None);
+                        return Err(PrepareError::Ledger(
+                            PreparationFailure::BindingChanged,
+                            cause,
+                        ));
                     }
                     Err(_) => {
-                        self.cancel_after_seal(id, PreparationFailure::Storage, None)
-                            .await;
-                        return Ok(None);
+                        return Err(PrepareError::Ledger(PreparationFailure::Storage, None));
                     }
                 }
             }
         }
-        Ok(Some(sealed))
+        Ok(sealed)
     }
     // Called only in coordinator -> runtime order. Watch notifications are hints;
     // the opaque attempt is rechecked under runtime's lock on every observation.
@@ -472,11 +474,6 @@ impl RestartCoordinator {
         attempt: &RestartAttempt,
     ) -> runtime::quiesce::RestartAttemptState {
         use runtime::quiesce::RestartAttemptState as Status;
-        if state.cancellation_io {
-            // Do not wait for the runtime checkpoint lock under state.
-            // The cancellation owner will synchronize after the writer ACK.
-            return Status::Cancelling;
-        }
         let status = self.0.runtime.restart_attempt_state(attempt);
         match status {
             Status::Active => {}
@@ -572,21 +569,28 @@ impl RestartCoordinator {
                 }
                 result = &mut prepare, if !prepared => {
                     prepared = true;
-                    let approvals = {
+                    let cancellation = {
                         let mut state = self.0.state.lock().unwrap();
                         if state.id != Some(id) { return; }
                         if self.synchronize_attempt(&mut state, &attempt) != runtime::quiesce::RestartAttemptState::Active {
                             None
                         } else {
                             match result {
-                                Ok(Some(sealed)) => {
+                                Ok(sealed) => {
                                     state.sealed = Some(sealed);
                                     self.publish(&mut state, RestartPhase::Sealed);
                                     None
                                 }
-                                Ok(None) => None,
-                                Err(RuntimeError::RestartRefusedByApprovals { pending }) => Some(pending),
-                                Err(error) => {
+                                #[cfg(target_os = "linux")]
+                                Err(PrepareError::Ledger(reason, cause)) => Some((None, reason, cause)),
+                                Err(PrepareError::Runtime(RuntimeError::RestartRefusedByApprovals { pending })) => {
+                                    Some((
+                                        Some(RestartCancelReason::ApprovalPending { pending }),
+                                        PreparationFailure::ApprovalPending,
+                                        None,
+                                    ))
+                                }
+                                Err(PrepareError::Runtime(error)) => {
                                     // A concurrent direct Stop may have invalidated prepare.
                                     // Atomically fail only an active attempt, then observe again.
                                     let reason = classify_failure(&error);
@@ -603,9 +607,11 @@ impl RestartCoordinator {
                             }
                         }
                     };
-                    if let Some(pending) = approvals {
-                        refused = true;
-                        self.cancel_for_approvals(id, pending);
+                    if let Some((reason, diagnostic, cause)) = cancellation {
+                        // No capture proof was published. Serialize with Stop via
+                        // the same cancellation path as a raised approval.
+                        refused |= reason.is_some();
+                        let _ = self.cancel_with_diagnostic(id, None, reason, diagnostic, cause);
                     }
                 }
                 _ = producer_change(&mut producer_changes) => {
@@ -742,47 +748,12 @@ impl RestartCoordinator {
         revision: Option<u64>,
         reason: Option<RestartCancelReason>,
         diagnostic: PreparationFailure,
-        run: Option<FailureCause>,
+        cause: Option<FailureCause>,
     ) -> Result<(), RuntimeError> {
-        if let Some(attempt) = self.begin_cancellation(id, revision, reason, diagnostic, run)? {
-            self.finish_cancellation(id, &attempt)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn cancel_after_seal(
-        &self,
-        id: RestartId,
-        diagnostic: PreparationFailure,
-        cause: Option<FailureCause>,
-    ) {
-        let Ok(Some(attempt)) = self.begin_cancellation(id, None, None, diagnostic, cause) else {
-            return;
-        };
-        let core = self.clone();
-        let subscriber = tracing::dispatcher::get_default(Clone::clone);
-        let _ = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&subscriber, || {
-                core.finish_cancellation(id, &attempt)
-            })
-        })
-        .await;
-    }
-
-    fn begin_cancellation(
-        &self,
-        id: RestartId,
-        revision: Option<u64>,
-        reason: Option<RestartCancelReason>,
-        diagnostic: PreparationFailure,
-        cause: Option<FailureCause>,
-    ) -> Result<Option<RestartAttempt>, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.id != Some(id)
             || revision.is_some_and(|revision| revision != state.revision)
             || state.capture_started
-            || state.cancellation_io
             || matches!(
                 state.phase,
                 RestartPhase::FailedClosed | RestartPhase::ShuttingDown
@@ -798,43 +769,21 @@ impl RestartCoordinator {
             Self::abort_worker(&mut state);
             self.reopened(&mut state);
             return if state.phase == RestartPhase::Running {
-                Ok(None)
+                Ok(())
             } else {
                 Err(RuntimeError::RestartBusy)
             };
         };
-        state.cancellation_io = true;
-        state.sealed = None;
         self.0
             .gate
             .transition(id.generation, HostRestartPhase::Cancelling);
         self.publish(&mut state, RestartPhase::Cancelling);
-        Ok(Some(attempt))
-    }
-
-    fn finish_cancellation(
-        &self,
-        id: RestartId,
-        attempt: &RestartAttempt,
-    ) -> Result<(), RuntimeError> {
-        let result = self.0.runtime.cancel_restart_quiesce(attempt);
-        let mut state = self.0.state.lock().unwrap();
-        if state.id != Some(id) || !state.cancellation_io {
+        let result = self.0.runtime.cancel_restart_quiesce(&attempt);
+        self.synchronize_attempt(&mut state, &attempt);
+        if state.phase == RestartPhase::FailedClosed {
             return Err(RuntimeError::RestartBusy);
         }
-        state.cancellation_io = false;
-        self.synchronize_attempt(&mut state, attempt);
-        if state.phase == RestartPhase::Cancelling && result.is_err() {
-            state.worker = None;
-            self.0
-                .gate
-                .transition(id.generation, HostRestartPhase::FailedClosed);
-            self.publish(&mut state, RestartPhase::FailedClosed);
-        }
-        match state.phase {
-            RestartPhase::Running => result.map(|_| ()),
-            _ => Err(RuntimeError::RestartBusy),
-        }
+        result.map(|_| ())
     }
     /// Only operator shutdown calls the destructive host drain; this just closes admission.
     pub fn transition_to_shutdown(&self) {
@@ -842,7 +791,6 @@ impl RestartCoordinator {
         if !state.capture_started {
             Self::abort_worker(&mut state);
         }
-        state.cancellation_io = false;
         state.id = None;
         for producer in &self.0.producers {
             producer.close();

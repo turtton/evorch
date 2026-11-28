@@ -333,8 +333,6 @@ When a restart preparation is cancelled, look up its operation ID in
 record is emitted once after reopen or failed-closed is decided. It lists the
 attempt, stage, reason, bounded run/thread causes and their remedies when known.
 The admin operation outcome still uses the existing Cancelled/Failed values.
-If Stop returns Busy while cancellation waits for the writer, retry Stop after
-the cancellation settles; a Busy response does not mean Stop was delivered.
 
 `tests/finalization/later/last/composition.rs` reuses the real stages 9–11
 subprocess/lifecycle fixture. Its tracing observer holds independently owned

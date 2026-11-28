@@ -18,11 +18,6 @@ impl RestartCoordinator {
             // delivery, without cancelling/replaying the retained restart attempt.
             return delivery.deliver_for_shutdown();
         }
-        if state.cancellation_io {
-            // A new Stop must not queue behind the cancellation's writer ACK
-            // while holding the lifecycle lock, or be reported as delivered.
-            return Err(RuntimeError::RestartBusy);
-        }
         // The irreversible boundary is published under this very mutex.
         // FailedClosed still admits terminal-only Stop, never cancel/replay.
         if state.capture_started {

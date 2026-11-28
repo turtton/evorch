@@ -1180,7 +1180,7 @@ async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_c
 }
 
 #[tokio::test]
-async fn writer_failure_leaves_archive_cancellation_failed_closed_without_a_stuck_stop_gate() {
+async fn writer_failure_leaves_archive_cancellation_failed_closed_and_stop_available() {
     exercise_archive_cancellation(true).await;
 }
 
@@ -1285,33 +1285,13 @@ async fn exercise_archive_cancellation(fail_writer: bool) {
             )
             .unwrap();
     }
-    let writer = f.boot.storage_writer();
-    let (entered, paused) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
-    writer.pause_writer_for_test(entered, resume).unwrap();
-    tokio::task::spawn_blocking(move || paused.recv().unwrap())
-        .await
-        .unwrap();
-    barrier.release.send(()).unwrap();
-    barrier.job.await.unwrap();
-    loop {
-        let status = core.snapshot().to_dto();
-        if status.phase == workbench_protocol::namespaces::lifecycle::RestartPhase::Cancelling {
-            assert!(status.restart_id.is_some());
-            break;
-        }
-        changed.changed().await.unwrap();
-    }
-    assert_eq!(
-        f.boot.runtime.stop(root, runtime::StopScope::Subtree),
-        Err(runtime::RuntimeError::RestartBusy)
-    );
     assert!(
         !String::from_utf8_lossy(&output.0.lock().unwrap())
             .contains("restart preparation terminated"),
-        "terminal diagnostics must wait for the writer ACK"
+        "terminal diagnostics must wait for the ledger check and cancellation"
     );
-    release.send(()).unwrap();
+    barrier.release.send(()).unwrap();
+    barrier.job.await.unwrap();
     assert!(sealed.await.is_err());
     let diagnostic = core.operation_diagnostic(&operation).unwrap();
     assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
