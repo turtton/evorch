@@ -204,19 +204,24 @@ mod panel {
     }
 
     fn panel(state: PlanState) -> Harness<'static, (PlanState, Vec<PlanPanelAction>)> {
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(640.0, 900.0))
-            .build_ui_state(
-                |ui, (state, actions): &mut (PlanState, Vec<PlanPanelAction>)| {
-                    if !themed(ui) {
-                        return;
-                    }
-                    if let Some(action) = plan_panel(ui, state) {
-                        actions.push(action);
-                    }
-                },
-                (state, Vec::new()),
-            );
+        sized_panel(state, egui::vec2(640.0, 900.0))
+    }
+
+    fn sized_panel(
+        state: PlanState,
+        size: egui::Vec2,
+    ) -> Harness<'static, (PlanState, Vec<PlanPanelAction>)> {
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            |ui, (state, actions): &mut (PlanState, Vec<PlanPanelAction>)| {
+                if !themed(ui) {
+                    return;
+                }
+                if let Some(action) = plan_panel(ui, state) {
+                    actions.push(action);
+                }
+            },
+            (state, Vec::new()),
+        );
         harness.run_steps(3);
         harness
     }
@@ -453,6 +458,36 @@ mod panel {
     // result, each with its text
     #[test]
     fn the_detail_shows_the_blocker_the_description_and_the_result_in_that_order() {
+        let harness = panel(blocked_task_selected());
+        let top = |label: &str| harness.get_by_label(label).rect().top();
+        assert!(top("Blocker") < top("Description"));
+        assert!(top("Description") < top("Result"));
+        for text in ["Waiting for the review", "Why this exists", "What came out"] {
+            assert!(harness.query_all_by_label(text).next().is_some(), "{text}");
+        }
+    }
+
+    // Given: the same selected task
+    // When: the panel is 900px wide, and when it is 420px wide
+    // Then: the detail sits beside the tree when wide and below it when narrow
+    #[test]
+    fn the_detail_sits_beside_the_tree_when_wide_and_below_it_when_narrow() {
+        let row_and_blocker = |size: egui::Vec2| {
+            let harness = sized_panel(blocked_task_selected(), size);
+            let state = &harness.state().0;
+            let node = state.tree().unwrap().nodes[1].clone();
+            (
+                harness.get_by_label(&node_label(&node)).rect(),
+                harness.get_by_label("Blocker").rect(),
+            )
+        };
+        let (row, blocker) = row_and_blocker(egui::vec2(900.0, 600.0));
+        assert!(row.right() <= blocker.left(), "{row:?} {blocker:?}");
+        let (row, blocker) = row_and_blocker(egui::vec2(420.0, 900.0));
+        assert!(row.bottom() <= blocker.top(), "{row:?} {blocker:?}");
+    }
+
+    fn blocked_task_selected() -> PlanState {
         let mut state = plan(15, &["a", "b"], None);
         state.select("b");
         for request in state.requests(true) {
@@ -484,13 +519,7 @@ mod panel {
                 );
             }
         }
-        let harness = panel(state);
-        let top = |label: &str| harness.get_by_label(label).rect().top();
-        assert!(top("Blocker") < top("Description"));
-        assert!(top("Description") < top("Result"));
-        for text in ["Waiting for the review", "Why this exists", "What came out"] {
-            assert!(harness.query_all_by_label(text).next().is_some(), "{text}");
-        }
+        state
     }
 
     // Given: a history whose newest change removed a task that neither the tree nor the page

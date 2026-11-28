@@ -1017,6 +1017,71 @@ mod tests {
         assert!(harness.state().requested.contains("why"));
     }
 
+    // Given: an assistant reply and a person's message, each written in markdown
+    // Then: the reply is rendered as markdown, the person's message is shown as typed
+    #[test]
+    fn a_reply_renders_markdown_and_the_persons_message_is_shown_as_typed() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = harness(history(vec![
+            committed("r", 0, "assistant", "**agent answer**"),
+            committed("r", 1, "user", "**user input**"),
+        ]));
+        harness.run_steps(3);
+        harness.get_by_label("agent answer");
+        assert!(harness.query_by_label("**agent answer**").is_none());
+        harness.get_by_label_contains("**user input**");
+    }
+
+    // Given: a table wider than the pane, followed by a long unbroken paragraph and a short one
+    // When: the transcript is drawn in a 200px pane
+    // Then: the paragraph wraps inside the pane instead of running on at the table's width
+    #[test]
+    fn prose_after_a_wide_table_wraps_inside_the_pane() {
+        use egui_kittest::kittest::Queryable;
+        let table = format!(
+            "| First | Second |\n| --- | --- |\n| {} | {} |",
+            "wide".repeat(30),
+            "cell".repeat(30)
+        );
+        let long = "abcdefghijklmno".repeat(20);
+        let state = State {
+            cache: history(vec![
+                committed("r", 0, "assistant", &table),
+                committed("r", 1, "assistant", &long),
+                committed("r", 2, "assistant", "short"),
+            ]),
+            requested: BTreeSet::new(),
+            effects: Vec::new(),
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 1200.0))
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    ui.set_width(200.0);
+                    let thread = ThreadId::new("thr").unwrap();
+                    transcript(
+                        ui,
+                        &mut state.requested,
+                        TranscriptView {
+                            cache: &state.cache,
+                            scope: Scope::Thread(&thread),
+                            base: None,
+                            chips: None,
+                        },
+                        |_| {},
+                        |_, _| {},
+                        &mut state.effects,
+                    );
+                },
+                state,
+            );
+        harness.run_steps(3);
+        let prose = harness.get_by_label(&long).rect();
+        let short = harness.get_by_label("short").rect();
+        assert!(prose.height() > 2.0 * short.height(), "{prose:?} {short:?}");
+        assert!(prose.right() <= 8.0 + 200.0, "{prose:?}");
+    }
+
     // Given: thr's first messages, scrolled to the first, and an older page of opened tool calls
     // When: the page arrives, and the bodies of its calls arrive in a later frame
     // Then: the message stays where it was on screen after each

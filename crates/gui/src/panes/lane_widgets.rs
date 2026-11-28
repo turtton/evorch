@@ -698,6 +698,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_reference_or_revision_is_clipped_with_an_ellipsis_and_a_short_one_is_not() {
+        let long = "x".repeat(ARTIFACT_REF_CHARS * 2 + 100);
+        let lines = artifact_lines(Some(("sha256", &long)), std::slice::from_ref(&long), 1);
+        let prefix = "revision (sha256): ".chars().count();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].chars().count(), prefix + ARTIFACT_REF_CHARS + 1);
+        assert_eq!(lines[1].chars().count(), ARTIFACT_REF_CHARS + 1);
+        assert!(lines.iter().all(|line| line.ends_with('…')));
+        let exact = "y".repeat(ARTIFACT_REF_CHARS);
+        assert_eq!(
+            artifact_lines(None, std::slice::from_ref(&exact), 1),
+            [exact]
+        );
+    }
+
+    #[test]
     fn the_close_badge_names_the_ledger_record_for_assistive_technology() {
         let harness = Harness::new_ui(|ui| {
             close_badge(

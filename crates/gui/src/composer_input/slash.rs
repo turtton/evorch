@@ -165,6 +165,28 @@ mod tests {
     }
 
     #[test]
+    fn completions_need_a_leading_slash_and_stop_at_the_first_whitespace_or_unknown_prefix() {
+        // Given: drafts that are not a bare command prefix
+        for raw in [
+            "/compaction ",
+            " /g",
+            "/G",
+            "/goal\t",
+            "/g\u{3000}",
+            "/unknown",
+            "hi",
+            "",
+        ] {
+            // When / Then: nothing is offered, with or without a filter
+            assert!(completions_among(raw, None).is_empty(), "{raw:?}");
+            assert!(completions_among(raw, Some(OFFERED)).is_empty(), "{raw:?}");
+        }
+        // And: a full name and its prefixes still match
+        assert_eq!(names(completions_among("/goal", None)), ["goal"]);
+        assert_eq!(names(completions_among("/g", None)), ["goal"]);
+    }
+
+    #[test]
     fn help_text_among_lists_only_the_offered_commands_in_the_legacy_format() {
         let help = help_text_among(Some(&["goal", "new"]));
         assert_eq!(

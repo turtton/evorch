@@ -593,6 +593,95 @@ fn a_thread_click_selects_it_and_loads_history() {
     assert_eq!(screen.harness.state().selected, Some(thr_2));
 }
 
+// Given: the Projects tab, whose roots offer a pin
+// When: the first one's ☆ is pressed
+// Then: the core is asked to pin that thread's family, and no row offers Fork or a menu
+#[test]
+fn a_thread_row_pins_its_family_and_offers_no_fork_control() {
+    use workbench_protocol::commands::Command;
+    use workbench_protocol::namespaces::workspace::WorkspaceCommand;
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    assert!(screen.harness.query_by_label("Fork").is_none());
+    assert!(screen.harness.query_by_label("⋯").is_none());
+    screen.harness.get_all_by_label("☆").next().unwrap().click();
+    let mut pinned = Vec::new();
+    for _ in 0..16 {
+        screen.harness.run_steps(1);
+        while let Ok(action) = screen.actions.try_recv() {
+            match action {
+                Action::Feature(FeatureAction {
+                    feature: FeatureId::Workspace,
+                    tag,
+                    request: FeatureRequest::Query(Query::Workspace(query)),
+                }) => {
+                    let reply = FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))));
+                    let mut shared = screen.shared.lock().unwrap();
+                    shared.features.reply(FeatureId::Workspace, tag, reply);
+                }
+                Action::Feature(FeatureAction {
+                    request: FeatureRequest::Command(Command::Workspace(command)),
+                    ..
+                }) => pinned.push(command),
+                _ => {}
+            }
+        }
+        if !pinned.is_empty() {
+            break;
+        }
+    }
+    let [WorkspaceCommand::SetFamilyPinned(pin)] = pinned.as_slice() else {
+        panic!("one pin command: {pinned:?}");
+    };
+    assert!(pin.pinned, "an unpinned root is pinned, not unpinned");
+}
+
+// Given: the conversation of thr-1 with an empty draft, then drafts of 3, 10, 40 and 80 lines
+// Then: the input is at least the minimum height when empty, grows with the draft up to the
+//       cap, and past it stays that tall (it scrolls) with Send beside it in the same place
+#[test]
+fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
+    use crate::theme::tokens::{COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT, SP_2};
+    let viewport = |lines: usize| {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        screen.settle();
+        screen.shared.lock().unwrap().drafts.insert(
+            "thr-1".into(),
+            crate::core_client::Draft {
+                text: "line\n".repeat(lines),
+                revision: 1,
+            },
+        );
+        screen.harness.run_steps(6);
+        let harness = &screen.harness;
+        let input = harness.get_by_label("Message").rect();
+        let send = harness
+            .query_by_label("Queue")
+            .or_else(|| harness.query_by_label("Send"))
+            .expect("Queue or Send is drawn")
+            .rect();
+        (input, send)
+    };
+    let (empty, _) = viewport(0);
+    assert!(
+        empty.height() >= COMPOSER_MIN_HEIGHT - 2.0 * SP_2 - 1.0,
+        "{empty:?}"
+    );
+    let (three, _) = viewport(3);
+    let (ten, _) = viewport(10);
+    assert!(
+        three.min.y < empty.min.y && ten.min.y < three.min.y,
+        "{three:?} {ten:?}"
+    );
+    let (forty, send) = viewport(40);
+    let (eighty, _) = viewport(80);
+    assert_eq!(forty.min.y, eighty.min.y, "growth stops at the cap");
+    assert!(
+        send.max.y - forty.min.y <= COMPOSER_MAX_HEIGHT + 1.0,
+        "{forty:?} {send:?}"
+    );
+}
+
 // Given: a core with a pending question on thr-1 and pending approvals on thr-1 and thr-4,
 //        and the Browser tab in front of the conversation
 // When: the window opens and the second approval's notification is clicked

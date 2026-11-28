@@ -856,4 +856,31 @@ mod tests {
         assert_eq!(SortColumn::Total.format(&some), "430");
         assert_eq!(SortColumn::CacheHit.value(&some), 25.0);
     }
+
+    #[test]
+    fn overview_tiles_name_each_measure_and_an_unknown_latency_is_a_dash() {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let total = cells(400, 100, 1.5, true);
+        let tiles = overview_tiles_over(
+            &total,
+            &[(day, total), (day.add_days(1), UsageCells::default())],
+            2,
+        );
+        let text: Vec<_> = tiles
+            .iter()
+            .map(|tile| format!("{} {} {}", tile.title, tile.value, tile.detail))
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "Cost $1.50* $0.75 / day",
+                "Tokens 430 in 400 · out 30",
+                "Requests 4 75.0% succeeded",
+                "Cache hit 25.0% 100 read",
+                "Per 1M tokens $3488.37 blended cost",
+                "Avg TTFT — 7 reasoning",
+            ]
+        );
+        assert_eq!(tiles[0].sparkline.as_deref(), Some(&[1.5, 0.0][..]));
+    }
 }

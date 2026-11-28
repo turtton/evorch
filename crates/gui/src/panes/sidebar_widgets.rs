@@ -1100,6 +1100,50 @@ mod tests {
     }
 
     #[test]
+    fn rail_work_follows_the_lines_drawn_not_the_depth() {
+        let depths: Vec<usize> = (0..20_000).collect();
+        let rows = rows_at(&depths);
+        let rails = TreeRails::new(&rows);
+        let drawn: usize = (0..rows.len())
+            .map(|index| {
+                usize::from(rails.own_continues(index)) + rails.continuing_ancestors(index).count()
+            })
+            .sum();
+        assert_eq!(drawn, 0);
+        let mut depths: Vec<usize> = (0..2_000).collect();
+        depths.extend((0..2_000).rev());
+        let rows = rows_at(&depths);
+        let rails = TreeRails::new(&rows);
+        let levels: Vec<usize> = rails.continuing_ancestors(1_999).collect();
+        assert_eq!(levels, (1..1_999).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_deep_chain_nests_to_one_row_per_depth_and_draws_no_rails() {
+        let items: Vec<(String, Option<String>)> = (0..3000)
+            .rev()
+            .map(|index| {
+                (
+                    format!("t{index}"),
+                    (index > 0).then(|| format!("t{}", index - 1)),
+                )
+            })
+            .collect();
+        let rows = nest(&items, |item| item.0.as_str(), |item| item.1.as_deref());
+        assert_eq!(rows.len(), 3000);
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(position, &(index, depth))| depth == position
+                    && items[index].0 == format!("t{position}"))
+        );
+        let rails = TreeRails::new(&rows);
+        assert!(!rails.own_continues(0));
+        assert!(!rails.own_continues(2999));
+        assert_eq!(rails.continuing_ancestors(2999).count(), 0);
+    }
+
+    #[test]
     fn rails_match_the_definition_on_deep_wide_and_irregular_trees() {
         let mut shapes: Vec<Vec<usize>> = vec![
             // A single chain, and a chain followed by siblings at every level.
