@@ -139,4 +139,7 @@ fn a_route_created_for_the_image_generator_starts_on_an_image_model() {
             auto: false,
         }]
     );
+    model
+        .validated_route("new-image", &config.routing.routes)
+        .expect("the new route fits its chain");
 }

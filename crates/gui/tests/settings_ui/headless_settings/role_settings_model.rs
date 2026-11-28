@@ -187,9 +187,16 @@ fn seeding_keeps_every_binding_and_an_unrouted_name_is_allowed() {
     );
     config.agents.roles.web_researcher.models =
         vec![config::ChainEntryConfig::route("research-model")];
+    config.agents.reviewer.categories.insert(
+        "plan-review".into(),
+        config::CategoryBindingConfig {
+            models: vec![config::ChainEntryConfig::route("category-model")],
+            ..Default::default()
+        },
+    );
     let mut editor = RoleSettingsModel::seed_from_config(&config);
     assert_eq!(editor.agents, config.agents);
-    for route in ["summary-route", "research-model"] {
+    for route in ["summary-route", "research-model", "category-model"] {
         assert!(editor.logical_models.iter().any(|name| name == route));
     }
     for listed in &ROLES {
