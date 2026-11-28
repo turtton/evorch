@@ -1384,6 +1384,54 @@ fn the_bar_asks_for_refresh_and_unlink_when_they_are_pressed() {
     }
 }
 
+// Given: a pull request with sixty failing checks, its bar expanded in an 800 high conversation
+// When: the bar is drawn and Refresh is pressed
+// Then: the details with the summary row stay within 40% of the conversation, the list is
+// drawn, Refresh stays on screen, and pressing it asks for exactly that
+#[test]
+fn an_expanded_bar_with_sixty_checks_stays_within_its_limit_and_keeps_refresh_usable() {
+    const HEIGHT: f32 = 800.0;
+    let checks = (0..60)
+        .map(|index| check(&format!("check-{index:03}"), "failure"))
+        .collect();
+    let shown = with_checks(checks, true);
+    let choices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = choices.clone();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(800.0, HEIGHT))
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            let bar = view::bar_view(
+                &shown,
+                view::BarShape {
+                    expanded: true,
+                    collapsible: true,
+                    actions_enabled: true,
+                    now_ns: now_ns(),
+                },
+            )
+            .expect("a linked thread has a bar");
+            sink.borrow_mut().extend(widgets::bar(ui, &bar, HEIGHT));
+        });
+    harness.run_steps(5);
+    let refresh = harness.get_by_label("Refresh").rect();
+    let first = harness.get_by_label_contains("check-000").rect();
+    let height = refresh.bottom() - first.top();
+    let limit = widgets::max_bar_height(HEIGHT);
+    assert!(
+        height <= limit,
+        "details and summary {height} are taller than 40% ({limit}) of the conversation"
+    );
+    assert!(height > 100.0, "the list was drawn: {height}");
+    assert!(
+        refresh.bottom() <= HEIGHT,
+        "Refresh is on screen: {refresh:?}"
+    );
+    harness.get_by_label("Refresh").click();
+    harness.run_steps(3);
+    assert_eq!(*choices.borrow(), [BarChoice::Refresh]);
+}
+
 fn with_checks(checks: Vec<CheckView>, complete: bool) -> ThreadPullRequest {
     changed_snapshot(|snapshot| {
         let facts = snapshot.facts.as_mut().unwrap();

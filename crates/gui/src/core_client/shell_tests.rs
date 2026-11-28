@@ -1001,6 +1001,75 @@ mod progress_band {
         }
     }
 
+    // Given: a short window (a pane of about 400 px) with the goal's details open in the band
+    // When: the draft grows to six lines, and then shrinks back to one
+    // Then: the whole input and its Send button stay on screen above the status strip, and
+    //       the input is taller with the long draft than with the short one
+    #[test]
+    fn a_growing_draft_keeps_the_input_and_send_on_screen_under_open_goal_details() {
+        // The window's tab bar and header take about 120 px, so this leaves a pane of about
+        // 400 px, the height the embedded composer's equivalent test used.
+        let size = egui::vec2(800.0, 520.0);
+        let mut screen = teams_in_front_at(size);
+        let draft = |screen: &Screen, text: &str| {
+            screen.shared.lock().unwrap().drafts.insert(
+                "thr-1".into(),
+                crate::core_client::Draft {
+                    text: text.into(),
+                    revision: 1,
+                },
+            );
+        };
+        draft(&screen, "first");
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Show goal details").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Hide goal details");
+        let on_screen = |screen: &Screen, context: &str| {
+            let harness = &screen.harness;
+            let goal = harness.get_by_label("Goal: ship it").rect();
+            let message = harness.get_by_label("Message").rect();
+            // A working root offers Queue where a finished one offers Send; either is the
+            // operation that must stay reachable.
+            let send = harness
+                .query_by_label("Queue")
+                .or_else(|| harness.query_by_label("Send"))
+                .expect("Queue or Send is drawn")
+                .rect();
+            let status = harness.get_by_label("Waiting for approval").rect();
+            assert!(
+                goal.max.y <= message.min.y,
+                "{context}: {goal:?} over {message:?}"
+            );
+            assert!(
+                message.max.y <= status.min.y && send.max.y <= status.min.y,
+                "{context}: {message:?} and {send:?} run under the status strip {status:?}"
+            );
+            assert!(
+                status.max.y <= size.y && send.min.y >= 0.0,
+                "{context}: {status:?} clipped in a {} high window",
+                size.y
+            );
+            message
+        };
+        let one_line = on_screen(&screen, "one line");
+        draft(&screen, "first\nsecond\nthird\nfourth\nfifth\nsixth");
+        screen.harness.run_steps(6);
+        screen.harness.get_by_label("Hide goal details");
+        let six_lines = on_screen(&screen, "six lines");
+        assert!(
+            six_lines.height() > one_line.height() * 3.0,
+            "{six_lines:?} vs {one_line:?}"
+        );
+        draft(&screen, "short");
+        screen.harness.run_steps(6);
+        let shrunk = on_screen(&screen, "after shrinking");
+        assert!(
+            shrunk.top() > six_lines.top(),
+            "{shrunk:?} vs {six_lines:?}"
+        );
+    }
+
     // Given: thr-1's goal details are open in the band
     // When: the session restarts, so the goal is read again and is missing
     //       until the answer arrives
@@ -1314,6 +1383,24 @@ mod run_tabs {
         // Conversation and the run tab are both on screen; only the run tab has it.
         assert_eq!(screen.harness.get_all_by_label(CHILD_TEXT).count(), 1);
         screen.harness.get_by_label("Copy run ID");
+        assert!(
+            screen.harness.query_by_label_contains("run-1a").is_none(),
+            "the run ID is not in the heading"
+        );
+        screen.harness.get_by_label("Copy run ID").click();
+        screen.harness.step();
+        let copied: Vec<_> = screen
+            .harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, ["run-1a"]);
     }
 
     // Given: thr-1's root run-1 has subagents that run, wait for an approval and are done

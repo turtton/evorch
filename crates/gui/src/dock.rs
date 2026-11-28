@@ -102,6 +102,23 @@ mod tests {
         assert_eq!(root_fraction(&dock), 0.45);
     }
 
+    // Given: a narrow sidebar split whose right side is split vertically at 0.6
+    // When: the minimum is enforced
+    // Then: the sidebar split is raised, and the vertical split keeps its 0.6
+    #[test]
+    fn raising_the_sidebar_leaves_a_vertical_split_on_its_right_alone() {
+        let mut dock = sidebar_left_at(0.1);
+        let right = NodePath::new(SurfaceIndex::main(), NodeIndex(2));
+        dock.main_surface_mut()
+            .split_below(NodeIndex(2), 0.6, vec!["goal"]);
+        enforce_min_fraction_left_of(&mut dock, |tab| *tab == "sidebar");
+        assert_eq!(root_fraction(&dock), MIN_SIDEBAR_FRACTION);
+        match dock.node(right) {
+            Ok(Node::Vertical(split)) => assert_eq!(split.fraction, 0.6),
+            other => panic!("expected the vertical right split, got {other:?}"),
+        }
+    }
+
     // Given: a narrow split whose left side holds no sidebar tab
     // Then: it is left alone
     #[test]
