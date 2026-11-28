@@ -17,12 +17,14 @@
 # Usage:
 #   sccache-generations.sh fetch <out.json>
 #       List the main caches of the sccache namespace through the API, every
-#       page, into a JSON array. Fails (writing nothing) if the listing is
-#       incomplete or cannot be read.
-#   sccache-generations.sh count <list.json> <purpose> <os> <arch>
-#       Print `<n> <max run number>`: the valid generations of that purpose,
-#       OS and architecture (any toolchain, any sccache version), and the
-#       highest run number among them (0 for none).
+#       page, into a JSON array. Fails (writing nothing) if the listing cannot
+#       be read, is incomplete (the pages disagree on the total, or the entries
+#       gathered differ from it), has an entry without id, key, ref or size, or
+#       repeats an id.
+#   sccache-generations.sh count <list.json> <purpose>
+#       Print `<n> <max run number>`: the valid generations of that purpose
+#       (any OS, architecture, toolchain and sccache version), and the highest
+#       run number among them (0 for none).
 #   sccache-generations.sh plan <list.json>
 #       Print the retention plan as JSON: per (purpose, OS, arch) the kept and
 #       the superseded entries. Every entry with the highest run number is kept
@@ -52,16 +54,28 @@ purpose_alternation() {
   echo "${installed_purposes[*]}"
 }
 
-# jq filter: the list array -> the valid generations with the key fields split out.
+# The whole key, anchored at the start and the end of the string (\A and \z: in
+# jq's regex dialect ^ and $ also match at line breaks, so a key with a trailing
+# or leading line would pass them).
+key_regex() {
+  printf '%s' "\\A$namespace-(?<purpose>$(purpose_alternation))-(?<os>[A-Za-z0-9]+)-(?<arch>[A-Za-z0-9]+)-(?<tool>[0-9a-f]{64})-sc(?<sc>[0-9]+[.][0-9]+[.][0-9]+)-g(?<gen>[1-9][0-9]{0,14})\\z"
+}
+
+# jq filter (reads $re and $ref): the list array -> the valid generations with the key fields split out.
 generations_filter() {
-  cat <<EOF
+  cat <<'EOF'
   [ .[]
-    | select(.ref == "$ref" and (.id | type == "number") and (.key | type == "string"))
-    | . as \$e
-    | (.key | capture("^$namespace-(?<purpose>$(purpose_alternation))-(?<os>[A-Za-z0-9]+)-(?<arch>[A-Za-z0-9]+)-(?<tool>[0-9a-f]{64})-sc(?<sc>[0-9]+[.][0-9]+[.][0-9]+)-g(?<gen>[1-9][0-9]{0,14})\$"; "")) as \$k
-    | { id: \$e.id, key: \$e.key, bytes: (\$e.size_in_bytes // 0), purpose: \$k.purpose,
-        os: \$k.os, arch: \$k.arch, gen: (\$k.gen | tonumber) } ]
+    | select(.ref == $ref and (.id | type == "number") and (.key | type == "string"))
+    | . as $e
+    | (.key | capture($re; "")) as $k
+    | { id: $e.id, key: $e.key, bytes: $e.size_in_bytes, purpose: $k.purpose,
+        os: $k.os, arch: $k.arch, gen: ($k.gen | tonumber) } ]
 EOF
+}
+
+# jq with the variables of generations_filter.
+jqg() {
+  jq --arg re "$(key_regex)" --arg ref "$ref" "$@"
 }
 
 fetch() { # <out.json>
@@ -70,25 +84,37 @@ fetch() { # <out.json>
   gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches" \
     -f ref="$ref" -f key="$namespace-" -F per_page=100 > "$pages" \
     || { echo "sccache-generations: the cache listing could not be read" >&2; return 1; }
-  # The listing is trusted only when every page arrived: the entries gathered
-  # equal the total the API reports.
-  jq -e 'type == "array" and length > 0 and all(.[]; (.actions_caches | type == "array") and (.total_count | type == "number"))
-      and ([.[].actions_caches[]] | length) == .[0].total_count' "$pages" > /dev/null \
-    || { echo "sccache-generations: the cache listing is incomplete or malformed" >&2; return 1; }
+  # The listing is trusted only when it is whole and consistent: every page says
+  # the same total, the entries gathered equal that total, every entry carries
+  # the fields the decision reads, and no id appears twice (a duplicate would
+  # mean another entry is missing).
+  jq -e '
+    type == "array" and length > 0
+    and all(.[]; type == "object" and (.actions_caches | type == "array") and (.total_count | type == "number"))
+    and ([.[].total_count] | unique | length) == 1
+    and ([.[].actions_caches[]] as $all
+      | ($all | length) == .[0].total_count
+        and all($all[]; type == "object" and (.id | type == "number") and (.key | type == "string")
+                        and (.ref | type == "string") and (.size_in_bytes | type == "number"))
+        and ($all | map(.id) | unique | length) == ($all | length))' "$pages" > /dev/null \
+    || { echo "sccache-generations: the cache listing is incomplete or inconsistent" >&2; return 1; }
   jq '[.[].actions_caches[]]' "$pages" > "$out"
 }
 
-count() { # <list.json> <purpose> <os> <arch>
-  local list=${1:?count needs <list.json>} purpose=${2:?purpose} os=${3:?os} arch=${4:?arch}
-  jq -r --arg p "$purpose" --arg o "$os" --arg a "$arch" "
+# Every generation of the purpose counts, whatever its OS, architecture, toolchain
+# or sccache version: the save decision limits the purpose, not one platform.
+count() { # <list.json> <purpose>
+  local list=${1:?count needs <list.json>} purpose=${2:?purpose}
+  jqg -r --arg p "$purpose" "
     $(generations_filter)
-    | map(select(.purpose == \$p and .os == \$o and .arch == \$a))
+    | map(select(.purpose == \$p))
     | \"\(length) \(map(.gen) | max // 0)\"" "$list"
 }
 
+# What is kept is decided per purpose, OS and architecture.
 plan() { # <list.json>
   local list=${1:?plan needs <list.json>}
-  jq "
+  jqg "
     $(generations_filter)
     | group_by([.purpose, .os, .arch])
     | map((map(.gen) | max) as \$max
@@ -106,7 +132,9 @@ prune() {
     {
       echo "### sccache generations"
       echo
-      echo "The cache listing could not be read completely: nothing was deleted."
+      echo "The cache listing could not be read completely, so the kept generations cannot be determined."
+      echo
+      echo "deleted 0 cache(s), 0 bytes; 0 deletion(s) failed. Kept: unconfirmed."
     } >> "$summary"
     return 1
   fi
@@ -157,8 +185,8 @@ prune() {
 command -v jq > /dev/null || die "jq is required"
 case "${1:-}" in
   fetch) fetch "${2:-}" ;;
-  count) count "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  count) count "${2:-}" "${3:-}" ;;
   plan) plan "${2:-}" ;;
   prune) prune ;;
-  *) echo "usage: $0 fetch <out.json> | count <list.json> <purpose> <os> <arch> | plan <list.json> | prune" >&2; exit 2 ;;
+  *) echo "usage: $0 fetch <out.json> | count <list.json> <purpose> | plan <list.json> | prune" >&2; exit 2 ;;
 esac

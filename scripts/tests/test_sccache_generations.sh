@@ -142,6 +142,10 @@ listing "$d/list.json" "$(entry 1 $main "$(pk 3)" 10)" \
   "$(entry 10 $main "$(key product-release-x Linux X64 "$tool_a" 0.18.0 60)" 10)" \
   "$(entry 11 $main "Linux-ci-workspace-v2-0123456789abcdef" 10)" \
   "$(entry 12 $main "$(pk 1)9999999999999999" 10)" \
+  "$(entry 15 $main "$(pk 50)"$'\n' 10)" \
+  "$(entry 16 $main "$(pk 50)"$'\n'"junk" 10)" \
+  "$(entry 17 $main "junk"$'\n'"$(pk 50)" 10)" \
+  "$(entry 18 $main "$(pk 50)"$'\r' 10)" \
   "$(entry 13 $main "$(pk 1)" 10)" "$(entry 14 $main "$(pk 3)" 10)"
 run_prune "$d"
 expect_deletes "only the valid older generation is deleted" "$d" "13" 0
@@ -150,6 +154,37 @@ listing "$d/list.json" "$(entry 2 $main "evorch-ci-sccache-v2-product-release-Li
   "$(entry 9 $main "$(key expiry Linux X64 "$tool_a" 0.18.0 1)" 10)" "$(entry 11 $main "Linux-ci-workspace-v2-0123456789abcdef" 10)"
 run_prune "$d"
 expect_deletes "similar keys alone are untouched" "$d" "" 0
+
+# A listing that is not whole and consistent deletes nothing, whatever the entries look like.
+bad_listing() { # <case name> <what> <slurped pages JSON>
+  local d
+  d=$(case_dir "$1")
+  echo "$3" > "$d/list.json"
+  run_prune "$d"
+  expect_deletes "$2" "$d" "" 1
+  expect_summary "$2: the summary says nothing is confirmed" "$d" "deleted 0 cache(s), 0 bytes; 0 deletion(s) failed. Kept: unconfirmed."
+}
+e1=$(entry 1 $main "$(pk 1)" 10)
+e2=$(entry 2 $main "$(pk 2)" 10)
+e3=$(entry 3 $main "$(pk 3)" 10)
+e4=$(entry 4 $main "$(pk 4)" 10)
+pages() { # <total of page 1> <entries of page 1 (JSON array)> <total of page 2> <entries of page 2>
+  jq -cn --argjson t1 "$1" --argjson a "$2" --argjson t2 "$3" --argjson b "$4" '[{total_count: $t1, actions_caches: $a}, {total_count: $t2, actions_caches: $b}]'
+}
+bad_listing dup-id-missing-id "two pages with a duplicate id and another id missing" "$(pages 3 "[$e1,$e2]" 3 "[$e2]")"
+bad_listing pages-disagree "pages that disagree on the total" "$(pages 3 "[$e1,$e2]" 4 "[$e3]")"
+bad_listing extra-entry "more entries than the total" "$(pages 2 "[$e1,$e2]" 2 "[$e3]")"
+bad_listing no-size "an entry without size_in_bytes" "$(pages 2 "[$e1]" 2 "[$(jq -c 'del(.size_in_bytes)' <<< "$e2")]")"
+bad_listing no-ref "an entry without ref" "$(pages 2 "[$e1]" 2 "[$(jq -c 'del(.ref)' <<< "$e2")]")"
+bad_listing no-key "an entry without key" "$(pages 2 "[$e1]" 2 "[$(jq -c 'del(.key)' <<< "$e2")]")"
+bad_listing string-id "an entry whose id is a string" "$(pages 2 "[$e1]" 2 "[$(jq -c '.id = "2"' <<< "$e2")]")"
+bad_listing not-an-object "an entry that is not an object" "$(pages 2 "[$e1]" 2 '["x"]')"
+bad_listing page-not-object "a page that is not an object" '[1]'
+bad_listing no-total "a page without a total" '[{"actions_caches":[]}]'
+d=$(case_dir whole-two-pages)
+pages 4 "[$e1,$e2]" 4 "[$e3,$e4]" > "$d/list.json"
+run_prune "$d"
+expect_deletes "a whole two-page listing is used" "$d" "1 2 3" 0
 
 # A tie on the highest number keeps every tied entry.
 d=$(case_dir tie)
@@ -172,7 +207,7 @@ listing "$d/list.json" "$(entry 1 $main "$(pk 1)" 10)" "$(entry 2 $main "$(pk 2)
 PATH="$work/bin:$PATH" GITHUB_REPOSITORY=turtton/evorch GITHUB_STEP_SUMMARY="$d/summary" MOCK_GH_LIST="$d/list.json" \
   MOCK_GH_DELETES="$d/deletes" MOCK_GH_LIST_FAILS=1 "$script" prune > "$d/out" 2>&1 && echo 0 > "$d/status" || echo $? > "$d/status"
 expect_deletes "a listing that fails" "$d" "" 1
-expect_summary "a failed listing is reported" "$d" "nothing was deleted"
+expect_summary "a failed listing reports zero deletions and unconfirmed kept ids" "$d" "deleted 0 cache(s), 0 bytes; 0 deletion(s) failed. Kept: unconfirmed."
 d=$(case_dir short-listing)
 jq '.[0].total_count = 5' <<< "$(jq -s '[{total_count: length, actions_caches: .}]' <<< "$(entry 1 $main "$(pk 1)" 10)
 $(entry 2 $main "$(pk 2)" 10)")" > "$d/list.json"
@@ -210,10 +245,13 @@ d=$(case_dir count)
 listing "$d/list.json" "$(entry 1 $main "$(pk 9)" 10)" "$(entry 2 $main "$(key product-release Linux X64 "$tool_b" 0.17.0 12)" 10)" \
   "$(entry 3 refs/heads/feature "$(pk 99)" 10)" "$(entry 4 $main "$(key product-release macOS ARM64 "$tool_a" 0.18.0 77)" 10)"
 jq '[.[0].actions_caches[]]' "$d/list.json" > "$d/entries.json"
-[[ "$("$script" count "$d/entries.json" product-release Linux X64)" == "2 12" ]] || { echo "FAIL: count of two generations" >&2; fails=$((fails + 1)); }
-[[ "$("$script" count "$d/entries.json" product-release macOS ARM64)" == "1 77" ]] || { echo "FAIL: count of another OS" >&2; fails=$((fails + 1)); }
-[[ "$("$script" count "$d/entries.json" product-release Linux ARM64)" == "0 0" ]] || { echo "FAIL: count of none" >&2; fails=$((fails + 1)); }
-[[ "$("$script" count "$d/entries.json" expiry Linux X64)" == "0 0" ]] || { echo "FAIL: count of a purpose that is not introduced" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" product-release)" == "3 77" ]] || { echo "FAIL: the purpose counts every OS, architecture and toolchain" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" expiry)" == "0 0" ]] || { echo "FAIL: count of a purpose that is not introduced" >&2; fails=$((fails + 1)); }
+# The retention unit stays the purpose, OS and architecture: the macOS entry is its own newest.
+d=$(case_dir platform-units)
+listing "$d/list.json" "$(entry 1 $main "$(pk 9)" 10)" "$(entry 2 $main "$(key product-release macOS ARM64 "$tool_a" 0.18.0 3)" 10)" "$(entry 3 $main "$(pk 12)" 10)"
+run_prune "$d"
+expect_deletes "each OS and architecture keeps its own newest" "$d" "1" 0
 
 if ((fails > 0)); then
   echo "$fails failure(s)" >&2

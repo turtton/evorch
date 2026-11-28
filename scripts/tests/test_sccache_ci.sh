@@ -108,6 +108,15 @@ sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish pro
 jq -e '.known == false' "$r" > /dev/null || fail "finish: unreadable statistics must be recorded as unknown"
 grep -q 'statistics: unavailable' "$d/summary" || fail "finish: the summary lacks the unknown statistics"
 
+# A directory that cannot be measured is not an empty one: no size, with the reason.
+d="$work/finish-du"
+mkdir -p "$d"
+stats_json 5 0 3 0 > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/does-not-exist" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed when the directory could not be measured"
+r="$d/tmp/sccache-product-release-result.json"
+jq -e '.known == true and .writes == 3 and .size_bytes == null and (.size_error | contains("does-not-exist"))' "$r" > /dev/null || fail "finish: an unmeasurable directory must have no size: $(cat "$r")"
+grep -q 'size could not be measured' "$d/summary" || fail "finish: the summary lacks the failed measurement"
+
 # gate: one case per condition. $1 case, $2 result JSON fields, $3 listing entries (JSON lines),
 # $4 expected save, $5 whether the listing may be read (the capacity checks come first).
 key_for() { echo "evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g$1"; }
@@ -137,14 +146,21 @@ entries 1:300 2:400 > "$work/two.lines"
 entries 1:600 > "$work/newer.lines"
 entries 1:500 > "$work/same.lines"
 { entries 1:300; jq -cn --arg key "$(key_for 400)" '{id: 9, ref: "refs/heads/feature", key: $key, size_in_bytes: 1}'; } > "$work/other-ref.lines"
+entries 1:300 > "$work/one.lines"
+{ entries 1:300; jq -cn --arg key "evorch-ci-sccache-v1-product-release-macOS-ARM64-$tool-sc0.18.0-g400" '{id: 8, ref: "refs/heads/main", key: $key, size_in_bytes: 1}'; } > "$work/two-platforms.lines"
+{ jq -cn --arg key "evorch-ci-sccache-v1-product-release-macOS-ARM64-$tool-sc0.18.0-g400" '{id: 8, ref: "refs/heads/main", key: $key, size_in_bytes: 1}'; } > "$work/other-platform.lines"
 gate_case first "$good" "$work/none.lines" true yes > /dev/null
 gate_case second "$good" "$work/one.lines" true yes > /dev/null
 gate_case ignores-other-ref "$good" "$work/other-ref.lines" true yes > /dev/null
 gate_case third "$good" "$work/two.lines" false yes > /dev/null
+gate_case two-platforms "$good" "$work/two-platforms.lines" false yes > /dev/null
+gate_case one-other-platform "$good" "$work/other-platform.lines" true yes > /dev/null
 gate_case newer-exists "$good" "$work/newer.lines" false yes > /dev/null
 gate_case same-key "$good" "$work/same.lines" false yes > /dev/null
 gate_case no-writes "$(jq -c '.writes = 0' <<< "$good")" "$work/none.lines" false no > /dev/null
 gate_case unknown-stats '{"known":false,"size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}' "$work/none.lines" false no > /dev/null
+out=$(gate_case unmeasured "$(jq -c '.size_bytes = null | .size_error = "du of x failed: boom"' <<< "$good")" "$work/none.lines" false no)
+grep -q 'could not be measured.*boom' <<< "$out" || fail "gate: an unmeasured directory must say why it is not saved: $out"
 gate_case too-big "$(jq -c ".size_bytes = $((160 * mib + 1))" <<< "$good")" "$work/none.lines" false no > /dev/null
 gate_case exactly-reserved "$(jq -c ".size_bytes = $((160 * mib))" <<< "$good")" "$work/none.lines" true yes > /dev/null
 out=$(gate_case list-fails "$good" "$work/none.lines" false yes gh-fails)

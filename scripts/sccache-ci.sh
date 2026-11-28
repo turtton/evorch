@@ -16,11 +16,12 @@
 # of the build step.
 #
 # Save decision (gate), the only two capacity conditions: the stopped directory,
-# measured before packing, fits the reservation of one generation, and the
-# purpose has at most one generation on main already (so two coexist while one
-# is replaced and the retirement job removes the older one). It also requires
-# that the build wrote new cacheable entries, that this key and a newer
-# generation do not exist yet. The repository's total usage is not consulted.
+# measured before packing (a failed measurement is not a size), fits the
+# reservation of one generation, and the purpose has at most one generation on
+# main already, of any OS and architecture (so two coexist while one is replaced
+# and the retirement job removes the older one). It also requires that the build
+# wrote new cacheable entries, and that this key and a newer generation do not
+# exist yet. The repository's total usage is not consulted.
 set -euo pipefail
 
 version=0.18.0
@@ -78,7 +79,7 @@ start() {
 }
 
 finish() {
-  local stats="$RUNNER_TEMP/sccache-$purpose-stats.json" known=false size_bytes
+  local stats="$RUNNER_TEMP/sccache-$purpose-stats.json" known=false size_bytes size_error du_out
   : "${SCCACHE_DIR:?SCCACHE_DIR is required}"
   if command -v sccache > /dev/null && sccache --show-stats --stats-format=json > "$stats" 2> /dev/null \
     && jq -e '.stats' "$stats" > /dev/null 2>&1; then
@@ -87,10 +88,17 @@ finish() {
   if command -v sccache > /dev/null; then
     sccache --stop-server > /dev/null 2>&1 || echo "sccache-ci: the server was not running" >&2
   fi
-  size_bytes=$(du -sb "$SCCACHE_DIR" 2> /dev/null | cut -f1 || true)
-  size_bytes=${size_bytes:-0}
+  # Only a measurement that succeeded is a size; a failed one is recorded as such
+  # and keeps the archive from being saved, never counting as an empty directory.
+  if du_out=$(du -sb "$SCCACHE_DIR" 2>&1) && size_bytes=$(cut -f1 <<< "$du_out") && [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
+    size_error=''
+  else
+    size_bytes=null
+    size_error="du of $SCCACHE_DIR failed: ${du_out:-no output}"
+    echo "sccache-ci: $size_error" >&2
+  fi
   if [[ "$known" == true ]]; then
-    jq --argjson size "$size_bytes" --argjson limit "$((limit * mib))" --argjson reserve "$((reserve * mib))" '
+    jq --argjson size "$size_bytes" --arg size_error "$size_error" --argjson limit "$((limit * mib))" --argjson reserve "$((reserve * mib))" '
       { known: true,
         hits: ([.stats.cache_hits.counts[]?] | add // 0),
         misses: ([.stats.cache_misses.counts[]?] | add // 0),
@@ -99,10 +107,10 @@ finish() {
         writes: (.stats.cache_writes // 0),
         write_errors: (.stats.cache_write_errors // 0),
         read_errors: (.stats.cache_read_errors // 0),
-        size_bytes: $size, limit_bytes: $limit, reserve_bytes: $reserve }' "$stats" > "$result"
+        size_bytes: $size, size_error: $size_error, limit_bytes: $limit, reserve_bytes: $reserve }' "$stats" > "$result"
   else
-    jq -n --argjson size "$size_bytes" --argjson limit "$((limit * mib))" --argjson reserve "$((reserve * mib))" \
-      '{ known: false, size_bytes: $size, limit_bytes: $limit, reserve_bytes: $reserve }' > "$result"
+    jq -n --argjson size "$size_bytes" --arg size_error "$size_error" --argjson limit "$((limit * mib))" --argjson reserve "$((reserve * mib))" \
+      '{ known: false, size_bytes: $size, size_error: $size_error, limit_bytes: $limit, reserve_bytes: $reserve }' > "$result"
   fi
   {
     echo "### sccache ($purpose)"
@@ -113,7 +121,11 @@ finish() {
       echo "statistics: unavailable (the server could not be read)"
     fi
     echo
-    jq -r '"local directory after the stop: \(.size_bytes) bytes of \(.limit_bytes) (reservation of one generation: \(.reserve_bytes))"' "$result"
+    if [[ -n "$size_error" ]]; then
+      echo "local directory after the stop: size could not be measured ($size_error)"
+    else
+      jq -r '"local directory after the stop: \(.size_bytes) bytes of \(.limit_bytes) (reservation of one generation: \(.reserve_bytes))"' "$result"
+    fi
   } >> "$summary"
   cat "$result"
 }
@@ -128,16 +140,18 @@ gate() {
     reason="the statistics are unknown, so new entries cannot be told from none"
   elif jq -e '.writes == 0' "$result" > /dev/null; then
     reason="no new cacheable entry was written (every request hit, or none was cacheable)"
+  elif ! jq -e '.size_bytes | type == "number"' "$result" > /dev/null; then
+    reason="the size of the directory could not be measured: $(jq -r '.size_error // "unknown"' "$result")"
   elif jq -e '.size_bytes > .reserve_bytes' "$result" > /dev/null; then
     reason="the directory ($(jq -r .size_bytes "$result") bytes) exceeds the reservation of one generation ($((reserve * mib)) bytes)"
   elif ! "$here/sccache-generations.sh" fetch "$list" 2> "$list.err"; then
     reason="the existing generations could not be listed completely: $(tr '\n' ' ' < "$list.err")"
-  elif ! counts=$("$here/sccache-generations.sh" count "$list" "$purpose" "$RUNNER_OS" "$RUNNER_ARCH"); then
+  elif ! counts=$("$here/sccache-generations.sh" count "$list" "$purpose"); then
     reason="the existing generations could not be counted"
   else
     read -r n max_gen <<< "$counts"
     if ((n > 1)); then
-      reason="$n generations exist already (at most one is allowed before another is saved)"
+      reason="$n generations of $purpose exist already (at most one is allowed before another is saved)"
     elif ((max_gen >= GITHUB_RUN_NUMBER)); then
       reason="generation g$max_gen is as new as this run (g$GITHUB_RUN_NUMBER)"
     fi
@@ -145,12 +159,12 @@ gate() {
   if [[ -n "$reason" ]]; then
     echo "save=false"
     echo "reason=$reason"
-    echo "sccache-ci: not saving: $reason" >&2
-    echo "sccache archive ($purpose): not saved: $reason" >> "$summary"
+    echo "sccache-ci: not a save candidate: $reason" >&2
+    echo "sccache archive ($purpose): not a save candidate: $reason" >> "$summary"
   else
     echo "save=true"
     echo "reason=ok"
-    echo "sccache archive ($purpose): saved as a new generation" >> "$summary"
+    echo "sccache archive ($purpose): save candidate (the save step records the outcome)" >> "$summary"
   fi
 }
 

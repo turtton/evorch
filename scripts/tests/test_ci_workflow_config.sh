@@ -810,12 +810,15 @@ check_sccache_workflow() { # <ci.yml>
   done
   # The decision and the save: main push, first attempt, after everything required succeeded.
   step=$(step_with "$f" 'scripts/sccache-ci.sh gate product-release') || step=''
-  for label in "        if: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}" \
-    '        id: sccache-gate' '          GH_TOKEN: ${{ github.token }}' '>> "$GITHUB_OUTPUT"'; do
+  grep -qxF "        if: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}" <<< "$step" \
+    || { echo "the sccache decision step must run exactly for a main push, first attempt" >&2; bad=1; }
+  for label in '        id: sccache-gate' '          GH_TOKEN: ${{ github.token }}' '>> "$GITHUB_OUTPUT"'; do
     grep -qF -- "$label" <<< "$step" || { echo "the sccache decision step lacks: $label" >&2; bad=1; }
   done
   step=$(step_with "$f" 'uses: actions/cache/save@') || step=''
-  for label in "        if: \${{ steps.sccache-gate.outputs.save == 'true' }}" '          path: ${{ steps.sccache.outputs.dir }}' '          key: ${{ steps.sccache.outputs.key }}'; do
+  grep -qxF "        if: \${{ steps.sccache-gate.outputs.save == 'true' }}" <<< "$step" \
+    || { echo "the sccache save step must run exactly when the decision says so" >&2; bad=1; }
+  for label in '          path: ${{ steps.sccache.outputs.dir }}' '          key: ${{ steps.sccache.outputs.key }}'; do
     grep -qF -- "$label" <<< "$step" || { echo "the sccache save step lacks: $label" >&2; bad=1; }
   done
   if grep -qE 'always\(\)|failure\(\)|cancelled\(\)' <<< "$step"; then echo "the sccache save must run only after success" >&2; bad=1; fi
@@ -836,9 +839,8 @@ check_sccache_workflow() { # <ci.yml>
     bad=1
   fi
   if grep -q 'pull_request_target' "$ci"; then echo "the workflow must not run on pull_request_target" >&2; bad=1; fi
-  for label in '!cancelled()' "github.event_name == 'push'" "github.ref == 'refs/heads/main'"; do
-    grep -E '^    if:' "$f" | grep -qF -- "$label" || { echo "sccache-prune must run only for a main push that was not cancelled ($label)" >&2; bad=1; }
-  done
+  [[ "$(grep -E '^    if:' "$f")" == "    if: \${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}" ]] \
+    || { echo "sccache-prune must run exactly for a main push that was not cancelled" >&2; bad=1; }
   [[ "$(job_needs "$f")" == 'product-artifact ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact)" >&2; bad=1; }
   if grep -E '^    needs:' "$dir/ci" | grep -q 'sccache-prune'; then echo "the ci gate must not need sccache-prune" >&2; bad=1; fi
   [[ "$(grep -c '^      - ' "$f")" == 2 ]] || { echo "sccache-prune must be a checkout and the prune step only" >&2; bad=1; }
@@ -1196,6 +1198,12 @@ rejects "the retirement job with another permission" check_sccache_workflow "$wo
 rejects "workflow-level permissions" check_sccache_workflow "$work/ci-sc-perm-top.yml"
 mutate ci-sc-prune-pr.yml "s/    if: \${{ !cancelled() \&\& github.event_name == 'push' \&\& github.ref == 'refs\/heads\/main' }}/    if: \${{ !cancelled() }}/" "$ci"
 rejects "a retirement job that runs for pull requests" check_sccache_workflow "$work/ci-sc-prune-pr.yml"
+mutate ci-sc-prune-or.yml "s/    if: \${{ !cancelled() \&\& github.event_name == 'push' \&\& github.ref/    if: \${{ !cancelled() || github.event_name == 'push' \&\& github.ref/" "$ci"
+rejects "a retirement condition that joins with || instead of &&" check_sccache_workflow "$work/ci-sc-prune-or.yml"
+mutate ci-sc-gate-or.yml "s/if: \${{ github.event_name == 'push' \&\& github.ref == 'refs\/heads\/main' \&\& github.run_attempt == 1 }}/if: \${{ github.event_name == 'push' || github.ref == 'refs\/heads\/main' \&\& github.run_attempt == 1 }}/" "$ci"
+rejects "a decision condition that joins with || instead of &&" check_sccache_workflow "$work/ci-sc-gate-or.yml"
+mutate ci-sc-save-extra.yml "s/if: \${{ steps.sccache-gate.outputs.save == 'true' }}/if: \${{ steps.sccache-gate.outputs.save == 'true' || always() }}/" "$ci"
+rejects "a save condition widened with ||" check_sccache_workflow "$work/ci-sc-save-extra.yml"
 mutate ci-sc-prune-ref.yml 's|^          persist-credentials: false$|          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}|' "$ci"
 rejects "a retirement job that checks out another ref" check_sccache_workflow "$work/ci-sc-prune-ref.yml"
 mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry, sccache-prune]/' "$ci"
