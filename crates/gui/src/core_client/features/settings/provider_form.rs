@@ -203,6 +203,9 @@ pub(super) struct ProviderForm {
     /// revision it wrote). It is not counted as edited meanwhile, and is opened again from that
     /// snapshot.
     pub saved: bool,
+    /// The provider was deleted elsewhere while the form held edits: the form is kept (it is
+    /// not saved over the missing provider) until it is discarded or kept as a new provider.
+    pub deleted: bool,
     /// Tells this form from the ones opened before and after it.
     pub serial: u64,
     pub error: Option<String>,
@@ -245,6 +248,7 @@ impl ProviderForm {
             show_quota: true,
             based_on: None,
             saved: false,
+            deleted: false,
             serial: 0,
             error: None,
         }

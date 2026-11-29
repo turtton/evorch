@@ -446,17 +446,18 @@ impl AuthFeature {
         ctx: &mut FeatureContext<'_>,
         account: &Account<'_>,
     ) -> Option<AccountAction> {
-        let slot = self.slot(account.name).cloned();
+        let slot = account.profile.and_then(|name| self.slot(name)).cloned();
         let shared = slot
             .as_ref()
-            .map(|slot| self.shared_with(account.name, slot))
+            .zip(account.profile)
+            .map(|(slot, name)| self.shared_with(name, slot))
             .unwrap_or_default();
         let login = slot.as_ref().and_then(|slot| slot.login).or(account.login);
         let summary = summary(
             slot.as_ref(),
             self.status.is_some(),
             login,
-            account.saved,
+            account.profile.is_some(),
             (self.now)(),
         );
         let mut outcome = None;
@@ -486,9 +487,11 @@ impl AuthFeature {
                     ui.add(egui::Label::new(muted(storage)).wrap());
                 }
                 outcome = self.account_actions(ui, ctx, account, slot.as_ref(), login, &shared);
-                self.login_panel(ui, ctx, account.name);
-                if !self.message.is_empty() {
-                    ui.add(egui::Label::new(muted(self.message.as_str())).wrap());
+                if let Some(name) = account.profile {
+                    self.login_panel(ui, ctx, name);
+                    if !self.message.is_empty() {
+                        ui.add(egui::Label::new(muted(self.message.as_str())).wrap());
+                    }
                 }
             });
         outcome
@@ -504,9 +507,8 @@ impl AuthFeature {
         shared: &[String],
     ) -> Option<AccountAction> {
         let busy = self.held();
-        let name = account.name;
         let mut outcome = None;
-        let Some(slot) = slot.filter(|_| account.saved) else {
+        let Some((name, slot)) = account.profile.zip(slot) else {
             // A provider that is not saved has no credential to ask about; a browser sign-in
             // needs the saved provider, so it is saved first and signed in only after that
             // worked.
@@ -517,7 +519,7 @@ impl AuthFeature {
                     ))
                     .wrap(),
                 );
-                let enabled = account.savable && !account.saving && !busy && !self.login_active();
+                let enabled = account.savable && self.can_start_login();
                 let sign_in = ui.add_enabled(
                     enabled,
                     egui::Button::new(icons::with_icon(icons::SIGN_IN, "Save & sign in"))
@@ -620,7 +622,7 @@ impl AuthFeature {
             self.confirm_delete = Some(name.to_owned());
         }
         if self.confirm_delete.as_deref() == Some(name) {
-            self.confirm_credential_delete(ui, ctx, account, slot, login.is_some(), shared);
+            self.confirm_credential_delete(ui, ctx, name, slot, login.is_some(), shared);
         }
         outcome
     }
@@ -631,13 +633,12 @@ impl AuthFeature {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &mut FeatureContext<'_>,
-        account: &Account<'_>,
+        name: &str,
         slot: &CredentialSlot,
         sign_in: bool,
         shared: &[String],
     ) {
         let busy = self.held();
-        let name = account.name;
         let CredentialRef::Keyring { account: key, .. } = &slot.storage else {
             self.confirm_delete = None;
             return;
@@ -793,16 +794,12 @@ impl AuthFeature {
 
 /// A provider as its Account card needs to know it.
 pub(super) struct Account<'a> {
-    pub name: &'a str,
-    /// The sign-in a provider of this kind uses, when it has one: a provider that is not saved
-    /// has no credential slot to tell.
+    /// Only an attached, saved provider may look up a credential or sign-in panel by name.
+    pub profile: Option<&'a str>,
+    /// Sign-in method for a draft (which has no credential slot).
     pub login: Option<LoginMethod>,
-    /// Whether the provider is in the saved settings.
-    pub saved: bool,
-    /// Whether the form can be saved as it is.
+    /// Whether the provider policy allows a save followed by sign-in.
     pub savable: bool,
-    /// A provider save is running.
-    pub saving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
