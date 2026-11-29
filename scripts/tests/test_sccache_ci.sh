@@ -170,6 +170,14 @@ rm -f "$d/stats.json" "$d/summary"
 sc "$d" "$script" checkpoint runtime-debug cli > /dev/null 2>&1 || fail "checkpoint: it must not fail when the statistics cannot be read"
 grep -qF 'after cli: statistics unavailable' "$d/summary" || fail "checkpoint: an unreadable reading must be said so: $(cat "$d/summary")"
 
+# A summary that cannot be written is a warning, not a failure of the step.
+d="$work/checkpoint-summary"
+mkdir -p "$d"
+stats_json 7 2 2 1 > "$d/stats.json"
+sc "$d" GITHUB_STEP_SUMMARY="$d" "$script" checkpoint runtime-debug cli > /dev/null 2> "$d/err" || fail "checkpoint: an unwritable summary must not fail the step"
+grep -qF 'after cli: hits 7' "$d/err" || fail "checkpoint: the totals must still reach the log: $(cat "$d/err")"
+grep -qF 'the summary could not be written' "$d/err" || fail "checkpoint: the unwritable summary must be a warning"
+
 # A stop that failed is not a stopped directory: the statistics are known, the size was
 # measured, and the gate still must not save (end to end, finish then gate).
 d="$work/finish-stop-fails"

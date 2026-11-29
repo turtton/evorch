@@ -103,7 +103,8 @@ checkpoint() {
     line="after $label: statistics unavailable"
   fi
   echo "sccache-ci: ($purpose) $line" >&2
-  echo "sccache running totals ($purpose) $line" >> "$summary"
+  # A summary that cannot be appended to is a warning: the reading is in the log.
+  echo "sccache running totals ($purpose) $line" >> "$summary" || echo "sccache-ci: the summary could not be written" >&2
 }
 
 finish() {

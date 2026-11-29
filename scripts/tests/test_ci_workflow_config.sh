@@ -937,7 +937,7 @@ check_sccache_workflow() { # <ci.yml>
   if grep -q 'pull_request_target' "$ci"; then echo "the workflow must not run on pull_request_target" >&2; bad=1; fi
   [[ "$(grep -E '^    if:' "$f")" == "    if: \${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}" ]] \
     || { echo "sccache-prune must run exactly for a main push that was not cancelled" >&2; bad=1; }
-  [[ "$(job_needs "$f")" == 'product-artifact release-expiry ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact, release-expiry)" >&2; bad=1; }
+  [[ "$(job_needs "$f")" == 'product-artifact release-expiry tests ' ]] || { echo "sccache-prune must need the writer jobs (product-artifact, release-expiry, tests)" >&2; bad=1; }
   if grep -E '^    needs:' "$dir/ci" | grep -q 'sccache-prune'; then echo "the ci gate must not need sccache-prune" >&2; bad=1; fi
   [[ "$(grep -c '^      - ' "$f")" == 2 ]] || { echo "sccache-prune must be a checkout and the prune step only" >&2; bad=1; }
   if grep -qE '^ *ref:' "$f"; then echo "sccache-prune must check out the main commit it runs for, not another ref" >&2; bad=1; fi
@@ -1347,8 +1347,10 @@ mutate_job ci-sx-purpose.yml release-expiry 's/purpose: expiry/purpose: product-
 rejects "expiry: the purpose of the other writer" check_sccache_workflow "$work/ci-sx-purpose.yml"
 mutate_job ci-sx-env.yml release-expiry 's|run: scripts/sccache-ci.sh finish expiry|run: scripts/sccache-ci.sh finish expiry \&\& echo X=1 >> "$GITHUB_ENV"|' "$ci"
 rejects "expiry: one more GITHUB_ENV write" check_sccache_workflow "$work/ci-sx-env.yml"
-mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[product-artifact, release-expiry\]/needs: product-artifact/' "$ci"
+mutate_job ci-sx-prune-needs.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, tests]/' "$ci"
 rejects "a retirement job that does not follow release-expiry" check_sccache_workflow "$work/ci-sx-prune-needs.yml"
+mutate_job ci-sx-prune-tests.yml sccache-prune 's/needs: \[product-artifact, release-expiry, tests\]/needs: [product-artifact, release-expiry]/' "$ci"
+rejects "a retirement job that does not follow the tests job (the runtime-debug writer)" check_sccache_workflow "$work/ci-sx-prune-tests.yml"
 
 
 # The tests job (purpose runtime-debug): each mutation of its wiring is rejected,

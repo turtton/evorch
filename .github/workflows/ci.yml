@@ -779,13 +779,14 @@ jobs:
           fi
 
   # Retires the superseded sccache generations (scripts/sccache-generations.sh)
-  # after a main push's writers: only the sccache entries of main, found by their
+  # after a main push's writers (the product, release-expiry and tests jobs, so that
+  # the archive of runtime shard 1 is saved before the listing): only the sccache entries of main, found by their
   # whole key, and never the newest generation of a purpose. It is not part of
   # the `ci` gate. The script is the one this main commit checked out, and this is
   # the only job that may delete caches (actions: write).
   sccache-prune:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [product-artifact, release-expiry]
+    needs: [product-artifact, release-expiry, tests]
     permissions:
       contents: read
       actions: write
