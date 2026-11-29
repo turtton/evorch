@@ -137,7 +137,6 @@ struct Fixture {
     config: StorageConfig,
     rt: IndexRuntime,
     redactor: SecretRedactor,
-    source_suspended: bool,
 }
 
 impl Fixture {
@@ -158,7 +157,6 @@ impl Fixture {
             conn: &db.conn,
             db_path: &config.db_path,
             limits: &config.hard_limits,
-            source_suspended: false,
         };
         work::apply_settings(env, &mut rt, config.thread_index, S).unwrap();
         Self {
@@ -167,7 +165,6 @@ impl Fixture {
             config,
             rt,
             redactor: SecretRedactor::from_env(),
-            source_suspended: false,
         }
     }
 
@@ -179,7 +176,6 @@ impl Fixture {
             conn: &db.conn,
             db_path: &self.config.db_path,
             limits: &self.config.hard_limits,
-            source_suspended: false,
         };
         work::apply_settings(env, &mut rt, self.config.thread_index, S).unwrap();
         Self {
@@ -188,7 +184,6 @@ impl Fixture {
             config: self.config.clone(),
             rt,
             redactor: SecretRedactor::from_env(),
-            source_suspended: false,
         }
     }
 
@@ -202,7 +197,6 @@ impl Fixture {
                 conn: &self.db.conn,
                 db_path: &self.config.db_path,
                 limits: &self.config.hard_limits,
-                source_suspended: self.source_suspended,
             },
             rt: &mut self.rt,
             redactor: &self.redactor,
@@ -683,7 +677,6 @@ fn deletion_outside_the_measured_step_keeps_the_old_index() {
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(
         !work::recheck_pause(env, &mut fx.rt).unwrap(),
@@ -965,10 +958,10 @@ fn parked_background_owner_discards_a_stale_replacement_bound_on_the_next_source
     std::mem::swap(&mut job.rt, &mut fx.rt);
     // Deliberately no owner: run_due must discard an obsolete bound even
     // before its scheduling gate can authorize another step.
-    super::run_due(&mut job, &fx.db.conn, &fx.config, false, false);
+    super::run_due(&mut job, &fx.db.conn, &fx.config, false);
     assert!(job.rt.pause.is_some(), "unchanged bound must remain parked");
     fx.save(&verified("run-old", "now smaller", 30 * S));
-    super::run_due(&mut job, &fx.db.conn, &fx.config, false, false);
+    super::run_due(&mut job, &fx.db.conn, &fx.config, false);
     assert!(job.rt.pause.is_none());
     assert!(job.rt.paused_work.is_none());
     assert!(job.rt.ready.is_none());
@@ -1108,7 +1101,6 @@ fn capacity_boundaries_stop_on_equality_and_resume_with_hysteresis() {
     };
     let measured = |db, wal| Measurement {
         sizes: FileSizes { db, wal, shm: 0 },
-        source_suspended: false,
     };
     let state = |limits: &HardLimits, measured, growth, paused| {
         capacity::evaluate(&policy, limits, true, measured, growth, paused).state
@@ -1164,14 +1156,6 @@ fn capacity_boundaries_stop_on_equality_and_resume_with_hysteresis() {
         ),
         paused,
         "H that cannot hold the reserve disables indexing"
-    );
-    let suspended = Measurement {
-        source_suspended: true,
-        ..measured(0, 0)
-    };
-    assert_eq!(
-        state(&wide, suspended, growth, false),
-        CapacityState::SourceSuspended(crate::LimitKind::DbSize)
     );
     assert_eq!(
         capacity::evaluate(&policy, &wide, false, measured(0, 0), growth, false).state,
@@ -1314,7 +1298,6 @@ fn a_reader_pinning_the_wal_stops_reclaim_and_stays_sticky() {
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(
         !work::recheck_pause(env, &mut fx.rt).unwrap(),
@@ -2340,7 +2323,6 @@ fn wal_wait_source_update_discards_frozen_input_but_preserves_the_episode() {
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(work::discard_stale_pause(env, &mut fx.rt).unwrap());
     assert!(fx.rt.ready.is_none());
@@ -2603,7 +2585,6 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(!work::recheck_pause(env, &mut fx.rt).unwrap());
     fx.config.hard_limits.max_wal_bytes += 1;
@@ -2621,7 +2602,6 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(!work::recheck_pause(env, &mut fx.rt).unwrap());
     fx.config.hard_limits.max_db_bytes += 1;
@@ -2629,7 +2609,6 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
         limits: &fx.config.hard_limits,
-        source_suspended: false,
     };
     assert!(work::recheck_pause(env, &mut fx.rt).unwrap());
     assert_eq!(fx.drive(&lease, expired_at + S), idle());
@@ -2661,7 +2640,6 @@ fn wal_merge_exact_stop_and_resume_boundaries() {
             true,
             Measurement {
                 sizes: FileSizes { db: 0, wal, shm: 0 },
-                source_suspended: false,
             },
             growth,
             paused,
@@ -3266,7 +3244,7 @@ fn wal_job_expiry_rechecks_a_concurrent_submission_inside_immediate() {
 fn failed_wal_probe_rejudges_non_wal_pressure_including_after_restart() {
     use super::wait::WAL_WAIT_LIMIT_NS;
     for restart in [false, true] {
-        for pressure in ["total", "reserve", "source"] {
+        for pressure in ["total", "reserve"] {
             for at in [3 * S, 2 * S + WAL_WAIT_LIMIT_NS] {
                 let mut fx = Fixture::new(512 * MIB);
                 fx.save(&verified("run-a", "pressure transition", 1));
@@ -3288,12 +3266,10 @@ fn failed_wal_probe_rejudges_non_wal_pressure_including_after_restart() {
                     "reserve" => {
                         fx.config.hard_limits.max_db_bytes = MEASURED_POLICY.reserve_bytes()
                     }
-                    "source" => {}
                     _ => unreachable!(),
                 }
                 let mut restarted = restart.then(|| fx.peer());
                 let active = restarted.as_mut().unwrap_or(&mut fx);
-                active.source_suspended = pressure == "source";
                 assert_eq!(super::wait::get_since(active.conn()).unwrap(), Some(2 * S));
                 let IndexStepResult::Paused(status) = active.drive(&lease, at) else {
                     panic!("non-WAL pressure must pause: {pressure} restart={restart}");
@@ -3914,12 +3890,12 @@ fn the_start_up_sweep_cancels_a_dead_registration_only_and_keeps_the_index() {
     // A registration this process still runs survives the start-up of another storage
     // of the same file.
     let peer = fx.peer();
-    drop(super::IndexJob::new(peer.conn(), &peer.config, false));
+    drop(super::IndexJob::new(peer.conn(), &peer.config));
     assert_eq!(request_state(&fx, &request_id), "registering");
     // The registering process dies here: nothing marks it live any more, and the next
     // start-up closes it.
     super::registration::unmark_live(&fx.config.db_path, &request_id);
-    drop(super::IndexJob::new(peer.conn(), &peer.config, false));
+    drop(super::IndexJob::new(peer.conn(), &peer.config));
     assert_eq!(request_state(&fx, &request_id), "cancelled");
     assert_eq!(
         fx.control(5 * S)

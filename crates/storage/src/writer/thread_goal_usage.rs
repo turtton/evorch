@@ -7,7 +7,7 @@ impl StorageHandle {
     /// binding is checked against tombstones. Success means commit, not admission.
     ///
     /// # Errors
-    /// Suspended/closed writer, tombstones, corrupt counters or SQLite failure.
+    /// A closed writer, tombstones, corrupt counters or SQLite failure.
     pub fn upsert_thread_goal_usage(
         &self,
         goal_id: &str,

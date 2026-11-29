@@ -23,6 +23,10 @@ use workbench_protocol::{
     namespaces::{
         ExecutionQuery, ExecutionReply, WorkspaceQuery, WorkspaceReply,
         artifacts::ArtifactsReply,
+        diagnostics::{
+            DiagnosticsQuery, DiagnosticsReply, ProviderQuota, ProviderQuotas, QuotaProvider,
+            QuotaState, QuotaWindow,
+        },
         execution::{
             ThreadExecution,
             plan::{PlanProgress, PlanSummary},
@@ -62,6 +66,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Collapse threads of evorch",
             "Message",
             "ログイン後のリダイレクトを修正",
+            "Codex · work · 64% 5h · 15% 7d",
         ],
     },
     ScenarioSpec {
@@ -372,6 +377,39 @@ fn provider(
     }
 }
 
+/// Two Codex profiles (the footer picks the first) and one Claude profile.
+fn quotas() -> ProviderQuotas {
+    let quota = |profile: &str, provider, windows: [(&str, u16); 2]| ProviderQuota {
+        profile: profile.into(),
+        provider,
+        state: QuotaState::Ready,
+        fetched_at_ms: Some(1),
+        windows: windows
+            .into_iter()
+            .map(|(label, remaining)| QuotaWindow {
+                id: label.into(),
+                label: label.into(),
+                remaining_basis_points: Some(remaining),
+                resets_at_ms: None,
+                duration_seconds: None,
+                usage_label: None,
+            })
+            .collect(),
+        issue: None,
+    };
+    ProviderQuotas {
+        profiles: vec![
+            quota("work", QuotaProvider::Codex, [("5h", 6400), ("7d", 1500)]),
+            quota(
+                "personal",
+                QuotaProvider::Codex,
+                [("5h", 9000), ("7d", 8100)],
+            ),
+            quota("team", QuotaProvider::Claude, [("5h", 9000), ("7d", 3800)]),
+        ],
+    }
+}
+
 /// What the core says of the credentials of the three providers of the settings fixture.
 fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
     use workbench_protocol::namespaces::auth::{
@@ -671,6 +709,13 @@ impl Built {
                             next: None,
                         })
                     }
+                    // The footer shows the subscription quotas.
+                    (
+                        FeatureId::Diagnostics,
+                        FeatureRequest::Query(Query::Diagnostics(
+                            DiagnosticsQuery::GetProviderQuotas(_),
+                        )),
+                    ) => QueryReply::Diagnostics(DiagnosticsReply::ProviderQuotas(quotas())),
                     // Features of panes these screens do not show; their first reads stay open too.
                     (_, FeatureRequest::Query(Query::Diagnostics(_) | Query::PullRequests(_))) => {
                         self.held_queries += 1;

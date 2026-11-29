@@ -2,8 +2,7 @@
 //!
 //! Every method runs on the writer thread in one immediate transaction, so concurrent
 //! callers and other evorch processes are serialized by SQLite and each write is a
-//! compare-and-swap on the state it names. Writes are refused while the storage limit
-//! suspends them; reads are not.
+//! compare-and-swap on the state it names.
 
 use std::sync::mpsc;
 
@@ -21,35 +20,13 @@ use crate::pull_requests::{
 use crate::repo::pull_requests as repo;
 
 impl StorageHandle {
-    fn pull_request_write<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
-    ) -> Result<T, StorageError> {
-        self.pull_request_job(true, work)
-    }
-
-    fn pull_request_read<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
-    ) -> Result<T, StorageError> {
-        self.pull_request_job(false, work)
-    }
-
     fn pull_request_job<T: Send + 'static>(
         &self,
-        writes: bool,
         work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
         let (reply, result) = mpsc::channel();
-        let job: LaneJob = Box::new(move |conn, suspended| {
-            let outcome = if writes && suspended {
-                Err(StorageError::Serialization(
-                    "pull request writes suspended by storage limit".into(),
-                ))
-            } else {
-                work(conn)
-            };
-            let _ = reply.send(outcome);
+        let job: LaneJob = Box::new(move |conn| {
+            let _ = reply.send(work(conn));
         });
         self.0
             .send(Command::PullRequest(job))
@@ -64,11 +41,10 @@ impl StorageHandle {
     /// explicitly linked to changes nothing.
     ///
     /// # Errors
-    /// `StaleRevision { kind: "pull_request_lifecycle" }` when `expected_revision` is not
-    /// the thread's current one, `PullRequest(Invalid)`, `Tombstoned`, suspended writes or
-    /// a closed writer.
+    /// `StaleRevision { kind: "pull_request_lifecycle" }` when `expected_revision` is
+    /// not the thread's current one, `PullRequest(Invalid)`, `Tombstoned` or a closed writer.
     pub fn link_pull_request(&self, request: LinkPullRequest) -> Result<LinkReceipt, StorageError> {
-        self.pull_request_write(move |conn| repo::link(conn, &request))
+        self.pull_request_job(move |conn| repo::link(conn, &request))
     }
 
     /// Ends the thread's active link as `unlinked` from `expected_revision`, the
@@ -80,7 +56,7 @@ impl StorageHandle {
     /// # Errors
     /// `StaleRevision` when the thread moved on (a later link is never erased),
     /// `PullRequest(NotLinked)` when there is neither a link nor a pending inheritance,
-    /// `Tombstoned`, suspended writes or a closed writer.
+    /// `Tombstoned` or a closed writer.
     pub fn unlink_pull_request(
         &self,
         thread_id: &str,
@@ -88,9 +64,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<UnlinkReceipt, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_write(move |conn| {
-            repo::unlink(conn, &thread_id, expected_revision, at_ns)
-        })
+        self.pull_request_job(move |conn| repo::unlink(conn, &thread_id, expected_revision, at_ns))
     }
 
     /// The lifecycle of a thread's pull request in one read: revision, active link, local
@@ -103,7 +77,7 @@ impl StorageHandle {
         thread_id: &str,
     ) -> Result<ThreadPullRequestState, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_read(move |conn| repo::thread_state(conn, &thread_id))
+        self.pull_request_job(move |conn| repo::thread_state(conn, &thread_id))
     }
 
     /// The links of a thread, newest first (the unlink and relink history), at most
@@ -117,7 +91,7 @@ impl StorageHandle {
         limit: usize,
     ) -> Result<Vec<PullRequestLink>, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_read(move |conn| repo::link_history(conn, &thread_id, limit))
+        self.pull_request_job(move |conn| repo::link_history(conn, &thread_id, limit))
     }
 
     /// Active links of live, unarchived threads in link ID order after `after_link_id`
@@ -130,7 +104,7 @@ impl StorageHandle {
         after_link_id: u64,
         limit: usize,
     ) -> Result<Vec<PullRequestLink>, StorageError> {
-        self.pull_request_read(move |conn| repo::active_links(conn, after_link_id, limit))
+        self.pull_request_job(move |conn| repo::active_links(conn, after_link_id, limit))
     }
 
     /// Records the thread's local checkout HEAD for the link revision it was observed
@@ -138,7 +112,7 @@ impl StorageHandle {
     ///
     /// # Errors
     /// `PullRequest(NotLinked | LinkNotActive)` when the link revision is no longer the
-    /// active one, `PullRequest(Invalid)`, `Tombstoned`, suspended writes or a closed writer.
+    /// active one, `PullRequest(Invalid)`, `Tombstoned` or a closed writer.
     pub fn record_pull_request_local_head(
         &self,
         thread_id: &str,
@@ -147,7 +121,7 @@ impl StorageHandle {
         observed_at_ns: i64,
     ) -> Result<bool, StorageError> {
         let (thread_id, head_sha) = (thread_id.to_owned(), head_sha.to_owned());
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::record_local_head(conn, &thread_id, link_revision, &head_sha, observed_at_ns)
         })
     }
@@ -158,14 +132,14 @@ impl StorageHandle {
     ///
     /// # Errors
     /// `PullRequest(NotLinked | LinkNotActive)` when the link revision is no longer the
-    /// active one, `Tombstoned`, suspended writes or a closed writer.
+    /// active one, `Tombstoned` or a closed writer.
     pub fn clear_pull_request_local_head(
         &self,
         thread_id: &str,
         link_revision: u64,
     ) -> Result<bool, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_write(move |conn| repo::clear_local_head(conn, &thread_id, link_revision))
+        self.pull_request_job(move |conn| repo::clear_local_head(conn, &thread_id, link_revision))
     }
 
     /// Hands out the next transition sequence of the thread for the active link
@@ -173,15 +147,14 @@ impl StorageHandle {
     /// with it before it notifies.
     ///
     /// # Errors
-    /// `PullRequest(NotLinked | LinkNotActive)`, `Tombstoned`, suspended writes or a
-    /// closed writer.
+    /// `PullRequest(NotLinked | LinkNotActive)`, `Tombstoned` or a closed writer.
     pub fn next_pull_request_transition(
         &self,
         thread_id: &str,
         link_revision: u64,
     ) -> Result<u64, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_write(move |conn| repo::next_transition(conn, &thread_id, link_revision))
+        self.pull_request_job(move |conn| repo::next_transition(conn, &thread_id, link_revision))
     }
 
     /// Claims the right to send a notification: `true` the first time `key` (thread, link
@@ -189,15 +162,15 @@ impl StorageHandle {
     /// of an ended link is refused, so nothing is sent after an unlink.
     ///
     /// # Errors
-    /// `PullRequest(NotLinked | LinkNotActive | Invalid)`, `Tombstoned`, suspended writes
-    /// or a closed writer.
+    /// `PullRequest(NotLinked | LinkNotActive | Invalid)`, `Tombstoned` or a closed
+    /// writer.
     pub fn claim_pull_request_notification(
         &self,
         thread_id: &str,
         key: NotificationKey,
     ) -> Result<bool, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_write(move |conn| repo::claim_notification(conn, &thread_id, &key))
+        self.pull_request_job(move |conn| repo::claim_notification(conn, &thread_id, &key))
     }
 
     /// Whether `key` was already claimed (or is older than the oldest key kept exactly).
@@ -210,7 +183,7 @@ impl StorageHandle {
         key: NotificationKey,
     ) -> Result<bool, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_read(move |conn| repo::notification_claimed(conn, &thread_id, &key))
+        self.pull_request_job(move |conn| repo::notification_claimed(conn, &thread_id, &key))
     }
 
     /// Presents a pull request a tool output suggested. Idempotent per (thread, pull
@@ -219,19 +192,19 @@ impl StorageHandle {
     /// of any state; a full thread refuses new ones and drops nothing.
     ///
     /// # Errors
-    /// `PullRequest(Invalid | CandidateLimit)`, `Tombstoned` (thread or source run),
-    /// suspended writes or a closed writer.
+    /// `PullRequest(Invalid | CandidateLimit)`, `Tombstoned` (thread or source run) or a
+    /// closed writer.
     pub fn present_pull_request_candidate(
         &self,
         new: NewPullRequestCandidate,
     ) -> Result<CandidatePresented, StorageError> {
-        self.pull_request_write(move |conn| repo::present_candidate(conn, &new))
+        self.pull_request_job(move |conn| repo::present_candidate(conn, &new))
     }
 
     /// Dismisses a presented candidate. A dismissed or confirmed one is returned as it is.
     ///
     /// # Errors
-    /// `PullRequest(CandidateNotFound)`, `Tombstoned`, suspended writes or a closed writer.
+    /// `PullRequest(CandidateNotFound)`, `Tombstoned` or a closed writer.
     pub fn dismiss_pull_request_candidate(
         &self,
         thread_id: &str,
@@ -239,7 +212,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<PullRequestCandidate, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::dismiss_candidate(conn, &thread_id, candidate_id, at_ns)
         })
     }
@@ -254,7 +227,7 @@ impl StorageHandle {
         state: Option<CandidateState>,
     ) -> Result<Vec<PullRequestCandidate>, StorageError> {
         let thread_id = thread_id.to_owned();
-        self.pull_request_read(move |conn| repo::candidates(conn, &thread_id, state))
+        self.pull_request_job(move |conn| repo::candidates(conn, &thread_id, state))
     }
 
     /// Hands out the sequence of a fetch that is starting. Call it BEFORE the fetch runs
@@ -262,10 +235,10 @@ impl StorageHandle {
     /// [`Self::fail_pull_request_fetch`].
     ///
     /// # Errors
-    /// `PullRequest(Invalid)`, suspended writes or a closed writer.
+    /// `PullRequest(Invalid)` or a closed writer.
     pub fn begin_pull_request_fetch(&self, key: &PullRequestKey) -> Result<u64, StorageError> {
         let key = key.clone();
-        self.pull_request_write(move |conn| repo::snapshots::begin_fetch(conn, &key))
+        self.pull_request_job(move |conn| repo::snapshots::begin_fetch(conn, &key))
     }
 
     /// Commits a successful fetch without anything for a display (the stored title is
@@ -296,7 +269,7 @@ impl StorageHandle {
     ///
     /// # Errors
     /// `PullRequest(Invalid)` for malformed facts or a sequence that was never handed
-    /// out, suspended writes or a closed writer.
+    /// out or a closed writer.
     pub fn commit_pull_request_fetch_with_display(
         &self,
         key: &PullRequestKey,
@@ -306,7 +279,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<FetchCommit, StorageError> {
         let key = key.clone();
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::snapshots::commit_success(conn, &key, seq, &facts, &display, at_ns)
         })
     }
@@ -315,8 +288,8 @@ impl StorageHandle {
     /// attempt metadata of a success.
     ///
     /// # Errors
-    /// `PullRequest(Invalid)` for a sequence that was never handed out, suspended writes
-    /// or a closed writer.
+    /// `PullRequest(Invalid)` for a sequence that was never handed out or a closed
+    /// writer.
     pub fn fail_pull_request_fetch(
         &self,
         key: &PullRequestKey,
@@ -325,7 +298,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<FetchCommit, StorageError> {
         let key = key.clone();
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::snapshots::commit_failure(conn, &key, seq, &failure, at_ns)
         })
     }
@@ -339,7 +312,7 @@ impl StorageHandle {
         key: &PullRequestKey,
     ) -> Result<Option<PullRequestSnapshot>, StorageError> {
         let key = key.clone();
-        self.pull_request_read(move |conn| repo::snapshots::get(conn, &key))
+        self.pull_request_job(move |conn| repo::snapshots::get(conn, &key))
     }
 
     /// Schedules the inheritance of a parent's active link by a derived thread. The link
@@ -348,12 +321,12 @@ impl StorageHandle {
     ///
     /// # Errors
     /// `PullRequest(ParentLinkNotFound | ParentLinkNotActive | LaneThread | SameThread)`,
-    /// `Tombstoned`, suspended writes or a closed writer.
+    /// `Tombstoned` or a closed writer.
     pub fn schedule_pull_request_inheritance(
         &self,
         new: NewPullRequestInheritance,
     ) -> Result<InheritanceRecord, StorageError> {
-        self.pull_request_write(move |conn| repo::inheritance::schedule(conn, &new))
+        self.pull_request_job(move |conn| repo::inheritance::schedule(conn, &new))
     }
 
     /// Schedules the inheritance of whatever active link `parent_thread_id` has, read in the same
@@ -362,8 +335,8 @@ impl StorageHandle {
     /// Idempotent: an existing row of the child is returned unchanged.
     ///
     /// # Errors
-    /// `PullRequest(LaneThread | SameThread | Invalid)`, `Tombstoned`, suspended writes or a
-    /// closed writer.
+    /// `PullRequest(LaneThread | SameThread | Invalid)`, `Tombstoned` or a closed
+    /// writer.
     pub fn pin_pull_request_inheritance(
         &self,
         child_thread_id: &str,
@@ -371,7 +344,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<Option<InheritanceRecord>, StorageError> {
         let (child, parent) = (child_thread_id.to_owned(), parent_thread_id.to_owned());
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::inheritance::schedule_from_parent(conn, &child, &parent, at_ns)
         })
     }
@@ -383,7 +356,7 @@ impl StorageHandle {
     /// does nothing.
     ///
     /// # Errors
-    /// `Tombstoned`, suspended writes or a closed writer.
+    /// `Tombstoned` or a closed writer.
     pub fn resolve_pull_request_inheritance(
         &self,
         child_thread_id: &str,
@@ -391,7 +364,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<InheritanceResolution, StorageError> {
         let child = child_thread_id.to_owned();
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::inheritance::resolve(conn, &child, required_success_seq, at_ns)
         })
     }
@@ -400,7 +373,7 @@ impl StorageHandle {
     /// `None` when the thread has no inheritance row.
     ///
     /// # Errors
-    /// `Tombstoned`, suspended writes or a closed writer.
+    /// `Tombstoned` or a closed writer.
     pub fn record_pull_request_inheritance_attempt(
         &self,
         child_thread_id: &str,
@@ -408,7 +381,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<Option<InheritanceRecord>, StorageError> {
         let (child, note) = (child_thread_id.to_owned(), note.to_owned());
-        self.pull_request_write(move |conn| {
+        self.pull_request_job(move |conn| {
             repo::inheritance::record_attempt(conn, &child, &note, at_ns)
         })
     }
@@ -417,7 +390,7 @@ impl StorageHandle {
     /// returned unchanged; `None` when the thread has no inheritance row.
     ///
     /// # Errors
-    /// `Tombstoned`, suspended writes or a closed writer.
+    /// `Tombstoned` or a closed writer.
     pub fn skip_pull_request_inheritance(
         &self,
         child_thread_id: &str,
@@ -425,7 +398,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<Option<InheritanceRecord>, StorageError> {
         let child = child_thread_id.to_owned();
-        self.pull_request_write(move |conn| repo::inheritance::skip(conn, &child, reason, at_ns))
+        self.pull_request_job(move |conn| repo::inheritance::skip(conn, &child, reason, at_ns))
     }
 
     /// A thread's inheritance row (as a child).
@@ -437,7 +410,7 @@ impl StorageHandle {
         child_thread_id: &str,
     ) -> Result<Option<InheritanceRecord>, StorageError> {
         let child = child_thread_id.to_owned();
-        self.pull_request_read(move |conn| repo::inheritance::get(conn, &child))
+        self.pull_request_job(move |conn| repo::inheritance::get(conn, &child))
     }
 
     /// Pending inheritance rows, oldest first, after `after` (the cursor of the last row
@@ -452,6 +425,6 @@ impl StorageHandle {
         after: Option<InheritanceCursor>,
         limit: usize,
     ) -> Result<Vec<InheritanceRecord>, StorageError> {
-        self.pull_request_read(move |conn| repo::inheritance::pending(conn, after, limit))
+        self.pull_request_job(move |conn| repo::inheritance::pending(conn, after, limit))
     }
 }

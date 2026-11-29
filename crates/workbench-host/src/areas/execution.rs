@@ -190,13 +190,16 @@ impl ExecutionArea {
         q: &RunDetailsQuery,
     ) -> Result<Page<RunDetail>, WorkbenchError> {
         let runs = thread_runs(runtime, &q.thread)?;
-        let items: Vec<RunDetail> = runs
+        let mut items: Vec<RunDetail> = runs
             .into_iter()
             .filter(|detail| match &q.scope {
                 RunScope::Roots => detail.summary.parent_run.is_none(),
                 RunScope::Children { parent } => detail.summary.parent_run.as_ref() == Some(parent),
             })
             .collect();
+        if matches!(&q.scope, RunScope::Children { .. }) {
+            items.reverse();
+        }
         let mut key = query.clone();
         if let Query::Execution(ExecutionQuery::ListRunDetails(q)) = &mut key {
             q.page.cursor = None;

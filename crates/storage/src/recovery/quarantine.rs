@@ -178,7 +178,7 @@ impl StorageHandle {
     /// history. Repeating one operation is safe.
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn discard_quarantined_graph(
         &self,
         request: DiscardRequest,

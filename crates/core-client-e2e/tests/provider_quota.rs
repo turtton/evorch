@@ -254,7 +254,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     let mut rig = launch(CONFIG).await;
     assert!(rig.received.try_recv().is_err());
     until(&mut rig.window, |w| !profiles(w).is_empty()).await;
-    rig.window.get_by_label("Quota work");
+    rig.window.get_by_label("Codex · work · loading…");
     let (profile, answer) = rig.received.recv().await.unwrap();
     assert_eq!(profile, "work");
     let second = workbench_client::WorkbenchClient::connect(
@@ -303,6 +303,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
         profiles(&rig.window)[0].windows[0].remaining_basis_points,
         Some(7500)
     );
+    rig.window.get_by_label("Codex · work · 75% 5h");
     assert!(rig.received.try_recv().is_err());
     // The existing profile setting controls both display and acquisition.
     std::fs::write(
@@ -312,7 +313,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     .unwrap();
     refresh(&rig.actions, 999, "quota-off").await;
     until(&mut rig.window, |w| profiles(w).is_empty()).await;
-    assert!(rig.window.query_by_label("Quota work").is_none());
+    assert!(rig.window.query_by_label_contains("Codex").is_none());
     assert!(rig.received.try_recv().is_err());
     std::fs::write(
         rig.root.join("config.toml"),
@@ -321,7 +322,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     .unwrap();
     refresh(&rig.actions, 1000, "quota-on").await;
     until(&mut rig.window, |w| !profiles(w).is_empty()).await;
-    rig.window.get_by_label("Quota work");
+    rig.window.get_by_label("Codex · work · loading…");
     let (profile, answer) = rig.received.recv().await.unwrap();
     assert_eq!(profile, "work");
     answer.send(Ok(Vec::new())).unwrap();
@@ -394,17 +395,15 @@ async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() 
             ("nw", QuotaProvider::Neuralwatt)
         ]
     );
-    shown.iter().for_each(|_| ());
-    rig.window.get_by_label("Quota go");
-    rig.window.get_by_label("Quota nw");
+    rig.window.get_by_label("OpenCode Go · go · 70% 5h");
+    rig.window
+        .get_by_label("Neuralwatt · nw · Balance $32.68 remaining");
     // Usage shows the same snapshot from the same wire.
     rig.window.get_by_label("Provider quota");
     rig.window.get_by_label("70.0%");
     rig.window.get_by_label("$32.68 remaining");
 
     // Switching one profile off removes it from the footer and Usage, and only it.
-    let off = format!("{GATEWAYS}\n[providers.nw.extra]\n");
-    drop(off);
     std::fs::write(
         rig.root.join("config.toml"),
         GATEWAYS.replace(
@@ -415,8 +414,8 @@ async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() 
     .unwrap();
     refresh(&rig.actions, 2000, "nw-off").await;
     until(&mut rig.window, |w| profiles(w).len() == 1).await;
-    assert!(rig.window.query_by_label("Quota nw").is_none());
-    rig.window.get_by_label("Quota go");
+    assert!(rig.window.query_by_label_contains("Neuralwatt").is_none());
+    rig.window.get_by_label("OpenCode Go · go · 70% 5h");
     assert!(rig.window.query_by_label("$32.68 remaining").is_none());
     rig.window.get_by_label("70.0%");
     assert!(

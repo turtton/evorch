@@ -280,7 +280,7 @@ fn writes_continue_past_the_db_size_and_daily_limits() {
     }
     handle
         .append_run_ledger("run", "body")
-        .expect("ledger writes are not suspended");
+        .expect("ledger writes continue past the configured database limit");
     handle.submit(vec![bucket(60, "alpha", 10)]);
     let flush_result = handle.flush_usage_now();
 

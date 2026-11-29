@@ -186,7 +186,7 @@ fn cleanup_reseeds_warm_session_quota() {
 }
 
 #[test]
-fn a_database_over_its_size_limit_is_not_reported_as_suspended() {
+fn cleanup_and_writes_continue_over_the_database_size_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path().join("over.db"));
     config.hard_limits.max_db_bytes = 1;
@@ -194,13 +194,17 @@ fn a_database_over_its_size_limit_is_not_reported_as_suspended() {
     let handle = storage.handle();
     let event = diagnostic(1, "lsp", "large", &"x".repeat(1_024));
     handle.append_event(None, &event).unwrap();
-    // Writes continue past the limit, so neither the preview nor the cleanup claims otherwise.
     let preview = handle.preview_diagnostic_cleanup(Scope::All).unwrap();
     assert_eq!(preview.event_count, 1);
-    assert!(!preview.writes_suspended, "{preview:?}");
     let result = handle.cleanup_diagnostics(Scope::All).unwrap();
     assert_eq!(result.event_count, 1);
-    assert!(!result.writes_suspended, "{result:?}");
+    assert_eq!(
+        handle
+            .preview_diagnostic_cleanup(Scope::All)
+            .unwrap()
+            .event_count,
+        0
+    );
     handle.upsert_run_context(&context()).unwrap();
 }
 

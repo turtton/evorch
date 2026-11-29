@@ -59,17 +59,10 @@ pub(super) fn new_chat(
                 |ui| {
                     measured.heading = heading(ui, io.project_name);
                     ui.add_space(SP_4);
+                    let activity = Activity::roots_of(io.cache, thread, None);
                     measured.composer = ui
                         .scope(|ui| {
-                            composer::composer(
-                                ui,
-                                pane,
-                                io,
-                                project,
-                                thread,
-                                Activity::default(),
-                                effects,
-                            );
+                            composer::composer(ui, pane, io, project, thread, activity, effects);
                         })
                         .response
                         .rect

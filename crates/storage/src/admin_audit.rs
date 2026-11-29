@@ -338,8 +338,6 @@ pub enum AuditConflict {
 pub enum AuditCapacity {
     /// Unfinished operations alone fill the rows or bytes; nothing can be evicted.
     PendingOperations,
-    /// The database is at its size limit and takes no writes.
-    WritesSuspended,
 }
 
 impl std::fmt::Display for AuditError {

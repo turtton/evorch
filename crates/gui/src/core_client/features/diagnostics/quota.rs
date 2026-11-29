@@ -91,51 +91,179 @@ impl Quotas {
     }
 }
 
-pub fn footer(ui: &mut egui::Ui, profiles: &[wire::ProviderQuota]) {
-    for quota in profiles {
-        let warning = matches!(
-            quota.state,
-            wire::QuotaState::Stale | wire::QuotaState::Unavailable
-        );
-        let label = chip_text(quota);
-        let text = if warning {
-            egui::RichText::new(&label).color(palette().WARNING)
-        } else {
-            muted(&label)
-        };
-        let response = ui.add(egui::Label::new(text.size(FONT_SMALL)).sense(egui::Sense::hover()));
-        crate::theme::widgets::accessible(&response, &format!("Quota {}", quota.profile));
-        response.on_hover_text(tooltip(quota));
+/// The services in footer order; each shows one of its profiles.
+const SERVICES: [(wire::QuotaProvider, &str); 6] = [
+    (wire::QuotaProvider::Codex, "Codex"),
+    (wire::QuotaProvider::Claude, "Claude"),
+    (wire::QuotaProvider::Cursor, "Cursor"),
+    (wire::QuotaProvider::Kimi, "Kimi"),
+    (wire::QuotaProvider::OpencodeGo, "OpenCode Go"),
+    (wire::QuotaProvider::Neuralwatt, "Neuralwatt"),
+];
+const HEALTHY_PERCENT: f64 = 50.0;
+const LOW_PERCENT: f64 = 20.0;
+
+fn service_name(provider: wire::QuotaProvider) -> &'static str {
+    SERVICES
+        .iter()
+        .find(|(p, _)| *p == provider)
+        .map_or("Quota", |(_, name)| name)
+}
+
+/// Bar colour by the remaining share; the percentage stays in the tooltip and accessible value.
+fn remaining_fill(remaining_percent: f64) -> egui::Color32 {
+    if remaining_percent > HEALTHY_PERCENT {
+        palette().SUCCESS
+    } else if remaining_percent >= LOW_PERCENT {
+        palette().WARNING_FG
+    } else {
+        palette().ERROR_FG
     }
 }
-/// The text of a footer chip: the profile and each window's remaining ratio.
-fn chip_text(quota: &wire::ProviderQuota) -> String {
-    let warning = matches!(
+
+/// One entry per service: its selected profile's windows as bars. A service with several
+/// profiles shows a picker that lists them all; the choice lives in this GUI's memory only.
+pub fn footer(ui: &mut egui::Ui, profiles: &[wire::ProviderQuota]) {
+    let mut first = true;
+    for (provider, service) in SERVICES {
+        let group: Vec<_> = profiles.iter().filter(|q| q.provider == provider).collect();
+        if group.is_empty() {
+            continue;
+        }
+        if !first {
+            ui.separator();
+        }
+        first = false;
+        service_footer(ui, service, &group);
+    }
+}
+
+fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuota]) {
+    let selection_id = ui.id().with(("selected_quota_profile", service));
+    let quota = ui
+        .data(|data| data.get_temp::<String>(selection_id))
+        .and_then(|name| group.iter().copied().find(|q| q.profile == name))
+        .unwrap_or(group[0]);
+    // The shown profile becomes the choice, so one that is hidden and shown again does not
+    // take the footer back from the fallback.
+    ui.data_mut(|data| data.insert_temp(selection_id, quota.profile.clone()));
+    let summary = format!("{service} · {} · {}", quota.profile, summary(quota));
+    let stale = if quota.state == wire::QuotaState::Stale {
+        " · stale"
+    } else {
+        ""
+    };
+    let title = if group.len() == 1 {
+        format!("{service}{stale}")
+    } else {
+        format!("{service} · {}{stale}", quota.profile)
+    };
+    let text = if matches!(
         quota.state,
         wire::QuotaState::Stale | wire::QuotaState::Unavailable
-    );
-    let values = quota
+    ) {
+        egui::RichText::new(title).color(palette().WARNING)
+    } else {
+        muted(title)
+    }
+    .size(FONT_SMALL);
+    let response = if group.len() == 1 {
+        ui.add(egui::Label::new(text).sense(egui::Sense::hover()))
+    } else {
+        ui.menu_button(text, |ui| {
+            crate::theme::widgets::readable_selection(ui);
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    for (index, profile) in group.iter().enumerate() {
+                        if index > 0 {
+                            ui.separator();
+                        }
+                        let label = format!("{} · {service}", profile.profile);
+                        if ui
+                            .selectable_label(profile.profile == quota.profile, label)
+                            .clicked()
+                        {
+                            ui.data_mut(|data| {
+                                data.insert_temp(selection_id, profile.profile.clone());
+                            });
+                            ui.close();
+                        }
+                        for line in tooltip(profile).lines().skip(1) {
+                            ui.label(muted(line).size(FONT_SMALL));
+                        }
+                    }
+                });
+        })
+        .response
+    };
+    // The bars carry no text, so the title's accessible name keeps the textual summary.
+    if group.len() == 1 {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &summary));
+    } else {
+        crate::theme::widgets::accessible(&response, &summary);
+    }
+    let details = tooltip(quota);
+    if group.len() == 1 {
+        // A picker's menu already lists these details.
+        response.on_hover_text(&details);
+    }
+    for window in quota.windows.iter().filter(|w| !is_code_review(w)) {
+        let Some(points) = window.remaining_basis_points else {
+            if let Some(amount) = balance_amount(quota.provider, window) {
+                ui.label(muted(format!("{} {amount}", window.label)).size(FONT_SMALL))
+                    .on_hover_text(&details);
+            }
+            continue;
+        };
+        ui.label(muted(&window.label).size(FONT_SMALL))
+            .on_hover_text(&details);
+        let percent = f64::from(points.min(10000)) / 100.0;
+        let bar = ui.add(
+            egui::ProgressBar::new(f32::from(points.min(10000)) / 10000.0)
+                .fill(remaining_fill(percent))
+                .desired_width(54.0)
+                .desired_height(7.0),
+        );
+        let name = format!("{service} {} {} remaining", quota.profile, window.label);
+        bar.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &name);
+            info.value = Some(percent);
+            info
+        });
+        bar.on_hover_text(&details);
+    }
+}
+
+/// "75% 5h · 40% 7d", with the state when there is nothing to show or it is stale.
+fn summary(quota: &wire::ProviderQuota) -> String {
+    let parts: Vec<_> = quota
         .windows
         .iter()
+        .filter(|w| !is_code_review(w))
         .map(|w| {
-            format!(
-                "{} {}",
-                w.label,
-                w.remaining_basis_points.map_or_else(
-                    || balance_amount(quota.provider, w).unwrap_or("—").into(),
-                    |p| format!("{:.0}%", f64::from(p) / 100.0)
-                )
+            w.remaining_basis_points.map_or_else(
+                || match balance_amount(quota.provider, w) {
+                    Some(amount) => format!("{} {amount}", w.label),
+                    None => format!("{} unknown", w.label),
+                },
+                |p| format!("{:.0}% {}", f64::from(p) / 100.0, w.label),
             )
         })
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let value = if values.is_empty() { "—" } else { &values };
-    format!(
-        "{} {value}{}",
-        quota.profile,
-        if warning { " ⚠" } else { "" }
-    )
+        .collect();
+    let usage = match (quota.state, parts.is_empty()) {
+        (wire::QuotaState::Loading, _) => "loading…".to_owned(),
+        (_, true) => "unavailable".to_owned(),
+        (_, false) => parts.join(" · "),
+    };
+    if quota.state == wire::QuotaState::Stale {
+        format!("{usage} · stale")
+    } else {
+        usage
+    }
 }
+
 /// A balance has no ratio, so its amount is what the chip shows. Only Neuralwatt reports
 /// one; the amounts other providers attach to a window stay in the tooltip.
 fn balance_amount(provider: wire::QuotaProvider, window: &wire::QuotaWindow) -> Option<&str> {
@@ -232,7 +360,7 @@ fn provider_quota_status(quota: &wire::ProviderQuota) -> String {
 }
 
 fn tooltip(quota: &wire::ProviderQuota) -> String {
-    let mut text = format!("{} quota", quota.profile);
+    let mut text = format!("{} · {} quota", service_name(quota.provider), quota.profile);
     if quota.state == wire::QuotaState::Loading {
         text.push_str("\nLoading automatically…");
     }
@@ -244,13 +372,13 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
         text.push_str(issue_text(issue.code));
     }
     for w in &quota.windows {
-        if let Some(amount) = balance_amount(quota.provider, w) {
-            text.push_str(&format!("\n{}: {amount}", w.label));
-            continue;
-        }
+        let name = if is_code_review(w) {
+            format!("Code review ({})", w.label)
+        } else {
+            w.label.clone()
+        };
         text.push_str(&format!(
-            "\n{}: {} remaining",
-            w.label,
+            "\n{name}: {} remaining",
             w.remaining_basis_points.map_or_else(
                 || "unknown".into(),
                 |p| format!("{:.1}%", f64::from(p) / 100.0)
@@ -271,6 +399,11 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
         }
     }
     text
+}
+/// Codex's code review allowance: its own window, often as long as the weekly one, so it
+/// stays out of the footer bars and is named in the details.
+fn is_code_review(window: &wire::QuotaWindow) -> bool {
+    window.id == "code_review"
 }
 fn issue_text(code: wire::QuotaIssueCode) -> &'static str {
     use wire::QuotaIssueCode::*;
@@ -308,81 +441,16 @@ mod tests {
         assert!(quotas.profiles().is_empty());
         assert!(!quotas.take_due(now + RETRY));
     }
-    #[test]
-    fn footer_chips_tooltip_and_off_list_are_drawn_from_core_snapshot() {
-        use egui_kittest::{Harness, kittest::Queryable};
-        let profiles = vec![
-            wire::ProviderQuota {
-                profile: "work".into(),
-                provider: wire::QuotaProvider::Codex,
-                state: wire::QuotaState::Stale,
-                fetched_at_ms: Some(1),
-                windows: vec![wire::QuotaWindow {
-                    id: "primary".into(),
-                    label: "5h".into(),
-                    remaining_basis_points: Some(7500),
-                    resets_at_ms: None,
-                    duration_seconds: Some(18000),
-                    usage_label: None,
-                }],
-                issue: Some(wire::QuotaIssue {
-                    code: wire::QuotaIssueCode::Timeout,
-                    http_status: None,
-                }),
-            },
-            wire::ProviderQuota {
-                profile: "personal".into(),
-                provider: wire::QuotaProvider::Kimi,
-                state: wire::QuotaState::Unavailable,
-                fetched_at_ms: None,
-                windows: vec![],
-                issue: Some(wire::QuotaIssue {
-                    code: wire::QuotaIssueCode::Credentials,
-                    http_status: None,
-                }),
-            },
-        ];
-        let mut screen = Harness::builder()
-            .with_size(egui::vec2(1000.0, 220.0))
-            .build_ui_state(
-                |ui, profiles| {
-                    ui.ctx().global_style_mut(|style| {
-                        style.interaction.tooltip_delay = 0.0;
-                        style.interaction.show_tooltips_only_when_still = false;
-                    });
-                    footer(ui, profiles);
-                },
-                profiles,
-            );
-        screen.run_steps(2);
-        screen.get_by_label("Quota work").hover();
-        screen.run_steps(2);
-        screen.get_by_label_contains("75.0% remaining");
-        screen.get_by_label_contains(issue_text(wire::QuotaIssueCode::Timeout));
-        screen.get_by_label("Quota personal");
-        assert!(screen.query_by_label("Refresh").is_none());
-        screen.state_mut().clear();
-        screen.run_steps(2);
-        assert!(screen.query_by_label("Quota work").is_none());
-        assert!(screen.query_by_label("Quota personal").is_none());
-    }
-
-    fn window(
-        id: &str,
-        label: &str,
-        basis_points: Option<u16>,
-        usage: Option<&str>,
-    ) -> wire::QuotaWindow {
+    fn window(label: &str, remaining: Option<u16>) -> wire::QuotaWindow {
         wire::QuotaWindow {
-            id: id.into(),
+            id: label.into(),
             label: label.into(),
-            remaining_basis_points: basis_points,
+            remaining_basis_points: remaining,
             resets_at_ms: None,
             duration_seconds: None,
-            usage_label: usage.map(str::to_owned),
+            usage_label: None,
         }
     }
-
     fn ready(
         profile: &str,
         provider: wire::QuotaProvider,
@@ -397,93 +465,172 @@ mod tests {
             issue: None,
         }
     }
+    fn screen(
+        profiles: Vec<wire::ProviderQuota>,
+    ) -> egui_kittest::Harness<'static, Vec<wire::ProviderQuota>> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 420.0))
+            .build_ui_state(
+                |ui, profiles| {
+                    ui.ctx().global_style_mut(|style| {
+                        style.interaction.tooltip_delay = 0.0;
+                        style.interaction.show_tooltips_only_when_still = false;
+                    });
+                    ui.horizontal(|ui| footer(ui, profiles));
+                },
+                profiles,
+            )
+    }
+    /// Every bar of the footer as (accessible name, remaining percent).
+    fn bars(screen: &egui_kittest::Harness<'_, Vec<wire::ProviderQuota>>) -> Vec<(String, f64)> {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        screen
+            .query_all_by_role(egui::accesskit::Role::ProgressIndicator)
+            .map(|bar| {
+                let node = bar.accesskit_node();
+                (
+                    node.label().unwrap_or_default(),
+                    node.numeric_value().unwrap_or(f64::NAN),
+                )
+            })
+            .collect()
+    }
 
-    // Given: the footer chip of each provider / When: a window has an amount but no ratio
-    // Then: only the Neuralwatt balance shows its amount; Claude extra usage and Cursor stay unchanged
+    // Given: two Codex profiles and one Kimi profile
+    // When: the footer is drawn / Then: one entry per service, the first Codex profile chosen,
+    // and its windows drawn as bars instead of percentage text
     #[test]
-    fn only_the_neuralwatt_balance_shows_an_amount_without_a_ratio() {
-        use egui_kittest::{Harness, kittest::Queryable};
-        let profiles = vec![
+    fn footer_groups_profiles_by_service_and_draws_bars_of_the_chosen_one() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = screen(vec![
             ready(
-                "nw",
-                wire::QuotaProvider::Neuralwatt,
-                vec![
-                    window(
-                        "subscription",
-                        "Subscription",
-                        Some(3049),
-                        Some("6.0977 / 20 kWh remaining"),
-                    ),
-                    window("balance", "Balance", None, Some("$32.68 remaining")),
-                ],
+                "personal",
+                wire::QuotaProvider::Kimi,
+                vec![window("7d", Some(4000))],
             ),
             ready(
-                "claude",
-                wire::QuotaProvider::Claude,
-                vec![window(
-                    "extra",
-                    "Extra usage",
-                    None,
-                    Some("$ 3.00 used; cap unavailable"),
-                )],
+                "work",
+                wire::QuotaProvider::Codex,
+                vec![window("5h", Some(7550)), window("7d", Some(1500))],
             ),
             ready(
-                "cursor",
-                wire::QuotaProvider::Cursor,
-                vec![window(
-                    "window-0",
-                    "Spend",
-                    None,
-                    Some("3.00 used; limit unavailable"),
-                )],
+                "spare",
+                wire::QuotaProvider::Codex,
+                vec![window("5h", Some(2000))],
             ),
-        ];
-        let mut screen = Harness::builder()
-            .with_size(egui::vec2(1400.0, 220.0))
-            .build_ui_state(|ui, profiles| footer(ui, profiles), profiles);
+        ]);
         screen.run_steps(2);
-        screen.get_by_label("Quota nw");
+        let codex = screen.get_by_label("Codex · work · 76% 5h · 15% 7d");
+        let kimi = screen.get_by_label("Kimi · personal · 40% 7d");
+        assert!(
+            codex.rect().left() < kimi.rect().left(),
+            "services in a fixed order"
+        );
+        assert!(screen.query_by_label_contains("Codex · spare").is_none());
+        // The percentage is only in the accessible summary, not drawn as text.
+        assert_eq!(screen.query_all_by_label_contains("76%").count(), 1);
         assert_eq!(
-            screen.state().iter().map(chip_text).collect::<Vec<_>>(),
-            [
-                "nw Subscription 30% · Balance $32.68 remaining",
-                "claude Extra usage —",
-                "cursor Spend —",
+            bars(&screen),
+            vec![
+                ("Codex work 5h remaining".to_owned(), 75.5),
+                ("Codex work 7d remaining".to_owned(), 15.0),
+                ("Kimi personal 7d remaining".to_owned(), 40.0),
             ]
         );
-        screen.get_by_label("Quota claude");
-        screen.get_by_label("Quota cursor");
+    }
+
+    // Given: windows that carry an amount but no ratio / When: the summary and footer are drawn
+    // Then: only the Neuralwatt balance shows its amount; Claude extra usage and Cursor stay
+    // exactly as before (no bar, no amount, "unknown" in the summary)
+    #[test]
+    fn only_the_neuralwatt_balance_shows_an_amount_without_a_ratio() {
+        use egui_kittest::kittest::Queryable;
+        let with_usage = |id: &str, label: &str, ratio: Option<u16>, usage: &str| {
+            let mut w = window(label, ratio);
+            w.id = id.into();
+            w.usage_label = Some(usage.into());
+            w
+        };
+        let nw = ready(
+            "nw",
+            wire::QuotaProvider::Neuralwatt,
+            vec![
+                with_usage(
+                    "subscription",
+                    "Subscription",
+                    Some(3049),
+                    "6.0977 / 20 kWh remaining",
+                ),
+                with_usage("balance", "Balance", None, "$32.68 remaining"),
+            ],
+        );
+        let claude = ready(
+            "claude",
+            wire::QuotaProvider::Claude,
+            vec![with_usage(
+                "extra",
+                "Extra usage",
+                None,
+                "$ 3.00 used; cap unavailable",
+            )],
+        );
+        let cursor = ready(
+            "cursor",
+            wire::QuotaProvider::Cursor,
+            vec![with_usage(
+                "window-0",
+                "Spend",
+                None,
+                "3.00 used; limit unavailable",
+            )],
+        );
+        assert_eq!(summary(&nw), "30% Subscription · Balance $32.68 remaining");
+        assert_eq!(summary(&claude), "Extra usage unknown");
+        assert_eq!(summary(&cursor), "Spend unknown");
+        let mut screen = screen(vec![nw, claude, cursor]);
+        screen.run_steps(2);
+        screen.get_by_label("Neuralwatt · nw · 30% Subscription · Balance $32.68 remaining");
+        screen.get_by_label("Balance $32.68 remaining");
+        assert!(screen.query_by_label_contains("3.00 used").is_none());
+        assert!(
+            screen
+                .query_by_label_contains("limit unavailable")
+                .is_none()
+        );
+        assert_eq!(
+            bars(&screen),
+            vec![("Neuralwatt nw Subscription remaining".to_owned(), 30.49)]
+        );
     }
 
     // Given: provider quota snapshots / When: the Usage table is drawn
-    // Then: OpenCode Go and Neuralwatt rows show window, ratio, amount and state; other providers are not listed
+    // Then: OpenCode Go and Neuralwatt rows show window, ratio, amount and state; other
+    // providers are not listed
     #[test]
     fn the_usage_table_lists_only_the_hosted_gateway_allowances() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let mut stale = ready(
             "go",
             wire::QuotaProvider::OpencodeGo,
-            vec![window("rolling", "5h", Some(7000), None)],
+            vec![window("5h", Some(7000))],
         );
         stale.state = wire::QuotaState::Stale;
         stale.issue = Some(wire::QuotaIssue {
             code: wire::QuotaIssueCode::Http,
             http_status: Some(403),
         });
+        let mut balance = window("Balance", None);
+        balance.usage_label = Some("$32.68 remaining".into());
         let profiles = vec![
             stale,
-            ready(
-                "nw",
-                wire::QuotaProvider::Neuralwatt,
-                vec![window("balance", "Balance", None, Some("$32.68 remaining"))],
-            ),
+            ready("nw", wire::QuotaProvider::Neuralwatt, vec![balance]),
             ready(
                 "work",
                 wire::QuotaProvider::Codex,
-                vec![window("primary", "5h", Some(2500), None)],
+                vec![window("5h", Some(2500))],
             ),
         ];
-        let mut screen = Harness::builder()
+        let mut screen = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1200.0, 400.0))
             .build_ui_state(|ui, profiles| provider_quota_table(ui, profiles), profiles);
         screen.run_steps(2);
@@ -501,6 +648,169 @@ mod tests {
         screen.state_mut().clear();
         screen.run_steps(2);
         assert!(screen.query_by_label("Provider quota").is_none());
+    }
+
+    // Given: a service with two profiles / When: its picker is opened and the other one chosen
+    // Then: the menu lists every profile of that service only, and the footer then shows the
+    // chosen profile's bars on later frames
+    #[test]
+    fn picker_lists_the_services_profiles_and_keeps_the_choice() {
+        use egui_kittest::kittest::Queryable;
+        let mut screen = screen(vec![
+            ready(
+                "work",
+                wire::QuotaProvider::Claude,
+                vec![window("5h", Some(7500))],
+            ),
+            ready(
+                "spare",
+                wire::QuotaProvider::Claude,
+                vec![window("5h", Some(1000))],
+            ),
+            ready(
+                "solo",
+                wire::QuotaProvider::Cursor,
+                vec![window("month", Some(9000))],
+            ),
+        ]);
+        screen.run_steps(2);
+        screen.get_by_label("Claude · work · 75% 5h").click();
+        screen.run_steps(2);
+        screen.get_by_label("work · Claude");
+        screen.get_by_label("spare · Claude");
+        assert!(screen.query_by_label("solo · Cursor").is_none());
+        screen.get_by_label("spare · Claude").click();
+        screen.run_steps(4);
+        assert!(
+            screen.query_by_label("work · Claude").is_none(),
+            "menu closed"
+        );
+        screen.get_by_label("Claude · spare · 10% 5h");
+        assert_eq!(
+            bars(&screen),
+            vec![
+                ("Claude spare 5h remaining".to_owned(), 10.0),
+                ("Cursor solo month remaining".to_owned(), 90.0),
+            ]
+        );
+        // A chosen profile that disappears falls back to the first remaining one, and that
+        // fallback stays the choice when the hidden profile is shown again.
+        let spare = screen
+            .state()
+            .iter()
+            .find(|q| q.profile == "spare")
+            .cloned()
+            .unwrap();
+        screen.state_mut().retain(|q| q.profile != "spare");
+        screen.run_steps(2);
+        screen.get_by_label("Claude · work · 75% 5h");
+        screen.state_mut().insert(1, spare);
+        screen.run_steps(2);
+        screen.get_by_label("Claude · work · 75% 5h");
+        assert!(screen.query_by_label_contains("Claude · spare").is_none());
+    }
+
+    // Given: Codex with a weekly window and a code review window of the same 7d length
+    // When: drawn / Then: only the weekly one is a bar and in the summary; the details name
+    // the code review allowance
+    #[test]
+    fn codex_code_review_window_is_named_in_details_and_not_drawn_as_a_bar() {
+        use egui_kittest::kittest::Queryable;
+        let mut review = window("7d", Some(9000));
+        review.id = "code_review".into();
+        let mut weekly = window("7d", Some(4000));
+        weekly.id = "secondary".into();
+        let mut primary = window("5h", Some(7500));
+        primary.id = "primary".into();
+        let codex = ready(
+            "work",
+            wire::QuotaProvider::Codex,
+            vec![primary, weekly, review],
+        );
+        let details = tooltip(&codex);
+        assert!(details.contains("\n7d: 40.0% remaining"), "{details}");
+        assert!(
+            details.contains("\nCode review (7d): 90.0% remaining"),
+            "{details}"
+        );
+        let mut screen = screen(vec![codex]);
+        screen.run_steps(2);
+        screen.get_by_label("Codex · work · 75% 5h · 40% 7d");
+        assert_eq!(
+            bars(&screen),
+            vec![
+                ("Codex work 5h remaining".to_owned(), 75.0),
+                ("Codex work 7d remaining".to_owned(), 40.0),
+            ]
+        );
+        screen
+            .get_by_label("Codex · work · 75% 5h · 40% 7d")
+            .hover();
+        screen.run_steps(2);
+        screen.get_by_label_contains("Code review (7d): 90.0% remaining");
+    }
+
+    // Given: a stale and an unavailable profile / When: hovered and then the list emptied
+    // Then: the tooltip has the values and fixed issue text; nothing stays after the list is off
+    #[test]
+    fn footer_tooltip_and_off_list_are_drawn_from_core_snapshot() {
+        use egui_kittest::kittest::Queryable;
+        let mut stale = ready(
+            "work",
+            wire::QuotaProvider::Codex,
+            vec![window("5h", Some(7500)), window("review", None)],
+        );
+        stale.state = wire::QuotaState::Stale;
+        stale.issue = Some(wire::QuotaIssue {
+            code: wire::QuotaIssueCode::Timeout,
+            http_status: None,
+        });
+        let unavailable = wire::ProviderQuota {
+            profile: "personal".into(),
+            provider: wire::QuotaProvider::Kimi,
+            state: wire::QuotaState::Unavailable,
+            fetched_at_ms: None,
+            windows: vec![],
+            issue: Some(wire::QuotaIssue {
+                code: wire::QuotaIssueCode::Credentials,
+                http_status: None,
+            }),
+        };
+        let mut screen = screen(vec![stale, unavailable]);
+        screen.run_steps(2);
+        screen
+            .get_by_label("Codex · work · 75% 5h · review unknown · stale")
+            .hover();
+        screen.run_steps(2);
+        screen.get_by_label_contains("5h: 75.0% remaining");
+        screen.get_by_label_contains("review: unknown remaining");
+        screen.get_by_label_contains(issue_text(wire::QuotaIssueCode::Timeout));
+        screen.get_by_label("Kimi · personal · unavailable");
+        assert_eq!(
+            bars(&screen).len(),
+            1,
+            "a window without a percentage has no bar"
+        );
+        assert!(screen.query_by_label("Refresh").is_none());
+        screen.state_mut().clear();
+        screen.run_steps(2);
+        assert!(screen.query_by_label_contains("Codex").is_none());
+        assert!(screen.query_by_label_contains("Kimi").is_none());
+    }
+
+    #[test]
+    fn bar_fill_tracks_remaining_quota_thresholds() {
+        let p = palette();
+        for (remaining, expected) in [
+            (100.0, p.SUCCESS),
+            (50.1, p.SUCCESS),
+            (50.0, p.WARNING_FG),
+            (20.0, p.WARNING_FG),
+            (19.9, p.ERROR_FG),
+            (0.0, p.ERROR_FG),
+        ] {
+            assert_eq!(remaining_fill(remaining), expected, "{remaining}%");
+        }
     }
 
     #[test]

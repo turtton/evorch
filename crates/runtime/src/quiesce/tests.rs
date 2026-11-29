@@ -5,6 +5,239 @@ use event_bus::AgentRunPhase;
 use providers::{ContentBlock, Message};
 use std::sync::atomic::Ordering;
 
+fn pin_resume_intent_reader(fixture: &Fixture) -> rusqlite::Connection {
+    let reader = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM resume_intents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    reader
+}
+
+#[test]
+fn resume_intent_with_pinned_reader() {
+    let fixture = Fixture::new(1);
+    let reader = pin_resume_intent_reader(&fixture);
+    let run = RunId::new(1);
+    assert!(
+        fixture
+            .runtime
+            .admit_intent(
+                run,
+                "new-incarnation".into(),
+                None,
+                Role::Worker,
+                "queued prompt",
+                &RunConfig::default(),
+                false,
+                true,
+            )
+            .unwrap()
+    );
+    let intent = fixture.intent(run);
+    assert_eq!(intent.incarnation, "new-incarnation");
+    assert_eq!(intent.initial_input.unwrap().text, "queued prompt");
+    reader.execute_batch("ROLLBACK").unwrap();
+}
+
+fn snapshot_write_for(run: RunId) -> storage::thread_index::SnapshotWrite {
+    use storage::thread_index::*;
+    SnapshotWrite {
+        record: storage::RunContextRecord {
+            run_id: run.to_string(),
+            role: "Worker".into(),
+            name: "snapshot admission test".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            messages_json: "[]".into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: true,
+            updated_at_ns: 10,
+            host_inputs_json: "[]".into(),
+        },
+        expected_snapshot_revision: None,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 0,
+            checkpoint_count: 0,
+            messages: vec![],
+        },
+    }
+}
+
+#[test]
+fn snapshot_resume_intent_with_pinned_reader() {
+    let fixture = Fixture::new(1);
+    let reader = pin_resume_intent_reader(&fixture);
+    let run = RunId::new(1);
+    let write = snapshot_write_for(run);
+    // Put an unrelated committed frame past the reader's end mark, so even
+    // the old snapshot admission's *pre*-checkpoint cannot complete.
+    fixture
+        ._storage
+        .handle()
+        .upsert_run_context(&storage::RunContextRecord {
+            run_id: RunId::new(2).to_string(),
+            ..write.record.clone()
+        })
+        .unwrap();
+    let (start, receipt) = fixture
+        .runtime
+        .admit_intent_with_snapshot(
+            run,
+            "snapshot-incarnation".into(),
+            None,
+            Role::Worker,
+            "snapshot prompt",
+            &RunConfig::default(),
+            false,
+            true,
+            Some(&write),
+        )
+        .unwrap();
+    assert!(start);
+    let intent = fixture.intent(run);
+    assert_eq!(intent.incarnation, "snapshot-incarnation");
+    assert_eq!(intent.initial_input.unwrap().text, "snapshot prompt");
+    let db = storage::Database::open(&fixture.config).unwrap();
+    let bundle = db.snapshot_bundle(&run.to_string()).unwrap().unwrap();
+    let receipt = receipt.unwrap();
+    assert_eq!(bundle.record, write.record);
+    assert_eq!(bundle.snapshot_revision, receipt.snapshot_revision);
+    assert_eq!(bundle.source_revision, receipt.source_revision);
+    assert_eq!(
+        bundle.provenance.unwrap().snapshot_sha256,
+        receipt.snapshot_sha256
+    );
+    reader.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn usage_failure_releases_intent_admission_but_snapshot_write_failure_retains_it() {
+    use event_bus::{BucketKey, UsageBucket, UsageSink as _};
+    use storage::{
+        StorageError, resume_intent::ResumeIntentRecord, thread_index::SnapshotApiError,
+    };
+
+    let fixture = Fixture::new(1);
+    let sql = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    let unrelated_scope = "t:unrelated-thread";
+    let gate = || {
+        let stamp = fixture.runtime.retention_gate_stamp(unrelated_scope);
+        (stamp.pending, stamp.failed)
+    };
+    let admit = |run| {
+        fixture.runtime.admit_intent_with_snapshot(
+            run,
+            "snapshot-incarnation".into(),
+            None,
+            Role::Worker,
+            "snapshot prompt",
+            &RunConfig::default(),
+            false,
+            true,
+            Some(&snapshot_write_for(run)),
+        )
+    };
+    sql.execute_batch(
+        "CREATE TRIGGER reject_usage BEFORE INSERT ON downsampled_metrics
+         BEGIN SELECT RAISE(ABORT, 'usage unavailable'); END;",
+    )
+    .unwrap();
+    let handle = fixture._storage.handle();
+    handle.submit(vec![UsageBucket {
+        key: BucketKey {
+            window_start: 60,
+            provider: "test".into(),
+            model: "test".into(),
+        },
+        input_tokens: 1,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        request_count: 1,
+    }]);
+    let run = RunId::new(1);
+    let usage_failure = admit(run).unwrap_err();
+    let plain = ResumeIntentRecord {
+        run_id: RunId::new(3).to_string(),
+        incarnation: "plain-incarnation".into(),
+        payload: r#"{"active":false,"resume_requested":false,"stop_reason":"operator_stopped"}"#
+            .into(),
+    };
+    for result in [
+        handle.save_resume_intent(plain.clone(), None),
+        handle.retire_resume_intent(plain.clone()).map(|_| ()),
+        handle.stop_unregistered_resume_intent(plain).map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(StorageError::Sqlite(error)) if error.to_string().contains("usage unavailable")
+        ));
+    }
+    sql.execute_batch("DROP TRIGGER reject_usage").unwrap();
+    assert!(admit(run).unwrap().1.is_some());
+    assert_eq!(gate(), (0, 0), "usage failure left a global admission");
+    assert!(
+        matches!(
+            usage_failure,
+            AdmissionError::Storage(StorageError::Sqlite(error))
+                if error.to_string().contains("usage unavailable")
+        ),
+        "pre-flush failure must keep its storage classification"
+    );
+
+    sql.execute_batch(
+        "CREATE TRIGGER reject_intent BEFORE INSERT ON resume_intents
+         BEGIN SELECT RAISE(ABORT, 'snapshot intent unavailable'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        admit(RunId::new(2)),
+        Err(AdmissionError::Snapshot(SnapshotApiError::Storage(StorageError::Sqlite(error))))
+            if error.to_string().contains("snapshot intent unavailable")
+    ));
+    assert_eq!(gate(), (1, 1), "failed snapshot writes remain sticky");
+}
+
+#[test]
+fn unsent_snapshot_admission_does_not_retain_global_guard() {
+    let fixture = Fixture::new(1);
+    fixture._storage.close();
+    let run = RunId::new(1);
+    let error = fixture
+        .runtime
+        .admit_intent_with_snapshot(
+            run,
+            "unsent-incarnation".into(),
+            None,
+            Role::Worker,
+            "snapshot prompt",
+            &RunConfig::default(),
+            false,
+            true,
+            Some(&snapshot_write_for(run)),
+        )
+        .unwrap_err();
+    let stamp = fixture.runtime.retention_gate_stamp("t:unrelated-thread");
+    assert_eq!((stamp.pending, stamp.failed), (0, 0), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            AdmissionError::Storage(storage::StorageError::WriterClosed)
+        ),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn before_model_request_parks_without_consuming_durable_queue() {
     for admission in [false, true] {
@@ -109,17 +342,18 @@ async fn provider_wait_and_parallel_partial_results_never_allow_exit() {
 }
 
 #[tokio::test]
-async fn snapshot_intent_and_flush_failures_never_publish_checkpointed() {
+async fn snapshot_intent_and_barrier_failures_never_publish_checkpointed() {
     for admission in [false, true] {
-        snapshot_intent_and_flush_failures_never_publish_checkpointed_with_admission(admission)
-            .await;
+        snapshot_intent_and_barrier_failures_with_admission(admission).await;
     }
 }
 
-async fn snapshot_intent_and_flush_failures_never_publish_checkpointed_with_admission(
-    admission: bool,
-) {
-    for step in [StorageStep::Snapshot, StorageStep::Save, StorageStep::Flush] {
+async fn snapshot_intent_and_barrier_failures_with_admission(admission: bool) {
+    for step in [
+        StorageStep::Snapshot,
+        StorageStep::Save,
+        StorageStep::Barrier,
+    ] {
         let fixture = Fixture::for_s2(1, admission);
         let run = fixture.start();
         if admission {
@@ -143,7 +377,10 @@ async fn snapshot_intent_and_flush_failures_never_publish_checkpointed_with_admi
             fixture.runtime.quiesce_state(),
             QuiesceState::Failed { .. }
         ));
-        assert!(fixture.intent(run).checkpoint.is_none());
+        assert_eq!(
+            fixture.intent(run).checkpoint.is_some(),
+            step == StorageStep::Barrier
+        );
         assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
         fixture.cleanup(run).await;
     }

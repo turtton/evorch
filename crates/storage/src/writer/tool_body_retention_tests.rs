@@ -88,7 +88,6 @@ fn tool_body_retention_wal_pipeline_bounds_gc_vacuum_and_allows_writes_between_t
         statistics: StorageStatistics::default(),
         config: config.clone(),
         pending: HashMap::new(),
-        writes_suspended: false,
         soft_warned: false,
         over_limit_warned: false,
         temp_warned: false,

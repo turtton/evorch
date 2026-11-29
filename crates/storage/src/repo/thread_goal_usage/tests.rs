@@ -128,7 +128,7 @@ fn tombstones_are_checked_inside_transaction() {
 }
 
 #[test]
-fn failed_write_rolls_back_and_suspended_writer_refuses() {
+fn failed_write_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let config = StorageConfig {
         db_path: dir.path().join("db"),
@@ -151,16 +151,5 @@ fn failed_write_rolls_back_and_suspended_writer_refuses() {
             .thread_goal_usage("g")
             .unwrap(),
         None
-    );
-    drop(handle);
-    drop(storage);
-    let mut config = config;
-    config.hard_limits.max_db_bytes = 0;
-    let storage = Storage::open(config).unwrap();
-    assert!(
-        storage
-            .handle()
-            .upsert_thread_goal_usage("g", "t", "r", &usage(1, 2, 3))
-            .is_err()
     );
 }

@@ -26,7 +26,7 @@ use crate::thread_index::{
     SnapshotProvenance, SnapshotRepository as _, ThreadIndexRepository as _, ThreadIndexSettings,
     account_index_input, extract_snapshot_bundle, reaccount_index,
 };
-use crate::{HardLimits, LimitKind, StorageError};
+use crate::{HardLimits, StorageError};
 
 const DISCOVERY_BATCH: usize = 256;
 
@@ -161,14 +161,12 @@ pub(crate) struct Env<'a> {
     pub conn: &'a Connection,
     pub db_path: &'a Path,
     pub limits: &'a HardLimits,
-    pub source_suspended: bool,
 }
 
 impl Env<'_> {
     fn measure(&self) -> Result<Measurement, StorageError> {
         Ok(Measurement {
             sizes: file_sizes(self.db_path)?,
-            source_suspended: self.source_suspended,
         })
     }
 }
@@ -739,7 +737,6 @@ fn pause_with(
     let refused_operation = status.operation;
     let status = match status.state {
         CapacityState::IndexPaused(IndexPauseReason::ReserveInsufficient)
-        | CapacityState::SourceSuspended(LimitKind::DbSize)
             if rt.settings.enabled && env.limits.max_db_bytes > rt.policy.reserve_bytes() =>
         {
             reclaim(env, rt)?
@@ -853,7 +850,7 @@ fn wal_wait_step(
     }
     // A failed probe permits waiting only while WAL is still the sole refusal.
     // In particular a restart must not restore an old WAL reason over current
-    // source suspension or total/reserve pressure.
+    // total/reserve pressure.
     let mut status =
         physical_capacity_status(env, rt, rt.paused_growth.unwrap_or(waiting.refused.growth))?;
     status.operation = waiting.refused.operation;
@@ -1009,29 +1006,15 @@ fn reclaim(env: Env<'_>, rt: &mut IndexRuntime) -> Result<IndexCapacityStatus, S
                 }
             }
         }
-        // Judge the reclaim by sizes alone; a suspended source resumes on the
-        // writer's own size check and is reported as such, not as exhausted.
-        let measured = env.measure()?;
-        let sized = capacity::evaluate(
+        let status = capacity::evaluate(
             &rt.policy,
             env.limits,
             rt.settings.enabled,
-            Measurement {
-                source_suspended: false,
-                ..measured
-            },
+            env.measure()?,
             resume_growth,
             true,
         );
-        if sized.state == CapacityState::Normal {
-            let status = capacity::evaluate(
-                &rt.policy,
-                env.limits,
-                rt.settings.enabled,
-                measured,
-                resume_growth,
-                true,
-            );
+        if status.state == CapacityState::Normal {
             log_reclaim(cycle, before, env, &status)?;
             return Ok(status);
         }
