@@ -12,15 +12,19 @@ mod without_artifact_tool;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_different_build_unchanged_catalog_preserves_cache_prefix() {
-    planned_exec_cache::check(false, false).await;
+    planned_exec_cache::check(false, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_different_build_changed_catalog_has_one_tools_only_boundary() {
-    planned_exec_cache::check(true, false).await;
+    planned_exec_cache::check(true, false, false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_changed_builtin_catalog_preserves_disconnected_mcp_prefix() {
-    planned_exec_cache::check(true, true).await;
+    planned_exec_cache::check(true, true, false).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_exec_archived_waiting_changes_only_effective_tools_on_first_unarchived_request() {
+    planned_exec_cache::check(true, false, true).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_after_natural_shell_safe_point_resumes_the_same_child_and_parent_wait() {

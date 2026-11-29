@@ -110,11 +110,14 @@ pub struct NewThread<'a> {
 #[derive(Default)]
 pub struct WorkspaceArea {
     inner: Option<Arc<Service>>,
+    tasks: Option<crate::areas::AreaTasks>,
+    delivery_host: Option<std::sync::Weak<std::sync::Mutex<crate::CommandHost>>>,
 }
 
 mod archive_read;
+mod archived_waiting;
 mod branch;
-pub use archive_read::{SidebarArchiveReader, SidebarThreadArchive};
+pub use archive_read::{SidebarArchiveLease, SidebarArchiveReader, SidebarThreadArchive};
 pub(crate) use branch::read_recorded_fork;
 
 fn unwired() -> WorkbenchError {
@@ -233,6 +236,8 @@ impl WorkspaceArea {
         let reader = runtime.clone();
         let source = handles.source("workspace").ok();
         Ok(Self {
+            tasks: Some(handles.tasks.clone()),
+            delivery_host: None,
             inner: Some(Arc::new(Service {
                 store: SidebarStore::new(handles.config_dir.join("sidebar.json")),
                 runtime: Some(runtime),
@@ -284,6 +289,8 @@ impl WorkspaceArea {
         deleted: impl Fn(&str) -> bool + Send + Sync + Clone + 'static,
     ) -> Self {
         Self {
+            tasks: None,
+            delivery_host: None,
             inner: Some(Arc::new(Service {
                 store,
                 runtime,

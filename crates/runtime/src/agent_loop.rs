@@ -433,7 +433,10 @@ pub(crate) async fn run_agent(
         || shared
             .upgrade()
             .is_some_and(|runtime| runtime.benchmark_recording.get().is_some());
-    let restored = task.restored.take();
+    let mut restored = task.restored.take();
+    let archive_cache_diagnostic = restored
+        .as_mut()
+        .and_then(|state| state.archive_cache_diagnostic.take());
     let input_selection_transition = restored
         .as_ref()
         .and_then(|s| s.input_selection_transition.clone());
@@ -1070,7 +1073,7 @@ pub(crate) async fn run_agent(
                 return;
             }
         }
-        state.execute().await;
+        state.execute(archive_cache_diagnostic).await;
     }
     .await;
     state.finalize().await;
@@ -1198,7 +1201,10 @@ impl LoopState {
         }));
     }
 
-    async fn execute(&mut self) {
+    async fn execute(
+        &mut self,
+        mut archive_cache_diagnostic: Option<crate::quiesce::ArchiveCacheDiagnostic>,
+    ) {
         if let Some(runtime) = self.runtime() {
             let _ = runtime.user_answers(self.task.run_id);
         }
@@ -1537,6 +1543,11 @@ impl LoopState {
             if let Some(input) =
                 invocation_model.checkpoint_provider_input(&self.task.run_id.to_string())
             {
+                if let Some(diagnostic) = archive_cache_diagnostic.take()
+                    && let Some(previous) = &self.last_provider_input
+                {
+                    diagnostic.observe(self.task.run_id, previous, &input);
+                }
                 if self.last_provider_input.as_ref() != Some(&input) {
                     self.input_selection_transition = None;
                 }

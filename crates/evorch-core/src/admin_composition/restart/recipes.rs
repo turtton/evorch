@@ -145,6 +145,11 @@ impl HostRecipeSource {
             *cause = Some(child);
             return Err(failure);
         }
+        let waiting_roots = members
+            .iter()
+            .filter(|m| m.parent.is_none() && m.active && m.waiting && m.conversation && !m.lane)
+            .map(|m| m.run)
+            .collect::<std::collections::BTreeSet<_>>();
         for member in &members {
             if member.team {
                 return Err(unsupported(member.run, "team"));
@@ -180,16 +185,29 @@ impl HostRecipeSource {
             {
                 return Err(unsupported(member.run, "goal"));
             }
-            if !member.lane
-                && (bindings.chats.get(thread) != Some(&member.root)
-                    || bindings
-                        .chats
-                        .values()
-                        .filter(|run| **run == member.root)
-                        .count()
-                        != 1)
-            {
-                return Err(unsupported(member.run, "unconfirmed current root binding"));
+            if !member.lane {
+                let ledger = &bindings.ledgers[thread];
+                let current = bindings.chats.get(thread);
+                let aliased = bindings
+                    .chats
+                    .iter()
+                    .any(|(key, run)| run == &member.root && key != thread);
+                if ledger.archive.is_archived() {
+                    if !waiting_roots.contains(&member.root)
+                        || ledger.thread.as_ref().is_none_or(|row| {
+                            row.superseded || row.root.as_deref() != Some(&member.root.to_string())
+                        })
+                        || current.is_some_and(|run| run != &member.root)
+                        || aliased
+                    {
+                        return Err(unsupported(
+                            member.run,
+                            "archive is not a current Waiting conversation",
+                        ));
+                    }
+                } else if current != Some(&member.root) || aliased {
+                    return Err(unsupported(member.run, "unconfirmed current root binding"));
+                }
             }
             if member.parent.is_none() && !member.conversation {
                 return Err(unsupported(member.run, "non-conversation root"));
@@ -300,6 +318,7 @@ fn inventory_unchanged(
             prior
                 .context_fingerprint
                 .clone_from(&after.context_fingerprint);
+            prior.waiting = after.waiting;
             return Err(if prior == *after {
                 conflict_for(before.run)
             } else {
@@ -432,11 +451,34 @@ fn read_recipes(
         {
             return Err(unsupported(member.run, "missing or changed snapshot"));
         }
+        let policy = if !member.lane && actual.archive.is_archived() {
+            let Some(identity) = db
+                .archived_waiting_thread(thread, &member.root.to_string())
+                .map_err(|_| unavailable_for(member.run))?
+            else {
+                return Err(unsupported(member.run, "missing archive Waiting identity"));
+            };
+            if !actual.archive.matches_waiting_thread(&identity, true)
+                || descriptor.project_root.as_deref()
+                    != Some(std::path::Path::new(&identity.project_root))
+                || (member.active && (!member.waiting || member.parent.is_some()))
+                || (!member.active
+                    && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped"))
+            {
+                return Err(unsupported(
+                    member.run,
+                    "archive Waiting snapshot or authority mismatch",
+                ));
+            }
+            ResumePolicy::CoreOwnedArchivedWaiting { thread: identity }
+        } else {
+            ResumePolicy::CoreOwned
+        };
         recipes.insert(
             member.run,
             RecoveryRecipe {
                 settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy: ResumePolicy::CoreOwned,
+                policy,
                 goal_id: None,
                 team: None,
                 lane: descriptor.lane_scope,

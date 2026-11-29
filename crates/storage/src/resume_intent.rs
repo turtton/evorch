@@ -47,6 +47,7 @@ pub struct RecoveryContinueFence {
     pub record: ResumeIntentRecord,
     pub expected_incarnation: String,
     pub expected_revision: u64,
+    pub archived_waiting: Option<Box<crate::recovery::restart::ArchivedWaitingWake>>,
 }
 
 impl Database {

@@ -34,6 +34,7 @@ enum ChatContinuation {
     Resume,
     /// A resume the runtime requested for held messages, not by the user.
     Wake,
+    ArchiveWake,
 }
 
 /// A new chat run whose prompt is accepted, waiting to be started.
@@ -51,7 +52,7 @@ impl ChatContinuation {
     fn prompt(&self) -> Option<&str> {
         match self {
             Self::Followup(prompt, _) => Some(prompt),
-            Self::Resume | Self::Wake => None,
+            Self::Resume | Self::Wake | Self::ArchiveWake => None,
         }
     }
 }
@@ -149,6 +150,17 @@ impl AgentRuntime {
         self.resume(run_id, ChatContinuation::Wake, authority)
     }
 
+    /// The host invokes this only after the matching family unarchive commits.
+    /// The normal restore/Stop fences and the writer check the proof again.
+    pub fn wake_retained_archived_waiting(
+        &self,
+        run_id: RunId,
+        authority: RunConfig,
+    ) -> Result<RunId, RuntimeError> {
+        let _retention_admission = self.retention_run_admission(run_id);
+        self.resume(run_id, ChatContinuation::ArchiveWake, authority)
+    }
+
     fn resume(
         &self,
         run_id: RunId,
@@ -239,7 +251,11 @@ impl AgentRuntime {
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| providers::RequestTurnContext::unattributed(false).prompt_id)
         });
-        let operator_resume = !matches!(continuation, ChatContinuation::Wake);
+        let archive_wake = matches!(continuation, ChatContinuation::ArchiveWake);
+        let operator_resume = !matches!(
+            continuation,
+            ChatContinuation::Wake | ChatContinuation::ArchiveWake
+        );
         let fail = |reason| RuntimeError::RunRestoreFailed {
             run_id: run_id.to_string(),
             reason,
@@ -313,18 +329,32 @@ impl AgentRuntime {
         if !operator_resume && self.operator_stopped(run_id) {
             return Err(fail(RunRestoreFailure::StoppedByOperator));
         }
-        let previous = {
+        let (previous, retained) = {
             let runs = lock_runs(&self.shared.runs);
-            runs.get(&run_id)
-                .map(|entry| (entry.role, *entry.phase_rx.borrow()))
+            match runs.get(&run_id) {
+                Some(entry) => (
+                    Some((entry.role, *entry.phase_rx.borrow())),
+                    entry.archived_waiting.clone(),
+                ),
+                None => (None, None),
+            }
         };
-        if matches!(
-            previous,
-            Some((
-                _,
-                AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
-            ))
-        ) {
+        if archive_wake && retained.is_none()
+            || !operator_resume && !archive_wake && retained.is_some()
+        {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                "archived wait has no matching delivery authority".into(),
+            )));
+        }
+        if retained.is_none()
+            && matches!(
+                previous,
+                Some((
+                    _,
+                    AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+                ))
+            )
+        {
             let Some(prompt) = prompt else {
                 if operator_resume {
                     self.commit_chat_resume(run_id, &self.execution_snapshot(run_id)?)?;
@@ -363,7 +393,14 @@ impl AgentRuntime {
         }
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
             .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
-        self.validate_history_restore(&record, &descriptor, &authority)?;
+        if retained.is_some() {
+            self.validate_retained_history_restore(&record, &descriptor, &authority)?;
+        } else {
+            self.validate_history_restore(&record, &descriptor, &authority)?;
+        }
+        if archive_wake && !self.retained_child_completion(run_id, &descriptor.recovery_waits) {
+            return Ok(run_id);
+        }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
@@ -415,23 +452,56 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread, objective, criteria)
                 .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
         }
-        let recovery_continue = self.prepare_recovery_continue(
-            store,
-            run_id,
-            operator_resume,
-            prompt.map(|_| crate::quiesce::DurableInput {
-                id: prompt_id.clone().unwrap_or_else(|| "initial".into()),
-                text: sent.unwrap_or_default().into(),
-                trusted_user: true,
-                model_preference_update: update.clone(),
-            }),
-        )?;
-        let abort_waits = operator_resume && !descriptor.recovery_waits.is_empty();
-        let mut restored = if abort_waits {
+        let new_input = prompt.map(|_| crate::quiesce::DurableInput {
+            id: prompt_id.clone().unwrap_or_else(|| "initial".into()),
+            text: sent.unwrap_or_default().into(),
+            trusted_user: true,
+            model_preference_update: update.clone(),
+        });
+        let recovery_continue =
+            if let Some(receipt) = retained {
+                if self.operator_stopped(run_id) || self.graceful_stop_requested(run_id) {
+                    return Err(fail(RunRestoreFailure::StoppedByOperator));
+                }
+                Some(self.prepare_archived_waiting_continue(
+                    store, run_id, receipt, &authority, new_input,
+                )?)
+            } else {
+                self.prepare_recovery_continue(store, run_id, operator_resume, new_input)?
+            };
+        let archived = recovery_continue
+            .as_ref()
+            .is_some_and(|r| r.fence.archived_waiting.is_some());
+        let abort_waits = !archived && operator_resume && !descriptor.recovery_waits.is_empty();
+        let mut restored = if archived {
+            RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
+        } else if abort_waits {
             RestoredState::for_human_recovery_bundle(&bundle)?
         } else {
             RestoredState::for_conversation_bundle(&bundle)?
         };
+        if let Some(recovery) = &recovery_continue
+            && let Some(wake) = &recovery.fence.archived_waiting
+        {
+            let old_build = store
+                .with_database(|db| {
+                    db.archived_waiting_source_build(
+                        &wake.receipt,
+                        &recovery.fence.expected_incarnation,
+                        recovery.fence.expected_revision,
+                    )
+                })
+                .ok()
+                .flatten();
+            restored.archive_cache_diagnostic = Some(crate::quiesce::ArchiveCacheDiagnostic {
+                old_build,
+                current_build: self
+                    .shared
+                    .planned_adoption
+                    .get()
+                    .map(|proof| proof.successor_build().to_owned()),
+            });
+        }
         if abort_waits {
             descriptor.recovery_waits.clear();
             descriptor.recovery_boundary = None;
@@ -654,17 +724,19 @@ impl AgentRuntime {
                 .as_ref()
                 .map(|thread| format!("chat:{}:{thread}", role.name()))
                 .or(descriptor.name),
-            interactive: if descriptor.lane_scope.is_some()
-                && pending_handoff.is_some()
-                && prompt.is_none()
+            interactive: if archived
+                || (descriptor.lane_scope.is_some()
+                    && pending_handoff.is_some()
+                    && prompt.is_none())
             {
                 descriptor.interactive
             } else {
                 true
             },
-            keep_alive: if descriptor.lane_scope.is_some()
-                && pending_handoff.is_some()
-                && prompt.is_none()
+            keep_alive: if archived
+                || (descriptor.lane_scope.is_some()
+                    && pending_handoff.is_some()
+                    && prompt.is_none())
             {
                 descriptor.keep_alive
             } else {
@@ -768,6 +840,9 @@ impl AgentRuntime {
     /// Resolve a thread's latest saved chat root without starting a new run.
     /// The caller must still renew current authority through `resume_chat` or `continue_goal`.
     pub fn latest_chat_run(&self, thread_id: &str) -> Result<Option<RunId>, RuntimeError> {
+        if let Some(run) = self.retained_chat_root(thread_id) {
+            return Ok(Some(run));
+        }
         let Some(store) = self.shared.run_store.get() else {
             return Ok(None);
         };

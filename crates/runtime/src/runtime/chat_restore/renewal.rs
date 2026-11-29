@@ -9,6 +9,25 @@ impl AgentRuntime {
         descriptor: &RunRestoreDescriptor,
         authority: &RunConfig,
     ) -> Result<(), RuntimeError> {
+        self.validate_history_restore_inner(record, descriptor, authority, false)
+    }
+
+    pub(super) fn validate_retained_history_restore(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        authority: &RunConfig,
+    ) -> Result<(), RuntimeError> {
+        self.validate_history_restore_inner(record, descriptor, authority, true)
+    }
+
+    fn validate_history_restore_inner(
+        &self,
+        record: &storage::RunContextRecord,
+        descriptor: &RunRestoreDescriptor,
+        authority: &RunConfig,
+        retained_root: bool,
+    ) -> Result<(), RuntimeError> {
         let fail = |reason: String| RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
             reason: RunRestoreFailure::UnsupportedConfig(reason),
@@ -25,7 +44,7 @@ impl AgentRuntime {
             || original_ownership_only
             || descriptor.renewable_root_context()
         {
-            self.validate_stopped_history_tree(record, "root")?;
+            self.validate_stopped_history_tree(record, "root", retained_root)?;
             return Ok(());
         }
         if !descriptor.renewable_team_root() {
@@ -59,7 +78,7 @@ impl AgentRuntime {
         {
             return Err(fail("current_team_authority_required: team identity, topology and delegation value must be explicitly renewed".into()));
         }
-        self.validate_stopped_history_tree(record, "team")?;
+        self.validate_stopped_history_tree(record, "team", false)?;
         // Read only from caller-granted storage. Expired claims are also blocked:
         // expiry alone cannot prove a prior process has stopped applying effects.
         let current = crate::team_context::TeamContext::persistent(
@@ -87,6 +106,7 @@ impl AgentRuntime {
         &self,
         record: &storage::RunContextRecord,
         scope: &str,
+        retained_root: bool,
     ) -> Result<(), RuntimeError> {
         let root = crate::meta::parse_run_id(&record.run_id).map_err(|reason| {
             RuntimeError::RunRestoreFailed {
@@ -105,6 +125,9 @@ impl AgentRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let runs = lock_runs(&self.shared.runs);
             let active = runs.iter().filter_map(|(id, entry)| {
+                if retained_root && id == &root && entry.archived_waiting.is_some() {
+                    return None;
+                }
                 matches!(
                     *entry.phase_rx.borrow(),
                     AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
@@ -291,7 +314,7 @@ mod tests {
 
         fn validate(&self) -> Result<(), RuntimeError> {
             self.runtime
-                .validate_stopped_history_tree(&self.record, "root")
+                .validate_stopped_history_tree(&self.record, "root", false)
         }
 
         fn assert_reconciliation(&self) {

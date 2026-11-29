@@ -100,7 +100,7 @@ impl AgentRuntime {
         dispatch
     }
 
-    fn publish_terminal_relay(&self, run_id: RunId, event: LifecycleEvent) {
+    pub(super) fn publish_terminal_relay(&self, run_id: RunId, event: LifecycleEvent) {
         let LifecycleEvent::AgentRunStateChanged { to, ref reason, .. } = event else {
             return;
         };

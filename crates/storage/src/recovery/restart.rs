@@ -2,10 +2,12 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod archive;
 pub mod handoff;
 pub mod tools;
+pub use archive::{ArchivedWaitingReceipt, ArchivedWaitingThread, ArchivedWaitingWake};
 
-pub const RESTART_FORMAT_VERSION: u32 = 2;
+pub const RESTART_FORMAT_VERSION: u32 = 3;
 
 pub const MAX_BUILTIN_TOOL_NAMES: usize = 4096;
 pub const MAX_BUILTIN_TOOL_NAME_BYTES: usize = 256;
@@ -68,6 +70,8 @@ pub enum RestartDisposition {
     Activated,
     Released,
     Quarantined,
+    /// Only the previous graph's execution eligibility was revoked.
+    ArchivedWaiting,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +148,10 @@ pub enum RestartMutation {
         disposition: RestartDisposition,
         claim_id: Option<String>,
         reason: Option<String>,
+    },
+    RetainArchivedWaiting {
+        graph: Box<graph_control::GraphControlCas>,
+        thread: ArchivedWaitingThread,
     },
     Ready {
         at_ms: u64,
@@ -389,7 +397,7 @@ pub(super) fn mutate(
             return Err(invalid("previous adopted restart has pending components"));
         }
         exact_json(&encode(&m)?)?;
-        conn.execute("INSERT INTO restart_transactions(restart_id,capture_id,format_version,revision,phase,metadata_json,old_builtin_tool_names_json,old_compiled_catalog_fingerprint,new_compiled_catalog_fingerprint,old_effective_tools_fingerprint,new_effective_tools_fingerprint) VALUES(?1,?2,2,0,'preparing',?3,?4,?5,?6,?7,?8)",params![id,m.capture_id,encode(&m)?,encode(&m.old_builtin_tool_names)?,m.old_compiled_catalog_fingerprint,m.new_compiled_catalog_fingerprint,m.old_effective_tools_fingerprint,m.new_effective_tools_fingerprint])?;
+        conn.execute("INSERT INTO restart_transactions(restart_id,capture_id,format_version,revision,phase,metadata_json,old_builtin_tool_names_json,old_compiled_catalog_fingerprint,new_compiled_catalog_fingerprint,old_effective_tools_fingerprint,new_effective_tools_fingerprint) VALUES(?1,?2,?3,0,'preparing',?4,?5,?6,?7,?8,?9)",params![id,m.capture_id,RESTART_FORMAT_VERSION,encode(&m)?,encode(&m.old_builtin_tool_names)?,m.old_compiled_catalog_fingerprint,m.new_compiled_catalog_fingerprint,m.old_effective_tools_fingerprint,m.new_effective_tools_fingerprint])?;
         return load(conn, id)?.ok_or_else(|| invalid("restart create missing"));
     }
     let mut tx = load(conn, id)?.ok_or_else(|| invalid("missing restart transaction"))?;
@@ -553,7 +561,10 @@ pub(super) fn mutate(
                 .ok_or_else(|| invalid("unknown restart component"))?;
             if c.revision != expected_revision
                 || c.disposition != RestartDisposition::RetryPending
-                || disposition == RestartDisposition::RetryPending
+                || matches!(
+                    disposition,
+                    RestartDisposition::RetryPending | RestartDisposition::ArchivedWaiting
+                )
             {
                 return Err(invalid("component disposition conflict"));
             }
@@ -589,6 +600,10 @@ pub(super) fn mutate(
                 }
             }
             conn.execute("UPDATE restart_components SET disposition=?3,claim_id=?4,reason=?5,revision=revision+1 WHERE restart_id=?1 AND manifest_id=?2",params![id,manifest_id,tag(&disposition)?,claim_id,reason])?;
+        }
+        RestartMutation::RetainArchivedWaiting { graph, thread } => {
+            phase(tx.phase, RestartPhase::Adopted)?;
+            archive::retain(conn, &tx, &graph, &thread)?;
         }
         RestartMutation::Ready { at_ms } => {
             phase(tx.phase, RestartPhase::Adopted)?;

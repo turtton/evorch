@@ -1,4 +1,5 @@
 //! Authority-free, versioned graph evidence. Provider inputs remain in resume_intents.
+use super::ProviderInput;
 use crate::{RunId, restore::RunRestoreDescriptor};
 use serde::{Deserialize, Serialize};
 /// Stable selector for CURRENT core configuration; never a stored capability.
@@ -12,12 +13,24 @@ pub use storage::recovery::{
 #[serde(tag = "owner", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResumePolicy {
     CoreOwned,
+    CoreOwnedArchivedWaiting {
+        thread: storage::recovery::restart::ArchivedWaitingThread,
+    },
     CliInvocation {
         invocation_id: String,
         planned_handoff: Option<String>,
     },
     #[default]
     Unsupported,
+}
+
+impl ResumePolicy {
+    pub(crate) fn core_owned(&self) -> bool {
+        matches!(
+            self,
+            Self::CoreOwned | Self::CoreOwnedArchivedWaiting { .. }
+        )
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,4 +224,33 @@ pub struct RecoveryReport {
 pub struct RecoveryPlan {
     pub components: Vec<RecoveryComponent>,
     pub report: RecoveryReport,
+}
+/// Ephemeral diagnostic for the first sent input after an archived wake.
+/// This attribution cannot authorize or modify a request.
+pub(crate) struct ArchiveCacheDiagnostic {
+    pub(crate) old_build: Option<String>,
+    pub(crate) current_build: Option<String>,
+}
+
+impl ArchiveCacheDiagnostic {
+    pub(crate) fn observe(self, run: crate::RunId, before: &ProviderInput, after: &ProviderInput) {
+        if before.request.tools == after.request.tools {
+            return;
+        }
+        let valid = |id: Option<String>| {
+            id.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        let digest = |tools: &[providers::ToolSpec]| {
+            storage::recovery::restart::restart_digest(&tools).unwrap_or_else(|_| "unknown".into())
+        };
+        tracing::info!(
+            %run,
+            old_build = %valid(self.old_build),
+            current_build = %valid(self.current_build),
+            old_tools_fingerprint = %digest(&before.request.tools),
+            current_tools_fingerprint = %digest(&after.request.tools),
+            "archived conversation's effective tools changed on resumed provider input"
+        );
+    }
 }

@@ -4,6 +4,10 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct SidebarArchiveReader(SidebarStore);
 
+pub struct SidebarArchiveLease {
+    _lock: workspace_state::SidebarLock,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarThreadArchive {
     Missing,
@@ -22,6 +26,23 @@ impl SidebarThreadArchive {
     pub fn is_archived(&self) -> bool {
         matches!(self, Self::Resolved { archived: true, .. })
     }
+
+    /// Require the settled relational projection to describe the authority
+    /// read from the sidebar's resolved family, not just an archived bit.
+    pub fn matches_waiting_thread(
+        &self,
+        thread: &storage::recovery::restart::ArchivedWaitingThread,
+        currently_archived: bool,
+    ) -> bool {
+        matches!(self, Self::Resolved {
+            family, membership_epoch: 0, archived, archive_revision,
+            project_id, project_root: Some(project_root),
+        } if archived == &currently_archived
+            && thread.lineage.last() == Some(family)
+            && &thread.archive_revision == archive_revision
+            && &thread.project_id == project_id
+            && &thread.project_root == project_root)
+    }
 }
 
 impl WorkspaceArea {
@@ -33,6 +54,13 @@ impl WorkspaceArea {
 }
 
 impl SidebarArchiveReader {
+    /// Serialize a disposition of retained Waiting with archive/unarchive.
+    /// Call outside CommandHost and never across an await.
+    pub fn lock_waiting(&self) -> Result<SidebarArchiveLease, String> {
+        let lock = self.0.lock().map_err(|e| e.to_string())?;
+        Ok(SidebarArchiveLease { _lock: lock })
+    }
+
     /// A missing thread produces no entry, distinct from a thread with an
     /// unresolved family. The same normalization as `Service::read` is applied
     /// to a private copy, without its lock, repair save, or projection.

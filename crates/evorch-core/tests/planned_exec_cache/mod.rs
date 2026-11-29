@@ -137,6 +137,53 @@ fn send(submission: &str) -> Command {
         fork_seed: None,
     }))
 }
+
+async fn unarchive(client: &WorkbenchClient) {
+    use workbench_protocol::{
+        namespaces::{
+            WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
+            workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceResult},
+        },
+        queries::{PageRequest, Query, QueryReply},
+    };
+    let QueryReply::Workspace(WorkspaceReply::Families(families)) = client
+        .query(Query::Workspace(WorkspaceQuery::ListFamilies(
+            PageRequest::default(),
+        )))
+        .await
+        .unwrap()
+    else {
+        panic!("expected workspace families");
+    };
+    let thread = ThreadId::new("cache-thread").unwrap();
+    let family = families
+        .items
+        .into_iter()
+        .find(|f| f.key == thread)
+        .unwrap();
+    assert!(family.archived);
+    let reply = client
+        .command(Command::Workspace(WorkspaceCommand::SetFamilyArchived(
+            SetFamilyArchived {
+                thread,
+                archived: false,
+                expected_family: FamilyIdentity {
+                    key: family.key,
+                    membership_epoch: family.membership_epoch,
+                },
+                expected_revision: family.archive_revision,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            reply.result.as_deref(),
+            Some(CommandResult::Workspace(WorkspaceResult::Applied(_)))
+        ),
+        "{reply:?}"
+    );
+}
 async fn waiting(
     client: &WorkbenchClient,
     subscription: &mut workbench_client::Subscription,
@@ -193,7 +240,7 @@ async fn waiting(
         subscription.end()
     );
 }
-pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool) {
+pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archived: bool) {
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
@@ -235,6 +282,7 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool) {
                 "EVORCH_EXEC_CACHE_MCP",
                 u8::from(disconnected_mcp).to_string(),
             )
+            .env("EVORCH_EXEC_CACHE_ARCHIVED", u8::from(archived).to_string())
             .env("XDG_RUNTIME_DIR", sockets.path())
             .env("XDG_STATE_HOME", sockets.path().join("state"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
@@ -298,6 +346,17 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool) {
         .await
         .unwrap();
     let run = before["run"].as_str().unwrap();
+    if archived {
+        unarchive(&client).await;
+        assert_eq!(
+            mock.recorded_requests()
+                .iter()
+                .filter(|r| r.path == "/v1/chat/completions")
+                .count(),
+            2,
+            "idle archived root cannot use the new catalog before a new input"
+        );
+    }
     for submission in ["boundary", "reuse"] {
         let reply = client.command(send(submission)).await.unwrap();
         assert_eq!(
@@ -334,26 +393,40 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool) {
     assert_eq!(tx.metadata.successor_build, successor);
     db.validate_restart_capture_digest("exec-cache").unwrap();
     let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
-    let (evidence, consumed) = db
+    let evidence = db
         .restart_tools_evidence("exec-cache", run, &member.incarnation)
-        .unwrap()
-        .expect("production must record the comparison");
-    assert_eq!(evidence.boundary, changed_catalog);
-    assert_eq!(
-        consumed, changed_catalog,
-        "exactly one tools-only capability"
-    );
-    assert_eq!(evidence.old_build, predecessor);
-    assert_eq!(evidence.new_build, successor);
-    assert_eq!(evidence.old.stable_context, evidence.new.stable_context);
-    assert_eq!(
-        evidence.old_effective_fingerprint != evidence.new_effective_fingerprint,
-        changed_catalog
-    );
-    assert_eq!(
-        evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
-        changed_catalog
-    );
+        .unwrap();
+    if archived {
+        use storage::recovery::restart::RestartDisposition;
+        assert!(
+            evidence.is_none(),
+            "no activation capability for archived root"
+        );
+        assert_eq!(
+            tx.components[0].disposition,
+            RestartDisposition::ArchivedWaiting
+        );
+        assert!(tx.components[0].claim_id.is_none());
+        assert!(!db.has_pending_adopted_restart().unwrap());
+    } else {
+        let (evidence, consumed) = evidence.expect("production must record the comparison");
+        assert_eq!(evidence.boundary, changed_catalog);
+        assert_eq!(
+            consumed, changed_catalog,
+            "exactly one tools-only capability"
+        );
+        assert_eq!(evidence.old_build, predecessor);
+        assert_eq!(evidence.new_build, successor);
+        assert_eq!(evidence.old.stable_context, evidence.new.stable_context);
+        assert_eq!(
+            evidence.old_effective_fingerprint != evidence.new_effective_fingerprint,
+            changed_catalog
+        );
+        assert_eq!(
+            evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
+            changed_catalog
+        );
+    }
     let requests = mock
         .recorded_requests()
         .into_iter()

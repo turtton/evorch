@@ -8,6 +8,7 @@ use std::{
     },
     time::Duration,
 };
+use workbench_host::areas::workspace::SidebarArchiveLease;
 use workbench_host::bootstrap::{
     core_startup::{
         CoreStartupDiagnostics, CoreStartupFuture, CoreStartupHook, CoreStartupInputs,
@@ -132,6 +133,11 @@ fn start_recovery<'a>(
                 if !inputs.runtime.has_planned_restart_handoff() {
                     return Err("planned bootstrap requires inherited proof".into());
                 }
+                inputs
+                    .host
+                    .lock()
+                    .unwrap()
+                    .connect_retained_archive_delivery(Arc::downgrade(&inputs.host));
             }
         }
         let config = config::Config::load_strict(&config::LoadOptions {
@@ -375,6 +381,18 @@ pub(crate) fn attempt_observed(
     // Unknown returns None: its original supervisor keeps ownership instead.
     let mut failed_activation_reservation = None;
     let mut observation_confirmed = true;
+    let (retained, _archive_lease) = match reservation
+        .as_ref()
+        .filter(|_| runtime.has_planned_restart_handoff())
+        .map(|reservation| {
+            disposition_archived_waiting(runtime, host, &component.manifest_id, reservation)
+        })
+        .transpose()
+    {
+        Ok(Some((retained, lease))) => (Ok(retained), lease),
+        Ok(None) => (Ok(false), None),
+        Err(error) => (Err(error), None),
+    };
     let (state, reason) = match component.disposition {
         Disposition::Released => (RecoveryState::Released, Some(StartupBlocked::Released)),
         Disposition::AlreadyActivated => (
@@ -386,6 +404,20 @@ pub(crate) fn attempt_observed(
             RecoveryState::Quarantined,
             Some(StartupBlocked::NeedsAttention),
         ),
+        Disposition::Prepared | Disposition::AwaitingAuthority if matches!(retained, Ok(true)) => {
+            (RecoveryState::Skipped, None)
+        }
+        Disposition::Prepared | Disposition::AwaitingAuthority if retained.is_err() => {
+            let error = retained.unwrap_err();
+            tracing::warn!(%error, manifest_id = %component.manifest_id, "archive waiting retention was not confirmed");
+            // In particular, don't decline/release a failed or unknown CAS:
+            // the original manifest and snapshots may still be authoritative.
+            observation_confirmed = false;
+            (
+                RecoveryState::Quarantined,
+                Some(StartupBlocked::NeedsAttention),
+            )
+        }
         Disposition::Prepared | Disposition::AwaitingAuthority => {
             match coordinator
                 .prepare(&component.manifest_id)
@@ -481,6 +513,54 @@ pub(crate) fn attempt_observed(
         manual_continue: state == RecoveryState::Released
             || reason == Some(StartupBlocked::AlreadyActivated),
     })
+}
+
+fn disposition_archived_waiting(
+    runtime: &runtime::AgentRuntime,
+    host: &std::sync::Mutex<workbench_host::CommandHost>,
+    manifest: &str,
+    reservation: &runtime::AutomaticActivationReservation,
+) -> Result<(bool, Option<SidebarArchiveLease>), String> {
+    let Some(captured) = runtime
+        .planned_archive_candidate(manifest)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok((false, None));
+    };
+    let archive = host
+        .lock()
+        .map_err(|_| "host archive authority unavailable")?
+        .sidebar_archive_reader()
+        .ok_or("host archive authority unavailable")?;
+    let lease = archive.lock_waiting()?;
+    let db = runtime
+        .open_storage_reader()
+        .ok_or("archive storage unavailable")?
+        .map_err(|e| e.to_string())?;
+    let archives = archive.observe(&db)?;
+    let (current, archived) = db
+        .waiting_thread_identity(&captured.thread_id, &captured.root_run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("archive Waiting thread disappeared")?;
+    if !captured.same_authority_scope(&current)
+        || current.archive_revision < captured.archive_revision
+        || archives
+            .get(&current.thread_id)
+            .is_none_or(|observed| !observed.matches_waiting_thread(&current, archived))
+    {
+        return Err("archive Waiting authority changed".into());
+    }
+    drop(db);
+    // Keep the file lock through ordinary activation if the successor's
+    // current authority is unarchived, as well as through passive publication.
+    let retained = if archived {
+        runtime
+            .retain_planned_archived_waiting(manifest, reservation, current)
+            .map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+    Ok((retained, Some(lease)))
 }
 
 #[cfg(test)]

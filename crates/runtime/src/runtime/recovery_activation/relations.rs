@@ -37,6 +37,21 @@ fn merge_generation(
 }
 
 impl PreparedRelations {
+    /// Passive endpoints have no reader. Keep the actual queued deliveries
+    /// and their observation cells until a fresh registration consumes them.
+    pub(super) fn hold_for_archived_root(&mut self, root: RunId) {
+        for (state, _) in self.queues.get_mut(&root).into_iter().flatten() {
+            if *state == DurableDeliveryState::Mailbox {
+                *state = DurableDeliveryState::Held;
+            }
+        }
+        for delivery in &mut self.deliveries {
+            if delivery.recipient == root && delivery.state == DurableDeliveryState::Mailbox {
+                delivery.state = DurableDeliveryState::Held;
+            }
+        }
+    }
+
     pub(super) fn prepare(sources: &[RecoverySource]) -> Result<Self, RuntimeError> {
         let ids = sources
             .iter()
@@ -365,6 +380,14 @@ impl PreparedRelations {
         &self,
         source: &RecoverySource,
     ) -> Result<(RunId, RunEntry), RuntimeError> {
+        self.passive_endpoint(source, None)
+    }
+
+    pub(super) fn passive_endpoint(
+        &self,
+        source: &RecoverySource,
+        archive: Option<storage::recovery::restart::ArchivedWaitingReceipt>,
+    ) -> Result<(RunId, RunEntry), RuntimeError> {
         let record = source
             .bundle
             .as_ref()
@@ -374,6 +397,7 @@ impl PreparedRelations {
             "Done" => AgentRunPhase::Done,
             "Error" => AgentRunPhase::Error,
             "Stopped" => AgentRunPhase::Stopped,
+            "Checkpoint" if archive.is_some() => AgentRunPhase::Waiting,
             _ => return Err(error("nonterminal observation-only member")),
         };
         let role = Role::from_name(&source.record.role).map_err(error)?;
@@ -383,7 +407,23 @@ impl PreparedRelations {
         let (_, message_count_rx) = watch::channel(0);
         let (inbox_tx, _) = mpsc::channel(INBOX_CAPACITY);
         let (compact_tx, _) = watch::channel(0);
-        let (model_preference_tx, _) = watch::channel(None);
+        let config = if source.record.recipe.policy.core_owned()
+            && matches!(
+                source.record.recipe.policy,
+                crate::quiesce::ResumePolicy::CoreOwnedArchivedWaiting { .. },
+            ) {
+            RunConfig {
+                conversation: source.record.parent.is_none(),
+                project_root: descriptor.project_root.clone(),
+                model_preference: descriptor.model_preference.clone(),
+                interactive: descriptor.interactive,
+                keep_alive: descriptor.keep_alive,
+                ..RunConfig::default()
+            }
+        } else {
+            RunConfig::default()
+        };
+        let (model_preference_tx, _) = watch::channel(config.model_preference.clone());
         let messages: Vec<providers::Message> =
             serde_json::from_str(&record.messages_json).map_err(error)?;
         let result = messages
@@ -412,7 +452,7 @@ impl PreparedRelations {
                 .as_ref()
                 .map(|p| p.request.model.clone())
                 .unwrap_or_default(),
-            config: RunConfig::default(),
+            config,
             parent: source.record.parent,
             escalated_from: None,
             completion_relayed: true,
@@ -423,12 +463,20 @@ impl PreparedRelations {
             inbox_tx,
             user_inbox: Arc::new(UserInbox::default()),
             pending_reference: Arc::new(Mutex::new(None)),
-            execution: ExecutionControl::new(false),
+            execution: if archive.is_some() {
+                ExecutionControl::with_incarnation(
+                    false,
+                    source.intent.incarnation.parse().map_err(error)?,
+                )
+            } else {
+                ExecutionControl::new(false)
+            },
             compact_tx,
             model_preference_tx,
             result_rx,
             compaction_busy: Arc::new(AtomicBool::new(false)),
             mailbox: Arc::new(RunMailbox::new()),
+            archived_waiting: archive,
             _join: None,
         };
         self.connect(source.record.run_id, &mut entry)?;

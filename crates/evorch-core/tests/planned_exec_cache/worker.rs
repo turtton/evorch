@@ -223,12 +223,56 @@ async fn prepare_standard(
             ..Default::default()
         })
         .unwrap();
+    let archived = std::env::var("EVORCH_EXEC_CACHE_ARCHIVED").unwrap() == "1";
+    let policy = if archived {
+        // Give the real successor both sources of archive authority: the
+        // workspace family and its writer-ACKed current root projection.
+        let thread = workspace_state::ThreadId::new("cache-thread");
+        let sidebar = workspace_state::SidebarStore::new(config_dir.join("sidebar.json"));
+        let lock = sidebar.lock().unwrap();
+        let mut document = sidebar.read_unlocked().unwrap();
+        document
+            .sidebar
+            .threads
+            .push(workspace_state::ThreadRecord::new(
+                thread.clone(),
+                workspace_state::ProjectId::new("p"),
+                "cache test",
+            ));
+        document
+            .sidebar
+            .set_family_archived(&thread, true, 1)
+            .unwrap();
+        let revision = document.sidebar.resolve_states()[&thread].archive_revision;
+        sidebar.write(&lock, &document).unwrap();
+        drop(lock);
+        host.composition
+            .storage_writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "cache-thread".into(),
+                project_id: Some("p".into()),
+                project_root: Some(root.to_string_lossy().into_owned()),
+                root_run_id: Some(run.to_string()),
+                archived: Some(true),
+                archive_revision: revision,
+                ..Default::default()
+            }])
+            .unwrap();
+        let thread = storage::Database::open(&host.composition.storage)
+            .unwrap()
+            .archived_waiting_thread("cache-thread", &run.to_string())
+            .unwrap()
+            .unwrap();
+        runtime::quiesce::ResumePolicy::CoreOwnedArchivedWaiting { thread }
+    } else {
+        runtime::quiesce::ResumePolicy::CoreOwned
+    };
     let id = core
         .request_planned(BTreeMap::from([(
             run,
             runtime::quiesce::RecoveryRecipe {
                 settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy: runtime::quiesce::ResumePolicy::CoreOwned,
+                policy,
                 goal_id: None,
                 team: None,
                 lane: None,

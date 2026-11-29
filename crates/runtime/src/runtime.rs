@@ -417,6 +417,7 @@ pub(crate) struct RunEntry {
     /// 実行中の圧縮を loop 側と共有するフラグ (compact() の in-flight 拒否判定用)。
     compaction_busy: Arc<AtomicBool>,
     pub(crate) mailbox: Arc<RunMailbox>,
+    archived_waiting: Option<storage::recovery::restart::ArchivedWaitingReceipt>,
     _join: Option<JoinHandle<()>>,
 }
 
@@ -2233,6 +2234,7 @@ impl AgentRuntime {
             result_rx,
             compaction_busy: Arc::clone(&compaction_busy),
             mailbox: Arc::clone(&mailbox),
+            archived_waiting: None,
             _join: None,
         };
         Some(PreparedRunCandidate {
@@ -3509,6 +3511,7 @@ impl AgentRuntime {
             return Err(unknown_run(run_id));
         }
         let durable = targets.clone();
+        let mut archived = Vec::new();
         let mut operator_stops = self
             .shared
             .operator_stops
@@ -3543,6 +3546,13 @@ impl AgentRuntime {
                     admission.finish_queued(target);
                 }
             } else if let Some(entry) = runs.get(&target) {
+                if entry.archived_waiting.is_some() {
+                    if *entry.phase_rx.borrow() == AgentRunPhase::Waiting {
+                        archived.push((target, Arc::clone(&entry.execution)));
+                        operator_stops.insert(target);
+                    }
+                    continue;
+                }
                 if !entry.completion_relayed {
                     entry
                         .execution
@@ -3570,6 +3580,15 @@ impl AgentRuntime {
         // restore gates still pin the selected incarnation against a concurrent
         // explicit resume until both Stop writes have acknowledged.
         let mut failure = None;
+        for (run, execution) in archived {
+            if let Err(error) = self.retire_archived_waiting(
+                run,
+                &execution,
+                crate::quiesce::StopReason::OperatorStopped,
+            ) {
+                failure.get_or_insert(error);
+            }
+        }
         for target in durable {
             if let Err(error) = self
                 .persist_lane_start_cancellation(target, storage::lanes::LANE_START_OPERATOR_STOP)
@@ -3637,20 +3656,37 @@ impl AgentRuntime {
     fn cancel_subtree_with_dispatch(&self, run_id: RunId) -> Result<(), RuntimeError> {
         let mut targets = self.run_subtree_ids(run_id).into_iter().collect::<Vec<_>>();
         targets.sort_unstable();
-        // Ordinary cancellation must still interrupt a Continue which holds its
-        // Stop gate. Only paused identities need this additional release fence.
-        let paused_targets = {
+        // Ordinary cancellation can interrupt a Continue. Only paused or
+        // retained identities need to pin the owner being retired.
+        let (paused_targets, archived_targets) = {
             let indexes = self
                 .shared
                 .spawn_intents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            targets
-                .into_iter()
-                .filter(|id| indexes.get(id).is_some_and(|i| i.paused_recovery.is_some()))
-                .collect::<HashSet<_>>()
+            let runs = lock_runs(&self.shared.runs);
+            (
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| indexes.get(id).is_some_and(|i| i.paused_recovery.is_some()))
+                    .collect::<HashSet<_>>(),
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        runs.get(id).is_some_and(|entry| {
+                            entry.archived_waiting.is_some()
+                                && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                        })
+                    })
+                    .collect::<HashSet<_>>(),
+            )
         };
-        let mut paused_ids = paused_targets.iter().copied().collect::<Vec<_>>();
+        let mut paused_ids = paused_targets
+            .union(&archived_targets)
+            .copied()
+            .collect::<Vec<_>>();
         paused_ids.sort_unstable();
         let gates = paused_ids
             .iter()
@@ -3681,10 +3717,15 @@ impl AgentRuntime {
         }
         let mut cancellations = Vec::new();
         let mut paused_stops = Vec::new();
+        let mut archived = Vec::new();
         let subtree = Self::collect_subtree_ids(run_id, &intents, &runs);
         if subtree.iter().any(|id| {
             intents.get(id).is_some_and(|i| i.paused_recovery.is_some())
                 && !paused_targets.contains(id)
+                || runs.get(id).is_some_and(|entry| {
+                    entry.archived_waiting.is_some()
+                        && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                }) && !archived_targets.contains(id)
         }) {
             return Err(RuntimeError::Model {
                 reason: "recovery registration raced subtree cancellation; retry cancellation"
@@ -3700,6 +3741,13 @@ impl AgentRuntime {
                     .and_then(|i| i.paused_recovery.as_ref())
                 {
                     paused_stops.push((target, paused.old_incarnation.clone()));
+                } else if runs
+                    .get(&target)
+                    .is_some_and(|entry| entry.archived_waiting.is_some())
+                {
+                    if archived_targets.contains(&target) {
+                        archived.push((target, Arc::clone(&execution)));
+                    }
                 } else if let Some(admission) = admissions.get_mut(&target)
                     && Arc::ptr_eq(&admission.execution, &execution)
                 {
@@ -3734,6 +3782,13 @@ impl AgentRuntime {
         drop(admissions);
         drop(intents);
         let mut paused_error = None;
+        for (run, execution) in archived {
+            if let Err(error) =
+                self.retire_archived_waiting(run, &execution, crate::quiesce::StopReason::Cancelled)
+            {
+                paused_error.get_or_insert(error);
+            }
+        }
         for (target, old) in paused_stops {
             if let Err(error) =
                 self.fence_paused_stop(target, &old, crate::quiesce::StopReason::Cancelled)

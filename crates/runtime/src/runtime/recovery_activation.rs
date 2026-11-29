@@ -8,6 +8,7 @@ use storage::recovery::RecoveryClaimRequest;
 
 mod activate;
 mod adopt;
+mod archive;
 mod cleanup;
 pub use activate::CurrentRecoveryAuthority;
 pub use cleanup::{RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState};

@@ -24,6 +24,7 @@
 # the integration PR's own foundation can already assert); they are never merged into
 # an existing binary and no leaf renames them.
 # The public_restart_cache binary also registers the command-resolved product handoff.
+# It also covers the archived Waiting root through consecutive execs and a subsequent turn.
 # Q2 recovery_disposal is an independent registration-only runtime/core leaf target.
 # Existing quiesce recovery_cache_tests and startup_recovery stay the input-derived
 # wire-prefix proof until the leaf adds its own scenarios.

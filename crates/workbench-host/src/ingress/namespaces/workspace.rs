@@ -14,17 +14,39 @@ mod thread_search;
 pub use thread_search::ThreadSearchJob;
 
 impl CommandHost {
+    pub fn connect_retained_archive_delivery(
+        &mut self,
+        host: std::sync::Weak<std::sync::Mutex<Self>>,
+    ) {
+        self.areas.workspace.connect_retained_delivery(host);
+    }
+
     pub(in crate::ingress) fn workspace_command(
         &mut self,
         command: WorkspaceCommand,
         provenance: &Provenance,
-        _restart: crate::bootstrap::restart::HostCommandPermit,
+        restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
         let changes_projects = matches!(
             command,
             WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::RenameProject(_)
         );
+        let unarchive = match &command {
+            WorkspaceCommand::SetFamilyArchived(request) if !request.archived => {
+                Some(request.expected_family.clone())
+            }
+            _ => None,
+        };
         let reply = self.areas.workspace.command(command, provenance)?;
+        if let Some(family) = unarchive
+            && let Some(workbench_protocol::commands::CommandResult::Workspace(
+                workbench_protocol::namespaces::workspace::WorkspaceResult::Applied(applied),
+            )) = reply.result.as_deref()
+        {
+            self.areas
+                .workspace
+                .deliver_retained_waiting(family, applied.revision, restart);
+        }
         if changes_projects {
             // The sidebar is saved. The directory the commands resolve project
             // ids with, and the projection that lists them, follow it.
