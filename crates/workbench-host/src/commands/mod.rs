@@ -44,6 +44,12 @@ pub(crate) struct ReservedFork {
     pub role: Option<ComposerRole>,
 }
 
+impl ReservedFork {
+    fn role_differs(&self, role: ComposerRole) -> bool {
+        self.role.is_some_and(|saved| saved != role)
+    }
+}
+
 /// Per-thread state shared by the commands.
 ///
 /// The fields are public so the in-process adapter and its tests can seed and
@@ -333,10 +339,14 @@ impl CommandService {
         )
     }
 
+    fn stop_restart_requested(&self, thread: &str) -> bool {
+        self.bindings.stop_marked.contains(thread) || self.bindings.stopped_by_us.contains(thread)
+    }
+
     /// Whether a stop this host issued left a chat whose saved context is gone, so the
     /// next message may start it over instead of failing.
     pub fn can_restart_stopped(&self, thread: &str, error: &runtime::RuntimeError) -> bool {
-        (self.bindings.stop_marked.contains(thread) || self.bindings.stopped_by_us.contains(thread))
+        self.stop_restart_requested(thread)
             && matches!(
                 error,
                 runtime::RuntimeError::RunRestoreFailed {
@@ -525,7 +535,7 @@ impl CommandService {
             }
             HostCommand::StopRun { thread_id, run_id } => self.stop_run(thread_id, run_id),
             HostCommand::StopChat { thread_id } => self.stop_chat(thread_id),
-            HostCommand::SubmitGoal(submission) => self.submit_goal(submission),
+            HostCommand::SubmitGoal(submission) => self.submit_goal(submission, reserved_fork),
             HostCommand::SetGoalReview {
                 thread_id,
                 goal_id,

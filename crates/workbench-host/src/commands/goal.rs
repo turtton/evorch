@@ -4,10 +4,15 @@ use runtime::{AgentRuntime, RunConfig};
 
 use super::{
     ChatInput, CommandService, ComposerRole, GoalInput, HostEvent, ReferenceKind, RejectKind,
+    ReservedFork,
 };
 
 impl CommandService {
-    pub(super) fn submit_goal(&mut self, submission: GoalInput) -> Vec<HostEvent> {
+    pub(super) fn submit_goal(
+        &mut self,
+        submission: GoalInput,
+        reserved_fork: Option<ReservedFork>,
+    ) -> Vec<HostEvent> {
         let thread_id = submission.thread_id.clone();
         let objective = submission.goal.clone();
         let criteria = vec![objective.clone()];
@@ -54,7 +59,7 @@ impl CommandService {
             },
             false,
             initial,
-            None,
+            reserved_fork,
         );
         let accepted = events
             .iter()

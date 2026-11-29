@@ -75,16 +75,14 @@ impl CommandHost {
         }
         // Carry the fallback without applying it. The service tries delivery
         // and recovery before deciding whether to use it for a new root.
-        Ok(recorded.map(|(origin, role)| ReservedFork {
-            seed: runtime::ChatForkSeed {
-                source_run_id: origin.point.source_run_id.to_string(),
-                context_len: origin.point.context_len.get(),
-            },
-            role: role.map(|role| match role {
-                ThreadChatRole::Worker => HostRole::Worker,
-                ThreadChatRole::Orchestrator => HostRole::Orchestrator,
-            }),
-        }))
+        Ok(recorded.map(reserved))
+    }
+
+    pub(in crate::ingress) fn recorded_goal_fork(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<ReservedFork>, WorkbenchError> {
+        Ok(self.areas.workspace.recorded_fork(thread)?.map(reserved))
     }
 
     fn validate_fork_source(
@@ -208,5 +206,18 @@ fn sidebar_role(role: ComposerRole) -> ThreadChatRole {
     match role {
         ComposerRole::Worker => ThreadChatRole::Worker,
         ComposerRole::Orchestrator => ThreadChatRole::Orchestrator,
+    }
+}
+
+fn reserved((origin, role): (BranchOrigin, Option<ThreadChatRole>)) -> ReservedFork {
+    ReservedFork {
+        seed: runtime::ChatForkSeed {
+            source_run_id: origin.point.source_run_id.to_string(),
+            context_len: origin.point.context_len.get(),
+        },
+        role: role.map(|role| match role {
+            ThreadChatRole::Worker => HostRole::Worker,
+            ThreadChatRole::Orchestrator => HostRole::Orchestrator,
+        }),
     }
 }

@@ -13,6 +13,63 @@ use super::{
 mod tests;
 
 impl CommandService {
+    /// Reject a known first-send role mismatch before committing attachments
+    /// or saving the model choice. A bare binding is not a saved chat.
+    pub(crate) fn preflight_fork_role(
+        &self,
+        submission: &ChatInput,
+        fork: &ReservedFork,
+    ) -> Result<(), (RejectKind, String)> {
+        if !fork.role_differs(submission.composer_role) {
+            return Ok(());
+        }
+        let thread = &submission.thread_id;
+        if self.root_recovery_pending(thread) {
+            return Err((
+                RejectKind::Busy,
+                "restart_busy: restoring conversation; retry the same request".into(),
+            ));
+        }
+        let unavailable =
+            |error: &dyn std::fmt::Display| (RejectKind::Unavailable, error.to_string());
+        let existing = if let Some(run) = self.bindings.root_of(thread) {
+            use event_bus::AgentRunPhase::{Pending, Running, Waiting};
+            let live = self
+                .runtime
+                .inspect_agent(run)
+                .is_ok_and(|r| matches!(r.phase, Pending | Running | Waiting));
+            let may_restart = self.stop_restart_requested(thread);
+            if live && !may_restart {
+                true
+            } else {
+                let saved = self
+                    .runtime
+                    .with_storage_reader(|db| db.run_context_meta(&run.to_string()))
+                    .map_err(|error| unavailable(&error))?
+                    .flatten()
+                    .is_some();
+                // With Stop already requested, a live, unsaved root can still
+                // settle into the no-context restart path during preparation.
+                if live && !saved {
+                    return Err((
+                        RejectKind::Busy,
+                        "the previous branch run is stopping; retry after it settles".into(),
+                    ));
+                }
+                saved
+            }
+        } else {
+            self.runtime
+                .latest_chat_run(thread)
+                .map_err(|error| unavailable(&error))?
+                .is_some()
+        };
+        if !existing {
+            return Err((RejectKind::Invalid, FORK_ROLE_MISMATCH.into()));
+        }
+        Ok(())
+    }
+
     /// A user `/continue` renews the automatic-wake budget; a runtime-requested
     /// resume only delivers the reports/questions held for the root.
     pub(super) fn resume_chat(
@@ -426,15 +483,19 @@ impl CommandService {
         // Existing live and recoverable roots returned above. A stopped root
         // that never saved context may fall through here even with a binding.
         let seed = match (submission.fork_seed, reserved_fork) {
+            (_, Some(_)) if initial.initial_thread_goal.is_some() => {
+                return vec![HostEvent::chat_rejected(
+                    &thread_id,
+                    RejectKind::Invalid,
+                    "send a chat message before starting a goal in this branch",
+                )];
+            }
             (None, Some(fork)) => {
-                if fork
-                    .role
-                    .is_some_and(|role| role != submission.composer_role)
-                {
+                if fork.role_differs(submission.composer_role) {
                     return vec![HostEvent::chat_rejected(
                         &thread_id,
                         RejectKind::Invalid,
-                        "chat role differs from the reserved branch role",
+                        FORK_ROLE_MISMATCH,
                     )];
                 }
                 Some(fork.seed)
@@ -497,3 +558,5 @@ impl CommandService {
         }]
     }
 }
+
+const FORK_ROLE_MISMATCH: &str = "chat role differs from the reserved branch role";

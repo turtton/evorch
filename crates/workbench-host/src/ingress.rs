@@ -945,9 +945,18 @@ impl CommandHost {
                 }
             }
         }
-        if wire_chat.is_some()
+        if let Some(wire) = &wire_chat
             && let HostCommand::SendChat(chat) = &mut command
         {
+            if let Some(fork) = &wire.reserved_fork
+                && let Err((kind, message)) = self.service.preflight_fork_role(chat, fork)
+            {
+                return Executed::Events(vec![HostEvent::chat_rejected(
+                    &chat.thread_id,
+                    kind,
+                    message,
+                )]);
+            }
             let explicit = match &chat.model_preference {
                 runtime::ModelPreferenceUpdate::Explicit(p) => Some(p.as_ref()),
                 _ => None,
@@ -988,14 +997,28 @@ impl CommandHost {
         } else {
             None
         };
+        let reserved_fork = if let HostCommand::SubmitGoal(goal) = &command
+            && let Ok(thread) = workbench_protocol::ids::ThreadId::new(&goal.thread_id)
+        {
+            match self.recorded_goal_fork(&thread) {
+                Ok(fork) => fork,
+                Err(error) => {
+                    return Executed::Events(vec![HostEvent::chat_rejected(
+                        &goal.thread_id,
+                        RejectKind::Unavailable,
+                        error.message,
+                    )]);
+                }
+            }
+        } else {
+            wire_chat.and_then(|chat| chat.reserved_fork)
+        };
         if let Some(title) = &title {
             self.service.keep_model_at_acceptance(title.root.to_owned());
         }
-        let events = self.service.submit_authorized_tracked(
-            command,
-            restart,
-            wire_chat.and_then(|chat| chat.reserved_fork),
-        );
+        let events = self
+            .service
+            .submit_authorized_tracked(command, restart, reserved_fork);
         // The model kept when the root was created, not one read after the acceptance
         // was published.
         let accepted_model = self.service.take_model_at_acceptance();

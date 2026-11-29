@@ -157,6 +157,23 @@ fn send(core: &BootstrappedHost, input: SendChat) -> workbench_protocol::ids::Ru
     reply.run_id.unwrap()
 }
 
+async fn unopened_branch(world: &BranchWorld) -> BootstrappedHost {
+    let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
+    let mut turns = CompletedTurns::observe(&core);
+    world.answer("saved reply");
+    let source = send(&core, input("source", "seed", "source input"));
+    let row = turns.next(&mut core, "source", &source).await;
+    let point = ForkSeed {
+        source_run_id: row.run,
+        context_len: row.context_len.unwrap(),
+    };
+    assert_eq!(
+        command(&core, branch_into("p", "child", &point)).unwrap(),
+        CommandReply::accepted()
+    );
+    core
+}
+
 fn subscribe(core: &BootstrappedHost) -> workbench_host::subscriptions::Subscription {
     core.host
         .lock()
@@ -493,6 +510,143 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
         "Source conversation (fork)"
     );
     world.provider.assert_drained();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_first_fork_role_leaves_attachment_discardable() {
+    use workbench_protocol::commands::{CommandResult, ModelPreference};
+    use workbench_protocol::namespaces::ConversationResult;
+    let world = BranchWorld::new().await;
+    let mut core = unopened_branch(&world).await;
+    let (project, thread) = (
+        ProjectId::new("p").unwrap(),
+        ThreadId::new("child").unwrap(),
+    );
+    const IMAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1VsAAAAASUVORK5CYII=";
+    let result = command(
+        &core,
+        ConversationCommand::BeginAttachment {
+            project,
+            thread,
+            client_upload_id: "first-branch-draft".into(),
+            filename: "test.png".into(),
+            media_type_hint: "image/png".into(),
+            byte_length: 68,
+        },
+    )
+    .unwrap();
+    let Some(CommandResult::Conversation(ConversationResult::AttachmentBegun {
+        upload_id, ..
+    })) = result.result.as_deref()
+    else {
+        panic!("expected an upload id: {result:?}");
+    };
+    command(
+        &core,
+        ConversationCommand::AppendAttachment {
+            upload_id: upload_id.clone(),
+            offset: 0,
+            data_base64: IMAGE.into(),
+        },
+    )
+    .unwrap();
+    command(
+        &core,
+        ConversationCommand::FinishAttachment {
+            upload_id: upload_id.clone(),
+        },
+    )
+    .unwrap();
+
+    let draft = SendChat {
+        attachments: vec![upload_id.clone()],
+        ..input("child", "first-child", "a draft with an attachment")
+    };
+    let before = db_counts(&core);
+    let rejected = command(
+        &core,
+        ConversationCommand::SendChat(SendChat {
+            composer_role: ComposerRole::Orchestrator,
+            model_preference: Some(ModelPreference {
+                profile: "fixture".into(),
+                model: Some("mock-quick".into()),
+                reasoning_effort: None,
+            }),
+            ..draft.clone()
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::InvalidRequest);
+    assert!(
+        rejected.message.contains("reserved branch role"),
+        "{rejected:?}"
+    );
+    assert!(
+        SidebarStore::new(world.project.root().join("user/sidebar.json"))
+            .read_unlocked()
+            .unwrap()
+            .sidebar
+            .threads
+            .into_iter()
+            .find(|t| t.id == StateThread::new("child"))
+            .unwrap()
+            .model_preference
+            .is_none()
+    );
+
+    command(
+        &core,
+        ConversationCommand::DiscardAttachment {
+            attachment_id: upload_id.clone(),
+        },
+    )
+    .unwrap();
+    // Discard can return success for a sent attachment without deleting it.
+    // Sending this reference again must therefore fail at the reference lookup.
+    let discarded = command(&core, ConversationCommand::SendChat(draft)).unwrap_err();
+    assert_eq!(discarded.code, ErrorCode::NotFound);
+    assert!(discarded.message.contains("attachment"), "{discarded:?}");
+    assert_eq!(db_counts(&core), before);
+    assert!(history(&core, "child").is_empty());
+    assert_eq!(world.provider.requests().len(), 1);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_cannot_start_an_unseeded_root_on_an_unopened_branch() {
+    use workbench_protocol::{commands::SubmitGoal, namespaces::ExecutionCommand};
+    let world = BranchWorld::new().await;
+    let mut core = unopened_branch(&world).await;
+    let goal = SubmitGoal {
+        project: ProjectId::new("p").unwrap(),
+        thread: ThreadId::new("child").unwrap(),
+        objective: "not an initial chat message".into(),
+        references: vec![],
+        constraints: vec![],
+        delegation: None,
+    };
+    let before = db_counts(&core);
+    for request in [
+        Command::Execution(ExecutionCommand::SubmitGoal(goal.clone())),
+        Command::Conversation(ConversationCommand::CreateGoal(goal)),
+    ] {
+        let rejected = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(request, local_desktop())
+            .unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::InvalidRequest);
+        assert!(
+            rejected.message.contains("send a chat message"),
+            "{rejected:?}"
+        );
+    }
+    assert_eq!(db_counts(&core), before);
+    assert!(history(&core, "child").is_empty());
+    assert_eq!(world.provider.requests().len(), 1);
+
+    core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
