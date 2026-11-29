@@ -26,7 +26,6 @@
 # This table is a plan, not a contract; reassign it as the plan changes.
 
 evorch agents           normal  19b
-evorch catalog          normal  19b
 evorch config           normal  19b
 evorch eval             normal  17c
 evorch event-bus        normal  19b

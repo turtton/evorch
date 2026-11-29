@@ -256,11 +256,13 @@ pub fn launcher_with(
     config_dir: Option<PathBuf>,
     client: ClientConfig,
 ) -> Result<Launcher, CliError> {
-    let dir = config_dir.or_else(config::user_config_dir).ok_or_else(|| {
-        CliError::Failed(
-            "cannot resolve the user config directory; pass --user-config <dir>".into(),
-        )
-    })?;
+    let dir = config_dir
+        .or_else(super::config_dir::user_config_dir)
+        .ok_or_else(|| {
+            CliError::Failed(
+                "cannot resolve the user config directory; pass --user-config <dir>".into(),
+            )
+        })?;
     let identity = core_instance::ConfigIdentity::new(&dir)
         .map_err(|error| CliError::Unavailable(error.to_string()))?;
     let binary = CoreBinary::sibling().map_err(|error| CliError::Unavailable(error.to_string()))?;

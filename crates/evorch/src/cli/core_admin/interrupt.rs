@@ -10,7 +10,11 @@ use std::io::{BufRead, IsTerminal, Write};
 use workbench_protocol::handshake::LocalSurface;
 
 pub async fn run_process(parsed: Parsed) -> u8 {
-    let Some(dir) = parsed.user_config.clone().or_else(config::user_config_dir) else {
+    let Some(dir) = parsed
+        .user_config
+        .clone()
+        .or_else(crate::cli::config_dir::user_config_dir)
+    else {
         eprintln!("cannot resolve the user config directory; pass --user-config <dir>");
         return exit::FAILURE;
     };

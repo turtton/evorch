@@ -295,12 +295,15 @@ fn parse_report(mut argv: impl Iterator<Item = String>) -> Result<Command, Strin
 
 // ---- where the evaluations are --------------------------------------------
 
+/// The markdown report of an evaluation directory, as the core writes it.
+const REPORT_MARKDOWN_FILE: &str = "report.md";
+
 /// The evaluation root of a user configuration directory: where the core
 /// keeps the evaluations it runs.
 fn eval_root(user_config_dir: Option<&Path>) -> Result<PathBuf, String> {
     user_config_dir
         .map(Path::to_path_buf)
-        .or_else(config::user_config_dir)
+        .or_else(crate::cli::config_dir::user_config_dir)
         .map(|dir| dir.join("eval"))
         .ok_or_else(|| "cannot resolve user config directory; pass --user-config <dir>".to_owned())
 }
@@ -466,9 +469,7 @@ fn report_lines(root: &Path, view: &EvaluationJobView, lines: &mut Vec<String>) 
     lines.extend(view.reports.iter().map(|name| {
         format!(
             "Report in {}",
-            root.join(name)
-                .join(eval::output::REPORT_MARKDOWN_FILE)
-                .display()
+            root.join(name).join(REPORT_MARKDOWN_FILE).display()
         )
     }));
     if let Some(table) = &view.cross_thread {
