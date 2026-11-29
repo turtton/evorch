@@ -251,8 +251,16 @@ pub struct ToolSpec {
     pub name: String,
     /// ツールの説明。
     pub description: String,
+    /// Responses' apply_patch converter needs presence separately from text:
+    /// an explicit override may equal the canonical JSON description.
+    #[serde(default, skip_serializing_if = "description_not_overridden")]
+    pub description_overridden: bool,
     /// 入力の JSON Schema。
     pub input_schema: serde_json::Value,
+}
+
+fn description_not_overridden(value: &bool) -> bool {
+    !value
 }
 
 /// トークン使用量。
@@ -639,6 +647,7 @@ mod tests {
                 }],
             }],
             tools: vec![ToolSpec {
+                description_overridden: false,
                 name: "get_weather".to_string(),
                 description: "天気を取得する".to_string(),
                 input_schema: json!({ "type": "object" }),

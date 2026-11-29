@@ -67,6 +67,7 @@ mod tests {
         let tools = ["shell", "write", "read", "apply_patch", "edit"]
             .into_iter()
             .map(|name| ToolSpec {
+                description_overridden: false,
                 name: name.into(),
                 description: format!("schema of {name}"),
                 input_schema: serde_json::json!({"const": name}),

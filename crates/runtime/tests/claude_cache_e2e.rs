@@ -386,11 +386,13 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
     };
     let tools = vec![
         ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read a bounded UTF-8 file range".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"]}),
         },
         ToolSpec {
+            description_overridden: false,
             name: "inspect_run".into(),
             description: "Inspect a run".into(),
             input_schema: json!({"type":"object","properties":{"run_id":{"type":"string"},"path":{"type":"string"}},"required":["run_id"]}),
@@ -675,11 +677,13 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
     ];
     let tools = vec![
         ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read a bounded UTF-8 file range".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         },
         ToolSpec {
+            description_overridden: false,
             name: "inspect_run".into(),
             description: "Inspect a run".into(),
             input_schema: json!({"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}),
@@ -807,11 +811,13 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
 fn refresh_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read a bounded UTF-8 file range".into(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         },
         ToolSpec {
+            description_overridden: false,
             name: "inspect_run".into(),
             description: "Inspect a run".into(),
             input_schema: json!({"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}),

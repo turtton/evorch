@@ -50,7 +50,7 @@ pub trait ArtifactPage: Send + Sync {
 pub(crate) fn spec(name: &str) -> ToolSpec {
     let reference =
         json!({"type": "string", "description": "A ref such as e12 from the latest outline."});
-    ToolSpec {
+    ToolSpec { description_overridden: false,
         name: name.into(),
         description: "Check an HTML artifact of this conversation as a user would, in an offline browser page. open loads an HTML artifact_id from render_artifact and returns an accessibility outline whose elements carry [ref=eN]. click, hover, select_option, type, press_key and scroll act on refs from the latest outline and return the updated outline (hover opens menus and tooltips; select_option chooses <select> options by value or visible label); snapshot re-reads it; screenshot returns an image of the 1024x768 viewport; close discards the page. The page has no network access and cannot navigate away from the artifact, so anything not inlined fails to load and is listed as blocked. Nobody sees its dialogs: alert is closed, confirm and prompt are dismissed (false and null), and each is listed. Each run has one page; open replaces it.".into(),
         input_schema: json!({

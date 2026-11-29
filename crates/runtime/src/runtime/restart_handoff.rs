@@ -630,7 +630,7 @@ impl AgentRuntime {
         permissions_fingerprint: &str,
     ) -> Result<RestartToolsEvidence, RuntimeError> {
         let tx = self.read_adopted_restart(false)?;
-        self.captured_provider_input(&tx, run, incarnation)?;
+        let old_input = self.captured_provider_input(&tx, run, incarnation)?;
         let store = self
             .shared
             .run_store
@@ -642,13 +642,15 @@ impl AgentRuntime {
             })
             .map_err(error)?
             .ok_or_else(|| error("no predecessor tool snapshot"))?;
-        RestartToolsEvidence::compare(
+        let old_wire = predecessor_wire_snapshot(old.clone(), &old_input)?;
+        RestartToolsEvidence::compare_with_old_wire(
             run.to_string(),
             incarnation.into(),
             tx.metadata.old_build,
             tx.metadata.successor_build,
             old,
-            tool_snapshot(new, new_catalog, permissions_fingerprint)?,
+            old_wire,
+            wire_tool_snapshot(new, new_catalog, permissions_fingerprint)?,
         )
         .map_err(error)
     }
@@ -709,11 +711,10 @@ impl AgentRuntime {
         let old = self.captured_provider_input(&tx, run, &evidence.incarnation)?;
         let mut expected = old.clone();
         expected.request.tools = new.request.tools.clone();
+        let old_wire = predecessor_wire_snapshot(evidence.old.clone(), &old)?;
         if expected != new
-            || serde_json::to_value(&old.request.tools).map_err(error)?
-                != serde_json::Value::Array(evidence.old.effective.clone())
-            || serde_json::to_value(&new.request.tools).map_err(error)?
-                != serde_json::Value::Array(evidence.new.effective.clone())
+            || old_wire != evidence.old_wire
+            || snapshot_tool_values(new.protocol, &new.request.tools)? != evidence.new.effective
         {
             return Err(error("tool boundary changes more than tools"));
         }
@@ -775,20 +776,146 @@ pub(super) fn tool_snapshot(
     let mut stable = input.clone();
     stable.request.tools.clear();
     Ok(ToolSnapshot {
-        effective: input
-            .request
-            .tools
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()
-            .map_err(error)?,
-        builtins: catalog
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()
-            .map_err(error)?,
+        effective: raw_tool_values(&input.request.tools)?,
+        builtins: raw_tool_values(catalog)?,
         stable_context: restart_digest(&(stable, permissions)).map_err(error)?,
     })
+}
+
+fn wire_tool_snapshot(
+    input: &crate::quiesce::ProviderInput,
+    catalog: &[providers::ToolSpec],
+    permissions: &str,
+) -> Result<ToolSnapshot, RuntimeError> {
+    let mut snapshot = tool_snapshot(input, catalog, permissions)?;
+    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
+    snapshot.builtins = snapshot_builtin_values(
+        input.protocol,
+        &input.request.tools,
+        snapshot_tool_values(input.protocol, catalog)?,
+    )?;
+    Ok(snapshot)
+}
+
+fn predecessor_wire_snapshot(
+    mut snapshot: ToolSnapshot,
+    input: &crate::quiesce::ProviderInput,
+) -> Result<ToolSnapshot, RuntimeError> {
+    if raw_tool_values(&input.request.tools)? != snapshot.effective {
+        return Err(error("predecessor tool snapshot mismatch"));
+    }
+    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
+    snapshot.builtins = normalize_snapshot_tool_values(input.protocol, snapshot.builtins)?;
+    snapshot.builtins =
+        snapshot_builtin_values(input.protocol, &input.request.tools, snapshot.builtins)?;
+    Ok(snapshot)
+}
+
+fn raw_tool_values(tools: &[providers::ToolSpec]) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    tools
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(error)
+}
+
+fn snapshot_tool_values(
+    protocol: model::ApiProtocol,
+    tools: &[providers::ToolSpec],
+) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    tools
+        .iter()
+        .map(|tool| {
+            if matches!(
+                protocol,
+                model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
+            ) && let Some(definition) =
+                providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
+            {
+                return Ok(definition);
+            }
+            let mut value = serde_json::to_value(tool).map_err(error)?;
+            value
+                .as_object_mut()
+                .expect("ToolSpec serializes as an object")
+                .remove("description_overridden");
+            Ok(value)
+        })
+        .collect()
+}
+
+fn normalize_snapshot_tool_values(
+    protocol: model::ApiProtocol,
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    values
+        .into_iter()
+        .map(|value| {
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("description_overridden");
+            }
+            if !matches!(
+                protocol,
+                model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
+            ) {
+                return Ok(value);
+            }
+            // Before override provenance was stored, Responses always
+            // substituted FREEFORM_DESCRIPTION for the canonical apply_patch
+            // schema, even if the saved ToolSpec carried an override string.
+            if value.get("input_schema").is_some() {
+                let mut tool: providers::ToolSpec = serde_json::from_value(value).map_err(error)?;
+                tool.description_overridden = false;
+                if let Some(definition) =
+                    providers::wire::responses::apply_patch_wire_definition(&tool).map_err(error)?
+                {
+                    return Ok(definition);
+                }
+                let mut value = serde_json::to_value(tool).map_err(error)?;
+                value
+                    .as_object_mut()
+                    .expect("ToolSpec serializes as an object")
+                    .remove("description_overridden");
+                Ok(value)
+            } else {
+                Ok(value)
+            }
+        })
+        .collect()
+}
+
+fn snapshot_builtin_values(
+    protocol: model::ApiProtocol,
+    effective: &[providers::ToolSpec],
+    mut builtins: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    if !matches!(
+        protocol,
+        model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
+    ) {
+        return Ok(builtins);
+    }
+
+    for builtin in &mut builtins {
+        if builtin.get("name").and_then(serde_json::Value::as_str)
+            != Some(apply_patch::tool_contract::NAME)
+        {
+            continue;
+        }
+        let Some(tool) = effective
+            .iter()
+            .find(|tool| tool.name == apply_patch::tool_contract::NAME)
+        else {
+            continue;
+        };
+        if let Some(definition) =
+            providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
+        {
+            *builtin = definition;
+        }
+    }
+    Ok(builtins)
 }
 
 // Role/build-derived tool grants are compared as ordered catalog evidence. The

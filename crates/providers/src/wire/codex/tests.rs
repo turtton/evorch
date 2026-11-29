@@ -9,6 +9,7 @@ fn cache_tools_are_byte_stable_when_registration_order_changes() {
     let mut input = request();
     input.tools = ["zeta", "alpha"]
         .map(|name| ToolSpec {
+            description_overridden: false,
             name: name.into(),
             description: name.into(),
             input_schema: json!({"type":"object"}),
@@ -52,6 +53,7 @@ fn request() -> ChatRequest {
             },
         ],
         tools: vec![ToolSpec {
+            description_overridden: false,
             name: "read_file".to_string(),
             description: "Read a workspace file".to_string(),
             input_schema: json!({

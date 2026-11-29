@@ -124,7 +124,7 @@ provider の request を送る前に、次の比較は拒否される（runner �
 - candidate が何も変えない（両群が同じになる）
 - 固定 builtin でない tool の説明（`run_js` の生成説明、team、MCP、host tool、未知の名前）
 - ある role のモデル設定と、tool の説明を同時に変える
-- どの role にも届かない説明、そのモデルの wire に届かない説明（`apply_patch` を含む）
+- どの role にも届かない説明、そのモデルの wire に届かない説明（編集 interface の不一致など）
 
 この検査のために、runner は preflight として各 route の利用可否を確認する。モデル一覧の問い合わせは行うが、replay は始めない。
 
@@ -141,9 +141,9 @@ read = "fast の経路にだけ使う説明文"
 
 - 最初のキーは `[providers.<profile>]` の profile 名、2 番目は routing 上の正確な model ID（`+fast` は別のキー）。`tools` の下には置かない。
 - profile が未登録、または ID が profile のモデルでなければ、設定の読み込みで拒否される。
-- 対象は、build が所有する固定の builtin tool（`read`、`edit`、`write`、`grep`、`shell`、`git_diff`、`web_fetch`、`web_search`、`delegate`、runtime の meta 操作など）の、トップレベルの説明文だけである。引数 schema 内の説明、tool 名、順序、権限、公開範囲は変わらない。
+- 対象は、build が所有する固定の builtin tool（`read`、`edit`、`write`、`apply_patch`、`grep`、`shell`、`git_diff`、`web_fetch`、`web_search`、`delegate`、runtime の meta 操作など）の、トップレベルの説明文だけである。`apply_patch` はモデルがその edit interface を選んだ場合に限る。引数 schema 内の説明、tool 名、順序、権限、公開範囲は変わらない。
 - 1 説明は非空で 8 KiB 以下（UTF-8）、1 モデルあたり 64 tool 以下。秘密情報は拒否される。
-- `run_js` の生成説明、team tool、MCP tool、外部 host tool は指定できない。`apply_patch` の説明は、評価では確認できないため拒否される。
+- `run_js` の生成説明、team tool、MCP tool、外部 host tool は指定できない。`apply_patch` の説明は、モデルの edit interface が送る場合に限り指定でき、preflight で到達性を確認する。
 - `shell` と `edit` の hint、`delegate` の family の追記などは、説明の差し替えの後に付く。override では消せない。
 
 ### run 開始時に固定される
@@ -316,7 +316,6 @@ pending の間は、成功にも退行にも数えない。
 既知の制限（詳細は ADR 0036 の追補）:
 
 - tool calling に対応しないモデルは、送信時に tools が空になる。確認はしない。
-- `apply_patch` の説明は、確認できないため数えず、評価では拒否する。
 - 3 は role 単位の保守的な照合である。同じ role の run のモデルが一意に決まらなければ、実際に使われていても保留になる。
 
 ### 採用の基準
@@ -336,7 +335,7 @@ pending の間は、成功にも退行にも数えない。
 
 ## 注意
 
-- 既知の別件: B は Responses 系モデルへの `apply_patch` override を受理するが wire には届かない。preview には override 後の文が出る。
+- Responses 系の freeform `apply_patch` にも model 別の説明を送信できる。説明変更は他の tool と同様に preflight で到達性を確認する。
 - `evorch eval` の usage 文には、「説明を変える candidate はまだ受理されない」という古い記述が残っている。#856 以降は、説明だけの candidate を受理する。
 - `eval run` と `eval report` は core の job として動く。core が無ければ起動される。
 - 実 provider での再発率と費用は、この文書の時点では実測していない。

@@ -110,6 +110,7 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
         }],
     }];
     let tools = vec![ToolSpec {
+        description_overridden: false,
         name: "read".into(),
         description: "frozen tool".into(),
         input_schema: json!({"type":"object"}),

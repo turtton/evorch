@@ -5,6 +5,7 @@ async fn fast_model_routes_base_id_and_preserves_tools() {
     // Given: builtinで能力が既知のbaseと、それを使うfastプロファイル。
     let (model, requests) = routed_model(Ok(response()), "gpt-4o+fast", None);
     let tools = vec![ToolSpec {
+        description_overridden: false,
         name: "read_file".into(),
         description: "Read".into(),
         input_schema: serde_json::json!({"type": "object"}),

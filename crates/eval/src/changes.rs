@@ -57,15 +57,15 @@ same; with a role_profile active, change role_profiles.<name>";
 ///   could not be told apart
 /// - a changed description reaches no role: no role uses that model or can
 ///   see that tool
-/// - a changed description is never sent to that model: its edit interface or
-///   wire does not carry it (see [`description_delivered`])
+/// - a description-only comparison cannot attribute outcomes if the model's
+///   edit interface omits that tool (see [`description_delivered`])
 pub fn derive(
     baseline: &Config,
     candidate: &Config,
     catalog: &BuiltinCatalog,
 ) -> Result<Changes, String> {
     let swapped = roles::swapped_roles(baseline, candidate);
-    let descriptions = description_changes(baseline, candidate, &catalog.descriptions())?;
+    let descriptions = description_changes(baseline, candidate, catalog)?;
     if swapped.is_empty() && descriptions.is_empty() {
         return Err(NO_CHANGE.into());
     }
@@ -93,9 +93,8 @@ pub fn derive(
                 ) {
                     return Err(format!(
                         "the description of `{}` for {}/{} is never sent to that model: its edit \
-                         interface or wire does not carry it (`edit` and `write` are sent only \
-                         with the edit interface, and an `apply_patch` description is replaced on \
-                         the Responses wire, so it cannot be confirmed to arrive)",
+                         interface does not carry that tool (`edit` and `write` are sent only \
+                         with the edit interface)",
                         change.tool, change.profile, change.route_model_id
                     ));
                 }
@@ -118,7 +117,7 @@ pub fn derive(
 fn description_changes(
     baseline: &Config,
     candidate: &Config,
-    defaults: &BTreeMap<String, String>,
+    catalog: &BuiltinCatalog,
 ) -> Result<Vec<ToolDescriptionChange>, String> {
     let overrides = |config: &Config| -> BTreeMap<(String, String, String), String> {
         config
@@ -142,15 +141,47 @@ fn description_changes(
             continue;
         }
         let (profile, model, tool) = key;
-        let Some(default) = defaults.get(tool) else {
+        let default = |config: &Config| {
+            config.providers.get(profile).and_then(|provider| {
+                let protocol = match provider.api_protocol {
+                    config::types::provider::ApiProtocolConfig::AnthropicMessages => {
+                        model::ApiProtocol::AnthropicMessages
+                    }
+                    config::types::provider::ApiProtocolConfig::OpenAiResponses => {
+                        model::ApiProtocol::OpenAiResponses
+                    }
+                    config::types::provider::ApiProtocolConfig::OpenAiCompletions => {
+                        model::ApiProtocol::OpenAiCompletions
+                    }
+                    config::types::provider::ApiProtocolConfig::OpenAiCodexResponses => {
+                        model::ApiProtocol::OpenAiCodexResponses
+                    }
+                    config::types::provider::ApiProtocolConfig::CursorAgent => {
+                        model::ApiProtocol::CursorAgent
+                    }
+                };
+                catalog.default_wire_description(protocol, tool)
+            })
+        };
+        let (Some(baseline_default), Some(candidate_default)) =
+            (default(baseline), default(candidate))
+        else {
             return Err(format!(
                 "`{tool}` ({profile}/{model}) is not a fixed builtin tool, so its description \
                  cannot be changed; the run_js description, team tools, MCP tools and host \
                  tools are not accepted"
             ));
         };
-        let hash = |text: Option<&String>| sha256_hex(text.unwrap_or(default).as_bytes());
-        let (baseline_hash, candidate_hash) = (hash(old), hash(new));
+        let (baseline_hash, candidate_hash) = (
+            sha256_hex(
+                old.map_or(baseline_default.as_str(), String::as_str)
+                    .as_bytes(),
+            ),
+            sha256_hex(
+                new.map_or(candidate_default.as_str(), String::as_str)
+                    .as_bytes(),
+            ),
+        );
         if baseline_hash == candidate_hash {
             continue;
         }

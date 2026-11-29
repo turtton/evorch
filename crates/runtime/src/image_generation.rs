@@ -81,7 +81,7 @@ impl Args {
 }
 
 pub(crate) fn spec(name: &str) -> ToolSpec {
-    ToolSpec { name: name.into(),
+    ToolSpec { description_overridden: false, name: name.into(),
         description: "Generate or edit one PNG material image via OpenAI (Codex login or OpenAI API). Reference images are sent to OpenAI without a separate approval. Images consume substantial usage quota. Choose workspace or this thread's $TMPDIR; existing files are overwritten, parents must exist. Up to 5 png/jpeg/gif/webp references, each <=8 MiB, are resized to <=2048px before sending. No masks. Optional variant: max_side 64..2048, jpeg (quality 85) or png; jpeg with transparent_background is rejected. size and quality may be ignored by Codex. A <=1024px preview is returned. Decide whether to adopt the image or use it only as reference. Do not substitute generated images for UI mocks: build the UI in HTML, reference material variants by relative path, then render_artifact.".into(),
         input_schema: json!({"type":"object", "properties": {
             "prompt":{"type":"string","minLength":1},

@@ -402,6 +402,7 @@ async fn same_run_cooldown_blocks_retry_without_a_successful_fallback_pin() {
         };
         assert!(model.admit(&invocation, Role::Worker).await.is_err());
         let tools = [ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read".into(),
             input_schema: serde_json::json!({"type":"object"}),

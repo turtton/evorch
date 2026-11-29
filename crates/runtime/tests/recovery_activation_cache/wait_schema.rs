@@ -19,10 +19,30 @@ pub(super) struct PredecessorCatalog {
     pub question_listing: bool,
     pub lane_send: bool,
     pub wait_liveness: bool,
+    pub apply_patch_description: bool,
+    pub apply_patch_description_override: bool,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
+        if self.apply_patch_description {
+            let mut old = successor.to_vec();
+            let patch = old
+                .iter_mut()
+                .find(|tool| tool.name == "apply_patch")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "apply_patch missing from successor catalog: {:?}",
+                        successor.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+                    )
+                });
+            patch.description = super::apply_patch_description::predecessor_tool_description(
+                self.apply_patch_description_override,
+            )
+            .into();
+            patch.description_overridden = false;
+            return old;
+        }
         if self.wait_liveness {
             return super::wait_liveness::old_tools(successor);
         }
@@ -62,6 +82,17 @@ pub(super) struct PredecessorModel {
 }
 #[async_trait::async_trait]
 impl AgentModel for PredecessorModel {
+    fn narrows_edit_tools(&self) -> bool {
+        self.inner.narrows_edit_tools()
+    }
+    fn edit_tool_for_run(
+        &self,
+        run: &str,
+        role: Role,
+        category: Option<&str>,
+    ) -> Option<config::EditToolConfig> {
+        self.inner.edit_tool_for_run(run, role, category)
+    }
     async fn complete(
         &self,
         invocation: &AgentInvocationContext,

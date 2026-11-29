@@ -64,6 +64,7 @@ async fn preferred_unknown_model_preserves_tools_on_the_wire() {
             Role::Worker,
             &[],
             &[providers::ToolSpec {
+                description_overridden: false,
                 name: "read".into(),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),

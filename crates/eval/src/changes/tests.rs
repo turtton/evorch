@@ -113,6 +113,22 @@ fn a_candidate_that_changes_nothing_is_refused() {
 }
 
 #[test]
+fn an_apply_patch_override_equal_to_the_responses_wire_default_is_refused() {
+    use config::EditToolConfig::ApplyPatch;
+    use config::types::provider::ApiProtocolConfig;
+
+    let mut baseline = with_edit_tool(baseline(), ApplyPatch);
+    baseline.providers.get_mut("p").unwrap().api_protocol = ApiProtocolConfig::OpenAiResponses;
+    let wire_default = catalog()
+        .default_wire_description(model::ApiProtocol::OpenAiResponses, "apply_patch")
+        .unwrap();
+    let candidate = with_description(baseline.clone(), "m", "apply_patch", &wire_default);
+
+    let refused = derive(&baseline, &candidate, &catalog()).unwrap_err();
+    assert!(refused.contains("changes nothing"), "{refused}");
+}
+
+#[test]
 fn only_fixed_builtin_tools_can_have_their_description_changed() {
     // Given: descriptions for the run_js tool, a team tool and an unknown name.
     let baseline = baseline();
@@ -158,13 +174,10 @@ fn with_edit_tool(mut config: Config, edit_tool: config::EditToolConfig) -> Conf
 fn a_description_the_models_edit_interface_never_sends_is_refused_before_any_request() {
     use config::EditToolConfig::{ApplyPatch, Edit};
 
-    // Given: a model that uses apply-patch, so edit and write are not sent to it, and a model
-    // that uses the edit interface, so apply_patch is not.
     for (edit_tool, tool) in [
         (ApplyPatch, "write"),
         (ApplyPatch, "edit"),
         (Edit, "apply_patch"),
-        (ApplyPatch, "apply_patch"),
     ] {
         let baseline = with_edit_tool(baseline(), edit_tool);
         let candidate = with_description(baseline.clone(), "m", tool, "x");
@@ -183,7 +196,12 @@ fn a_description_of_the_tool_the_models_edit_interface_sends_is_accepted() {
     use config::EditToolConfig::{ApplyPatch, Edit};
 
     // Given: the edit interface and its own tool, and apply-patch with a tool it keeps.
-    for (edit_tool, tool) in [(Edit, "edit"), (Edit, "write"), (ApplyPatch, "read")] {
+    for (edit_tool, tool) in [
+        (Edit, "edit"),
+        (Edit, "write"),
+        (ApplyPatch, "read"),
+        (ApplyPatch, "apply_patch"),
+    ] {
         let baseline = with_edit_tool(baseline(), edit_tool);
         let candidate = with_description(baseline.clone(), "m", tool, "x");
 

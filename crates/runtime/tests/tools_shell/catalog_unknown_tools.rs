@@ -76,6 +76,7 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
             Role::Worker,
             &[],
             &[ToolSpec {
+                description_overridden: false,
                 name: "read".into(),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),

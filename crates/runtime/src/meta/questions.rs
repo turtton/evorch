@@ -9,7 +9,7 @@ struct ForwardArgs {
 }
 
 pub(super) fn forward_spec(name: &str) -> providers::ToolSpec {
-    providers::ToolSpec {
+    providers::ToolSpec { description_overridden: false,
         name: name.into(),
         description: "Forward an unanswered direct child's question from this current attached lane root to its lead. Keeps the original ID, requester and inherited recipients; never grants user permission. Caller, lane, revisions and retry identity are runtime-owned. Use only when this lane cannot resolve the question. No new question or capacity slot is created.".into(),
         input_schema: serde_json::json!({"type":"object","properties":{"question_id":{"type":"string","minLength":1,"maxLength":256}},"required":["question_id"],"additionalProperties":false}),

@@ -3,6 +3,7 @@ use crate::ModelPreference;
 
 fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
+        description_overridden: false,
         name: "read".into(),
         description: String::new(),
         input_schema: serde_json::json!({"type": "object"}),

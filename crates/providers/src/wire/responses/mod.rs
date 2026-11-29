@@ -213,7 +213,7 @@ impl NamespaceTools {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct CustomTool {
     name: &'static str,
-    description: &'static str,
+    description: String,
     format: GrammarFormat,
 }
 
@@ -662,7 +662,11 @@ fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect, lite: bool) -> Tool 
     if tool.name == NAME && tool.input_schema == json_schema() {
         return Tool::Custom(CustomTool {
             name: NAME,
-            description: FREEFORM_DESCRIPTION,
+            description: if tool.description_overridden {
+                tool.description.clone()
+            } else {
+                FREEFORM_DESCRIPTION.to_owned()
+            },
             format: GrammarFormat {
                 r#type: "grammar",
                 syntax: "lark",
@@ -676,6 +680,19 @@ fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect, lite: bool) -> Tool 
         parameters: dialect.tool_parameters(&tool.input_schema, lite),
         strict: dialect.function_strict(),
     })
+}
+
+/// Serialize apply_patch as the exact custom tool definition sent by Responses.
+///
+/// Restart evidence uses this projection because the provider sends a custom
+/// Lark tool rather than the canonical JSON-schema ToolSpec.
+pub fn apply_patch_wire_definition(
+    tool: &ToolSpec,
+) -> Result<Option<serde_json::Value>, serde_json::Error> {
+    if tool.name != NAME || tool.input_schema != json_schema() {
+        return Ok(None);
+    }
+    serde_json::to_value(to_wire_tool(tool, ResponsesDialect::OpenAi, false)).map(Some)
 }
 
 /// Lite の strict 検査が実装していないと backend が `Unimplemented keys` で実際に報告した
