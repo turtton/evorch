@@ -120,7 +120,9 @@ impl PublicRestartCoordinator {
         self.check_request(binding)?;
         let mut prepared = {
             let mut state = self.state.lock().unwrap();
-            if self.canonical(&state, binding)?.is_some() {
+            if self.canonical(&state, binding)?.is_some()
+                || self.resolving(&state, binding, None)?.is_some()
+            {
                 return Ok(());
             }
             let position = state
@@ -130,51 +132,56 @@ impl PublicRestartCoordinator {
                 .ok_or_else(|| refused("inspection proof missing or expired"))?;
             state.prepared.remove(position).unwrap()
         };
-        if !prepared.proof.bindings.is_current() {
+        self.refresh_proof(&mut prepared.proof, &mut prepared.ledger_fence)
+            .await?;
+        let mut state = self.state.lock().unwrap();
+        if state.prepared.len() == 32 {
+            state.prepared.pop_front();
+        }
+        state.prepared.push_back(prepared);
+        Ok(())
+    }
+
+    pub(super) async fn refresh_proof(
+        &self,
+        proof: &mut RecipeProof,
+        ledger_fence: &mut Option<storage::ThreadLedgerObservation>,
+    ) -> Result<(), AdminFailure> {
+        if !proof.bindings.is_current() {
             return Err(binding_changed());
         }
         match self
             .core
             .0
             .runtime
-            .validate_restart_preflight(&prepared.proof.preflight, &prepared.proof.recipes)
+            .validate_restart_preflight(&proof.preflight, &proof.recipes)
         {
             Ok(()) => {}
             Err(runtime::RuntimeError::RestartObservationChanged) => {
-                prepared.proof = self.observe_preflight(Some(&prepared.proof)).await?;
+                *proof = self.observe_preflight(Some(proof)).await?;
             }
             Err(error) => return Err(preflight_error(error)),
         }
         for n in 0..ADMISSION_OBSERVATIONS {
-            match self
-                .recipes
-                .verify_ledgers(prepared.proof.ledgers.clone())
-                .await
-            {
+            match self.recipes.verify_ledgers(proof.ledgers.clone()).await {
                 Ok(LedgerVerification::Current(fence)) => {
-                    prepared.ledger_fence = fence;
+                    *ledger_fence = fence;
                     break;
                 }
                 Ok(LedgerVerification::Changed(actual)) => {
-                    self.compare_current_ledgers(&prepared.proof.ledgers, &actual)?;
+                    self.compare_current_ledgers(&proof.ledgers, &actual)?;
                     return Err(ledger_changed());
                 }
                 Err(e) if ordinary_recipe_progress(&e) => {
                     if n + 1 == ADMISSION_OBSERVATIONS {
-                        self.check_ledger_refusal(Some(&prepared.proof.ledgers))
-                            .await?;
+                        self.check_ledger_refusal(Some(&proof.ledgers)).await?;
                         return Err(refused("ledger observation did not settle"));
                     }
-                    prepared.proof = self.observe_preflight(Some(&prepared.proof)).await?;
+                    *proof = self.observe_preflight(Some(proof)).await?;
                 }
                 Err(e) => return Err(e),
             }
         }
-        let mut state = self.state.lock().unwrap();
-        if state.prepared.len() == 32 {
-            state.prepared.pop_front();
-        }
-        state.prepared.push_back(prepared);
         Ok(())
     }
 

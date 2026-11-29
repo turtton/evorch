@@ -4,6 +4,8 @@ mod approvals;
 mod fixture;
 #[path = "invocation.rs"]
 mod invocation;
+#[path = "resolver.rs"]
+mod resolver;
 #[path = "shell.rs"]
 mod shell;
 use fixture::*;

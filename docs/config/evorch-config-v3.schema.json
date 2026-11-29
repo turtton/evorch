@@ -1584,15 +1584,55 @@
       "additionalProperties": false
     },
     "RestartTargetConfig": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^/"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "argv": {
+              "description": "Absolute executable followed by literal arguments. No shell or PATH lookup.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1
+            },
+            "resolve_timeout_secs": {
+              "description": "Build/resolve only. Does not consume the safe-point waiting budget.",
+              "type": "integer",
+              "format": "uint64",
+              "maximum": 3600,
+              "minimum": 1
+            },
+            "result_suffix": {
+              "description": "Normal relative components appended to the command's single output directory.",
+              "type": "string",
+              "maxLength": 4096,
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "argv",
+            "result_suffix",
+            "resolve_timeout_secs"
+          ]
         }
-      },
-      "additionalProperties": false,
-      "required": [
-        "path"
       ]
     },
     "RoleBindingConfig": {

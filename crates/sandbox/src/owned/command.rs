@@ -151,13 +151,23 @@ impl OwnedCommand {
     }
     #[cfg(target_os = "linux")]
     pub(super) fn launch(&mut self) -> std::io::Result<process_guard::GuardChild> {
+        self.launch_with(None)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn launch_with(
+        &mut self,
+        control: Option<process_guard::LaunchControl<'_>>,
+    ) -> std::io::Result<process_guard::GuardChild> {
         let spec = self.launch_spec()?;
-        process_guard::GuardRuntime::for_library(self.runtime.as_ref())?.spawn(
-            &spec,
-            self.stdio
-                .each_mut()
-                .map(|fd| fd.take().unwrap_or_else(Stdio::inherit)),
-        )
+        let runtime = process_guard::GuardRuntime::for_library(self.runtime.as_ref())?;
+        let stdio = self
+            .stdio
+            .each_mut()
+            .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
+        match control {
+            Some(control) => runtime.spawn_controlled(&spec, stdio, control),
+            None => runtime.spawn(&spec, stdio),
+        }
     }
     #[cfg(target_os = "linux")]
     pub(super) fn launch_pty(

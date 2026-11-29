@@ -125,7 +125,8 @@ none is an unclassified Linux product-core owner entry.
 | L22–25 `gui/{diff/git_cli.rs,model/composer_mention.rs,bin/evorch-gui.rs,theme/fonts.rs}` | **Unmigrated, separate follow-up** (parent C): short GUI git/demo and fc-match commands, not intentional lifecycle exemptions. `runtime_sink.rs` git spawn is test-only. |
 | L26 GUI in-process CEF | External native spawn, GUI-owned; separate follow-up/unreviewed, not silently claimed guarded. |
 | L27 `core-launcher/src/lib.rs` | **Intentional exclusion**: starts independent resident core. Guarding it would kill core on launcher exit. |
-| L28 `core-launcher/src/handoff/supervisor.rs` | **Intentional exclusion**: private allocation-free fork/exec supervisor, own core-death/EOF/TERM handling. Do not double-guard. B3-06 owns regression evidence. |
+| L28 `core-launcher/src/handoff/supervisor.rs` | **Intentional exclusion**: private allocation-free fork/exec supervisor, own core-death/EOF/TERM handling. Do not double-guard. B3-06 owns regression evidence. This is the executable self-description probe, not the restart resolver below. |
+| `evorch-core/src/restart/public/resolver.rs` (added after the B3 audit) | Linux core-owned `OwnedChild::spawn_blocking_until` under host ledger admission and `ChildKind::RestartResolver`. Cancel/deadline can retire a queued launch without waiting for a blocking thread, or veto Commit once the worker starts. After Commit and before ExecOk, a write half-close forces teardown and the worker reads FinalStatus before returning; after ExecOk the normal ledger records reap. If startup could have launched the child but cannot confirm cleanup, it records a sticky unconfirmed reap before releasing admission. The audited continuation keeps its reservation through any in-flight cleanup. |
 | L29 `core-instance/src/handoff.rs` | **Intentional exclusion**: exec of self, no child created. |
 | L30–31 `process-guard/src/{helper,guard}.rs` | Guard implementation: pinned helper std spawn and target fork/exec, not an owner bypass. PTY's portable-pty pair only allocates terminals; target spawn is guard-controlled. |
 | `sandbox/src/{process,session}.rs`, `owned/{unix,pty_unix}.rs` | Private non-Linux backend only, not compiled on Linux; no new D-7 guarantee. `OwnedCommand` stores std Command as a description, with non-Linux-only raw conversion. |
@@ -158,6 +159,7 @@ no caller relies on that.
 | eval group member | `/dev/null` | file | file |
 | GUI slash command | `/dev/null` | piped | piped |
 | renderer helper | IPC endpoint | IPC endpoint | `/dev/null` |
+| restart resolver | `/dev/null` | piped (one bounded output path) | piped (bounded, bytes discarded) |
 
 ### Death matrix and cleanup evidence
 

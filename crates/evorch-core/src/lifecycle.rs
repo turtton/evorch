@@ -363,7 +363,8 @@ impl LifecycleDriver {
                     if !(web_enabled && web.is_none()) {
                         let idle_now = || clients.is_empty() && !host.get().busy()
                             && !self.restart.busy() && !backend.web_delivery_busy() && !web_activity.has_changed()
-                            && idle_renderer::current(host.get(), clock.now()).is_none();
+                            && idle_renderer::current(host.get(), clock.now()).is_none()
+                            && self.restart.try_claim_idle_exit();
                         let stop = match web.as_ref() {
                             Some(web) => web.try_begin_idle_shutdown_if(idle_now),
                             None => idle_now(),
@@ -406,6 +407,8 @@ impl LifecycleDriver {
         backend.close();
         let _ = shutdown.send(true);
         while clients.join_next().await.is_some() {}
+        #[cfg(target_os = "linux")]
+        self.restart.wait_for_resolution().await;
         if let Some(web) = web {
             web.shutdown().await.map_err(std::io::Error::other)?;
         }

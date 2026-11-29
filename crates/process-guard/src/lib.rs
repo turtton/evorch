@@ -63,6 +63,32 @@ mod client {
     pub struct GuardRuntime {
         image: Arc<GuardImage>,
     }
+    type CommitGate<'a> = dyn Fn(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()> + 'a;
+    /// Optional startup policy. The gate must authorize the nonblocking Commit
+    /// while holding the caller's cancellation check. Closing the peer's write
+    /// end of `abort` interrupts Ready/ExecOk; no new helper frames are needed.
+    pub struct LaunchControl<'a> {
+        pub abort: &'a UnixStream,
+        pub commit: &'a CommitGate<'a>,
+    }
+
+    #[derive(Debug)]
+    pub struct LaunchCleanupUnconfirmed;
+    impl std::fmt::Display for LaunchCleanupUnconfirmed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("guard launch cleanup could not be confirmed")
+        }
+    }
+    impl std::error::Error for LaunchCleanupUnconfirmed {}
+
+    #[derive(Clone, Copy)]
+    enum LaunchProgress {
+        BeforeCommit,
+        MayHaveLaunched,
+        SpawnErrorReported,
+        Reaped,
+    }
+
     static INSTALLED: OnceLock<GuardRuntime> = OnceLock::new();
     static LIBRARY: OnceLock<Result<GuardRuntime, String>> = OnceLock::new();
     impl GuardRuntime {
@@ -92,7 +118,15 @@ mod client {
             &self.image
         }
         pub fn spawn(&self, spec: &LaunchSpec, stdio: [Stdio; 3]) -> io::Result<GuardChild> {
-            self.spawn_inner(spec, stdio, LaunchMode::Direct)
+            self.spawn_inner(spec, stdio, LaunchMode::Direct, None)
+        }
+        pub fn spawn_controlled(
+            &self,
+            spec: &LaunchSpec,
+            stdio: [Stdio; 3],
+            control: LaunchControl<'_>,
+        ) -> io::Result<GuardChild> {
+            self.spawn_inner(spec, stdio, LaunchMode::Direct, Some(control))
         }
         /// Allocate and launch atomically. All process ownership operations stay
         /// on GuardChild; the master exposes only reader, writer and resize.
@@ -103,7 +137,7 @@ mod client {
         ) -> io::Result<(GuardChild, super::PtyMaster)> {
             super::guard::validate(spec)?;
             let (master, stdio) = super::pty::open(size)?;
-            let child = self.spawn_inner(spec, stdio, LaunchMode::Pty)?;
+            let child = self.spawn_inner(spec, stdio, LaunchMode::Pty, None)?;
             Ok((child, master))
         }
         fn spawn_inner(
@@ -111,9 +145,11 @@ mod client {
             spec: &LaunchSpec,
             stdio: [Stdio; 3],
             mode: LaunchMode,
+            control: Option<LaunchControl<'_>>,
         ) -> io::Result<GuardChild> {
             // Validate before creating a helper, including kernel argv/env budget.
             super::guard::validate(spec)?;
+            let abort = control.as_ref().map_or(-1, |c| c.abort.as_raw_fd());
             let start = Instant::now();
             let deadline = start + Duration::from_secs(5);
             let mut random = [0u8; 16];
@@ -132,20 +168,26 @@ mod client {
             // Retain the pinned image through exec, authentication and ExecOk.
             let image = Arc::clone(&self.image);
             let mut helper = HelperProcess::spawn(&image, mode, &name, &nonce, stdio)?;
-            let mut committed = false;
+            let mut progress = LaunchProgress::BeforeCommit;
             let result = (|| {
                 let pidfd = pidfd_open(helper.id() as i32)?;
-                let mut stream = accept_helper(
+                let mut stream = accept_helper_with_abort(
                     &listener,
                     &pidfd,
                     helper.id() as i32,
                     unsafe { libc::getuid() },
                     deadline,
+                    abort,
                 )?;
                 stream.set_nonblocking(true)?;
                 let mut decoder = Decoder::default();
-                let (kind, hello) =
-                    wire::receive(&mut stream, &mut decoder, pidfd.as_raw_fd(), Some(deadline))?;
+                let (kind, hello) = wire::receive_with_abort(
+                    &mut stream,
+                    &mut decoder,
+                    pidfd.as_raw_fd(),
+                    Some(deadline),
+                    abort,
+                )?;
                 if kind != Kind::Hello || hello != format!("{COMPAT_ID}:{nonce}").as_bytes() {
                     return Err(wire::invalid("guard Hello ABI/compat/nonce mismatch"));
                 }
@@ -160,20 +202,52 @@ mod client {
                     wire::send(&mut stream, Kind::LaunchChunk, chunk, Some(deadline))?;
                 }
                 wire::send(&mut stream, Kind::LaunchEnd, &[], Some(deadline))?;
-                let (kind, p) =
-                    wire::receive(&mut stream, &mut decoder, pidfd.as_raw_fd(), Some(deadline))?;
+                let (kind, p) = wire::receive_with_abort(
+                    &mut stream,
+                    &mut decoder,
+                    pidfd.as_raw_fd(),
+                    Some(deadline),
+                    abort,
+                )?;
                 if kind == Kind::SpawnError {
                     return Err(io::Error::from_raw_os_error(wire::integer(&p)?));
                 }
                 if kind != Kind::Ready || !p.is_empty() {
                     return Err(wire::invalid("guard Ready expected"));
                 }
-                committed = true; // Set before the first byte of Commit can be sent.
-                wire::send(&mut stream, Kind::Commit, &[], Some(deadline))?;
-                let (kind, p) = wire::receive(&mut stream, &mut decoder, pidfd.as_raw_fd(), None)?;
+                if let Some(control) = &control {
+                    (control.commit)(&mut || {
+                        if Instant::now() >= deadline {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        progress = LaunchProgress::MayHaveLaunched;
+                        wire::try_send(&mut stream, Kind::Commit, &[])
+                    })?;
+                } else {
+                    progress = LaunchProgress::MayHaveLaunched;
+                    wire::send(&mut stream, Kind::Commit, &[], Some(deadline))?;
+                }
+                let (kind, p) = match wire::receive_with_abort(
+                    &mut stream,
+                    &mut decoder,
+                    pidfd.as_raw_fd(),
+                    None,
+                    abort,
+                ) {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted && control.is_some() =>
+                    {
+                        progress =
+                            abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
+                        return Err(error);
+                    }
+                    other => other?,
+                };
                 if kind == Kind::SpawnError {
+                    let errno = wire::integer(&p)?;
                     let _ = stream.shutdown(Shutdown::Write);
-                    return Err(io::Error::from_raw_os_error(wire::integer(&p)?));
+                    progress = LaunchProgress::SpawnErrorReported;
+                    return Err(io::Error::from_raw_os_error(errno));
                 }
                 if kind != Kind::ExecOk {
                     return Err(wire::invalid("guard ExecOk expected"));
@@ -201,11 +275,48 @@ mod client {
                     write_closed: false,
                 }),
                 Err(e) => {
-                    if !committed {
+                    if matches!(progress, LaunchProgress::BeforeCommit) {
                         let _ = helper.kill();
                     }
-                    let _ = helper.wait();
-                    Err(e)
+                    let joined = helper.wait();
+                    // A well-formed SpawnError by itself does not guarantee
+                    // reap: the guard can send it before reaping a failed exec.
+                    let confirmed = match progress {
+                        LaunchProgress::BeforeCommit => true,
+                        LaunchProgress::MayHaveLaunched => false,
+                        LaunchProgress::SpawnErrorReported => matches!(joined, Ok(true)),
+                        LaunchProgress::Reaped => joined.is_ok(),
+                    };
+                    if control.is_some() && !confirmed {
+                        Err(io::Error::other(LaunchCleanupUnconfirmed))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+    fn abort_committed_launch(
+        stream: &mut UnixStream,
+        decoder: &mut Decoder,
+        pidfd: i32,
+    ) -> io::Result<LaunchProgress> {
+        // The guard treats a write half-close as force, including before
+        // setsid/exec. Keep the read half open for its reap receipt.
+        stream.shutdown(Shutdown::Write)?;
+        loop {
+            let (kind, payload) = wire::receive(stream, decoder, pidfd, None)?;
+            wire::integer(&payload)?;
+            match kind {
+                Kind::FinalStatus => return Ok(LaunchProgress::Reaped),
+                // A fork failure never sends FinalStatus. Both it and exec
+                // failure still require the guard's successful exit below.
+                Kind::SpawnError => return Ok(LaunchProgress::SpawnErrorReported),
+                Kind::ExecOk | Kind::RootExited => {}
+                _ => {
+                    return Err(wire::invalid(
+                        "unexpected guard response during launch abort",
+                    ));
                 }
             }
         }
@@ -234,20 +345,35 @@ mod client {
     /// Accepts connections until one comes from the expected helper (`pid`, `uid`).
     /// Any other peer is dropped unread; the 16th wrong peer, the helper's death
     /// (`pidfd` readable) or the deadline ends the wait with an error.
-    pub(crate) fn accept_helper(
+    #[cfg(test)]
+    fn accept_helper(
         listener: &UnixListener,
         pidfd: &OwnedFd,
         pid: i32,
         uid: u32,
         deadline: Instant,
     ) -> io::Result<UnixStream> {
+        accept_helper_with_abort(listener, pidfd, pid, uid, deadline, -1)
+    }
+    fn accept_helper_with_abort(
+        listener: &UnixListener,
+        pidfd: &OwnedFd,
+        pid: i32,
+        uid: u32,
+        deadline: Instant,
+        abort: i32,
+    ) -> io::Result<UnixStream> {
         let mut wrong = 0;
         loop {
             let mut fds = [
                 wire::fd(listener.as_raw_fd(), libc::POLLIN),
                 wire::fd(pidfd.as_raw_fd(), libc::POLLIN),
+                wire::fd(abort, libc::POLLIN),
             ];
             wire::poll(&mut fds, Some(deadline))?;
+            if fds[2].revents != 0 {
+                return Err(wire::launch_interrupted());
+            }
             if fds[1].revents != 0 {
                 return Err(wire::invalid("GuardLost before authentication"));
             }

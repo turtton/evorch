@@ -219,6 +219,7 @@ impl AdminFacade for Graphs {
 pub struct Finalizer {
     pub calls: AtomicUsize,
     pub reached: tokio::sync::Notify,
+    pub checked: Mutex<Option<core_launcher::handoff::targets::CaptureCheckedTarget>>,
 }
 impl FinalizationOwner for Finalizer {
     fn finalize(
@@ -226,9 +227,10 @@ impl FinalizationOwner for Finalizer {
         _: RestartCoordinator,
         _: RestartId,
         _: Arc<CurrentElf>,
-        _: core_launcher::handoff::targets::CaptureCheckedTarget,
+        checked: core_launcher::handoff::targets::CaptureCheckedTarget,
     ) -> AdminContinuation {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.checked.lock().unwrap() = Some(checked);
         self.reached.notify_one();
         Box::pin(async { Ok(AdminExecutionOutcome::AwaitRestartRecovery) })
     }

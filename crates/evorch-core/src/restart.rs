@@ -25,6 +25,8 @@ mod finalization;
 pub use finalization::FinalizationEnvironment;
 pub use finalization::FinalizationTarget;
 mod preparing;
+#[cfg(target_os = "linux")]
+mod resolution;
 mod stop;
 const PREPARATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -89,10 +91,16 @@ pub struct RestartSnapshot {
     pub blockers: Vec<RestartBlocker>,
     pub active_producers: usize,
     pub cancel_reason: Option<RestartCancelReason>,
+    /// Pre-admission resolver reservation. Deliberately not projected to the wire.
+    #[cfg(target_os = "linux")]
+    pub resolving_target: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
 }
 struct State {
     #[cfg(target_os = "linux")]
     shutdown_watchdog: Option<crate::lifecycle::shutdown_watchdog::Observer>,
+    #[cfg(target_os = "linux")]
+    resolution: Option<Arc<resolution::Reservation>>,
+    idle_exit_claimed: bool,
     id: Option<RestartId>,
     phase: RestartPhase,
     revision: u64,
@@ -118,6 +126,15 @@ struct State {
     preparation_stage: PreparationStage,
     operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
     diagnostics: std::collections::VecDeque<PreparationDiagnostic>,
+}
+impl State {
+    fn retains_process(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.resolution.is_some() {
+            return true;
+        }
+        self.phase.retains_process()
+    }
 }
 #[cfg(test)]
 type PreflightHook = Arc<dyn Fn(RestartId) + Send + Sync>;
@@ -194,6 +211,9 @@ impl RestartCoordinator {
             state: Mutex::new(State {
                 #[cfg(target_os = "linux")]
                 shutdown_watchdog: None,
+                #[cfg(target_os = "linux")]
+                resolution: None,
+                idle_exit_claimed: false,
                 id: None,
                 phase: RestartPhase::Running,
                 revision: 0,
@@ -276,10 +296,21 @@ impl RestartCoordinator {
             blockers: self.0.runtime.restart_blockers(),
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
+            #[cfg(target_os = "linux")]
+            resolving_target: state.resolution.as_ref().map(|r| r.target.clone()),
         }
     }
     pub fn busy(&self) -> bool {
-        self.0.state.lock().unwrap().phase.retains_process()
+        self.0.state.lock().unwrap().retains_process()
+    }
+    /// Linearize idle exit against work that can start without the client.
+    pub(crate) fn try_claim_idle_exit(&self) -> bool {
+        let mut state = self.0.state.lock().unwrap();
+        if state.retains_process() {
+            return false;
+        }
+        state.idle_exit_claimed = true;
+        true
     }
     /// Joining or dropping a waiter never owns cancellation. The detached worker does.
     pub fn request(&self) -> Result<RestartId, RuntimeError> {
@@ -305,11 +336,40 @@ impl RestartCoordinator {
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         preparation_limit: std::time::Duration,
         #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
-        #[cfg(not(target_os = "linux"))] _: Option<()>,
+        #[cfg(not(target_os = "linux"))] recipe_source: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
         ledger: Option<&storage::ThreadLedgerObservation>,
     ) -> Result<RestartId, RuntimeError> {
+        self.request_at_boundary(
+            recipes,
+            preparation_limit,
+            recipe_source,
+            operation,
+            ledger,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+    fn request_at_boundary(
+        &self,
+        recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
+        preparation_limit: std::time::Duration,
+        #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
+        #[cfg(not(target_os = "linux"))] _: Option<()>,
+        operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+        ledger: Option<&storage::ThreadLedgerObservation>,
+        #[cfg(target_os = "linux")] reservation: Option<&resolution::ResolutionLease>,
+    ) -> Result<RestartId, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        if state.idle_exit_claimed {
+            return Err(RuntimeError::RestartBusy);
+        }
+        #[cfg(target_os = "linux")]
+        match (&state.resolution, reservation) {
+            (None, None) => {}
+            (Some(active), Some(lease)) if lease.authorizes(active) => {}
+            _ => return Err(RuntimeError::RestartBusy),
+        }
         if matches!(
             state.phase,
             RestartPhase::Requested
@@ -348,6 +408,10 @@ impl RestartCoordinator {
         if ledger.is_some_and(|ledger| !ledger.is_current()) {
             self.0.gate.release_restart_admission();
             return Err(RuntimeError::RestartLedgerChanged);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            state.resolution = None;
         }
         state.cancel_reason = None;
         state.generation = state
@@ -797,6 +861,8 @@ impl RestartCoordinator {
         if !state.capture_started {
             Self::abort_worker(&mut state);
         }
+        #[cfg(target_os = "linux")]
+        state.cancel_resolution();
         state.id = None;
         for producer in &self.0.producers {
             producer.close();

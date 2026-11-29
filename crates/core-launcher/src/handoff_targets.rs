@@ -29,13 +29,53 @@ pub struct RestartTarget {
     current: bool,
     target: HandoffTarget,
 }
-pub struct CaptureCheckedTarget(RestartTarget);
+pub struct CaptureCheckedTarget {
+    target: RestartTarget,
+    selection_check: Option<Box<dyn Fn() -> io::Result<()> + Send + Sync>>,
+}
 impl RestartTarget {
     /// The coordinator strictly reloads local config and resolves its allowlist
     /// before calling this. Keeping config outside launcher preserves the client
     /// boundary; a wire adapter must never construct this from an arbitrary path.
     pub async fn preflight(
         selection: TargetSelection<'_>,
+        current: &CurrentElf,
+        requirements: TargetRequirements<'_>,
+        limits: ProbeLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> io::Result<Self> {
+        Self::preflight_within(selection, None, current, requirements, limits, cancel).await
+    }
+    /// A resolver returned this output directory. The entrypoint and described
+    /// ELF must both remain below its canonical directory at all stages.
+    pub async fn preflight_resolved(
+        selection: TargetSelection<'_>,
+        output: &Path,
+        current: &CurrentElf,
+        requirements: TargetRequirements<'_>,
+        limits: ProbeLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> io::Result<Self> {
+        let output = output.canonicalize()?;
+        if !output.is_dir() || selection.id == "current" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid resolver output directory",
+            ));
+        }
+        Self::preflight_within(
+            selection,
+            Some(&output),
+            current,
+            requirements,
+            limits,
+            cancel,
+        )
+        .await
+    }
+    async fn preflight_within(
+        selection: TargetSelection<'_>,
+        output: Option<&Path>,
         current: &CurrentElf,
         requirements: TargetRequirements<'_>,
         limits: ProbeLimits,
@@ -71,7 +111,7 @@ impl RestartTarget {
             }
             (_, Some(path)) => path.to_owned(),
         };
-        let target = HandoffTarget::probe_cancellable(&path, limits, cancel).await?;
+        let target = HandoffTarget::probe_within(&path, output, limits, cancel).await?;
         target.description().require(
             requirements.handoff,
             requirements.snapshot,
@@ -113,21 +153,34 @@ impl RestartTarget {
             current.revalidate()?;
         }
         self.target.reprobe_cancellable(limits, cancel).await?;
-        Ok(CaptureCheckedTarget(self))
+        Ok(CaptureCheckedTarget {
+            target: self,
+            selection_check: None,
+        })
     }
 }
 impl CaptureCheckedTarget {
+    pub fn with_selection_check(
+        mut self,
+        check: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.selection_check = Some(Box::new(check));
+        self
+    }
     pub fn request(&self) -> &RestartTarget {
-        &self.0
+        &self.target
     }
     /// Stage 3: no child is spawned. Any error after capture means FailedClosed,
     /// never permission to return to Running or automatically pick another build.
     pub fn before_exec(&self, current: &CurrentElf) -> io::Result<&HandoffTarget> {
-        if self.0.current {
+        if let Some(check) = &self.selection_check {
+            check()?;
+        }
+        if self.target.current {
             current.revalidate()?;
         }
-        self.0.target.revalidate()?;
-        Ok(&self.0.target)
+        self.target.target.revalidate()?;
+        Ok(&self.target.target)
     }
 }
 

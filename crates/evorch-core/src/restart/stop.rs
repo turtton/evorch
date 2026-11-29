@@ -29,6 +29,10 @@ impl RestartCoordinator {
         }
         // Do not publish Cancelling before terminal admission accepts the Stop.
         let result = delivery.deliver();
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            state.cancel_resolution();
+        }
         if let Some(attempt) = state.attempt.clone() {
             let status = self.synchronize_attempt(&mut state, &attempt);
             // A successful Stop cancels preparation even before runtime sealing.

@@ -64,8 +64,10 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     assert_eq!(first.timeout_secs, 300);
     assert_eq!(first.targets.len(), 1);
     assert_eq!(
-        first.targets["next"].path,
-        std::path::Path::new("/local/core")
+        first.targets["next"],
+        config::RestartTargetConfig::Fixed {
+            path: "/local/core".into()
+        }
     );
     std::fs::write(
         user.join("config.toml"),
@@ -73,12 +75,14 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     )
     .unwrap();
     let second = Config::load_restart_settings(&user).unwrap();
-    assert_eq!(second.target_path("current").unwrap(), None);
+    assert!(second.target("current").unwrap().is_none());
     assert_eq!(
-        second.target_path("next").unwrap().unwrap(),
-        std::path::Path::new("/updated/core")
+        second.target("next").unwrap().unwrap(),
+        &config::RestartTargetConfig::Fixed {
+            path: "/updated/core".into()
+        }
     );
-    assert!(second.target_path("missing").is_err());
+    assert!(second.target("missing").is_err());
     assert_eq!(first.timeout_secs, 300);
     assert_eq!(second.timeout_secs, 21);
     assert_ne!(first.targets, second.targets);
@@ -100,15 +104,16 @@ fn restart_config_enforces_bounds_and_reserved_current() {
         config.validate().unwrap();
     }
     for path in ["relative", "/has\0nul", &format!("/{}", "a".repeat(4096))] {
-        config
-            .targets
-            .insert("next".into(), RestartTargetConfig { path: path.into() });
+        config.targets.insert(
+            "next".into(),
+            RestartTargetConfig::Fixed { path: path.into() },
+        );
         assert!(config.validate().is_err());
     }
     config.targets.clear();
     config.targets.insert(
         "current".into(),
-        RestartTargetConfig {
+        RestartTargetConfig::Fixed {
             path: "/absolute".into(),
         },
     );
@@ -117,7 +122,7 @@ fn restart_config_enforces_bounds_and_reserved_current() {
     for n in 0..32 {
         config.targets.insert(
             format!("t{n}"),
-            RestartTargetConfig {
+            RestartTargetConfig::Fixed {
                 path: "/absolute".into(),
             },
         );
@@ -125,7 +130,7 @@ fn restart_config_enforces_bounds_and_reserved_current() {
     config.validate().unwrap();
     config.targets.insert(
         "extra".into(),
-        RestartTargetConfig {
+        RestartTargetConfig::Fixed {
             path: "/absolute".into(),
         },
     );
@@ -137,7 +142,7 @@ fn settings_save_guard_rejects_add_delete_change_but_preserves_omitted_patch() {
     let mut current = Config::default();
     current.core.restart.targets.insert(
         "next".into(),
-        RestartTargetConfig {
+        RestartTargetConfig::Fixed {
             path: "/original".into(),
         },
     );
@@ -149,10 +154,98 @@ fn settings_save_guard_rejects_add_delete_change_but_preserves_omitted_patch() {
         let mut candidate = current.clone();
         candidate.core.restart.targets.insert(
             id.into(),
-            RestartTargetConfig {
+            RestartTargetConfig::Fixed {
                 path: "/changed".into(),
             },
         );
         assert!(reject_restart_target_changes(&current, &candidate).is_err());
     }
+}
+
+#[test]
+fn restart_resolver_config_requires_exactly_one_complete_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |body: &str| {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[core.restart.targets.next]\n{body}"),
+        )
+        .unwrap();
+        Config::load_restart_settings(dir.path())
+    };
+    let command =
+        "argv=['/nix/bin/nix','build']\nresult_suffix='bin/evorch-core'\nresolve_timeout_secs=1\n";
+    for body in [
+        "",
+        "argv=['/bin/tool']",
+        "path='/bin/evorch-core'\nresolve_timeout_secs=1",
+        &format!("{command}path='/bin/evorch-core'"),
+        &format!("{command}unexpected=true"),
+    ] {
+        assert!(load(body).is_err(), "{body:?}");
+    }
+    assert!(load("path='/bin/evorch-core'").is_ok());
+    let settings = load(command).unwrap();
+    assert_eq!(settings.timeout_secs, 300);
+    assert!(matches!(
+        settings.target("next").unwrap(),
+        Some(config::RestartTargetConfig::Command {
+            resolve_timeout_secs: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn restart_resolver_config_checks_exact_argument_suffix_and_budget_bounds() {
+    let validate = |argv: Vec<String>, suffix: &str, seconds| {
+        let mut settings = config::RestartConfig::default();
+        settings.targets.insert(
+            "next".into(),
+            config::RestartTargetConfig::Command {
+                argv,
+                result_suffix: suffix.into(),
+                resolve_timeout_secs: seconds,
+            },
+        );
+        settings.validate()
+    };
+    let argv = || vec!["/bin/tool".to_owned()];
+    let suffix = "bin/evorch-core";
+    for seconds in [0, 3601] {
+        assert!(validate(argv(), suffix, seconds).is_err());
+    }
+    for seconds in [1, 3600] {
+        assert!(validate(argv(), suffix, seconds).is_ok());
+    }
+    for bad in [
+        "",
+        "/",
+        "/bin/core",
+        "bin/../core",
+        "./core",
+        "bin//core",
+        "bin/",
+        "bin/\tcore",
+    ] {
+        assert!(validate(argv(), bad, 1).is_err(), "{bad:?}");
+    }
+    for bad in [
+        vec![],
+        vec!["nix".into()],
+        vec!["/nix".into(), "a\0b".into()],
+        vec!["/nix".into(), "a\u{85}b".into()],
+    ] {
+        assert!(validate(bad, suffix, 1).is_err());
+    }
+    let mut max = argv();
+    max.resize(64, String::new());
+    assert!(validate(max.clone(), suffix, 1).is_ok());
+    max.push(String::new());
+    assert!(validate(max, suffix, 1).is_err());
+    let mut max = argv();
+    max.push("x".repeat(16384 - max[0].len()));
+    assert!(validate(max.clone(), suffix, 1).is_ok());
+    max[1].push('x');
+    assert!(validate(max, suffix, 1).is_err());
 }
