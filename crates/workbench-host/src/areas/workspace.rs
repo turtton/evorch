@@ -106,6 +106,9 @@ pub struct WorkspaceArea {
     inner: Option<Service>,
 }
 
+mod archive_read;
+pub use archive_read::{SidebarArchiveReader, SidebarThreadArchive};
+
 fn unwired() -> WorkbenchError {
     WorkbenchError::new(
         ErrorCode::StorageUnavailable,
@@ -749,6 +752,14 @@ impl Service {
         let snapshot = mirror
             .sidebar_projection_snapshot(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
             .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
+        Self::apply_membership(sidebar, &snapshot)?;
+        Ok(Some(snapshot))
+    }
+
+    fn apply_membership(
+        sidebar: &mut workspace_state::SidebarState,
+        snapshot: &storage::sidebar_projection::SidebarProjectionSnapshot,
+    ) -> Result<(), String> {
         for lane in &snapshot.lanes {
             sidebar
                 .set_lane_link(&ThreadId::new(&lane.thread_id), lane_link(lane))
@@ -768,7 +779,7 @@ impl Service {
             false,
         );
         sidebar.refresh_derived();
-        Ok(Some(snapshot))
+        Ok(())
     }
 
     fn check_family(

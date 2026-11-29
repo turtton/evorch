@@ -17,12 +17,12 @@ const OBSERVATION_PAUSE: std::time::Duration = std::time::Duration::from_millis(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Observed {
     Begun(RestartAttempt),
-    Cancel,
+    Cancel(PreparationFailure, Option<FailureCause>),
     Again,
 }
 
 impl RestartCoordinator {
-    async fn prepare_drains(&self, id: RestartId) -> Result<Option<RestartAttempt>, RuntimeError> {
+    async fn prepare_drains(&self, id: RestartId) -> Result<Observed, RuntimeError> {
         self.0.preparing.evaluations.producers.drained().await;
         self.0
             .preparing
@@ -37,7 +37,7 @@ impl RestartCoordinator {
             }
             let deadline = state.preparation_deadline.unwrap();
             if tokio::time::Instant::now() >= deadline {
-                return Ok(None);
+                return Ok(Observed::Cancel(PreparationFailure::Deadline, None));
             }
             // Runtime registers each entry before acquiring its learning permit.
             // Pausing therefore fixes all admitted pipelines in this cohort;
@@ -52,6 +52,7 @@ impl RestartCoordinator {
                     .map_err(|reason| RuntimeError::Model { reason })?,
             );
             state.suspension = Some(suspension.clone());
+            state.preparation_stage = PreparationStage::LearningDrain;
             self.publish(&mut state, RestartPhase::PreparingDrains);
             (suspension, deadline, cohort_deadline)
         };
@@ -61,21 +62,54 @@ impl RestartCoordinator {
             .await
             .map_err(|reason| RuntimeError::Model { reason })?
         {
-            LearningSuspendWait::DeadlineExceeded => return Ok(None),
+            LearningSuspendWait::DeadlineExceeded => {
+                return Ok(Observed::Cancel(PreparationFailure::Deadline, None));
+            }
             LearningSuspendWait::Complete => {}
         }
         // A run changing state while the recipes are observed is ordinary: the
         // whole observation starts again from the same checks (no gate, park,
         // capture or transaction exists yet). It is bounded in count and by the
         // request's own deadline; past either the request is cancelled.
-        for _ in 0..OBSERVATION_ATTEMPTS {
+        self.preparation_stage(id, PreparationStage::RecipeObservation);
+        for n in 0..OBSERVATION_ATTEMPTS {
             match self.observe_and_begin(id, deadline).await? {
-                Observed::Begun(attempt) => return Ok(Some(attempt)),
-                Observed::Cancel => return Ok(None),
-                Observed::Again => tokio::time::sleep(OBSERVATION_PAUSE).await,
+                Observed::Again => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let source = self.0.state.lock().unwrap().recipe_source.clone();
+                        if let Some(source) = source {
+                            match public::read_ledger_refusal(
+                                &self.0.runtime,
+                                &*source.source,
+                                Some(&source.ledgers),
+                            )
+                            .await
+                            {
+                                Ok(Some(refusal)) => {
+                                    return Ok(Observed::Cancel(
+                                        PreparationFailure::BindingChanged,
+                                        refusal.cause.map(FailureCause::Recipe),
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    return Ok(Observed::Cancel(PreparationFailure::Storage, None));
+                                }
+                            }
+                        }
+                    }
+                    if n + 1 < OBSERVATION_ATTEMPTS {
+                        tokio::time::sleep(OBSERVATION_PAUSE).await;
+                    }
+                }
+                result => return Ok(result),
             }
         }
-        Ok(None)
+        Ok(Observed::Cancel(
+            PreparationFailure::ObservationExhausted,
+            None,
+        ))
     }
 
     /// One pass of recipe observation, DB preflight and the begin of the
@@ -91,7 +125,7 @@ impl RestartCoordinator {
                 return Err(RuntimeError::RestartBusy);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(Observed::Cancel);
+                return Ok(Observed::Cancel(PreparationFailure::Deadline, None));
             }
             state.recipes.clone()
         };
@@ -102,28 +136,67 @@ impl RestartCoordinator {
         #[cfg(target_os = "linux")]
         let mut recipe_observation = None;
         #[cfg(target_os = "linux")]
-        if let Some(source) = &source {
+        if let Some(expected) = &source {
+            if !expected.bindings.is_current() {
+                return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
+            }
             let observation = self.0.runtime.observe_restart_recipes();
             // This is still reversible: no host Preparing gate, park or tx.
             // Reject the whole request, not only the newly unsupported member.
-            let observed = match source.collect().await {
+            if let Err(error) = self
+                .0
+                .runtime
+                .check_restart_preflight_authority(&expected.preflight)
+            {
+                return Ok(observation_failure(&error));
+            }
+            let mut cause = None;
+            let observed = match expected.source.collect_for_preparation(&mut cause).await {
                 Ok(observed) => observed,
-                Err(e) if e.code == workbench_protocol::errors::ErrorCode::Conflict => {
+                Err(e) if super::public::ordinary_recipe_progress(&e) => {
                     return Ok(Observed::Again);
                 }
-                Err(_) => return Ok(Observed::Cancel),
+                Err(error) => {
+                    use workbench_protocol::errors::ErrorCode;
+                    let reason = match error.code {
+                        ErrorCode::Conflict => PreparationFailure::BindingChanged,
+                        ErrorCode::StorageUnavailable | ErrorCode::Busy => {
+                            PreparationFailure::Storage
+                        }
+                        _ => PreparationFailure::RecipeUnavailable,
+                    };
+                    if reason == PreparationFailure::BindingChanged && cause.is_none() {
+                        cause = self.observe_ledger_cause(expected).await;
+                    }
+                    return Ok(Observed::Cancel(reason, cause.map(FailureCause::Recipe)));
+                }
             };
-            if !observed.bindings.is_current() {
-                return Ok(Observed::Again);
+            if expected.ledgers != observed.ledgers {
+                return Ok(Observed::Cancel(
+                    PreparationFailure::BindingChanged,
+                    public::ledger_refusal(
+                        &self.0.runtime,
+                        Some(&expected.ledgers),
+                        &observed.ledgers,
+                    )
+                    .and_then(|refusal| refusal.cause)
+                    .map(FailureCause::Recipe),
+                ));
+            }
+            if !expected.bindings.same_revision(&observed.bindings) {
+                return Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
             }
             // The members and what is done with each are fixed by the request. A
             // member's restore descriptor is not: it moves on whenever the run
             // finishes a turn, and the capture must restore the run as it is now.
             let Some(requested) = recipes.as_mut() else {
-                return Ok(Observed::Cancel);
+                return Ok(Observed::Cancel(
+                    PreparationFailure::RecipeUnavailable,
+                    None,
+                ));
             };
             if !same_members(requested, &observed.recipes) {
-                return Ok(Observed::Cancel);
+                return Ok(Observed::Cancel(PreparationFailure::MemberChanged, None));
             }
             if *requested != observed.recipes {
                 let mut state = self.0.state.lock().unwrap();
@@ -159,7 +232,7 @@ impl RestartCoordinator {
             if source.is_some() {
                 match &result {
                     Err(RuntimeError::RestartObservationChanged) => return Ok(Observed::Again),
-                    Err(_) => return Ok(Observed::Cancel),
+                    Err(error) => return Ok(observation_failure(error)),
                     Ok(_) => {}
                 }
             }
@@ -167,18 +240,54 @@ impl RestartCoordinator {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let ledger_fence = if let Some(source) = &source {
+            match source.source.verify_ledgers(source.ledgers.clone()).await {
+                Ok(public::LedgerVerification::Current(fence)) => fence,
+                Ok(public::LedgerVerification::Changed(actual)) => {
+                    return Ok(Observed::Cancel(
+                        PreparationFailure::BindingChanged,
+                        public::ledger_refusal(&self.0.runtime, Some(&source.ledgers), &actual)
+                            .and_then(|refusal| refusal.cause)
+                            .map(FailureCause::Recipe),
+                    ));
+                }
+                Err(error) if super::public::ordinary_recipe_progress(&error) => {
+                    return Ok(Observed::Again);
+                }
+                Err(error) if error.code == workbench_protocol::errors::ErrorCode::Conflict => {
+                    return Ok(Observed::Cancel(
+                        PreparationFailure::BindingChanged,
+                        self.observe_ledger_cause(source)
+                            .await
+                            .map(FailureCause::Recipe),
+                    ));
+                }
+                Err(_) => return Ok(Observed::Cancel(PreparationFailure::Storage, None)),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ledger_fence = None;
+        #[cfg(target_os = "linux")]
+        if ledger_fence.is_none() && source.as_ref().is_some_and(|p| !p.ledgers.is_empty()) {
+            return Ok(Observed::Again);
+        }
         let begin = || {
-            // Binding -> coordinator -> runtime registration locks use the same
-            // order as commit. No I/O/await lies inside this final transition.
+            // The runtime compares the ledger last, inside its memory-only
+            // transition. No writer lock encloses a runtime lock acquisition.
             let mut state = self.0.state.lock().unwrap();
             if state.id != Some(id) || state.phase != RestartPhase::PreparingDrains {
                 return Err(RuntimeError::RestartBusy);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(Observed::Cancel);
+                return Ok(Observed::Cancel(PreparationFailure::Deadline, None));
             }
             let attempt = if let Some(preflight) = preflight {
-                self.0.runtime.begin_preflighted_restart_quiesce(preflight)
+                self.0
+                    .runtime
+                    .begin_preflighted_restart_quiesce_with_ledger(preflight, ledger_fence.as_ref())
             } else {
                 self.0.runtime.begin_restart_quiesce()
             };
@@ -186,7 +295,7 @@ impl RestartCoordinator {
             if source.is_some() {
                 match &attempt {
                     Err(RuntimeError::RestartObservationChanged) => return Ok(Observed::Again),
-                    Err(_) => return Ok(Observed::Cancel),
+                    Err(error) => return Ok(observation_failure(error)),
                     Ok(_) => {}
                 }
             }
@@ -203,9 +312,24 @@ impl RestartCoordinator {
         if let Some(bindings) = binding_observation {
             // Runtime's existing registration exclusion covers new live members;
             // this guard independently excludes host binding publication.
-            return bindings.with_current(begin).unwrap_or(Ok(Observed::Again));
+            let changed = || Ok(Observed::Cancel(PreparationFailure::BindingChanged, None));
+            return bindings.with_current(begin).unwrap_or_else(changed);
         }
         begin()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn observe_ledger_cause(
+        &self,
+        expected: &public::RecipeSourceProof,
+    ) -> Option<PreparationCause> {
+        // The original conflict remains authoritative even if this diagnostic
+        // reread cannot recover its subject.
+        public::read_ledger_refusal(&self.0.runtime, &*expected.source, Some(&expected.ledgers))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|refusal| refusal.cause)
     }
 
     pub(super) async fn drive_preparing(&self, id: RestartId) {
@@ -228,15 +352,25 @@ impl RestartCoordinator {
             }
         };
         match drained {
-            Ok(Ok(Some(attempt))) => self.drive(id, attempt).await,
-            Ok(Ok(None)) | Err(_) => {
-                let _ = self.cancel(id);
+            Ok(Ok(Observed::Begun(attempt))) => self.drive(id, attempt).await,
+            Ok(Ok(Observed::Cancel(reason, cause))) => {
+                let _ = self.cancel_with_diagnostic(id, None, None, reason, cause);
             }
-            Ok(Err(_)) => {
+            Err(_) => self.cancel_for_failure(id, PreparationFailure::Deadline, None),
+            Ok(Ok(Observed::Again)) => unreachable!("observation loop returns a terminal result"),
+            Ok(Err(error)) => {
                 let mut state = self.0.state.lock().unwrap();
                 if state.id != Some(id) || state.phase != RestartPhase::PreparingDrains {
                     return;
                 }
+                let reason = classify_failure(&error);
+                let run = match error {
+                    RuntimeError::RestartRunUnavailable { run_id, .. } => {
+                        Some(FailureCause::Run(run_id))
+                    }
+                    _ => None,
+                };
+                self.record_preparation_failure(&mut state, reason, run);
                 state.pauses = self.0.producers.iter().map(ProducerGate::pause).collect();
                 self.0
                     .gate
@@ -249,7 +383,7 @@ impl RestartCoordinator {
 
 /// Same runs with the same policy, goal, team and lane; descriptors may differ.
 #[cfg(target_os = "linux")]
-fn same_members(left: &public::Recipes, right: &public::Recipes) -> bool {
+pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> bool {
     let stripped = |recipes: &public::Recipes| {
         let mut recipes = recipes.clone();
         recipes
@@ -259,4 +393,20 @@ fn same_members(left: &public::Recipes, right: &public::Recipes) -> bool {
     };
     let left = stripped(left);
     left.is_some() && left == stripped(right)
+}
+
+#[cfg(target_os = "linux")]
+fn observation_failure(error: &RuntimeError) -> Observed {
+    match error {
+        RuntimeError::RestartLedgerChanged => Observed::Again,
+        RuntimeError::RestartAuthorityChanged { run_id } => Observed::Cancel(
+            PreparationFailure::MemberChanged,
+            Some(FailureCause::Run(*run_id)),
+        ),
+        RuntimeError::RestartRunUnavailable { run_id, .. } => Observed::Cancel(
+            PreparationFailure::RecipeUnavailable,
+            Some(FailureCause::Run(*run_id)),
+        ),
+        _ => Observed::Cancel(classify_failure(error), None),
+    }
 }

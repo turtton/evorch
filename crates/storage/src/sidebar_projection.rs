@@ -31,41 +31,9 @@ impl crate::StorageHandle {
     ) -> Result<SidebarProjectionSnapshot, StorageError> {
         self.lane_job(false, move |conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let mut lanes = Vec::new();
-            let mut projection_pending = false;
-            let mut revision_floors = BTreeMap::new();
-            for id in thread_ids {
-                if let Some(lane) = crate::repo::lanes::get_by_thread(&tx, &id)? {
-                    projection_pending |= tx.query_row(
-                        "SELECT management_projection_revision < management_revision FROM lanes WHERE lane_id=?1",
-                        [&lane.lane_id], |row| row.get::<_, bool>(0),
-                    )?;
-                    lanes.push(lane);
-                }
-                if let Some(thread) = crate::repo::threads::get(&tx, &id)? {
-                    revision_floors.insert(
-                        id,
-                        (
-                            thread.archive_revision.unwrap_or(0),
-                            thread.pin_revision.unwrap_or(0),
-                        ),
-                    );
-                }
-            }
-            let fence = SidebarMembershipFence {
-                topology_revision: crate::repo::lane_management::topology_revision(&tx)?,
-                management_revisions: lanes
-                    .iter()
-                    .map(|lane| (lane.lane_id.clone(), lane.management_revision))
-                    .collect(),
-            };
+            let snapshot = membership_snapshot(&tx, thread_ids)?;
             tx.commit()?;
-            Ok(SidebarProjectionSnapshot {
-                fence,
-                lanes,
-                projection_pending,
-                revision_floors,
-            })
+            Ok(snapshot)
         })
     }
 
@@ -77,7 +45,7 @@ impl crate::StorageHandle {
         fence: SidebarMembershipFence,
         acknowledge: bool,
     ) -> Result<usize, StorageError> {
-        self.lane_job(true, move |conn| {
+        self.thread_ledger_job(move |conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if crate::repo::lane_management::topology_revision(&tx)? != fence.topology_revision {
                 return Err(StorageError::LaneManagement(
@@ -105,4 +73,55 @@ impl crate::StorageHandle {
             Ok(skipped)
         })
     }
+}
+
+impl crate::Database {
+    /// Read-only observation; callers fence concurrent ledger writes. Do not
+    /// keep a read transaction open across a whole sidebar or across file I/O.
+    pub fn sidebar_projection_snapshot(
+        &self,
+        thread_ids: Vec<String>,
+    ) -> Result<SidebarProjectionSnapshot, StorageError> {
+        membership_snapshot(&self.conn, thread_ids)
+    }
+}
+
+fn membership_snapshot(
+    conn: &rusqlite::Connection,
+    thread_ids: Vec<String>,
+) -> Result<SidebarProjectionSnapshot, StorageError> {
+    let mut lanes = Vec::new();
+    let mut projection_pending = false;
+    let mut revision_floors = BTreeMap::new();
+    for id in thread_ids {
+        if let Some(lane) = crate::repo::lanes::get_by_thread(conn, &id)? {
+            projection_pending |= conn.query_row(
+                "SELECT management_projection_revision < management_revision FROM lanes WHERE lane_id=?1",
+                [&lane.lane_id], |row| row.get::<_, bool>(0),
+            )?;
+            lanes.push(lane);
+        }
+        if let Some(thread) = crate::repo::threads::get(conn, &id)? {
+            revision_floors.insert(
+                id,
+                (
+                    thread.archive_revision.unwrap_or(0),
+                    thread.pin_revision.unwrap_or(0),
+                ),
+            );
+        }
+    }
+    let fence = SidebarMembershipFence {
+        topology_revision: crate::repo::lane_management::topology_revision(conn)?,
+        management_revisions: lanes
+            .iter()
+            .map(|lane| (lane.lane_id.clone(), lane.management_revision))
+            .collect(),
+    };
+    Ok(SidebarProjectionSnapshot {
+        fence,
+        lanes,
+        projection_pending,
+        revision_floors,
+    })
 }

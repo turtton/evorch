@@ -5,6 +5,49 @@ use crate::runtime::HookPoint;
 use std::sync::{Arc, atomic::Ordering};
 
 #[tokio::test]
+async fn writer_ack_can_finish_before_restart_checks_ledger_under_quiesce() {
+    let fixture = Fixture::new(0);
+    let runtime = &fixture.runtime;
+    let writer = fixture._storage.handle();
+    let membership = writer
+        .sidebar_projection_snapshot(vec!["t".into()])
+        .unwrap();
+    let observed = writer.observe_thread_ledger().unwrap();
+    let quiesce = &runtime.shared.quiesce;
+    std::thread::scope(|scope| {
+        let guard = quiesce.lock();
+        let (beginning, wait_to_begin) = std::sync::mpsc::channel();
+        let begin = scope.spawn(move || {
+            let registration = quiesce.manual_launch_gate.lock().unwrap();
+            beginning.send(()).unwrap();
+            runtime.begin_restart_quiesce_guarded(true, &registration, Some(&observed))
+        });
+        wait_to_begin.recv().unwrap();
+        // A live checkpoint can hold this same runtime mutex while waiting
+        // for an ACK queued behind a sidebar write on the single writer.
+        writer
+            .project_sidebar_threads(
+                vec![storage::threads::ThreadUpsert {
+                    thread_id: "t".into(),
+                    archived: Some(true),
+                    archive_revision: 1,
+                    ..Default::default()
+                }],
+                membership.fence,
+                true,
+            )
+            .unwrap();
+        writer.flush_resume_intents().unwrap();
+        drop(guard);
+        assert!(matches!(
+            begin.join().unwrap(),
+            Err(RuntimeError::RestartLedgerChanged)
+        ));
+    });
+    assert_eq!(runtime.quiesce_state(), QuiesceState::Running);
+}
+
+#[tokio::test]
 async fn preflight_failure_does_not_park_or_clear_storage_health() {
     let f = Fixture::new(0);
     f.runtime.shared.quiesce.fail("existing failure");

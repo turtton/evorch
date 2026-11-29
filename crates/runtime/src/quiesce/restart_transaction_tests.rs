@@ -499,12 +499,13 @@ async fn a_snapshot_committed_but_not_yet_named_by_the_intent_is_an_observation_
             let _ = seen.send((
                 runtime.prepare_restart_quiesce(&observed).err(),
                 runtime.restart_recipe_inventory().err(),
+                runtime.restart_recipe_diagnostic_members(),
                 runtime.observe_restart_recipes(),
             ));
         },
     );
     f.model.release.add_permits(1);
-    let (fresh, inventory, during) = between.await.unwrap();
+    let (fresh, inventory, members_for_diagnostics, during) = between.await.unwrap();
     assert!(
         matches!(fresh, Some(RuntimeError::RestartObservationChanged)),
         "a fresh preflight in the window: {fresh:?}"
@@ -512,6 +513,16 @@ async fn a_snapshot_committed_but_not_yet_named_by_the_intent_is_an_observation_
     assert!(
         matches!(inventory, Some(RuntimeError::RestartObservationChanged)),
         "the recipe inventory in the window: {inventory:?}"
+    );
+    assert_eq!(
+        members_for_diagnostics.unwrap(),
+        vec![crate::RestartRecipeDiagnosticMember {
+            run,
+            parent: None,
+            thread: Some("thread".into()),
+            active: true,
+            lane: false,
+        }]
     );
     // The run has named its snapshots and asks the provider again.
     f.model.entered.notified().await;

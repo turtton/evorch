@@ -567,6 +567,30 @@ async fn host_seal_failure_after_marker_keeps_stop_terminal_only() {
     assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn learning_tail_drain_failure_is_not_classified_as_storage() {
+    let (_dir, mut host) = boot().await;
+    let core = RestartCoordinator::new(&host);
+    let weak = Arc::downgrade(&core.0);
+    *core.0.after_host_drain.lock().unwrap() = Some(Box::new(move || {
+        let core = weak.upgrade().unwrap();
+        let pause = core.state.lock().unwrap().learning_pause.take().unwrap();
+        assert!(core.runtime.resume_learning(pause));
+        assert!(matches!(
+            core.runtime.check_restart_preparation(),
+            Err(RuntimeError::RestartBusy)
+        ));
+    }));
+    let id = core.request().unwrap();
+    assert!(core.wait_sealed(id).await.is_err());
+    assert_eq!(core.snapshot().phase, RestartPhase::FailedClosed);
+    let diagnostic = core.preparation_diagnostic(id).unwrap();
+    assert_eq!(diagnostic.stage, PreparationStage::LearningDrain);
+    assert_eq!(diagnostic.reason, PreparationFailure::DrainFailed);
+    assert!(!diagnostic.retryable);
+    assert!(host.shutdown().await.is_err());
+}
+
 #[derive(Default)]
 struct CompactionBarrier {
     entered: tokio::sync::Notify,
