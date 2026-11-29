@@ -337,6 +337,10 @@ impl AgentModel for SwitchableModel {
         self.current().binding_preview(role, category)
     }
 
+    fn category_configured(&self, role: Role, category: &str) -> bool {
+        self.current().category_configured(role, category)
+    }
+
     fn catalog_context_window(&self, selected_model: &str) -> Option<u64> {
         self.current().catalog_context_window(selected_model)
     }

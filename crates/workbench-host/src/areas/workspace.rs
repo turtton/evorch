@@ -71,13 +71,10 @@ struct Service {
     /// Threads the core already registered (or found) in the sidebar, so that
     /// a follow-up message does not take the file lock again.
     registered: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// Threads this core created from a chat message that the quick model has
-    /// not been asked to title yet (see `title`).
-    untitled: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Threads whose title the quick model was asked for by this core (see `title`).
+    title_asked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Where the title request runs; none for a service without a host.
     tasks: Option<super::AreaTasks>,
-    /// Whether the `quick` category is configured, read from the saved file.
-    quick_configured: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Reproject all saved state at startup too: a failed mirror may have been
     /// followed by a crash, leaving no in-memory retry information.
     needs_projection: AtomicBool,
@@ -99,8 +96,9 @@ pub struct NewThread<'a> {
     pub thread: &'a WireThread,
     /// The first line of what the user said; empty keeps a placeholder title.
     pub title_hint: &'a str,
-    /// The title is provisional: the quick model replaces it after the first
-    /// message unless the user renames the thread first.
+    /// The title is provisional: when the applied model defines the `quick`
+    /// category, it replaces the first line after a message is accepted, unless
+    /// the user renames the thread first.
     pub title_by_model: bool,
     /// The root directory the project directory knows, for a project that the
     /// sidebar does not list yet.
@@ -254,13 +252,8 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
-                untitled: Default::default(),
+                title_asked: Default::default(),
                 tasks: Some(handles.tasks.clone()),
-                quick_configured: Some({
-                    let dir = handles.config_dir.clone();
-                    let startup = handles.config.clone();
-                    Arc::new(move || title::quick_configured(&dir, &startup))
-                }),
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: Some({
                     let archive = handles.scratch_archive.clone();
@@ -301,9 +294,8 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
-                untitled: Default::default(),
+                title_asked: Default::default(),
                 tasks: None,
-                quick_configured: None,
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: None,
             })),
@@ -677,8 +669,13 @@ impl Service {
             .map_or_else(now_seconds, |lane| lane.created_at);
         if let Some(record) = document.sidebar.threads.iter_mut().find(|t| t.id == id) {
             record.model_preference = parent_preference;
-            record.title_is_placeholder =
-                lane.is_none() && (new.title_by_model || title.is_empty());
+            record.title_is_placeholder = lane.is_none()
+                && (title.is_empty()
+                    || (new.title_by_model
+                        && new
+                            .project_root
+                            .as_deref()
+                            .is_some_and(|root| self.quick_model(root).is_some())));
             record.created_at = now;
             record.chat_role = Some(if lane.is_some() || new.orchestrator {
                 ThreadChatRole::Orchestrator
@@ -703,12 +700,6 @@ impl Service {
             .map_err(|e| e.to_string())?;
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
-        if new.title_by_model && lane.is_none() {
-            self.untitled
-                .lock()
-                .unwrap()
-                .insert(new.thread.as_str().to_owned());
-        }
         self.registered
             .lock()
             .unwrap()

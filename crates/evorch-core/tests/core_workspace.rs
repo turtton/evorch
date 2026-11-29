@@ -93,18 +93,28 @@ async fn open_with(root: &Path, sockets: &Path, model: Arc<dyn AgentModel>) -> B
 
 /// A sidebar that lists project `p` at `repo`, with the threads named.
 async fn world(threads: &[&str]) -> World {
-    world_with(threads, Arc::new(Idle), "").await
+    world_with(threads, Arc::new(Idle)).await
 }
 
-/// [`world`] with another model and the text of the user's `config.toml`.
-async fn world_with(threads: &[&str], model: Arc<dyn AgentModel>, config: &str) -> World {
+/// [`world`] with another model.
+async fn world_with(threads: &[&str], model: Arc<dyn AgentModel>) -> World {
+    world_marked(threads, &[], model).await
+}
+
+/// [`world_with`] where the named threads are saved as placeholders.
+async fn world_placeholders(placeholders: &[&str], model: Arc<dyn AgentModel>) -> World {
+    world_marked(&[], placeholders, model).await
+}
+
+async fn world_marked(
+    threads: &[&str],
+    placeholders: &[&str],
+    model: Arc<dyn AgentModel>,
+) -> World {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("repo")).unwrap();
     std::fs::create_dir_all(root.join("config")).unwrap();
-    if !config.is_empty() {
-        std::fs::write(root.join("config/config.toml"), config).unwrap();
-    }
     let repo = root.join("repo");
     let store = SidebarStore::new(root.join("config/sidebar.json"));
     let mut document = SidebarDocument::default();
@@ -112,12 +122,10 @@ async fn world_with(threads: &[&str], model: Arc<dyn AgentModel>, config: &str) 
         .sidebar
         .add_project(StateProject::new("p"), "Saved repo", &repo)
         .unwrap();
-    for id in threads {
-        document.sidebar.threads.push(ThreadRecord::new(
-            StateThread::new(*id),
-            StateProject::new("p"),
-            *id,
-        ));
+    for id in threads.iter().chain(placeholders) {
+        let mut record = ThreadRecord::new(StateThread::new(*id), StateProject::new("p"), *id);
+        record.title_is_placeholder = placeholders.contains(id);
+        document.sidebar.threads.push(record);
     }
     document.sidebar.refresh_derived();
     {
@@ -358,17 +366,25 @@ async fn what_a_user_granted_is_declared_again_after_the_core_restarts() {
 }
 
 /// Answers a title request with `answer` and any other request with "idle",
-/// remembering both so a test can see what each was asked.
+/// remembering both so a test can see what each was asked. It defines the
+/// `quick` category when `configured`; a title request waits for `release`
+/// when a test holds it back, after saying it `entered`.
 struct Titler {
     answer: &'static str,
+    configured: bool,
+    entered: tokio::sync::Notify,
+    release: Option<tokio::sync::Notify>,
     titles: std::sync::Mutex<Vec<(Option<String>, bool, String)>>,
     conversations: std::sync::Mutex<Vec<String>>,
 }
 
 impl Titler {
-    fn new(answer: &'static str) -> Arc<Self> {
+    fn new(answer: &'static str, configured: bool, held: bool) -> Arc<Self> {
         Arc::new(Self {
             answer,
+            configured,
+            entered: Default::default(),
+            release: held.then(Default::default),
             titles: Default::default(),
             conversations: Default::default(),
         })
@@ -394,6 +410,10 @@ impl AgentModel for Titler {
                 matches!(role, Role::Worker),
                 text_of(messages),
             ));
+            self.entered.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
             self.answer
         } else {
             self.conversations.lock().unwrap().push(text_of(messages));
@@ -414,28 +434,28 @@ impl AgentModel for Titler {
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "core-workspace-titler".into()
     }
+    fn category_configured(&self, role: Role, category: &str) -> bool {
+        self.configured && matches!(role, Role::Worker) && category == "quick"
+    }
 }
 
-const QUICK: &str = r#"
-[providers.local]
-type = "openai-compatible"
-base_url = "http://127.0.0.1:9"
-models = ["local-model"]
-default_model = "local-model"
-[routing.routes]
-fixture = [{ profile = "local", model = "local-model" }]
-[agents.worker.categories.quick]
-models = [{ route = "fixture" }]
-"#;
+fn thread_record(w: &World, thread: &str) -> ThreadRecord {
+    w.saved()
+        .sidebar
+        .threads
+        .into_iter()
+        .find(|t| t.id.to_string() == thread)
+        .unwrap()
+}
 
-// Given: a core whose `quick` category is configured, and a new conversation
+// Given: a core whose applied model defines `quick`, and a new conversation
 // When: its first message is accepted, then a follow-up is sent
 // Then: the quick Worker is asked once, in a request of its own, and its title
 //       replaces the first line; the conversation never carried the request
 #[tokio::test(flavor = "multi_thread")]
 async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
-    let titler = Titler::new("Release planning");
-    let mut w = world_with(&[], titler.clone(), QUICK).await;
+    let titler = Titler::new("Release planning", true, false);
+    let mut w = world_with(&[], titler.clone()).await;
     let mut events = w
         .core
         .host
@@ -449,29 +469,18 @@ async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
         .unwrap();
 
     w.start_conversation("p", "fresh", "Plan the release\nwith details");
+    assert!(thread_record(&w, "fresh").title_is_placeholder);
     loop {
         let envelope = events.recv().await.expect("the subscription is open");
         if matches!(
             envelope.event,
             workbench_protocol::events::UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
-        ) && w
-            .saved()
-            .sidebar
-            .threads
-            .iter()
-            .any(|t| t.title == "Release planning")
+        ) && thread_record(&w, "fresh").title == "Release planning"
         {
             break;
         }
     }
-    let saved = w.saved();
-    let record = saved
-        .sidebar
-        .threads
-        .iter()
-        .find(|t| t.id.to_string() == "fresh")
-        .unwrap();
-    assert!(!record.title_is_placeholder);
+    assert!(!thread_record(&w, "fresh").title_is_placeholder);
 
     w.start_conversation("p", "fresh", "and more");
     w.core.shutdown().await.unwrap();
@@ -493,23 +502,68 @@ async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
     );
 }
 
-// Given: no `quick` category in the configuration
-// When: a conversation starts
-// Then: no model is asked for a title and the first line stays
+// Given: a title request that is still waiting for its answer
+// When: the user renames the thread, and only then is the answer given
+// Then: the rename stands
 #[tokio::test(flavor = "multi_thread")]
-async fn without_a_quick_category_the_first_line_stays_the_title() {
-    let titler = Titler::new("Never used");
-    let mut w = world_with(&[], titler.clone(), "").await;
+async fn a_rename_made_while_the_title_is_generated_is_kept() {
+    let titler = Titler::new("Generated title", true, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let work = w.core.area_work_notify();
 
     w.start_conversation("p", "fresh", "Plan the release");
-    w.core.shutdown().await.unwrap();
+    titler.entered.notified().await;
+    let detail = w.detail("fresh");
+    w.applied(WorkspaceCommand::RenameThread(RenameThread {
+        thread: ThreadId::new("fresh").unwrap(),
+        title: "My own name".into(),
+        expected_revision: detail.revision,
+    }));
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
 
-    assert!(titler.titles.lock().unwrap().is_empty());
-    assert!(
-        w.saved()
-            .sidebar
-            .threads
-            .iter()
-            .any(|t| t.title == "Plan the release")
+    let record = thread_record(&w, "fresh");
+    assert_eq!(
+        (record.title.as_str(), record.title_is_placeholder),
+        ("My own name", false)
     );
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a thread saved as a placeholder, as after a first message that was
+//        refused and a core that restarted
+// When: a message of it is accepted
+// Then: it is titled, though this core never registered it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_placeholder_is_titled_by_the_next_accepted_message() {
+    let titler = Titler::new("Release planning", true, true);
+    let mut w = world_placeholders(&["fresh"], titler.clone()).await;
+    let work = w.core.area_work_notify();
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    titler.entered.notified().await;
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    assert_eq!(thread_record(&w, "fresh").title, "Release planning");
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: an applied model without the `quick` category
+// When: a conversation starts
+// Then: it is no placeholder and no model is ever asked for a title
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_quick_category_the_first_line_stays_the_title() {
+    let titler = Titler::new("Never used", false, false);
+    let mut w = world_with(&[], titler.clone()).await;
+
+    w.start_conversation("p", "fresh", "Plan the release");
+
+    let record = thread_record(&w, "fresh");
+    assert_eq!(
+        (record.title.as_str(), record.title_is_placeholder),
+        ("Plan the release", false)
+    );
+    assert!(titler.titles.lock().unwrap().is_empty());
+    w.core.shutdown().await.unwrap();
 }

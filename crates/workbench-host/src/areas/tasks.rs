@@ -37,6 +37,7 @@ pub enum SpawnError {
 
 /// Resolves when the host asks the task to stop. A task must then finish what
 /// it holds (flush, release, join its own children) and return.
+#[derive(Clone)]
 pub struct StopSignal(watch::Receiver<bool>);
 
 impl StopSignal {
