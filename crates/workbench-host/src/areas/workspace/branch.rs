@@ -24,6 +24,22 @@ pub(super) fn fork_origin(record: &ThreadRecord) -> Option<BranchOrigin> {
     })
 }
 
+pub(crate) fn read_recorded_fork(
+    store: &SidebarStore,
+    thread: &str,
+) -> Result<Option<(BranchOrigin, Option<ThreadChatRole>)>, StoreError> {
+    // The sidebar is atomically replaced. No repair/write on this lookup:
+    // sending may read a branch whose mirror has not been installed yet.
+    let document = store.read_unlocked()?;
+    let id = ThreadId::new(thread);
+    Ok(document
+        .sidebar
+        .threads
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| Some((fork_origin(t)?, t.chat_role))))
+}
+
 impl WorkspaceArea {
     pub(crate) fn recorded_fork(
         &self,
@@ -32,19 +48,7 @@ impl WorkspaceArea {
         let Some(service) = &self.inner else {
             return Ok(None);
         };
-        // The sidebar is atomically replaced. No repair/write on this lookup:
-        // sending may read a branch whose mirror has not been installed yet.
-        let document = service
-            .store
-            .read_unlocked()
-            .map_err(|e| internal(&e.to_string()))?;
-        let id = ThreadId::new(thread.as_str());
-        Ok(document
-            .sidebar
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(|t| Some((fork_origin(t)?, t.chat_role))))
+        read_recorded_fork(&service.store, thread.as_str()).map_err(|e| internal(&e.to_string()))
     }
 
     pub(crate) fn reserve_branch(

@@ -115,6 +115,7 @@ pub struct WorkspaceArea {
 mod archive_read;
 mod branch;
 pub use archive_read::{SidebarArchiveReader, SidebarThreadArchive};
+pub(crate) use branch::read_recorded_fork;
 
 fn unwired() -> WorkbenchError {
     WorkbenchError::new(

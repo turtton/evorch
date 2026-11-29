@@ -78,13 +78,6 @@ impl CommandHost {
         Ok(recorded.map(reserved))
     }
 
-    pub(in crate::ingress) fn recorded_goal_fork(
-        &self,
-        thread: &ThreadId,
-    ) -> Result<Option<ReservedFork>, WorkbenchError> {
-        Ok(self.areas.workspace.recorded_fork(thread)?.map(reserved))
-    }
-
     fn validate_fork_source(
         &self,
         project: &ProjectId,

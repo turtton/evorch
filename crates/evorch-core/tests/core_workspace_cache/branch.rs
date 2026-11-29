@@ -613,28 +613,58 @@ async fn rejected_first_fork_role_leaves_attachment_discardable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_goal_cannot_start_an_unseeded_root_on_an_unopened_branch() {
-    use workbench_protocol::{commands::SubmitGoal, namespaces::ExecutionCommand};
+async fn only_chat_can_start_the_root_of_an_unopened_branch() {
+    use workbench_protocol::{
+        commands::{CommandResult, SubmitGoal, ThreadTarget},
+        ids::{ClientId, InvocationId},
+        namespaces::{
+            ExecutionCommand, ExecutionResult,
+            execution::invocation::{InvocationOwnership, InvocationRole, StartInvocation},
+        },
+    };
     let world = BranchWorld::new().await;
     let mut core = unopened_branch(&world).await;
+    let thread = ThreadId::new("child").unwrap();
+    let cli_id = ClientId::new("branch-cli").unwrap();
+    let _cli_connection = core.host.lock().unwrap().connections().open(cli_id.clone());
+    let cli = Provenance::human(Surface::Cli, cli_id);
     let goal = SubmitGoal {
         project: ProjectId::new("p").unwrap(),
-        thread: ThreadId::new("child").unwrap(),
-        objective: "not an initial chat message".into(),
+        thread: thread.clone(),
+        objective: "check the source reply".into(),
         references: vec![],
         constraints: vec![],
         delegation: None,
     };
+    let submit_goal = Command::Execution(ExecutionCommand::SubmitGoal(goal.clone()));
+    let invocation = |name, role| {
+        Command::Execution(ExecutionCommand::StartInvocation(StartInvocation {
+            invocation: InvocationId::new(name).unwrap(),
+            project_root: world.project.root().to_string_lossy().into_owned(),
+            role,
+            prompt: "follow up from CLI on the saved chat".into(),
+            thread: Some(thread.clone()),
+        }))
+    };
+    let worker = invocation("worker", InvocationRole::Worker);
+    let reviewer = invocation("reviewer", InvocationRole::Reviewer);
     let before = db_counts(&core);
-    for request in [
-        Command::Execution(ExecutionCommand::SubmitGoal(goal.clone())),
-        Command::Conversation(ConversationCommand::CreateGoal(goal)),
+    for (request, who) in [
+        (submit_goal.clone(), local_desktop()),
+        (
+            Command::Conversation(ConversationCommand::CreateGoal(goal)),
+            local_desktop(),
+        ),
+        (worker.clone(), cli.clone()),
+        (worker.clone(), cli.clone()),
+        (reviewer.clone(), cli.clone()),
+        (reviewer, cli.clone()),
     ] {
         let rejected = core
             .host
             .lock()
             .unwrap()
-            .handle_command(request, local_desktop())
+            .handle_command(request, who)
             .unwrap_err();
         assert_eq!(rejected.code, ErrorCode::InvalidRequest);
         assert!(
@@ -646,6 +676,93 @@ async fn a_goal_cannot_start_an_unseeded_root_on_an_unopened_branch() {
     assert!(history(&core, "child").is_empty());
     assert_eq!(world.provider.requests().len(), 1);
 
+    // A binding left by a first send that stopped before saving context does
+    // not make the reserved fork eligible for an unseeded CLI start.
+    rusqlite::Connection::open(&core.storage_config().db_path)
+        .unwrap()
+        .execute(
+            "UPDATE threads SET root_run_id='00000000-0000-4000-8000-000000000041' WHERE thread_id='child'",
+            [],
+        )
+        .unwrap();
+    assert!(core.runtime.latest_chat_run("child").unwrap().is_none());
+    let rejected = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(worker.clone(), cli.clone())
+        .unwrap_err();
+    assert_eq!(rejected.code, ErrorCode::InvalidRequest);
+    assert!(rejected.message.contains("send a chat message"));
+    assert_eq!(db_counts(&core), before);
+    assert!(history(&core, "child").is_empty());
+    assert_eq!(world.provider.requests().len(), 1);
+
+    let mut turns = CompletedTurns::observe(&core);
+    world.answer("child began from inherited history");
+    let child = send(&core, input("child", "first-child", "begin with chat"));
+    turns.next(&mut core, "child", &child).await;
+
+    world.provider.enqueue(vec![
+        cache::Step::Text("the source replied with 'saved reply'".into()),
+        cache::call_with(
+            "submit_goal_check",
+            // SubmitGoal creates epoch 0, delivering its input advances it,
+            // and the first automatic self-check advances it once more.
+            serde_json::json!({"epoch":2,"checks":[{"criterion":0,"met":true,"evidence":"Compared the first assistant reply, saved reply."}]}),
+        ),
+        cache::Step::Text("confirmed the saved reply".into()),
+    ]);
+    let accepted = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(submit_goal, local_desktop())
+        .unwrap();
+    assert_eq!(accepted.run_id, Some(child.clone()));
+    turns.next(&mut core, "child", &child).await;
+
+    core.host
+        .lock()
+        .unwrap()
+        .handle_command(
+            Command::Execution(ExecutionCommand::StopChat(ThreadTarget { thread })),
+            local_desktop(),
+        )
+        .unwrap();
+    let child_runtime = child.as_str().parse().unwrap();
+    assert_eq!(
+        core.runtime.wait(child_runtime).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    assert_eq!(
+        core.runtime.latest_chat_run("child").unwrap(),
+        Some(child_runtime)
+    );
+
+    world.answer("CLI can continue after the branch has saved chat");
+    let started = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(worker, cli)
+        .unwrap();
+    let Some(CommandResult::Execution(ExecutionResult::InvocationStarted(started))) =
+        started.result.as_deref()
+    else {
+        panic!("expected an invocation start: {started:?}");
+    };
+    assert!(!started.already_started);
+    assert_eq!(started.ownership, InvocationOwnership::OwnsRun);
+    assert_ne!(started.run, child);
+    assert_eq!(
+        core.runtime
+            .wait(started.run.as_str().parse().unwrap())
+            .await
+            .unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    world.provider.assert_drained();
     core.shutdown().await.unwrap();
 }
 

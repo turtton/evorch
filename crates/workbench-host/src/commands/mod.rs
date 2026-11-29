@@ -19,6 +19,7 @@ mod lanes;
 mod question;
 mod recovery;
 pub use recovery::RootRecoveryGuard;
+mod root;
 mod stop;
 mod types;
 
@@ -535,7 +536,7 @@ impl CommandService {
             }
             HostCommand::StopRun { thread_id, run_id } => self.stop_run(thread_id, run_id),
             HostCommand::StopChat { thread_id } => self.stop_chat(thread_id),
-            HostCommand::SubmitGoal(submission) => self.submit_goal(submission, reserved_fork),
+            HostCommand::SubmitGoal(submission) => self.submit_goal(submission),
             HostCommand::SetGoalReview {
                 thread_id,
                 goal_id,

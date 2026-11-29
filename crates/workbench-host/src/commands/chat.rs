@@ -483,13 +483,6 @@ impl CommandService {
         // Existing live and recoverable roots returned above. A stopped root
         // that never saved context may fall through here even with a binding.
         let seed = match (submission.fork_seed, reserved_fork) {
-            (_, Some(_)) if initial.initial_thread_goal.is_some() => {
-                return vec![HostEvent::chat_rejected(
-                    &thread_id,
-                    RejectKind::Invalid,
-                    "send a chat message before starting a goal in this branch",
-                )];
-            }
             (None, Some(fork)) => {
                 if fork.role_differs(submission.composer_role) {
                     return vec![HostEvent::chat_rejected(
@@ -503,9 +496,7 @@ impl CommandService {
             (seed, _) => seed,
         };
         let worker = submission.composer_role == ComposerRole::Worker;
-        let _guard = self.handle.enter();
-        let seeded = seed.is_some();
-        let run_id = self.runtime.delegate_chat_seeded(
+        let run_id = self.start_chat_root(
             &thread_id,
             match submission.composer_role {
                 ComposerRole::Worker => Role::Worker,
@@ -524,23 +515,11 @@ impl CommandService {
         );
         let run_id = match run_id {
             Ok(run_id) => run_id,
-            Err(error) => {
-                let kind = match &error {
-                    runtime::RuntimeError::RunRestoreFailed { reason, .. } if seeded => {
-                        match reason {
-                            runtime::RunRestoreFailure::ThreadDeleted(_) => RejectKind::NotFound,
-                            runtime::RunRestoreFailure::StorageNotConfigured => {
-                                RejectKind::Unavailable
-                            }
-                            _ => RejectKind::RestoreBlocked,
-                        }
-                    }
-                    _ => RejectKind::Failed,
-                };
+            Err((kind, reason)) => {
                 return vec![HostEvent::ChatRejected {
                     kind,
                     thread_id,
-                    reason: error.to_string(),
+                    reason,
                 }];
             }
         };
