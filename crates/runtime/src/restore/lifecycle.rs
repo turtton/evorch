@@ -5,6 +5,7 @@ use crate::quiesce::LifecycleInterrupt;
 use providers::{ContentBlock, Message, Role, ToolResultContent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use storage::recovery::restart::restart_digest;
 
 #[cfg(test)]
 mod tests {
@@ -149,10 +150,8 @@ mod tests {
             outcome: JoinedShutdownOutcome::InterruptedBeforeEffect {
                 operation: ShutdownOperation::EvalApplyConfig,
             },
-            normalized_result_digest: storage::recovery::restart::restart_digest(
-                &wave[1].content[0],
-            )
-            .unwrap(),
+            call_digest: restart_digest(&wave[0].content[0]).unwrap(),
+            normalized_result_digest: restart_digest(&wave[1].content[0]).unwrap(),
         };
         let joins = std::slice::from_ref(&observation);
         let id = run_id.to_string();
@@ -196,6 +195,26 @@ mod tests {
                 }
             )
             .is_err()
+        );
+        let mut changed_args = wave.clone();
+        let ContentBlock::ToolUse { input, .. } = &mut changed_args[0].content[0] else {
+            unreachable!()
+        };
+        *input = serde_json::json!({"plan_id": "different"});
+        let mut rewritten = evidence.clone();
+        rewritten.result_digest = rewritten
+            .digest(&changed_args[0].content[0], &changed_args[1].content[0])
+            .unwrap();
+        assert!(
+            verify(
+                &changed_args,
+                &LifecycleReceipt {
+                    after_dispatch: Some(Box::new(rewritten)),
+                    ..receipt.clone()
+                },
+            )
+            .is_err(),
+            "a recomputed receipt cannot change the dispatch's recorded ToolUse"
         );
         for wrong in [
             JoinedShutdownCall {
@@ -299,12 +318,14 @@ pub struct ShutdownDispatchJoin {
     wave: u64,
     task_id: String,
     outcome: JoinedShutdownOutcome,
+    /// Original ToolUse block from the message wave, before executor rewriting.
+    call_digest: String,
     normalized_result_digest: String,
 }
 
 impl JoinedShutdownCall {
     fn digest(&self, call: &ContentBlock, result: &ContentBlock) -> Option<String> {
-        storage::recovery::restart::restart_digest(&(
+        restart_digest(&(
             "joined-shutdown-call-v5",
             self.run_id,
             &self.incarnation,
@@ -317,17 +338,32 @@ impl JoinedShutdownCall {
         ))
         .ok()
     }
+}
 
-    fn matches(
-        &self,
-        call: &ContentBlock,
-        result: &ContentBlock,
-        parts: &[ToolResultContent],
-        observed: &ShutdownDispatchJoin,
-    ) -> bool {
-        let ContentBlock::ToolUse { name, input, .. } = call else {
-            return false;
+impl ShutdownDispatchJoin {
+    fn expected(&self, call: &ContentBlock, result: &ContentBlock) -> Option<JoinedShutdownCall> {
+        let ContentBlock::ToolUse { id, name, input } = call else {
+            return None;
         };
+        let ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error: true,
+        } = result
+        else {
+            return None;
+        };
+        if id != &self.call_id
+            || tool_call_id != id
+            || self.incarnation.trim().is_empty()
+            || self.execution_attempt == 0
+            || self.wave == 0
+            || self.task_id.trim().is_empty()
+            || restart_digest(call).ok()? != self.call_digest
+            || restart_digest(result).ok()? != self.normalized_result_digest
+        {
+            return None;
+        }
         let (operation_ok, marker) = match self.outcome {
             JoinedShutdownOutcome::InterruptedBeforeEffect { operation } => {
                 let action = input.get("action");
@@ -353,23 +389,20 @@ impl JoinedShutdownCall {
             }
             JoinedShutdownOutcome::FirstAttemptCompletedRetryInterrupted => (true, BEFORE_RETRY),
         };
-        operation_ok
-            && !self.incarnation.trim().is_empty()
-            && self.execution_attempt != 0
-            && self.wave != 0
-            && !self.joined_task.trim().is_empty()
-            && observed.run_id == self.run_id
-            && observed.incarnation == self.incarnation
-            && observed.execution_attempt == self.execution_attempt
-            && observed.wave == self.wave
-            && observed.task_id == self.joined_task
-            && observed.outcome == self.outcome
-            && storage::recovery::restart::restart_digest(result)
-                .as_ref()
-                .ok()
-                == Some(&observed.normalized_result_digest)
-            && contains_marker(parts, |line| line == marker)
-            && self.digest(call, result).as_deref() == Some(&self.result_digest)
+        if !operation_ok || !contains_marker(content, |line| line == marker) {
+            return None;
+        }
+        let mut expected = JoinedShutdownCall {
+            run_id: self.run_id,
+            incarnation: self.incarnation.clone(),
+            execution_attempt: self.execution_attempt,
+            wave: self.wave,
+            joined_task: self.task_id.clone(),
+            outcome: self.outcome,
+            result_digest: String::new(),
+        };
+        expected.result_digest = expected.digest(call, result)?;
+        Some(expected)
     }
 }
 
@@ -425,11 +458,11 @@ fn matches_receipt(
         && match &receipt.after_dispatch {
             Some(evidence) => {
                 let mut observations = joins.iter().filter(|j| j.call_id == receipt.call_id);
+                let (Some(join), None) = (observations.next(), observations.next()) else {
+                    return false;
+                };
                 receipt.reason == LifecycleInterrupt::Shutdown
-                    && observations
-                        .next()
-                        .is_some_and(|join| evidence.matches(call, result, content, join))
-                    && observations.next().is_none()
+                    && join.expected(call, result).as_ref() == Some(evidence.as_ref())
             }
             None => {
                 !joins.iter().any(|join| join.call_id == receipt.call_id)

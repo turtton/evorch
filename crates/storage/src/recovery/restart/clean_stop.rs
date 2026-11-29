@@ -422,7 +422,37 @@ pub(super) fn seal(
     Ok(())
 }
 
-fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, StorageError> {
+pub(super) struct GenuineSeal {
+    id: String,
+    pub(super) revision: u64,
+    pub(super) digest: String,
+}
+
+enum Examined {
+    Genuine(GenuineSeal),
+    Damaged,
+}
+
+/// Classify errors from reading and verifying one identified candidate. An
+/// unreadable ID or an execution error is not evidence of a damaged seal.
+fn examine(conn: &Connection, id: &str, db_identity: &str) -> Result<Examined, StorageError> {
+    match verify_seal(conn, id, db_identity) {
+        Ok(seal) => Ok(Examined::Genuine(seal)),
+        Err(
+            StorageError::Serialization(_)
+            | StorageError::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..),
+            ),
+        ) => Ok(Examined::Damaged),
+        Err(error) => Err(error),
+    }
+}
+
+fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<GenuineSeal>, StorageError> {
     let b = &boot.0;
     if b.epoch == 0
         || b.build.is_empty()
@@ -432,14 +462,14 @@ fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, 
         return Err(invalid("cold boot identity mismatch"));
     }
     let mut query = conn.prepare(
-        "SELECT restart_id,revision FROM restart_transactions
+        "SELECT restart_id FROM restart_transactions
          WHERE format_version=?1 AND purpose='clean_stop' AND phase='sealed'
          AND db_identity=?2 AND config_identity=?3 AND handoff_version=?4 AND snapshot_version=?5
          AND storage_version=?6 AND seal_digest IS NOT NULL AND seal_revision=revision
          AND adopted_epoch IS NULL AND adopted_build IS NULL AND ticket_nonce_hash IS NULL
          ORDER BY restart_id",
     )?;
-    let headers: Vec<(String, u64)> = query
+    let ids: Vec<String> = query
         .query_map(
             params![
                 RESTART_FORMAT_VERSION,
@@ -449,19 +479,13 @@ fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, 
                 b.snapshot_version,
                 b.storage_version
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?
         .collect::<Result<_, _>>()?;
     let mut valid = Vec::new();
-    for (id, revision) in headers {
-        match verify_seal(conn, &id, revision, &b.db_identity) {
-            Ok(_) => valid.push((id, revision)),
-            // Reject damaged evidence, but don't claim uniqueness when an I/O
-            // or SQLite execution failure kept us from examining a candidate.
-            Err(StorageError::Serialization(_))
-            | Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
-            | Err(StorageError::Sqlite(rusqlite::Error::InvalidColumnType(..))) => {}
-            Err(error) => return Err(error),
+    for id in ids {
+        if let Examined::Genuine(seal) = examine(conn, &id, &b.db_identity)? {
+            valid.push(seal);
         }
     }
     Ok(valid)
@@ -470,9 +494,8 @@ fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, 
 pub(super) fn verify_seal(
     conn: &Connection,
     id: &str,
-    revision: u64,
     db_identity: &str,
-) -> Result<String, StorageError> {
+) -> Result<GenuineSeal, StorageError> {
     let tx = load(conn, id)?.ok_or_else(|| invalid("clean stop candidate missing"))?;
     require_clean(&tx)?;
     phase(tx.phase, RestartPhase::Sealed)?;
@@ -482,18 +505,22 @@ pub(super) fn verify_seal(
         .as_deref()
         .ok_or_else(|| invalid("clean stop capture missing"))?;
     let inventory = complete_capture(conn, &tx, capture)?;
+    let revision = tx.revision;
     let digest = seal_digest(&tx, db_identity, &inventory, revision)?;
     let header = format::restart_header(conn, id)?
         .and_then(|h| h.authority)
         .ok_or_else(|| invalid("clean stop header missing"))?;
     if header.db_identity != db_identity
-        || tx.revision != revision
         || header.seal_revision != Some(revision)
         || header.seal_digest.as_deref() != Some(&digest)
     {
         return Err(invalid("clean stop seal changed"));
     }
-    Ok(digest)
+    Ok(GenuineSeal {
+        id: id.to_owned(),
+        revision,
+        digest,
+    })
 }
 
 pub(super) fn adopt(
@@ -507,12 +534,19 @@ pub(super) fn adopt(
     let id = &tx.metadata.restart_id;
     let b = &boot.0;
     // A cold projection draws a fresh epoch; only planned exec reserves a successor.
-    if b.epoch == tx.metadata.old_epoch || candidates(conn, boot)? != [(id.clone(), tx.revision)] {
+    if b.epoch == tx.metadata.old_epoch {
+        return Err(invalid("clean stop boot must have a fresh epoch"));
+    }
+    let candidates = candidates(conn, boot)?;
+    let [seal] = candidates.as_slice() else {
+        return Err(invalid("clean stop lacks a unique seal for this boot"));
+    };
+    if seal.id != *id || seal.revision != tx.revision {
         return Err(invalid("clean stop lacks a unique seal for this boot"));
     }
     validate_capture(conn, tx)?;
     tools::require_provider_snapshots(conn, tx)?;
-    if verify_seal(conn, id, tx.revision, &b.db_identity)? != digest {
+    if seal.digest != digest {
         return Err(invalid("clean stop seal changed"));
     }
     conn.execute(
@@ -527,7 +561,12 @@ pub(crate) fn quarantine_ambiguous(
     boot: &ColdBoot,
     expected: &[(String, u64)],
 ) -> Result<(), StorageError> {
-    if expected.len() < 2 || candidates(conn, boot)? != expected {
+    if expected.len() < 2
+        || !candidates(conn, boot)?
+            .iter()
+            .map(|seal| (&seal.id, seal.revision))
+            .eq(expected.iter().map(|(id, revision)| (id, *revision)))
+    {
         return Err(invalid("ambiguous clean stop candidate set changed"));
     }
     // A separate transaction per seal could leave one falsely unique seal if

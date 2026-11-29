@@ -58,6 +58,24 @@ requires this evidence for members that have provider input.
 a clean seal in this change.** Cold startup still quarantines captured
 work, including a complete clean seal, and does not invoke the provider.
 
+PR3a fixes the evidence format and checks that would require another format or
+schema change if added later. The remaining checks belong to the PR3b issuers
+and adoption paths. The core and same-UID processes are inside the trust
+boundary; sandboxed tools are assumed unable to write to the state DB. These
+digests detect corrupt or inconsistent evidence, not coordinated forgery by
+someone able to rewrite the state DB.
+
+| Evidence | Source of truth | Validation point and owner |
+|---|---|---|
+| Seal, revision and DB identity | Same DB's relational header and immutable capture: metadata, expected members, manifests, edges, inventory and tools rows | PR3a `verify_seal` recomputes the digest in the writer transaction. `examine` excludes identified candidates with missing or malformed values or mismatches, without mutating them. An unreadable candidate ID, SQLite execution failure or unclassified error aborts the scan. |
+| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b supplies proof of the live instance lock and current eligibility before product adoption. |
+| Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b issues the receipt at the fenced dispatch boundary. |
+| Joined interruption or interrupted retry | Separate dispatch/join record for call/run, incarnation, attempt, wave, task and typed outcome; original `ToolUse` and normalized `ToolResult` from the message wave | PR3a runtime reconstructs the expected evidence from the join and compares the whole record. The join's call digest covers the full `ToolUse` block from the messages before executor argument rewriting, not the executor's internal arguments. The wave must contain one use and result per call. |
+| Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b records the call digest at dispatch and binds it to that task's join. It verifies the owner/incarnation/attempt/wave at issuance and does not infer provenance from tool text, a name fallback, or an approval registration. |
+| Pending follow-up cut | Captured pending IDs in order, matching the snapshot, intent revision and original `Accepted` receipts | PR3a checks the cut during capture and stages matching inputs before planned activation; PR3b uses the same contract for clean capture and cold activation. |
+| Predecessor tools | Ordered `restart_run_tools` rows | PR3a requires the rows for captured provider input and binds them into the seal; this is not a comparison of their contents with the provider request. |
+| Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b acceptance: derive the capture with `tool_snapshot` from the persisted intent; on adoption compare the persisted provider input's tools to `old.effective`. Validate the stable context and builtins against runtime authority and catalog. |
+
 ---
 
 # D-3a2 B1/B2a: distribution and additive ownership API

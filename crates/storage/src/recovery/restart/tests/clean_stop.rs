@@ -288,10 +288,9 @@ fn clean_seal_writer_arbitrates_deadline_abandon_and_lost_ack() {
                 (RestartPhase::Sealed, tx.revision + 1)
             );
             assert_eq!(authority.seal_revision, Some(after.revision));
-            assert_eq!(
-                authority.seal_digest.unwrap(),
-                verify_seal(&db.conn, "deadline", after.revision, &authority.db_identity).unwrap()
-            );
+            let verified = verify_seal(&db.conn, "deadline", &authority.db_identity).unwrap();
+            assert_eq!(verified.revision, after.revision);
+            assert_eq!(verified.digest, authority.seal_digest.unwrap());
         } else {
             assert!(!permit.committed());
             assert_eq!(
@@ -458,37 +457,134 @@ fn ambiguous_clean_seals_are_quarantined_together() {
 
 #[test]
 fn corrupted_seal_does_not_count_as_an_ambiguous_candidate() {
+    for (case, sql) in [
+        (
+            "digest mismatch",
+            "UPDATE restart_transactions SET seal_digest='corrupt' WHERE restart_id='bad'",
+        ),
+        (
+            "negative member count",
+            "UPDATE recovery_manifests SET member_count=-1 WHERE manifest_id='component/bad-run'",
+        ),
+        (
+            "incorrect column type",
+            "UPDATE recovery_manifests SET member_count=x'FF' WHERE manifest_id='component/bad-run'",
+        ),
+        (
+            "invalid UTF-8",
+            "UPDATE restart_transactions SET metadata_json=CAST(x'FF' AS TEXT) WHERE restart_id='bad'",
+        ),
+        (
+            "invalid JSON",
+            "UPDATE restart_transactions SET metadata_json='{' WHERE restart_id='bad'",
+        ),
+        (
+            "missing manifest",
+            "UPDATE restart_components SET manifest_id='missing' WHERE restart_id='bad'",
+        ),
+        (
+            "negative revision",
+            "UPDATE restart_transactions SET revision=-1,seal_revision=-1 WHERE restart_id='bad'",
+        ),
+    ] {
+        let db = Database::open_in_memory().unwrap();
+        let (good, bad) = two_clean_seals(&db);
+        if case == "negative revision" {
+            // Fault injection only: normal writes cannot violate the revision CHECK.
+            db.conn
+                .pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+        }
+        assert_eq!(db.conn.execute(sql, []).unwrap(), 1, "{case}");
+        if case == "negative revision" {
+            db.conn
+                .pragma_update(None, "ignore_check_constraints", false)
+                .unwrap();
+        }
+        assert!(
+            crate::recovery::write(
+                &db.conn,
+                Write::AmbiguousCleanStopQuarantine {
+                    boot: boot(&db, "config", 2),
+                    candidates: vec![("bad".into(), bad.revision), ("good".into(), good.revision)],
+                }
+            )
+            .is_err(),
+            "{case}: must not quarantine as an ambiguous pair"
+        );
+        let adopted = adopt_good_seal(&db, &good).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(adopted.phase, RestartPhase::Adopted, "{case}");
+        assert!(
+            db.conn
+                .query_row(
+                    "SELECT phase='sealed' AND adopted_epoch IS NULL FROM restart_transactions WHERE restart_id='bad'",
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap(),
+            "{case}: the scan must not consume or rewrite the damaged row"
+        );
+    }
+}
+
+#[test]
+fn sqlite_execution_error_prevents_adoption_of_another_clean_seal() {
     let db = Database::open_in_memory().unwrap();
-    let good = committed(&db, "good", 1);
-    let good = seal_with(&db, &good, authority(), true).unwrap();
-    let bad = committed(&db, "bad", 1);
-    let bad = seal_with(&db, &bad, authority(), true).unwrap();
+    let (good, _) = two_clean_seals(&db);
     db.conn
         .execute(
-            "UPDATE restart_transactions SET seal_digest='corrupt' WHERE restart_id='bad'",
+            "ALTER TABLE recovery_manifests RENAME TO unavailable_manifests",
             [],
         )
         .unwrap();
-    assert!(
-        crate::recovery::write(
-            &db.conn,
-            Write::AmbiguousCleanStopQuarantine {
-                boot: boot(&db, "config", 2),
-                candidates: vec![("bad".into(), bad.revision), ("good".into(), good.revision)],
-            }
-        )
-        .is_err()
-    );
-    let adopt = apply(
-        &db,
-        &good,
-        RestartMutation::AdoptCleanStop {
-            seal_digest: header(&db, "good").authority.unwrap().seal_digest.unwrap(),
-            boot: boot(&db, "config", 2),
+    assert!(matches!(
+        adopt_good_seal(&db, &good),
+        Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(..)))
+    ));
+    assert_eq!(header(&db, "good").phase, RestartPhase::Sealed);
+}
+
+fn two_clean_seals(db: &Database) -> (RestartTransaction, RestartTransaction) {
+    let good = seal_with(db, &committed(db, "good", 1), authority(), true).unwrap();
+    seed(db, "bad-run");
+    let bad = apply(
+        db,
+        &create_clean(db, "bad", 1),
+        RestartMutation::BeginCleanCapture {
+            expected: vec![expected("bad-run")],
+            inventory: Inventory {
+                members: vec!["bad-run".into()],
+                ..inventory()
+            },
         },
     );
-    assert_eq!(adopt.phase, RestartPhase::Adopted);
-    assert_eq!(header(&db, "bad").phase, RestartPhase::Sealed);
+    let bad = apply(
+        db,
+        &bad,
+        RestartMutation::SaveComponent(component("bad-run")),
+    );
+    let bad = apply(db, &bad, RestartMutation::Commit);
+    (good, seal_with(db, &bad, authority(), true).unwrap())
+}
+
+fn adopt_good_seal(
+    db: &Database,
+    good: &RestartTransaction,
+) -> Result<RestartTransaction, StorageError> {
+    let authority = format::restart_header(&db.conn, "good")?
+        .unwrap()
+        .authority
+        .unwrap();
+    write(
+        db,
+        "good",
+        Some(good.revision),
+        RestartMutation::AdoptCleanStop {
+            seal_digest: authority.seal_digest.unwrap(),
+            boot: boot(db, "config", 2),
+        },
+        false,
+    )
 }
 
 #[test]
