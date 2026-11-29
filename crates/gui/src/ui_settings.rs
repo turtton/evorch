@@ -560,6 +560,44 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_ui_toml_stays_under_the_files_and_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\n",
+        )
+        .unwrap();
+        let mut base = KeybindSettings::default();
+        let custom = |text: &str| text.parse::<KeyChord>().unwrap();
+        base.bindings.insert(KeyAction::SaveLayout, custom("Alt+1"));
+        base.bindings
+            .insert(KeyAction::ResetLayout, custom("Alt+2"));
+        base.bindings
+            .insert(KeyAction::FocusAgentPane, custom("Alt+3"));
+        let settings = configured_panel_keybinds_with(
+            &base,
+            dir.path(),
+            env(&[("EVORCH_PANEL__KEYBINDS__RESET_LAYOUT", "Alt+T")]),
+        );
+        let chord = |action: KeyAction| settings.bindings[&action].to_string();
+        assert_eq!(
+            chord(KeyAction::SaveLayout),
+            "Alt+S",
+            "the file beats ui.toml"
+        );
+        assert_eq!(
+            chord(KeyAction::ResetLayout),
+            "Alt+T",
+            "the environment beats ui.toml"
+        );
+        assert_eq!(
+            chord(KeyAction::FocusAgentPane),
+            "Alt+3",
+            "ui.toml stays where nothing overrides it"
+        );
+    }
+
+    #[test]
     fn an_environment_binding_that_does_not_resolve_leaves_the_base() {
         let dir = tempfile::tempdir().unwrap();
         let base = KeybindSettings::default();
