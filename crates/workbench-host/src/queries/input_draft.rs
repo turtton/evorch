@@ -4,7 +4,7 @@
 //! Lists read only previews of the inputs a person can still act on. The words are read for
 //! one input at a time, through a storage read of that single id; the receipt projection
 //! (`collect`) never selects them.
-use super::{error, storage_error, text};
+use super::{error, masked, storage_error, text};
 use crate::commands::ChatInput;
 use runtime::AgentRuntime;
 use workbench_protocol::{
@@ -108,6 +108,10 @@ pub(crate) fn read(
             "the input is too large to edit",
         ));
     };
+    // Masked: unlike the preview, these words go back into the input box and are
+    // sent again, so a secret that became known after they were stored must not
+    // travel on to the agent through them.
+    let words = masked(&words);
     if words.len() > MAX_INPUT_DRAFT_BYTES {
         return Err(error(
             ErrorCode::LimitExceeded,

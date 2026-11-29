@@ -1070,6 +1070,24 @@ fn protected_text_masks_what_display_text_keeps() {
     assert!(queries::protected_text("日本語", 4).len() <= 4);
 }
 
+// Committed history is masked, live tool activity is shown as written; both go
+// through the same body registry.
+#[test]
+fn committed_history_bodies_are_masked_and_live_activity_bodies_are_not() {
+    let bodies = queries::Bodies::default();
+    let thread = ThreadId::new("thread").unwrap();
+    let run = RunId::new("run").unwrap();
+    let secret = format!("sk-{}", "a".repeat(32));
+    let word = format!("see [link](https://x.test/?k={secret})");
+    for (protect, expected) in [(true, false), (false, true)] {
+        let MessageContent::Inline { text } = bodies.content(&thread, &run, &word, false, protect)
+        else {
+            panic!("a short body stays inline")
+        };
+        assert_eq!(text.contains(&secret), expected, "{text}");
+    }
+}
+
 #[test]
 fn an_approval_view_masks_its_summary_and_tool_name_for_the_cli_diagnostics() {
     let (_rt, _dir, _store, p, _now, bus) = activity_fixture();
@@ -1419,6 +1437,7 @@ fn activity_shows_the_original_input_through_the_e2_formatter_and_bodies() {
                     detail: None,
                     duration_ms: None,
                 },
+                false,
             )
             .unwrap();
         let tools = activity_snapshot(&p);

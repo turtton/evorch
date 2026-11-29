@@ -1,4 +1,4 @@
-use super::{protected_text, revision, text};
+use super::{protected_text, revision};
 use event_bus::{AgentRunPhase, UserQuestion};
 use runtime::AgentRuntime;
 use sandbox::approval::{ApprovalSnapshot, ApprovalState as RegistryState};
@@ -364,7 +364,8 @@ fn question_view(
     };
     let raised_by = Provenance::agent(run.clone());
     let answer = q.answer.as_ref().map(|answer| QuestionAnswer {
-        text: text(answer, 256 * 1024),
+        // Masked: an answer given by another agent is not shown as the owner's own text.
+        text: protected_text(answer, 256 * 1024),
         answered_by: match &q.answer_origin {
             Some(event_bus::AnswerOrigin::ParentAgent { answered_by_run_id }) => {
                 RunId::new(answered_by_run_id).ok().map(Provenance::agent)

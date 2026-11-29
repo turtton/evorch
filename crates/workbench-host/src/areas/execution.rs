@@ -27,7 +27,7 @@ mod plan;
 pub mod side_commands;
 use super::{AreaHandles, ProjectionSource};
 use crate::bootstrap::BootstrapError;
-use crate::queries::{Pager, error, revision, storage_error, text};
+use crate::queries::{Pager, error, protected_text, revision, storage_error, text};
 
 /// The `execution` service, reached from `ingress/namespaces/execution.rs` as
 /// `self.areas.execution`.
@@ -460,11 +460,12 @@ fn detail(
     summary.revision = revision(&summary);
     RunDetail {
         summary,
-        name: text(name, 256),
+        // Masked: the GUI saves the name in its layout file and shows it as a tab title.
+        name: protected_text(name, 256),
         lifecycle,
         source,
-        model: model.map(|model| text(&model, 256)),
-        category: category.map(|category| text(&category, 256)),
+        model: model.map(|model| protected_text(&model, 256)),
+        category: category.map(|category| protected_text(&category, 256)),
         terminal_reason,
         child_count: 0,
         updated_at,
@@ -581,5 +582,55 @@ mod goal_id_tests {
         }))
         .unwrap();
         assert_eq!(goal_view(&snapshot).unwrap().goal.as_str(), id);
+    }
+}
+
+#[cfg(test)]
+mod layout_text_tests {
+    use super::*;
+
+    // The GUI saves a run tab's name in its layout file, outside evorch's own
+    // storage, so the name is masked while the goal and ledger text it only draws
+    // are shown as written.
+    #[test]
+    fn a_run_name_the_layout_file_saves_is_masked_and_goal_text_is_not() {
+        // Synthetic test value assembled at run time; no credential is loaded.
+        let secret = format!("sk-{}", "a".repeat(32));
+        let view = detail(
+            RunSummary {
+                id: RunId::new("run-1").unwrap(),
+                thread: ThreadId::new("thread-1").unwrap(),
+                parent_run: None,
+                role: run_role("worker"),
+                phase: RunPhase::Running,
+                revision: Revision(0),
+            },
+            &format!("fix {secret}"),
+            RunLifecycle::Active,
+            RunSource::Live,
+            Some(format!("model-{secret}")),
+            Some(format!("category-{secret}")),
+            None,
+            None,
+        );
+        for shown in [
+            &view.name,
+            view.model.as_ref().unwrap(),
+            view.category.as_ref().unwrap(),
+        ] {
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("[REDACTED"), "{shown}");
+        }
+        let snapshot: event_bus::ThreadGoalSnapshot = serde_json::from_value(serde_json::json!({
+            "goal_id":"goal-1", "thread_id":"thread-1", "root_run_id":"run-1",
+            "related_root_run_ids":[], "objective":format!("ship {secret}"),
+            "original_request":"ship", "criteria":[], "checks":[], "phase":"working",
+            "review_enabled":false, "checks_paused":false, "work_stopped":false, "epoch":0,
+            "review_round":0, "findings":[], "reason":null, "max_review_rounds":3,
+            "max_tokens":null,
+            "usage":{"model_requests":0,"input_tokens":0,"output_tokens":0}
+        }))
+        .unwrap();
+        assert!(goal_view(&snapshot).unwrap().objective.contains(&secret));
     }
 }

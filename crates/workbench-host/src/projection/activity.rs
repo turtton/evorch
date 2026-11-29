@@ -95,6 +95,7 @@ impl Projection {
                         detail: None,
                         duration_ms: None,
                     },
+                    false,
                 ) else {
                     return;
                 };
