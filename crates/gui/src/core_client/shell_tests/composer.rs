@@ -385,6 +385,32 @@ fn esc_hides_the_completions_before_it_stops_the_run() {
     );
 }
 
+// Given: thr-1, whose run waits on the person (so Esc would stop it), with the composer
+//        focused and its model picker open
+// When: Esc is pressed
+// Then: the picker closes and no stop reaches the core
+#[test]
+fn esc_while_the_model_picker_is_open_never_stops_a_running_turn() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    offer_models("fixture/default");
+    screen.settle();
+    screen.type_message("draft");
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Select model");
+
+    screen.press(Key::Escape);
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label("Select model").is_none());
+    let commands = screen.commands();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Execution(ExecutionCommand::StopChat(_)))),
+        "{commands:?}"
+    );
+}
+
 // Given: "/" typed in thr-1 and its completions hidden with Esc
 // When: /new opens a new conversation and "/" is typed there
 // Then: the new conversation offers the commands again
