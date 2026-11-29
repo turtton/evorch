@@ -147,8 +147,41 @@ fn graph_evidence(
     )
 }
 
-async fn assert_recovery_cache(human_after_c3: bool) {
+#[derive(Clone, Copy)]
+enum ResumePath {
+    Activate,
+    HumanAfterAck,
+    Unarchive,
+}
+
+const ARCHIVED: &str = "archived-wait-cache";
+
+fn set_archive_state(
+    storage: &storage::Storage,
+    project: &std::path::Path,
+    run: RunId,
+    archived: bool,
+    revision: u64,
+) {
+    storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: ARCHIVED.into(),
+            project_id: Some("archive-test".into()),
+            project_root: Some(project.to_str().unwrap().into()),
+            root_run_id: Some(run.to_string()),
+            archived: Some(archived),
+            archive_revision: revision,
+            ..Default::default()
+        }])
+        .unwrap();
+}
+
+async fn assert_recovery_cache(path: ResumePath) {
+    let human_after_c3 = matches!(path, ResumePath::HumanAfterAck);
+    let archived = matches!(path, ResumePath::Unarchive);
     let dir = test_socket_dir::SplitDir::new();
+    let project = dir.path().canonicalize().unwrap();
     let config = storage::StorageConfig {
         db_path: dir.path().join("recovery-cache.db"),
         ..Default::default()
@@ -164,10 +197,28 @@ async fn assert_recovery_cache(human_after_c3: bool) {
     });
     let runtime = process(&config, &storage, model.clone());
     let mut events = runtime.shared.bus.subscribe();
-    let root = runtime.reserve_run_id();
-    runtime
-        .spawn_reserved(root, None, Role::Orchestrator, "work", RunConfig::default())
-        .unwrap();
+    let current = if archived {
+        RunConfig {
+            project_root: Some(project.clone()),
+            conversation: true,
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        }
+    } else {
+        RunConfig::default()
+    };
+    let root = if archived {
+        runtime
+            .delegate_chat(ARCHIVED, Role::Orchestrator, "work".into(), current.clone())
+            .unwrap()
+    } else {
+        let root = runtime.reserve_run_id();
+        runtime
+            .spawn_reserved(root, None, Role::Orchestrator, "work", current.clone())
+            .unwrap();
+        root
+    };
     let child = runtime
         .delegate_background_as_child(root, Role::Worker, "child", RunConfig::default())
         .unwrap();
@@ -215,6 +266,14 @@ async fn assert_recovery_cache(human_after_c3: bool) {
     runtime.wait_quiesced().await.unwrap();
     let fence = runtime.fence_dispatch_restart().await.unwrap();
     runtime.drain_dispatch_tails(&fence).await.unwrap();
+    let archive_identity = archived.then(|| {
+        set_archive_state(&storage, &project, root, true, 1);
+        storage::Database::open(&config)
+            .unwrap()
+            .archived_waiting_thread(ARCHIVED, &root.to_string())
+            .unwrap()
+            .unwrap()
+    });
     let records = runtime
         .capture_recovery_records(
             &fence,
@@ -222,7 +281,11 @@ async fn assert_recovery_cache(human_after_c3: bool) {
                 root,
                 RecoveryRecipe {
                     settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                    policy: ResumePolicy::CoreOwned,
+                    policy: archive_identity
+                        .clone()
+                        .map_or(ResumePolicy::CoreOwned, |thread| {
+                            ResumePolicy::CoreOwnedArchivedWaiting { thread }
+                        }),
                     goal_id: None,
                     team: None,
                     lane: None,
@@ -256,97 +319,140 @@ async fn assert_recovery_cache(human_after_c3: bool) {
     // Reopen the writer, not merely another reader of the same open handle.
     let storage = storage::Storage::open(config.clone()).unwrap();
     let runtime = process(&config, &storage, model.clone());
-    let leases = storage::shared_with_wait(
-        &config.db_path,
-        &dir.path().join("ownership"),
-        std::time::Duration::ZERO,
-    )
-    .unwrap();
-    let startup = leases
-        .recovery_startup_complete(&config.db_path, &dir.path().join("ownership"))
-        .unwrap();
-    let plan = runtime.recovery_plan().unwrap();
-    assert_eq!(plan.components.len(), 1, "{plan:?}");
-    let mut paused = runtime
-        .prepare_component(&plan.components[0], startup, &dir.path().join("ownership"))
-        .unwrap();
-    runtime
-        .restore_relations_and_continuations(&mut paused)
-        .unwrap();
-    let current = RunConfig {
-        ..Default::default()
-    };
-    let authority = crate::CurrentRecoveryAuthority {
-        members: BTreeMap::from([(root, current.clone())]),
-    };
-    if human_after_c3 {
-        let execution = runtime.execution_snapshot(root).unwrap();
-        runtime.on_execution(
-            crate::runtime::HookPoint::RecoveryActivated,
-            &execution,
-            || {
-                panic!("c3: FULL activation ACK before publication");
-            },
+    if let Some(thread) = archive_identity {
+        let plan = runtime.recovery_plan().unwrap();
+        assert_eq!(plan.components.len(), 1, "{plan:?}");
+        let manifest = &plan.components[0].manifest_id;
+        let reservation = runtime.reserve_automatic_activation(manifest).unwrap();
+        assert!(
+            runtime
+                .retain_planned_archived_waiting(manifest, &reservation, thread)
+                .unwrap()
+        );
+        drop(reservation);
+        assert_eq!(
+            runtime.inspect_agent(root).unwrap().phase,
+            AgentRunPhase::Waiting
+        );
+        assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
+        assert_eq!(
+            runtime.retained_waiting_family_with_unobserved_children(ARCHIVED)[0].0,
+            root
         );
         assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let reservation = runtime
-                    .reserve_automatic_activation(&(paused).claim().manifest_id)
-                    .unwrap();
-                runtime.activate_component(paused, authority, reservation)
-            }))
-            .is_err()
+            runtime
+                .wake_retained_archived_waiting(root, current.clone())
+                .is_err()
         );
-        assert!(runtime.list_agents().is_empty());
-        assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
-        drop(runtime);
-        storage.close();
-        let storage = storage::Storage::open(config.clone()).unwrap();
-        let runtime = process(&config, &storage, model.clone());
-        let plan = runtime.recovery_plan().unwrap();
-        assert!(plan.components.is_empty());
-        for reason in [
-            RecoveryReason::SupersededManifest,
-            RecoveryReason::NoCommittedManifest,
-        ] {
-            assert!(
-                plan.report.skipped.iter().any(|s| s.reason == reason),
-                "{plan:?}"
-            );
-        }
-        let evidence = graph_evidence(&config);
+        set_archive_state(&storage, &project, root, false, 2);
         runtime
-            .continue_goal(root, "human Continue".into(), current)
+            .wake_retained_archived_waiting(root, current.clone())
             .unwrap();
         model.parent_resumed.notified().await;
-        assert_eq!(graph_evidence(&config), evidence);
-        assert!(runtime.list_agents().iter().all(|a| a.run_id != child));
+        assert!(
+            runtime
+                .wake_retained_archived_waiting(root, current.clone())
+                .is_err()
+        );
+        assert!(
+            runtime
+                .retained_waiting_family_with_unobserved_children(ARCHIVED)
+                .is_empty()
+        );
         runtime.cancel(root).unwrap();
         let _ = runtime.wait(root).await;
         drop(runtime);
         storage.close();
     } else {
-        ({
-            let reservation = runtime
-                .reserve_automatic_activation(&(paused).claim().manifest_id)
+        let leases = storage::shared_with_wait(
+            &config.db_path,
+            &dir.path().join("ownership"),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let startup = leases
+            .recovery_startup_complete(&config.db_path, &dir.path().join("ownership"))
+            .unwrap();
+        let plan = runtime.recovery_plan().unwrap();
+        assert_eq!(plan.components.len(), 1, "{plan:?}");
+        let mut paused = runtime
+            .prepare_component(&plan.components[0], startup, &dir.path().join("ownership"))
+            .unwrap();
+        runtime
+            .restore_relations_and_continuations(&mut paused)
+            .unwrap();
+        let authority = crate::CurrentRecoveryAuthority {
+            members: BTreeMap::from([(root, current.clone())]),
+        };
+        if human_after_c3 {
+            let execution = runtime.execution_snapshot(root).unwrap();
+            runtime.on_execution(
+                crate::runtime::HookPoint::RecoveryActivated,
+                &execution,
+                || {
+                    panic!("c3: FULL activation ACK before publication");
+                },
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let reservation = runtime
+                        .reserve_automatic_activation(&(paused).claim().manifest_id)
+                        .unwrap();
+                    runtime.activate_component(paused, authority, reservation)
+                }))
+                .is_err()
+            );
+            assert!(runtime.list_agents().is_empty());
+            assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
+            drop(runtime);
+            storage.close();
+            let storage = storage::Storage::open(config.clone()).unwrap();
+            let runtime = process(&config, &storage, model.clone());
+            let plan = runtime.recovery_plan().unwrap();
+            assert!(plan.components.is_empty());
+            for reason in [
+                RecoveryReason::SupersededManifest,
+                RecoveryReason::NoCommittedManifest,
+            ] {
+                assert!(
+                    plan.report.skipped.iter().any(|s| s.reason == reason),
+                    "{plan:?}"
+                );
+            }
+            let evidence = graph_evidence(&config);
+            runtime
+                .continue_goal(root, "human Continue".into(), current)
                 .unwrap();
-            runtime.activate_component(paused, authority, reservation)
-        })
-        .unwrap()
-        .1
-        .release();
-        let evidence = graph_evidence(&config);
-        model.parent_resumed.notified().await;
-        assert_eq!(graph_evidence(&config), evidence);
-        assert!(runtime.list_agents().iter().any(|a| a.run_id == child
-            && matches!(
-                a.phase,
-                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
-            )));
-        runtime.cancel(root).unwrap();
-        let _ = runtime.wait(root).await;
-        drop(runtime);
-        storage.close();
+            model.parent_resumed.notified().await;
+            assert_eq!(graph_evidence(&config), evidence);
+            assert!(runtime.list_agents().iter().all(|a| a.run_id != child));
+            runtime.cancel(root).unwrap();
+            let _ = runtime.wait(root).await;
+            drop(runtime);
+            storage.close();
+        } else {
+            ({
+                let reservation = runtime
+                    .reserve_automatic_activation(&(paused).claim().manifest_id)
+                    .unwrap();
+                runtime.activate_component(paused, authority, reservation)
+            })
+            .unwrap()
+            .1
+            .release();
+            let evidence = graph_evidence(&config);
+            model.parent_resumed.notified().await;
+            assert_eq!(graph_evidence(&config), evidence);
+            assert!(runtime.list_agents().iter().any(|a| a.run_id == child
+                && matches!(
+                    a.phase,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                )));
+            runtime.cancel(root).unwrap();
+            let _ = runtime.wait(root).await;
+            drop(runtime);
+            storage.close();
+        }
     }
     let inputs = model.inputs.lock().unwrap().clone();
     assert_eq!(
@@ -413,10 +519,15 @@ async fn assert_recovery_cache(human_after_c3: bool) {
 
 #[tokio::test]
 async fn tools_waiting_cache_survives_file_close_reopen_and_component_activation() {
-    assert_recovery_cache(false).await;
+    assert_recovery_cache(ResumePath::Activate).await;
 }
 
 #[tokio::test]
 async fn tools_waiting_cache_survives_c3_file_reopen_and_explicit_continue_without_replay() {
-    assert_recovery_cache(true).await;
+    assert_recovery_cache(ResumePath::HumanAfterAck).await;
+}
+
+#[tokio::test]
+async fn archived_waiting_releases_original_child_waits_only_once_after_unarchive() {
+    assert_recovery_cache(ResumePath::Unarchive).await;
 }
