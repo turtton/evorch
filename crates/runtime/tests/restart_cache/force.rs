@@ -226,8 +226,7 @@ async fn stopped_chat_followup_preserves_lifecycle_receipt_on_recheckpoint() {
     let wire = h.mock.recorded_requests();
     let resumed = wire
         .iter()
-        .filter(|request| request.path == Wire::ChatCompletions.path())
-        .last()
+        .rfind(|request| request.path == Wire::ChatCompletions.path())
         .unwrap();
     let history = resumed.body["messages"].as_array().unwrap();
     assert_eq!(
