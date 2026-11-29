@@ -1614,7 +1614,16 @@ fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wor
         0,
         "no Auto fix switch before the core has answered"
     );
-    assert!(!shows_word(&harness, "Auto fix"));
+    for operation in [
+        "auto fix",
+        "autofix",
+        "send to agent",
+        "agent に送る",
+        "link…",
+        "link...",
+    ] {
+        assert!(!shows_word(&harness, operation), "{operation}");
+    }
     for word in NOTICE_WORDS {
         assert!(!shows_word(&harness, word), "{word}");
     }

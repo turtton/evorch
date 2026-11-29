@@ -210,8 +210,10 @@ fn check_lists() -> Vec<Vec<Labels>> {
 // When: the runtime decides the verdict over the stored facts and the GUI over their labels
 // Then: both give the same verdict for each of them, so the bar never says what the core does not
 //
-// The GUI depends on `runtime` only for this comparison and the facts it parses. When B2 removes
-// that dependency, move this test to a place that can depend on both, such as core-client-e2e.
+// The rows are built from the parsed facts the way the host does it (`as_str()` of the status and
+// the conclusion), not from the strings the facts were written with. This test uses the existing
+// `runtime` dependency of the GUI; when B2 removes it, move the test to a place that can depend on
+// both, such as core-client-e2e.
 #[test]
 fn the_verdict_over_labels_is_the_runtimes_verdict_for_every_state_conclusion_and_completeness() {
     use runtime::pull_requests::diff::{ChecksVerdict, checks_verdict};
@@ -234,19 +236,21 @@ fn the_verdict_over_labels_is_the_runtimes_verdict_for_every_state_conclusion_an
                 "checks_complete": complete,
                 "review_decision": "none",
             });
-            let expected = match checks_verdict(&serde_json::from_value(facts).unwrap()) {
+            let facts = serde_json::from_value(facts).unwrap();
+            let expected = match checks_verdict(&facts) {
                 ChecksVerdict::Unknown => Verdict::Unknown,
                 ChecksVerdict::Pending => Verdict::Pending,
                 ChecksVerdict::Failing => Verdict::Failing,
                 ChecksVerdict::Passing => Verdict::Passing,
                 ChecksVerdict::Unsettled => Verdict::Unsettled,
             };
-            let rows: Vec<CheckRow<'_>> = checks
+            let rows: Vec<CheckRow<'_>> = facts
+                .checks
                 .iter()
-                .map(|(status, conclusion)| CheckRow {
-                    name: "c",
-                    status,
-                    conclusion: *conclusion,
+                .map(|check| CheckRow {
+                    name: &check.name,
+                    status: check.status.as_str(),
+                    conclusion: check.conclusion.map(|conclusion| conclusion.as_str()),
                 })
                 .collect();
             assert_eq!(
