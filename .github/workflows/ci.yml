@@ -186,7 +186,7 @@ jobs:
       # CARGO_TARGET_DIR below; keep that variable scoped to Cargo steps.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       - name: Clippy (workspace)
         env:
@@ -244,7 +244,7 @@ jobs:
       - uses: ./.github/actions/setup-cef
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       # The doctests start owned children through the library policy: the helper
       # bundle of the sealed product reaches them as EVORCH_PROCESS_GUARD_BUNDLE.
@@ -313,7 +313,7 @@ jobs:
           packages: mold ripgrep cmake clang libclang-dev ninja-build perl git
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
@@ -366,7 +366,7 @@ jobs:
           packages: mold cmake clang libclang-dev ninja-build perl git
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-product
+          shared-key: ${{ runner.os }}-bench-product
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - id: sccache
         uses: ./.github/actions/sccache
@@ -501,7 +501,7 @@ jobs:
       # Restore only: the cache-save job writes the shared dependency cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       # The runtime group alone (purpose runtime-debug): a runner-local sccache
       # archive for the debug builds of its CLI and its test inventory, restored
@@ -657,7 +657,7 @@ jobs:
         if: always()
         run: df -h /
 
-  # The only writer of the shared dependency cache (key *-ci-workspace-v2) that
+  # The only writer of the shared dependency cache (key *-bench-ci-workspace) that
   # every cargo job restores: lint, docs-schema, otel, the test groups,
   # browser-e2e, cef-e2e and release-expiry. It runs on
   # main pushes only, so it is never on a PR's critical path and PRs never
@@ -702,7 +702,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: workspace-cache
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: true
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         if: steps.workspace-cache.outputs.cache-hit != 'true'
@@ -860,7 +860,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.full == 'false' || github.ref == 'refs/heads/main'
         with:
-          shared-key: ${{ runner.os }}-nix-check
+          shared-key: ${{ runner.os }}-bench-nix-check
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The packages and binaries of shippedCargoArgs in flake.nix (x86_64-linux),
       # release profile, no tests: the Nix package's build minus code generation.
@@ -1019,7 +1019,7 @@ jobs:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       - name: Install linker and Claude transport build dependencies
         timeout-minutes: 30
@@ -1157,7 +1157,7 @@ jobs:
       # Restore only: the cache-save job writes the shared dependency cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       - name: Install linker and Claude transport build dependencies
         timeout-minutes: 30
@@ -1337,7 +1337,7 @@ jobs:
       # Restore only: the cache-save job writes the shared dependency cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ runner.os }}-ci-workspace-v2
+          shared-key: ${{ runner.os }}-bench-ci-workspace
           save-if: false
       # libnss3-tools: the Chromium cells build the loopback CA's NSS database with
       # certutil.

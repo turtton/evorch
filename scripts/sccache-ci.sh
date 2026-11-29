@@ -31,7 +31,7 @@
 set -euo pipefail
 
 version=0.18.0
-namespace=evorch-ci-sccache-v1
+namespace=evorch-ci-sccache-bench
 mib=1048576
 here=$(cd "$(dirname "$0")" && pwd)
 
