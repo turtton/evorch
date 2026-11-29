@@ -9,19 +9,22 @@ pub struct ResumeIntentRecord {
     pub payload: String,
 }
 
-/// Distinguishes failure to flush earlier usage from failure to write the
-/// intent or its accompanying snapshot.
+/// Delivery and usage-flush failures are distinct from errors preparing or
+/// writing the intent/snapshot and failures to receive the writer's reply.
 #[derive(Debug, PartialEq)]
 pub enum IntentCommitError<E> {
+    /// The writer channel was closed before the command could be enqueued.
+    NotSent,
     /// The intent/snapshot write did not start; buffered usage is retained.
     FlushUsage(StorageError),
-    /// Failure in preparing or writing the intent/snapshot itself.
+    /// Failure preparing or writing the intent/snapshot, or a lost reply.
     Write(E),
 }
 
 impl<E: From<StorageError>> IntentCommitError<E> {
     pub(crate) fn into_write_error(self) -> E {
         match self {
+            Self::NotSent => StorageError::WriterClosed.into(),
             Self::FlushUsage(error) => error.into(),
             Self::Write(error) => error,
         }

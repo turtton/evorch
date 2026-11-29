@@ -276,6 +276,9 @@ impl Coordinator {
                 .save_snapshot_bundle_with_resume_intent(snapshot, record, expected)
                 .map(Some)
                 .map_err(|error| match error {
+                    storage::resume_intent::IntentCommitError::NotSent => {
+                        AdmissionError::Storage(storage::StorageError::WriterClosed)
+                    }
                     storage::resume_intent::IntentCommitError::FlushUsage(error) => {
                         AdmissionError::Storage(error)
                     }

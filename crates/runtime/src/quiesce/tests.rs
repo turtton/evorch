@@ -208,6 +208,36 @@ fn usage_failure_releases_intent_admission_but_snapshot_write_failure_retains_it
     assert_eq!(gate(), (1, 1), "failed snapshot writes remain sticky");
 }
 
+#[test]
+fn unsent_snapshot_admission_does_not_retain_global_guard() {
+    let fixture = Fixture::new(1);
+    fixture._storage.close();
+    let run = RunId::new(1);
+    let error = fixture
+        .runtime
+        .admit_intent_with_snapshot(
+            run,
+            "unsent-incarnation".into(),
+            None,
+            Role::Worker,
+            "snapshot prompt",
+            &RunConfig::default(),
+            false,
+            true,
+            Some(&snapshot_write_for(run)),
+        )
+        .unwrap_err();
+    let stamp = fixture.runtime.retention_gate_stamp("t:unrelated-thread");
+    assert_eq!((stamp.pending, stamp.failed), (0, 0), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            AdmissionError::Storage(storage::StorageError::WriterClosed)
+        ),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn before_model_request_parks_without_consuming_durable_queue() {
     for admission in [false, true] {

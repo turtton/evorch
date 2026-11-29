@@ -50,7 +50,7 @@ impl StorageHandle {
         record: crate::resume_intent::ResumeIntentRecord,
         expected_incarnation: Option<String>,
     ) -> Result<SnapshotReceipt, IntentCommitError<SnapshotApiError>> {
-        self.snapshot_intent_request(|reply| {
+        self.snapshot_intent_request(false, |reply| {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
@@ -71,7 +71,7 @@ impl StorageHandle {
         expected_incarnation: String,
         expected_revision: u64,
     ) -> Result<SnapshotReceipt, SnapshotApiError> {
-        self.snapshot_intent_request(|reply| {
+        self.snapshot_intent_request(true, |reply| {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
@@ -125,15 +125,16 @@ impl StorageHandle {
         command: impl FnOnce(IntentReplyTx<T>) -> Command,
     ) -> Result<T, StorageError> {
         Self::assert_requests_allowed();
-        self.intent_request(command, |error| Some(error))
+        self.intent_request(true, command, |error| Some(error))
             .map_err(IntentCommitError::into_write_error)
     }
 
     fn snapshot_intent_request(
         &self,
+        retain_if_unsent: bool,
         command: impl FnOnce(IntentReplyTx<SnapshotReceipt, SnapshotApiError>) -> Command,
     ) -> Result<SnapshotReceipt, IntentCommitError<SnapshotApiError>> {
-        self.intent_request(command, |error| match error {
+        self.intent_request(retain_if_unsent, command, |error| match error {
             SnapshotApiError::Storage(error) => Some(error),
             _ => None,
         })
@@ -141,24 +142,35 @@ impl StorageHandle {
 
     fn intent_request<T, E: From<StorageError>>(
         &self,
+        retain_if_unsent: bool,
         command: impl FnOnce(IntentReplyTx<T, E>) -> Command,
         storage_error: impl FnOnce(&E) -> Option<&StorageError>,
     ) -> Result<T, IntentCommitError<E>> {
         let mut admission = self.request_admission();
         let (reply, result) = mpsc::channel();
-        let closed = || IntentCommitError::Write(StorageError::WriterClosed.into());
         let outcome = self
             .0
             .send(command(reply))
-            .map_err(|_| closed())
-            .and_then(|()| result.recv().map_err(|_| closed()))
+            .map_err(|_| IntentCommitError::NotSent)
+            .and_then(|()| {
+                result
+                    .recv()
+                    .map_err(|_| IntentCommitError::Write(StorageError::WriterClosed.into()))
+            })
             .and_then(|r| r);
-        // Usage-only failure cannot leave a partially persisted mutation.
-        // The guard still protects the request until this writer reply.
-        if let Err(IntentCommitError::Write(error)) = &outcome
-            && let Some(error) = storage_error(error)
-        {
-            Self::retain_persistence_failure(&mut admission, error);
+        // Ordinary snapshot admission used to fail before the snapshot request
+        // if its pre-flush could not be sent. Once sent, a lost reply does not
+        // establish that the command had no effect.
+        match &outcome {
+            Err(IntentCommitError::NotSent) if retain_if_unsent => {
+                Self::retain_persistence_failure(&mut admission, &StorageError::WriterClosed);
+            }
+            Err(IntentCommitError::Write(error)) => {
+                if let Some(error) = storage_error(error) {
+                    Self::retain_persistence_failure(&mut admission, error);
+                }
+            }
+            _ => {}
         }
         outcome
     }
