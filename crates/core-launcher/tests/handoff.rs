@@ -502,6 +502,84 @@ async fn resolved_target_rejects_a_symlinked_parent_that_escapes_the_build_outpu
     assert_eq!(preflight.err().unwrap().kind(), io::ErrorKind::InvalidData);
     assert!(!started.exists(), "containment is checked before probing");
 }
+
+#[tokio::test]
+async fn capture_reprobe_never_executes_an_entry_or_elf_replaced_inside_the_build_output() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let current = CurrentElf::record().unwrap();
+    let platform = format!("linux-{}", std::env::consts::ARCH);
+    for replace_entry in [false, true] {
+        let dist = tempfile::tempdir().unwrap();
+        let elf = dist.path().join("elf");
+        fs::copy(fixture(), &elf).unwrap();
+        let entry = dist.path().join("entry");
+        let original = dist.path().join("original-started");
+        fs::write(
+            &entry,
+            format!(
+                "#!/bin/sh\n: > {}\nexec {} \"$@\"\n",
+                quote(&original),
+                quote(&elf)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        let preflight = || {
+            RestartTarget::preflight_resolved(
+                TargetSelection {
+                    id: "next",
+                    configured_path: Some(&entry),
+                    timeout: Duration::from_secs(300),
+                },
+                dist.path(),
+                &current,
+                TargetRequirements {
+                    handoff: 1,
+                    snapshot: 1,
+                    storage_schema: 63,
+                    protocol: 1,
+                    platform: &platform,
+                },
+                ProbeLimits::default(),
+                std::future::pending(),
+            )
+        };
+        let valid = preflight().await.unwrap();
+        fs::remove_file(&original).unwrap();
+        valid
+            .before_capture(&current, ProbeLimits::default(), std::future::pending())
+            .await
+            .unwrap();
+        assert!(
+            !original.exists(),
+            "re-probe must run the ELF, not the wrapper"
+        );
+
+        let target = preflight().await.unwrap();
+        fs::remove_file(&original).unwrap();
+        let launched = dist.path().join("replacement-started");
+        let replacement = dist.path().join("replacement");
+        fs::write(
+            &replacement,
+            format!("#!/bin/sh\n: > {}\n", quote(&launched)),
+        )
+        .unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(replacement, if replace_entry { &entry } else { &elf }).unwrap();
+        assert!(
+            target
+                .before_capture(&current, ProbeLimits::default(), std::future::pending())
+                .await
+                .is_err()
+        );
+        assert!(!original.exists());
+        assert!(!launched.exists(), "the replacement was executed");
+    }
+}
+
 #[tokio::test]
 async fn failed_exec_restores_attributes_and_keeps_lifetime_lock() {
     let config = tempfile::tempdir().unwrap();

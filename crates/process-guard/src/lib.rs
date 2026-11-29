@@ -237,8 +237,8 @@ mod client {
                     Err(error)
                         if error.kind() == io::ErrorKind::Interrupted && control.is_some() =>
                     {
-                        abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
-                        progress = LaunchProgress::Reaped;
+                        progress =
+                            abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
                         return Err(error);
                     }
                     other => other?,
@@ -300,18 +300,24 @@ mod client {
         stream: &mut UnixStream,
         decoder: &mut Decoder,
         pidfd: i32,
-    ) -> io::Result<()> {
+    ) -> io::Result<LaunchProgress> {
         // The guard treats a write half-close as force, including before
         // setsid/exec. Keep the read half open for its reap receipt.
-        let lost = |_| io::Error::other(LaunchCleanupUnconfirmed);
-        stream.shutdown(Shutdown::Write).map_err(lost)?;
+        stream.shutdown(Shutdown::Write)?;
         loop {
-            let (kind, payload) = wire::receive(stream, decoder, pidfd, None).map_err(lost)?;
-            wire::integer(&payload).map_err(lost)?;
+            let (kind, payload) = wire::receive(stream, decoder, pidfd, None)?;
+            wire::integer(&payload)?;
             match kind {
-                Kind::FinalStatus => return Ok(()),
-                Kind::ExecOk | Kind::RootExited | Kind::SpawnError => {}
-                _ => return Err(io::Error::other(LaunchCleanupUnconfirmed)),
+                Kind::FinalStatus => return Ok(LaunchProgress::Reaped),
+                // A fork failure never sends FinalStatus. Both it and exec
+                // failure still require the guard's successful exit below.
+                Kind::SpawnError => return Ok(LaunchProgress::SpawnErrorReported),
+                Kind::ExecOk | Kind::RootExited => {}
+                _ => {
+                    return Err(wire::invalid(
+                        "unexpected guard response during launch abort",
+                    ));
+                }
             }
         }
     }

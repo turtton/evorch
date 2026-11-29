@@ -370,11 +370,15 @@ impl Fixture {
             .get_or_init(|| Arc::new(CurrentElf::record().unwrap()))
             .clone();
         let elf = root.join("described-elf");
-        std::fs::copy("/bin/sh", &elf).unwrap();
+        std::fs::copy(
+            std::env::var_os("CARGO_BIN_EXE_core-public-restart-test-target").unwrap(),
+            &elf,
+        )
+        .unwrap();
         let description = HandoffDescription {
             version: 1,
             build_identity: core_instance::handoff::elf_identity(&elf).unwrap(),
-            elf_path: elf,
+            elf_path: elf.clone(),
             handoff_format: 1,
             snapshot_format: 1,
             schema: SchemaRange {
@@ -385,14 +389,17 @@ impl Fixture {
             platform: format!("linux-{}", std::env::consts::ARCH),
             tool_catalog: "fixture-catalog".into(),
         };
+        std::fs::write(
+            elf.with_extension("json"),
+            serde_json::to_vec(&description).unwrap(),
+        )
+        .unwrap();
         let wrapper = root.join("target.sh");
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' '{}'\n",
-                serde_json::to_string(&description)
-                    .unwrap()
-                    .replace('\'', "'\"'\"'")
+                "#!/bin/sh\nexec '{}' \"$@\"\n",
+                elf.to_str().unwrap().replace('\'', "'\"'\"'")
             ),
         )
         .unwrap();

@@ -75,6 +75,7 @@ enum ResolutionFailure {
     Command(ResolveError),
     ShutdownOrStop,
     LedgerUnavailable,
+    ChildReapUnconfirmed,
     Catalog,
     Target,
     Admission,
@@ -85,6 +86,7 @@ impl ResolutionFailure {
             Self::Command(error) => error.reason(),
             Self::ShutdownOrStop => "cancelled",
             Self::LedgerUnavailable => "resolver child ledger unavailable",
+            Self::ChildReapUnconfirmed => CHILD_REAP_REFUSAL,
             Self::Catalog => "target catalog changed or unavailable",
             Self::Target => "target executable or handoff format incompatible",
             Self::Admission => "restart admission changed or could not be confirmed",
@@ -96,7 +98,7 @@ impl ResolutionFailure {
                 AdminOutcome::Cancelled
             }
             Self::Command(ResolveError::Reap) => AdminOutcome::Unknown,
-            Self::Catalog | Self::Admission => AdminOutcome::Conflict,
+            Self::Catalog | Self::Admission | Self::ChildReapUnconfirmed => AdminOutcome::Conflict,
             _ => AdminOutcome::Failed,
         }
     }
@@ -183,6 +185,9 @@ impl PublicRestartCoordinator {
             .runtime
             .spawn_ledger()
             .ok_or(ResolutionFailure::LedgerUnavailable)?;
+        if ledger.child_stats().unconfirmed != 0 {
+            return Err(ResolutionFailure::ChildReapUnconfirmed);
+        }
         let output = resolver::resolve(&start.plan.argv, start.plan.budget, ledger, cancel.clone())
             .await
             .map_err(ResolutionFailure::Command)?;
@@ -228,6 +233,9 @@ impl PublicRestartCoordinator {
         timeout: Duration,
         deadline: Instant,
     ) -> Result<(RestartId, HostCommandPermit), ResolutionFailure> {
+        if self.has_unconfirmed_child_reap() {
+            return Err(ResolutionFailure::ChildReapUnconfirmed);
+        }
         // Changes to authority/member identity are refusals; ordinary progress
         // may reobserve. Preserve #883's baseline across the whole build.
         start.proof = self
@@ -270,6 +278,9 @@ impl PublicRestartCoordinator {
             };
             match decision {
                 Ok(id) => return Ok((id, mapping)),
+                Err(_) if self.has_unconfirmed_child_reap() => {
+                    return Err(ResolutionFailure::ChildReapUnconfirmed);
+                }
                 Err(_) if progress && n + 1 < POST_RESOLVE_OBSERVATIONS => continue,
                 Err(_) => return Err(ResolutionFailure::Admission),
             }

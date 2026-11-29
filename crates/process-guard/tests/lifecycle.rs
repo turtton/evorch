@@ -133,6 +133,29 @@ fn interrupting_a_committed_launch_before_exec_ack_reaps_the_root() {
     let mut fds = [wire::fd(death.as_raw_fd(), libc::POLLIN)];
     assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
 }
+
+#[test]
+fn cancelling_a_committed_launch_with_a_clean_spawn_error_is_confirmed() {
+    use std::{io::ErrorKind, net::Shutdown};
+    let (notify, abort) = UnixStream::pair().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = LaunchSpec::new(dir.path().join("missing")).unwrap();
+    let gate = |commit: &mut dyn FnMut() -> std::io::Result<()>| {
+        commit()?;
+        notify.shutdown(Shutdown::Write)
+    };
+    let error = runtime()
+        .spawn_controlled(
+            &spec,
+            [Stdio::null(), Stdio::null(), Stdio::null()],
+            LaunchControl {
+                abort: &abort,
+                commit: &gate,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+}
 #[test]
 fn status_errno_stdio_and_wait_reservation() {
     let rt = runtime();

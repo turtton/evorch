@@ -7,9 +7,12 @@ use tokio::{
 };
 use workbench_host::admin::AdminFacade;
 use workbench_protocol::{
+    errors::{ErrorCode, RetryAdvice},
     namespaces::lifecycle::{AdminOutcome, LifecycleReply, restart::RestartReply},
     wire::Revision,
 };
+#[path = "../../src/restart/tests/finalization/guard_lost.rs"]
+mod guard_lost;
 
 struct Build {
     started: BufReader<Receiver>,
@@ -301,6 +304,44 @@ async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_an
     assert_eq!(build.count(), 1);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn known_unconfirmed_reap_refuses_restart_before_preparation_or_resolver_spawn() {
+    if !guard_lost::controller() {
+        return;
+    }
+    let mut f = Fixture::new().await;
+    let build = Build::valid(&f);
+    let request = f.request("guard-lost-before-commit").await;
+    f.port.hold.store(2, Ordering::SeqCst);
+    let response = f.submit(command(request.clone())).unwrap();
+    f.event(2, "guard-lost-before-commit").await;
+    let family = guard_lost::lose_guard(&f.host.spawn_ledger).await;
+    drop(family);
+    assert_eq!(f.host.spawn_ledger.child_stats().unconfirmed, 1);
+    f.port.release();
+    let assert_refusal = |error: workbench_protocol::errors::WorkbenchError, op: &str| {
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.retry, RetryAdvice::Never);
+        assert!(error.message.contains(op));
+        assert!(error.message.contains("owned child reap unconfirmed"));
+        assert!(error.message.contains("retrying restart cannot clear"));
+    };
+    assert_refusal(
+        response.await.unwrap().unwrap_err(),
+        "guard-lost-before-commit",
+    );
+    for target in ["selected", "other", "current"] {
+        let mut retry = request.clone();
+        let op = format!("guard-lost-retry-{target}");
+        retry.binding.operation_id = id(&op);
+        retry.binding.target_id = id(target);
+        assert_refusal(result(&f, retry).await.unwrap_err(), &op);
+    }
+    assert_eq!(build.count(), 0);
+    f.assert_running_untouched();
     f.shutdown().await;
 }
 

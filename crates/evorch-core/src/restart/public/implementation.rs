@@ -45,6 +45,9 @@ use workbench_protocol::{
     wire::{InstanceEpoch, Revision},
 };
 
+const CHILD_REAP_REFUSAL: &str =
+    "owned child reap unconfirmed; retrying restart cannot clear this record";
+
 pub type Recipes = BTreeMap<RunId, RecoveryRecipe>;
 /// Recipes and the binding generation inspected by their source. No always-valid default.
 pub struct ObservedRecipes {
@@ -221,6 +224,22 @@ impl PublicRestartCoordinator {
         }
         Ok(())
     }
+    fn has_unconfirmed_child_reap(&self) -> bool {
+        self.core
+            .0
+            .runtime
+            .spawn_ledger()
+            .is_some_and(|ledger| ledger.child_stats().unconfirmed != 0)
+    }
+    fn check_child_reap(&self, binding: &RestartBinding) -> Result<(), AdminFailure> {
+        if !self.has_unconfirmed_child_reap() {
+            return Ok(());
+        }
+        Err(refused(&format!(
+            "operation {}: {CHILD_REAP_REFUSAL}",
+            binding.operation_id.as_str()
+        )))
+    }
     fn canonical(
         &self,
         state: &PublicState,
@@ -256,6 +275,12 @@ impl PublicRestartCoordinator {
         };
         if join {
             return Ok(AdminInspection::Restart(binding.clone()));
+        }
+        if let Err(error) = self.check_child_reap(binding) {
+            tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET,
+                operation = %binding.operation_id.as_str(), reason = "owned child reap unconfirmed",
+                "restart refused before preparation");
+            return Err(error);
         }
         // Early, visible refusal of a new restart; the authoritative claim is
         // made under the gate's lock when the restart is requested.
@@ -306,6 +331,7 @@ impl PublicRestartCoordinator {
                 Ok(AdminExecutionOutcome::AwaitRestartRecovery)
             })));
         }
+        self.check_child_reap(&binding)?;
         let position = state
             .prepared
             .iter()
@@ -403,6 +429,7 @@ impl PublicRestartCoordinator {
         let mut recipes = Some(proof.recipes.clone());
         let decision = self.graphs.admit(conditions.undisposed, &mut || {
             self.check_request(conditions.binding)?;
+            self.check_child_reap(conditions.binding)?;
             let recipes = recipes.take().ok_or_else(conflict)?;
             proof
                 .bindings
