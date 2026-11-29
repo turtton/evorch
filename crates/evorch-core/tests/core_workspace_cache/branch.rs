@@ -5,10 +5,7 @@ use workbench_protocol::{
     envelope::{Provenance, Surface},
     errors::{ErrorCode, WorkbenchError},
     events::{SnapshotItem, Subscribe, SubscriptionScope, UiEvent},
-    namespaces::{
-        ConversationCommand, ConversationEvent, ConversationQuery, ConversationReply,
-        WorkspaceEvent,
-    },
+    namespaces::{ConversationCommand, ConversationQuery, ConversationReply, WorkspaceEvent},
     queries::{HistoryDirection, ReadCommittedHistory},
     views::{BranchOrigin, CommittedMessage, MessageRole},
 };
@@ -142,18 +139,60 @@ fn subscribe(core: &BootstrappedHost) -> workbench_host::subscriptions::Subscrip
         .unwrap()
 }
 
-async fn boundary(
-    sub: &mut workbench_host::subscriptions::Subscription,
-    run: &workbench_protocol::ids::RunId,
-) -> CommittedMessage {
-    loop {
-        if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) =
-            sub.recv().await.unwrap().event
-            && message.run == *run
-            && message.role == MessageRole::TurnBoundary
-        {
-            return message;
+struct CompletedTurns {
+    events: event_bus::EventReceiver,
+    last: std::collections::HashMap<workbench_protocol::ids::RunId, u64>,
+}
+
+impl CompletedTurns {
+    fn observe(core: &BootstrappedHost) -> Self {
+        Self {
+            events: core.runtime.event_bus().subscribe(),
+            last: Default::default(),
         }
+    }
+
+    async fn next(
+        &mut self,
+        core: &mut BootstrappedHost,
+        thread: &str,
+        run: &workbench_protocol::ids::RunId,
+    ) -> CommittedMessage {
+        use event_bus::{AgentRunPhase, EventKind, LifecycleEvent};
+        use workbench_protocol::wire::MessageCount;
+        let last = self.last.entry(run.clone()).or_default();
+        let count = loop {
+            match self.events.recv().await.unwrap().kind {
+                EventKind::Lifecycle(LifecycleEvent::TurnCompleted {
+                    run_id,
+                    context_len,
+                }) if run_id == run.as_str() && context_len > *last => {
+                    break context_len;
+                }
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to: AgentRunPhase::Done | AgentRunPhase::Stopped | AgentRunPhase::Error,
+                    reason,
+                    ..
+                }) if run_id == run.as_str() => {
+                    panic!("run ended before turn completion: {reason:?}")
+                }
+                _ => {}
+            }
+        };
+        *last = count;
+        // The recorder and this fixture hear the same event asynchronously.
+        // Its barrier ACK includes the already published boundary, unlike a
+        // writer-only barrier or a notification from direct event writes.
+        core.flush_retention_events_for_test().unwrap();
+        history(core, thread)
+            .into_iter()
+            .find(|row| {
+                row.run == *run
+                    && row.role == MessageRole::TurnBoundary
+                    && row.context_len == Some(MessageCount(count))
+            })
+            .expect("the saved boundary is in the ordinary committed history query")
     }
 }
 
@@ -222,17 +261,19 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     let bus = Arc::new(event_bus::EventBus::new(256));
     let mut provider_events = bus.subscribe();
     let mut core = world.open(bus).await;
-    let mut sub = subscribe(&core);
+    let mut turns = CompletedTurns::observe(&core);
     world.answer("S1 first source reply");
     let source = send(&core, input("source", "s1", "S1 shared input"));
-    let first = boundary(&mut sub, &source).await;
+    let first = turns.next(&mut core, "source", &source).await;
     world.answer("S2 source-only reply");
     assert_eq!(
         send(&core, input("source", "s2", "S2 source-only input")),
         source
     );
-    let second = boundary(&mut sub, &source).await;
+    let second = turns.next(&mut core, "source", &source).await;
 
+    core.host.lock().unwrap().projection().refresh().unwrap();
+    let mut sub = subscribe(&core);
     let before = db_counts(&core);
     let live_runs = core.runtime.list_agents().len();
     let provider_count = world.provider.requests().len();
@@ -277,6 +318,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
             break;
         }
     }
+    drop(sub);
 
     let different_point = ForkSeed {
         context_len: second.context_len.unwrap(),
@@ -331,7 +373,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     world.answer("F1 first branch reply");
     let f1 = input("child", "f1", "F1 branch-only input");
     let child = send(&core, f1.clone());
-    boundary(&mut sub, &child).await;
+    turns.next(&mut core, "child", &child).await;
     assert_eq!(
         command(&core, branch).unwrap().disposition,
         CommandDisposition::AlreadyApplied
@@ -345,13 +387,13 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
         send(&core, input("child", "f2", "F2 branch-only input")),
         child
     );
-    boundary(&mut sub, &child).await;
+    turns.next(&mut core, "child", &child).await;
     world.answer("S3 third source reply");
     assert_eq!(
         send(&core, input("source", "s3", "S3 source-only input")),
         source
     );
-    boundary(&mut sub, &source).await;
+    turns.next(&mut core, "source", &source).await;
 
     let requests = world.provider.requests();
     assert_eq!(requests.len(), 5);
@@ -377,6 +419,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     assert!(s3["messages"].to_string().contains("S3 source-only input"));
 
     let mut usage = vec![];
+    eprintln!("matching usage to source and child requests");
     completed(&mut provider_events, &mut usage, source.as_str(), 3).await;
     completed(&mut provider_events, &mut usage, child.as_str(), 2).await;
     let by_run = |run: &str| {
@@ -403,12 +446,16 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
 async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
     let world = BranchWorld::new().await;
     let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
-    let mut sub = subscribe(&core);
+    let mut turns = CompletedTurns::observe(&core);
     world.answer("original reply nevertheless stays on the source");
     let root = send(&core, input("source", "start", "history before cold fork"));
     let point = ForkSeed {
         source_run_id: root.clone(),
-        context_len: boundary(&mut sub, &root).await.context_len.unwrap(),
+        context_len: turns
+            .next(&mut core, "source", &root)
+            .await
+            .context_len
+            .unwrap(),
     };
     let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
     db.execute("INSERT INTO thread_runs(run_id, thread_id, root_run_id, depth) VALUES ('subagent', 'source', ?1, 1)", [root.as_str()]).unwrap();
@@ -426,7 +473,7 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
     let request = branch_into("p", "unsent", &point);
     command(&core, request.clone()).unwrap();
     let db_path = core.storage_config().db_path.clone();
-    drop(sub);
+    drop(turns);
     core.shutdown().await.unwrap();
     drop(core);
 
@@ -436,7 +483,7 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
         [],
     ).unwrap();
     let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
-    let mut sub = subscribe(&core);
+    let sub = subscribe(&core);
     let child = sub
         .started
         .initial_page
@@ -458,6 +505,8 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
     );
     assert!(history(&core, "unsent").is_empty());
     assert_eq!(world.provider.requests().len(), 1);
+    drop(sub);
+    let mut turns = CompletedTurns::observe(&core);
     // A previous attempt may have installed the root binding and died before
     // saving any context. The binding alone must not suppress the branch seed.
     let stale_root = "00000000-0000-4000-8000-000000000041";
@@ -484,7 +533,7 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
         .unwrap()
         .run_id
         .unwrap();
-    boundary(&mut sub, &run).await;
+    turns.next(&mut core, "unsent", &run).await;
     assert_eq!(
         command(&core, request).unwrap().disposition,
         CommandDisposition::AlreadyApplied
@@ -518,7 +567,7 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
         branch_into("p", "unstarted-with-deleted-source", &point),
     )
     .unwrap();
-    drop(sub);
+    drop(turns);
     core.shutdown().await.unwrap();
     drop(core);
     let db = rusqlite::Connection::open(&db_path).unwrap();

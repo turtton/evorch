@@ -162,7 +162,10 @@ const C_GC: u64 = 24;
 // v82 recreates the three history triggers and invalidates the (empty) history state; the
 // probe, which now runs v81 and v82 together, writes 20/27 frames and 21,827 VM steps at
 // both sizes (v81 alone: 12/18), so 9 more fixed frames are reserved. No existing row is read.
-const MIGRATION_FRAMES: u64 = 9
+// v84 adds a second history-trigger replacement. The isolated v81–v84 probe
+// requires at most 8 more frames than v81–v83 and reads no unrelated thread history.
+const MIGRATION_FRAMES: u64 = 8
+    + 9
     + 18
     + 70
     + 24
