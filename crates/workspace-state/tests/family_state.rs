@@ -172,11 +172,7 @@ fn an_unresolvable_family_has_no_state_and_cannot_be_archived() {
     let dir = TempDir::new().unwrap();
     let mut sidebar = family(&dir);
     let project = ProjectId::new("p");
-    for (name, parent) in [
-        ("orphan", "gone"),
-        ("loop-a", "loop-b"),
-        ("loop-b", "loop-a"),
-    ] {
+    for (name, parent) in [("loop-a", "loop-b"), ("loop-b", "loop-a")] {
         sidebar
             .create_thread(id(name), project.clone(), name)
             .unwrap();
@@ -185,27 +181,49 @@ fn an_unresolvable_family_has_no_state_and_cannot_be_archived() {
     sidebar.refresh_derived();
 
     let states = sidebar.resolve_states();
-    assert_eq!(
-        state(&states, "orphan").family,
-        Err(FamilyUnresolved::MissingParent {
-            thread: id("orphan"),
-            parent: id("gone")
-        })
-    );
     assert!(matches!(
         state(&states, "loop-a").family,
         Err(FamilyUnresolved::Cycle { .. })
     ));
     // Not archived, not pinned, nothing to project, nothing to edit.
-    for name in ["orphan", "loop-a", "loop-b"] {
+    for name in ["loop-a", "loop-b"] {
         let unresolved = state(&states, name);
         assert!(!unresolved.archived && !unresolved.pinned && !unresolved.is_resolved());
         assert!(sidebar.set_family_archived(&id(name), true, 1).is_err());
         assert!(sidebar.set_family_pinned(&id(name), true).is_err());
     }
-    assert_eq!(sidebar.unresolved_threads().len(), 3);
+    assert_eq!(sidebar.unresolved_threads().len(), 2);
     // The resolved families are not affected.
     assert!(state(&states, "root").is_resolved());
+}
+
+#[test]
+fn a_thread_whose_parent_is_gone_tops_its_own_family_and_can_be_archived() {
+    let dir = TempDir::new().unwrap();
+    let mut sidebar = family(&dir);
+    let project = ProjectId::new("p");
+    for (name, parent) in [("orphan", "gone"), ("orphan-child", "orphan")] {
+        sidebar
+            .create_thread(id(name), project.clone(), name)
+            .unwrap();
+        sidebar.threads.last_mut().unwrap().parent_thread_id = Some(id(parent));
+    }
+    sidebar.refresh_derived();
+    for name in ["orphan", "orphan-child"] {
+        assert_eq!(sidebar.family_key(&id(name)).unwrap(), id("orphan"));
+    }
+
+    assert!(
+        sidebar
+            .set_family_archived(&id("orphan-child"), true, 5)
+            .unwrap()
+    );
+
+    let states = sidebar.resolve_states();
+    for name in ["orphan", "orphan-child"] {
+        assert!(state(&states, name).archived, "{name}");
+    }
+    assert!(!state(&states, "root").archived);
 }
 
 /// The older form: every thread keeps an archive and a pin of its own.

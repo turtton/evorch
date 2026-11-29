@@ -14,7 +14,8 @@
 //!   the views that read a record; [`SidebarState::refresh_derived`] is their only
 //!   writer. Anything that must agree with the sidebar (the database projection, the
 //!   retention input, the display) takes [`SidebarState::resolve_states`] instead.
-//! * A thread whose family cannot be found (missing parent, cycle) is *unresolved*:
+//! * A thread whose parent is not in the sidebar is the top of its own family.
+//! * A thread whose family cannot be found (a cycle, conflicting parents) is *unresolved*:
 //!   it has no state, it is never deleted and nothing is projected for it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,8 +75,6 @@ impl FamilyState {
 /// Why a thread belongs to no family that can be found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamilyUnresolved {
-    /// `thread` names a parent that is not in the sidebar.
-    MissingParent { thread: ThreadId, parent: ThreadId },
     /// The parent chain of `thread` leads back to itself.
     Cycle { thread: ThreadId },
     /// Two sidebars gave `thread` different parents.
@@ -85,9 +84,6 @@ pub enum FamilyUnresolved {
 impl std::fmt::Display for FamilyUnresolved {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingParent { thread, parent } => {
-                write!(formatter, "thread {thread} names a missing parent {parent}")
-            }
             Self::Cycle { thread } => {
                 write!(formatter, "the parents of thread {thread} form a cycle")
             }
@@ -179,12 +175,8 @@ impl SidebarState {
                 }
                 match parents.get(current) {
                     Some(Some(parent)) if parents.contains_key(parent) => current = parent,
-                    Some(Some(parent)) => {
-                        break Err(FamilyUnresolved::MissingParent {
-                            thread: current.clone(),
-                            parent: (*parent).clone(),
-                        });
-                    }
+                    // No parent, or one the sidebar no longer has: the thread tops its
+                    // own family, so an older orphan can be archived.
                     _ => break Ok(current.clone()),
                 }
             };

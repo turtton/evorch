@@ -183,8 +183,8 @@ fn anything_the_checker_cannot_establish_keeps_the_scratch() {
     w.hint_and_wait("t");
     assert!(dir.join("keep").exists());
 
-    // The thread is listed, but its parent is not: the family is unresolved,
-    // even though the thread itself is marked archived.
+    // The thread's parent is not listed: it tops a family of its own, and the
+    // archive its old family held does not carry over.
     w.save_without(
         vec![record("gone", None), record("t", Some("gone"))],
         &["t"],
@@ -193,7 +193,7 @@ fn anything_the_checker_cannot_establish_keeps_the_scratch() {
     w.hint_and_wait("t");
     assert!(dir.join("keep").exists());
 
-    // Once the family resolves, the retained hint collects.
+    // Once the thread is archived itself, the retained hint collects.
     w.save(vec![record("t", None)], &["t"]);
     w.hint_and_wait("t");
     assert!(!dir.exists());

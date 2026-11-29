@@ -1734,3 +1734,25 @@ fn archive_removal_failure_is_retryable_and_restore_never_erases_active_attachme
     assert_eq!(std::fs::read(path).unwrap(), b"new");
     runtime.remove_thread_attachments("root").unwrap();
 }
+
+#[test]
+fn a_thread_whose_parent_is_gone_is_archived_through_the_core_as_its_own_family() {
+    let f = fixture(vec![thread("root"), fork_of("orphan", "gone")]);
+    assert_eq!(f.detail("orphan").family, Some(wire_thread("orphan")));
+    let families = f.families();
+    let family = families
+        .iter()
+        .find(|family| family.key.as_str() == "orphan")
+        .expect("the orphan tops a family of its own");
+    let archived = applied(
+        f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+            thread: wire_thread("orphan"),
+            archived: true,
+            expected_family: identity_of(family),
+            expected_revision: family.archive_revision,
+        })),
+    );
+    assert!(archived.changed);
+    assert!(f.detail("orphan").archived);
+    assert!(!f.detail("root").archived);
+}

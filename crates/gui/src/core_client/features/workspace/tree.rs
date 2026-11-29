@@ -199,10 +199,10 @@ pub fn project_tree<'a>(
             .as_ref()
             .or_else(|| detail(root).and_then(|d| d.parent_thread.as_ref()))?
             .as_str();
-        Some(match threads.get_key_value(parent) {
-            Some((&parent, _)) => shown_version(parent),
-            None => parent,
-        })
+        // A parent this project does not list leaves the thread a root, as the core
+        // makes it the top of its own family.
+        let (&parent, _) = threads.get_key_value(parent)?;
+        Some(shown_version(parent))
     };
     let kind = |id: &'a str| -> Option<BranchKind> {
         let root = roots[id];
@@ -714,6 +714,31 @@ mod tests {
         let rewind = find(&tree.main, "rewind");
         assert!(rewind.display_root && rewind.kind.is_none());
         assert_eq!(find(&tree.main, "fork").kind, Some(BranchKind::Fork));
+    }
+
+    // Given: a fork and a lane whose parent and lead are not among the project's threads
+    //        (an older thread whose parent is gone)
+    // When: the tree is built
+    // Then: each is a root without a branch kind, so it gets the Archive and Restore buttons
+    #[test]
+    fn a_thread_whose_parent_is_gone_is_a_root() {
+        let mut world = World::new(&[("fork", 8), ("lane", 7), ("kept", 6)]);
+        world.cache.threads.get_mut("lane").unwrap().lead_thread =
+            Some(ThreadId::new("gone-lead").unwrap());
+        world
+            .detail(child("fork", "gone", LineageType::Fork))
+            .detail(detail("lane"))
+            .detail(ThreadDetail {
+                archived: true,
+                ..child("kept", "gone", LineageType::Fork)
+            });
+        let tree = world.tree();
+        assert_eq!(shape(&tree.main), [("fork", 0), ("lane", 0)]);
+        for row in tree.main.iter().map(|(row, _)| row) {
+            assert!(row.display_root && row.kind.is_none(), "{}", row.id());
+        }
+        assert_eq!(shape(&tree.archived), [("kept", 0)]);
+        assert!(tree.archived[0].0.display_root);
     }
 
     #[test]
