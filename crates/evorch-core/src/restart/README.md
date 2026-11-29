@@ -69,12 +69,34 @@ someone able to rewrite the state DB.
 |---|---|---|
 | Seal, revision and DB identity | Same DB's relational header and immutable capture: metadata, expected members, manifests, edges, inventory and tools rows | PR3a `verify_seal` recomputes the digest in the writer transaction. `examine` excludes identified candidates with missing or malformed values or mismatches, without mutating them. An unreadable candidate ID, SQLite execution failure or unclassified error aborts the scan. |
 | Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b supplies proof of the live instance lock and current eligibility before product adoption. |
-| Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b issues the receipt at the fenced dispatch boundary. |
+| Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b (1/3) issues the receipt for a typed shutdown at a pre-dispatch approval gate. The clean coordinator will also fence dispatch and settle other not-yet-dispatched calls. |
 | Joined interruption or interrupted retry | Separate dispatch/join record for call/run, incarnation, attempt, wave, task and typed outcome; original `ToolUse` and normalized `ToolResult` from the message wave | PR3a runtime reconstructs the expected evidence from the join and compares the whole record. The join's call digest covers the full `ToolUse` block from the messages before executor argument rewriting, not the executor's internal arguments. The wave must contain one use and result per call. |
-| Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b records the call digest at dispatch and binds it to that task's join. It verifies the owner/incarnation/attempt/wave at issuance and does not infer provenance from tool text, a name fallback, or an approval registration. |
+| Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b (1/3) records the call digest at dispatch and binds it to that task's join. It checks the registry epoch, run, execution owner and original call ID in process and binds the current incarnation and provider wave. It does not infer provenance from tool text, a name fallback, or an approval registration. |
 | Pending follow-up cut | Captured pending IDs in order, matching the snapshot, intent revision and original `Accepted` receipts | PR3a checks the cut during capture and stages matching inputs before planned activation; PR3b uses the same contract for clean capture and cold activation. |
 | Predecessor tools | Ordered `restart_run_tools` rows | PR3a requires the rows for captured provider input and binds them into the seal; this is not a comparison of their contents with the provider request. |
 | Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b acceptance: derive the capture with `tool_snapshot` from the persisted intent; on adoption compare the persisted provider input's tools to `old.effective`. Validate the stable context and builtins against runtime authority and catalog. |
+
+### PR3b (1/3): Approval settlement and join evidence
+
+The approval registry's shutdown fence orders with registration, decision, and
+wait completion. A late caller receives typed shutdown without a pending row,
+token or notification. An already-pending waiter is settled once; the legacy
+boolean `ApprovalResolved` notification is not sent for a shutdown. The
+existing approval view can project a terminal row without a human decision.
+In-flight automatic reviews keep their real outcomes. A human fallback still
+goes through the fenced registry.
+
+Approval waits declare the protected operation at registration. The runtime
+issues post-dispatch evidence only after joining the original task and
+appending its result through normal history ingress. An unbound or mismatched
+result stays in history but does not authorize a checkpoint. An interrupted
+retry keeps the first attempt's result; an inner shutdown is not a failure to
+send for retry approval. Approval tokens and the fence itself are core-local.
+
+This intermediate change does not call the fence from production shutdown.
+The stop owner, dispatch fence, clean capture and cold validation follow in
+PR3b (2/3). Signal/internal stop activation, cold adoption, real restart
+scenarios and product timing measurements follow in PR3b (3/3).
 
 ---
 

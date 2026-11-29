@@ -162,6 +162,7 @@ async fn execution_paths_are_payload_only_and_do_not_change_review_instructions(
                     cwd: Some(std::path::Path::new("/repo/subdir")),
                     workspace_root: Some(std::path::Path::new("/repo")),
                     access,
+                    operation: tools::tools::shell_escalation::ShellOperation::Start,
                 },
             )
             .await

@@ -347,6 +347,7 @@ fn assert_approved(decision: EscalationDecision, context: &str) {
         EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => {
             panic!("{context}: not approved: {reason}")
         }
+        EscalationDecision::Shutdown(_) => panic!("{context}: unexpected shutdown"),
     }
 }
 

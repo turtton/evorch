@@ -1085,6 +1085,7 @@ impl ToolExecutor {
                 };
                 match gate
                     .request_for(sandbox::approval::ApprovalRequest {
+                        kind: sandbox::approval::ApprovalWaitKind::ExecutorBody,
                         run_id: &ctx.run_id,
                         thread_id: ctx.thread_id.as_deref(),
                         tool_name,
@@ -1110,6 +1111,7 @@ impl ToolExecutor {
                             "承認応答がタイムアウトしました",
                         );
                     }
+                    ApprovalOutcome::Shutdown(shutdown) => Err(shutdown.into()),
                 }
             }
             Action::AskOnFailure => {
@@ -1117,11 +1119,12 @@ impl ToolExecutor {
                     .tool
                     .execute_with_search_provider(ctx, args.clone(), search_provider)
                     .await;
-                if !is_failure(&first) {
+                if !is_failure(&first) || matches!(first, Err(ToolError::ApprovalShutdown(_))) {
                     first
                 } else if let Some(gate) = &self.gate {
                     match gate
                         .request_for(sandbox::approval::ApprovalRequest {
+                            kind: sandbox::approval::ApprovalWaitKind::Retry,
                             run_id: &ctx.run_id,
                             thread_id: ctx.thread_id.as_deref(),
                             tool_name,
@@ -1139,6 +1142,12 @@ impl ToolExecutor {
                         ApprovalOutcome::Denied
                         | ApprovalOutcome::TimedOut
                         | ApprovalOutcome::Cancelled => first,
+                        ApprovalOutcome::Shutdown(shutdown) => {
+                            let mut result = first
+                                .unwrap_or_else(|error| ToolResult::error(error.agent_message()));
+                            result.interrupt_retry(shutdown);
+                            Ok(result)
+                        }
                     }
                 } else {
                     first

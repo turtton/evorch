@@ -6,12 +6,13 @@ pub use registry::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     Approved,
     Denied,
     TimedOut,
     Cancelled,
+    Shutdown(ApprovalShutdown),
 }
 
 /// Keeps the existing construction API; every gate on a core bus shares authority.
@@ -26,31 +27,10 @@ impl ApprovalGate {
     pub fn registry(&self) -> Arc<ApprovalRegistry> {
         ApprovalRegistry::for_bus(&self.event_bus)
     }
-    pub async fn request(&self, tool_name: &str, call_id: &str) -> ApprovalOutcome {
-        self.request_with_input(tool_name, call_id, None).await
-    }
-    /// Convenience API for unbound callers. Runtime/tool paths use request_for.
-    pub async fn request_with_input(
-        &self,
-        tool_name: &str,
-        call_id: &str,
-        input: Option<serde_json::Value>,
-    ) -> ApprovalOutcome {
-        self.request_for(ApprovalRequest {
-            run_id: "unbound",
-            thread_id: None,
-            tool_name,
-            call_id,
-            input,
-        })
-        .await
-    }
     pub async fn request_for(&self, request: ApprovalRequest<'_>) -> ApprovalOutcome {
-        match self.registry().register(request, self.timeout).wait().await {
-            ApprovalState::Approved => ApprovalOutcome::Approved,
-            ApprovalState::Denied => ApprovalOutcome::Denied,
-            ApprovalState::Expired => ApprovalOutcome::TimedOut,
-            ApprovalState::Cancelled | ApprovalState::Pending => ApprovalOutcome::Cancelled,
+        match self.registry().register(request, self.timeout) {
+            Ok(pending) => pending.wait().await,
+            Err(shutdown) => ApprovalOutcome::Shutdown(shutdown),
         }
     }
 }

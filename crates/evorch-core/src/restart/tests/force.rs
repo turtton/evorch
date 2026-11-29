@@ -200,16 +200,19 @@ async fn force_does_not_bypass_approval_or_missing_recipe() {
         Err(RuntimeError::RestartRunUnavailable { .. })
     ));
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&host.runtime.event_bus());
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: &run.to_string(),
-            thread_id: None,
-            tool_name: "shell",
-            call_id: "unapproved",
-            input: None,
-        },
-        Duration::from_secs(300),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: &run.to_string(),
+                thread_id: None,
+                tool_name: "shell",
+                call_id: "unapproved",
+                input: None,
+            },
+            Duration::from_secs(300),
+        )
+        .unwrap();
     assert_eq!(
         core.request_planned_with_policy(recipes(run), policy)
             .unwrap_err(),

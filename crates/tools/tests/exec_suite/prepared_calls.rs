@@ -100,6 +100,138 @@ fn assert_approval_id_format(call_id: &str) {
     assert!(!nonce.is_empty());
 }
 
+async fn shutdown_approval_case(kind: sandbox::approval::ApprovalWaitKind) {
+    use sandbox::approval::{
+        ApprovalError, ApprovalProvenance, ApprovalRegistry, ApprovalState, ApprovalWaitKind,
+    };
+
+    let (prepare, retry) = match kind {
+        ApprovalWaitKind::Prepared => (true, false),
+        ApprovalWaitKind::ExecutorBody => (false, false),
+        ApprovalWaitKind::Retry => (true, true),
+        _ => panic!("not an executor-policy wait"),
+    };
+
+    for already_fenced in [false, true] {
+        let bus = Arc::new(EventBus::new(64));
+        let approvals = ApprovalRegistry::for_bus(&bus);
+        let mut changes = approvals.subscribe();
+        let mut events = bus.subscribe();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut executor = ToolExecutor::new(bus.clone());
+        executor.register(Arc::new(Counter(count.clone()))).unwrap();
+        let mode = if retry {
+            ApprovalMode::OnFailure
+        } else {
+            ApprovalMode::OnRequest
+        };
+        executor.set_policy(
+            ApprovalPolicy::standard(mode).with_override("counter", PolicyDecision::Ask),
+        );
+        executor.set_approval_gate(ApprovalGate::new(bus.clone(), Duration::from_secs(60)));
+        let ctx = ToolExecutionContext {
+            run_id: "run-2".into(),
+            ..Default::default()
+        };
+        let executor = Arc::new(executor);
+        let work = async {
+            if prepare {
+                executor
+                    .validate_call(
+                        ctx.clone(),
+                        "counter".into(),
+                        "call-1".into(),
+                        json!({"valid":true}),
+                    )?
+                    .authorize()
+                    .await?
+                    .execute()
+                    .await
+            } else {
+                executor
+                    .execute(&ctx, "counter", "call-1", json!({"valid":true}))
+                    .await
+            }
+        };
+        let result = if already_fenced {
+            let _ = approvals.fence_for_shutdown();
+            work.await
+        } else {
+            tokio::pin!(work);
+            let pending = tokio::select! {
+                result = &mut work => panic!("completed before approval: {result:?}"),
+                pending = changes.recv() => pending.unwrap(),
+            };
+            assert_eq!(pending.state, ApprovalState::Pending);
+            assert_eq!(count.load(Ordering::SeqCst), usize::from(retry));
+            let _ = approvals.fence_for_shutdown();
+            assert_eq!(
+                approvals
+                    .resolve_presented(&pending.id.value, true, ApprovalProvenance::CLI)
+                    .unwrap_err(),
+                ApprovalError::Shutdown,
+            );
+            assert_eq!(changes.recv().await.unwrap().state, ApprovalState::Shutdown);
+            work.await
+        };
+        let proof = if retry {
+            let mut result = result.unwrap();
+            assert!(result.is_error);
+            assert!(result.content.contains("first attempt"));
+            assert!(
+                result
+                    .content
+                    .lines()
+                    .any(|line| line == tools::result::BEFORE_RETRY)
+            );
+            result.take_retry_interruption().expect("retry evidence")
+        } else {
+            let ToolError::ApprovalShutdown(proof) = result.unwrap_err() else {
+                panic!("expected typed shutdown");
+            };
+            proof
+        };
+        assert_eq!(proof.kind(), kind);
+        assert_eq!(count.load(Ordering::SeqCst), usize::from(retry));
+        assert!(changes.try_recv().is_err());
+
+        let events = events.drain_pending_snapshot();
+        assert!(!events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Tool(ToolEvent::ApprovalResolved { .. } | ToolEvent::ExecutionDenied { .. })
+        )));
+        let completions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Tool(ToolEvent::ToolCompleted {
+                    call_id, is_error, ..
+                }) => Some((call_id.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        if kind == ApprovalWaitKind::Prepared {
+            assert!(completions.is_empty(), "the preflight never dispatched");
+        } else {
+            assert_eq!(completions, [("call-1", true)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_prepared_askfirst() {
+    shutdown_approval_case(sandbox::approval::ApprovalWaitKind::Prepared).await;
+}
+
+#[tokio::test]
+async fn shutdown_executor_askfirst() {
+    shutdown_approval_case(sandbox::approval::ApprovalWaitKind::ExecutorBody).await;
+}
+
+#[tokio::test]
+async fn retry_approval_keeps_first_attempt_without_retry() {
+    shutdown_approval_case(sandbox::approval::ApprovalWaitKind::Retry).await;
+}
+
 #[tokio::test]
 async fn prepared_ask_first_emits_scoped_attempt_id_before_tool_started() {
     // Given: an AskFirst call with the same run and call IDs used by GUI fixtures.

@@ -503,6 +503,7 @@ impl Tool for Shell {
                         cwd: cwd.as_deref(),
                         workspace_root: root.as_deref(),
                         access,
+                        operation: super::shell_escalation::ShellOperation::Start,
                     },
                 )
                 .await
@@ -518,7 +519,9 @@ impl Tool for Shell {
                     });
                     network_sandbox.unwrap_or(escalation.unsandboxed)
                 }
-                decision => {
+                EscalationDecision::Shutdown(shutdown) => return Err(shutdown.into()),
+                decision @ (EscalationDecision::Deny { .. }
+                | EscalationDecision::Suspended { .. }) => {
                     let (reason, guidance) = decision.denial().expect("non-approval");
                     return Ok(ToolResult::error(format!("{reason}\n{guidance}")));
                 }

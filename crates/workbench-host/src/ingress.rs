@@ -1553,7 +1553,9 @@ fn approval_error(e: sandbox::approval::ApprovalError) -> WorkbenchError {
     use sandbox::approval::ApprovalError;
     reject_error(
         match e {
-            ApprovalError::AlreadyDecided(_) => RejectKind::AlreadyResolved,
+            ApprovalError::AlreadyDecided(_) | ApprovalError::Shutdown => {
+                RejectKind::AlreadyResolved
+            }
             ApprovalError::Unknown | ApprovalError::Expired | ApprovalError::Cancelled => {
                 RejectKind::NotFound
             }

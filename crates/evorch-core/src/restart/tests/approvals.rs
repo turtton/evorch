@@ -4,16 +4,19 @@ use sandbox::approval::{
 };
 
 fn raise(host: &BootstrappedHost, call: &str) -> PendingApproval {
-    ApprovalRegistry::for_bus(&host.runtime.event_bus()).register(
-        ApprovalRequest {
-            run_id: "run-awaiting-approval",
-            thread_id: None,
-            tool_name: "shell",
-            call_id: call,
-            input: None,
-        },
-        std::time::Duration::from_secs(300),
-    )
+    ApprovalRegistry::for_bus(&host.runtime.event_bus())
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-awaiting-approval",
+                thread_id: None,
+                tool_name: "shell",
+                call_id: call,
+                input: None,
+            },
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap()
 }
 
 #[tokio::test]

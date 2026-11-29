@@ -10,6 +10,10 @@ pub use secret_guard::{
 
 pub const REDACTION_NOTICE: &str = "This tool result may have contained information you should not read, so some of it was redacted. The redaction markers are not the original values; do not use them as valid values. Consider whether to change your exploration strategy.";
 
+pub const BEFORE_EFFECT: &str = "Interrupted by shutdown before the protected operation ran.";
+pub const BEFORE_RETRY: &str =
+    "The first attempt ran; shutdown ended the wait for approval to retry. No retry ran.";
+
 /// ツール実行の結果。
 ///
 /// `content` は LLM へ返される本文、`is_error` は異常終了を示す。`origin` は
@@ -47,6 +51,7 @@ pub struct ToolResult {
     agent_body_bounded: bool,
     // Separate from the legacy live capture so owner-facing events stay unchanged.
     agent_capture: Option<Box<ToolResult>>,
+    retry_interrupted: Option<Box<sandbox::approval::ApprovalShutdown>>,
     /// Some producers append compact JSON on the final line. Do not try to
     /// parse arbitrary file/command output as JSON.
     structured_line: Option<usize>,
@@ -87,6 +92,16 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
+    pub(crate) fn interrupt_retry(&mut self, shutdown: sandbox::approval::ApprovalShutdown) {
+        self.content.push('\n');
+        self.content.push_str(BEFORE_RETRY);
+        self.retry_interrupted = Some(Box::new(shutdown));
+    }
+
+    pub fn take_retry_interruption(&mut self) -> Option<Box<sandbox::approval::ApprovalShutdown>> {
+        self.retry_interrupted.take()
+    }
+
     pub fn has_agent_redactions(&self) -> bool {
         self.agent_redacted
     }
@@ -332,6 +347,7 @@ impl ToolResult {
             agent_body_omitted: false,
             agent_body_bounded: false,
             agent_capture: None,
+            retry_interrupted: None,
             structured_line: None,
         }
     }

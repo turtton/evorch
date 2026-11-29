@@ -169,6 +169,9 @@ pub struct AgentContext {
     /// Adopted harness input still awaiting a successful provider request.
     pub(crate) harness_notice_pending: bool,
     pub(crate) provenance: crate::restore::provenance::ConversationProvenance,
+    /// The result reached history, but its shutdown authority could not be
+    /// proved. Do not let redaction or compaction make it capturable.
+    pub(crate) unproven_shutdown: bool,
     /// Revision of this run's last committed (or read) snapshot; the next save's CAS precondition.
     pub(crate) snapshot_revision: crate::restore::revision::SnapshotRevision,
     /// 所有する run の ID。
@@ -215,6 +218,7 @@ impl AgentContext {
         Self {
             harness_notice_pending: false,
             provenance: crate::restore::provenance::ConversationProvenance::unknown(),
+            unproven_shutdown: false,
             snapshot_revision,
             run_id,
             role,

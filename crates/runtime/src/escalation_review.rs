@@ -923,6 +923,7 @@ impl QuickModelReviewer {
                 cwd: None,
                 workspace_root: None,
                 access,
+                operation: tools::tools::shell_escalation::ShellOperation::Start,
             },
         )
         .await

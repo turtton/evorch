@@ -563,13 +563,14 @@ impl Tool for StartEvaluation {
             &digests,
             &args.candidate,
         );
-        match super::ask(&self.0, ctx, "eval_start", request).await {
+        match super::ask(&self.0, ctx, super::ProtectedOperation::Start, request).await {
             Ok(()) => {}
-            Err(declined) => {
+            Err(super::ApprovalFailure::Declined(declined)) => {
                 return Ok(ToolResult::error(format!(
                     "{declined}; nothing was started"
                 )));
             }
+            Err(super::ApprovalFailure::Shutdown(error)) => return Err(error),
         }
         // What was approved is what runs: the sample, overlays, configuration
         // and presets must still hash to what the user saw.

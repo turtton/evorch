@@ -106,6 +106,58 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn shutdown_during_approval(
+        &self,
+        name: &str,
+        args: Value,
+        kind: ApprovalWaitKind,
+        early: bool,
+    ) {
+        use sandbox::approval::{
+            ApprovalError, ApprovalOwner, ApprovalProvenance, ApprovalRegistry, ApprovalState,
+        };
+
+        let approval = ApprovalRegistry::for_bus(&self.bus);
+        let owner = Arc::new(ApprovalOwner::default());
+        let mut changes = approval.subscribe();
+        let ctx = ToolExecutionContext {
+            run_id: "run-7".into(),
+            call_id: Some("call-1".into()),
+            ..Default::default()
+        };
+        approval.bind_run(&ctx.run_id, None, &owner);
+        let work = self.tool(name).execute_with_context(&ctx, args);
+        let error = if early {
+            let _ = approval.fence_for_shutdown();
+            work.await.unwrap_err()
+        } else {
+            tokio::pin!(work);
+            let pending = tokio::select! {
+                result = &mut work => panic!("evaluation tool completed before approval: {result:?}"),
+                pending = changes.recv() => pending.unwrap(),
+            };
+            assert_eq!(pending.state, ApprovalState::Pending);
+            assert_eq!(pending.call_id, "call-1");
+            let _ = approval.fence_for_shutdown();
+            assert_eq!(
+                approval
+                    .resolve_presented(&pending.id.value, true, ApprovalProvenance::CLI)
+                    .unwrap_err(),
+                ApprovalError::Shutdown,
+            );
+            let terminal = changes.recv().await.unwrap();
+            assert_eq!(terminal.state, ApprovalState::Shutdown);
+            assert_eq!(terminal.decided_by, None);
+            work.await.unwrap_err()
+        };
+        let ToolError::ApprovalShutdown(proof) = error else {
+            panic!("expected typed shutdown, got {error:?}");
+        };
+        assert_eq!(proof.kind(), kind);
+        assert!(proof.belongs_to(&approval, &owner, &ctx.run_id, "call-1"));
+        assert!(changes.try_recv().is_err());
+    }
+
     /// Answer the next approval request and return what it showed.
     fn answer_approval(&self, approved: bool) -> tokio::task::JoinHandle<Value> {
         let mut events = self.bus.subscribe();

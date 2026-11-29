@@ -91,6 +91,8 @@ pub enum ToolError {
         /// エージェントへ返すテキストだけに付ける補足。
         guidance: Option<&'static str>,
     },
+    #[error("{}", crate::result::BEFORE_EFFECT)]
+    ApprovalShutdown(Box<sandbox::approval::ApprovalShutdown>),
     /// コマンドを実行するサンドボックスを準備できない。
     #[error("サンドボックスを利用できません: {detail}")]
     SandboxUnavailable {
@@ -115,6 +117,12 @@ pub enum ToolError {
         /// 予約されているツール名。
         name: String,
     },
+}
+
+impl From<sandbox::approval::ApprovalShutdown> for ToolError {
+    fn from(shutdown: sandbox::approval::ApprovalShutdown) -> Self {
+        Self::ApprovalShutdown(Box::new(shutdown))
+    }
 }
 
 impl ToolError {

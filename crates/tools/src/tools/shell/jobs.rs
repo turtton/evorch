@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::io_failed;
 use crate::output::PREVIEW_BYTES;
-use crate::tools::shell_escalation::{ShellAccess, ShellEscalationGate};
+use crate::tools::shell_escalation::{EscalationDecision, ShellAccess, ShellEscalationGate};
 use crate::{Progress, ToolError, ToolExecutionContext, ToolResult};
 
 #[cfg(test)]
@@ -472,11 +472,19 @@ impl JobRegistry {
                                 cwd: escalated.cwd.as_deref(),
                                 workspace_root: escalated.workspace_root.as_deref(),
                                 access: escalated.access,
+                                operation:
+                                    crate::tools::shell_escalation::ShellOperation::StdinOrClose,
                             },
                         )
                         .await;
-                    if let Some((reason, guidance)) = decision.denial() {
-                        return Ok(ToolResult::error(format!("{reason}\n{guidance}")));
+                    match decision {
+                        EscalationDecision::Approve => {}
+                        EscalationDecision::Shutdown(shutdown) => return Err(shutdown.into()),
+                        decision @ (EscalationDecision::Deny { .. }
+                        | EscalationDecision::Suspended { .. }) => {
+                            let (reason, guidance) = decision.denial().expect("denial");
+                            return Ok(ToolResult::error(format!("{reason}\n{guidance}")));
+                        }
                     }
                 }
                 let (result, received) = oneshot::channel();

@@ -1099,16 +1099,19 @@ fn an_approval_view_masks_its_summary_and_tool_name_for_the_cli_diagnostics() {
     let _ = &p;
     let secret = format!("sk-{}", "a".repeat(32));
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&bus);
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: "run",
-            thread_id: Some("thread"),
-            tool_name: &format!("mcp__{secret}"),
-            call_id: "call",
-            input: Some(serde_json::json!({"credential": secret})),
-        },
-        std::time::Duration::from_secs(3600),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run",
+                thread_id: Some("thread"),
+                tool_name: &format!("mcp__{secret}"),
+                call_id: "call",
+                input: Some(serde_json::json!({"credential": secret})),
+            },
+            std::time::Duration::from_secs(3600),
+        )
+        .unwrap();
     let snapshot = registry.get(pending.id()).unwrap();
     assert!(
         snapshot.summary.contains(&secret),

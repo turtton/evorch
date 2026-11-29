@@ -7,16 +7,19 @@ async fn a_pending_approval_refuses_the_public_restart_until_it_is_resolved() {
     let f = Fixture::new().await;
     let gate = f.host.host.lock().unwrap().service().restart_gate();
     let registry = ApprovalRegistry::for_bus(&f.host.runtime.event_bus());
-    let approval = registry.register(
-        ApprovalRequest {
-            run_id: "run-awaiting-approval",
-            thread_id: None,
-            tool_name: "shell",
-            call_id: "c1",
-            input: None,
-        },
-        std::time::Duration::from_secs(300),
-    );
+    let approval = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-awaiting-approval",
+                thread_id: None,
+                tool_name: "shell",
+                call_id: "c1",
+                input: None,
+            },
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap();
     let request = f.request("with-approval").await;
 
     let refusal = result(&f, request).await.unwrap_err();

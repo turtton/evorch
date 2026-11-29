@@ -262,19 +262,23 @@ impl ToolExecutor {
             change: requested_change(name, args),
         };
         let decision = gate.decide_file_access(ctx, &request).await;
-        if let Some((reason, guidance)) = decision.denial() {
-            let reason = if reason.starts_with("file access escalation") {
-                reason.to_owned()
-            } else {
-                format!("file access escalation denied: {reason}")
-            };
-            Err(ToolError::ExecutionDenied {
-                tool_name: name.into(),
-                reason,
-                guidance: Some(guidance),
-            })
-        } else {
-            Ok(())
+        use crate::tools::shell_escalation::EscalationDecision;
+        match decision {
+            EscalationDecision::Approve => Ok(()),
+            EscalationDecision::Shutdown(shutdown) => Err(shutdown.into()),
+            decision @ (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }) => {
+                let (reason, guidance) = decision.denial().expect("denial");
+                let reason = if reason.starts_with("file access escalation") {
+                    reason.to_owned()
+                } else {
+                    format!("file access escalation denied: {reason}")
+                };
+                Err(ToolError::ExecutionDenied {
+                    tool_name: name.into(),
+                    reason,
+                    guidance: Some(guidance),
+                })
+            }
         }
     }
 }

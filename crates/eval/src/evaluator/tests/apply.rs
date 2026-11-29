@@ -7,6 +7,23 @@ fn saved(fixture: &Fixture) -> String {
 }
 
 #[tokio::test]
+async fn shutdown_eval_apply_config_approval() {
+    for early in [false, true] {
+        let fixture = Fixture::new();
+        fixture
+            .shutdown_during_approval(
+                "eval_apply_config",
+                json!({"overlay": ADOPTED}),
+                ApprovalWaitKind::EvalApplyConfig,
+                early,
+            )
+            .await;
+        assert_eq!(saved(&fixture), CONFIG);
+        assert_eq!(fixture.host.reloads.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn only_agents_and_routing_of_existing_profiles_are_applied() {
     // Given: the user's configuration without role profiles.
     let fixture = Fixture::new();

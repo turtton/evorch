@@ -35,7 +35,13 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
             fixture.asked.fetch_add(1, Ordering::SeqCst);
             fixture
                 .gate
-                .human(&fixture.ctx, "inspection", "inspect", ShellAccess::Host)
+                .human(
+                    &fixture.ctx,
+                    "inspection",
+                    "inspect",
+                    ShellAccess::Host,
+                    tools::tools::shell_escalation::ShellOperation::Start,
+                )
                 .await
         },
     );
@@ -150,7 +156,13 @@ async fn handoff_admitted_before_threshold(critical: bool) {
             release.notified().await;
             fixture
                 .gate
-                .human(&fixture.ctx, "inspection", "inspect", ShellAccess::Host)
+                .human(
+                    &fixture.ctx,
+                    "inspection",
+                    "inspect",
+                    ShellAccess::Host,
+                    tools::tools::shell_escalation::ShellOperation::Start,
+                )
                 .await
         },
     );
