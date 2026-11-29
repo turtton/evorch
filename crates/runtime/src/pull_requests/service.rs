@@ -995,7 +995,11 @@ impl PullRequestService {
             link_id: review.link.link_id,
             link_revision: review.link.link_revision,
         };
-        let flight = inner.start_or_join(review.link.key.clone(), vec![Interest::Thread(target)]);
+        let flight = inner.start_or_join(
+            review.link.key.clone(),
+            vec![Interest::Thread(target)],
+            |_| false,
+        );
         let waited = tokio::time::timeout(
             Duration::from_secs(config.review_refresh_timeout_seconds),
             flight.wait(),

@@ -92,16 +92,26 @@ impl Flight {
         self.refresh_requested.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn join(&self, more: Vec<Interest>) {
+    /// Called under the service state lock so completion sees any follow-up request.
+    pub(crate) fn join(&self, more: Vec<Interest>, is_forced: impl Fn(&str) -> bool) {
         let mut interests = self
             .interests
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !interests.sealed {
-            for interest in more {
-                if !interests.targets.contains(&interest) {
-                    interests.targets.push(interest);
-                }
+        if interests.sealed {
+            // Only an uncovered forced target needs another fetch. Ordinary polls and
+            // targets already in this delivery set must not cause a follow-up.
+            if more.iter().any(|interest| {
+                matches!(interest, Interest::Thread(target) if is_forced(&target.thread_id))
+                    && !interests.targets.contains(interest)
+            }) {
+                self.request_refresh();
+            }
+            return;
+        }
+        for interest in more {
+            if !interests.targets.contains(&interest) {
+                interests.targets.push(interest);
             }
         }
     }
@@ -145,6 +155,7 @@ impl Inner {
         self: &Arc<Self>,
         key: PullRequestKey,
         interests: Vec<Interest>,
+        is_forced: impl Fn(&str) -> bool,
     ) -> Arc<Flight> {
         let mut state = self.lock();
         if *self.shutdown.borrow() {
@@ -153,7 +164,7 @@ impl Inner {
             return flight;
         }
         if let Some(flight) = state.flights.get(&key) {
-            flight.join(interests);
+            flight.join(interests, is_forced);
             return Arc::clone(flight);
         }
         let flight = Arc::new(Flight::new(interests));
@@ -666,6 +677,7 @@ impl Inner {
             vec![Interest::Child {
                 child: child.clone(),
             }],
+            |_| false,
         );
         self.settle_child(child, &flight).await
     }
