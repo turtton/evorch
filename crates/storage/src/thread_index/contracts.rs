@@ -6,7 +6,7 @@ use super::{
     ExtractedIndexInput, ExtractionError, GuardedReference, IndexInput, SnapshotBundle,
     SnapshotReceipt, SnapshotWrite,
 };
-use crate::{LimitKind, RunLedgerEntry, StorageError};
+use crate::{RunLedgerEntry, StorageError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -330,7 +330,6 @@ pub enum IndexPauseReason {
 pub enum CapacityState {
     Normal,
     IndexPaused(IndexPauseReason),
-    SourceSuspended(LimitKind),
 }
 
 /// Durable adjustment phase derived from the run versions and charged totals.

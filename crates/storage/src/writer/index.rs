@@ -533,21 +533,20 @@ pub(super) fn should_step(idle: bool, commands_since_step: u32, since_last_step:
     idle || commands_since_step >= STEP_EVERY_COMMANDS || since_last_step >= STEP_EVERY
 }
 
-fn env<'a>(conn: &'a Connection, config: &'a StorageConfig, source_suspended: bool) -> Env<'a> {
+fn env<'a>(conn: &'a Connection, config: &'a StorageConfig) -> Env<'a> {
     Env {
         conn,
         db_path: &config.db_path,
         limits: &config.hard_limits,
-        source_suspended,
     }
 }
 
 impl IndexJob {
     /// Applies the startup settings before any discovery so new rows get the
     /// current extractor/accounting versions.
-    pub(super) fn new(conn: &Connection, config: &StorageConfig, source_suspended: bool) -> Self {
+    pub(super) fn new(conn: &Connection, config: &StorageConfig) -> Self {
         let mut rt = IndexRuntime::new(config.thread_index);
-        let env = env(conn, config, source_suspended);
+        let env = env(conn, config);
         if let Err(error) = work::configure_fts(conn).and_then(|()| {
             work::apply_settings(env, &mut rt, config.thread_index, now_ns()).map(drop)
         }) {
@@ -805,18 +804,12 @@ fn spawn_extractor(db_path: &Path, sender: SyncSender<super::Command>) -> Option
 }
 
 /// Runs at most one index step when one is due.
-pub(super) fn run_due(
-    job: &mut IndexJob,
-    conn: &Connection,
-    config: &StorageConfig,
-    source_suspended: bool,
-    idle: bool,
-) {
+pub(super) fn run_due(job: &mut IndexJob, conn: &Connection, config: &StorageConfig, idle: bool) {
     let heartbeat_due = job
         .owner
         .as_ref()
         .is_some_and(|owner| Instant::now() >= owner.next_heartbeat);
-    run_step(job, conn, config, source_suspended, idle);
+    run_step(job, conn, config, idle);
     if !job.retention_observers.is_empty() {
         let pending = crate::repo::thread_index::has_pending_reindex(conn).unwrap_or(true);
         // A different process can create AND finish work between our reads.
@@ -835,13 +828,7 @@ pub(super) fn run_due(
     }
 }
 
-fn run_step(
-    job: &mut IndexJob,
-    conn: &Connection,
-    config: &StorageConfig,
-    source_suspended: bool,
-    idle: bool,
-) {
+fn run_step(job: &mut IndexJob, conn: &Connection, config: &StorageConfig, idle: bool) {
     let now = Instant::now();
     job.heartbeat(conn, now);
     if job.retry_wake.is_some_and(|wake| now >= wake) {
@@ -851,7 +838,7 @@ fn run_step(
     // Source commands can invalidate a parked result without changing the
     // physical sizes. Release only that stale pause before deciding to sleep.
     if job.rt.paused_work.is_some() {
-        match work::discard_stale_pause(env(conn, config, source_suspended), &mut job.rt) {
+        match work::discard_stale_pause(env(conn, config), &mut job.rt) {
             Ok(true) => job.maybe_work = true,
             Ok(false) => {}
             Err(error) => tracing::warn!(error = %error, "thread index paused work recheck failed"),
@@ -876,7 +863,7 @@ fn run_step(
     let Some(lease) = job.lease().cloned() else {
         return;
     };
-    let env = env(conn, config, source_suspended);
+    let env = env(conn, config);
     let now_ns = job.now_ns();
     #[cfg(test)]
     let before = (Instant::now(), job.rt.counters, job.rt.discovery_complete);
@@ -939,12 +926,7 @@ fn notify_observer(_job: &IndexJob) {}
 
 /// Capacity may have changed (maintenance checkpoint, cleanup): re-judge a
 /// pause once; nothing is retried on a short timer.
-pub(super) fn on_capacity_change(
-    job: &mut IndexJob,
-    conn: &Connection,
-    config: &StorageConfig,
-    source_suspended: bool,
-) {
+pub(super) fn on_capacity_change(job: &mut IndexJob, conn: &Connection, config: &StorageConfig) {
     let now_ns = job.now_ns();
     if let Some(wait) = job.rt.wal_wait.as_mut() {
         // A reader may have left: probe now instead of after the backoff.
@@ -958,7 +940,7 @@ pub(super) fn on_capacity_change(
     if job.rt.pause.is_none() {
         return;
     }
-    let env = env(conn, config, source_suspended);
+    let env = env(conn, config);
     match work::recheck_pause(env, &mut job.rt) {
         Ok(true) => job.maybe_work = true,
         Ok(false) => {}
@@ -970,10 +952,9 @@ pub(super) fn handle(
     job: &mut IndexJob,
     conn: &Connection,
     config: &StorageConfig,
-    source_suspended: bool,
     command: IndexCommand,
 ) {
-    let env = env(conn, config, source_suspended);
+    let env = env(conn, config);
     let now = job.now_ns();
     let mut control = Control {
         env,

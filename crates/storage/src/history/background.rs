@@ -21,25 +21,16 @@ pub(crate) enum Write {
     Discover(i64, Vec<(i64, Option<String>)>, Reply<usize>),
 }
 
-pub(crate) fn write(conn: &Connection, suspended: bool, command: Write) {
-    fn gate(suspended: bool) -> Result<(), StorageError> {
-        if suspended {
-            Err(StorageError::Io(
-                "history construction suspended by storage limit".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
+pub(crate) fn write(conn: &Connection, command: Write) {
     match command {
         Write::Start(run, budget, reply) => {
-            let _ = reply.send(gate(suspended).and_then(|()| build::start(conn, &run, budget)));
+            let _ = reply.send(build::start(conn, &run, budget));
         }
         Write::Apply(batch, reply) => {
-            let _ = reply.send(gate(suspended).and_then(|()| build::apply(conn, *batch)));
+            let _ = reply.send(build::apply(conn, *batch));
         }
         Write::Discover(after, rows, reply) => {
-            let _ = reply.send(gate(suspended).and_then(|()| discover(conn, after, rows)));
+            let _ = reply.send(discover(conn, after, rows));
         }
     }
 }

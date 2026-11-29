@@ -37,7 +37,7 @@ async fn writer_ack_can_finish_before_restart_checks_ledger_under_quiesce() {
                 true,
             )
             .unwrap();
-        writer.flush_resume_intents().unwrap();
+        writer.barrier().unwrap();
         drop(guard);
         assert!(matches!(
             begin.join().unwrap(),

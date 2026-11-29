@@ -15,8 +15,6 @@ pub enum LimitKind {
     EventSize,
     /// 単一セッションの最大累積バイト数です。
     SessionSize,
-    /// 一日あたりのイベント最大累積バイト数です。
-    DailyBytes,
     /// WAL ファイルの最大バイト数です。
     WalSize,
     /// データベースファイルの最大バイト数です。

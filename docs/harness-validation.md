@@ -42,6 +42,12 @@ rendering, browser and Nix environments. Local tests call no external model.
 
 ## Finalization and recovery coverage
 
+For the ACK and checkpoint boundaries, see
+[resume intent の確定と WAL 復旧](storage-maintenance.md#resume-intent-の確定と-wal-復旧).
+The `resume_intent_with_pinned_reader`, `snapshot_resume_intent_with_pinned_reader`,
+and `acknowledged_resume_intent_recovers_from_wal_after_process_exit` tests
+cover admission with an old read snapshot and recovery without a clean close.
+
 - Terminal visibility follows shell drain, final snapshot and workspace cleanup
   or handoff preparation. The same-ID continuation regression deliberately blocks
   drain and proves that wait cannot return before the old incarnation is finished.

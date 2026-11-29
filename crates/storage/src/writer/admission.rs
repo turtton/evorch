@@ -63,7 +63,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::ClaimLearning(..)
         | Command::LearningJob(..)
         | Command::SaveThreadStartState(..)
-        | Command::FlushResumeIntents(..)
+        | Command::Barrier(..)
         | Command::AppendIndexedNote(..)
         | Command::SaveSnapshotBundle(..)
         | Command::SaveSnapshotBundleWithResumeIntent(..)

@@ -1,7 +1,9 @@
 use super::{Command, StorageHandle};
 use crate::StorageError;
 impl StorageHandle {
-    /// Acknowledged by the single writer before admission or checkpoint completion.
+    /// ACK means the single writer committed the intent to WAL with
+    /// `synchronous=FULL`, after flushing earlier buffered usage. It does not
+    /// checkpoint the database.
     pub fn save_resume_intent(
         &self,
         record: crate::resume_intent::ResumeIntentRecord,
@@ -12,6 +14,7 @@ impl StorageHandle {
 
     /// Retire only this completed incarnation. An already-replaced incarnation
     /// is a typed no-op, never permission to modify its successor's replay state.
+    /// `Saved` means a FULL synchronous WAL commit.
     pub fn retire_resume_intent(
         &self,
         record: crate::resume_intent::ResumeIntentRecord,
@@ -22,6 +25,7 @@ impl StorageHandle {
     /// Call only while the runtime's A/R fence proves this execution is not
     /// registered and prevents registration. A replaced row is left unchanged;
     /// missing/tombstoned rows and persistence failures are not successful stops.
+    /// `Saved` means a FULL synchronous WAL commit.
     pub fn stop_unregistered_resume_intent(
         &self,
         record: crate::resume_intent::ResumeIntentRecord,
@@ -30,8 +34,7 @@ impl StorageHandle {
     }
 
     /// Consume a checkpoint and admit its new incarnation atomically. The writer
-    /// commits with FULL synchronous durability; no fallible post-commit flush
-    /// can turn a committed consumption into an apparently retryable error.
+    /// returns the receipt after a FULL synchronous WAL commit of both records.
     pub fn save_snapshot_bundle_with_resume_intent(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -50,7 +53,8 @@ impl StorageHandle {
     }
 
     /// Manual Continue after a recovery release must fence same-incarnation
-    /// Stop/release revisions as well as snapshot consumption, in one transaction.
+    /// Stop/release revisions as well as snapshot consumption, in one FULL
+    /// synchronous WAL commit.
     pub fn save_snapshot_bundle_with_fenced_resume_intent(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -104,11 +108,5 @@ impl StorageHandle {
                 reply,
             )
         })
-    }
-
-    /// Flush buffered usage and sync the WAL into the database. A busy checkpoint
-    /// is an error, not evidence that it is safe to exit.
-    pub fn flush_resume_intents(&self) -> Result<(), StorageError> {
-        self.request(Command::FlushResumeIntents)
     }
 }

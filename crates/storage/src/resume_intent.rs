@@ -257,6 +257,136 @@ mod tests {
             payload: payload.into(),
         }
     }
+
+    const WAL_FIXTURE_DB: &str = "EVORCH_TEST_RESUME_INTENT_WAL_DB";
+    const WAL_PAYLOAD: &str = r#"{"active":true,"inputs":["from WAL only"]}"#;
+
+    fn pin_reader(config: &crate::StorageConfig) -> rusqlite::Connection {
+        let reader = rusqlite::Connection::open(&config.db_path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM resume_intents", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        reader
+    }
+
+    #[test]
+    fn resume_intent_wal_fixture_child() {
+        use std::io::Write as _;
+
+        let Some(path) = std::env::var_os(WAL_FIXTURE_DB) else {
+            return;
+        };
+        let config = crate::StorageConfig {
+            db_path: path.into(),
+            ..Default::default()
+        };
+        let storage = crate::Storage::open(config.clone()).unwrap();
+        let _reader = pin_reader(&config);
+        storage
+            .handle()
+            .save_resume_intent(record("from-child", WAL_PAYLOAD), None)
+            .unwrap();
+        println!("resume intent ACK");
+        std::io::stdout().flush().unwrap();
+        // Leave the reader and writer open: normal close could checkpoint WAL.
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn acknowledged_resume_intent_recovers_from_wal_after_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig {
+            db_path: dir.path().join("intents.db"),
+            ..Default::default()
+        };
+        let storage = crate::Storage::open(config.clone()).unwrap();
+        storage.handle().barrier().unwrap();
+        storage.close();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "resume_intent::tests::resume_intent_wal_fixture_child",
+                "--nocapture",
+            ])
+            .env(WAL_FIXTURE_DB, &config.db_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("resume intent ACK"),
+            "{output:?}"
+        );
+
+        let main_only = crate::StorageConfig {
+            db_path: dir.path().join("main-only.db"),
+            ..config.clone()
+        };
+        std::fs::copy(&config.db_path, &main_only.db_path).unwrap();
+        assert_eq!(
+            Database::open(&main_only)
+                .unwrap()
+                .resume_intent("run-41")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            Database::open(&config)
+                .unwrap()
+                .resume_intent("run-41")
+                .unwrap(),
+            Some(record("from-child", WAL_PAYLOAD))
+        );
+    }
+
+    #[test]
+    fn intent_ack_flushes_usage_but_barrier_still_needs_reader_to_release_snapshot() {
+        use event_bus::{BucketKey, UsageBucket, UsageSink as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig {
+            db_path: dir.path().join("intents.db"),
+            // Isolate command-driven flushing from periodic/threshold flushing.
+            flush_interval: std::time::Duration::from_secs(86_400),
+            flush_max_pending: usize::MAX,
+            ..Default::default()
+        };
+        let storage = crate::Storage::open(config.clone()).unwrap();
+        let handle = storage.handle();
+        let reader = pin_reader(&config);
+        let expected = UsageBucket {
+            key: BucketKey {
+                window_start: 60,
+                provider: "test".into(),
+                model: "test".into(),
+            },
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            request_count: 1,
+        };
+        handle.submit(vec![expected.clone()]);
+        handle
+            .save_resume_intent(record("acked", "{}"), None)
+            .unwrap();
+        let db = Database::open(&config).unwrap();
+        assert_eq!(
+            db.metrics_range(0, 120).unwrap(),
+            std::slice::from_ref(&expected)
+        );
+        assert!(matches!(
+            handle.barrier(),
+            Err(StorageError::Io(reason)) if reason.contains("writer barrier WAL flush incomplete")
+        ));
+        reader.execute_batch("ROLLBACK").unwrap();
+        handle.barrier().unwrap();
+        assert_eq!(db.metrics_range(0, 120).unwrap(), [expected]);
+    }
+
     #[test]
     fn admitted_ids_survive_before_any_context_and_stale_incarnations_cannot_overwrite() {
         let dir = tempfile::tempdir().unwrap();
@@ -269,7 +399,6 @@ mod tests {
         handle
             .save_resume_intent(record("old", "{\"inputs\":[\"queued\"]}"), None)
             .unwrap();
-        handle.flush_resume_intents().unwrap();
         let db = Database::open(&config).unwrap();
         assert!(db.persisted_run_ids().unwrap().contains(&"run-41".into()));
         assert!(
@@ -294,7 +423,7 @@ mod tests {
             Database::open(&config).unwrap().resume_intents().unwrap()[0].payload,
             "{\"inputs\":[\"kept\"]}"
         );
-        assert!(handle.flush_resume_intents().is_err());
+        assert_eq!(handle.barrier(), Err(StorageError::WriterClosed));
     }
     #[test]
     fn retirement_distinguishes_replacement_without_weakening_other_writes() {
@@ -360,7 +489,6 @@ mod tests {
                 })
                 .is_err()
         );
-        handle.flush_resume_intents().unwrap();
         let db = Database::open(&config).unwrap();
         assert_eq!(db.resume_intent("run-41").unwrap(), Some(successor));
         db.conn.execute("INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES ('run-41','thread','family')", []).unwrap();

@@ -9,7 +9,7 @@ impl StorageHandle {
     /// the UTC day of `at`.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn admit_learning_job(
         &self,
         job: NewLearningJob,
@@ -39,7 +39,7 @@ impl StorageHandle {
     /// the same job.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn adopt_learning_job(
         &self,
         task_id: &str,

@@ -18,9 +18,9 @@ impl StorageHandle {
     /// notification only, because the recorder never stores this event kind.
     ///
     /// # Errors
-    /// `StaleRevision { kind: "conversation_plan" }`, `ConversationPlan(..)` for a refused
-    /// batch, `SecretDetected`, `LimitExceeded` (event size), `Tombstoned`, suspended
-    /// writes or a closed writer.
+    /// `StaleRevision { kind: "conversation_plan" }`, `ConversationPlan(..)` for a
+    /// refused batch, `SecretDetected`, `LimitExceeded` (event size), `Tombstoned` or a closed
+    /// writer.
     pub fn update_conversation_plan(
         &self,
         update: PlanUpdate,
