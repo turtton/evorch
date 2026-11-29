@@ -741,6 +741,68 @@ fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
     );
 }
 
+#[test]
+fn a_first_late_detail_does_not_block_sending_a_message() {
+    use workbench_protocol::{
+        commands::Command,
+        events::UiEvent,
+        namespaces::{ConversationCommand, WorkspaceEvent},
+    };
+
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.shared.lock().unwrap().cache.runs.remove("run-1");
+    screen.harness.run_steps(1);
+    let (tag, detail) = std::iter::from_fn(|| screen.actions.try_recv().ok())
+        .find_map(|action| match action {
+            Action::Feature(FeatureAction {
+                feature: FeatureId::Workspace,
+                tag,
+                request: FeatureRequest::Query(Query::Workspace(query)),
+            }) if matches!(&query, WorkspaceQuery::GetThreadDetail(t) if t.thread.as_str() == "thr-1") =>
+            {
+                Some((tag, answer(&query)))
+            }
+            _ => None,
+        })
+        .expect("the selected conversation asks for its first detail");
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .features
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+        shared.features.reply(
+            FeatureId::Workspace,
+            tag,
+            FeatureReply::Query(Ok(QueryReply::Workspace(detail))),
+        );
+        shared.drafts.insert(
+            "thr-1".into(),
+            crate::core_client::Draft {
+                text: "send while details are refreshing".into(),
+                revision: 1,
+                ..Default::default()
+            },
+        );
+    }
+    screen.harness.run_steps(1);
+    screen.harness.get_by_label("Message").click();
+    screen.harness.run_steps(1);
+    screen.harness.key_press(egui::Key::Enter);
+    screen.harness.run_steps(1);
+    assert!(
+        std::iter::from_fn(|| screen.actions.try_recv().ok()).any(|action| matches!(
+            action,
+            Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)),
+                ..
+            } if chat.thread.as_str() == "thr-1" && chat.text == "send while details are refreshing"
+        )),
+        "a passive detail refetch must not lock the composer"
+    );
+}
+
 // Given: a core with a pending question on thr-1 and pending approvals on thr-1 and thr-4,
 //        and the Browser tab in front of the conversation
 // When: the window opens and the second approval's notification is clicked

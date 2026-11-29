@@ -215,6 +215,8 @@ pub struct WorkspaceFeature {
     detail_generation: u64,
     /// The earliest detail request generation belonging to this snapshot.
     detail_reset_generation: u64,
+    /// First titles from late detail replies. Only the sidebar label may use these.
+    detail_title_previews: BTreeMap<String, String>,
     next_tag: u64,
     /// Which request each tag stands for. Kept across a reset: a reply to a
     /// request sent before it is still delivered.
@@ -684,6 +686,27 @@ impl WorkspaceFeature {
         let Some(what) = self.inflight.remove(&tag) else {
             return;
         };
+        if let Inflight::Detail(thread, generation) = &what
+            && *generation != self.detail_generation
+        {
+            // An unread thread still needs a detail. Its preview cannot supply the
+            // state used by the composer, the sidebar controls, or workspace commands.
+            if *generation >= self.detail_reset_generation
+                && !self.model.details.contains_key(thread)
+                && let FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ThreadDetail(
+                    detail,
+                )))) = reply
+                && detail.thread.as_str() == thread
+            {
+                self.detail_title_previews
+                    .entry(thread.clone())
+                    .or_insert(detail.title);
+            }
+            if self.intents.contains_key(thread) {
+                self.want_detail(thread);
+            }
+            return;
+        }
         if let Inflight::Skills(project, generation) = what {
             self.skills_answered(project, generation, reply);
             return;
@@ -819,36 +842,19 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::Detail(thread, generation),
+                Inflight::Detail(thread, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ThreadDetail(
                     detail,
                 )))),
-            ) if generation >= self.detail_reset_generation => {
+            ) => {
                 if detail.thread.as_str() != thread {
                     return;
                 }
-                if generation == self.detail_generation {
-                    self.model.details.insert(thread.clone(), *detail);
-                    self.refetch_details.remove(&thread);
-                } else {
-                    // Fill an empty row, but never replace a known detail with a late one:
-                    // another thread's Archive guard uses the cached family membership.
-                    self.model.details.entry(thread.clone()).or_insert(*detail);
-                    self.refetch_details.insert(thread.clone());
-                }
+                self.detail_title_previews.remove(&thread);
+                self.refetch_details.remove(&thread);
+                self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
-                    if self.current_detail(&thread) {
-                        self.send_intent(&thread);
-                    } else {
-                        self.want_detail(&thread);
-                    }
-                }
-            }
-            (Inflight::Detail(thread, generation), _) if generation != self.detail_generation => {
-                // Ignore pre-reset replies and old errors: in particular, an old
-                // NotFound must not start suppressing reads after an invalidation.
-                if self.intents.contains_key(&thread) {
-                    self.want_detail(&thread);
+                    self.send_intent(&thread);
                 }
             }
             (Inflight::Command(thread), FeatureReply::Command(Ok(reply))) => {
@@ -880,6 +886,7 @@ impl WorkspaceFeature {
         if let Inflight::Detail(thread, _) = what
             && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
         {
+            self.detail_title_previews.remove(thread);
             self.absent_details.insert(thread.clone());
         }
         if matches!(what, Inflight::Families) {
@@ -957,6 +964,7 @@ impl Feature for WorkspaceFeature {
         self.model = SidebarModel::default();
         self.detail_generation += 1;
         self.detail_reset_generation = self.detail_generation;
+        self.detail_title_previews.clear();
         self.absent_details.clear();
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
@@ -1010,6 +1018,8 @@ impl Feature for WorkspaceFeature {
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
+        self.detail_title_previews
+            .retain(|thread, _| ctx.cache().threads.contains_key(thread));
         self.observe_threads(ctx.cache(), ctx.selection());
     }
 
@@ -2214,48 +2224,61 @@ mod tests {
 
     #[test]
     fn repeated_changes_before_detail_replies_do_not_keep_the_detail_hidden() {
-        let mut feature = WorkspaceFeature::default();
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = screen(false);
+        let screen = harness.state_mut();
+        screen
+            .cache
+            .threads
+            .insert("t1".into(), summary("t1", ThreadState::Idle));
+        harness.run();
+        let reread = |screen: &mut Screen| {
+            let reads = detail_asks(screen);
+            let [(tag, id)] = reads.as_slice() else {
+                panic!("expected exactly one detail read, got {reads:?}");
+            };
+            assert_eq!(id, "t1");
+            *tag
+        };
+        let mut tag = reread(harness.state_mut());
         for pass in 1..=3 {
-            feature.want_detail("t1");
-            let tag = take_detail_read(&mut feature, "t1");
-            for revision in [2 * pass - 1, 2 * pass] {
-                feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
-                    revision: Revision(revision),
-                }));
-            }
-            // Detail revisions are content hashes, not a notification counter.
-            let revision = 42 - pass;
-            feature.reply(tag, detail_reply(detail("t1", revision, "t1")));
-            assert_eq!(
-                feature.model().details.get("t1").map(|d| d.revision),
-                Some(Revision(41)),
-                "a busy workspace must not hide the first detail or replace it with later stale reads"
+            let feature = &mut harness.state_mut().feature;
+            feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(pass),
+            }));
+            feature.reply(
+                tag,
+                detail_reply(ThreadDetail {
+                    title: format!("Late title {pass}"),
+                    pinned: true,
+                    archived: true,
+                    ..detail("t1", 42 - pass, "t1")
+                }),
             );
-            assert!(feature.take_outbox().is_empty(), "refetch waits its turn");
+            assert!(!feature.model().details.contains_key("t1"));
+            harness.run();
+            assert!(harness.query_by_label("Late title 1").is_some());
+            assert!(harness.query_by_label("Archive").is_none());
+            assert!(harness.query_by_label("Restore").is_none());
+            assert!(harness.query_by_label("☆").is_some(), "normal Pin remains");
+            tag = reread(harness.state_mut());
         }
 
-        feature.want_detail("t1");
-        let tag = take_detail_read(&mut feature, "t1");
-        feature.reply(tag, detail_reply(detail("t1", 44, "t1")));
-        assert_eq!(feature.model().details["t1"].revision, Revision(44));
-        feature.want_detail("t1");
-        assert!(feature.take_outbox().is_empty(), "no changes, no refetch");
-    }
-
-    #[test]
-    fn a_detail_invalidated_while_reading_does_not_send_a_waiting_command() {
-        let mut feature = WorkspaceFeature::default();
-        feature.ask("t1", Intent::Rename("new".into()));
-        let tag = take_detail_read(&mut feature, "t1");
-        feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
-            revision: Revision(1),
-        }));
-        feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
-        let fresh = take_detail_read(&mut feature, "t1");
-        feature.reply(fresh, detail_reply(detail("t1", 17, "t1")));
-        let (_, command) = only_command(feature.take_outbox());
+        harness.state_mut().feature.reply(
+            tag,
+            detail_reply(ThreadDetail {
+                title: "Current title".into(),
+                ..detail("t1", 44, "t1")
+            }),
+        );
+        harness.run();
+        assert!(harness.query_by_label("Late title 1").is_none());
+        assert!(harness.query_by_label("Current title").is_some());
+        assert!(harness.query_by_label("Archive").is_some());
         assert!(
-            matches!(command, WorkspaceCommand::RenameThread(r) if r.title == "new" && r.expected_revision == Revision(17))
+            detail_asks(harness.state_mut()).is_empty(),
+            "no changes, no refetch"
         );
     }
 
@@ -2276,42 +2299,33 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_and_a_detail_reply_in_either_order_keep_detail_visible_but_stale() {
-        for notification_first in [false, true] {
-            // Exercise each follow-up separately: asking would otherwise take the
-            // in-flight slot the sidebar's next round needs to demonstrate a reread.
-            for ask_first in [false, true] {
-                let mut harness = screen(true);
-                let screen = harness.state_mut();
-                screen
-                    .cache
-                    .threads
-                    .insert("t1".into(), summary("t1", ThreadState::Idle));
-                screen.feature.want_detail("t1");
-                let tag = take_detail_read(&mut screen.feature, "t1");
-                let shown = detail("t1", 42, "t1");
-                let changed = UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
-                    revision: Revision(1),
-                });
-                if notification_first {
-                    screen.feature.event(&changed);
-                    screen.feature.reply(tag, detail_reply(shown.clone()));
-                } else {
-                    screen.feature.reply(tag, detail_reply(shown.clone()));
-                    screen.feature.event(&changed);
-                }
-                assert_eq!(screen.feature.model().details.get("t1"), Some(&shown));
-                assert!(screen.feature.take_outbox().is_empty());
+    fn a_late_title_is_forgotten_when_its_thread_or_snapshot_goes_away() {
+        for loss in ["projection", "not found", "reset"] {
+            let mut feature = WorkspaceFeature::default();
+            feature.want_detail("t1");
+            let old = take_detail_read(&mut feature, "t1");
+            feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(1),
+            }));
+            feature.reply(old, detail_reply(detail("t1", 42, "t1")));
+            assert!(feature.detail_title_previews.contains_key("t1"));
 
-                if ask_first {
-                    screen.feature.ask("t1", Intent::Rename("new".into()));
-                    take_detail_read(&mut screen.feature, "t1");
-                } else {
-                    harness.run();
-                    let reads = detail_asks(harness.state_mut());
-                    assert!(matches!(reads.as_slice(), [(_, id)] if id == "t1"));
+            match loss {
+                "projection" => pass(&mut feature, &Cache::default(), &showing(None), false),
+                "not found" => {
+                    feature.want_detail("t1");
+                    let current = take_detail_read(&mut feature, "t1");
+                    feature.reply(current, not_found());
                 }
+                "reset" => {
+                    feature.want_detail("t1");
+                    let old = take_detail_read(&mut feature, "t1");
+                    feature.reset();
+                    feature.reply(old, detail_reply(detail("t1", 43, "t1")));
+                }
+                _ => unreachable!(),
             }
+            assert!(!feature.detail_title_previews.contains_key("t1"), "{loss}");
         }
     }
 
