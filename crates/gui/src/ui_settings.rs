@@ -2,9 +2,10 @@
 //! preset and the keybinds. The GUI reads it on start and writes only the theme preset
 //! back (`core_client::theme`), keeping every other key of the file as it is.
 //!
-//! The keybinds of `config.toml`'s `[panel.keybinds]` (and its `config.d/*.toml`
-//! drop-ins) are laid over those of `ui.toml` by [`configured_panel_keybinds`]; they are
-//! read here as plain TOML, so the GUI needs no configuration type of the core.
+//! The keybinds of `config.toml`'s `[panel.keybinds]`, its `config.d/*.toml` drop-ins and
+//! the `EVORCH_PANEL__KEYBINDS__<ACTION>` environment variables are laid over those of
+//! `ui.toml` by [`configured_panel_keybinds`], in that order (the environment last); they
+//! are read here as plain TOML, so the GUI needs no configuration type of the core.
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -279,9 +280,44 @@ pub fn panel_keybinds(
     Ok(settings)
 }
 
-/// `[panel.keybinds]` of the main file and then of `config.d/*.toml` in name order, a later
-/// file winning per action. A file that does not read is an error: nothing is applied.
-fn panel_table(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+const ENV_PREFIX: &str = "EVORCH_";
+const ENV_KEYBINDS: &str = "panel__keybinds__";
+
+/// The `EVORCH_PANEL__KEYBINDS__<ACTION>` variables of `vars`, as the configuration
+/// layer of the environment reads them: the prefix goes, the rest is lower-cased, and the
+/// value is a TOML string, written with or without its quotes.
+fn env_keybinds(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut keybinds = BTreeMap::new();
+    for (key, raw) in vars {
+        let Some(rest) = key.strip_prefix(ENV_PREFIX) else {
+            continue;
+        };
+        let Some(name) = rest
+            .to_lowercase()
+            .strip_prefix(ENV_KEYBINDS)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let value = match raw.parse::<toml::Value>() {
+            Ok(toml::Value::String(value)) => value,
+            Ok(_) => return Err(format!("{key} must be a string")),
+            Err(_) => raw,
+        };
+        keybinds.insert(name, value);
+    }
+    Ok(keybinds)
+}
+
+/// `[panel.keybinds]` of the main file, then of `config.d/*.toml` in name order, then of
+/// `env`, a later layer winning per action. A file that does not read is an error:
+/// nothing is applied.
+fn panel_table(
+    config_dir: &Path,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut paths = vec![config_dir.join("config.toml")];
     match std::fs::read_dir(config_dir.join("config.d")) {
         Ok(entries) => {
@@ -289,8 +325,10 @@ fn panel_table(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    path.extension()
-                        .is_some_and(|extension| extension == "toml")
+                    path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension == "toml")
                 })
                 .collect();
             dropins.sort();
@@ -323,15 +361,24 @@ fn panel_table(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
             keybinds.insert(name.clone(), value.to_owned());
         }
     }
+    keybinds.extend(env_keybinds(env)?);
     Ok(keybinds)
 }
 
-/// `base` with the `[panel.keybinds]` of the configuration in `config_dir` over it. A
-/// configuration that does not read leaves `base`, and so does a binding that does not
-/// resolve, each with a warning.
+/// `base` with the `[panel.keybinds]` of the configuration in `config_dir` and of the
+/// process environment over it. A configuration that does not read leaves `base`, and so
+/// does a binding that does not resolve, each with a warning.
 #[must_use]
 pub fn configured_panel_keybinds(base: &KeybindSettings, config_dir: &Path) -> KeybindSettings {
-    let panel = match panel_table(config_dir) {
+    configured_panel_keybinds_with(base, config_dir, std::env::vars())
+}
+
+fn configured_panel_keybinds_with(
+    base: &KeybindSettings,
+    config_dir: &Path,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> KeybindSettings {
+    let panel = match panel_table(config_dir, env) {
         Ok(panel) => panel,
         Err(error) => {
             tracing::warn!(%error, "configuration load failed; panel keybinds not applied");
@@ -437,7 +484,7 @@ mod tests {
             "[panel.keybinds]\nreset_layout = 'Alt+Shift+R'\n",
         )
         .unwrap();
-        let settings = configured_panel_keybinds(&KeybindSettings::default(), dir.path());
+        let settings = configured_panel_keybinds_with(&KeybindSettings::default(), dir.path(), []);
         assert_eq!(
             settings.bindings[&KeyAction::SaveLayout].to_string(),
             "Alt+S"
@@ -468,7 +515,77 @@ mod tests {
             "[panel.keybinds]\nsave_layout = 'Alt+NoSuchKey'\n",
         )
         .unwrap();
-        assert_eq!(configured_panel_keybinds(&base, dir.path()), base);
+        assert_eq!(configured_panel_keybinds_with(&base, dir.path(), []), base);
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_environment_overrides_the_files_and_ui_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("config.d")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d").join("10-keys.toml"),
+            "[panel.keybinds]\nreset_layout = 'Alt+Shift+R'\n",
+        )
+        .unwrap();
+        let settings = configured_panel_keybinds_with(
+            &KeybindSettings::default(),
+            dir.path(),
+            env(&[
+                ("EVORCH_PANEL__KEYBINDS__RESET_LAYOUT", "Alt+T"),
+                ("EVORCH_PANEL__KEYBINDS__FOCUS_TERMINAL_PANE", "\"Alt+Y\""),
+                ("OTHER_PANEL__KEYBINDS__SAVE_LAYOUT", "Alt+Q"),
+                ("EVORCH_THEME", "x"),
+            ]),
+        );
+        let chord = |action: KeyAction| settings.bindings[&action].to_string();
+        assert_eq!(chord(KeyAction::ResetLayout), "Alt+T", "env beats drop-in");
+        assert_eq!(chord(KeyAction::FocusTerminalPane), "Alt+Y", "quoted value");
+        assert_eq!(
+            chord(KeyAction::SaveLayout),
+            "Alt+S",
+            "file kept when env is silent"
+        );
+    }
+
+    #[test]
+    fn an_environment_binding_that_does_not_resolve_leaves_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = KeybindSettings::default();
+        for bad in [
+            env(&[("EVORCH_PANEL__KEYBINDS__SAVE_LAYOUT", "Alt+NoSuchKey")]),
+            env(&[("EVORCH_PANEL__KEYBINDS__SAVE_LAYOUT", "3")]),
+            env(&[("EVORCH_PANEL__KEYBINDS__NOT_AN_ACTION", "Alt+S")]),
+        ] {
+            assert_eq!(configured_panel_keybinds_with(&base, dir.path(), bad), base);
+        }
+    }
+
+    #[test]
+    fn a_directory_named_like_a_dropin_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config.d").join("00-dir.toml")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d").join("10-keys.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\n",
+        )
+        .unwrap();
+        let settings = configured_panel_keybinds_with(&KeybindSettings::default(), dir.path(), []);
+        assert_eq!(
+            settings.bindings[&KeyAction::SaveLayout].to_string(),
+            "Alt+S"
+        );
     }
 
     #[test]
