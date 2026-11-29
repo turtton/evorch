@@ -430,7 +430,6 @@ pub fn configuration(provider: &Provider) -> Config {
 pub struct Harness {
     pub runtime: AgentRuntime,
     pub receiver: EventReceiver,
-    pub bus: Arc<EventBus>,
 }
 pub fn harness(project: &Project, config: &Config) -> Harness {
     project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
@@ -455,11 +454,7 @@ pub fn harness(project: &Project, config: &Config) -> Harness {
     runtime
         .set_project_root(project.root().canonicalize().unwrap())
         .unwrap();
-    Harness {
-        runtime,
-        receiver,
-        bus,
-    }
+    Harness { runtime, receiver }
 }
 pub fn authority() -> RunConfig {
     RunConfig {

@@ -22,7 +22,7 @@ async fn mcp_structured_redaction_preserves_live_output_and_persists_only_the_sa
     provider.enqueue(vec![call(READ), answer()]);
     let mut h = harness(&project, &configuration(&provider));
     let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
-        h.bus.clone(),
+        h.runtime.event_bus(),
         project.storage,
         |handle| recorder::storage_bridge::StorageBridge::new(handle, "mcp"),
         std::time::Duration::from_secs(1),
