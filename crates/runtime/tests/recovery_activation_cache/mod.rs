@@ -475,6 +475,38 @@ async fn recover_case(
         .unwrap();
     }
     let committed = old.commit_restart_capture(&mut session).unwrap();
+    if apply_patch_description {
+        let member = committed
+            .expected
+            .iter()
+            .find(|member| member.run_id == run.to_string())
+            .unwrap();
+        let captured = storage::Database::open(&config)
+            .unwrap()
+            .restart_tool_snapshot("routed-wire", &member.run_id, &member.incarnation)
+            .unwrap()
+            .unwrap();
+        let captured_tools = old_input
+            .request
+            .tools
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            captured.effective, captured_tools,
+            "predecessor capture must retain the ToolSpec representation for exact storage validation"
+        );
+        assert!(
+            captured
+                .effective
+                .iter()
+                .any(|tool| tool["name"] == "apply_patch"
+                    && tool.get("input_schema").is_some()
+                    && tool.get("format").is_none()),
+            "the persisted predecessor must be the legacy ToolSpec, not its Responses projection"
+        );
+    }
     storage
         .handle()
         .mutate_restart(

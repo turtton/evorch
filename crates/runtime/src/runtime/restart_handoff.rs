@@ -636,23 +636,21 @@ impl AgentRuntime {
             .run_store
             .get()
             .ok_or_else(|| error("no run store"))?;
-        let mut old = store
+        let old = store
             .with_database(|db| {
                 db.restart_tool_snapshot(&tx.metadata.restart_id, &run.to_string(), incarnation)
             })
             .map_err(error)?
             .ok_or_else(|| error("no predecessor tool snapshot"))?;
-        old.effective = snapshot_tool_values(old_input.protocol, &old_input.request.tools)?;
-        old.builtins = normalize_snapshot_tool_values(old_input.protocol, old.builtins)?;
-        old.builtins =
-            snapshot_builtin_values(old_input.protocol, &old_input.request.tools, old.builtins)?;
-        RestartToolsEvidence::compare(
+        let old_wire = predecessor_wire_snapshot(old.clone(), &old_input)?;
+        RestartToolsEvidence::compare_with_old_wire(
             run.to_string(),
             incarnation.into(),
             tx.metadata.old_build,
             tx.metadata.successor_build,
             old,
-            tool_snapshot(new, new_catalog, permissions_fingerprint)?,
+            old_wire,
+            wire_tool_snapshot(new, new_catalog, permissions_fingerprint)?,
         )
         .map_err(error)
     }
@@ -713,8 +711,9 @@ impl AgentRuntime {
         let old = self.captured_provider_input(&tx, run, &evidence.incarnation)?;
         let mut expected = old.clone();
         expected.request.tools = new.request.tools.clone();
+        let old_wire = predecessor_wire_snapshot(evidence.old.clone(), &old)?;
         if expected != new
-            || snapshot_tool_values(old.protocol, &old.request.tools)? != evidence.old.effective
+            || old_wire != evidence.old_wire
             || snapshot_tool_values(new.protocol, &new.request.tools)? != evidence.new.effective
         {
             return Err(error("tool boundary changes more than tools"));
@@ -777,14 +776,47 @@ pub(super) fn tool_snapshot(
     let mut stable = input.clone();
     stable.request.tools.clear();
     Ok(ToolSnapshot {
-        effective: snapshot_tool_values(input.protocol, &input.request.tools)?,
-        builtins: snapshot_builtin_values(
-            input.protocol,
-            &input.request.tools,
-            snapshot_tool_values(input.protocol, catalog)?,
-        )?,
+        effective: raw_tool_values(&input.request.tools)?,
+        builtins: raw_tool_values(catalog)?,
         stable_context: restart_digest(&(stable, permissions)).map_err(error)?,
     })
+}
+
+fn wire_tool_snapshot(
+    input: &crate::quiesce::ProviderInput,
+    catalog: &[providers::ToolSpec],
+    permissions: &str,
+) -> Result<ToolSnapshot, RuntimeError> {
+    let mut snapshot = tool_snapshot(input, catalog, permissions)?;
+    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
+    snapshot.builtins = snapshot_builtin_values(
+        input.protocol,
+        &input.request.tools,
+        snapshot_tool_values(input.protocol, catalog)?,
+    )?;
+    Ok(snapshot)
+}
+
+fn predecessor_wire_snapshot(
+    mut snapshot: ToolSnapshot,
+    input: &crate::quiesce::ProviderInput,
+) -> Result<ToolSnapshot, RuntimeError> {
+    if raw_tool_values(&input.request.tools)? != snapshot.effective {
+        return Err(error("predecessor tool snapshot mismatch"));
+    }
+    snapshot.effective = snapshot_tool_values(input.protocol, &input.request.tools)?;
+    snapshot.builtins = normalize_snapshot_tool_values(input.protocol, snapshot.builtins)?;
+    snapshot.builtins =
+        snapshot_builtin_values(input.protocol, &input.request.tools, snapshot.builtins)?;
+    Ok(snapshot)
+}
+
+fn raw_tool_values(tools: &[providers::ToolSpec]) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    tools
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(error)
 }
 
 fn snapshot_tool_values(

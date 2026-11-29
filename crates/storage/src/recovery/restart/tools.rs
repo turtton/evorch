@@ -4,7 +4,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolSnapshot {
-    /// Exact effective wire schemas, in wire order.
+    /// Keep the capture representation intact for exact storage readback checks.
     pub effective: Vec<Value>,
     /// Compiled built-ins only. MCP/config-injected tools are never in this catalog.
     pub builtins: Vec<Value>,
@@ -16,7 +16,11 @@ pub struct ToolSnapshot {
 pub struct RestartToolsEvidence {
     pub run_id: String,
     pub incarnation: String,
+    /// Exact predecessor snapshot read from the capture. Keep this unchanged
+    /// for the storage readback check, even when it predates the wire schema.
     pub old: ToolSnapshot,
+    /// The predecessor snapshot projected to the current provider wire format.
+    pub old_wire: ToolSnapshot,
     pub new: ToolSnapshot,
     pub old_build: String,
     pub new_build: String,
@@ -53,16 +57,38 @@ impl RestartToolsEvidence {
         old: ToolSnapshot,
         new: ToolSnapshot,
     ) -> Result<Self, StorageError> {
-        let old_names = names(&old.effective)?;
+        Self::compare_with_old_wire(
+            run_id,
+            incarnation,
+            old_build,
+            new_build,
+            old.clone(),
+            old,
+            new,
+        )
+    }
+
+    pub fn compare_with_old_wire(
+        run_id: String,
+        incarnation: String,
+        old_build: String,
+        new_build: String,
+        old: ToolSnapshot,
+        old_wire: ToolSnapshot,
+        new: ToolSnapshot,
+    ) -> Result<Self, StorageError> {
+        let old_names = names(&old_wire.effective)?;
         let new_names = names(&new.effective)?;
-        let old_builtin = names(&old.builtins)?;
+        let old_builtin = names(&old_wire.builtins)?;
         let new_builtin = names(&new.builtins)?;
-        if old.stable_context != new.stable_context {
+        if old.stable_context != old_wire.stable_context
+            || old_wire.stable_context != new.stable_context
+        {
             return Err(invalid("restart changed non-tool context"));
         }
-        let boundary = old.effective != new.effective;
+        let boundary = old_wire.effective != new.effective;
         if boundary {
-            if old_build == new_build || old.builtins == new.builtins {
+            if old_build == new_build || old_wire.builtins == new.builtins {
                 return Err(invalid("unexplained tool change"));
             }
             // External tools must retain exact schema and relative order. A compiled-name
@@ -74,10 +100,10 @@ impl RestartToolsEvidence {
                     .cloned()
                     .collect::<Vec<_>>()
             };
-            if external(&old, &old_builtin) != external(&new, &new_builtin) {
+            if external(&old_wire, &old_builtin) != external(&new, &new_builtin) {
                 return Err(invalid("external tool change"));
             }
-            for (s, catalog) in [(&old, &old_builtin), (&new, &new_builtin)] {
+            for (s, catalog) in [(&old_wire, &old_builtin), (&new, &new_builtin)] {
                 for tool in &s.effective {
                     if let Some(i) = catalog
                         .iter()
@@ -126,11 +152,12 @@ impl RestartToolsEvidence {
             incarnation,
             old_build,
             new_build,
-            old_catalog_fingerprint: restart_digest(&old.builtins)?,
+            old_catalog_fingerprint: restart_digest(&old_wire.builtins)?,
             new_catalog_fingerprint: restart_digest(&new.builtins)?,
-            old_effective_fingerprint: restart_digest(&old.effective)?,
+            old_effective_fingerprint: restart_digest(&old_wire.effective)?,
             new_effective_fingerprint: restart_digest(&new.effective)?,
             old,
+            old_wire,
             new,
             boundary,
         })
@@ -228,12 +255,13 @@ pub(super) fn save(
             .iter()
             .any(|m| m.run_id == e.run_id && m.incarnation == e.incarnation)
         || !eligible(conn, tx, &e.run_id, &e.incarnation)?
-        || RestartToolsEvidence::compare(
+        || RestartToolsEvidence::compare_with_old_wire(
             e.run_id.clone(),
             e.incarnation.clone(),
             e.old_build.clone(),
             e.new_build.clone(),
             e.old.clone(),
+            e.old_wire.clone(),
             e.new.clone(),
         )? != *e
     {
