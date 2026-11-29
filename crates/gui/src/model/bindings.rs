@@ -35,6 +35,24 @@ impl Bindings {
         RoleProfilePicker::new(self.view.profiles.clone(), Some(&self.view.profile), None)
     }
 
+    /// Whether the file has a route named `name`.
+    pub fn has_route(&self, name: &str) -> bool {
+        self.view.routes.iter().any(|route| route.name == name)
+    }
+
+    /// Whether the file holds, as route `name`, the candidates the draft of route `key` has.
+    pub fn holds_route(&self, model: &RoutingSettingsModel, key: &str, name: &str) -> bool {
+        let fresh = RoutingSettingsModel::seed_from_view(&self.view).routes;
+        model.routes.contains_key(key) && model.routes.get(key) == fresh.get(name)
+    }
+
+    /// Whether the file holds the binding, categories included, that the draft has for the role
+    /// at `address`: the values compare as the numbers and lists they are.
+    pub fn holds_role(&self, model: &RoleSettingsModel, address: &str) -> bool {
+        let fresh = RoleSettingsModel::seed_from_view(&self.view).agents;
+        role_eq(&model.agents, &fresh, address)
+    }
+
     pub fn seed_routing(&self) -> RoutingSettingsModel {
         let mut model = RoutingSettingsModel::seed_from_view(&self.view);
         model.profiles = self.picker();
@@ -88,6 +106,11 @@ impl Bindings {
             }
         }
         for name in &drafted {
+            // A route not saved yet whose name the file now has (another client wrote it, or
+            // this client's own save was overwritten): it cannot be saved as a new route.
+            if !model.base_routes.contains_key(name) && fresh.contains_key(model.shown_name(name)) {
+                conflicted.insert(name.clone());
+            }
             if !fresh.contains_key(name)
                 && (model.base_routes.contains_key(name) || held.contains(name))
             {

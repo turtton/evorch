@@ -78,7 +78,10 @@ impl Binding {
                 .collect(),
             preset: self.preset.clone(),
             generation: GenerationOverrides {
-                temperature: self.generation.temperature.map(|value| value.to_string()),
+                temperature: self
+                    .generation
+                    .temperature
+                    .map(GenerationOverrides::temperature_text),
                 max_tokens: self.generation.max_tokens,
             },
         }

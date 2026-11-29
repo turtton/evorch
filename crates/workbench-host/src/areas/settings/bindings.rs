@@ -10,7 +10,7 @@
 //!   as for every settings save (revision, restart targets, strict load); this module adds no
 //!   rule of its own to that check, so an edit that a higher layer outranks still saves, and
 //!   one that makes the layered configuration invalid is refused.
-use super::store::{ConfigStore, SaveError, provider_kind};
+use super::store::{SaveError, provider_kind};
 use super::*;
 use config::{
     AgentsConfig, CategoryBindingConfig, ChainEntryConfig, ChainPurpose, Config,
@@ -125,14 +125,26 @@ pub(super) struct SavedBindings {
 }
 
 impl SavedBindings {
-    pub(super) fn read(store: &ConfigStore) -> Self {
-        let (revision, text) = store.saved_text();
-        let config = text.and_then(|text| {
-            Config::load_standalone_text(&text)
+    /// The revision of the bytes this was made from.
+    #[cfg(test)]
+    pub(super) fn revision(&self) -> &SettingsRevision {
+        &self.revision
+    }
+
+    /// The view's source from a file read once by [`ConfigStore::saved_text`], the read the
+    /// snapshot of the same moment is made from.
+    pub(super) fn of(saved: &(SettingsRevision, Result<String, SettingsProblem>)) -> Self {
+        let (revision, text) = saved;
+        let config = match text {
+            Ok(text) => Config::load_standalone_text(text)
                 .map(Arc::new)
-                .map_err(|_| SettingsProblem::InvalidConfig)
-        });
-        Self { revision, config }
+                .map_err(|_| SettingsProblem::InvalidConfig),
+            Err(problem) => Err(*problem),
+        };
+        Self {
+            revision: revision.clone(),
+            config,
+        }
     }
 }
 
@@ -227,7 +239,9 @@ pub(crate) fn claude_subscription_effort_levels(
 
 fn generation_view(generation: &GenerationOverridesConfig) -> GenerationOverrides {
     GenerationOverrides {
-        temperature: generation.temperature.map(|value| value.to_string()),
+        temperature: generation
+            .temperature
+            .map(GenerationOverrides::temperature_text),
         max_tokens: generation.max_tokens,
     }
 }

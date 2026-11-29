@@ -180,29 +180,29 @@ impl ConfigStore {
 
     /// What a client reads now. Never fails: a file that does not read or load
     /// is a `problem` of the snapshot.
-    pub(super) fn snapshot(&self, applied: Option<&SettingsRevision>) -> SettingsSnapshot {
-        let (bytes, mut problem) = match std::fs::read(self.path()) {
-            Ok(bytes) => (bytes, None),
-            Err(error) if error.kind() == ErrorKind::NotFound => (Vec::new(), None),
-            Err(_) => (Vec::new(), Some(SettingsProblem::Unreadable)),
-        };
-        let revision = revision_of(&bytes);
+    /// The snapshot of a file read already by [`Self::saved_text`]: its document, revision and
+    /// providers come from those very bytes, so whatever else is made from the same read (the
+    /// binding view) quotes the same revision.
+    pub(super) fn snapshot_of(
+        &self,
+        saved: &(SettingsRevision, Result<String, SettingsProblem>),
+        applied: Option<&SettingsRevision>,
+    ) -> SettingsSnapshot {
+        let (revision, text) = saved;
+        let mut problem = None;
         let mut document = String::new();
-        if bytes.len() > MAX_DOCUMENT_BYTES {
-            problem = Some(SettingsProblem::DocumentTooLarge);
-        } else if problem.is_none() {
-            match String::from_utf8(bytes) {
-                Ok(text) => document = text,
-                Err(_) => problem = Some(SettingsProblem::Unreadable),
-            }
+        match text {
+            Ok(text) => document.clone_from(text),
+            Err(why) => problem = Some(*why),
         }
         let mut providers = Vec::new();
         if problem.is_none() {
-            match Config::load_unresolved(&self.options()) {
+            match Config::load_unresolved_with_file_text(&self.options(), &self.path(), &document) {
                 Ok(config) => providers = config.providers.iter().map(provider_view).collect(),
                 Err(_) => problem = Some(SettingsProblem::InvalidConfig),
             }
         }
+        let revision = revision.clone();
         SettingsSnapshot {
             revision,
             applied_revision: applied.cloned(),

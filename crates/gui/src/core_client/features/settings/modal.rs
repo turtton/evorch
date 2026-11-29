@@ -112,6 +112,7 @@ pub(super) enum ModalCommand {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct ModalSave {
     pub job: ModalJob,
     pub command: ModalCommand,
@@ -231,7 +232,14 @@ pub(super) struct Modal {
     /// The profile the screens are to be reseeded with once its view arrives.
     reseed_to: Option<Option<String>>,
     /// The save that worked, until the view that follows it is in.
-    awaiting: Option<ModalJob>,
+    awaiting: Option<Awaiting>,
+}
+
+/// A save the core accepted: what it was, and the revision of the file it wrote, which the view
+/// that follows is checked against before the saved item stops being a draft.
+struct Awaiting {
+    job: ModalJob,
+    wrote: Option<SettingsRevision>,
 }
 
 fn query_profile(name: &str) -> Option<String> {
@@ -361,19 +369,29 @@ impl Modal {
             self.unreadable(&view.revision, problem);
             return;
         }
-        let awaiting = self.awaiting.take();
         let bindings = Bindings::new(view);
         if self.reseed_to.take().is_some() || self.routing.is_none() {
+            self.awaiting = None;
             self.unavailable = None;
             self.reseed(&bindings);
             return;
         }
         if self.session_profile().as_deref() != Some(bindings.profile()) {
-            // A view of a profile the screens do not show (they were reseeded since).
+            // A view of a profile the screens do not show (they were reseeded since): the save
+            // still waits for the view of its own profile.
             self.want_current();
             return;
         }
-        self.adopt(awaiting.as_ref(), bindings);
+        let awaiting = self.awaiting.take();
+        // The saved item stops being a draft only when the view holds what was sent: it is the
+        // file the save wrote, or another revision that has the same value. A view of a file
+        // someone else changed since leaves the draft, which is then compared with that file
+        // like any other draft and shown as changed elsewhere when it differs.
+        let confirmed = awaiting
+            .as_ref()
+            .filter(|awaiting| self.confirms(awaiting, &bindings))
+            .map(|awaiting| &awaiting.job);
+        self.adopt(confirmed, bindings);
     }
 
     /// The file cannot be edited here: nothing is seeded, or the screens keep their drafts
@@ -499,14 +517,38 @@ impl Modal {
     }
 
     /// A save worked: the screens hold still until the view that holds it is in.
-    pub(super) fn saved(&mut self, job: &ModalJob) {
+    /// `wrote`: the revision of the file the save wrote, when the core said which.
+    pub(super) fn saved(&mut self, job: &ModalJob, wrote: Option<SettingsRevision>) {
         match job {
             ModalJob::Created(name) => self.reseed_to = Some(query_profile(name)),
             ModalJob::Deleted(_) => self.reseed_to = Some(None),
             ModalJob::Route { .. } | ModalJob::RouteDeleted(_) | ModalJob::Role(_) => {}
         }
-        self.awaiting = Some(job.clone());
+        self.awaiting = Some(Awaiting {
+            job: job.clone(),
+            wrote,
+        });
         self.want_current();
+    }
+
+    /// Whether `bindings` holds the item `awaiting` saved. The screens do not change while a
+    /// save waits, so the draft is what was sent.
+    fn confirms(&self, awaiting: &Awaiting, bindings: &Bindings) -> bool {
+        if awaiting.wrote.as_ref() == Some(bindings.revision()) {
+            return true;
+        }
+        match &awaiting.job {
+            ModalJob::Route { key, name, .. } => self
+                .routing
+                .as_ref()
+                .is_some_and(|routing| bindings.holds_route(&routing.model, key, name)),
+            ModalJob::RouteDeleted(key) => !bindings.has_route(key),
+            ModalJob::Role(address) => self
+                .roles
+                .as_ref()
+                .is_some_and(|roles| bindings.holds_role(&roles.model, address)),
+            ModalJob::Created(_) | ModalJob::Deleted(_) => true,
+        }
     }
 
     fn adopt(&mut self, job: Option<&ModalJob>, bindings: Bindings) {
@@ -666,7 +708,7 @@ impl Modal {
                 Some(FooterState {
                     save_label: "Save routing",
                     can_save: selected_dirty && !blocked && !syncing,
-                    can_discard: selected_dirty,
+                    can_discard: selected_dirty && !syncing,
                     why_not: (selected_dirty && syncing)
                         .then_some(SYNCING)
                         .or((selected_dirty && blocked).then_some(
@@ -698,7 +740,7 @@ impl Modal {
                 Some(FooterState {
                     save_label: "Save role",
                     can_save: selected_dirty && !blocked && !syncing,
-                    can_discard: selected_dirty,
+                    can_discard: selected_dirty && !syncing,
                     why_not: (selected_dirty && syncing)
                         .then_some(SYNCING)
                         .or((selected_dirty && blocked).then_some(
@@ -715,7 +757,14 @@ impl Modal {
     }
 
     /// Discards the edits of the selected route or role, and of nothing else.
+    ///
+    /// While a save waits for the view that holds it the screens are not touched: what is
+    /// shown as unsaved is then still the value the save wrote, and discarding it would bring
+    /// back an older one as a new edit.
     pub(super) fn discard_selected(&mut self) {
+        if self.syncing() {
+            return;
+        }
         match self.tab {
             SettingsTab::Routing => {
                 if let Some(routing) = &mut self.routing

@@ -154,7 +154,9 @@ pub struct SettingsFeature {
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
-    modal_saves: BTreeMap<OperationId, ModalSave>,
+    modal_saves: BTreeMap<OperationId, (u64, ModalSave)>,
+    /// Counts the modals closed, to tell the saves of the one open from an earlier one's.
+    modal_epoch: u64,
     confirm_delete: Option<String>,
     /// A modal or provider save was refused as stale against the snapshot this screen holds.
     refresh_after_stale: bool,
@@ -193,6 +195,7 @@ impl Default for SettingsFeature {
             auth: AuthFeature::default(),
             modal: None,
             modal_saves: BTreeMap::new(),
+            modal_epoch: 0,
             confirm_delete: None,
             refresh_after_stale: false,
             quiet_refreshes: BTreeSet::new(),
@@ -301,6 +304,10 @@ impl SettingsFeature {
 
     fn close_modal(&mut self) {
         self.modal = None;
+        // What the closed modal asked or saved is not an answer for the one opened next.
+        self.modal_epoch += 1;
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Bindings(_)));
         self.form = None;
         self.selected = None;
         self.login_after_save = None;
@@ -428,6 +435,13 @@ impl SettingsFeature {
         } else {
             None
         };
+        // A save of a modal that was closed since belongs to no screen: its notice is shown,
+        // and it changes nothing of the modal that was opened after it.
+        let current_save = modal_save
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == self.modal_epoch)
+            .map(|(_, save)| save.clone());
+        let modal_save = modal_save.map(|(_, save)| save);
         if state.is_final() && self.provider_saving.as_ref() == Some(&id) {
             self.provider_saving = None;
             // A refused save keeps what was typed. So does a saved one: the snapshot may still
@@ -486,8 +500,8 @@ impl SettingsFeature {
                 ) {
                     self.auth.distrust();
                 }
-                if let (Some(save), Some(modal)) = (&modal_save, &mut self.modal) {
-                    modal.saved(&save.job);
+                if let (Some(save), Some(modal)) = (&current_save, &mut self.modal) {
+                    modal.saved(&save.job, revision.clone());
                 }
                 self.stale = true;
             }
@@ -499,7 +513,7 @@ impl SettingsFeature {
                     _ => failure_label(code).to_owned(),
                 };
                 if code == ErrorCode::StaleRevision
-                    && let (Some(save), Some(modal)) = (&modal_save, &mut self.modal)
+                    && let (Some(save), Some(modal)) = (&current_save, &mut self.modal)
                 {
                     modal.stale(save);
                 }

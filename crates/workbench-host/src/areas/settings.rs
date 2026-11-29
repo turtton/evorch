@@ -192,9 +192,10 @@ impl SettingsArea {
     pub fn with_parts(parts: SettingsParts) -> Self {
         let store = Arc::new(ConfigStore::new(parts.config_dir, parts.startup));
         let applied = store.revision().unwrap_or_else(|_| revision_of(&[]));
-        let snapshot = store.snapshot(Some(&applied));
+        let saved = store.saved_text();
+        let snapshot = store.snapshot_of(&saved, Some(&applied));
+        let bindings = bindings::SavedBindings::of(&saved);
         let features = feature_options::SavedFeatures::read(&store);
-        let bindings = bindings::SavedBindings::read(&store);
         Self {
             inner: Some(Arc::new(Inner {
                 store,
@@ -632,16 +633,19 @@ impl Inner {
             (state.reads_started, state.snapshot.applied_revision.clone())
         };
         let store = self.store.clone();
-        let mut fresh = Self::blocking(move || store.snapshot(applied.as_ref())).await?;
-        let (saved_features, saved_bindings) = {
+        // The snapshot and the binding view are made from one read of the file, so the
+        // revision a client quotes from either is the one of the same bytes.
+        let (mut fresh, saved_bindings) = Self::blocking(move || {
+            let saved = store.saved_text();
+            (
+                store.snapshot_of(&saved, applied.as_ref()),
+                bindings::SavedBindings::of(&saved),
+            )
+        })
+        .await?;
+        let saved_features = {
             let store = self.store.clone();
-            Self::blocking(move || {
-                (
-                    feature_options::SavedFeatures::read(&store),
-                    bindings::SavedBindings::read(&store),
-                )
-            })
-            .await?
+            Self::blocking(move || feature_options::SavedFeatures::read(&store)).await?
         };
         // Only the snapshot update and its publication are serialized here;
         // file I/O stays outside the state lock.

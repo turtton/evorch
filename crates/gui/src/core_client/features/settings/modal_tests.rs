@@ -1346,3 +1346,175 @@ fn routing_and_roles_fit_the_smallest_window() {
         assert!(window.contains_rect(rect), "{role} at {rect:?}");
     }
 }
+
+// Given: a route saved, and its save ended with the file `e`
+// When: the view that arrives is of another revision, the file someone else wrote since, in which
+//       the route has other candidates than the ones sent
+// Then: the route is not taken as saved: it stays a draft and is shown as changed elsewhere, and
+//       it is not saved over that file
+#[test]
+fn a_route_overwritten_before_its_view_arrived_is_not_taken_as_saved() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut elsewhere = bindings_view('f');
+    elsewhere.routes.push(view_route(
+        "slow",
+        vec![candidate("local", Some("m"), ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, elsewhere);
+    screen.get_by_label("● Unsaved changes: slow");
+    let routing = settings(&mut screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded");
+    assert!(
+        routing
+            .model
+            .conflicted
+            .iter()
+            .any(|key| routing.model.shown_name(key) == "slow")
+    );
+    assert!(disabled(&screen, "Save routing"));
+    assert!(settings(&mut screen).modal.as_ref().unwrap().dirty());
+}
+
+// Given: the same save
+// When: the view is of another revision that holds the very candidates that were sent
+// Then: it is the save's result: nothing is left unsaved
+#[test]
+fn a_view_of_another_revision_that_holds_the_saved_route_confirms_it() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut later = bindings_view('f');
+    later.routes.push(slow_route());
+    answer_view(&mut screen, later);
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+    assert!(!settings(&mut screen).modal.as_ref().unwrap().dirty());
+}
+
+// Given: a role saved and its end seen, whose view is not here yet
+// When: the other view arrives of another revision with a different binding for that role
+// Then: the role is a draft in conflict, not saved
+#[test]
+fn a_role_overwritten_before_its_view_arrived_is_not_taken_as_saved() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut elsewhere = bindings_view('f');
+    elsewhere.roles[1].binding.generation.temperature = Some("1".into());
+    answer_view(&mut screen, elsewhere);
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(disabled(&screen, "Save role"));
+}
+
+// Given: a modal whose view was asked for and not answered, closed and opened again
+// When: the answer to the first ask arrives before the answer to the second
+// Then: it is not adopted, as the profile it names is not the one the new modal asked for
+#[test]
+fn a_view_asked_by_a_closed_modal_does_not_seed_the_one_opened_next() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Routing");
+    let (old, _) = view_query(&asked(&mut screen)).expect("the view is asked for");
+    screen.key_press(egui::Key::Escape);
+    screen.run();
+    assert!(settings(&mut screen).modal_tab().is_none());
+    super::tests::open_modal(&mut screen, "Routing");
+    let (new, _) = view_query(&asked(&mut screen)).expect("asked again");
+    assert_ne!(old, new);
+    let mut night = bindings_view('a');
+    night.profile = "night".into();
+    night.profiles = vec!["default".into(), "night".into()];
+    answer(
+        &mut screen,
+        old,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(night),
+        )))),
+    );
+    screen.run();
+    assert!(
+        settings(&mut screen)
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.routing.is_none()),
+        "the closed modal's answer seeds nothing"
+    );
+    answer(
+        &mut screen,
+        new,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(bindings_view('a')),
+        )))),
+    );
+    screen.run();
+    let routing = settings(&mut screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded by its own answer");
+    assert_eq!(routing.bindings.profile(), "default");
+}
+
+// Given: a route save in flight when its modal is discarded and closed, and a new modal open
+// When: the save's end arrives
+// Then: the new modal is not made to wait for a view, as the save was not its
+#[test]
+fn the_end_of_a_save_of_a_closed_modal_does_not_hold_the_new_one() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    settings(&mut screen).close_modal();
+    screen.run();
+    open_modal(&mut screen, "Routing");
+    end(&mut screen, &save, OperationState::Ready);
+    assert!(!disabled(&screen, "Profile menu"));
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| view_query(std::slice::from_ref(action)).is_none())
+    );
+}
+
+// Given: a role saved whose end is seen and whose view is not here yet
+// When: Discard is pressed, by the button and by the handler the button calls
+// Then: it is off and does nothing: what shows as unsaved is still the value the save wrote,
+//       and the view that arrives makes it clean
+#[test]
+fn discard_is_off_while_the_view_of_a_save_is_awaited() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    assert!(disabled(&screen, "Discard"));
+    click(&mut screen, "Discard");
+    settings(&mut screen)
+        .modal
+        .as_mut()
+        .unwrap()
+        .discard_selected();
+    screen.run();
+    screen.get_by_label("● Unsaved changes: Explorer");
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written);
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+    assert!(!disabled(&screen, "Profile menu"));
+}

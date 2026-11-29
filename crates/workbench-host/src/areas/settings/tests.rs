@@ -166,3 +166,25 @@ async fn an_applied_announcement_cannot_follow_a_newer_reread_announcement() {
 async fn overlapping_rereads_announce_in_snapshot_order() {
     announcements_in_order(Change::Saved(B), Change::Saved(C)).await;
 }
+
+/// Given: a file read once / When: the file changes before the read is used / Then: the snapshot
+/// and the binding view made from that read both quote the bytes that were read, not the newer
+/// ones, so one publication never holds two revisions
+#[test]
+fn the_snapshot_and_the_binding_view_are_made_from_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, A).unwrap();
+    let store = store::ConfigStore::new(
+        dir.path().to_path_buf(),
+        Arc::new(config::Config::default()),
+    );
+    let read = store.saved_text();
+    std::fs::write(&file, B).unwrap();
+    let snapshot = store.snapshot_of(&read, None);
+    let bindings = bindings::SavedBindings::of(&read);
+    assert_eq!(snapshot.revision, revision_of(A.as_bytes()));
+    assert_eq!(snapshot.document, A);
+    assert_eq!(bindings.revision(), &snapshot.revision);
+    assert_ne!(snapshot.revision, revision_of(B.as_bytes()));
+}

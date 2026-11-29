@@ -1069,3 +1069,26 @@ async fn mixed_routes_and_chains_of_the_wrong_kind_are_refused_by_the_core() {
     assert!(message.contains("cannot generate images"), "{message}");
     assert_eq!(f.state(), before);
 }
+
+// Given: a role saved with a temperature that the plain text cannot hold within the wire bound
+// When: the view is read and the value it shows is sent again
+// Then: the form stays editable (the view is not "too large"), shows the exponent text, and the
+// resend is accepted and leaves the number as it was
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tiny_temperature_round_trips_through_save_view_and_resend() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let mut binding = chain(&["fast"]);
+    binding.generation.temperature = Some("1e-50".into());
+    let (state, message) = f.save_role("tiny", "explorer", binding, vec![]).await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.problem, None, "the file stays editable");
+    let shown = role(&view, "explorer").binding.clone();
+    assert_eq!(shown.generation.temperature.as_deref(), Some("1e-50"));
+    let (state, message) = f
+        .save_role("resend", "explorer", shown.clone(), vec![])
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let again = f.binding_view(None).unwrap();
+    assert_eq!(role(&again, "explorer").binding, shown);
+}

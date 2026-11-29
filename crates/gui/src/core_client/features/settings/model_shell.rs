@@ -122,7 +122,7 @@ impl SettingsFeature {
         if let Some(save) = save {
             let id = new_operation();
             self.send(ctx, save.command(id.clone()));
-            self.modal_saves.insert(id, save);
+            self.modal_saves.insert(id, (self.modal_epoch, save));
         }
     }
 

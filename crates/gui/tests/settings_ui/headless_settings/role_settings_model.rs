@@ -176,3 +176,16 @@ fn seeding_keeps_every_binding_and_an_unrouted_name_is_allowed() {
     assert_eq!(parts(&editor.agents, "roles.advisor").0.models, []);
     let _ = chain(&[]);
 }
+
+// Given: a draft temperature too small for the plain text to fit the wire bound
+// When: the binding is turned into what the save sends
+// Then: it is the exponent text the core shows, which reads back as the same number
+#[test]
+fn a_tiny_temperature_is_sent_in_the_form_the_core_shows() {
+    let mut editor = compactor_editor();
+    let binding = parts_mut(&mut editor.agents, "roles.compactor").0;
+    binding.generation.temperature = Some(1e-50);
+    let wire = binding.to_wire();
+    assert_eq!(wire.generation.temperature.as_deref(), Some("1e-50"));
+    assert_eq!(wire.generation.temperature_value().unwrap(), Some(1e-50));
+}

@@ -119,6 +119,19 @@ pub struct GenerationOverrides {
 }
 
 impl GenerationOverrides {
+    /// The text a temperature travels as: the plain decimal, or the exponent form only where the
+    /// plain one does not fit [`MAX_TEMPERATURE_BYTES`] (a tiny value such as `1e-50`). The core
+    /// and the screens both write it this way, so a saved value comes back and is sent again.
+    #[must_use]
+    pub fn temperature_text(value: f64) -> String {
+        let plain = value.to_string();
+        if plain.len() <= MAX_TEMPERATURE_BYTES {
+            plain
+        } else {
+            format!("{value:e}")
+        }
+    }
+
     /// The temperature as a number.
     ///
     /// # Errors
@@ -506,6 +519,15 @@ mod tests {
                 .is_err()
         );
         let wire = serde_json::to_value(GenerationOverrides::default()).unwrap();
+        // A value the plain text cannot hold in the bound is written in the exponent form, and
+        // every finite value of the range reads back as the number it was.
+        for number in [0.0, 0.35, 2.0, 1e-50, 1.5e-300, 5e-324, 0.1 + 0.2] {
+            let text = GenerationOverrides::temperature_text(number);
+            assert!(text.len() <= MAX_TEMPERATURE_BYTES, "{text}");
+            assert_eq!(value(&temperature(&text)), Some(number), "{text}");
+        }
+        assert_eq!(GenerationOverrides::temperature_text(0.35), "0.35");
+        assert_eq!(GenerationOverrides::temperature_text(1e-50), "1e-50");
         assert_eq!(wire, serde_json::json!({}));
         let zero = serde_json::to_value(temperature("0")).unwrap();
         assert_eq!(zero, serde_json::json!({ "temperature": "0" }));
