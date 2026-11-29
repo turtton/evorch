@@ -30,6 +30,65 @@ impl AgentModel for FinishingModel {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_the_run_return_that_still_holds_the_writer_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = storage::StorageConfig {
+        db_path: root.join("terminal.db"),
+        ..Default::default()
+    };
+    let acquire_writer =
+        || storage::WriterLeases::acquire(&config.db_path, root, std::time::Duration::ZERO);
+    let lease = Arc::new(acquire_writer().unwrap());
+    let maintenance =
+        storage::shared_with_wait(&config.db_path, root, std::time::Duration::ZERO).unwrap();
+    let storage = storage::Storage::open_with_writer_lease(
+        config.clone(),
+        maintenance.db_lease().unwrap(),
+        lease.db_lease(),
+    )
+    .unwrap();
+    let bus = Arc::new(EventBus::new(128));
+    let model = Arc::new(FinishingModel(tokio::sync::Semaphore::new(0)));
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+    runtime.set_disposal_context(lease, root.into(), root.join("sidebar.json"));
+
+    let run = runtime.delegate_background(Role::Worker, "finish".into(), RunConfig::default());
+    let execution = runtime.execution_snapshot(run).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let notify = reached.clone();
+    let (release, held) = std::sync::mpsc::channel();
+    runtime.on_execution(HookPoint::RunReturning, &execution, move || {
+        notify.notify_one();
+        let _ = held.recv();
+    });
+    model.0.add_permits(1);
+    reached.notified().await;
+    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
+
+    {
+        let fence = runtime
+            .fence_dispatch_shutdown(|| async { Ok::<(), String>(()) })
+            .await
+            .unwrap();
+        let mut drain = std::pin::pin!(runtime.drain_dispatch_tails(&fence));
+        assert!(
+            futures_util::poll!(&mut drain).is_pending(),
+            "terminal phase alone must not let shutdown overtake the run return"
+        );
+        release.send(()).unwrap();
+        drain.await.unwrap();
+    }
+    storage.close();
+    drop(runtime);
+    assert!(
+        acquire_writer().is_ok(),
+        "reopen must not wait for the old run"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retirement_and_terminal_relay_overlap_even_with_late_duplicate_stop_or_cancel() {
     for cancel in [None, Some(false), Some(true)] {
