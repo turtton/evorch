@@ -1731,13 +1731,15 @@ mod tests {
             "revision": "1", "updated_at": "1",
         }))
         .unwrap();
-        let mut state = shared.lock().unwrap();
-        state.cache.threads.insert(target.to_string(), summary);
-        let state = &mut *state;
-        state.branching.settle(&state.cache);
-        assert_eq!(state.branching.take_created().unwrap().target, target);
-        assert!(!state.branching.creating(&parent, &point));
-        assert!(state.branching.refusal(&parent, &point).is_none());
+        {
+            let mut state = shared.lock().unwrap();
+            state.cache.threads.insert(target.to_string(), summary);
+            let state = &mut *state;
+            state.branching.settle(&state.cache);
+            assert_eq!(state.branching.take_created().unwrap().target, target);
+            assert!(!state.branching.creating(&parent, &point));
+            assert!(state.branching.refusal(&parent, &point).is_none());
+        }
         drop(client);
         core.close();
         assert!(core.recv_request().await.is_none(), "nothing was resent");
