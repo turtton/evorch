@@ -199,7 +199,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
             },
         );
     until(&mut window, |w| !profiles(w).is_empty()).await;
-    window.get_by_label("Quota work");
+    window.get_by_label("Codex · work · loading…");
     let (profile, answer) = received.recv().await.unwrap();
     assert_eq!(profile, "work");
     let second = workbench_client::WorkbenchClient::connect(
@@ -248,6 +248,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
         profiles(&window)[0].windows[0].remaining_basis_points,
         Some(7500)
     );
+    window.get_by_label("Codex · work · 75% 5h");
     assert!(received.try_recv().is_err());
     // The existing profile setting controls both display and acquisition.
     std::fs::write(
@@ -257,7 +258,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     .unwrap();
     refresh(&actions, 999, "quota-off").await;
     until(&mut window, |w| profiles(w).is_empty()).await;
-    assert!(window.query_by_label("Quota work").is_none());
+    assert!(window.query_by_label_contains("Codex").is_none());
     assert!(received.try_recv().is_err());
     std::fs::write(
         root.join("config.toml"),
@@ -266,7 +267,7 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     .unwrap();
     refresh(&actions, 1000, "quota-on").await;
     until(&mut window, |w| !profiles(w).is_empty()).await;
-    window.get_by_label("Quota work");
+    window.get_by_label("Codex · work · loading…");
     let (profile, answer) = received.recv().await.unwrap();
     assert_eq!(profile, "work");
     answer.send(Ok(Vec::new())).unwrap();
