@@ -138,6 +138,8 @@ pub fn provider_label(provider_type: ProviderKind) -> &'static str {
         ProviderKind::OpenaiCompatible => "openai-compatible",
         ProviderKind::KimiSubscription => "kimi-subscription",
         ProviderKind::Cursor => "cursor",
+        ProviderKind::OpencodeGo => "opencode-go",
+        ProviderKind::Neuralwatt => "neuralwatt",
     }
 }
 

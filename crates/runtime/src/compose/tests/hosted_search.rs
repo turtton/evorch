@@ -56,13 +56,15 @@ impl HostedWebSearch for SearchClient {
             output_tokens: 4,
             ..Usage::default()
         };
-        if let Some(sink) = &request.usage_sink {
+        // A query of "unreported" stands for a provider that sent no usage block.
+        let reported = request.query != "unreported";
+        if reported && let Some(sink) = &request.usage_sink {
             sink(usage);
         }
         Ok(HostedWebSearchResponse {
             response_id: Some("hosted-response".into()),
             text: "Search answer".into(),
-            usage,
+            usage: reported.then_some(usage),
             citations: (0..4)
                 .map(|index| HostedWebSearchCitation {
                     url: format!("https://example.com/{}", index / 2),
@@ -148,6 +150,37 @@ fn invocation(run: &str, profile: &str, effort: &str) -> AgentInvocationContext 
         }),
         ..Default::default()
     }
+}
+
+// Given: a hosted search whose provider reported no usage
+// When: the search tool result is built
+// Then: its usage is absent (not a zero) and nothing reaches the usage sink
+#[tokio::test]
+async fn an_unreported_search_usage_is_absent_not_zero() {
+    let (mut model, _) = super::fallback::fixture_with_efforts(vec![None], &[]);
+    enable_search(&mut model, "profile-0");
+    let usage = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let usage = usage.clone();
+        Arc::new(move |value| usage.lock().unwrap().push(value))
+    };
+    let provider = model
+        .web_search_provider(
+            &invocation("run-a", "profile-0", "low"),
+            Role::Worker,
+            &[],
+            sink,
+        )
+        .unwrap()
+        .unwrap();
+    let options = SearchOptions {
+        max_results: Some(1),
+    };
+
+    let result = provider.search("unreported", &options).await.unwrap();
+
+    assert_eq!(result.usage, None);
+    assert!(usage.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

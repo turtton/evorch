@@ -36,6 +36,11 @@ pub(in crate::core_client::features) fn provider_templates() -> Vec<ProviderTemp
             vec![model.into()]
         },
         default_model: model.into(),
+        credential_env: None,
+    };
+    let gateway = |kind, prefix: &str, base_url: &str, model: &str, env: &str| ProviderTemplate {
+        credential_env: Some(env.into()),
+        ..template(kind, prefix, base_url, model)
     };
     vec![
         template(ProviderKind::OpenaiCompatible, "openai-compat", "", ""),
@@ -62,6 +67,20 @@ pub(in crate::core_client::features) fn provider_templates() -> Vec<ProviderTemp
             "kimi",
             "https://kimi.example.test/v1",
             "kimi-k2",
+        ),
+        gateway(
+            ProviderKind::OpencodeGo,
+            "opencode-go",
+            "https://opencode.example.test/go",
+            "kimi-k3",
+            "OPENCODE_API_KEY",
+        ),
+        gateway(
+            ProviderKind::Neuralwatt,
+            "neuralwatt",
+            "https://neuralwatt.example.test/v1",
+            "nw-small",
+            "NEURALWATT_API_KEY",
         ),
     ]
 }

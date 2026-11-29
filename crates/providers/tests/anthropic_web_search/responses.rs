@@ -40,7 +40,7 @@ async fn api_and_subscription_use_native_search_and_account_completed_usage_once
             .unwrap();
         assert_eq!(result.text, "Rust release details.");
         assert_eq!(result.response_id.as_deref(), Some("msg_search"));
-        assert_eq!(result.usage, usage());
+        assert_eq!(result.usage, Some(usage()));
         assert_eq!(*recorded.lock().unwrap(), [usage()]);
         assert_eq!(result.citations.len(), 2);
         assert_eq!(result.citations[0].title, "Rust release");
@@ -147,10 +147,10 @@ async fn pause_turn_preserves_opaque_blocks_and_sums_each_response_usage() {
             .search(&ProviderAuth::new("key"), &request)
             .await
             .unwrap();
-        assert_eq!(result.usage.input_tokens, 84);
-        assert_eq!(result.usage.output_tokens, 14);
-        assert_eq!(result.usage.cache_read_tokens, 60);
-        assert_eq!(result.usage.cache_write_tokens, 4);
+        assert_eq!(result.usage.unwrap().input_tokens, 84);
+        assert_eq!(result.usage.unwrap().output_tokens, 14);
+        assert_eq!(result.usage.unwrap().cache_read_tokens, 60);
+        assert_eq!(result.usage.unwrap().cache_write_tokens, 4);
         assert_eq!(*recorded.lock().unwrap(), [usage(), usage()]);
         assert_eq!(result.text, "Rust release details.");
         assert!(!format!("{result:?}").contains("private"));

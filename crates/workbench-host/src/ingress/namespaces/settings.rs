@@ -77,6 +77,8 @@ impl CommandHost {
                             model::ProviderType::OpenAiCompatible => ProviderKind::OpenaiCompatible,
                             model::ProviderType::KimiSubscription => ProviderKind::KimiSubscription,
                             model::ProviderType::Cursor => ProviderKind::Cursor,
+                            model::ProviderType::OpenCodeGo => ProviderKind::OpencodeGo,
+                            model::ProviderType::Neuralwatt => ProviderKind::Neuralwatt,
                         },
                         models: p.models,
                         default_model: p.default_model,

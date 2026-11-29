@@ -31,6 +31,11 @@ pub enum ProviderType {
     KimiSubscription,
     /// Cursor subscription.
     Cursor,
+    /// OpenCode Go gateway。
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
+    /// Neuralwatt。
+    Neuralwatt,
 }
 
 /// モデルとの通信に用いる API プロトコル。
@@ -166,6 +171,8 @@ mod tests {
             (ProviderType::Openrouter, "openrouter"),
             (ProviderType::OpenAiCompatible, "openai-compatible"),
             (ProviderType::KimiSubscription, "kimi-subscription"),
+            (ProviderType::OpenCodeGo, "opencode-go"),
+            (ProviderType::Neuralwatt, "neuralwatt"),
         ];
 
         for (value, expected) in cases {

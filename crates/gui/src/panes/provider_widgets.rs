@@ -21,6 +21,8 @@ pub const fn provider_kind_label(
         Kind::GithubCopilot => "GitHub Copilot",
         Kind::Openrouter => "OpenRouter",
         Kind::KimiSubscription => "Kimi subscription",
+        Kind::OpencodeGo => "OpenCode Go",
+        Kind::Neuralwatt => "Neuralwatt",
     }
 }
 

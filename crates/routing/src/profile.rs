@@ -45,6 +45,8 @@ fn provider_type_config(provider_type: model::ProviderType) -> config::ProviderT
         model::ProviderType::Openrouter => config::ProviderTypeConfig::Openrouter,
         model::ProviderType::OpenAiCompatible => config::ProviderTypeConfig::OpenAiCompatible,
         model::ProviderType::KimiSubscription => config::ProviderTypeConfig::KimiSubscription,
+        model::ProviderType::OpenCodeGo => config::ProviderTypeConfig::OpenCodeGo,
+        model::ProviderType::Neuralwatt => config::ProviderTypeConfig::Neuralwatt,
     }
 }
 
@@ -88,6 +90,8 @@ impl TryFrom<(&str, &config::ProviderProfileConfig)> for ProviderProfile {
             config::ProviderTypeConfig::Openrouter => model::ProviderType::Openrouter,
             config::ProviderTypeConfig::OpenAiCompatible => model::ProviderType::OpenAiCompatible,
             config::ProviderTypeConfig::KimiSubscription => model::ProviderType::KimiSubscription,
+            config::ProviderTypeConfig::OpenCodeGo => model::ProviderType::OpenCodeGo,
+            config::ProviderTypeConfig::Neuralwatt => model::ProviderType::Neuralwatt,
         };
         let api_protocol = match config.api_protocol {
             config::ApiProtocolConfig::CursorAgent => model::ApiProtocol::CursorAgent,

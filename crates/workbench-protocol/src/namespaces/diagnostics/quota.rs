@@ -20,6 +20,8 @@ pub enum QuotaProvider {
     Claude,
     Cursor,
     Kimi,
+    OpencodeGo,
+    Neuralwatt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

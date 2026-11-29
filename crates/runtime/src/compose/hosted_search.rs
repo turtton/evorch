@@ -105,7 +105,7 @@ impl SearchProvider for HostedSearchProvider {
             content,
             result_count: citations.len(),
             request_id: response.response_id,
-            usage: Some(serde_json::json!(response.usage)),
+            usage: response.usage.map(|usage| serde_json::json!(usage)),
         })
     }
 }

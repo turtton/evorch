@@ -72,6 +72,8 @@ pub struct SseParser {
     event: Option<String>,
     /// 蓄積中の `data:` 行。空行で 1 フレームとして確定する。
     data_lines: Vec<String>,
+    /// 直前の空行以降に完結した行の合計バイト数(行末の改行を含む)。空行で 0 に戻る。
+    block_bytes: usize,
 }
 
 impl SseParser {
@@ -81,7 +83,20 @@ impl SseParser {
             buffer: Vec::new(),
             event: None,
             data_lines: Vec::new(),
+            block_bytes: 0,
         }
+    }
+
+    /// 組み立て中のブロック(直前の空行から次の空行まで)の保持バイト数。
+    ///
+    /// 空行の判定は [`SseParser::feed`] と同一(LF で行を確定し、末尾の CR を 1 つだけ
+    /// 除いて空なら空行)なので、フレームを配送しないブロック(コメントだけなど)でも
+    /// 空行で 0 に戻る。改行で終わっていない途中の行は数えるが、その末尾の CR は
+    /// 空行の前半かもしれないため数えない。このため、同じ入力はチャンクの分け方に
+    /// よらず同じ最大値になる。
+    pub fn pending_block_len(&self) -> usize {
+        let partial = self.buffer.strip_suffix(b"\r").unwrap_or(&self.buffer);
+        self.block_bytes.saturating_add(partial.len())
     }
 
     /// チャンクを投入し、このチャンクで完結したフレームをすべて返します。
@@ -99,6 +114,7 @@ impl SseParser {
         while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
             // \n 込みで取り出し、行本体だけを処理に渡す
             let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+            self.block_bytes = self.block_bytes.saturating_add(line.len());
             self.process_line(&line[..line.len() - 1], &mut frames)?;
         }
         Ok(frames)
@@ -135,6 +151,7 @@ impl SseParser {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         // 空行はフレーム確定の合図
         if line.is_empty() {
+            self.block_bytes = 0;
             if let Some(frame) = self.take_pending_frame() {
                 frames.push(frame);
             }
@@ -197,6 +214,36 @@ impl Default for SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: a CRLF blank line that arrives as "\r" and then "\n"
+    // When: the pending block is measured after each piece
+    // Then: the lone "\r" is not counted (it may start the blank line), and the block ends
+    //       at the "\n" with its frame
+    #[test]
+    fn a_crlf_blank_line_split_across_feeds_ends_the_block() {
+        let mut parser = SseParser::new();
+        assert!(parser.feed(b"data: x\r\n").unwrap().is_empty());
+        assert_eq!(parser.pending_block_len(), 9);
+        assert!(parser.feed(b"\r").unwrap().is_empty());
+        assert_eq!(parser.pending_block_len(), 9);
+        let frames = parser.feed(b"\n").unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(parser.pending_block_len(), 0);
+    }
+
+    // Given: a comment-only block, then "\r\r\n" (a line that is "\r" after the one CR the
+    //        parser strips, so not blank)
+    // When: the pending block is measured
+    // Then: the line is counted and the block goes on until a real blank line
+    #[test]
+    fn a_line_of_two_carriage_returns_is_not_a_blank_line() {
+        let mut parser = SseParser::new();
+        assert!(parser.feed(b": c\n").unwrap().is_empty());
+        assert!(parser.feed(b"\r\r\n").unwrap().is_empty());
+        assert_eq!(parser.pending_block_len(), 7);
+        assert!(parser.feed(b"\r\n").unwrap().is_empty());
+        assert_eq!(parser.pending_block_len(), 0);
+    }
 
     /// 複数フレームを含むサンプルストリーム。
     /// コメント・CRLF・未知フィールド・マルチバイト UTF-8・[DONE] を含む。

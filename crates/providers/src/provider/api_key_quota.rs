@@ -1,0 +1,135 @@
+//! Shared plumbing for quota endpoints that are read with the profile's API key.
+//!
+//! Only parsed numbers, timestamps and classified errors leave this module; no
+//! response body or credential is ever carried in an error.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use super::codex::quota::QuotaError;
+use crate::ProviderAuth;
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// One reported allowance, already mapped to evorch's fixed window vocabulary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiKeyQuotaWindow {
+    /// Stable window ID.
+    pub id: &'static str,
+    /// Fixed short label.
+    pub label: &'static str,
+    /// Remaining share, 10000 meaning unused. `None` is unknown, never zero.
+    pub remaining_basis_points: Option<u16>,
+    /// When the allowance renews.
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Length of the allowance period, when the provider states it.
+    pub duration_seconds: Option<u64>,
+    /// Formatted absolute amount, numbers and fixed units only.
+    pub usage_label: Option<String>,
+}
+
+pub(super) struct ApiKeyQuotaHttp {
+    endpoint: String,
+    http: reqwest::Client,
+}
+
+impl ApiKeyQuotaHttp {
+    /// `path` is appended to the base URL's path, which keeps any proxy prefix.
+    pub(super) fn new(
+        base_url: &str,
+        path: &str,
+        timeout: Duration,
+        invalid_base: &'static str,
+    ) -> Result<Self, QuotaError> {
+        let mut url =
+            reqwest::Url::parse(base_url).map_err(|_| QuotaError::Protocol(invalid_base))?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(QuotaError::Protocol(invalid_base));
+        }
+        url.set_path(&format!("{}{path}", url.path().trim_end_matches('/')));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .user_agent(concat!("evorch/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| QuotaError::HttpTransport)?;
+        Ok(Self {
+            endpoint: url.into(),
+            http,
+        })
+    }
+
+    pub(super) async fn get_json(
+        &self,
+        auth: &ProviderAuth,
+        too_large: &'static str,
+        invalid_json: &'static str,
+    ) -> Result<Value, QuotaError> {
+        if auth.api_key.trim().is_empty() {
+            return Err(QuotaError::Credentials);
+        }
+        let mut response = self
+            .http
+            .get(&self.endpoint)
+            .bearer_auth(&auth.api_key)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(QuotaError::HttpStatus(status));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                return Err(QuotaError::Protocol(too_large));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| QuotaError::Protocol(invalid_json))
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> QuotaError {
+    if error.is_timeout() {
+        QuotaError::Timeout
+    } else {
+        QuotaError::HttpTransport
+    }
+}
+
+/// A remaining share in `[0, 1]` as basis points. Anything else is unknown.
+pub(super) fn basis_points(fraction: f64) -> Option<u16> {
+    (fraction.is_finite() && (0.0..=1.0).contains(&fraction))
+        .then(|| (fraction * 10_000.0).round() as u16)
+}
+
+/// A known field of a quota object: absent or `null` is `None`; a value of another JSON
+/// type than the one `is_type` accepts is not this API's answer, so it is a protocol error
+/// rather than a silently missing value.
+pub(super) fn typed<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    is_type: fn(&Value) -> bool,
+    error: &'static str,
+) -> Result<Option<&'a Value>, QuotaError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if is_type(value) => Ok(Some(value)),
+        Some(_) => Err(QuotaError::Protocol(error)),
+    }
+}
+
+pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}

@@ -286,7 +286,9 @@ fn providers_view(config: &Config) -> Vec<BindingProvider> {
             | ProviderTypeConfig::OpenAi
             | ProviderTypeConfig::GithubCopilot
             | ProviderTypeConfig::Openrouter
-            | ProviderTypeConfig::OpenAiCompatible => 1,
+            | ProviderTypeConfig::OpenAiCompatible
+            | ProviderTypeConfig::OpenCodeGo
+            | ProviderTypeConfig::Neuralwatt => 1,
         };
         (group, *name)
     });

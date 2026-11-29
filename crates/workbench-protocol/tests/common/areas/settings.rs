@@ -79,6 +79,7 @@ pub fn snapshot() -> SettingsSnapshot {
             base_url: "https://kimi.example.test/v1".into(),
             models: vec!["kimi-a".into()],
             default_model: "kimi-a".into(),
+            credential_env: None,
         }],
         problem: None,
     }

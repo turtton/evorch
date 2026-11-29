@@ -10,6 +10,8 @@ pub enum NewProvider {
     ClaudeSubscription,
     Cursor,
     Kimi,
+    OpencodeGo,
+    Neuralwatt,
 }
 
 impl NewProvider {
@@ -21,6 +23,8 @@ impl NewProvider {
             Self::ClaudeSubscription => ProviderKind::AnthropicSubscription,
             Self::Cursor => ProviderKind::Cursor,
             Self::Kimi => ProviderKind::KimiSubscription,
+            Self::OpencodeGo => ProviderKind::OpencodeGo,
+            Self::Neuralwatt => ProviderKind::Neuralwatt,
         }
     }
 }
@@ -31,6 +35,8 @@ pub struct NewProviderDefaults {
     pub base_url: String,
     pub models: Vec<String>,
     pub default_model: String,
+    /// The environment variable the provider reads its key from, when the kind names one.
+    pub credential_env: Option<String>,
 }
 
 /// The defaults of a new provider of `kind`, from the template the core offers for it (a kind
@@ -55,6 +61,7 @@ pub fn new_provider_defaults(
         base_url: template.map_or_else(String::new, |template| template.base_url.clone()),
         models: template.map_or_else(Vec::new, |template| template.models.clone()),
         default_model: template.map_or_else(String::new, |template| template.default_model.clone()),
+        credential_env: template.and_then(|template| template.credential_env.clone()),
     }
 }
 
@@ -69,6 +76,7 @@ mod tests {
             base_url: "https://kimi.example.test/v1".into(),
             models: vec!["kimi-a".into()],
             default_model: "kimi-a".into(),
+            credential_env: None,
         }
     }
 

@@ -653,3 +653,46 @@ fn a_reset_during_a_read_drops_the_old_answer_and_reads_again() {
     assert_eq!(total_of(&feature, "t1"), Some(1_000_000));
     assert!(feature.live.is_some());
 }
+
+// Given: provider-reported allowances and no ledger quota window (no Codex, no history)
+// When: the Live view is drawn
+// Then: the Provider quota section is shown from the provider values, and the ledger
+//       "Subscription windows" table stays absent
+#[test]
+fn the_live_view_shows_provider_quota_without_codex_or_ledger_history() {
+    use workbench_protocol::namespaces::diagnostics::{
+        ProviderQuota, QuotaProvider, QuotaState, QuotaWindow,
+    };
+    let mut feature = DiagnosticsFeature::default();
+    feature.quotas.snapshot.profiles = vec![ProviderQuota {
+        profile: "gateway".into(),
+        provider: QuotaProvider::Neuralwatt,
+        state: QuotaState::Ready,
+        fetched_at_ms: Some(1),
+        windows: vec![QuotaWindow {
+            id: "daily_free_energy".into(),
+            label: "Daily free".into(),
+            remaining_basis_points: Some(7193),
+            resets_at_ms: None,
+            duration_seconds: Some(86_400),
+            usage_label: Some("0.1079 / 0.15 kWh remaining".into()),
+        }],
+        issue: None,
+    }];
+    let mut screen = screen(Box::new(feature), None);
+    asked(&mut screen);
+    screen.get_by_label("Live").click();
+    let actions = asked(&mut screen);
+    let get = live_query(&actions[0]).unwrap().clone();
+    answer(
+        &mut screen,
+        actions[0].tag,
+        live_reply(&get, OperationState::Ready),
+    );
+
+    screen.get_by_label("Provider quota");
+    screen.get_by_label("Daily free");
+    screen.get_by_label("71.9%");
+    screen.get_by_label("0.1079 / 0.15 kWh remaining");
+    assert!(screen.query_by_label("Subscription windows").is_none());
+}

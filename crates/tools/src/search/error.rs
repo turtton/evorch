@@ -18,7 +18,9 @@ pub enum SearchError {
     /// provider が application level で拒否した。
     #[error("provider が拒否しました: {0}")]
     ProviderRejected(String),
-    /// The selected provider explicitly rejects the hosted web_search tool.
+    /// The selected provider cannot serve the hosted web_search tool: it rejected it, or (the
+    /// Neuralwatt adapter only) it sent a completed response without a verifiable search.
+    /// Any other failure, including a stream that ends without completing, is not this case.
     #[error("selected provider does not support hosted web_search")]
     HostedSearchUnsupported,
 }
@@ -26,7 +28,9 @@ pub enum SearchError {
 impl SearchError {
     /// 別 provider への fallback を発火させる error か。
     ///
-    /// 429・5xx・timeout と明示的な hosted-search 未対応だけが対象。
+    /// 429・5xx・timeout と hosted-search 未対応だけが対象。未対応は、provider が tool を
+    /// 明示的に拒否した場合と、Neuralwatt の adapter がエラーのない完了応答で検索を確認できなかった
+    /// 場合に限る。完了しない応答・エラーを含む応答・その他の失敗は対象にしない。
     pub const fn is_fallback_trigger(&self) -> bool {
         matches!(
             self,

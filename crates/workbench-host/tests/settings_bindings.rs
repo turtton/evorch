@@ -987,9 +987,11 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             ProviderKind::AnthropicSubscription,
             ProviderKind::Cursor,
             ProviderKind::KimiSubscription,
+            ProviderKind::OpencodeGo,
+            ProviderKind::Neuralwatt,
         ]
     );
-    let kimi = templates.last().unwrap();
+    let (kimi, gateways) = (&templates[4], &templates[5..]);
     assert_eq!(kimi.name_prefix, "kimi");
     assert_eq!(
         kimi.base_url,
@@ -1000,6 +1002,15 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         config::types::provider::KIMI_DEFAULT_MODEL
     );
     assert!(templates[0].base_url.is_empty() && templates[0].models.is_empty());
+    // A hosted gateway names the variable its key is documented under; no other kind does.
+    assert_eq!(
+        gateways
+            .iter()
+            .map(|template| template.credential_env.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("OPENCODE_API_KEY"), Some("NEURALWATT_API_KEY")]
+    );
+    assert!(templates[..5].iter().all(|t| t.credential_env.is_none()));
 }
 
 const WITH_IMAGE_MODEL: &str = r#"version = 3

@@ -4,6 +4,7 @@ use config::CredentialRefConfig;
 use providers::{
     ProviderAuth, ProviderError,
     provider::{
+        ApiKeyQuotaWindow,
         claude::{ClaudeOAuthClient, ClaudeOAuthConfig, ClaudeQuotaClient, ClaudeTokenStore},
         codex::quota::{CodexQuotaClient, QuotaConfig, QuotaError},
         cursor::{
@@ -11,6 +12,8 @@ use providers::{
             CursorTokenStore,
         },
         kimi_quota::KimiQuotaClient,
+        neuralwatt_quota::NeuralwattQuotaClient,
+        opencode_go_quota::OpenCodeGoQuotaClient,
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -30,6 +33,16 @@ enum Native {
     ),
     Kimi(
         KimiQuotaClient,
+        CredentialRefConfig,
+        Arc<dyn sandbox::CredentialStore>,
+    ),
+    OpenCodeGo(
+        OpenCodeGoQuotaClient,
+        CredentialRefConfig,
+        Arc<dyn sandbox::CredentialStore>,
+    ),
+    Neuralwatt(
+        NeuralwattQuotaClient,
         CredentialRefConfig,
         Arc<dyn sandbox::CredentialStore>,
     ),
@@ -54,6 +67,33 @@ fn classify(error: QuotaError) -> QuotaIssue {
         QuotaError::HttpTransport => issue(QuotaIssueCode::Network),
         _ => issue(QuotaIssueCode::Protocol),
     }
+}
+/// API-key quota endpoints: a 403 can also mean "not covered by the plan", so it is
+/// reported as the status rather than as a request to log in again.
+fn classify_api_key(error: QuotaError) -> QuotaIssue {
+    match error {
+        QuotaError::HttpStatus(403) => QuotaIssue {
+            code: QuotaIssueCode::Http,
+            http_status: Some(403),
+        },
+        other => classify(other),
+    }
+}
+fn api_key_windows(windows: Vec<ApiKeyQuotaWindow>) -> Vec<QuotaWindow> {
+    windows
+        .into_iter()
+        .take(MAX_QUOTA_WINDOWS)
+        .map(|w| QuotaWindow {
+            id: w.id.into(),
+            label: text(w.label),
+            remaining_basis_points: w.remaining_basis_points.filter(|p| *p <= 10_000),
+            resets_at_ms: w
+                .resets_at
+                .and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
+            duration_seconds: w.duration_seconds.filter(|s| *s > 0),
+            usage_label: w.usage_label.as_deref().map(text),
+        })
+        .collect()
 }
 fn provider_issue(error: ProviderError) -> QuotaIssue {
     match error {
@@ -89,6 +129,7 @@ pub(super) fn create(
 ) -> Result<Box<dyn Backend>, QuotaIssue> {
     use config::types::provider::{
         CLAUDE_DEFAULT_BASE_URL, CURSOR_DEFAULT_BASE_URL, KIMI_DEFAULT_BASE_URL,
+        NEURALWATT_DEFAULT_BASE_URL, OPENCODE_GO_DEFAULT_BASE_URL,
     };
     let native = match profile.kind {
         QuotaProvider::Codex => Native::Codex(Box::new(
@@ -135,6 +176,24 @@ pub(super) fn create(
             profile.credential.clone(),
             store,
         ),
+        QuotaProvider::OpencodeGo => Native::OpenCodeGo(
+            OpenCodeGoQuotaClient::new(
+                base(profile, OPENCODE_GO_DEFAULT_BASE_URL),
+                Duration::from_secs(10),
+            )
+            .map_err(classify)?,
+            profile.credential.clone(),
+            store,
+        ),
+        QuotaProvider::Neuralwatt => Native::Neuralwatt(
+            NeuralwattQuotaClient::new(
+                base(profile, NEURALWATT_DEFAULT_BASE_URL),
+                Duration::from_secs(10),
+            )
+            .map_err(classify)?,
+            profile.credential.clone(),
+            store,
+        ),
     };
     Ok(Box::new(native))
 }
@@ -173,7 +232,7 @@ fn window(
 fn millis(seconds: i64) -> Option<u64> {
     u64::try_from(seconds).ok()?.checked_mul(1000)
 }
-fn kimi_auth(
+fn api_key_auth(
     credential: &CredentialRefConfig,
     store: &dyn sandbox::CredentialStore,
 ) -> Result<ProviderAuth, QuotaIssue> {
@@ -285,7 +344,7 @@ impl Backend for Native {
                 })
                 .collect(),
             Self::Kimi(client, credential, store) => {
-                let auth = kimi_auth(credential, store.as_ref())?;
+                let auth = api_key_auth(credential, store.as_ref())?;
                 let snapshot = client.fetch_quota(&auth).await.map_err(classify)?;
                 if let Some(error) = snapshot.last_error {
                     return Err(classify(error));
@@ -304,6 +363,14 @@ impl Backend for Native {
                         )
                     })
                     .collect()
+            }
+            Self::OpenCodeGo(client, credential, store) => {
+                let auth = api_key_auth(credential, store.as_ref())?;
+                api_key_windows(client.fetch_quota(&auth).await.map_err(classify_api_key)?)
+            }
+            Self::Neuralwatt(client, credential, store) => {
+                let auth = api_key_auth(credential, store.as_ref())?;
+                api_key_windows(client.fetch_quota(&auth).await.map_err(classify_api_key)?)
             }
         };
         Ok(windows)

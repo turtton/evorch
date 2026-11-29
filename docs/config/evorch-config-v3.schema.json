@@ -1435,7 +1435,7 @@
           "default": "anthropic"
         },
         "show_quota": {
-          "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi) がオン、それ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",
+          "description": "フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別\n(Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt) がオン、\nそれ以外はオフ。\n取得できない種別では値によらず表示しない。表示と取得の判断は\n[`Self::show_quota_enabled`] だけが行う。",
           "type": [
             "boolean",
             "null"
@@ -1495,6 +1495,16 @@
           "description": "Cursor subscription through the native agent protocol.",
           "type": "string",
           "const": "cursor"
+        },
+        {
+          "description": "OpenCode Go (OpenAI Chat Completions 互換の gateway)。",
+          "type": "string",
+          "const": "opencode-go"
+        },
+        {
+          "description": "Neuralwatt (OpenAI 互換 API)。",
+          "type": "string",
+          "const": "neuralwatt"
         }
       ]
     },

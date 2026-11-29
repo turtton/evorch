@@ -26,16 +26,21 @@ pub struct HostedWebSearchCitation {
     pub title: String,
 }
 
-/// Completed hosted search and its already-accounted usage.
+/// Completed hosted search and its already-accounted usage. `usage` is `None` when the
+/// provider did not report any: that is not a measured zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedWebSearchResponse {
     pub response_id: Option<String>,
     pub text: String,
     pub citations: Vec<HostedWebSearchCitation>,
-    pub usage: Usage,
+    pub usage: Option<Usage>,
 }
 
-/// Only explicit tool unavailability permits search-provider fallback.
+/// Only an unavailable hosted tool permits search-provider fallback: an explicit rejection,
+/// or, for an adapter whose success needs a verifiable completion (Neuralwatt), an error-free
+/// `response.completed` in which no such search can be confirmed. An error the provider
+/// returned itself (authentication, model, any other status, or an error inside a successful
+/// response) and a stream that never completes are never this case.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum HostedWebSearchError {
     #[error("hosted web_search is unsupported")]
