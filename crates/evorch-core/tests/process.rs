@@ -20,7 +20,7 @@ async fn exchange(stream: &mut UnixStream, value: &impl serde::Serialize) -> ser
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn rejects_input_reflection(
+async fn echoes_input_to_owner_clients(
     http: &reqwest::Client,
     root: &str,
     socket: &str,
@@ -82,14 +82,12 @@ async fn rejects_input_reflection(
             .unwrap();
         assert!(response.status().is_client_error());
         let body = response.text().await.unwrap();
-        assert!(!body.contains("sk-proj-"), "{body}");
         let reply: ReplyEnvelope = serde_json::from_str(&body).unwrap();
         let ReplyResult::Error(error) = reply.result else {
             panic!("malformed HTTP request was accepted");
         };
         assert_eq!(error.code, code);
         let body = exchange(&mut stream, &value).await;
-        assert!(!body.to_string().contains("sk-proj-"), "{body}");
         let ServerFrame::Reply(reply) = serde_json::from_value(body).unwrap() else {
             panic!("expected Unix rejection reply");
         };
@@ -122,18 +120,16 @@ async fn rejects_input_reflection(
             .unwrap();
         assert!(response.status().is_success());
         let body = response.text().await.unwrap();
-        assert!(!body.contains("sk-proj-"), "{body}");
         let reply: ReplyEnvelope = serde_json::from_str(&body).unwrap();
         assert!(matches!(reply.result, ReplyResult::Success(_)));
+        // The owner's own clients get the correlation id back as sent.
+        assert_eq!(reply.request_id.as_str(), secret);
         let body = exchange(&mut stream, &value).await;
-        assert!(!body.to_string().contains("sk-proj-"), "{body}");
-        assert!(matches!(
-            serde_json::from_value::<ServerFrame>(body).unwrap(),
-            ServerFrame::Reply(ReplyEnvelope {
-                result: ReplyResult::Success(_),
-                ..
-            })
-        ));
+        let ServerFrame::Reply(reply) = serde_json::from_value(body).unwrap() else {
+            panic!("expected Unix reply");
+        };
+        assert!(matches!(reply.result, ReplyResult::Success(_)));
+        assert_eq!(reply.request_id.as_str(), secret);
     }
     // The successful Unix Subscribe takes an early reply path, while HTTP
     // synthesizes an InvalidRequest without entering the backend.
@@ -146,16 +142,15 @@ async fn rejects_input_reflection(
         .await
         .unwrap();
     assert!(response.status().is_client_error());
-    assert!(!response.text().await.unwrap().contains("sk-proj-"));
     let body = exchange(&mut stream, &value).await;
-    assert!(!body.to_string().contains("sk-proj-"), "{body}");
+    let ServerFrame::Reply(reply) = serde_json::from_value(body).unwrap() else {
+        panic!("expected Unix subscribe reply");
+    };
     assert!(matches!(
-        serde_json::from_value::<ServerFrame>(body).unwrap(),
-        ServerFrame::Reply(ReplyEnvelope {
-            result: ReplyResult::Success(ReplyPayload::SubscriptionStarted(_)),
-            ..
-        })
+        reply.result,
+        ReplyResult::Success(ReplyPayload::SubscriptionStarted(_))
     ));
+    assert_eq!(reply.request_id.as_str(), secret);
 }
 
 #[tokio::test]
@@ -255,7 +250,7 @@ async fn foreground_web_health_handshake_rejection_and_sigterm_release_the_lock(
             .retention_reasons
             .contains(&RetentionReason::WebServing)
     );
-    rejects_input_reflection(&http, &root, socket, build).await;
+    echoes_input_to_owner_clients(&http, &root, socket, build).await;
     let duplicate = tokio::process::Command::new(&executable)
         .args(["--config-dir", dir.path().to_str().unwrap()])
         .env_remove("XDG_RUNTIME_DIR")

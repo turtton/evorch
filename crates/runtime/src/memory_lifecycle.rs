@@ -42,7 +42,11 @@ impl AgentRuntime {
     /// diagnostic; a closed result channel also completes the drain.
     pub async fn drain_learning(&self) {
         for run in self.list_agents() {
-            let _ = self.wait(run.run_id).await;
+            // A passive retained endpoint has no loop or learning producer.
+            // Failed retirement leaves it Waiting for the next boot.
+            if !self.is_retained_waiting(run.run_id) {
+                let _ = self.wait(run.run_id).await;
+            }
         }
         let runs: Vec<_> = self
             .shared

@@ -205,7 +205,10 @@ async fn lane_admission_drain_preserves_stop_after_registration() {
     let run = runtime.reserve_run_id();
     runtime.reserve_admission(run, None);
     let execution = runtime.execution_snapshot(run).unwrap();
-    let (reached, release) = pause(&runtime, HookPoint::AdmissionRegistered, &execution);
+    let (registered, release_admission) =
+        pause(&runtime, HookPoint::AdmissionRegistered, &execution);
+    let (before_activity, release_activity) =
+        pause(&runtime, HookPoint::BeforeLaneActivity, &execution);
     runtime
         .spawn_reserved(
             run,
@@ -218,22 +221,32 @@ async fn lane_admission_drain_preserves_stop_after_registration() {
             },
         )
         .unwrap();
-    reached.recv().unwrap();
+    registered.recv().unwrap();
     assert!(runtime.inspect_agent(run).is_ok());
     let mut drain = Box::pin(runtime.drain_lane_admissions());
-    let first = std::future::poll_fn(|cx| {
-        std::task::Poll::Ready(std::future::Future::poll(drain.as_mut(), cx))
-    })
-    .await;
-    assert!(first.is_pending(), "drain joins the paused admission task");
+    assert!(
+        futures_util::poll!(drain.as_mut()).is_pending(),
+        "drain joins the paused admission task"
+    );
     assert_eq!(*execution.cancel_tx.borrow(), RunInterrupt::None);
-    release.send(()).unwrap();
+    release_admission.send(()).unwrap();
     drain.await.unwrap();
+
+    // Stop must land after the run has passed the earlier interrupt checks,
+    // but before it validates the lane activity write.
+    before_activity.recv().unwrap();
     assert!(
         runtime.stop(run, StopScope::SelfOnly).is_err(),
         "a lane without storage cannot acknowledge its durable delivery Stop"
     );
-    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
+    assert_eq!(*execution.cancel_tx.borrow(), RunInterrupt::Stop);
+    release_activity.send(()).unwrap();
+    assert_eq!(
+        runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Stopped,
+        "terminal reason: {:?}",
+        lock_runs(&runtime.shared.runs)[&run].terminal_reason
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

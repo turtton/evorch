@@ -240,6 +240,14 @@ pub async fn finish(
             .any(|line| line.starts_with(&format!("kill(-{root},"))),
         "group signalled after root reap",
     )?;
+    if cell == "shell_pty" {
+        check(
+            !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("kill(-{root}, SIGHUP)"))),
+            "PTY hangup raced the owner-death observation",
+        )?;
+    }
     super::evidence::emit(
         cell,
         "reap-order",

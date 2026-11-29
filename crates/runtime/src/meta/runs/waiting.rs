@@ -285,7 +285,7 @@ async fn wait_with(
     let caller = state.caller_run_id();
     let mut result = if state.channels.cancel_rx.borrow().is_interrupted() {
         Err("wait cancelled".into())
-    } else if state.has_pending_user_messages() {
+    } else if state.has_wait_interrupting_user_input() {
         // Another wait in this same tool batch may already have received input.
         user_input_response(runtime, caller, &request)
     } else {
@@ -303,7 +303,7 @@ async fn wait_with(
                 Some(message) = state.channels.inbox_rx.recv() => {
                     // Inject after ToolResults, never between ToolUse and ToolResult.
                     state.queue_user_message(message);
-                    if state.has_pending_user_messages() {
+                    if state.has_wait_interrupting_user_input() {
                         break user_input_response(runtime, caller, &request);
                     }
                 }
@@ -317,7 +317,7 @@ async fn wait_with(
         while let Ok(message) = state.channels.inbox_rx.try_recv() {
             state.queue_user_message(message);
         }
-        if state.has_pending_user_messages() {
+        if state.has_wait_interrupting_user_input() {
             result["user_input_ready"] = Value::Bool(true);
             result["status"] = json!("ready");
         }

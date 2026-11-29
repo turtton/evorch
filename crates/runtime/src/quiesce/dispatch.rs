@@ -1,7 +1,8 @@
 //! Explicit dispatch work tracking. Run lifetimes (including parked loops) are NOT tails.
-use crate::{AgentRuntime, RuntimeError};
+use crate::{AgentRuntime, RunId, RuntimeError};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -479,6 +480,29 @@ impl AgentRuntime {
         &self,
         fence: &DispatchDrainFence,
     ) -> Result<(), RuntimeError> {
+        self.drain_dispatch_tails_inner(fence, &BTreeSet::new())
+            .await
+    }
+
+    /// Drain independent work without retrying or joining passive endpoints
+    /// whose retirement failed. This can never seal a clean shutdown.
+    pub async fn drain_shutdown_dispatch_tails(
+        &self,
+        fence: &DispatchDrainFence,
+        failed_retirements: &BTreeSet<RunId>,
+    ) -> Result<(), RuntimeError> {
+        if fence.is_restart() {
+            return Err(error("expected a shutdown dispatch fence"));
+        }
+        self.drain_dispatch_tails_inner(fence, failed_retirements)
+            .await
+    }
+
+    async fn drain_dispatch_tails_inner(
+        &self,
+        fence: &DispatchDrainFence,
+        failed_retirements: &BTreeSet<RunId>,
+    ) -> Result<(), RuntimeError> {
         if !Arc::ptr_eq(&fence.tails, &self.shared.dispatch_tails) {
             return Err(error("foreign dispatch fence"));
         }
@@ -492,7 +516,7 @@ impl AgentRuntime {
         }
         loop {
             self.validate_dispatch_fence(fence)?;
-            if self.dispatch_drained() {
+            if failed_retirements.is_empty() && self.dispatch_drained() {
                 return tails.result();
             }
             if matches!(fence.kind, FenceKind::Shutdown) {
@@ -517,8 +541,11 @@ impl AgentRuntime {
                 );
                 live.sort();
                 live.dedup();
+                live.retain(|run| {
+                    !failed_retirements.contains(run) || !self.is_retained_waiting(*run)
+                });
                 for run in &live {
-                    if let Err(error) = self.stop(*run, crate::StopScope::Subtree)
+                    if let Err(error) = self.stop_for_shutdown(*run, crate::StopScope::Subtree)
                         && !self.dispatch_run_settled(*run, &error)
                     {
                         return Err(error);
@@ -535,6 +562,9 @@ impl AgentRuntime {
             }
             tails.idle().await;
             self.validate_dispatch_fence(fence)?;
+            if !failed_retirements.is_empty() {
+                return Err(error("shutdown left a retained endpoint for recovery"));
+            }
             if self.try_seal_dispatch(fence)? {
                 break;
             }

@@ -29,6 +29,7 @@ pub struct RestartRecipeMember {
     pub role: String,
     pub conversation: bool,
     pub active: bool,
+    pub waiting: bool,
     pub lane: bool,
     pub team: bool,
     pub goal: bool,
@@ -59,6 +60,23 @@ impl From<&RestartRecipeMember> for RestartRecipeDiagnosticMember {
             lane: member.lane,
         }
     }
+}
+
+pub(super) fn archive_waiting_intent(intent: &ResumeIntent) -> bool {
+    intent.active
+        && intent.stop_reason.is_none()
+        && intent.tool_intent.is_empty()
+        && intent.initial_input.is_none()
+        && intent.inputs.is_empty()
+        && !intent.resume_requested
+        && matches!(
+            intent.wait,
+            ResumeWait::Activity {
+                activity: event_bus::RunActivity::Idle
+                    | event_bus::RunActivity::Children
+                    | event_bus::RunActivity::User,
+            }
+        )
 }
 
 /// Memory-only recipe-collection observation; never admission or capture authority.
@@ -183,8 +201,28 @@ impl AgentRuntime {
             let recipe = recipes
                 .get(&root)
                 .ok_or_else(|| refused("missing root recipe"))?;
-            if recipe.policy != ResumePolicy::CoreOwned {
+            if !recipe.policy.core_owned() {
                 return Err(refused("recovery policy"));
+            }
+            if let ResumePolicy::CoreOwnedArchivedWaiting { thread } = &recipe.policy {
+                if intent.run_id != root
+                    || !archive_waiting_intent(intent)
+                    || !self
+                        .inspect_agent(root)
+                        .is_ok_and(|a| a.phase == AgentRunPhase::Waiting)
+                {
+                    return Err(refused("archived member is not a safe Waiting root"));
+                }
+                if store
+                    .with_database(|db| {
+                        db.archived_waiting_thread(&thread.thread_id, &thread.root_run_id)
+                    })
+                    .map_err(|_| refused("archive ledger unavailable"))?
+                    .as_ref()
+                    != Some(thread)
+                {
+                    return Err(refused("archive ledger changed"));
+                }
             }
             let snapshot = store
                 .with_database(|db| db.run_context(&intent.run_id.to_string()))
@@ -367,10 +405,15 @@ impl AgentRuntime {
                     root,
                     parent: entry.parent,
                     incarnation: intent.incarnation.clone(),
-                    thread: None,
+                    thread: runs
+                        .get(&root)
+                        .and_then(|root| root.archived_waiting.as_ref())
+                        .map(|archive| archive.thread.thread_id.clone()),
                     role: intent.role.clone(),
                     conversation: config.conversation,
                     active: intent.active,
+                    waiting: *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                        && archive_waiting_intent(intent),
                     lane: config.lane_scope.is_some(),
                     team: config.team.is_some()
                         || config.team_task.is_some()
@@ -396,7 +439,9 @@ impl AgentRuntime {
             }
         }
         for member in &mut members {
-            member.thread = self.goal_thread(member.root);
+            if member.thread.is_none() {
+                member.thread = self.goal_thread(member.root);
+            }
             member.goal = self.goal_for_root(member.root).is_some()
                 || self.goal_for_root(member.run).is_some();
         }

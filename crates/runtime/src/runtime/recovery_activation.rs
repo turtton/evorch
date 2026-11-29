@@ -8,6 +8,7 @@ use storage::recovery::RecoveryClaimRequest;
 
 mod activate;
 mod adopt;
+mod archive;
 mod cleanup;
 pub use activate::CurrentRecoveryAuthority;
 pub use cleanup::{RecoveryClaimHandle, RecoveryCleanupHandle, RecoveryCleanupState};
@@ -21,6 +22,8 @@ pub enum RecoveryActivationBoundary {
     Prepared,
     BeforeFullAck,
     AfterFullAck,
+    /// Retained continuation's durable ACK before the caller can register it.
+    RetainedContinuationAck,
 }
 #[cfg(feature = "recovery-test-support")]
 pub(crate) type RecoveryActivationProbe =
@@ -37,7 +40,7 @@ impl AgentRuntime {
             .set(Arc::new(probe))
             .map_err(|_| error("recovery probe already set"))
     }
-    fn recovery_activation_probe(
+    pub(super) fn recovery_activation_probe(
         &self,
         boundary: RecoveryActivationBoundary,
     ) -> Result<(), RuntimeError> {

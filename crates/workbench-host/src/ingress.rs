@@ -18,6 +18,9 @@ mod attachment_race;
 #[cfg(test)]
 mod begins_conversation;
 pub(crate) mod namespaces;
+mod retained;
+pub use retained::DeferredCommand;
+use retained::{DeferredWork, persist_submission};
 mod restart;
 
 use workbench_protocol::commands::{
@@ -520,6 +523,15 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        self.handle_command_preparing_archive(command, provenance, None)
+    }
+
+    fn handle_command_preparing_archive(
+        &mut self,
+        command: Command,
+        provenance: Provenance,
+        deferred: Option<&mut Option<DeferredCommand>>,
+    ) -> Result<CommandReply, WorkbenchError> {
         let _retention_admission = self.service.runtime().retention_workspace_admission();
         if matches!(&command, Command::Lifecycle(_)) {
             return Err(crate::queries::error(
@@ -530,7 +542,33 @@ impl CommandHost {
         provenance.validate()?;
         command.validate()?;
         let permit = self.restart_command_permit(&command)?;
-        self.dispatch_command(command, &provenance, permit.clone())
+        if let Some(chat) = self.prepare_retained_command(&command)? {
+            let slot = deferred.ok_or_else(restart::busy)?;
+            *slot = Some(DeferredCommand::new(
+                permit,
+                _retention_admission,
+                DeferredWork::Chat(Box::new(chat)),
+            ));
+            return Ok(CommandReply::accepted());
+        }
+        let Some(slot) = deferred else {
+            return self.dispatch_command(command, &provenance, permit, None);
+        };
+        let mut archive_waiting = None;
+        let result = self.dispatch_command(
+            command,
+            &provenance,
+            permit.clone(),
+            Some(&mut archive_waiting),
+        );
+        if let Some(publication) = archive_waiting {
+            *slot = Some(DeferredCommand::new(
+                permit,
+                _retention_admission,
+                DeferredWork::Archive(publication),
+            ));
+        }
+        result
     }
 
     /// Run a command through host admission, the submission ledger and the command
@@ -562,12 +600,35 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
-        if matches!(&command, Command::Lifecycle(_)) {
-            return Err(crate::queries::error(
-                workbench_protocol::errors::ErrorCode::PermissionDenied,
-                "management command requires verified async ingress",
-            ));
-        }
+        self.handle_request_inner(session, request, command, provenance, None)
+    }
+
+    /// Finish the returned command outside CommandHost, then keep its admission
+    /// until the reply is constructed.
+    pub fn handle_request_preparing_archive(
+        &mut self,
+        session: &SessionId,
+        request: &RequestId,
+        command: Command,
+        provenance: Provenance,
+    ) -> (
+        Result<CommandReply, WorkbenchError>,
+        Option<DeferredCommand>,
+    ) {
+        let mut deferred = None;
+        let reply =
+            self.handle_request_inner(session, request, command, provenance, Some(&mut deferred));
+        (reply, deferred)
+    }
+
+    fn handle_request_inner(
+        &mut self,
+        session: &SessionId,
+        request: &RequestId,
+        command: Command,
+        provenance: Provenance,
+        mut deferred: Option<&mut Option<DeferredCommand>>,
+    ) -> Result<CommandReply, WorkbenchError> {
         let subject = match &command {
             Command::Questions(QuestionsCommand::AnswerUserQuestion(q)) => self
                 .service
@@ -590,8 +651,12 @@ impl CommandHost {
             _ => None,
         };
         let result = self
-            .handle_command(command, provenance.clone())
+            .handle_command_preparing_archive(command, provenance.clone(), deferred.as_deref_mut())
             .map_err(|error| error.for_request(request.clone()));
+        if let Some(job) = deferred.and_then(Option::as_mut) {
+            job.request = Some((session.clone(), request.clone(), provenance));
+            return result;
+        }
         let recorded = self
             .receipts
             .record_request(session, request, &provenance, &result);
@@ -1046,29 +1111,8 @@ impl CommandHost {
     /// not undo the acceptance; it only means a resend after a restart is refused
     /// as unverifiable instead of being answered with the original run.
     fn remember_submission(&mut self, chat: &ChatInput, run_id: &str, provenance: &Provenance) {
-        let fingerprint = chat_fingerprint(chat);
-        let stored = self.service.runtime().record_host_chat_submission(
-            &storage::HostChatSubmission {
-                submission_id: chat.submission_id.clone(),
-                fingerprint: fingerprint.clone(),
-                run_id: run_id.to_owned(),
-                provenance_json: serde_json::to_string(provenance).unwrap_or_default(),
-                accepted_at_ns: storage::system_time_to_ns(std::time::SystemTime::now())
-                    .unwrap_or_default(),
-            },
-            crate::queries::input_draft::edit_data(chat).as_ref(),
-        );
-        if let Err(error) = stored {
-            tracing::warn!(%error, submission = %chat.submission_id, "could not persist chat submission");
-        }
-        self.receipts.record_submission(
-            &chat.submission_id,
-            SubmissionRecord {
-                fingerprint,
-                run_id: Some(run_id.to_owned()),
-                sent_by: provenance.clone(),
-            },
-        );
+        let record = persist_submission(self.service.runtime(), chat, run_id, provenance);
+        self.receipts.record_submission(&chat.submission_id, record);
     }
 
     /// What this host knows about a submission id, from storage and memory.
@@ -1080,7 +1124,14 @@ impl CommandHost {
     /// run, so it counts as deleted. The runtime's input receipt alone records only
     /// the words, which cannot prove two messages are the same.
     fn submission_status(&self, id: &str) -> Result<Seen, storage::StorageError> {
-        let runtime = self.service.runtime();
+        Self::read_submission_status(self.service.runtime(), id, self.receipts.submission(id))
+    }
+
+    fn read_submission_status(
+        runtime: &runtime::AgentRuntime,
+        id: &str,
+        cached: Option<&SubmissionRecord>,
+    ) -> Result<Seen, storage::StorageError> {
         let ids = [id.to_owned()];
         match runtime.host_chat_submissions(&ids)?.into_iter().next() {
             Some(storage::HostChatSubmissionState::Deleted(_)) => return Ok(Seen::Deleted),
@@ -1094,7 +1145,7 @@ impl CommandHost {
             None => {}
         }
         let has_receipt = !runtime.host_input_receipts(&ids)?.is_empty();
-        Ok(match self.receipts.submission(id) {
+        Ok(match cached {
             Some(record) if !runtime.has_run_store() || has_receipt => Seen::Known {
                 fingerprint: record.fingerprint.clone(),
                 run_id: record.run_id.clone(),
@@ -1187,53 +1238,12 @@ impl CommandHost {
                 )
             })?
         {
-            let mut raw = ChatInput {
-                submission_id: send.submission_id.to_string(),
-                project_root: Some(self.project_root(&send.project)?),
-                composer_role: composer_role(send.composer_role),
-                attachments: send
-                    .attachments
-                    .iter()
-                    .map(|id| {
-                        crate::attachments::ChatAttachment::Uploaded(
-                            workbench_protocol::commands::AttachmentRef {
-                                id: id.clone(),
-                                filename: String::new(),
-                                media_type: String::new(),
-                                byte_length: 0,
-                                sha256: String::new(),
-                            },
-                        )
-                    })
-                    .collect(),
-                thread_id: send.thread.to_string(),
-                text: send.text.clone(),
-                skills: send.skills.clone(),
-                model_preference: send.model_preference.as_ref().map(model_preference).map_or(
-                    runtime::ModelPreferenceUpdate::RoleDefault,
-                    runtime::ModelPreferenceUpdate::explicit,
-                ),
-                fork_seed: send.fork_seed.as_ref().map(|seed| runtime::ChatForkSeed {
-                    source_run_id: seed.source_run_id.to_string(),
-                    context_len: seed.context_len.get(),
-                }),
-            };
-            let raw_fingerprint = chat_fingerprint(&raw);
-            raw.attachments.clear();
-            if fingerprint.rsplit_once(':').map(|(wire, _)| wire)
-                == raw_fingerprint.rsplit_once(':').map(|(wire, _)| wire)
-            {
-                return Ok(CommandReply {
-                    disposition: CommandDisposition::AlreadyApplied,
-                    submission_id: Some(send.submission_id.clone()),
-                    run_id: run_id.and_then(|id| workbench_protocol::ids::RunId::new(id).ok()),
-                    ..CommandReply::accepted()
-                });
-            }
-            return Err(reject_error(
-                RejectKind::Conflict,
-                "submission was already used for a different message",
-            ));
+            return duplicate_wire_reply(
+                send,
+                &self.project_root(&send.project)?,
+                fingerprint,
+                run_id,
+            );
         }
         let reserved_fork = self.validate_wire_fork(send)?;
         // Invalid attachments must not leave a new thread reserved.
@@ -1302,23 +1312,11 @@ impl CommandHost {
                 .map(crate::attachments::ChatAttachment::Uploaded)
                 .collect()
         };
-        Ok(ChatInput {
-            submission_id: send.submission_id.as_str().to_owned(),
-            project_root: Some(self.project_root(&send.project)?),
-            composer_role: composer_role(send.composer_role),
+        Ok(wire_chat_input(
+            send,
+            self.project_root(&send.project)?,
             attachments,
-            thread_id: send.thread.as_str().to_owned(),
-            text: send.text.clone(),
-            skills: send.skills.clone(),
-            model_preference: send.model_preference.as_ref().map(model_preference).map_or(
-                runtime::ModelPreferenceUpdate::RoleDefault,
-                runtime::ModelPreferenceUpdate::explicit,
-            ),
-            fork_seed: send.fork_seed.as_ref().map(|seed| runtime::ChatForkSeed {
-                source_run_id: seed.source_run_id.as_str().to_owned(),
-                context_len: seed.context_len.get(),
-            }),
-        })
+        ))
     }
 
     fn goal_input(&self, goal: &SubmitGoal) -> Result<GoalInput, WorkbenchError> {
@@ -1427,6 +1425,69 @@ pub fn reject_error(kind: RejectKind, reason: &str) -> WorkbenchError {
 
 /// The reply for what a command produced: the first refusal is the error; a
 /// notice that reports nothing took effect is a conflict; otherwise accepted.
+fn wire_chat_input(
+    send: &SendChat,
+    root: std::path::PathBuf,
+    attachments: Vec<crate::attachments::ChatAttachment>,
+) -> ChatInput {
+    ChatInput {
+        submission_id: send.submission_id.to_string(),
+        project_root: Some(root),
+        composer_role: composer_role(send.composer_role),
+        attachments,
+        thread_id: send.thread.to_string(),
+        text: send.text.clone(),
+        skills: send.skills.clone(),
+        model_preference: send.model_preference.as_ref().map(model_preference).map_or(
+            runtime::ModelPreferenceUpdate::RoleDefault,
+            runtime::ModelPreferenceUpdate::explicit,
+        ),
+        fork_seed: send.fork_seed.as_ref().map(|seed| runtime::ChatForkSeed {
+            source_run_id: seed.source_run_id.to_string(),
+            context_len: seed.context_len.get(),
+        }),
+    }
+}
+
+fn duplicate_wire_reply(
+    send: &SendChat,
+    root: &std::path::Path,
+    fingerprint: String,
+    run_id: Option<String>,
+) -> Result<CommandReply, WorkbenchError> {
+    let attachments = send
+        .attachments
+        .iter()
+        .map(|id| {
+            crate::attachments::ChatAttachment::Uploaded(
+                workbench_protocol::commands::AttachmentRef {
+                    id: id.clone(),
+                    filename: String::new(),
+                    media_type: String::new(),
+                    byte_length: 0,
+                    sha256: String::new(),
+                },
+            )
+        })
+        .collect();
+    let raw = chat_fingerprint(&wire_chat_input(send, root.to_owned(), attachments));
+    if fingerprint.rsplit_once(':').map(|(wire, _)| wire)
+        == raw.rsplit_once(':').map(|(wire, _)| wire)
+    {
+        Ok(CommandReply {
+            disposition: CommandDisposition::AlreadyApplied,
+            submission_id: Some(send.submission_id.clone()),
+            run_id: run_id.and_then(|id| workbench_protocol::ids::RunId::new(id).ok()),
+            ..CommandReply::accepted()
+        })
+    } else {
+        Err(reject_error(
+            RejectKind::Conflict,
+            "submission was already used for a different message",
+        ))
+    }
+}
+
 fn reply_from_events(
     events: Vec<HostEvent>,
     submission_id: Option<SubmissionId>,

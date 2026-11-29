@@ -122,6 +122,21 @@ impl LiveGraphCollector {
     pub fn epoch(&self) -> Option<InstanceEpoch> {
         self.state.lock().ok().and_then(|state| state.epoch)
     }
+    /// A logical adoption fixture installs its inherited transaction after
+    /// bootstrap constructed the collector. Rescan before serving requests,
+    /// using the same predicates as the product; never inject inventory facts.
+    #[cfg(feature = "test-support")]
+    pub fn rebuild_after_logical_adoption_for_fixture(&self) -> Result<(), RuntimeError> {
+        {
+            let mut state = self.state.lock().map_err(|_| RuntimeError::RestartBusy)?;
+            if !state.pending.is_empty() || state.restart.is_some() {
+                return Err(RuntimeError::RestartBusy);
+            }
+            state.ready = false;
+            state.failed = false;
+        }
+        self.rebuild()
+    }
     /// One read snapshot: the live facts of graphs this core adopted, and the
     /// legacy graphs to show. Only the sealed adopted inventory can acquire
     /// live tickets; cold and legacy database rows never extend it through a

@@ -233,13 +233,14 @@ fn wakeup(n: usize) -> Event {
 
 #[tokio::test]
 async fn refresh_wakeups_coalesce_a_ready_burst_but_leave_a_bounded_suffix() {
+    let (p, _) = make(&tokio::runtime::Handle::current(), 8, Default::default());
     let bus = EventBus::new(MAX_REFRESH_WAKEUPS * 2);
     let mut events = bus.subscribe();
     for n in 0..=MAX_REFRESH_WAKEUPS {
         bus.emit(wakeup(n));
     }
     let first = events.recv().await;
-    let batch = RefreshWakeups::drain(&mut events, first).await;
+    let batch = RefreshWakeups::drain(&p, &mut events, first).await;
     assert_eq!(
         batch,
         RefreshWakeups {
@@ -250,7 +251,10 @@ async fn refresh_wakeups_coalesce_a_ready_burst_but_leave_a_bounded_suffix() {
     // Do not consume the next batch's first event, or wait to fill a partial batch.
     let last = events.recv().await.unwrap();
     assert_eq!(last.kind, wakeup(MAX_REFRESH_WAKEUPS).kind);
-    assert_eq!(RefreshWakeups::drain(&mut events, Ok(last)).await, batch);
+    assert_eq!(
+        RefreshWakeups::drain(&p, &mut events, Ok(last)).await,
+        batch
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -380,6 +384,7 @@ async fn shutdown_with_a_trailing_dirty_does_not_wait_for_the_refresh_timer() {
 #[tokio::test]
 async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch() {
     use event_bus::MessageEvent;
+    let (p, _) = make(&tokio::runtime::Handle::current(), 8, Default::default());
     let bus = EventBus::new(8);
     let mut events = bus.subscribe();
     let fragments = [
@@ -404,7 +409,7 @@ async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch()
     }
     let first = events.recv().await;
     assert_eq!(
-        RefreshWakeups::drain(&mut events, first).await,
+        RefreshWakeups::drain(&p, &mut events, first).await,
         RefreshWakeups::default()
     );
     for fragment in fragments {
@@ -413,7 +418,7 @@ async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch()
     bus.emit(wakeup(0));
     let first = events.recv().await;
     assert_eq!(
-        RefreshWakeups::drain(&mut events, first).await,
+        RefreshWakeups::drain(&p, &mut events, first).await,
         RefreshWakeups {
             dirty: true,
             ..Default::default()
@@ -426,7 +431,7 @@ async fn fragments_do_not_hide_a_state_change_or_lag_in_the_same_refresh_batch()
         bus.emit(wakeup(n));
     }
     assert_eq!(
-        RefreshWakeups::drain(&mut events, first).await,
+        RefreshWakeups::drain(&p, &mut events, first).await,
         RefreshWakeups {
             dirty: true,
             lagged: true,
@@ -1158,6 +1163,19 @@ fn activity_fixture() -> (
     Arc<std::sync::atomic::AtomicU64>,
     Arc<EventBus>,
 ) {
+    activity_fixture_with_limits(Default::default())
+}
+
+fn activity_fixture_with_limits(
+    limits: SubscriptionLimits,
+) -> (
+    tokio::runtime::Runtime,
+    tempfile::TempDir,
+    storage::Storage,
+    Arc<Projection>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<EventBus>,
+) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1196,7 +1214,7 @@ fn activity_fixture() -> (
     let p = Projection::with_activity_clock(
         runtime,
         rt.handle(),
-        Default::default(),
+        limits,
         None,
         Arc::new(move || std::time::Duration::from_millis(clock.load(Ordering::Relaxed))),
     );
@@ -1857,4 +1875,372 @@ async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event()
         0,
         "output never reloads storage models"
     );
+}
+
+fn model_boundary(run: &str) -> LifecycleEvent {
+    LifecycleEvent::RunProgress {
+        run_id: run.into(),
+        activity: event_bus::RunActivity::Model,
+        compaction_operation_id: None,
+        context: None,
+    }
+}
+
+fn body_delta(run: &str, text: &str) -> event_bus::MessageEvent {
+    event_bus::MessageEvent::MessageDelta {
+        run_id: Some(run.into()),
+        delta: text.into(),
+    }
+}
+
+fn composing_replay(p: &Projection) -> Vec<(String, Option<String>)> {
+    p.state
+        .lock()
+        .unwrap()
+        .replay
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            UiEvent::Conversation(ConversationEvent::ComposingChanged { run, text, .. }) => {
+                Some((run.to_string(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn composing_shows_the_unmodified_recent_text_in_live_delivery_and_replay() {
+    // The owner's own client sees the draft as the model wrote it; the text is
+    // only ever held in memory, so display needs no masking.
+    let credential_shaped = format!("sk-{}", "a".repeat(32));
+    let long = "é".repeat(workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES);
+    let (rt, _dir, _store, p, _clock, _bus) = activity_fixture();
+    let mut live = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let cursor = live.started.high_water;
+    let mut now = tokio::time::Instant::now();
+    p.observe_composing(&Event::new(model_boundary("run")));
+    let mut append = |text: &str| {
+        p.observe_composing(&Event::new(body_delta("run", text)));
+        p.flush_composing(now);
+        now += shell_jobs::OUTPUT_INTERVAL;
+    };
+    append("key is ");
+    append(&credential_shaped);
+    append(&long);
+    append(" end");
+
+    let mut replay = p.subscribe_with_snapshot(&all(Some(cursor))).unwrap();
+    assert!(replay.started.initial_page.is_none());
+    rt.block_on(async {
+        for stream in [&mut live, &mut replay] {
+            let received = std::future::poll_fn(|cx| {
+                let mut previews = Vec::new();
+                while let std::task::Poll::Ready(Some(envelope)) =
+                    std::pin::pin!(stream.recv()).as_mut().poll(cx)
+                {
+                    if let UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                        text: Some(text),
+                        ..
+                    }) = envelope.event
+                    {
+                        previews.push(text);
+                    }
+                }
+                std::task::Poll::Ready(previews)
+            })
+            .await;
+            assert_eq!(received.len(), 4);
+            assert_eq!(received[0], "key is ");
+            assert_eq!(received[1], format!("key is {credential_shaped}"));
+            let last = received.last().unwrap();
+            assert!(last.len() <= workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES);
+            assert!(last.starts_with('é') && last.ends_with("é end"));
+        }
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_immediately() {
+    use tokio::time::{Instant, advance};
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 128, Default::default());
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let mut drained = p.model_event_batches.subscribe();
+    let refreshes = p.model_refreshes.subscribe();
+    for (run, thread) in [("run", "thread"), ("other-run", "other-thread")] {
+        p.state.lock().unwrap().models.runs.insert(
+            run.into(),
+            RunSummary {
+                id: RunId::new(run).unwrap(),
+                thread: ThreadId::new(thread).unwrap(),
+                parent_run: None,
+                role: RunRole::Worker,
+                phase: RunPhase::Running,
+                revision: Revision(1),
+            },
+        );
+        p.observe_composing(&Event::new(model_boundary(run)));
+    }
+    let receive = |event: EventEnvelope| match event.event {
+        UiEvent::Conversation(ConversationEvent::ComposingChanged { run, text, .. }) => {
+            (run.to_string(), text)
+        }
+        other => panic!("expected preview, got {other:?}"),
+    };
+    bus.emit(Event::new(body_delta("run", "one")));
+    bus.emit(Event::new(body_delta("run", " two")));
+    let initial = receive(sub.recv().await.unwrap());
+    assert_eq!(initial, ("run".into(), Some("one two".into())));
+    let first = Instant::now();
+    for (update, accumulated) in [
+        (" three", "one two three"),
+        (" four", "one two three four"),
+        (" five", "one two three four five"),
+        (" six", "one two three four five six"),
+    ] {
+        drained.borrow_and_update();
+        bus.emit(Event::new(body_delta("run", update)));
+        drained.changed().await.unwrap();
+        assert_eq!(
+            composing_replay(&p).last().unwrap().1.as_deref(),
+            accumulated.rsplit_once(update).map(|(earlier, _)| earlier)
+        );
+        assert_eq!(
+            receive(sub.recv().await.unwrap()),
+            ("run".into(), Some(accumulated.into()))
+        );
+    }
+    assert_eq!(Instant::now() - first, shell_jobs::OUTPUT_INTERVAL * 4);
+    assert_eq!(*refreshes.borrow(), 0);
+
+    advance(shell_jobs::OUTPUT_INTERVAL).await;
+    bus.emit(Event::new(body_delta("other-run", "parallel preview")));
+    assert_eq!(
+        receive(sub.recv().await.unwrap()),
+        ("other-run".into(), Some("parallel preview".into()))
+    );
+    assert_eq!(
+        composing_replay(&p).len(),
+        6,
+        "unchanged ticks do not send the first run"
+    );
+    let before_close = Instant::now();
+    bus.emit(Event::new(event_bus::MessageEvent::MessageCompleted {
+        run_id: "run".into(),
+        text: String::new(),
+    }));
+    assert_eq!(receive(sub.recv().await.unwrap()), ("run".into(), None));
+    assert_eq!(Instant::now(), before_close);
+}
+
+#[test]
+fn composing_is_scoped_and_slow_subscribers_use_the_existing_terminal_notice() {
+    let (rt, _dir, _store, p, _clock, _bus) = activity_fixture_with_limits(SubscriptionLimits {
+        queue_events: 1,
+        ..Default::default()
+    });
+    let subscribe = |scope| {
+        p.subscribe_with_snapshot(&Subscribe { scope, after: None })
+            .unwrap()
+    };
+    let mut slow = subscribe(SubscriptionScope::All);
+    let mut left = subscribe(SubscriptionScope::Thread {
+        thread: ThreadId::new("thread").unwrap(),
+    });
+    let mut right = subscribe(SubscriptionScope::Thread {
+        thread: ThreadId::new("other-thread").unwrap(),
+    });
+    let mut management = subscribe(SubscriptionScope::Management);
+    let mut project = subscribe(SubscriptionScope::Project {
+        project: ProjectId::new("project").unwrap(),
+    });
+    for (run, text) in [("run", "left preview"), ("other-run", "right preview")] {
+        p.observe_composing(&Event::new(model_boundary(run)));
+        p.observe_composing(&Event::new(body_delta(run, text)));
+    }
+    let now = tokio::time::Instant::now();
+    p.flush_composing(now);
+    rt.block_on(async {
+        for (sub, expected) in [(&mut left, "left preview"), (&mut right, "right preview")] {
+            assert!(matches!(
+                sub.recv().await.unwrap().event,
+                UiEvent::Conversation(ConversationEvent::ComposingChanged { text: Some(text), .. }) if text == expected
+            ));
+            assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::pin::pin!(sub.recv()).as_mut().poll(cx).is_pending()
+            )).await);
+        }
+        for overflowing in [&mut slow, &mut project] {
+            assert_eq!(overflowing.recv().await.unwrap().event, UiEvent::Projection(ProjectionEvent::ResyncRequired {
+                reason: ResyncReason::SlowSubscriber,
+            }));
+            assert!(overflowing.recv().await.is_none());
+        }
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(
+            std::pin::pin!(management.recv()).as_mut().poll(cx).is_pending()
+        )).await);
+    });
+    let state = p.state.lock().unwrap();
+    for event in state.replay.iter().filter(|entry| {
+        matches!(
+            entry.event,
+            UiEvent::Conversation(ConversationEvent::ComposingChanged { .. })
+        )
+    }) {
+        assert!(!matches_scope(
+            &state.models,
+            &SubscriptionScope::Project {
+                project: ProjectId::new("unrelated-project").unwrap()
+            },
+            &event.event
+        ));
+    }
+}
+
+#[test]
+fn composing_admission_waits_for_run_resolution_and_bus_loss_requires_a_new_boundary() {
+    let (rt, _dir, _store, p, _clock, _bus) = activity_fixture();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let now = tokio::time::Instant::now();
+
+    // The first model collection may still be in flight when the bus starts.
+    let (key, summary) = p
+        .state
+        .lock()
+        .unwrap()
+        .models
+        .runs
+        .remove_entry("run")
+        .unwrap();
+    p.observe_composing(&Event::new(model_boundary("run")));
+    p.observe_composing(&Event::new(body_delta("run", "waiting for routing")));
+    p.flush_composing(now);
+    assert!(composing_replay(&p).is_empty());
+    p.state.lock().unwrap().models.runs.insert(key, summary);
+    p.flush_composing(now);
+    assert_eq!(
+        composing_replay(&p),
+        [("run".into(), Some("waiting for routing".into()))]
+    );
+
+    let bus = EventBus::new(1);
+    let mut events = bus.subscribe();
+    bus.emit(Event::new(model_boundary("run")));
+    bus.emit(Event::new(model_boundary("run"))); // survive Lagged, but from before invalidation
+    rt.block_on(async {
+        let first = events.recv().await;
+        assert!(RefreshWakeups::drain(&p, &mut events, first).await.lagged);
+        assert_eq!(
+            sub.recv().await.unwrap().event,
+            UiEvent::Projection(ProjectionEvent::ResyncRequired {
+                reason: ResyncReason::EpochChanged,
+            })
+        );
+        assert!(sub.recv().await.is_none());
+    });
+    p.observe_composing(&Event::new(body_delta("run", "unattributed after lag")));
+    p.flush_composing(now);
+    assert!(composing_replay(&p).is_empty());
+    p.observe_composing(&Event::new(model_boundary("run")));
+    p.observe_composing(&Event::new(body_delta("run", "next call")));
+    p.flush_composing(now);
+    assert_eq!(
+        composing_replay(&p),
+        [("run".into(), Some("next call".into()))]
+    );
+}
+
+#[test]
+fn assistant_commit_cuts_off_older_bus_deltas_without_closing_the_current_model_call() {
+    use event_bus::MessageEvent;
+    use tokio::time::Instant;
+    use workbench_protocol::queries::ReadCommittedHistory;
+    for position in ["before drain", "after next boundary", "mid-next call"] {
+        let (rt, _dir, store, p, _clock, _bus) = activity_fixture();
+        let bus = EventBus::new(8);
+        let mut events = bus.subscribe();
+        let now = Instant::now();
+        let tick = shell_jobs::OUTPUT_INTERVAL;
+        let boundary = activity_at(model_boundary("run"), 1900);
+        if position == "before drain" {
+            bus.emit(boundary); // old begin and text held in the bus while the scanner commits
+            bus.emit(activity_at(body_delta("run", "old reply"), 1950));
+        } else {
+            p.observe_composing(&boundary);
+        }
+        if position == "mid-next call" {
+            p.observe_composing(&activity_at(body_delta("run", "next prefix"), 1950));
+            p.flush_composing(now);
+        }
+
+        let query = Query::Conversation(ConversationQuery::ReadCommittedHistory(
+            ReadCommittedHistory {
+                thread: ThreadId::new("thread").unwrap(),
+                run: Some(RunId::new("run").unwrap()),
+                page: Default::default(),
+                direction: Default::default(),
+            },
+        ));
+        let history = || match p.query(&query).unwrap() {
+            QueryReply::Conversation(ConversationReply::CommittedHistory(page)) => page.items,
+            other => panic!("expected history, got {other:?}"),
+        };
+        assert!(history().is_empty(), "bus-only text is not history");
+        store
+            .handle()
+            .append_event(
+                None,
+                &Event::new(MessageEvent::MessageCompleted {
+                    run_id: "run".into(),
+                    text: "canonical answer".into(),
+                }),
+            )
+            .unwrap();
+        p.advance_bodies().unwrap();
+        if position == "before drain" {
+            rt.block_on(async {
+                let first = events.recv().await;
+                RefreshWakeups::drain(&p, &mut events, first).await;
+            });
+        }
+        p.flush_composing(now + tick);
+        let before_new_delta = usize::from(position == "mid-next call");
+        assert_eq!(composing_replay(&p).len(), before_new_delta, "{position}");
+        if position == "before drain" {
+            // The scanner's cutoff doesn't invalidate Model boundaries; it
+            // only suppresses publication for text at or before the cutoff.
+            p.observe_composing(&activity_at(model_boundary("run"), 1990));
+        }
+        p.observe_composing(&activity_at(body_delta("run", "more text"), 2100));
+        p.flush_composing(now + tick * 2);
+        let updates = composing_replay(&p);
+        assert_eq!(updates.len(), before_new_delta + 1, "{position}");
+        assert_eq!(
+            updates.last().unwrap().1.as_deref(),
+            Some(if position == "mid-next call" {
+                "next prefixmore text"
+            } else {
+                "more text"
+            }),
+            "{position}"
+        );
+        p.advance_bodies().unwrap(); // the scanner never publishes a second copy
+        let commits: Vec<_> = p
+            .state
+            .lock()
+            .unwrap()
+            .replay
+            .iter()
+            .filter_map(|entry| {
+                if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) =
+                    &entry.event
+                {
+                    Some(message.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(history(), commits);
+    }
 }

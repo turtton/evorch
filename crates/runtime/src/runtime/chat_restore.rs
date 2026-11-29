@@ -34,6 +34,11 @@ enum ChatContinuation {
     Resume,
     /// A resume the runtime requested for held messages, not by the user.
     Wake,
+    Retained {
+        incarnation: String,
+        archive_revision: u64,
+        input: Option<(String, crate::ModelPreferenceUpdate)>,
+    },
 }
 
 /// A new chat run whose prompt is accepted, waiting to be started.
@@ -51,6 +56,7 @@ impl ChatContinuation {
     fn prompt(&self) -> Option<&str> {
         match self {
             Self::Followup(prompt, _) => Some(prompt),
+            Self::Retained { input, .. } => input.as_ref().map(|(text, _)| text.as_str()),
             Self::Resume | Self::Wake => None,
         }
     }
@@ -118,6 +124,7 @@ impl AgentRuntime {
         self.reset_auto_wakes(run_id);
         authority.initial_thread_goal = None;
         self.continue_chat_fenced(run_id, ChatContinuation::Resume, authority, after_stop)
+            .map(|outcome| outcome.expect("ordinary Continue always has a run"))
     }
 
     // Called with StopGate retained from validation through admission and commit.
@@ -147,6 +154,56 @@ impl AgentRuntime {
         let _retention_admission = self.retention_run_admission(run_id);
         let _dispatch = self.dispatch_registration_guard()?;
         self.resume(run_id, ChatContinuation::Wake, authority)
+    }
+
+    /// The host holds the sidebar lease for this revision until delivery is
+    /// resolved. Never fall back to history if the observed endpoint retired.
+    /// Prepare external input only after acquiring the gate and checking the
+    /// original endpoint. Stop winning the gate must not claim attachments or
+    /// change the saved model preference of an otherwise refused submission.
+    pub fn deliver_retained_archived_waiting_prepared<E>(
+        &self,
+        run_id: RunId,
+        incarnation: String,
+        archive_revision: u64,
+        prepare: impl FnOnce() -> Result<(RunConfig, Option<(String, crate::ModelPreferenceUpdate)>), E>,
+        error: impl Fn(RuntimeError) -> E,
+    ) -> Result<Option<RunId>, E> {
+        let _retention_admission = self.retention_run_admission(run_id);
+        let _dispatch = self.dispatch_registration_guard().map_err(&error)?;
+        // A retained root has no lane/team authority. The sidebar lease and
+        // writer CAS fence its thread and intent; the per-run gate serializes
+        // Stop through registration. Taking the global lane restore gate here
+        // would make unrelated host commands wait for this writer ACK.
+        let stop_gate = self.stop_restore_gate(run_id);
+        let _stop_guard = stop_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.retained_endpoint_current(run_id, &incarnation) {
+            return Err(error(RuntimeError::RestartBusy));
+        }
+        self.require_manual_resume_open().map_err(&error)?;
+        self.deny_deleted_run(&run_id.to_string())
+            .map_err(|deleted| {
+                error(RuntimeError::RunRestoreFailed {
+                    run_id: run_id.to_string(),
+                    reason: RunRestoreFailure::ThreadDeleted(deleted),
+                })
+            })?;
+        let (mut authority, input) = prepare()?;
+        authority.initial_thread_goal = None;
+        self.continue_chat_under_gates(
+            run_id,
+            ChatContinuation::Retained {
+                incarnation,
+                archive_revision,
+                input,
+            },
+            authority,
+            None,
+            self.shared.run_store.get(),
+        )
+        .map_err(&error)
     }
 
     fn resume(
@@ -213,18 +270,56 @@ impl AgentRuntime {
         authority: RunConfig,
     ) -> Result<RunId, RuntimeError> {
         self.continue_chat_fenced(run_id, continuation, authority, None)
+            .map(|outcome| outcome.expect("ordinary chat always has a run"))
     }
 
     fn continue_chat_fenced(
         &self,
         run_id: RunId,
         continuation: ChatContinuation,
+        authority: RunConfig,
+        after_stop: Option<ResumeFence>,
+    ) -> Result<Option<RunId>, RuntimeError> {
+        self.with_chat_restore_gates(run_id, std::convert::identity, |store| {
+            self.continue_chat_under_gates(run_id, continuation, authority, after_stop, store)
+        })
+    }
+
+    fn with_chat_restore_gates<T, E>(
+        &self,
+        run_id: RunId,
+        error: impl FnOnce(RuntimeError) -> E,
+        run: impl FnOnce(Option<&crate::RunStore>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _dispatch = self.dispatch_registration_guard().map_err(error)?;
+        let store = self.shared.run_store.get();
+        let _guard = store.map(|store| {
+            store
+                .restore_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let stop_gate = self.stop_restore_gate(run_id);
+        let _stop_guard = stop_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run(store)
+    }
+
+    fn continue_chat_under_gates(
+        &self,
+        run_id: RunId,
+        continuation: ChatContinuation,
         mut authority: RunConfig,
         after_stop: Option<ResumeFence>,
-    ) -> Result<RunId, RuntimeError> {
-        let _dispatch = self.dispatch_registration_guard()?;
+        store: Option<&crate::RunStore>,
+    ) -> Result<Option<RunId>, RuntimeError> {
         let update = match &continuation {
-            ChatContinuation::Followup(_, update) => update.clone(),
+            ChatContinuation::Followup(_, update)
+            | ChatContinuation::Retained {
+                input: Some((_, update)),
+                ..
+            } => update.clone(),
             _ => crate::ModelPreferenceUpdate::Keep,
         };
         let prompt = continuation.prompt();
@@ -239,24 +334,17 @@ impl AgentRuntime {
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| providers::RequestTurnContext::unattributed(false).prompt_id)
         });
-        let operator_resume = !matches!(continuation, ChatContinuation::Wake);
+        let archive_wake = matches!(continuation, ChatContinuation::Retained { .. });
+        let operator_resume = !matches!(
+            continuation,
+            ChatContinuation::Wake | ChatContinuation::Retained { .. }
+        );
         let fail = |reason| RuntimeError::RunRestoreFailed {
             run_id: run_id.to_string(),
             reason,
         };
         self.deny_deleted_run(&run_id.to_string())
             .map_err(|deleted| fail(RunRestoreFailure::ThreadDeleted(deleted)))?;
-        let store = self.shared.run_store.get();
-        let _guard = store.map(|store| {
-            store
-                .restore_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let stop_gate = self.stop_restore_gate(run_id);
-        let _stop_guard = stop_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fence) = &after_stop {
             let intents = self
                 .shared
@@ -277,12 +365,17 @@ impl AgentRuntime {
                 });
             }
         }
+        if let ChatContinuation::Retained { incarnation, .. } = &continuation
+            && !self.retained_endpoint_current(run_id, incarnation)
+        {
+            return Err(RuntimeError::RestartBusy);
+        }
         #[cfg(test)]
         let source_execution = self.execution_snapshot(run_id).ok();
-        // Management commits share restore_gate. Validate inside that gate, and
-        // retain it through registration/admission: a pre-restore read alone
-        // lets detach commit between checking a claim and scheduling its root.
-        if !operator_resume {
+        // Ordinary automatic wakes share restore_gate with lane management so
+        // detach cannot commit between checking a claim and scheduling its root.
+        // Retained wakes neither accept nor act on a lane claim.
+        if !operator_resume && !archive_wake {
             self.validate_pending_lane_wake(run_id)
                 .map_err(|reason| fail(RunRestoreFailure::LaneDeliveryFenced(reason)))?;
         }
@@ -310,26 +403,41 @@ impl AgentRuntime {
         self.ensure_no_saved_compaction(run_id)?;
         // Stop shares the run-local gate through registration/admission reservation:
         // a delayed automatic wake cannot replace an operator-stopped entry.
-        if !operator_resume && self.operator_stopped(run_id) {
+        if !operator_resume && !archive_wake && self.operator_stopped(run_id) {
             return Err(fail(RunRestoreFailure::StoppedByOperator));
         }
-        let previous = {
+        let (previous, retained) = {
             let runs = lock_runs(&self.shared.runs);
-            runs.get(&run_id)
-                .map(|entry| (entry.role, *entry.phase_rx.borrow()))
+            match runs.get(&run_id) {
+                Some(entry) => (
+                    Some((entry.role, *entry.phase_rx.borrow())),
+                    entry.archived_waiting.clone(),
+                ),
+                None => (None, None),
+            }
         };
-        if matches!(
-            previous,
-            Some((
-                _,
-                AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
-            ))
-        ) {
+        if archive_wake && retained.is_none() {
+            return Err(RuntimeError::RestartBusy);
+        }
+        if !archive_wake && retained.is_some() {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                "archived wait has no matching delivery authority".into(),
+            )));
+        }
+        if retained.is_none()
+            && matches!(
+                previous,
+                Some((
+                    _,
+                    AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+                ))
+            )
+        {
             let Some(prompt) = prompt else {
                 if operator_resume {
                     self.commit_chat_resume(run_id, &self.execution_snapshot(run_id)?)?;
                 }
-                return Ok(run_id);
+                return Ok(Some(run_id));
             };
             let project_root = lock_runs(&self.shared.runs)
                 .get(&run_id)
@@ -347,9 +455,9 @@ impl AgentRuntime {
             if operator_resume {
                 self.commit_chat_resume(run_id, &self.execution_snapshot(run_id)?)?;
             }
-            return Ok(run_id);
+            return Ok(Some(run_id));
         }
-        if operator_resume {
+        if operator_resume || archive_wake {
             self.require_manual_resume_open()?;
         }
         let store = store.ok_or_else(|| fail(RunRestoreFailure::StorageNotConfigured))?;
@@ -363,7 +471,11 @@ impl AgentRuntime {
         }
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
             .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
-        self.validate_history_restore(&record, &descriptor, &authority)?;
+        if retained.is_some() {
+            self.validate_retained_history_restore(&record, &descriptor, &authority)?;
+        } else {
+            self.validate_history_restore(&record, &descriptor, &authority)?;
+        }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
@@ -415,23 +527,93 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread, objective, criteria)
                 .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
         }
-        let recovery_continue = self.prepare_recovery_continue(
-            store,
-            run_id,
-            operator_resume,
-            prompt.map(|_| crate::quiesce::DurableInput {
-                id: prompt_id.clone().unwrap_or_else(|| "initial".into()),
-                text: sent.unwrap_or_default().into(),
-                trusted_user: true,
-                model_preference_update: update.clone(),
-            }),
-        )?;
-        let abort_waits = operator_resume && !descriptor.recovery_waits.is_empty();
-        let mut restored = if abort_waits {
+        let new_input = prompt.map(|_| crate::quiesce::DurableInput {
+            id: prompt_id.clone().unwrap_or_else(|| "initial".into()),
+            text: sent.unwrap_or_default().into(),
+            trusted_user: true,
+            model_preference_update: update.clone(),
+        });
+        let recovery_continue = if let (
+            Some(receipt),
+            ChatContinuation::Retained {
+                archive_revision, ..
+            },
+        ) = (retained, &continuation)
+        {
+            Some(self.prepare_archived_waiting_continue(
+                store,
+                run_id,
+                receipt,
+                *archive_revision,
+                &authority,
+                new_input,
+            )?)
+        } else {
+            self.prepare_recovery_continue(store, run_id, operator_resume, new_input)?
+        };
+        let archived = recovery_continue
+            .as_ref()
+            .is_some_and(|r| r.fence.archived_waiting.is_some());
+        if archive_wake
+            && prompt.is_none()
+            && !self.retained_child_completion(run_id, &descriptor.recovery_waits)
+        {
+            return Ok(None);
+        }
+        let abort_waits = !archived && operator_resume && !descriptor.recovery_waits.is_empty();
+        if archived || abort_waits {
+            if let Some(category) = descriptor.category.as_deref()
+                && config::agent_categories::CategoryId::parse(category)
+                    .is_none_or(|id| id.role() != role.config_key())
+            {
+                return Err(fail(RunRestoreFailure::CorruptContext(
+                    "invalid saved wait category".into(),
+                )));
+            }
+            authority.category.clone_from(&descriptor.category);
+        }
+        let mut restored = if archived {
+            RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
+        } else if abort_waits {
             RestoredState::for_human_recovery_bundle(&bundle)?
         } else {
             RestoredState::for_conversation_bundle(&bundle)?
         };
+        if let Some(recovery) = &recovery_continue
+            && let Some(wake) = &recovery.fence.archived_waiting
+        {
+            let old_build = store
+                .with_database(|db| {
+                    db.archived_waiting_source_build(
+                        &wake.receipt,
+                        &recovery.fence.expected_incarnation,
+                        recovery.fence.expected_revision,
+                    )
+                })
+                .ok()
+                .flatten();
+            restored.archive_cache_diagnostic = Some(crate::quiesce::ArchiveCacheDiagnostic {
+                old_build,
+                current_build: self
+                    .shared
+                    .planned_adoption
+                    .get()
+                    .map(|proof| proof.successor_build().to_owned()),
+            });
+        }
+        if abort_waits || (operator_resume && record.terminal_phase == "Checkpoint") {
+            // Retirement removes execution authority, not the last provider
+            // input. An idle checkpoint need not have any durable tool wait.
+            // There is no separate retirement marker to attribute its build.
+            restored.archive_cache_diagnostic = Some(crate::quiesce::ArchiveCacheDiagnostic {
+                old_build: None,
+                current_build: self
+                    .shared
+                    .planned_adoption
+                    .get()
+                    .map(|proof| proof.successor_build().to_owned()),
+            });
+        }
         if abort_waits {
             descriptor.recovery_waits.clear();
             descriptor.recovery_boundary = None;
@@ -487,23 +669,27 @@ impl AgentRuntime {
             )));
         }
         if let (Some(prompt), Some(sent)) = (prompt, sent) {
-            // Save accepted human input even when no provider is registered.
-            // The in-memory continuation still appends it exactly once at start.
-            // The history holds what the agent was sent, skills included.
-            let mut history = restored.messages.clone();
-            let content = vec![providers::ContentBlock::Text { text: sent.into() }];
-
-            history.push(providers::Message {
-                role: providers::Role::User,
-                content,
-            });
-            record.messages_json = serde_json::to_string(&history)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
-            // The saved history now holds the prompt, so the same commit delivers it.
-            if let Some(prompt_id) = &prompt_id {
-                restored.host_inputs.push(prompt_id.clone());
-                record.host_inputs_json = serde_json::to_string(&restored.host_inputs)
+            let after_wait = archived && !descriptor.recovery_waits.is_empty();
+            // For a retained wait the CAS already holds the durable input.
+            // Keep the snapshot at its validated tool boundary; stack the new
+            // user message after the old call's result, not between call/result.
+            if !after_wait {
+                let mut history = restored.messages.clone();
+                history.push(providers::Message {
+                    role: providers::Role::User,
+                    content: vec![providers::ContentBlock::Text { text: sent.into() }],
+                });
+                record.messages_json = serde_json::to_string(&history)
                     .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+            }
+            if let Some(prompt_id) = &prompt_id {
+                if !after_wait {
+                    restored.host_inputs.push(prompt_id.clone());
+                    record.host_inputs_json = serde_json::to_string(&restored.host_inputs)
+                        .map_err(|error| {
+                            fail(RunRestoreFailure::CorruptContext(error.to_string()))
+                        })?;
+                }
                 let now = crate::run_store::review_time_ns();
                 host_input.inserts.push(storage::HostInputReceipt {
                     provenance: storage::HostInputProvenance::User,
@@ -511,7 +697,11 @@ impl AgentRuntime {
                     run_id: run_id.to_string(),
                     root_run_id: String::new(),
                     text: prompt.into(),
-                    status: storage::HostInputStatus::Delivered,
+                    status: if after_wait {
+                        storage::HostInputStatus::Accepted
+                    } else {
+                        storage::HostInputStatus::Delivered
+                    },
                     reason: None,
                     accepted_at_ns: now,
                     status_at_ns: now,
@@ -593,7 +783,7 @@ impl AgentRuntime {
             let reference = prompt
                 .and(pending_reference.as_ref())
                 .map(|p| p.reference_id.as_str());
-            let (saved, reconciled) = if let Some(recovery) = &recovery_continue {
+            let write_result = if let Some(recovery) = &recovery_continue {
                 store.handle.save_recovery_continue(
                     &write,
                     &evidence,
@@ -611,30 +801,58 @@ impl AgentRuntime {
                         reference,
                         &host_input,
                     )
+            };
+            let (snapshot_revision, reconciled) = match write_result {
+                Ok((saved, reconciled)) => (saved.snapshot_revision, reconciled),
+                Err(storage::thread_index::SnapshotApiError::Storage(
+                    storage::StorageError::WriterClosed,
+                )) if archived => {
+                    let recovery = recovery_continue
+                        .as_ref()
+                        .expect("retained wake uses recovery CAS");
+                    let revision =
+                        self.readback_retained_continue(store, &recovery.fence, expected)?;
+                    (revision, Vec::new())
+                }
+                Err(
+                    storage::thread_index::SnapshotApiError::RevisionConflict
+                    | storage::thread_index::SnapshotApiError::Storage(
+                        storage::StorageError::StaleMutation,
+                    ),
+                ) if archived => return Err(RuntimeError::RestartBusy),
+                Err(error) => {
+                    return Err(Self::review_error(
+                        run_id,
+                        crate::restore::provenance::storage_error(error),
+                    ));
+                }
+            };
+            #[cfg(feature = "recovery-test-support")]
+            if archived {
+                self.recovery_activation_probe(
+                    super::recovery_activation::RecoveryActivationBoundary::RetainedContinuationAck,
+                )?;
             }
-            .map_err(|error| {
-                Self::review_error(run_id, crate::restore::provenance::storage_error(error))
-            })?;
             if let Some(recovery) = &recovery_continue {
                 self.shared.quiesce.adopt([recovery.intent.clone()], true);
             }
-            restored.snapshot_revision.commit(saved.snapshot_revision);
+            restored.snapshot_revision.commit(snapshot_revision);
             for row in evidence {
                 shared.add_request(crate::run_store::request_from_evidence(row));
             }
             self.emit_host_input_transitions(run_id, &reconciled);
-            let delivered: Vec<_> = host_input
+            let inserted: Vec<_> = host_input
                 .inserts
                 .iter()
                 .map(|receipt| {
                     storage::HostInputTransition::new(
                         receipt.prompt_id.clone(),
-                        storage::HostInputStatus::Delivered,
+                        receipt.status,
                         None,
                     )
                 })
                 .collect();
-            self.emit_host_input_transitions(run_id, &delivered);
+            self.emit_host_input_transitions(run_id, &inserted);
         }
         restored.admission_reservation =
             reservation.map(|reservation| reservation.arm(&descriptor));
@@ -654,17 +872,19 @@ impl AgentRuntime {
                 .as_ref()
                 .map(|thread| format!("chat:{}:{thread}", role.name()))
                 .or(descriptor.name),
-            interactive: if descriptor.lane_scope.is_some()
-                && pending_handoff.is_some()
-                && prompt.is_none()
+            interactive: if archived
+                || (descriptor.lane_scope.is_some()
+                    && pending_handoff.is_some()
+                    && prompt.is_none())
             {
                 descriptor.interactive
             } else {
                 true
             },
-            keep_alive: if descriptor.lane_scope.is_some()
-                && pending_handoff.is_some()
-                && prompt.is_none()
+            keep_alive: if archived
+                || (descriptor.lane_scope.is_some()
+                    && pending_handoff.is_some()
+                    && prompt.is_none())
             {
                 descriptor.keep_alive
             } else {
@@ -762,7 +982,7 @@ impl AgentRuntime {
         if operator_resume {
             self.commit_chat_resume(run_id, &admission.execution)?;
         }
-        Ok(admission.run)
+        Ok(Some(admission.run))
     }
 
     /// Resolve a thread's latest saved chat root without starting a new run.

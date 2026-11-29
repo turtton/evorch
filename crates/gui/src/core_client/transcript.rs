@@ -23,6 +23,7 @@ use crate::theme::widgets::{ghost, ghost_icon_button};
 pub(super) mod artifacts;
 pub(super) mod branching;
 mod cards;
+mod composing;
 mod shell_output;
 
 #[derive(Clone, Copy)]
@@ -172,6 +173,7 @@ pub(super) fn transcript(
         (older.is_some_and(Option::is_some), older_failed),
     )
     .wrapping_add(branching::layout_key(&inherited, footers.as_ref()));
+    let previews = composing::shown(cache, scope);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
         ..ViewAnchor::default()
@@ -223,7 +225,7 @@ pub(super) fn transcript(
                     .as_ref()
                     .is_some_and(|footers| footers.wants(message))
             });
-            if items.is_empty() {
+            if items.is_empty() && previews.is_empty() {
                 empty(ui);
             }
             for item in items {
@@ -265,6 +267,7 @@ pub(super) fn transcript(
                 ticking = cards::live(ui, &mut env, &live, now, &mut view);
                 ui.add_space(SP_2);
             }
+            composing::rows(ui, &previews);
             cards(ui, effects);
             ui.add_space(SP_2);
         });

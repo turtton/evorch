@@ -509,8 +509,9 @@ impl BrowserFeature {
     /// - Waiting for a session, or an `OpenPreview` whose next send is not yet handed to the
     ///   connection (not sent, or refused as busy and waiting to be sent again): the preview is
     ///   lost and the command is dropped.
-    /// - An `OpenPreview` already handed over: it is not repeated by itself any more, so a busy
-    ///   answer that comes later loses the preview; an accepted or unknown outcome is unchanged.
+    /// - An `OpenPreview` already handed over: the connection may still refuse it if queued.
+    ///   It is not repeated by itself any more, so a busy answer that comes later loses the
+    ///   preview; an accepted or unknown outcome is unchanged.
     ///
     /// Only an explicit reopen opens a lost preview again.
     fn lose_stale_opens(&mut self, why: &str, keep: impl Fn(&Preview) -> bool) {

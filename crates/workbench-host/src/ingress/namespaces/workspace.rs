@@ -7,6 +7,7 @@ use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::namespaces::{WorkspaceCommand, WorkspaceQuery};
 use workbench_protocol::queries::{Query, QueryReply};
 
+use crate::areas::workspace::ArchiveWaitingPublication;
 use crate::ingress::CommandHost;
 
 mod skills;
@@ -18,13 +19,51 @@ impl CommandHost {
         &mut self,
         command: WorkspaceCommand,
         provenance: &Provenance,
-        _restart: crate::bootstrap::restart::HostCommandPermit,
+        archive_waiting: Option<&mut Option<ArchiveWaitingPublication>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let changes_projects = matches!(
             command,
             WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::RenameProject(_)
         );
-        let reply = self.areas.workspace.command(command, provenance)?;
+        if archive_waiting.is_none()
+            && let WorkspaceCommand::SetFamilyArchived(c) = &command
+            && !c.archived
+            && !self
+                .service()
+                .runtime()
+                .retained_waiting_family(c.expected_family.key.as_str())
+                .is_empty()
+        {
+            return Err(crate::ingress::restart::busy());
+        }
+        let mut saved = None;
+        let reply = self
+            .areas
+            .workspace
+            .command_observing_save(command, provenance, &mut saved)?;
+        if let Some(save) = saved {
+            if save.archived {
+                let roots = self
+                    .service()
+                    .runtime()
+                    .retained_waiting_family(save.family.key.as_str());
+                let service = self.service_mut();
+                let mut removed = false;
+                for (run, receipt) in roots {
+                    let thread = &receipt.thread.thread_id;
+                    service.invalidate_root_recovery(thread);
+                    if service.bindings.chat_runs.get(thread) == Some(&run) {
+                        service.bindings.chat_runs.remove(thread);
+                        removed = true;
+                    }
+                }
+                if removed {
+                    service.publish_lane_bindings();
+                }
+            } else if let Some(archive_waiting) = archive_waiting {
+                *archive_waiting = ArchiveWaitingPublication::prepare(self, &save);
+            }
+        }
         if changes_projects {
             // The sidebar is saved. The directory the commands resolve project
             // ids with, and the projection that lists them, follow it.
