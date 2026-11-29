@@ -634,8 +634,9 @@
               lefthook install >/dev/null 2>&1 || echo "evorch: lefthook install failed (non-fatal)" >&2
             fi
           '';
-          # `gui` enables CEF by default, so cargo reads the fixed distribution
-          # instead of downloading one.
+          # `evorch-renderer` and `browser-cef`'s `cef` feature link CEF (`gui`
+          # does not), so cargo reads the fixed distribution instead of
+          # downloading one.
         } // pkgs.lib.optionalAttrs isCefSystem { CEF_PATH = cefDist; });
         upstreamCargoDevShell = mkCargoDevShell "sccache";
         # The fork goes first in PATH, ahead of the fenix toolchain's cargo. It

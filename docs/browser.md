@@ -334,17 +334,20 @@ writes a verbose CEF log.
   on `LD_LIBRARY_PATH`, or use a directory holding only a `libcef.so` link where
   CEF is not started (CI does, except in `cef-e2e`).
 
-`cargo build -p gui` builds `evorch-gui` only (without CEF); the helper is a binary of
-`browser-cef`, and the GUI is a client of the single core, which it starts from
-the `evorch-core` beside it (stage 19a), so build all three together:
+`cargo build -p gui` builds `evorch-gui` only, and the GUI links no CEF. CEF is linked by
+`evorch-renderer`, the out-of-process helper the core starts for HTML previews, which
+spawns `evorch-cef-helper` (a binary of `browser-cef`). The GUI is a client of the single
+core, which it starts from the `evorch-core` beside it (stage 19a), so build them all
+together:
 
 ```sh
-cargo build --locked -p gui -p browser-cef -p evorch-core --features browser-cef/cef --bin evorch-gui --bin evorch-cef-helper --bin evorch-core
+cargo build --locked -p gui -p browser-cef -p evorch-renderer -p evorch-core --features browser-cef/cef --bin evorch-gui --bin evorch-cef-helper --bin evorch-renderer --bin evorch-core
 target/debug/evorch-gui
 ```
 
 `cargo run -p gui --bin evorch-gui` works once `evorch-core` has been built into
-the same `target/debug`. `--demo` and `--legacy-embedded` select the embedded window.
+the same `target/debug`. The embedded-window options (`--demo`, `--legacy-embedded`) are
+refused.
 
 ### Tests
 

@@ -159,8 +159,9 @@ jobs:
           scripts/tests/test_apt_verify_cache.sh
           scripts/tests/test_apt_install.sh
 
-  # Whole-workspace lint. `gui` enables CEF by default, so the build links
-  # libcef.so (setup-cef); nothing here starts CEF.
+  # Whole-workspace lint. `gui` links no CEF; `evorch-renderer` and `browser-cef`
+  # (its `cef` feature) do, so the build links libcef.so (setup-cef); nothing
+  # here starts CEF.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
