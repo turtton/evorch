@@ -46,6 +46,7 @@ uuid = { workspace = true }
 recorder = { path = "../recorder" }
 routing = { path = "../routing" }
 thiserror = { workspace = true }
+toml = { workspace = true }
 
 [features]
 # Test-only entry points for the in-process adapter's tests.

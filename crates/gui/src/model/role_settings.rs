@@ -1,28 +1,201 @@
 use std::collections::{BTreeMap, BTreeSet};
+use workbench_protocol::namespaces::settings::{
+    BindingSettingsView, BindingValue, CategoryBinding, ChainEntry as WireChainEntry,
+    GenerationOverrides, MAX_TEMPERATURE,
+};
 
-// The Core-client screens name these through the model, which owns the settings types.
-pub use config::{CategoryBindingConfig, ChainEntryConfig, ChainPurpose, RoleBindingConfig};
+/// One entry of a chain: a route and the effort sent to it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChainEntry {
+    pub route: String,
+    pub reasoning_effort: Option<String>,
+}
 
-/// 設定用の共通定義からカテゴリを取得する。shell 監査専用の reviewer 設定も含む。
-pub fn categories_for_role(
-    role: &str,
-) -> impl Iterator<Item = config::agent_categories::SettingsCategory> + '_ {
-    config::agent_categories::settings_categories().filter(move |category| category.role == role)
+impl ChainEntry {
+    pub fn route(route: impl Into<String>) -> Self {
+        Self {
+            route: route.into(),
+            reasoning_effort: None,
+        }
+    }
+
+    pub fn with_effort(route: impl Into<String>, reasoning_effort: impl Into<String>) -> Self {
+        Self {
+            route: route.into(),
+            reasoning_effort: Some(reasoning_effort.into()),
+        }
+    }
+}
+
+/// The generation overrides of a binding; unset is not zero.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Generation {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+}
+
+/// What a role or one of its categories is bound to.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Binding {
+    /// The chain; empty means inherited.
+    pub models: Vec<ChainEntry>,
+    pub preset: Option<String>,
+    pub generation: Generation,
+}
+
+impl Binding {
+    pub fn head_route(&self) -> Option<&str> {
+        self.models.first().map(|entry| entry.route.as_str())
+    }
+
+    fn from_wire(value: &BindingValue) -> Self {
+        Self {
+            models: value
+                .models
+                .iter()
+                .map(|entry| ChainEntry {
+                    route: entry.route.clone(),
+                    reasoning_effort: entry.reasoning_effort.clone(),
+                })
+                .collect(),
+            preset: value.preset.clone(),
+            generation: Generation {
+                temperature: value.generation.temperature_value().ok().flatten(),
+                max_tokens: value.generation.max_tokens,
+            },
+        }
+    }
+
+    pub fn to_wire(&self) -> BindingValue {
+        BindingValue {
+            models: self
+                .models
+                .iter()
+                .map(|entry| WireChainEntry {
+                    route: entry.route.clone(),
+                    reasoning_effort: entry.reasoning_effort.clone(),
+                })
+                .collect(),
+            preset: self.preset.clone(),
+            generation: GenerationOverrides {
+                temperature: self
+                    .generation
+                    .temperature
+                    .map(GenerationOverrides::temperature_text),
+                max_tokens: self.generation.max_tokens,
+            },
+        }
+    }
+}
+
+/// The chain's purpose decides which routes it may use (ADR 0038); the core says which routes
+/// fit each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainPurpose {
+    Conversation,
+    ImageGeneration,
+}
+
+/// The role bindings of one profile, by the settings address of the role.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Agents {
+    roles: BTreeMap<String, Binding>,
+    /// The category overrides of the roles that have categories, as set (an override that is
+    /// all default is not kept).
+    categories: BTreeMap<String, BTreeMap<String, Binding>>,
+}
+
+impl Agents {
+    /// The roles and categories whose chains name `route`, as settings addresses.
+    pub fn explicit_users(&self, route: &str) -> Vec<String> {
+        self.explicit_refs()
+            .into_iter()
+            .filter_map(|(address, name)| (name == route).then_some(address))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The roles without a chain that reach `route` only by being named like it. The
+    /// compactor and the image generator have no such fallback.
+    pub fn implicit_users(&self, route: &str) -> Vec<String> {
+        ROLES
+            .iter()
+            .filter(|role| {
+                !(role.is_compactor() || role.is_image_generator())
+                    && role.key == route
+                    && parts(self, role.address).0.models.is_empty()
+            })
+            .map(|role| role.address.to_owned())
+            .collect()
+    }
+
+    fn explicit_refs(&self) -> Vec<(String, String)> {
+        let mut refs = Vec::new();
+        for (address, binding) in &self.roles {
+            refs.extend(
+                binding
+                    .models
+                    .iter()
+                    .map(|entry| (address.clone(), entry.route.clone())),
+            );
+        }
+        for (address, categories) in &self.categories {
+            for (category, binding) in categories {
+                refs.extend(binding.models.iter().map(|entry| {
+                    (
+                        format!("{address}.categories.{category}"),
+                        entry.route.clone(),
+                    )
+                }));
+            }
+        }
+        refs
+    }
+
+    /// The chain of the image generator.
+    pub fn image_generator_chain(&self) -> &[ChainEntry] {
+        &parts(self, "roles.image_generator").0.models
+    }
+
+    /// Carries the route renames into every chain, the draft's own edits otherwise untouched.
+    pub fn rename_routes(&mut self, renames: &BTreeMap<String, String>) {
+        if renames.is_empty() {
+            return;
+        }
+        let categories = self.categories.values_mut().flat_map(BTreeMap::values_mut);
+        for binding in self.roles.values_mut().chain(categories) {
+            for entry in &mut binding.models {
+                if let Some(name) = renames.get(&entry.route) {
+                    entry.route.clone_from(name);
+                }
+            }
+        }
+    }
+}
+
+/// What the Agent Roles screen knows of a saved route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRef {
+    /// What the route resolves to: its first candidate, as `profile · model`.
+    pub target: Option<String>,
+    pub fits_conversation: bool,
+    pub fits_image_generation: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct RoleSettingsModel {
-    pub agents: config::AgentsConfig,
+    pub agents: Agents,
     /// The agents as last seeded or saved: edits are the difference from it.
-    pub base_agents: config::AgentsConfig,
+    pub base_agents: Agents,
     pub logical_models: Vec<String>,
     pub route_names: BTreeSet<String>,
     /// route ごとに、チェーン要素で選べる推論強度。
     pub route_efforts: BTreeMap<String, Vec<String>>,
-    /// 入力の routing スコープの route 表。チェーンの候補の種別 (ADR 0038) を決める。
-    pub routes: BTreeMap<String, Vec<config::RouteCandidateConfig>>,
-    /// route の候補の種別を決めるプロバイダ設定。
-    pub providers: BTreeMap<String, config::ProviderProfileConfig>,
+    /// The saved routes: what each resolves to and which chains may use it (ADR 0038).
+    pub routes: BTreeMap<String, RouteRef>,
+    /// The categories the screen offers for each role (by address).
+    pub category_ids: BTreeMap<String, Vec<String>>,
     pub routes_empty: bool,
     pub error: Option<String>,
     /// The role (see [`ROLES`]) whose detail is shown, and the one a save or discard is for.
@@ -30,48 +203,115 @@ pub struct RoleSettingsModel {
     /// Roles whose saved bindings were changed elsewhere while they had unsaved edits: they
     /// are not saved over the newer file, only discarded.
     pub conflicted: BTreeSet<&'static str>,
+    /// Submitted edits whose write was not confirmed, kept until explicitly discarded.
+    pub(super) unconfirmed: BTreeSet<&'static str>,
     pub profiles: super::role_profiles::RoleProfilePicker,
 }
 
+fn resolved_target(
+    view: &BindingSettingsView,
+    route: &workbench_protocol::namespaces::settings::RouteView,
+) -> Option<String> {
+    let candidate = route.candidates.first()?;
+    let model = candidate.model.clone().or_else(|| {
+        view.providers
+            .iter()
+            .find(|provider| provider.name == candidate.provider_profile)
+            .map(|provider| provider.default_model.clone())
+    });
+    Some(match model {
+        Some(model) if !model.is_empty() => format!("{} · {model}", candidate.provider_profile),
+        _ => candidate.provider_profile.clone(),
+    })
+}
+
 impl RoleSettingsModel {
-    pub fn seed_from_config(config: &config::Config) -> Self {
-        let names: BTreeSet<String> = config
-            .routing
-            .routes
-            .keys()
-            .cloned()
-            .chain(
-                config::types::agents::explicit_refs(&config.agents)
-                    .into_iter()
-                    .map(|(_, name)| name),
-            )
-            .collect();
-        Self {
-            route_names: config.routing.routes.keys().cloned().collect(),
-            routes: config.routing.routes.clone(),
-            providers: config.providers.clone(),
-            route_efforts: config
-                .routing
+    pub fn seed_from_view(view: &BindingSettingsView) -> Self {
+        let mut agents = Agents::default();
+        let mut category_ids = BTreeMap::new();
+        for role in &view.roles {
+            agents
+                .roles
+                .insert(role.role.clone(), Binding::from_wire(&role.binding));
+            if !role.categories.is_empty() {
+                category_ids.insert(
+                    role.role.clone(),
+                    role.categories
+                        .iter()
+                        .map(|category: &CategoryBinding| category.category.clone())
+                        .collect(),
+                );
+                let set: BTreeMap<String, Binding> = role
+                    .categories
+                    .iter()
+                    .map(|category| {
+                        (
+                            category.category.clone(),
+                            Binding::from_wire(&category.binding),
+                        )
+                    })
+                    .filter(|(_, binding)| *binding != Binding::default())
+                    .collect();
+                agents.categories.insert(role.role.clone(), set);
+            }
+        }
+        let route_names: BTreeSet<String> =
+            view.routes.iter().map(|route| route.name.clone()).collect();
+        let mut model = Self {
+            route_names,
+            routes: view
                 .routes
-                .keys()
+                .iter()
                 .map(|route| {
                     (
-                        route.clone(),
-                        super::routing_settings::route_effort_choices(config, route),
+                        route.name.clone(),
+                        RouteRef {
+                            target: resolved_target(view, route),
+                            fits_conversation: route.fits_conversation,
+                            fits_image_generation: route.fits_image_generation,
+                        },
                     )
                 })
                 .collect(),
-            routes_empty: config.routing.routes.is_empty(),
-            agents: config.agents.clone(),
-            base_agents: config.agents.clone(),
-            logical_models: names.into_iter().collect(),
+            route_efforts: view
+                .routes
+                .iter()
+                .map(|route| (route.name.clone(), route.efforts.clone()))
+                .collect(),
+            routes_empty: view.routes.is_empty(),
+            category_ids,
+            base_agents: agents.clone(),
+            agents,
             ..Self::default()
-        }
+        };
+        model.logical_models = model.referenced_names();
+        model
+    }
+
+    fn referenced_names(&self) -> Vec<String> {
+        self.route_names
+            .iter()
+            .cloned()
+            .chain(
+                self.agents
+                    .explicit_refs()
+                    .into_iter()
+                    .map(|(_, name)| name),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Whether `role`'s chain, preset, generation or categories differ from the saved ones.
     pub fn role_is_dirty(&self, role: &RoleInfo) -> bool {
-        !role_eq(&self.agents, &self.base_agents, role.address)
+        self.unconfirmed.contains(role.address)
+            || !role_eq(&self.agents, &self.base_agents, role.address)
+    }
+
+    pub fn retain_unconfirmed(&mut self, address: &'static str) {
+        self.unconfirmed.insert(address);
+        self.conflicted.insert(address);
     }
 
     pub fn dirty_roles(&self) -> Vec<&'static RoleInfo> {
@@ -85,11 +325,12 @@ impl RoleSettingsModel {
     pub fn discard_role(&mut self, role: &RoleInfo) {
         copy_role(&mut self.agents, &self.base_agents, role.address);
         self.conflicted.remove(role.address);
+        self.unconfirmed.remove(role.address);
         self.error = None;
     }
 
     /// The route a chain head names, or the role's own name when it has no chain (the
-    /// implicit lookup), as `AgentsConfig::binding_for` resolves it.
+    /// implicit lookup).
     pub fn effective_route<'a>(&'a self, role: &'a RoleInfo) -> &'a str {
         parts(&self.agents, role.address)
             .0
@@ -99,50 +340,54 @@ impl RoleSettingsModel {
 
     /// What a route resolves to now: its first candidate, as `profile · model`.
     pub fn resolved_target(&self, route: &str) -> Option<String> {
-        let candidate = self.routes.get(route)?.first()?;
-        let model = candidate.model.clone().or_else(|| {
-            self.providers
-                .get(&candidate.profile)
-                .map(|profile| profile.default_model.clone())
-        });
-        Some(match model {
-            Some(model) if !model.is_empty() => format!("{} · {model}", candidate.profile),
-            _ => candidate.profile.clone(),
+        self.routes.get(route)?.target.clone()
+    }
+
+    /// The categories the screen offers for the role at `address`.
+    pub fn categories_of(&self, address: &str) -> &[String] {
+        self.category_ids.get(address).map_or(&[], Vec::as_slice)
+    }
+
+    /// The binding of `role` and its offered categories as a save sends them: a category that
+    /// is not overridden goes as an empty binding, which the core takes as "not set".
+    pub fn role_wire(&self, role: &RoleInfo) -> (BindingValue, Vec<CategoryBinding>) {
+        let (binding, set) = parts(&self.agents, role.address);
+        let categories = self
+            .categories_of(role.address)
+            .iter()
+            .map(|category| CategoryBinding {
+                category: category.clone(),
+                binding: set
+                    .and_then(|set| set.get(category))
+                    .map(Binding::to_wire)
+                    .unwrap_or_default(),
+            })
+            .collect();
+        (binding.to_wire(), categories)
+    }
+
+    /// Takes the route and provider fields of `view` and leaves the agent draft alone.
+    pub fn refresh_references(&mut self, view: &BindingSettingsView) {
+        let fresh = Self::seed_from_view(view);
+        self.route_names = fresh.route_names;
+        self.routes = fresh.routes;
+        self.route_efforts = fresh.route_efforts;
+        self.routes_empty = fresh.routes_empty;
+        self.category_ids = fresh.category_ids;
+        self.logical_models = self.referenced_names();
+    }
+
+    /// Whether the chains of `purpose` can use `route`. Undefined and empty routes fit every
+    /// purpose.
+    pub fn route_fits(&self, route: &str, purpose: ChainPurpose) -> bool {
+        self.routes.get(route).is_none_or(|known| match purpose {
+            ChainPurpose::Conversation => known.fits_conversation,
+            ChainPurpose::ImageGeneration => known.fits_image_generation,
         })
     }
 
-    /// Takes the route and provider fields of `config` (a profile view) and leaves the
-    /// agent draft alone.
-    pub fn refresh_references(&mut self, config: &config::Config) {
-        let fresh = Self::seed_from_config(config);
-        self.route_names = fresh.route_names;
-        self.routes = fresh.routes;
-        self.providers = fresh.providers;
-        self.route_efforts = fresh.route_efforts;
-        self.routes_empty = fresh.routes_empty;
-        let names: BTreeSet<String> = self
-            .route_names
-            .iter()
-            .cloned()
-            .chain(
-                config::types::agents::explicit_refs(&self.agents)
-                    .into_iter()
-                    .map(|(_, name)| name),
-            )
-            .collect();
-        self.logical_models = names.into_iter().collect();
-    }
-
-    /// Whether the chains of `purpose` can use `route`: every candidate has the kind the
-    /// purpose needs (ADR 0038). Undefined and empty routes fit every purpose.
-    pub fn route_fits(&self, route: &str, purpose: config::ChainPurpose) -> bool {
-        self.routes
-            .get(route)
-            .is_none_or(|candidates| purpose.accepts_route(candidates, &self.providers))
-    }
-
     /// The routes a chain of `purpose` offers, and the configured routes it rejects.
-    pub fn chain_routes(&self, purpose: config::ChainPurpose) -> ChainRoutes {
+    pub fn chain_routes(&self, purpose: ChainPurpose) -> ChainRoutes {
         ChainRoutes {
             heads: self
                 .logical_models
@@ -165,15 +410,18 @@ impl RoleSettingsModel {
         }
     }
 
-    /// The checks of [`Self::validate`] for the binding of `role` and its categories only, so
-    /// an invalid edit of another role does not stop this one from being saved.
-    pub fn validate_role(&self, role: &RoleInfo) -> Result<(), config::ConfigError> {
+    /// The checks the screen can make while typing, for the binding of `role` and its
+    /// categories only, so an invalid edit of another role does not stop this one from being
+    /// saved. What the values mean is for the core to say.
+    ///
+    /// # Errors
+    /// A blank route in a chain, or a generation value out of range.
+    pub fn validate_role(&self, role: &RoleInfo) -> Result<(), String> {
         let (binding, categories) = parts(&self.agents, role.address);
-        Self::validate_chain(&format!("agents.{}.models", role.address), &binding.models)?;
+        validate_chain(&format!("agents.{}.models", role.address), &binding.models)?;
         validate_generation(&binding.generation, role.address)?;
         for (category, binding) in categories.into_iter().flatten() {
-            self.agents.binding_for(role.key, Some(category))?;
-            Self::validate_chain(
+            validate_chain(
                 &format!("agents.{}.categories.{category}.models", role.key),
                 &binding.models,
             )?;
@@ -184,19 +432,15 @@ impl RoleSettingsModel {
         }
         Ok(())
     }
+}
 
-    fn validate_chain(
-        path: &str,
-        models: &[config::ChainEntryConfig],
-    ) -> Result<(), config::ConfigError> {
-        if models.iter().any(|entry| entry.route.trim().is_empty()) {
-            return Err(config::ConfigError::InvalidField {
-                path: path.into(),
-                message: "Enter a non-blank route or inherit the default".into(),
-            });
-        }
-        Ok(())
+fn validate_chain(path: &str, models: &[ChainEntry]) -> Result<(), String> {
+    if models.iter().any(|entry| entry.route.trim().is_empty()) {
+        return Err(format!(
+            "{path}: Enter a non-blank route or inherit the default"
+        ));
     }
+    Ok(())
 }
 
 /// How the Agent Roles list groups the roles.
@@ -346,66 +590,48 @@ pub const ROLES: [RoleInfo; 11] = [
     ),
 ];
 
-/// A role's own binding and, for the two roles that have them, its category overrides.
-type RoleParts<'a> = (
-    &'a config::RoleBindingConfig,
-    Option<&'a BTreeMap<String, config::CategoryBindingConfig>>,
-);
+static NO_BINDING: Binding = Binding {
+    models: Vec::new(),
+    preset: None,
+    generation: Generation {
+        temperature: None,
+        max_tokens: None,
+    },
+};
 
-pub fn parts<'a>(agents: &'a config::AgentsConfig, address: &str) -> RoleParts<'a> {
-    match address {
-        "orchestrator" => (&agents.orchestrator, None),
-        "explorer" => (&agents.explorer, None),
-        "worker" => (&agents.worker.base, Some(&agents.worker.categories)),
-        "reviewer" => (&agents.reviewer.base, Some(&agents.reviewer.categories)),
-        "roles.web_researcher" => (&agents.roles.web_researcher, None),
-        "roles.planner" => (&agents.roles.planner, None),
-        "roles.advisor" => (&agents.roles.advisor, None),
-        "roles.multimodal_looker" => (&agents.roles.multimodal_looker, None),
-        "roles.evaluator" => (&agents.roles.evaluator, None),
-        "roles.compactor" => (&agents.roles.compactor, None),
-        _ => (&agents.roles.image_generator, None),
-    }
+/// A role's own binding and, for the roles that have them, its category overrides.
+type RoleParts<'a> = (&'a Binding, Option<&'a BTreeMap<String, Binding>>);
+
+pub fn parts<'a>(agents: &'a Agents, address: &str) -> RoleParts<'a> {
+    (
+        agents.roles.get(address).unwrap_or(&NO_BINDING),
+        agents.categories.get(address),
+    )
 }
 
 /// The mutable binding of `address` and its category overrides.
 pub fn parts_mut<'a>(
-    agents: &'a mut config::AgentsConfig,
+    agents: &'a mut Agents,
     address: &str,
-) -> (
-    &'a mut config::RoleBindingConfig,
-    Option<&'a mut BTreeMap<String, config::CategoryBindingConfig>>,
-) {
-    match address {
-        "orchestrator" => (&mut agents.orchestrator, None),
-        "explorer" => (&mut agents.explorer, None),
-        "worker" => (&mut agents.worker.base, Some(&mut agents.worker.categories)),
-        "reviewer" => (
-            &mut agents.reviewer.base,
-            Some(&mut agents.reviewer.categories),
-        ),
-        "roles.web_researcher" => (&mut agents.roles.web_researcher, None),
-        "roles.planner" => (&mut agents.roles.planner, None),
-        "roles.advisor" => (&mut agents.roles.advisor, None),
-        "roles.multimodal_looker" => (&mut agents.roles.multimodal_looker, None),
-        "roles.evaluator" => (&mut agents.roles.evaluator, None),
-        "roles.compactor" => (&mut agents.roles.compactor, None),
-        _ => (&mut agents.roles.image_generator, None),
-    }
+) -> (&'a mut Binding, Option<&'a mut BTreeMap<String, Binding>>) {
+    (
+        agents.roles.entry(address.to_owned()).or_default(),
+        agents.categories.get_mut(address),
+    )
 }
 
 /// Whether `address` is bound the same way in `a` and `b`, categories included.
-pub fn role_eq(a: &config::AgentsConfig, b: &config::AgentsConfig, address: &str) -> bool {
+pub fn role_eq(a: &Agents, b: &Agents, address: &str) -> bool {
     parts(a, address) == parts(b, address)
 }
 
 /// Copies the binding of `address` (categories included) from `src` into `dst`.
-pub fn copy_role(dst: &mut config::AgentsConfig, src: &config::AgentsConfig, address: &str) {
+pub fn copy_role(dst: &mut Agents, src: &Agents, address: &str) {
     let (binding, categories) = parts(src, address);
     let (target, target_categories) = parts_mut(dst, address);
-    *target = binding.clone();
+    target.clone_from(binding);
     if let (Some(target), Some(categories)) = (target_categories, categories) {
-        *target = categories.clone();
+        target.clone_from(categories);
     }
 }
 
@@ -421,24 +647,20 @@ pub struct ChainRoutes {
     pub misfits: BTreeSet<String>,
 }
 
-fn validate_generation(
-    value: &config::GenerationOverridesConfig,
-    path: &str,
-) -> Result<(), config::ConfigError> {
+fn validate_generation(value: &Generation, path: &str) -> Result<(), String> {
     for (name, valid) in [
         (
             "temperature",
             value
                 .temperature
-                .is_none_or(|v| v.is_finite() && (0.0..=2.0).contains(&v)),
+                .is_none_or(|v| v.is_finite() && (0.0..=MAX_TEMPERATURE).contains(&v)),
         ),
         ("max_tokens", value.max_tokens != Some(0)),
     ] {
         if !valid {
-            return Err(config::ConfigError::InvalidField {
-                path: format!("agents.{path}.generation.{name}"),
-                message: "Generation override is out of range".into(),
-            });
+            return Err(format!(
+                "agents.{path}.generation.{name}: Generation override is out of range"
+            ));
         }
     }
     Ok(())

@@ -1,6 +1,9 @@
 //! Related GUI settings contracts share a test binary to reduce repeated linking.
 //! Each module keeps its own fixtures; nextest still runs each test in a separate process.
 
+#[path = "../../view-support/view_fixture.rs"]
+mod view_fixture;
+
 #[path = "headless_settings/model_kinds.rs"]
 mod model_kinds;
 #[path = "headless_settings/role_settings_model.rs"]

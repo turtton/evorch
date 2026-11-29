@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::auth::{self as auth_controller, AuthFeature};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
-use crate::model::settings_document::new_provider_defaults;
+use crate::model::provider_defaults::new_provider_defaults;
 use crate::panes::provider_widgets::provider_kind_label;
-use crate::panes::settings::SettingsTab;
+pub use crate::panes::settings::SettingsTab;
 use crate::theme::{
     icons,
     text::{medium, muted},
@@ -52,11 +52,11 @@ mod providers;
 mod roles;
 mod routing;
 mod rows;
+use self::providers::{LoginAfterSave, ProviderAction, form_edited};
 use feature_options::FeatureOptions;
-use modal::{Modal, ModalSave};
+use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
 use provider_form::{FormAction, FormKind, ProviderForm};
-use providers::{LoginAfterSave, ProviderAction, form_edited};
 
 /// What a menu or a button elsewhere asks of the settings screens. It is applied by the
 /// window (`apply_effect`); nothing of it is a protocol message.
@@ -84,6 +84,8 @@ enum Pending {
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
+    /// The view of one role profile the Routing and Agent roles screens edit.
+    Bindings(ViewRequest),
 }
 
 /// The document being edited and what it was made from.
@@ -152,7 +154,9 @@ pub struct SettingsFeature {
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
-    modal_saves: BTreeMap<OperationId, ModalSave>,
+    modal_saves: BTreeMap<OperationId, (u64, ModalSave)>,
+    /// Counts the modals closed, to tell the saves of the one open from an earlier one's.
+    modal_epoch: u64,
     confirm_delete: Option<String>,
     /// A modal or provider save was refused as stale against the snapshot this screen holds.
     refresh_after_stale: bool,
@@ -191,6 +195,7 @@ impl Default for SettingsFeature {
             auth: AuthFeature::default(),
             modal: None,
             modal_saves: BTreeMap::new(),
+            modal_epoch: 0,
             confirm_delete: None,
             refresh_after_stale: false,
             quiet_refreshes: BTreeSet::new(),
@@ -288,12 +293,27 @@ impl SettingsFeature {
         }
     }
 
+    /// Whether the open modal is where a profile's view is read for.
+    fn modal_open_for_bindings(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    fn modal_save_pending(&self) -> bool {
+        self.modal_saves
+            .values()
+            .any(|(epoch, _)| *epoch == self.modal_epoch)
+    }
+
     pub fn modal_tab(&self) -> Option<SettingsTab> {
         self.modal.as_ref().map(|modal| modal.tab)
     }
 
     fn close_modal(&mut self) {
         self.modal = None;
+        // What the closed modal asked or saved is not an answer for the one opened next.
+        self.modal_epoch += 1;
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Bindings(_)));
         self.form = None;
         self.selected = None;
         self.login_after_save = None;
@@ -343,7 +363,15 @@ impl SettingsFeature {
         self.saving.remove(id);
         self.quiet_refreshes.remove(id);
         self.provider_quoted.remove(id);
-        self.modal_saves.remove(id);
+        if let Some((epoch, save)) = self.modal_saves.remove(id)
+            && epoch == self.modal_epoch
+            && let Some(modal) = &mut self.modal
+        {
+            modal.save_lost(save.job);
+        }
+        if let Some(modal) = &mut self.modal {
+            modal.refresh_ended(id, false);
+        }
         self.drop_login_after(id);
         self.fetch_lost(
             id,
@@ -386,9 +414,19 @@ impl SettingsFeature {
         let Some(known) = self.operations.get(&id) else {
             return;
         };
-        // An end is final: an older reply arriving after the completion
-        // (still `Pending`) does not make the screen busy again.
-        if known.operation.state.is_final() && !view.operation.state.is_final() {
+        // Do not let a late Pending restart an ended operation, or a duplicate
+        // binding Ready (command reply + event) replace its confirmation notice.
+        if known.operation.state.is_final()
+            && (!view.operation.state.is_final()
+                || matches!(
+                    known.kind,
+                    SettingsOperationKind::SaveRoute
+                        | SettingsOperationKind::DeleteRoute
+                        | SettingsOperationKind::SaveRoleBinding
+                        | SettingsOperationKind::CreateRoleProfile
+                        | SettingsOperationKind::DeleteRoleProfile
+                ))
+        {
             return;
         }
         let state = view.operation.state;
@@ -421,6 +459,18 @@ impl SettingsFeature {
         } else {
             None
         };
+        // A save of a modal that was closed since belongs to no screen: its notice is shown,
+        // and it changes nothing of the modal that was opened after it.
+        let current_save = modal_save
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == self.modal_epoch)
+            .map(|(_, save)| save.clone());
+        let modal_save = modal_save.map(|(_, save)| save);
+        if state.is_final()
+            && let Some(modal) = &mut self.modal
+        {
+            modal.refresh_ended(&id, state == OperationState::Ready);
+        }
         if state.is_final() && self.provider_saving.as_ref() == Some(&id) {
             self.provider_saving = None;
             // A refused save keeps what was typed. So does a saved one: the snapshot may still
@@ -460,6 +510,7 @@ impl SettingsFeature {
                         std::mem::take(&mut self.status)
                     }
                     (SettingsOperationKind::Refresh, _) => String::new(),
+                    (_, Some(_)) if current_save.is_some() => String::new(),
                     (_, Some(save)) => save.job.notice(),
                     (SettingsOperationKind::SaveProvider | SettingsOperationKind::DeleteProvider, None) => {
                         "Provider settings updated. Reload models to apply them.".into()
@@ -479,8 +530,8 @@ impl SettingsFeature {
                 ) {
                     self.auth.distrust();
                 }
-                if let (Some(save), Some(modal)) = (&modal_save, &mut self.modal) {
-                    modal.saved(&save.job, &save.text, revision);
+                if let (Some(save), Some(modal)) = (&current_save, &mut self.modal) {
+                    modal.saved(&save.job, revision.clone());
                 }
                 self.stale = true;
             }
@@ -492,7 +543,7 @@ impl SettingsFeature {
                     _ => failure_label(code).to_owned(),
                 };
                 if code == ErrorCode::StaleRevision
-                    && let (Some(save), Some(modal)) = (&modal_save, &mut self.modal)
+                    && let (Some(save), Some(modal)) = (&current_save, &mut self.modal)
                 {
                     modal.stale(save);
                 }
@@ -665,6 +716,9 @@ impl Feature for SettingsFeature {
         // that is no longer wanted; the operations are asked for again.
         self.pending
             .retain(|_, pending| matches!(pending, Pending::Command(_)));
+        if let Some(modal) = &mut self.modal {
+            modal.view_lost();
+        }
         self.features.reset();
         for (id, view) in &self.operations {
             if !view.operation.state.is_final() && !self.lost.contains(id) {
@@ -714,6 +768,25 @@ impl Feature for SettingsFeature {
                 }
             }
             (Pending::FeatureView, FeatureReply::Query(result)) => self.features_reply(result),
+            (Pending::Bindings(request), FeatureReply::Query(result)) => {
+                let result = match result {
+                    Ok(QueryReply::Settings(SettingsReply::BindingSettings(view))) => Ok(*view),
+                    Ok(_) => Err(ViewError {
+                        code: None,
+                        message: "The core answered with something else.".to_owned(),
+                    }),
+                    Err(error) => Err(ViewError {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                };
+                let save_pending = self.modal_save_pending();
+                if let Some(modal) = &mut self.modal
+                    && let Some(notice) = modal.view_arrived(&request, result, save_pending)
+                {
+                    self.status = notice;
+                }
+            }
             (Pending::Operation(id), FeatureReply::Query(result)) => match result {
                 Ok(QueryReply::Settings(SettingsReply::Operation(view))) => {
                     self.operation_update(view);
@@ -761,6 +834,9 @@ impl Feature for SettingsFeature {
                         self.quiet_refreshes.remove(&id);
                         self.provider_quoted.remove(&id);
                         self.modal_saves.remove(&id);
+                        if let Some(modal) = &mut self.modal {
+                            modal.refresh_ended(&id, false);
+                        }
                         if self.provider_saving.as_ref() == Some(&id) {
                             self.provider_saving = None;
                             self.saving_name = None;
@@ -811,6 +887,17 @@ impl Feature for SettingsFeature {
                 Query::Settings(SettingsQuery::GetSettingsOperation { operation_id: id }),
             );
         }
+        if self.modal_open_for_bindings()
+            && !self.modal_save_pending()
+            && let Some(request) = self.modal.as_mut().and_then(Modal::next_view_request)
+        {
+            let profile = request.profile.clone();
+            let tag = self.tag(Pending::Bindings(request));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetBindingSettings { profile }),
+            );
+        }
         self.features_maintain(ctx);
     }
 
@@ -831,4 +918,4 @@ impl Feature for SettingsFeature {
 #[cfg(test)]
 mod modal_tests;
 #[cfg(test)]
-mod tests;
+pub(in crate::core_client::features) mod tests;

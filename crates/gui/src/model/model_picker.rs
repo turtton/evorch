@@ -255,16 +255,16 @@ pub fn effort_choices(preference: &ModelPreference, profiles: &[ProfileSummary])
         .as_ref()
         .or_else(|| profile.and_then(|profile| profile.default_model.as_ref()));
     let levels = profile.and_then(|profile| profile.effort_levels.get(selected_model?));
-    // Only the levels a model lists explicitly are offered, never the common defaults:
-    // the Anthropic API client sends an effort only for models with a known mapping.
-    if profile.is_some_and(|profile| profile.provider_type == ProviderKind::Anthropic) {
+    // Only the levels a model lists explicitly are offered, never the common defaults: the
+    // Anthropic clients send an effort only for models with a known mapping. For a Claude
+    // subscription the core lists what each of its models accepts.
+    if profile.is_some_and(|profile| {
+        matches!(
+            profile.provider_type,
+            ProviderKind::Anthropic | ProviderKind::AnthropicSubscription
+        )
+    }) {
         return levels.cloned().unwrap_or_default();
-    }
-    if profile.is_some_and(|profile| profile.provider_type == ProviderKind::AnthropicSubscription) {
-        return super::effort::claude_effort_choices(
-            selected_model.map_or("", String::as_str),
-            levels.map(Vec::as_slice),
-        );
     }
     super::effort::effort_choices(levels.map(Vec::as_slice))
 }
@@ -461,8 +461,13 @@ mod tests {
         assert_eq!(state.selected, 0);
     }
 
+    // Given: a Claude subscription whose levels per model are what the core resolved
+    // When: the choices for the default model, a listed model, an empty one and an unlisted one
+    //       are asked for
+    // Then: exactly what the core listed is offered (nothing is computed here), and a model it
+    //       did not list has none
     #[test]
-    fn claude_effort_choices_resolve_default_and_restrict_model_overrides() {
+    fn claude_effort_choices_are_the_levels_the_core_resolved() {
         let profiles = [ProfileSummary {
             name: "claude".into(),
             provider_type: ProviderKind::AnthropicSubscription,
@@ -470,16 +475,19 @@ mod tests {
             default_model: Some("claude-sonnet-5-5".into()),
             effort_levels: [
                 (
+                    "claude-sonnet-5-5".into(),
+                    vec!["low".into(), "medium".into(), "high".into()],
+                ),
+                (
                     "claude-sonnet-4-5".into(),
-                    vec!["high".into(), "minimal".into(), "low".into(), "max".into()],
+                    vec!["high".into(), "low".into()],
                 ),
                 ("claude-opus-4-7".into(), vec![]),
-                ("unknown".into(), vec!["high".into()]),
             ]
             .into(),
         }];
         for (model, expected) in [
-            (None, vec!["low", "medium", "high", "xhigh", "max"]),
+            (None, vec!["low", "medium", "high"]),
             (Some("claude-sonnet-4-5"), vec!["high", "low"]),
             (Some("claude-opus-4-7"), vec![]),
             (Some("unknown"), vec![]),
