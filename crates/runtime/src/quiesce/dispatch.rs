@@ -342,7 +342,7 @@ impl AgentRuntime {
         }
         if !state.drained {
             if let Some(store) = self.shared.run_store.get()
-                && let Err(error) = store.handle.flush_resume_intents()
+                && let Err(error) = store.handle.barrier()
             {
                 state
                     .failure

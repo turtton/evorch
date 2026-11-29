@@ -161,6 +161,9 @@ impl Fixture {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("runs.db"),
+            // Keep buffered usage pending until a synchronous writer boundary.
+            flush_interval: std::time::Duration::from_secs(86_400),
+            flush_max_pending: usize::MAX,
             ..Default::default()
         };
         let storage = storage::Storage::open(config.clone()).unwrap();

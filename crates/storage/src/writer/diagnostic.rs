@@ -15,7 +15,6 @@ pub(super) fn status(
         total_bytes: file_sizes(&state.config.db_path)?.total(),
         freelist_pages: super::freelist_pages(&state.conn)?,
         requires_full_vacuum: auto_vacuum_mode(&state.conn)? == 0,
-        writes_suspended: state.writes_suspended,
     })
 }
 
@@ -56,7 +55,6 @@ pub(super) fn reclaim_step(
     Ok(crate::writer::cleanup::ReclaimStep {
         pages_attempted: pages,
         total_bytes,
-        writes_suspended: state.writes_suspended,
         maintenance_error,
     })
 }

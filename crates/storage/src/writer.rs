@@ -49,6 +49,8 @@ use state::{StartState, log_size_state, log_temp_state, run_writer_with_index, t
 type ReplyTx<T = ()> = mpsc::Sender<Result<T, StorageError>>;
 type SnapshotReplyTx<T = crate::thread_index::SnapshotReceipt> =
     mpsc::Sender<Result<T, crate::thread_index::SnapshotApiError>>;
+type IntentReplyTx<T, E = StorageError> =
+    mpsc::Sender<Result<T, crate::resume_intent::IntentCommitError<E>>>;
 type ReconcileReplyTx = mpsc::Sender<Result<ReconcileSummary, StorageError>>;
 
 // AgentRunStarted 追加で Event が大型化。Box 化は append hot path に alloc を
@@ -132,17 +134,17 @@ enum Command {
     SaveResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
         Option<String>,
-        ReplyTx,
+        IntentReplyTx<()>,
     ),
     RetireResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
-        ReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
+        IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
     ),
     StopUnregisteredResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
-        ReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
+        IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
     ),
-    FlushResumeIntents(ReplyTx),
+    Barrier(ReplyTx),
     Recovery(crate::recovery::Write, ReplyTx<crate::recovery::Written>),
     AppendIndexedNote(String, String, ReplyTx<crate::thread_index::NoteReceipt>),
     SaveSnapshotBundle(Box<crate::thread_index::SnapshotWrite>, SnapshotReplyTx),
@@ -151,7 +153,7 @@ enum Command {
         crate::resume_intent::ResumeIntentRecord,
         Option<String>,
         Option<u64>,
-        SnapshotReplyTx,
+        IntentReplyTx<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError>,
     ),
     SaveSnapshotBundleWithEvidence(
         Box<crate::thread_index::SnapshotWrite>,
@@ -250,8 +252,7 @@ enum Command {
         )>,
     ),
     ReclaimDiagnosticSpace(u64, ReplyTx<cleanup::ReclaimStep>),
-    /// Work on the lane ledger. The flag says whether writes are suspended by a storage
-    /// limit; the job decides whether that matters to it and sends its own reply.
+    /// Work on the lane ledger; the job sends its own reply.
     Lane(lanes::LaneJob),
     /// Work on the pull request tables (ADR 0043), with the same contract as `Lane`.
     PullRequest(lanes::LaneJob),
@@ -336,7 +337,7 @@ impl Storage {
         let max_event_bytes = config.hard_limits.max_event_bytes;
         let reader_config = Arc::new(config.clone());
         // Settings are applied (and versions recorded) before any command runs.
-        let index = index::IndexJob::new(&database.conn, &config, false);
+        let index = index::IndexJob::new(&database.conn, &config);
         let writer = std::thread::Builder::new()
             .name("storage-writer".into())
             .spawn(move || {
@@ -348,7 +349,6 @@ impl Storage {
                     index,
                     writer_clock,
                     StartState {
-                        writes_suspended: false,
                         soft_warned,
                         over_limit_warned: over_limit,
                         temp_warned,
@@ -693,7 +693,7 @@ impl StorageHandle {
     /// Append a complete, guarded note revision of up to 8192 bytes; empty clears it.
     ///
     /// # Errors
-    /// Returns an error for invalid bodies, suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for invalid bodies, SQLite failure or a closed writer.
     pub fn append_run_ledger(&self, run_id: &str, body: &str) -> Result<u64, StorageError> {
         let (reply, result) = mpsc::channel();
         self.0
@@ -716,7 +716,7 @@ impl StorageHandle {
     /// Save an immutable assistant reference; identical retries preserve consumption.
     ///
     /// # Errors
-    /// Rejects conflicting IDs, invalid text, suspended writes or persistence failure.
+    /// Rejects conflicting IDs, invalid text or persistence failure.
     pub fn save_assistant_reference(
         &self,
         row: &crate::AssistantReferenceRow,
@@ -740,7 +740,7 @@ impl StorageHandle {
     /// through the legacy run-completion path. Claims are not retried after a crash.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn claim_learning(
         &self,
         task: &str,
@@ -757,8 +757,7 @@ impl StorageHandle {
     /// saves return `false`. Secret-bearing content is stored as not replayable.
     ///
     /// # Errors
-    /// Rejects content over the size limit, invalid paths, suspended writes or
-    /// persistence failure.
+    /// Rejects content over the size limit, invalid paths or persistence failure.
     pub fn save_thread_start_state(
         &self,
         state: crate::thread_start::ThreadStartState,
@@ -770,8 +769,8 @@ impl StorageHandle {
     /// roles of its existing sample.
     ///
     /// # Errors
-    /// Rejects threads without a replayable start state, an empty or
-    /// secret-bearing problem, suspended writes or persistence failure.
+    /// Rejects threads without a replayable start state, an empty or secret-bearing
+    /// problem or persistence failure.
     pub fn save_eval_sample(
         &self,
         sample: crate::eval_sample::EvalSample,
@@ -782,7 +781,7 @@ impl StorageHandle {
     /// Unpin a thread's evaluation sample; returns whether one existed.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn delete_eval_sample(&self, thread_id: &str) -> Result<bool, StorageError> {
         self.request(|reply| Command::DeleteEvalSample(thread_id.into(), reply))
     }
@@ -791,7 +790,7 @@ impl StorageHandle {
     /// thread binding is updated in the same transaction.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn upsert_run_context(&self, record: &crate::RunContextRecord) -> Result<(), StorageError> {
         self.upsert_run_context_receipt(record).map(drop)
     }
@@ -800,7 +799,7 @@ impl StorageHandle {
     /// The receipt does not fence later writes.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn upsert_run_context_receipt(
         &self,
         record: &crate::RunContextRecord,
@@ -812,7 +811,7 @@ impl StorageHandle {
     /// in the same transaction; the receipt is returned after commit.
     ///
     /// # Errors
-    /// Returns an error for invalid bodies, suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for invalid bodies, SQLite failure or a closed writer.
     pub fn append_indexed_note(
         &self,
         run_id: &str,
@@ -826,7 +825,7 @@ impl StorageHandle {
     /// after commit; on error nothing was saved.
     ///
     /// # Errors
-    /// Rejects revision conflicts, invalid JSON, suspended writes, SQLite failure or a closed writer.
+    /// Rejects revision conflicts, invalid JSON, SQLite failure or a closed writer.
     pub fn save_snapshot_bundle(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -838,7 +837,8 @@ impl StorageHandle {
     /// lineage and an optional one-time reference consumption.
     ///
     /// # Errors
-    /// Rejects consumed references, invalid snapshots or evidence, suspended writes or persistence failure.
+    /// Rejects consumed references, invalid snapshots or evidence or persistence
+    /// failure.
     pub fn save_snapshot_bundle_with_evidence_and_reference_consumption(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -859,7 +859,7 @@ impl StorageHandle {
     /// Save provenance and host-input delivery receipts in the same transaction.
     ///
     /// # Errors
-    /// Rejects invalid snapshots or receipts, suspended writes or persistence failure.
+    /// Rejects invalid snapshots or receipts or persistence failure.
     pub fn save_snapshot_bundle_with_host_inputs(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -877,7 +877,8 @@ impl StorageHandle {
     /// Atomically save provenance, evidence, lineage, reference consumption and receipts.
     ///
     /// # Errors
-    /// Rejects consumed references, invalid snapshots or receipts, suspended writes or persistence failure.
+    /// Rejects consumed references, invalid snapshots or receipts or persistence
+    /// failure.
     pub fn save_snapshot_bundle_with_evidence_and_host_inputs(
         &self,
         write: &crate::thread_index::SnapshotWrite,
@@ -934,7 +935,7 @@ impl StorageHandle {
     /// Persist an idempotent evidence batch without truncating or redacting user text.
     ///
     /// # Errors
-    /// Rejects oversized or secret-bearing text, suspended writes, SQLite failure or a closed writer.
+    /// Rejects oversized or secret-bearing text, SQLite failure or a closed writer.
     pub fn record_review_evidence(
         &self,
         rows: &[crate::ReviewEvidenceRow],
@@ -945,7 +946,7 @@ impl StorageHandle {
     /// Atomically persist evidence and lineage without requiring a run snapshot.
     ///
     /// # Errors
-    /// Rejects invalid evidence, suspended writes, SQLite failure or a closed writer.
+    /// Rejects invalid evidence, SQLite failure or a closed writer.
     pub fn record_review_evidence_with_edges(
         &self,
         rows: &[crate::ReviewEvidenceRow],
@@ -957,7 +958,7 @@ impl StorageHandle {
     /// Atomically append evidence and lineage, consuming an optional approval once.
     ///
     /// # Errors
-    /// Rejects missing or consumed references, invalid evidence, suspended writes or persistence failure.
+    /// Rejects missing or consumed references, invalid evidence or persistence failure.
     pub fn append_review_evidence_with_reference_consumption(
         &self,
         rows: &[crate::ReviewEvidenceRow],
@@ -977,7 +978,7 @@ impl StorageHandle {
     /// Persist explicit lineage edges as one idempotent batch.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn record_review_lineage_edge(
         &self,
         edges: &[crate::LineageEdge],
@@ -988,7 +989,7 @@ impl StorageHandle {
     /// Atomically replace a snapshot and persist its evidence and lineage edges.
     ///
     /// # Errors
-    /// Rejects invalid snapshots or evidence, suspended writes, SQLite failure or a closed writer.
+    /// Rejects invalid snapshots or evidence, SQLite failure or a closed writer.
     pub fn upsert_run_context_with_evidence(
         &self,
         record: &crate::RunContextRecord,
@@ -1001,7 +1002,8 @@ impl StorageHandle {
     /// Atomically replace context and append evidence and lineage, consuming an approval once.
     ///
     /// # Errors
-    /// Rejects missing or consumed references, invalid snapshots or evidence, suspended writes or persistence failure.
+    /// Rejects missing or consumed references, invalid snapshots or evidence or
+    /// persistence failure.
     pub fn upsert_run_context_with_evidence_and_reference_consumption(
         &self,
         record: &crate::RunContextRecord,
@@ -1023,8 +1025,8 @@ impl StorageHandle {
     /// also applies receipt changes, returning the transitions that took effect.
     ///
     /// # Errors
-    /// Rejects missing or consumed references, invalid snapshots, evidence or
-    /// receipts, a duplicate prompt ID, suspended writes or persistence failure.
+    /// Rejects missing or consumed references, invalid snapshots, evidence or receipts,
+    /// a duplicate prompt ID or persistence failure.
     pub fn upsert_run_context_with_evidence_and_host_inputs(
         &self,
         record: &crate::RunContextRecord,
@@ -1049,8 +1051,8 @@ impl StorageHandle {
     /// Returns the snapshot identity and the transitions that took effect.
     ///
     /// # Errors
-    /// Rejects invalid snapshots or receipts, suspended writes, SQLite failure
-    /// or a closed writer; nothing is written then.
+    /// Rejects invalid snapshots or receipts, SQLite failure or a closed writer; nothing
+    /// is written then.
     pub fn upsert_run_context_with_receipts(
         &self,
         record: &crate::RunContextRecord,
@@ -1065,8 +1067,8 @@ impl StorageHandle {
     /// lineage, the approval it consumes and its receipt commit together.
     ///
     /// # Errors
-    /// Rejects missing or consumed references, oversized or secret-bearing
-    /// text, a duplicate prompt ID, suspended writes or persistence failure.
+    /// Rejects missing or consumed references, oversized or secret-bearing text, a
+    /// duplicate prompt ID or persistence failure.
     pub fn append_host_input_accepted(
         &self,
         rows: &[crate::ReviewEvidenceRow],
@@ -1089,7 +1091,7 @@ impl StorageHandle {
     /// the transitions that took effect.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn transition_host_inputs(
         &self,
         transitions: &[crate::HostInputTransition],
@@ -1101,7 +1103,7 @@ impl StorageHandle {
     /// `Unknown`; returns the changed prompt IDs.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn mark_host_inputs_unknown(
         &self,
         run_id: &str,
@@ -1126,7 +1128,7 @@ impl StorageHandle {
     /// call stored it.
     ///
     /// # Errors
-    /// Rejects an invalid record, a tombstoned run, suspended writes or SQLite failure.
+    /// Rejects an invalid record, a tombstoned run or SQLite failure.
     pub fn record_host_chat_submission(
         &self,
         submission: &crate::HostChatSubmission,
@@ -1174,7 +1176,7 @@ impl StorageHandle {
     /// Returns false when another snapshot has replaced the reservation.
     ///
     /// # Errors
-    /// Returns an error for suspended writes, SQLite failure or a closed writer.
+    /// Returns an error for SQLite failure or a closed writer.
     pub fn compare_and_swap_run_context_restore_state(
         &self,
         run_id: &str,
@@ -1443,10 +1445,9 @@ impl StorageHandle {
     /// empty, and `None` never erases a stored value.
     ///
     /// # Errors
-    /// Rejects an empty thread ID, suspended writes, SQLite failure or a closed writer.
-    /// A thread, parent thread, root run or escalation source deleted by a
-    /// confirmed retention is refused with `StorageError::Tombstoned`: nothing may
-    /// be created under it any more.
+    /// Rejects an empty thread ID, SQLite failure or a closed writer. A thread, parent
+    /// thread, root run or escalation source deleted by a confirmed retention is refused with
+    /// `StorageError::Tombstoned`: nothing may be created under it any more.
     pub fn upsert_thread_runtime(
         &self,
         thread: &crate::threads::ThreadUpsert,
@@ -1465,9 +1466,9 @@ impl StorageHandle {
     /// supplied value replaces the stored one; `None` keeps it.
     ///
     /// # Errors
-    /// Rejects the whole batch for an empty thread ID; also fails for suspended
-    /// writes, SQLite failure or a closed writer. Returns how many definitions
-    /// were left out because their thread was deleted by a confirmed retention.
+    /// Rejects the whole batch for an empty thread ID; also fails for SQLite failure or
+    /// a closed writer. Returns how many definitions were left out because their thread was
+    /// deleted by a confirmed retention.
     pub fn upsert_threads_host(
         &self,
         threads: &[crate::threads::ThreadUpsert],
@@ -1542,7 +1543,7 @@ impl StorageHandle {
     /// file only on success, so a blob a published meta names always has a row.
     ///
     /// # Errors
-    /// Fails for SQLite failure, a closed writer or suspended writes.
+    /// Fails on a SQLite error or a closed writer.
     pub fn record_artifact_ref(
         &self,
         r: crate::artifact_refs::ArtifactRef,
@@ -1580,12 +1581,12 @@ impl StorageHandle {
         self.request(Command::FlushUsage)
     }
 
-    /// FIFO durability barrier: flush buffered usage and FULL-sync the WAL,
+    /// FIFO durability barrier: flush buffered usage and FULL-checkpoint the WAL,
     /// without retention/vacuum maintenance. An incomplete/busy checkpoint is an
     /// error. Stop/join business producers first so no command remains behind
     /// the ACK. The existing writer stays alive for Arm/readback/FailedClosed.
     pub fn barrier(&self) -> Result<(), StorageError> {
-        self.request(Command::FlushResumeIntents)
+        self.request(Command::Barrier)
     }
 
     /// Run one maintenance tick: bounded 30-day diagnostic retention, thread start
@@ -1604,13 +1605,7 @@ impl StorageHandle {
     }
 
     fn request<T>(&self, command: impl FnOnce(ReplyTx<T>) -> Command) -> Result<T, StorageError> {
-        #[cfg(any(test, feature = "test-support"))]
-        REQUESTS_FORBIDDEN.with(|flag| {
-            assert!(
-                !flag.get(),
-                "synchronous storage request in memory-only scope"
-            );
-        });
+        Self::assert_requests_allowed();
         let (reply, result) = mpsc::channel();
         let command = command(reply);
         let admission = admission::scope(&command);
@@ -1623,6 +1618,16 @@ impl StorageHandle {
             .and_then(|r| r);
         Self::retain_failed_admission(&mut retention_admission, &outcome);
         outcome
+    }
+
+    fn assert_requests_allowed() {
+        #[cfg(any(test, feature = "test-support"))]
+        REQUESTS_FORBIDDEN.with(|flag| {
+            assert!(
+                !flag.get(),
+                "synchronous storage request in memory-only scope"
+            );
+        });
     }
 
     fn index_request<T>(
@@ -1967,9 +1972,18 @@ impl StorageHandle {
         admission: &mut Option<Box<dyn MutationAdmission>>,
         result: &Result<T, StorageError>,
     ) {
+        if let Err(error) = result {
+            Self::retain_persistence_failure(admission, error);
+        }
+    }
+
+    fn retain_persistence_failure(
+        admission: &mut Option<Box<dyn MutationAdmission>>,
+        error: &StorageError,
+    ) {
         if matches!(
-            result,
-            Err(StorageError::Sqlite(_) | StorageError::Io(_) | StorageError::WriterClosed)
+            error,
+            StorageError::Sqlite(_) | StorageError::Io(_) | StorageError::WriterClosed
         ) && let Some(guard) = admission
         {
             guard.persistence_failed();

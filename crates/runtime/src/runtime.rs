@@ -3152,7 +3152,7 @@ impl AgentRuntime {
     /// found at startup through the owner registry).
     ///
     /// # Errors
-    /// Storage that is suspended, closed or failing.
+    /// A closed or failing storage writer.
     pub fn mark_unreachable_host_inputs(
         &self,
         run_id: &str,

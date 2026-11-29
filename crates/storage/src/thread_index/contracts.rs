@@ -6,7 +6,7 @@ use super::{
     ExtractedIndexInput, ExtractionError, GuardedReference, IndexInput, SnapshotBundle,
     SnapshotReceipt, SnapshotWrite,
 };
-use crate::{LimitKind, RunLedgerEntry, StorageError};
+use crate::{RunLedgerEntry, StorageError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -330,7 +330,6 @@ pub enum IndexPauseReason {
 pub enum CapacityState {
     Normal,
     IndexPaused(IndexPauseReason),
-    SourceSuspended(LimitKind),
 }
 
 /// Durable adjustment phase derived from the run versions and charged totals.
@@ -353,8 +352,7 @@ pub enum IndexOperation {
 }
 
 /// Stop at P+G+R >= H or WAL+G_wal >= max_wal; resume only with +J strictly
-/// below BOTH limits and source writes resumed. IndexPaused does not imply
-/// source suspension. R/J/step bounds require measurements before job work.
+/// below BOTH limits. R/J/step bounds require measurements before job work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexCapacityStatus {
     pub state: CapacityState,

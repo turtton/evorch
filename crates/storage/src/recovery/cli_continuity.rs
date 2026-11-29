@@ -320,7 +320,7 @@ impl StorageHandle {
     /// the call. An outer error means the answer is unknown: read the grant back.
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn issue_cli_continuity(
         &self,
         binding: ContinuityBinding,
@@ -334,7 +334,7 @@ impl StorageHandle {
     /// See [`Database::mark_cli_handoff_ready`].
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn mark_cli_handoff_ready(
         &self,
         restart_id: String,
@@ -351,7 +351,7 @@ impl StorageHandle {
     /// do not assume it is still unredeemed.
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn redeem_cli_continuity(
         &self,
         binding: ContinuityBinding,
@@ -365,7 +365,7 @@ impl StorageHandle {
     /// See [`Database::revoke_cli_continuity`].
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn revoke_cli_continuity(
         &self,
         scope: RevokeScope,
@@ -378,7 +378,7 @@ impl StorageHandle {
     /// See [`Database::expire_due_cli_continuity`].
     ///
     /// # Errors
-    /// A closed writer, suspended writes or a SQLite failure.
+    /// A closed writer or a SQLite failure.
     pub fn expire_due_cli_continuity(
         &self,
         now_ms: u64,

@@ -129,7 +129,7 @@ impl Drop for SnapshotCommit<'_> {
 pub(crate) enum StorageStep {
     Snapshot,
     Save,
-    Flush,
+    Barrier,
 }
 
 /// Keep storage failure classes intact for answered-child retry policy.
@@ -270,24 +270,25 @@ impl Coordinator {
                 .map_err(|e| AdmissionError::Invalid(e.to_string()))?,
         };
         if let Some(snapshot) = snapshot {
-            // All fallible flush work precedes consumption. The following writer
-            // transaction durably commits both records, or neither of them.
-            step(StorageStep::Flush)?;
-            store.handle.flush_resume_intents()?;
             step(StorageStep::Snapshot)?;
             return store
                 .handle
                 .save_snapshot_bundle_with_resume_intent(snapshot, record, expected)
                 .map(Some)
-                .map_err(AdmissionError::Snapshot);
+                .map_err(|error| match error {
+                    storage::resume_intent::IntentCommitError::NotSent => {
+                        AdmissionError::Storage(storage::StorageError::WriterClosed)
+                    }
+                    storage::resume_intent::IntentCommitError::FlushUsage(error) => {
+                        AdmissionError::Storage(error)
+                    }
+                    storage::resume_intent::IntentCommitError::Write(error) => {
+                        AdmissionError::Snapshot(error)
+                    }
+                });
         }
         store.handle.save_resume_intent(record, expected)?;
-        step(StorageStep::Flush)?;
-        store
-            .handle
-            .flush_resume_intents()
-            .map(|()| None)
-            .map_err(AdmissionError::Storage)
+        Ok(None)
     }
     /// Serialized with quiesce. Same incarnation or another live incarnation is
     /// never admitted twice. New input during quiesce remains a durable intent.
@@ -533,18 +534,12 @@ impl Coordinator {
                     incarnation: incarnation.into(),
                     payload: serde_json::to_string(&intent).map_err(|error| error.to_string())?,
                 };
-                let outcome = if completed {
+                if completed {
                     store.handle.retire_resume_intent(record)
                 } else {
                     store.handle.stop_unregistered_resume_intent(record)
                 }
-                .map_err(|error| error.to_string())?;
-                self.storage_step(StorageStep::Flush)?;
-                store
-                    .handle
-                    .flush_resume_intents()
-                    .map_err(|error| error.to_string())?;
-                Ok(outcome)
+                .map_err(|error| error.to_string())
             } else {
                 // With no run store this is local-only. A newly attached store
                 // still uses the strict initial-insert CAS until first persisted.
@@ -657,17 +652,12 @@ impl Coordinator {
         }) {
             return Ok(false);
         }
-        let flushed = self.storage_step(StorageStep::Flush).and_then(|()| {
+        let barrier = self.storage_step(StorageStep::Barrier).and_then(|()| {
             store
                 .ok_or_else(|| "safe-point quiesce requires a run store".to_string())
-                .and_then(|store| {
-                    store
-                        .handle
-                        .flush_resume_intents()
-                        .map_err(|e| e.to_string())
-                })
+                .and_then(|store| store.handle.barrier().map_err(|e| e.to_string()))
         });
-        if let Err(error) = flushed {
+        if let Err(error) = barrier {
             let error = crate::RuntimeError::RestartStorage { reason: error };
             inner.set_failure(error.clone());
             self.changed();

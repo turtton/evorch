@@ -11,8 +11,8 @@ use crate::lanes::{
     LaneReportAppended, LaneReportInput, LaneUpdate, NewLane,
 };
 
-/// A job for the writer thread: the connection and whether writes are suspended.
-pub(super) type LaneJob = Box<dyn FnOnce(&Connection, bool) + Send>;
+/// A job for the writer thread.
+pub(super) type LaneJob = Box<dyn FnOnce(&Connection) + Send>;
 
 impl StorageHandle {
     fn lane_write<T: Send + 'static>(
@@ -35,7 +35,7 @@ impl StorageHandle {
         work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
         let mut admission = writes.then(|| self.request_admission()).flatten();
-        let outcome = self.activity_job(writes, work);
+        let outcome = self.activity_job(work);
         Self::retain_failed_admission(&mut admission, &outcome);
         outcome
     }
@@ -53,19 +53,11 @@ impl StorageHandle {
     /// not a foreground intent (the gate stamps are not moved by it).
     pub(crate) fn activity_job<T: Send + 'static>(
         &self,
-        writes: bool,
         work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
         let (reply, result) = mpsc::channel();
-        let job: LaneJob = Box::new(move |conn, suspended| {
-            let outcome = if writes && suspended {
-                Err(StorageError::Serialization(
-                    "lane writes suspended by storage limit".into(),
-                ))
-            } else {
-                work(conn)
-            };
-            let _ = reply.send(outcome);
+        let job: LaneJob = Box::new(move |conn| {
+            let _ = reply.send(work(conn));
         });
         self.0
             .send(Command::Lane(job))
@@ -80,8 +72,7 @@ impl StorageHandle {
     ///
     /// # Errors
     /// Oversized or empty input, a secret-bearing text, a reused creation key with a
-    /// different brief, an ID owned by another lane, a tombstoned thread or run,
-    /// suspended writes or a closed writer.
+    /// different brief, an ID owned by another lane, a tombstoned thread/run or a closed writer.
     pub fn create_lane(&self, new: NewLane) -> Result<LaneCreation, StorageError> {
         self.thread_ledger_job(move |conn| crate::repo::lanes::create(conn, &new))
     }
@@ -91,9 +82,8 @@ impl StorageHandle {
     /// root run becomes `root_run_id`.
     ///
     /// # Errors
-    /// `StaleRevision { kind: "generation" }` when another start won, `LaneNotFound`,
-    /// a blocked creation intent (StartBlocked), a tombstoned run, suspended writes
-    /// or a closed writer.
+    /// `StaleRevision { kind: "generation" }` when another start won, `LaneNotFound`, a
+    /// blocked creation intent (StartBlocked), a tombstoned run or a closed writer.
     pub fn start_lane_run(
         &self,
         lane_id: &str,
@@ -113,8 +103,8 @@ impl StorageHandle {
     /// cancellation or failure (permanent), never the other way round.
     ///
     /// # Errors
-    /// Invalid or secret-bearing reason (maximum 1 KiB), missing lane, suspended
-    /// writes or a closed writer. Success is the durable cancellation boundary.
+    /// Invalid or secret-bearing reason (maximum 1 KiB), missing lane or a closed
+    /// writer. Success is the durable cancellation boundary.
     pub fn block_lane_start(
         &self,
         lane_id: &str,
@@ -131,7 +121,7 @@ impl StorageHandle {
     /// blocked (`StartBlocked`); a started or unblocked lane is unchanged.
     ///
     /// # Errors
-    /// `StartBlocked`, a missing lane, suspended writes or a closed writer.
+    /// `StartBlocked`, a missing lane or a closed writer.
     pub fn resume_lane_start(&self, lane_id: &str, at_ns: i64) -> Result<LaneUpdate, StorageError> {
         let lane_id = lane_id.to_owned();
         self.lane_write(move |conn| crate::repo::lanes::resume_start(conn, &lane_id, at_ns))
@@ -142,8 +132,7 @@ impl StorageHandle {
     ///
     /// # Errors
     /// An empty or oversized report (summary over 1 KiB, over 8 artifact references,
-    /// over 4 KiB in all), a secret-bearing text, `LaneNotFound`, suspended writes or
-    /// a closed writer.
+    /// over 4 KiB in all), a secret-bearing text, `LaneNotFound` or a closed writer.
     pub fn append_lane_report(
         &self,
         lane_id: &str,
@@ -167,7 +156,7 @@ impl StorageHandle {
     ///
     /// # Errors
     /// `StaleRevision { kind: "brief" }`, an invalid brief or one whose policy differs
-    /// from the lane's, `LaneNotFound`, suspended writes or a closed writer.
+    /// from the lane's, `LaneNotFound` or a closed writer.
     pub fn revise_lane_brief(
         &self,
         lane_id: &str,
@@ -185,7 +174,7 @@ impl StorageHandle {
     /// time only moves forward. Reads and monitor ticks must not call this.
     ///
     /// # Errors
-    /// `LaneNotFound`, suspended writes or a closed writer.
+    /// `LaneNotFound` or a closed writer.
     pub fn touch_lane_activity(
         &self,
         lane_id: &str,
@@ -200,8 +189,7 @@ impl StorageHandle {
     /// key is new, `false` for a repeat. The vessel for the delivery contract of Phase 1c.
     ///
     /// # Errors
-    /// `StaleRevision { kind: "management" }`, `LaneNotFound`, suspended writes or a
-    /// closed writer.
+    /// `StaleRevision { kind: "management" }`, `LaneNotFound` or a closed writer.
     pub fn register_lane_delivery_key(
         &self,
         lane_id: &str,
@@ -233,8 +221,8 @@ impl StorageHandle {
     /// lane; a cursor whose listing was evicted is `LaneCursor(Stale)`.
     ///
     /// # Errors
-    /// `LaneCursor(..)` for a stale, foreign or malformed cursor, an empty lead,
-    /// suspended writes (a first page may store its listing) or a closed writer.
+    /// `LaneCursor(..)` for a stale, foreign or malformed cursor, an empty lead, or a
+    /// closed writer. A first page may store its listing.
     pub fn lane_list(&self, request: LaneListRequest) -> Result<LaneListPage, StorageError> {
         self.lane_write(move |conn| crate::repo::lanes::list(conn, &request))
     }

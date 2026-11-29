@@ -19,9 +19,6 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::UpsertRunContextWithReceipts(..)
         | Command::AdvanceHandoff(..)
         | Command::ConversationPlan(..)
-        | Command::SaveResumeIntent(..)
-        | Command::RetireResumeIntent(..)
-        | Command::StopUnregisteredResumeIntent(..)
         | Command::Recovery(..)
         | Command::CompareAndSwapRunContextRestoreState(..)
         | Command::InvalidateRunContext(..)
@@ -42,7 +39,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         }
         // Notes, usage, index/diagnostic/reclaim maintenance and reads do not
         // admit execution, change membership or alter canonical protections.
-        // Snapshot and lane commands have their own ACK-scoped wrappers.
+        // Snapshot, resume-intent and lane commands have their own ACK-scoped wrappers.
         Command::History(..)
         | Command::UpsertThreadGoalUsage(..)
         | Command::Usage(..)
@@ -63,9 +60,12 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::ClaimLearning(..)
         | Command::LearningJob(..)
         | Command::SaveThreadStartState(..)
-        | Command::FlushResumeIntents(..)
+        | Command::Barrier(..)
         | Command::AppendIndexedNote(..)
         | Command::SaveSnapshotBundle(..)
+        | Command::SaveResumeIntent(..)
+        | Command::RetireResumeIntent(..)
+        | Command::StopUnregisteredResumeIntent(..)
         | Command::SaveSnapshotBundleWithResumeIntent(..)
         | Command::SaveSnapshotBundleWithEvidence(..)
         | Command::HostInputReceipts(..)
