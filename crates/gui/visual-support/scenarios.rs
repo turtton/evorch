@@ -69,6 +69,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["Tool approval needed", "Question for you", "Message"],
     },
     ScenarioSpec {
+        id: "tool-calls",
+        required: &["Failed", "Message"],
+    },
+    ScenarioSpec {
         id: "settings-models",
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
@@ -137,10 +141,14 @@ fn view<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
 }
 
 fn message(index: u64, role: &str, text: &str) -> CommittedMessage {
+    tool_message(index, role, text, "succeeded")
+}
+
+fn tool_message(index: u64, role: &str, text: &str, status: &str) -> CommittedMessage {
     let tool = (role == "tool").then(|| {
         json!({
             "tool_name": "shell", "call_id": format!("call-{index}"),
-            "input_summary": text.lines().next().unwrap_or(""), "status": "succeeded",
+            "input_summary": text.lines().next().unwrap_or(""), "status": status,
         })
     });
     view(json!({
@@ -501,6 +509,27 @@ impl Built {
         }
     }
 
+    /// A first turn whose calls fold once the person writes again, and a second turn whose
+    /// calls stay in sight with one that failed.
+    fn show_tool_calls(&mut self) {
+        let history = vec![
+            message(0, "user", "ログイン処理の呼び出し箇所を調べてください。"),
+            message(1, "assistant", "`redirect_to` の呼び出しを検索します。"),
+            message(2, "tool", "rg redirect_to src/auth"),
+            message(3, "tool", "sed -n 30,60p src/auth/login.rs"),
+            message(4, "user", "テストも実行してください。"),
+            message(5, "assistant", "テストを実行します。"),
+            message(6, "tool", "cargo build -p auth"),
+            tool_message(7, "tool", "cargo test -p auth", "failed"),
+        ];
+        self.shared
+            .lock()
+            .expect("the fixture is not poisoned")
+            .cache
+            .history
+            .insert("thr-1".into(), history);
+    }
+
     /// Runs frames and answers what the screen asks from the fixture until it asks nothing
     /// more and the workspace feature has what it needs.
     fn settle(&mut self) -> Result<(), String> {
@@ -747,6 +776,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         .find(|spec| spec.id == id)
         .ok_or_else(|| format!("unknown scenario {id:?}"))?;
     let mut built = Built::new(id == "attention");
+    if id == "tool-calls" {
+        built.show_tool_calls();
+    }
     built.settle()?;
     if id == "settings-models" {
         built.open_model_settings()?;

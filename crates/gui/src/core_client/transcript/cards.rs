@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use egui::{Align, Label, Layout, RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType};
+use egui::{Align, Color32, Label, Layout, RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType};
 use workbench_protocol::{ids::RunId, namespaces::execution::ToolActivityStatus, views::*};
 
 use super::{
@@ -36,6 +36,9 @@ struct Head<'a> {
     /// Shown only for the tools whose time is shown at all.
     time: Option<Duration>,
 }
+
+/// Seconds a running call's mark takes to turn once.
+const SPIN_PERIOD: f64 = 1.0;
 
 /// An input, a result or details taller than this scroll inside their card.
 const SECTION_MAX_HEIGHT: f32 = 320.0;
@@ -167,9 +170,10 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
     });
 }
 
-fn header(ui: &mut Ui, open: bool, head: &Head<'_>) {
+/// Draws the header, and says whether it is in view.
+fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
     let failed = head.outcome == Outcome::Finished(ToolActivityStatus::Failed);
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         let caret = if open {
             icons::CARET_DOWN
         } else {
@@ -184,20 +188,17 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) {
         let name = RichText::new(icons::with_icon(icons::WRENCH, head.name)).color(color);
         ui.add(Label::new(name).selectable(false));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (glyph, color, name) = match head.outcome {
-                Outcome::Running => (icons::CIRCLE_NOTCH, palette().TEXT_MUTED, "Running"),
-                Outcome::Finished(ToolActivityStatus::Succeeded) => {
-                    (icons::CHECK, palette().SUCCESS, "Succeeded")
-                }
+            match head.outcome {
+                Outcome::Running => running_mark(ui),
+                // A success is the usual end of a call: only the other ends are marked.
+                Outcome::Finished(ToolActivityStatus::Succeeded) => {}
                 Outcome::Finished(ToolActivityStatus::Failed) => {
-                    (icons::X, palette().ERROR_FG, "Failed")
+                    status_mark(ui, icons::X, palette().ERROR_FG, "Failed");
                 }
                 Outcome::Finished(ToolActivityStatus::Interrupted) => {
-                    (icons::WARNING, palette().WARNING_FG, "Interrupted")
+                    status_mark(ui, icons::WARNING, palette().WARNING_FG, "Interrupted");
                 }
-            };
-            let status = ui.add(Label::new(RichText::new(glyph).color(color)).selectable(false));
-            status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
+            }
             if let Some(time) = head.time {
                 let time = muted(format_time(time)).size(FONT_SMALL);
                 ui.add(Label::new(time).selectable(false));
@@ -208,13 +209,39 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) {
             }
         });
     });
+    ui.is_rect_visible(row.response.rect)
+}
+
+fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
+    let status = ui.add(Label::new(RichText::new(glyph).color(color)).selectable(false));
+    status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
+}
+
+/// The mark of a running call: the notch turning once every [`SPIN_PERIOD`] seconds. It only
+/// turns as often as [`live`] has the card redrawn while it is in view.
+fn running_mark(ui: &mut Ui) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = palette().TEXT_MUTED;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(icons::CIRCLE_NOTCH.to_owned(), font, color);
+    let (rect, status) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Running"));
+    if ui.is_rect_visible(rect) {
+        let turn = ui.input(|input| input.time) / SPIN_PERIOD;
+        let angle = (turn.fract() as f32) * std::f32::consts::TAU;
+        ui.painter().add(
+            egui::epaint::TextShape::new(rect.min, galley, color)
+                .with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER),
+        );
+    }
 }
 
 /// Draws the calls the core says are running (and those just finished whose rows are not
 /// here yet), after the committed ones. A running card is open until it is pressed, a
 /// finished one closed; a card the person pressed keeps its state either way, and the same
 /// state carries over to the committed card that replaces it. True while a running call's
-/// time is in view and has to be redrawn as it advances.
+/// header is in view and has to be redrawn as its time and mark advance.
 pub(super) fn live(
     ui: &mut Ui,
     env: &mut Env<'_, '_>,
@@ -244,6 +271,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
     let tool = &live.tool;
     let time = live.time(now);
     let mut ticking = false;
+    let mut header_in_view = false;
     ui.push_id(("tool-card", tool.run.as_str(), &tool.call_id), |ui| {
         let id = open_id(&tool.run, &tool.call_id);
         let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(live.running()));
@@ -256,7 +284,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
                     outcome: live.outcome(),
                     time,
                 };
-                header(ui, open, &head);
+                header_in_view = header(ui, open, &head);
                 if open && let Some(input) = &tool.input {
                     ui.add_space(SP_1);
                     // Read only once the line standing for the unread input is in view.
@@ -267,7 +295,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
         if scope.response.clicked() {
             ui.data_mut(|data| data.insert_temp(id, !open));
         }
-        ticking = live.running() && time.is_some() && ui.is_rect_visible(scope.response.rect);
+        ticking = live.running() && header_in_view;
     });
     ticking
 }
