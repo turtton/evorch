@@ -273,53 +273,126 @@ fn list_row_is_one_line_with_status_and_observed_time_and_detail_holds_the_whole
     harness.run();
     harness.get_by_label("seen —");
 }
-// Given: a 220 pt panel and long commands / When: the rows are drawn
-// Then: each row stays one line high, and the text actually shown (laid out with the row's
-// own width) keeps the status and the observed time whole, cutting only handle and command.
+// Given: every state the core can report, with a known and an unknown observed time, and a
+// long command / When: a row is laid out at the width a 220 pt panel gives it
+// Then: the status and the time are whole and fit before the command, and the row height does
+// not change; the detail of a failed job (exit code included) stays inside the panel.
 #[test]
-fn in_a_narrow_panel_status_and_time_stay_whole_and_only_the_command_is_cut() {
-    use crate::theme::style::visuals_for;
-    let mut catalog = mixed_catalog();
-    let mut failed = job("run", "failed", ShellJobState::Completed);
-    failed.exit_code = Some(127);
-    failed.command = Some("x".repeat(500));
-    catalog.insert(failed);
-    let mut long = job("run", "long", ShellJobState::Running);
-    long.command = Some("y".repeat(500));
-    catalog.insert(long);
-    let views: Vec<_> = catalog.jobs.values().cloned().collect();
-    let durations: Vec<_> = catalog
-        .jobs
-        .keys()
-        .map(|key| catalog.duration(key))
+fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut() {
+    use crate::theme::style::{ThemePreset, visuals_for};
+    let (clock, now) = fake_clock();
+    let mut catalog = JobCatalog::with_clock(clock);
+    let states = [
+        (ShellJobState::Completed, Some(0)),
+        (ShellJobState::Completed, Some(127)),
+        (ShellJobState::Failed, Some(127)),
+        (ShellJobState::Failed, None),
+        (ShellJobState::TimedOut, None),
+        (ShellJobState::Cancelled, None),
+        (ShellJobState::Interrupted, None),
+    ];
+    let mut uid = 0;
+    let mut add = |catalog: &mut JobCatalog, state, exit_code, known: Option<Duration>| {
+        uid += 1;
+        let mut j = job("run", &format!("uid-{uid}"), ShellJobState::Running);
+        j.command = Some("x".repeat(500));
+        j.exit_code = exit_code;
+        if let Some(took) = known {
+            catalog.insert(j.clone());
+            *now.lock().unwrap() += took;
+        }
+        j.state = state;
+        catalog.insert(j.clone());
+        j
+    };
+    let mut jobs = Vec::new();
+    for took in [
+        Some(Duration::from_secs(65)),
+        Some(Duration::from_secs(43_140)),
+        None,
+    ] {
+        for (state, code) in states {
+            jobs.push(add(&mut catalog, state, code, took));
+        }
+    }
+    let live = add(
+        &mut catalog,
+        ShellJobState::Running,
+        None,
+        Some(Duration::ZERO),
+    );
+    *now.lock().unwrap() += Duration::from_secs(65);
+    jobs.push(live);
+    let durations: Vec<_> = jobs
+        .iter()
+        .map(|j| catalog.duration(&(j.run.clone(), j.job_uid.clone())))
         .collect();
+    assert!(durations.iter().any(Option::is_none));
+
+    let mut harness = panel_harness(
+        {
+            let mut one = JobCatalog::default();
+            one.insert(jobs[0].clone());
+            one
+        },
+        220.0,
+    );
+    harness.run();
+    let ctx = harness.ctx.clone();
+    let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+    let visuals = visuals_for(ThemePreset::Graphite);
+    let probe = Row::layout(
+        &ctx,
+        &font,
+        &visuals,
+        egui::Color32::WHITE,
+        &jobs[0],
+        None,
+        0.0,
+    );
+    let width = harness.get_by_label(&probe.label).rect().width();
+    let mut height = None;
+    for (view, duration) in jobs.iter().zip(durations) {
+        let row = Row::layout(
+            &ctx,
+            &font,
+            &visuals,
+            egui::Color32::WHITE,
+            view,
+            duration,
+            width,
+        );
+        let (status, _) = status(view);
+        assert_eq!(row.status.rows[0].row.text(), status);
+        assert_eq!(row.seen.rows[0].row.text(), seen(duration));
+        assert!(
+            row.fixed_width() <= width,
+            "{}: status and time need {} of {width}",
+            row.label,
+            row.fixed_width()
+        );
+        assert!(
+            row.tail.is_some(),
+            "{}: no room is left for the command",
+            row.label
+        );
+        assert_eq!(*height.get_or_insert(row.height()), row.height());
+    }
+
+    let mut failed = job("run", "failed", ShellJobState::Failed);
+    failed.exit_code = Some(127);
+    let mut catalog = JobCatalog::default();
+    catalog.insert(failed);
     let mut harness = panel_harness(catalog, 220.0);
     harness.run();
-    let visuals = visuals_for(crate::theme::style::ThemePreset::Graphite);
-    let style = harness.ctx.global_style();
-    let font = egui::TextStyle::Button.resolve(&style);
-    let mut height = None;
-    for (view, duration) in views.iter().zip(durations) {
-        let full = row_job(font.clone(), &visuals, egui::Color32::WHITE, view, duration);
-        let label = full.text.clone();
-        let node = harness.get_by_label(&label);
-        let rect = node.rect();
-        assert_eq!(*height.get_or_insert(rect.height()), rect.height());
-        let mut cut = full.clone();
-        cut.wrap = egui::text::TextWrapping::truncate_at_width(
-            rect.width() - 2.0 * style.spacing.button_padding.x,
-        );
-        let galley = harness.ctx.fonts_mut(|fonts| fonts.layout_job(cut));
-        let shown = galley.rows[0].row.text();
-        let (status, _) = status(view);
-        let head = format!("{status} · {}", seen(duration));
-        assert!(shown.starts_with(&head), "{shown:?} cuts {head:?}");
-    }
-    harness.get_by_label_contains("exit 127 ").click();
+    harness.get_by_label_contains("failed · seen —").click();
     harness.run();
-    for label in ["exit 127", "seen —", "job-1"] {
-        let right = harness.get_by_label(label).rect().right();
-        assert!(right <= 220.0, "{label} sticks out of the panel: {right}");
+    for label in ["failed", "exit 127", "seen —", "job-1"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.right() <= 220.0,
+            "{label} sticks out of the panel: {rect:?}"
+        );
     }
 }
 /// WCAG-style contrast ratio between two opaque colours.

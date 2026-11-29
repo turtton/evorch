@@ -95,10 +95,7 @@ fn status(job: &ShellJobView) -> (String, Tone) {
             Some(c) if c != 0 => (format!("exit {c}"), Tone::Failure),
             _ => (format!("exit {}", code.unwrap_or(0)), Tone::Success),
         },
-        ShellJobState::Failed => (
-            code.map_or("failed".into(), |c| format!("failed (exit {c})")),
-            Tone::Failure,
-        ),
+        ShellJobState::Failed => ("failed".into(), Tone::Failure),
         ShellJobState::TimedOut => ("timed out".into(), Tone::Failure),
         ShellJobState::Cancelled => ("cancelled".into(), Tone::Stopped),
         ShellJobState::Interrupted => ("interrupted".into(), Tone::Stopped),
@@ -113,11 +110,10 @@ fn tone_color(visuals: &egui::Visuals, tone: Tone) -> egui::Color32 {
     }
 }
 /// Hover text on every observed time: it is not the core's run time.
-const OBSERVED_NOTE: &str = "Time this connection observed the job running (not the core's run time). \
+const OBSERVED_NOTE: &str = "Time observed since the current subscription first saw this job running (not the core's run time). \
      — means the start was not seen, e.g. the job was already finished when first received.";
 /// `seen 1m 5s`: the time is what this client observed, so it reads `seen`; `—` when the start
-/// was never seen. A row puts it right after the status, so a narrow row cuts the handle and
-/// the command before it.
+/// was never seen.
 fn seen(duration: Option<Duration>) -> String {
     let text = duration.map_or("—".into(), |d| {
         if d < Duration::from_secs(60) {
@@ -128,38 +124,73 @@ fn seen(duration: Option<Duration>) -> String {
     });
     format!("seen {text}")
 }
-/// A list row: the coloured status, then the time, handle and the command's first line.
-fn row_job(
-    font: egui::FontId,
-    visuals: &egui::Visuals,
-    text_color: egui::Color32,
-    job: &ShellJobView,
-    duration: Option<Duration>,
-) -> egui::text::LayoutJob {
-    let (status, tone) = status(job);
-    let mut text = egui::text::LayoutJob::default();
-    text.append(
-        &status,
-        0.0,
-        egui::TextFormat::simple(font.clone(), tone_color(visuals, tone)),
-    );
-    let rest = format!(
-        " · {} · {} · {}",
-        seen(duration),
-        job.handle,
-        summary(job.command.as_deref())
-    );
-    text.append(&rest, 0.0, egui::TextFormat::simple(font, text_color));
-    text
+const ROW_PAD: f32 = 4.0;
+const ROW_GAP: f32 = 8.0;
+/// A list row laid out for one width. The status and the observed time are whole, never cut;
+/// only what is left of the width goes to the handle and the command, which are elided.
+struct Row {
+    status: std::sync::Arc<egui::Galley>,
+    seen: std::sync::Arc<egui::Galley>,
+    tail: Option<std::sync::Arc<egui::Galley>>,
+    label: String,
+}
+impl Row {
+    fn layout(
+        ctx: &egui::Context,
+        font: &egui::FontId,
+        visuals: &egui::Visuals,
+        text_color: egui::Color32,
+        job: &ShellJobView,
+        duration: Option<Duration>,
+        width: f32,
+    ) -> Self {
+        let (status, tone) = status(job);
+        let seen = seen(duration);
+        let tail = format!("{} · {}", job.handle, summary(job.command.as_deref()));
+        let label = format!("{status} · {seen} · {tail}");
+        let layout = |text: String, color| {
+            let job = egui::text::LayoutJob::simple_singleline(text, font.clone(), color);
+            ctx.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        let status = layout(status, tone_color(visuals, tone));
+        let seen = layout(seen, text_color);
+        let left = width - 2.0 * ROW_PAD - status.size().x - seen.size().x - 2.0 * ROW_GAP;
+        let tail = (left > 0.0).then(|| {
+            let mut job = egui::text::LayoutJob::simple_singleline(tail, font.clone(), text_color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(left);
+            ctx.fonts_mut(|fonts| fonts.layout_job(job))
+        });
+        Self {
+            status,
+            seen,
+            tail,
+            label,
+        }
+    }
+    /// Width the status and time need, without the elided rest.
+    #[cfg(test)]
+    fn fixed_width(&self) -> f32 {
+        2.0 * ROW_PAD + self.status.size().x + self.seen.size().x + 2.0 * ROW_GAP
+    }
+    fn height(&self) -> f32 {
+        self.status.size().y
+    }
+    fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let painter = painter.with_clip_rect(rect);
+        let mut x = rect.left() + ROW_PAD;
+        let galleys = [Some(&self.status), Some(&self.seen), self.tail.as_ref()];
+        for galley in galleys.into_iter().flatten() {
+            let y = rect.center().y - galley.size().y / 2.0;
+            painter.galley(egui::pos2(x, y), galley.clone(), egui::Color32::PLACEHOLDER);
+            x += galley.size().x + ROW_GAP;
+        }
+    }
 }
 /// The fill behind a selected row. The theme's selection fill is the accent in Graphite and the
 /// warning colour in High Contrast, which the status colours there match. Row text is the
 /// palette's `TEXT`: the muted default falls under 3:1 on it in Tokyo Night.
 fn selected_fill(palette: &crate::theme::tokens::Palette) -> egui::Color32 {
     palette.ACTIVE_ROW
-}
-fn selected_style(visuals: &mut egui::Visuals, palette: &crate::theme::tokens::Palette) {
-    visuals.selection.bg_fill = selected_fill(palette);
 }
 #[derive(Default, Clone)]
 pub(crate) struct Tail {
@@ -324,27 +355,51 @@ impl ShellJobsPanel {
                         for (key, job) in jobs {
                             running |= job.state == ShellJobState::Running;
                             let palette = crate::theme::tokens::palette();
-                            let text = row_job(
-                                egui::TextStyle::Button.resolve(ui.style()),
+                            let selected = self.selected.as_ref() == Some(key);
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let width = ui.available_width();
+                            let row = Row::layout(
+                                ui.ctx(),
+                                &font,
                                 ui.visuals(),
                                 palette.TEXT,
                                 job,
                                 catalog.duration(key),
+                                width,
                             );
-                            let selected = self.selected.as_ref() == Some(key);
-                            let row = ui
-                                .scope(|ui| {
-                                    let mut button =
-                                        egui::Button::selectable(selected, text).truncate();
-                                    if selected {
-                                        selected_style(ui.visuals_mut(), &palette);
-                                        button =
-                                            button.stroke(egui::Stroke::new(1.0, palette.ACCENT));
-                                    }
-                                    ui.add(button)
-                                })
-                                .inner;
-                            if row
+                            let size =
+                                egui::vec2(width, row.height().max(ui.spacing().interact_size.y));
+                            let (rect, response) =
+                                ui.allocate_exact_size(size, egui::Sense::click());
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
+                                    &row.label,
+                                )
+                            });
+                            if ui.is_rect_visible(rect) {
+                                let painter = ui.painter();
+                                let round = ui.visuals().widgets.inactive.corner_radius;
+                                if selected {
+                                    painter.rect_filled(rect, round, selected_fill(&palette));
+                                    painter.rect_stroke(
+                                        rect,
+                                        round,
+                                        egui::Stroke::new(1.0, palette.ACCENT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else if response.hovered() {
+                                    painter.rect_filled(
+                                        rect,
+                                        round,
+                                        ui.visuals().widgets.hovered.weak_bg_fill,
+                                    );
+                                }
+                                row.paint(painter, rect);
+                            }
+                            if response
                                 .on_hover_text(format!(
                                     "run {} · {}\n{OBSERVED_NOTE}",
                                     job.run, job.job_uid
@@ -366,6 +421,11 @@ impl ShellJobsPanel {
                     let (status, tone) = status(job);
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(tone_color(ui.visuals(), tone), status);
+                        if job.state == ShellJobState::Failed
+                            && let Some(code) = job.exit_code
+                        {
+                            ui.label(format!("exit {code}"));
+                        }
                         ui.label(seen(catalog.duration(key)))
                             .on_hover_text(OBSERVED_NOTE);
                         ui.label(&job.handle);
