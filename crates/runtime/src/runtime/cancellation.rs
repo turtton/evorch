@@ -446,6 +446,7 @@ pub(crate) enum HookPoint {
     TerminalRegistered,
     TerminalRetiring,
     TerminalIntentRetired,
+    RunReturning,
     CancelGate,
     SubtreeCollected,
     AdmissionReady,

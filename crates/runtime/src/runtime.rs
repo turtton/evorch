@@ -90,6 +90,7 @@ use crate::mailbox::{PushError, RunMailbox};
 use crate::prompt::{
     CatalogBuildInput, PromptCompositionError, SystemPromptCatalog, build_catalog,
 };
+use crate::quiesce::dispatch::DispatchGuard;
 use crate::rules::RulesSource;
 use crate::run::{RunConfig, WorkspaceInspection};
 
@@ -390,6 +391,12 @@ struct PreparedRunCandidate {
     worker_slot: Option<Result<tokio::sync::OwnedSemaphorePermit, String>>,
     prompt_origin: Option<crate::PromptOrigin>,
     review_run: crate::escalation_review::ReviewRunContext,
+}
+
+#[derive(Default)]
+struct RunReturn {
+    learning: Option<Arc<crate::learning_suspend::LearningExecution>>,
+    dispatch: Option<DispatchGuard>,
 }
 
 pub(crate) struct RunEntry {
@@ -2393,14 +2400,16 @@ impl AgentRuntime {
         }
         let finish = weak.clone();
         let join = tokio::spawn(async move {
-            let learning_tail=async move {
+            let RunReturn { learning, dispatch: _dispatch } = async move {
             let learning = if let Some(mut gate) = start_gate {
                 while !*gate.borrow_and_update() {
                     if gate.changed().await.is_err() {
-                        return None;
+                        return RunReturn::default();
                     }
                 }
-                let shared = weak.upgrade()?;
+                let Some(shared) = weak.upgrade() else {
+                    return RunReturn::default();
+                };
                 let runtime = AgentRuntime { shared };
                 let model = task
                     .recovery_model
@@ -2455,7 +2464,7 @@ impl AgentRuntime {
                             &task.publication.incarnation(),
                             crate::quiesce::StopReason::Terminal,
                         );
-                        let _dispatch = runtime.publish_terminal(
+                        let dispatch = runtime.publish_terminal(
                             task.run_id,
                             LifecycleEvent::AgentRunStateChanged {
                                 run_id: task.run_id.to_string(),
@@ -2464,8 +2473,9 @@ impl AgentRuntime {
                                 reason: Some(reason), waiting: None,
                             },
                         );
+                        return RunReturn { learning: None, dispatch };
                     }
-                    return None;
+                    return RunReturn::default();
                 }
                 None => None,
             };
@@ -2484,11 +2494,16 @@ impl AgentRuntime {
             });
             Self::run_guarded_learning_tail(weak, task, channels, learning).await
             }.await;
-            // The dispatch scope AND whole run body, including slot and monitor,
-            // returned normally before either completion receipt is issued.
+            // The run body (including slot and monitor) has returned, but the
+            // terminal dispatch guard must outlive the receipts and their
+            // runtime reference. Shared can hold the exclusive DB writer lease.
             if let Some(shared) = finish.upgrade() {
                 let runtime = AgentRuntime { shared };
-                if let Some(entry) = learning_tail {
+                #[cfg(test)]
+                if let Ok(execution) = runtime.execution_snapshot(run_id) {
+                    runtime.execution_hook(HookPoint::RunReturning, &execution);
+                }
+                if let Some(entry) = learning {
                     runtime.learning_returned(&entry).await;
                 }
                 runtime.shared.learning_executions.internal_returned(run_id);
@@ -2507,8 +2522,11 @@ impl AgentRuntime {
         channels: LoopChannels,
         learning: Option<crate::memory_lifecycle::PendingLearning>,
     ) {
-        if let Some(entry) =
-            Self::run_guarded_learning_tail(weak.clone(), task, channels, learning).await
+        let RunReturn {
+            learning,
+            dispatch: _dispatch,
+        } = Self::run_guarded_learning_tail(weak.clone(), task, channels, learning).await;
+        if let Some(entry) = learning
             && let Some(shared) = weak.upgrade()
         {
             AgentRuntime { shared }.learning_returned(&entry).await;
@@ -2520,27 +2538,40 @@ impl AgentRuntime {
         task: RunTask,
         channels: LoopChannels,
         learning: Option<crate::memory_lifecycle::PendingLearning>,
-    ) -> Option<Arc<crate::learning_suspend::LearningExecution>> {
+    ) -> RunReturn {
         let run_id = task.run_id;
         let plan_authority = task.mailbox.clone();
         match crate::panic_capture::catch_panic(run_agent(weak.clone(), task, channels)).await {
             Ok(dispatch) => {
-                if let Some(learning) = learning {
-                    if let Some(dispatch) = dispatch {
-                        return dispatch.scope(learning.complete(weak, run_id)).await;
+                let learning = match (learning, &dispatch) {
+                    (Some(learning), Some(dispatch)) => {
+                        dispatch
+                            .clone()
+                            .scope(learning.complete(weak, run_id))
+                            .await
                     }
-                    tracing::warn!(%run_id,"learning skipped without terminal dispatch lineage");
-                }
+                    (Some(_), None) => {
+                        tracing::warn!(%run_id,"learning skipped without terminal dispatch lineage");
+                        None
+                    }
+                    (None, _) => None,
+                };
+                RunReturn { learning, dispatch }
             }
             Err(panic) => {
-                if let Some(shared) = weak.upgrade() {
-                    let _dispatch = AgentRuntime { shared }
+                let dispatch = if let Some(shared) = weak.upgrade() {
+                    AgentRuntime { shared }
                         .run_panicked(run_id, panic, plan_authority)
-                        .await;
+                        .await
+                } else {
+                    None
+                };
+                RunReturn {
+                    learning: None,
+                    dispatch,
                 }
             }
         }
-        None
     }
 
     pub(crate) fn spawn_lane_root(
