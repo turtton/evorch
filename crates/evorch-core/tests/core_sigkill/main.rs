@@ -16,6 +16,8 @@ mod peer;
 #[cfg(target_os = "linux")]
 mod product;
 #[cfg(target_os = "linux")]
+mod pty;
+#[cfg(target_os = "linux")]
 mod t_controller;
 #[cfg(target_os = "linux")]
 mod test_callers;
