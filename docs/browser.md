@@ -388,7 +388,8 @@ renderer:
   exits cleanly or is killed lets go of its own tab only.
 
 The core of the test starts the renderer under a process-guard bundle, so prepare one
-and run through `scripts/guard-cargo.sh` as CI does (the `cef-e2e` job):
+and run through `scripts/guard-cargo.sh` as CI does (the `cef-e2e` job). The bundle
+script needs `jq` on `PATH`; install it first if your environment does not have it:
 
 ```sh
 nix develop

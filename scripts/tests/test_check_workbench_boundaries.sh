@@ -241,11 +241,11 @@ run_case a_local_crate_outside_the_workspace_without_path_dependencies_is_allowe
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"serde"}]}
 SPEC
 
-run_case a_member_declaring_a_path_dependency_on_a_local_crate_outside_the_workspace_is_refused fail "gui declares path dependency relay [normal; declared] at /fixture/vendor/relay" <<SPEC
+run_case a_member_declaring_a_path_dependency_on_a_local_crate_outside_the_workspace_is_refused fail "gui declares path dependency relay [normal; declared] at \"/fixture/vendor/relay\"" <<SPEC
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay"}]}
 SPEC
 
-run_case a_local_crate_with_an_unenabled_optional_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional] at /fixture/crates/runtime" <<SPEC
+run_case a_local_crate_with_an_unenabled_optional_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional] at \"/fixture/crates/runtime\"" <<SPEC
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false}]}
 SPEC
 
@@ -261,11 +261,19 @@ run_case a_local_crate_with_a_dev_path_dependency_is_refused fail "relay@1.0.0 d
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"storage","kind":"dev","resolved":false}]}
 SPEC
 
+run_case a_path_with_a_tab_in_it_is_refused_not_misread fail 'at "/elsewhere/a\tb"' <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/elsewhere/a\tb"}]}
+SPEC
+
+run_case a_path_with_a_tab_and_a_member_name_after_it_is_refused fail 'at "/fixture/crates/runtime\t/fixture/crates/runtime"' <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/fixture/crates/runtime\t/fixture/crates/runtime"}]}
+SPEC
+
 run_case a_member_depending_on_a_local_crate_outside_the_workspace_that_has_path_dependencies_is_refused fail "relay@1.0.0 declares path dependency workbench-client" <<SPEC
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"workbench-host","to":"relay","patched":true},{"from":"relay","to":"workbench-client"}]}
 SPEC
 
-run_case a_path_dependency_that_names_a_crate_outside_the_member_directories_is_refused fail "gui declares path dependency runtime [normal; declared] at /elsewhere/runtime" <<SPEC
+run_case a_path_dependency_that_names_a_crate_outside_the_member_directories_is_refused fail "gui declares path dependency runtime [normal; declared] at \"/elsewhere/runtime\"" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/elsewhere/runtime"}]}
 SPEC
 

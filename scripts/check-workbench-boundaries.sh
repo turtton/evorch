@@ -146,11 +146,14 @@ fi
 # "resolved" edges come from the resolve graph (package ids); "declared" edges
 # come from each manifest and so also cover optional and target-specific
 # dependencies that the resolved graph may leave out.
-#                    P <from> <dependency> <kind> <note> <path> <ok>
+#                    P <from> <dependency> <kind> <note> <path-as-json> <ok>
 #                      one line per path dependency (`source == null`) that any
 #                      package in the metadata declares; ok is 1 when the
 #                      declaring package is a workspace member and the path is a
 #                      member directory (path dependencies go member -> member).
+#                      The verdict is decided in jq, on the path itself; the path in
+#                      the line is JSON-encoded for display only, so a tab or a
+#                      newline in it cannot shift the fields.
 cat > "$work/edges.jq" <<'JQ'
 . as $m
 | if $m.resolve == null then error("metadata has no resolve graph; run cargo metadata without --no-deps") else . end
@@ -177,7 +180,7 @@ cat > "$work/edges.jq" <<'JQ'
   ($m.packages[] | . as $p | .dependencies[] | select(.source == null)
     | . as $d
     | (($wsid[$p.id] // false) and ($memberdirs | index($d.path // "")) != null) as $ok
-    | "P\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))\t\($d.path // "")\t\(if $ok then 1 else 0 end)")
+    | "P\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))\t\($d.path // "" | tojson)\t\(if $ok then 1 else 0 end)")
 JQ
 jq -r -f "$work/edges.jq" "$work/metadata.json" > "$work/edges.tsv"
 
