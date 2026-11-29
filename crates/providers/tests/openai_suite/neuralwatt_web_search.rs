@@ -613,22 +613,6 @@ async fn row_1_a_confirmed_search_succeeds() {
             )])),
         ),
         case(
-            "streamed items only",
-            sse_reply(&sse([
-                json!({"type":"response.created","response":{"id":"r"}}),
-                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
-                json!({"type":"response.output_item.done","output_index":1,"item":message()}),
-                completed(json!([])),
-            ])),
-        ),
-        case(
-            "terminal output omits a streamed call",
-            sse_reply(&sse([
-                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
-                completed(json!([message()])),
-            ])),
-        ),
-        case(
             "event line names the event",
             sse_reply(&sse_event("response.completed", &completed(ok()))),
         ),
@@ -717,6 +701,23 @@ async fn row_2_a_completed_response_without_a_confirmed_search_asks_for_the_fall
         case(
             "text only",
             sse_reply(&sse([completed(json!([plain_message()]))])),
+        ),
+        // Only the completed frame is judged: items that were streamed earlier are not kept.
+        case(
+            "streamed items only",
+            sse_reply(&sse([
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
+                json!({"type":"response.output_item.done","output_index":1,"item":message()}),
+                completed(json!([])),
+            ])),
+        ),
+        case(
+            "terminal output omits a streamed call",
+            sse_reply(&sse([
+                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
+                completed(json!([message()])),
+            ])),
         ),
         case(
             "no output at all",
@@ -811,6 +812,72 @@ async fn row_1_the_length_of_the_stream_does_not_change_the_result() {
     let result = search_at(&base).await;
     server.await.unwrap();
     assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+}
+
+/// A search against a mock that answers `reply`, with the usage sink attached.
+async fn search_counting_usage(
+    reply: Vec<u8>,
+    stall: bool,
+) -> (Result<HostedWebSearchResponse, HostedWebSearchError>, usize) {
+    let (base, server) = serve_once(reply, stall, None).await;
+    let sunk = Arc::new(Mutex::new(Vec::new()));
+    let client = OpenAiCompatibleClient::neuralwatt(&base, Duration::from_secs(5), None).unwrap();
+    let result = client
+        .hosted_web_search()
+        .unwrap()
+        .search(
+            &ProviderAuth::new("fixture-nw-key"),
+            &request(Some(sunk.clone())),
+        )
+        .await;
+    server.abort();
+    let recorded = sunk.lock().unwrap().len();
+    (result, recorded)
+}
+
+/// A response head with no `content-length`: the body goes on until the connection closes.
+fn open_ended_sse(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{body}").into_bytes()
+}
+
+fn good_completed() -> String {
+    format!("data: {}\n\n", completed(json!([search_call(), message()])))
+}
+
+// Given: comment-only blocks that add up to more than 16 MiB before a correct completed frame
+// When: the stream is judged
+// Then: it succeeds and the usage is recorded once; a block is counted from one blank line to
+//       the next, whether or not it became a frame, so the total is not a condition
+#[tokio::test]
+async fn row_1_comment_blocks_beyond_the_frame_limit_in_total_do_not_fail_a_completion() {
+    let comment = format!(": {}\n\n", "c".repeat(1000));
+    let body = format!("{}{}", comment.repeat(18_000), good_completed());
+    assert!(body.len() > 16 * 1024 * 1024);
+    let (result, recorded) = search_counting_usage(open_ended_sse(&body), false).await;
+    assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+    assert_eq!(recorded, 1, "usage is recorded once");
+}
+
+// Given: a very large number of small events before the completed frame
+// When: the stream is judged
+// Then: it succeeds; nothing is held between frames, so the count of events is not a condition
+#[tokio::test]
+async fn row_1_a_long_run_of_small_events_does_not_fail_a_completion() {
+    let event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"d\"}\n\n";
+    let body = format!("{}{}", event.repeat(400_000), good_completed());
+    let (result, recorded) = search_counting_usage(open_ended_sse(&body), false).await;
+    assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+    assert_eq!(recorded, 1);
+}
+
+// Given: a completed frame after which the connection stays open
+// When: the stream is judged
+// Then: the result and its usage come back without waiting for the connection to close
+#[tokio::test]
+async fn row_1_a_completed_frame_decides_while_the_connection_stays_open() {
+    let (result, recorded) = search_counting_usage(open_ended_sse(&good_completed()), true).await;
+    assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+    assert_eq!(recorded, 1);
 }
 
 // Row 3 boundary: the 400 body is read up to exactly 1 MiB.
@@ -1070,7 +1137,7 @@ async fn row_5_responses_that_never_complete_cleanly_fail_without_the_fallback()
                 "output":[search_call(), message()],"usage":usage_block()}))])),
         ),
         case(
-            "one frame beyond the held limit",
+            "one block beyond the frame limit",
             sse_reply(&format!("data: {{\"type\":\"response.mystery\",\"pad\":\"{}\"}}\n\n", "z".repeat(17 * 1024 * 1024))),
         ),
         case(

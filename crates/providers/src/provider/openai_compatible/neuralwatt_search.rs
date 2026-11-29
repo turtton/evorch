@@ -90,51 +90,45 @@ async fn read_error_body(mut response: reqwest::Response) -> Body {
     }
 }
 
-/// The frames of an event stream that matter, up to and including the first terminal one, or
-/// to the end of the stream. A frame the stream never closed with a blank line is not
-/// delivered. How long the stream is does not matter: frames that cannot change the result
-/// are dropped as they arrive, and only what is held (plus the frame being assembled) is
-/// bounded by [`classify::HELD_LIMIT`].
-async fn read_frames(response: reqwest::Response) -> Body {
+/// Reads an event stream until a frame decides the result ([`classify::judge_frame`]) and
+/// returns that judgement; `None` if the stream ends first. Frames that cannot change the
+/// result are dropped as they arrive, so nothing is kept between frames and the length of
+/// the stream is not a condition. What is bounded is one block (from a blank line to the
+/// next, counted whether or not it becomes a frame) by [`classify::FRAME_LIMIT`].
+async fn read_stream(response: reqwest::Response, max_results: usize) -> Body {
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::new();
-    let mut frames = Vec::new();
-    let mut held = 0usize;
-    // Bytes of the frame being assembled, which the parser keeps until its blank line.
-    let mut assembling = 0usize;
+    // Bytes since the last blank line, and whether the next piece starts a line (a chunk
+    // can end in the middle of one).
+    let mut block = 0usize;
+    let mut at_line_start = true;
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => return read_failure(error),
         };
-        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
-            let parsed = match parser.feed(line) {
-                Ok(parsed) => parsed,
-                Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
-            };
-            assembling = if parsed.is_empty() {
-                assembling.saturating_add(line.len())
-            } else {
-                0
-            };
-            if held.saturating_add(assembling) > classify::HELD_LIMIT {
+        for piece in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let blank = at_line_start && piece.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
+            at_line_start = piece.ends_with(b"\n");
+            block = block.saturating_add(piece.len());
+            if block > classify::FRAME_LIMIT {
                 return Body::Oversized;
             }
-            for frame in parsed {
-                match classify::inspect(&frame) {
-                    classify::Inspect::Skip => {}
-                    inspected => {
-                        held = held.saturating_add(frame.data.len());
-                        frames.push(frame);
-                        if inspected == classify::Inspect::Terminal {
-                            return Body::Frames(frames);
-                        }
-                    }
+            let frames = match parser.feed(piece) {
+                Ok(frames) => frames,
+                Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
+            };
+            if blank {
+                block = 0;
+            }
+            for frame in frames {
+                if let Some(judged) = classify::judge_frame(&frame, max_results) {
+                    return Body::Stream(Some(judged));
                 }
             }
         }
     }
-    Body::Frames(frames)
+    Body::Stream(None)
 }
 
 fn wire_request(request: &HostedWebSearchRequest) -> Value {
@@ -187,7 +181,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                     content_type: None,
                     retry_after: None,
                     body,
-                    max_results,
                 })
             };
             let http = match build_http_client_without_redirects(None) {
@@ -227,7 +220,7 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             // body of a 400. Whether it is a success is decided by `classify` alone.
             let body = if (200..300).contains(&status) {
                 if classify::is_event_stream(content_type.as_deref()) {
-                    read_frames(response).await
+                    read_stream(response, max_results).await
                 } else {
                     Body::NotRead
                 }
@@ -241,7 +234,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                 content_type: content_type.as_deref(),
                 retry_after,
                 body,
-                max_results,
             })
         }
         .await;

@@ -17,7 +17,6 @@
 //! blank ID, and a citation that is not a safe HTTP(S) URL, are left out of row 1's
 //! judgement instead of failing it.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -30,12 +29,11 @@ use crate::{HostedWebSearchCitation, HostedWebSearchResponse, ProviderError, Usa
 /// ordinary rejection.
 pub(super) const UNSUPPORTED_BODY_LIMIT: usize = 1024 * 1024;
 
-/// How much is held in memory while an event stream is read: the frames that matter for the
-/// judgement ([`inspect`]) and the frame being assembled. It bounds memory, not the length
-/// of the stream: deltas, comments and other frames that cannot change the result are not
-/// held, and nothing after the completed frame is read. A single frame or a set of
-/// relevant frames beyond this is not one the client can judge (row 5).
-pub(super) const HELD_LIMIT: usize = 16 * 1024 * 1024;
+/// The largest block of an event stream (the bytes from one blank line to the next) that is
+/// read. It bounds one frame, not the stream: a stream is judged frame by frame, nothing is
+/// kept between frames, and the count restarts at every blank line whether or not the block
+/// became a frame. A block beyond it is not one the client can judge (row 5).
+pub(super) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 
 /// What was received, as input to [`classify`].
 pub(super) struct Reply<'a> {
@@ -45,17 +43,16 @@ pub(super) struct Reply<'a> {
     pub(super) content_type: Option<&'a str>,
     pub(super) retry_after: Option<Duration>,
     pub(super) body: Body,
-    pub(super) max_results: usize,
 }
 
 /// The body as far as it was read.
 pub(super) enum Body {
     /// The body was not read: its status and `Content-Type` already decide the result.
     NotRead,
-    /// Frames of an event stream, up to and including the first one that is terminal
-    /// ([`is_terminal`]), or to the end of the stream. A frame the stream did not
-    /// terminate with a blank line is not among them.
-    Frames(Vec<SseFrame>),
+    /// An event stream read until a frame decided the result ([`judge_frame`]), which is
+    /// then the judgement; `None` if the stream ended without one. A frame the stream
+    /// did not terminate with a blank line never decides anything.
+    Stream(Option<Judged>),
     /// A 400 body read to the end within [`UNSUPPORTED_BODY_LIMIT`].
     Bytes(Vec<u8>),
     /// A body longer than its limit.
@@ -110,40 +107,6 @@ pub(super) fn is_event_stream(content_type: Option<&str>) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// What reading the stream should do with a frame.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Inspect {
-    /// The frame cannot change the result (a delta, a comment-only keep-alive, a frame the
-    /// judgement ignores): it need not be held.
-    Skip,
-    /// The frame is part of the judgement and is held.
-    Keep,
-    /// The frame decides the result whatever follows it (a completed or failed response, a
-    /// frame with an error, a frame that is not JSON, the `[DONE]` marker): hold it and stop.
-    Terminal,
-}
-
-/// Classify a frame for the reader. It mirrors [`judge_stream`]: a frame is `Skip` only if
-/// that function would pass over it.
-pub(super) fn inspect(frame: &SseFrame) -> Inspect {
-    if frame.data.trim() == "[DONE]" {
-        return Inspect::Terminal;
-    }
-    let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
-        return Inspect::Terminal;
-    };
-    if carries_error(&value) {
-        return Inspect::Terminal;
-    }
-    match frame.event.as_deref().or_else(|| value["type"].as_str()) {
-        Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
-            Inspect::Terminal
-        }
-        Some("response.created" | "response.output_item.done") | None => Inspect::Keep,
-        Some(_) => Inspect::Skip,
-    }
-}
-
 /// Judge a reply. See the module table for the rows.
 pub(super) fn classify(reply: Reply<'_>) -> Judged {
     let Reply {
@@ -151,7 +114,6 @@ pub(super) fn classify(reply: Reply<'_>) -> Judged {
         content_type,
         retry_after,
         body,
-        max_results,
     } = reply;
 
     // Row 4 (and 5): no HTTP response arrived.
@@ -170,7 +132,9 @@ pub(super) fn classify(reply: Reply<'_>) -> Judged {
             return failed("response is not an event stream");
         }
         return match body {
-            Body::Frames(frames) => judge_stream(frames, max_results),
+            Body::Stream(Some(judged)) => judged,
+            // Row 5: the stream ended without `response.completed`.
+            Body::Stream(None) => failed("ended without completion"),
             // Row 4: a timeout.
             Body::TimedOut => Judged::of(Verdict::Retryable(ProviderError::Timeout)),
             Body::Unreadable(error) => Judged::of(Verdict::Failed(error)),
@@ -242,58 +206,37 @@ fn carries_error(value: &Value) -> bool {
             .is_some_and(|output| output.iter().any(|item| set(&item["error"])))
 }
 
-/// Rows 1, 2 and 5 for the frames of a 2xx event stream, in order.
-fn judge_stream(frames: Vec<SseFrame>, max_results: usize) -> Judged {
-    let mut done: BTreeMap<u64, Value> = BTreeMap::new();
-    let mut created_id = None;
-    for frame in frames {
-        if frame.data.trim() == "[DONE]" {
-            return failed("ended without completion");
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
-            // Row 5: not a JSON event.
-            return failed("event JSON is invalid");
-        };
-        // Row 5: a frame with a non-null error fails the search as soon as it is read,
-        // whatever its event name, and whatever follows it.
-        if carries_error(&value) {
-            return failed("request failed");
-        }
-        let Some(event) = frame.event.as_deref().or_else(|| value["type"].as_str()) else {
-            return failed("event type is missing");
-        };
-        match event {
-            "response.created" => {
-                created_id = value["response"]["id"].as_str().map(str::to_owned);
-            }
-            "response.output_item.done" => {
-                let Some(index) = value["output_index"].as_u64() else {
-                    return failed("output index is invalid");
-                };
-                done.insert(index, value["item"].clone());
-            }
-            "response.completed" => {
-                return judge_completed(&value["response"], &done, created_id, max_results);
-            }
-            // Row 5: a response that failed or did not finish.
-            "response.failed" | "response.incomplete" | "error" => {
-                return failed("request failed");
-            }
-            // Added items, deltas and reasoning events are not completed results.
-            _ => {}
-        }
+/// Rows 1, 2 and 5 for one frame of a 2xx event stream. `Some` when the frame decides the
+/// result whatever follows it; `None` for a frame that cannot change it (a delta, an
+/// added item, a reasoning event, a keep-alive), which the reader drops at once. Only the
+/// `response.completed` frame is judged for content: earlier frames are checked for
+/// errors and nothing else.
+pub(super) fn judge_frame(frame: &SseFrame, max_results: usize) -> Option<Judged> {
+    if frame.data.trim() == "[DONE]" {
+        return Some(failed("ended without completion"));
     }
-    // Row 5: the stream ended without `response.completed`.
-    failed("ended without completion")
+    let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+        // Row 5: not a JSON event.
+        return Some(failed("event JSON is invalid"));
+    };
+    // Row 5: a frame with a non-null error fails the search as soon as it is read,
+    // whatever its event name, and whatever follows it.
+    if carries_error(&value) {
+        return Some(failed("request failed"));
+    }
+    let Some(event) = frame.event.as_deref().or_else(|| value["type"].as_str()) else {
+        return Some(failed("event type is missing"));
+    };
+    match event {
+        "response.completed" => Some(judge_completed(&value["response"], max_results)),
+        // Row 5: a response that failed or did not finish.
+        "response.failed" | "response.incomplete" | "error" => Some(failed("request failed")),
+        _ => None,
+    }
 }
 
 /// Rows 1 and 2 for an error-free `response.completed` frame.
-fn judge_completed(
-    response: &Value,
-    done: &BTreeMap<u64, Value>,
-    created_id: Option<String>,
-    max_results: usize,
-) -> Judged {
+fn judge_completed(response: &Value, max_results: usize) -> Judged {
     // Usage is independent of the content and of the status, and is kept whatever the
     // verdict. A response without a valid usage block reports none, not zero.
     let usage = serde_json::from_value::<ResponseUsage>(response["usage"].clone())
@@ -309,9 +252,9 @@ fn judge_completed(
             usage,
         };
     }
-    let verdict = match confirmed_search(response, done, max_results) {
+    let verdict = match confirmed_search(response, max_results) {
         Some((text, citations)) => Verdict::Success(HostedWebSearchResponse {
-            response_id: response["id"].as_str().map(str::to_owned).or(created_id),
+            response_id: response["id"].as_str().map(str::to_owned),
             text,
             citations,
             usage,
@@ -326,30 +269,16 @@ fn judge_completed(
 /// non-blank ID) and at least one safe citation; otherwise `None`.
 fn confirmed_search(
     response: &Value,
-    done: &BTreeMap<u64, Value>,
     max_results: usize,
 ) -> Option<(String, Vec<HostedWebSearchCitation>)> {
-    // Streamed items and the terminal output are merged: a terminal item replaces the
-    // streamed one with the same ID, because some responses omit streamed items from
-    // the terminal output.
-    let mut items: Vec<&Value> = done.values().collect();
-    match response.get("output") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(output)) => {
-            for item in output {
-                let matching = items.iter_mut().find(|existing| {
-                    item["id"].as_str().is_some_and(|id| existing["id"] == id) || **existing == item
-                });
-                if let Some(existing) = matching {
-                    *existing = item;
-                } else {
-                    items.push(item);
-                }
-            }
-        }
+    // The search is judged from the completed response's own output. Streamed items that
+    // came earlier are not kept, so an output that omits them confirms nothing.
+    let items: Vec<&Value> = match response.get("output") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(output)) => output.iter().collect(),
         // An output that cannot be read cannot confirm a search.
         Some(_) => return None,
-    }
+    };
 
     let mut qualified = false;
     let mut text = Vec::new();
@@ -454,6 +383,41 @@ impl From<ResponseUsage> for Usage {
             cache_read_tokens: value.input_tokens_details.cached_tokens,
             cache_write_tokens: 0,
             reasoning_tokens: value.output_tokens_details.reasoning_tokens,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frame(data: Value) -> SseFrame {
+        SseFrame {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    // Given: frames that precede the completed one (added items, deltas, finished items)
+    // When: each is judged on its own
+    // Then: none decides anything, so the reader keeps none of them
+    #[test]
+    fn frames_before_completion_are_dropped_unless_they_carry_an_error() {
+        for data in [
+            json!({"type":"response.created","response":{"id":"r"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}),
+            json!({"type":"response.output_text.delta","delta":"x"}),
+            json!({"type":"response.mystery"}),
+        ] {
+            assert!(judge_frame(&frame(data.clone()), 10).is_none(), "{data}");
+        }
+        for data in [
+            json!({"type":"response.output_text.delta","error":{"code":"x"}}),
+            json!({"type":"response.output_item.done","item":{"error":{"code":"x"}}}),
+            json!({"note":"no type"}),
+        ] {
+            assert!(judge_frame(&frame(data.clone()), 10).is_some(), "{data}");
         }
     }
 }
