@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 struct WaitModel {
-    targets: Mutex<Option<(RunId, RunId)>>,
+    targets: Mutex<Option<(RunId, Option<RunId>)>>,
     requested_wait: AtomicBool,
     child_release: Semaphore,
     child_entered: Notify,
@@ -80,7 +80,7 @@ impl AgentModel for WaitModel {
         if invocation.run_id == root.to_string() && !first {
             self.parent_resumed.notify_one();
         }
-        if invocation.run_id == child.to_string() {
+        if child.is_some_and(|child| invocation.run_id == child.to_string()) {
             self.child_entered.notify_one();
             self.child_release.acquire().await.unwrap().forget();
         }
@@ -88,17 +88,24 @@ impl AgentModel for WaitModel {
             message: Message {
                 role: providers::Role::Assistant,
                 content: if first {
-                    ["wait-all", "wait-legacy"]
+                    child
+                        .map_or_else(
+                            || vec![("wait-question", json!({}))],
+                            |child| {
+                                vec![
+                                    (
+                                        "wait-all",
+                                        json!({"run_ids":[child.to_string()],"mode":"all"}),
+                                    ),
+                                    ("wait-legacy", json!({"run_id":child.to_string()})),
+                                ]
+                            },
+                        )
                         .into_iter()
-                        .enumerate()
-                        .map(|(i, id)| ContentBlock::ToolUse {
+                        .map(|(id, input)| ContentBlock::ToolUse {
                             id: id.into(),
                             name: "wait".into(),
-                            input: if i == 0 {
-                                json!({"run_ids":[child.to_string()],"mode":"all"})
-                            } else {
-                                json!({"run_id":child.to_string()})
-                            },
+                            input,
                         })
                         .collect()
                 } else {
@@ -118,14 +125,22 @@ impl AgentModel for WaitModel {
     }
 }
 
-fn process(
+fn process_with_store(
     config: &storage::StorageConfig,
     storage: &storage::Storage,
     model: Arc<WaitModel>,
 ) -> AgentRuntime {
     let bus = Arc::new(EventBus::new(256));
-    let runtime = AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model)
-        .with_run_store(RunStore::open(config, storage.handle()).unwrap());
+    AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model)
+        .with_run_store(RunStore::open(config, storage.handle()).unwrap())
+}
+
+fn process(
+    config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    model: Arc<WaitModel>,
+) -> AgentRuntime {
+    let runtime = process_with_store(config, storage, model);
     runtime.install_planned_recovery_fixture().unwrap();
     runtime
 }
@@ -152,6 +167,7 @@ enum ResumePath {
     Activate,
     HumanAfterAck,
     Unarchive,
+    RetainedQuestionSend,
     RetainedStop,
     RetainedShutdown,
 }
@@ -181,9 +197,13 @@ fn set_archive_state(
 
 async fn assert_recovery_cache(path: ResumePath) {
     let human_after_c3 = matches!(path, ResumePath::HumanAfterAck);
+    let question_send = matches!(path, ResumePath::RetainedQuestionSend);
     let archived = matches!(
         path,
-        ResumePath::Unarchive | ResumePath::RetainedStop | ResumePath::RetainedShutdown
+        ResumePath::Unarchive
+            | ResumePath::RetainedQuestionSend
+            | ResumePath::RetainedStop
+            | ResumePath::RetainedShutdown
     );
     let dir = test_socket_dir::SplitDir::new();
     let project = dir.path().canonicalize().unwrap();
@@ -224,9 +244,16 @@ async fn assert_recovery_cache(path: ResumePath) {
             .unwrap();
         root
     };
-    let child = runtime
-        .delegate_background_as_child(root, Role::Worker, "child", RunConfig::default())
-        .unwrap();
+    let question = question_send.then(|| {
+        runtime
+            .request_user_question(root, "Unanswered choice".into(), vec![], false)
+            .unwrap()
+    });
+    let child = (!question_send).then(|| {
+        runtime
+            .delegate_background_as_child(root, Role::Worker, "child", RunConfig::default())
+            .unwrap()
+    });
     *model.targets.lock().unwrap() = Some((root, child));
     loop {
         let event = events.recv().await.unwrap();
@@ -245,7 +272,9 @@ async fn assert_recovery_cache(path: ResumePath) {
             break;
         }
     }
-    model.child_entered.notified().await;
+    if child.is_some() {
+        model.child_entered.notified().await;
+    }
     let mut changed = runtime.shared.quiesce.subscribe();
     runtime.request_quiesce();
     loop {
@@ -266,8 +295,10 @@ async fn assert_recovery_cache(path: ResumePath) {
     }
     // Cancellation is deliberately after the durable parent ACK: whether the
     // child completes cannot determine the checkpoint boundary by scheduling.
-    runtime.cancel(child).unwrap();
-    let _ = runtime.wait(child).await;
+    if let Some(child) = child {
+        runtime.cancel(child).unwrap();
+        let _ = runtime.wait(child).await;
+    }
     runtime.wait_quiesced().await.unwrap();
     let fence = runtime.fence_dispatch_restart().await.unwrap();
     runtime.drain_dispatch_tails(&fence).await.unwrap();
@@ -299,15 +330,11 @@ async fn assert_recovery_cache(path: ResumePath) {
             )]),
         )
         .unwrap();
-    assert_eq!(
-        records
-            .iter()
-            .find(|r| r.run_id == root)
-            .unwrap()
-            .waits
-            .len(),
-        2
-    );
+    let captured = records.iter().find(|r| r.run_id == root).unwrap();
+    assert_eq!(captured.waits.len(), if question_send { 1 } else { 2 });
+    if question_send {
+        assert!(captured.waits[0].targets.is_empty());
+    }
     runtime.save_recovery_graph("wire-cache", &records).unwrap();
     let prefix = runtime
         .shared
@@ -365,7 +392,14 @@ async fn assert_recovery_cache(path: ResumePath) {
                 drop(runtime);
                 storage.close();
                 let storage = storage::Storage::open(config.clone()).unwrap();
-                let cold = process(&config, &storage, model.clone());
+                let cold = process_with_store(&config, &storage, model.clone())
+                    .with_learning_origin(crate::learning_jobs::current_origin(
+                        crate::learning_jobs::LearningOriginKind::Core,
+                        Some("archive-cache-test".into()),
+                    ));
+                assert!(!cold.has_planned_restart_handoff());
+                cold.quarantine_cold_restarts().unwrap();
+                cold.quarantine_cold_learning_from_proc().unwrap();
                 assert!(cold.recovery_plan().unwrap().components.is_empty());
                 assert!(cold.list_agents().is_empty());
                 assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
@@ -373,16 +407,40 @@ async fn assert_recovery_cache(path: ResumePath) {
             }
             _ => (),
         }
+        if question_send {
+            assert!(
+                deliver_retained_fixture(
+                    &runtime,
+                    root,
+                    incarnation.clone(),
+                    2,
+                    current.clone(),
+                    None
+                )
+                .unwrap()
+                .is_none(),
+                "Continue has no child completion to deliver"
+            );
+        }
         deliver_retained_fixture(
             &runtime,
             root,
             incarnation.clone(),
             2,
             current.clone(),
-            None,
+            question_send.then(|| ("new human input".into(), crate::ModelPreferenceUpdate::Keep)),
         )
         .unwrap();
         model.parent_resumed.notified().await;
+        if let Some(question) = &question {
+            assert!(
+                runtime
+                    .user_question(&question.id)
+                    .unwrap()
+                    .unwrap()
+                    .is_pending()
+            );
+        }
         assert!(
             deliver_retained_fixture(
                 &runtime,
@@ -461,7 +519,12 @@ async fn assert_recovery_cache(path: ResumePath) {
                 .unwrap();
             model.parent_resumed.notified().await;
             assert_eq!(graph_evidence(&config), evidence);
-            assert!(runtime.list_agents().iter().all(|a| a.run_id != child));
+            assert!(
+                runtime
+                    .list_agents()
+                    .iter()
+                    .all(|a| Some(a.run_id) != child)
+            );
             runtime.cancel(root).unwrap();
             let _ = runtime.wait(root).await;
             drop(runtime);
@@ -479,7 +542,7 @@ async fn assert_recovery_cache(path: ResumePath) {
             let evidence = graph_evidence(&config);
             model.parent_resumed.notified().await;
             assert_eq!(graph_evidence(&config), evidence);
-            assert!(runtime.list_agents().iter().any(|a| a.run_id == child
+            assert!(runtime.list_agents().iter().any(|a| Some(a.run_id) == child
                 && matches!(
                     a.phase,
                     AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
@@ -491,11 +554,13 @@ async fn assert_recovery_cache(path: ResumePath) {
         }
     }
     let inputs = model.inputs.lock().unwrap().clone();
-    assert_eq!(
-        inputs[&child.to_string()].len(),
-        1,
-        "child was not replayed"
-    );
+    if let Some(child) = child {
+        assert_eq!(
+            inputs[&child.to_string()].len(),
+            1,
+            "child was not replayed"
+        );
+    }
     assert_eq!(inputs[&root.to_string()].len(), 2);
     let after = &inputs[&root.to_string()][1];
     assert_eq!(after.profile, before.profile);
@@ -516,7 +581,10 @@ async fn assert_recovery_cache(path: ResumePath) {
             }
         })
         .collect();
-    assert_eq!(outcomes, [human_after_c3; 2]);
+    assert_eq!(
+        outcomes,
+        vec![human_after_c3; if question_send { 1 } else { 2 }]
+    );
     let submissions: Vec<_> = after
         .request
         .messages
@@ -525,11 +593,11 @@ async fn assert_recovery_cache(path: ResumePath) {
         .filter_map(|(i, m)| {
             m.content
                 .iter()
-                .any(|b| matches!(b, ContentBlock::Text {text} if text == "human Continue"))
+                .any(|b| matches!(b, ContentBlock::Text {text} if text == if question_send { "new human input" } else { "human Continue" }))
                 .then_some(i)
         })
         .collect();
-    if human_after_c3 {
+    if human_after_c3 || question_send {
         assert_eq!(submissions.len(), 1);
         let last_result = after
             .request
@@ -545,10 +613,37 @@ async fn assert_recovery_cache(path: ResumePath) {
     } else {
         assert!(submissions.is_empty());
     }
+    if question_send {
+        let results: Vec<_> = after
+            .request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => Some((tool_call_id.as_str(), content)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "wait-question");
+        assert!(
+            serde_json::to_string(results[0].1)
+                .unwrap()
+                .contains("user_input_ready")
+        );
+    }
     crate::recovery_cache_test_support::assert_wait_cache(
         &before.request,
         &after.request,
-        &["wait-all", "wait-legacy"],
+        if question_send {
+            &["wait-question"]
+        } else {
+            &["wait-all", "wait-legacy"]
+        },
     )
     .await;
 }
@@ -566,6 +661,11 @@ async fn tools_waiting_cache_survives_c3_file_reopen_and_explicit_continue_witho
 #[tokio::test]
 async fn archived_waiting_releases_original_child_waits_only_once_after_unarchive() {
     assert_recovery_cache(ResumePath::Unarchive).await;
+}
+
+#[tokio::test]
+async fn retained_send_interrupts_targetless_wait_and_appends_input_after_the_result() {
+    assert_recovery_cache(ResumePath::RetainedQuestionSend).await;
 }
 
 #[tokio::test]

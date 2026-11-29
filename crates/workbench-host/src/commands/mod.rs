@@ -468,6 +468,16 @@ impl CommandService {
         self.submit_authorized_tracked(command, None, None)
     }
 
+    /// Drive the in-process Continue adapter without exposing it to wire input.
+    #[cfg(feature = "test-support")]
+    pub fn submit_automatic_continue_for_test(
+        &mut self,
+        mut input: ContinueInput,
+    ) -> Vec<HostEvent> {
+        input.automatic = true;
+        self.submit_authorized(HostCommand::ContinueChat(input))
+    }
+
     pub(crate) fn submit_authorized_tracked(
         &mut self,
         command: HostCommand,

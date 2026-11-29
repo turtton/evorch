@@ -241,6 +241,7 @@ impl ArchiveCacheDiagnostic {
             storage::recovery::restart::restart_digest(&tools).unwrap_or_else(|_| "unknown".into())
         };
         tracing::info!(
+            target: "runtime::archive_cache",
             %run,
             old_build = %build_for_diagnostic(self.old_build.as_deref()),
             current_build = %build_for_diagnostic(self.current_build.as_deref()),

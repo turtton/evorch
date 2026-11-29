@@ -31,6 +31,10 @@ async fn raw_exec_archived_waiting_changes_only_effective_tools_on_first_unarchi
     check(Scenario::ArchivedCatalog).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn retired_idle_waiting_records_a_single_tools_only_cache_boundary() {
+    check(Scenario::RetiredIdleCatalog).await;
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn workspace_unarchive_wakes_the_original_worker_with_unchanged_category_and_cache() {
     check(Scenario::ArchivedChild).await;
 }
@@ -56,6 +60,11 @@ async fn explicit_send_or_continue_delivers_retained_wait_once() {
         missing_binding: false,
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_ack_does_not_block_other_host_work_and_automatic_continue_cannot_repair() {
+    check(Scenario::RetainedWakeCompetition).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

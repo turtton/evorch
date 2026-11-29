@@ -34,6 +34,156 @@ pub(super) fn save_unarchived_without_publication(root: &Path) {
     ).unwrap(), 1);
 }
 
+pub(super) fn prepare_competition(root: &Path, host: &workbench_host::bootstrap::BootstrappedHost) {
+    use workbench_host::commands::{ComposerRole, ContinueInput, HostEvent, NoticeOutcome};
+    save_unarchived_without_publication(root);
+    let store = workspace_state::SidebarStore::new(root.join("config/sidebar.json"));
+    let lease = store.lock().unwrap();
+    let mut document = store.read(&lease).unwrap();
+    // A pre-titled thread keeps auxiliary title generation out of the provider
+    // script; only its ordinary Send and Continue should reach the mock.
+    document
+        .sidebar
+        .create_thread(
+            workspace_state::ThreadId::new("unrelated-history"),
+            workspace_state::ProjectId::new("p"),
+            "Other conversation",
+        )
+        .unwrap();
+    store.write(&lease, &document).unwrap();
+    drop(lease);
+    let before = host
+        .runtime
+        .retained_waiting_endpoint("cache-thread")
+        .unwrap();
+    {
+        let mut host = host.host.lock().unwrap();
+        let service = host.service_mut();
+        assert!(!service.bindings.chat_runs.contains_key("cache-thread"));
+        let result = service.submit_automatic_continue_for_test(ContinueInput {
+            project_root: Some(root.to_path_buf()),
+            thread_id: "cache-thread".into(),
+            composer_role: ComposerRole::Worker,
+            automatic: true,
+        });
+        assert!(matches!(
+            result.as_slice(),
+            [HostEvent::ChatNotice {
+                outcome: NoticeOutcome::NotApplied,
+                ..
+            }]
+        ));
+        assert!(!service.bindings.chat_runs.contains_key("cache-thread"));
+    }
+    let after = host
+        .runtime
+        .retained_waiting_endpoint("cache-thread")
+        .unwrap();
+    assert_eq!((after.0, after.2), (before.0, before.2));
+    // The parent checks provider count at Ready and later checks the original
+    // completion is still available to an explicit Continue.
+    host.runtime
+        .set_recovery_activation_probe(|boundary| {
+            if boundary == runtime::RecoveryActivationBoundary::RetainedContinuationAck {
+                println!("CACHE-RETAINED-ACK {{}}");
+                std::io::stdout().flush().unwrap();
+                let mut release = String::new();
+                std::io::stdin().read_line(&mut release).unwrap();
+                assert_eq!(release, "release-retained\n");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+pub(super) async fn competing_commands(
+    side: &WorkbenchClient,
+    socket: &Path,
+    output: &mut impl BufRead,
+    input: &mut impl Write,
+    side_reply: &ReplyGate,
+    retained_run: &str,
+) {
+    use workbench_client::ClientError;
+    use workbench_protocol::{
+        ErrorCode, RetryAdvice,
+        namespaces::execution::{ExecutionQuery, ExecutionReply, RunRef},
+        queries::{Query, QueryReply},
+    };
+    let thread = ThreadId::new("unrelated-history").unwrap();
+    let Command::Conversation(ConversationCommand::SendChat(mut send)) = send("unrelated-history")
+    else {
+        unreachable!()
+    };
+    send.thread = thread.clone();
+    let side_run = side
+        .command(Command::Conversation(ConversationCommand::SendChat(send)))
+        .await
+        .unwrap()
+        .run_id
+        .unwrap();
+    side_reply.complete_turn(side, side_run.as_str()).await;
+    let mut stopped = side
+        .subscribe(Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .await
+        .unwrap();
+    side.command(Command::Execution(ExecutionCommand::StopChat(
+        ThreadTarget {
+            thread: thread.clone(),
+        },
+    )))
+    .await
+    .unwrap();
+    loop {
+        let event = stopped.next().await.expect("ordinary Stop completion");
+        if matches!(event.event, UiEvent::Execution(ExecutionEvent::RunChanged { run })
+            if run.id == side_run && run.phase == RunPhase::Cancelled)
+        {
+            break;
+        }
+    }
+    stopped.unsubscribe().await.unwrap();
+    let primary = connect_local(socket, "retained-primary", LocalSurface::Desktop).await;
+    let wake = tokio::spawn(async move { primary.command(continue_chat()).await });
+    checkpoint(output, Some("CACHE-RETAINED-ACK "));
+    for request in [continue_chat(), send_as("rejected-inflight", true)] {
+        assert!(matches!(
+            side.command(request).await,
+            Err(ClientError::Server(error))
+                if error.code == ErrorCode::Busy && error.retry == RetryAdvice::SameRequest
+        ));
+    }
+    let result = side
+        .command(Command::Conversation(ConversationCommand::ContinueChat(
+            ContinueChat {
+                project: ProjectId::new("p").unwrap(),
+                thread: thread.clone(),
+                composer_role: ComposerRole::Orchestrator,
+                model_preference: None,
+            },
+        )))
+        .await
+        .unwrap();
+    assert_eq!(result.run_id.as_ref(), Some(&side_run));
+    assert!(matches!(
+        side.query(Query::Execution(ExecutionQuery::GetRun(RunRef {
+            thread, run: side_run.clone(),
+        })))
+        .await
+        .unwrap(),
+        QueryReply::Execution(ExecutionReply::Run(detail)) if detail.summary.id == side_run
+    ));
+    input.write_all(b"release-retained\n").unwrap();
+    input.flush().unwrap();
+    assert_eq!(
+        wake.await.unwrap().unwrap().run_id.unwrap().as_str(),
+        retained_run
+    );
+}
+
 pub(super) async fn retained_binding_follows_saved_archive_not_cleanup_reply(
     client: &WorkbenchClient,
     attachments: &Path,

@@ -184,6 +184,9 @@ async fn run_async(root: PathBuf) {
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
     if restore_archived {
+        if std::env::var("EVORCH_EXEC_CACHE_RETAINED_COMPETITION").as_deref() == Ok("1") {
+            super::retained::prepare_competition(&root, &host);
+        }
         let attachments = host.runtime.attachment_root().unwrap();
         if std::env::var("EVORCH_EXEC_CACHE_PUBLIC_SUCCESSOR").as_deref() == Ok("1") {
             crate::serve_public_restart_fixture(PublicRestartFixture {

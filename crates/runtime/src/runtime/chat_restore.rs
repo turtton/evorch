@@ -170,33 +170,40 @@ impl AgentRuntime {
         error: impl Fn(RuntimeError) -> E,
     ) -> Result<Option<RunId>, E> {
         let _retention_admission = self.retention_run_admission(run_id);
-        self.with_chat_restore_gates(run_id, &error, |store| {
-            if !self.retained_endpoint_current(run_id, &incarnation) {
-                return Err(error(RuntimeError::RestartBusy));
-            }
-            self.require_manual_resume_open().map_err(&error)?;
-            self.deny_deleted_run(&run_id.to_string())
-                .map_err(|deleted| {
-                    error(RuntimeError::RunRestoreFailed {
-                        run_id: run_id.to_string(),
-                        reason: RunRestoreFailure::ThreadDeleted(deleted),
-                    })
-                })?;
-            let (mut authority, input) = prepare()?;
-            authority.initial_thread_goal = None;
-            self.continue_chat_under_gates(
-                run_id,
-                ChatContinuation::Retained {
-                    incarnation,
-                    archive_revision,
-                    input,
-                },
-                authority,
-                None,
-                store,
-            )
-            .map_err(&error)
-        })
+        let _dispatch = self.dispatch_registration_guard().map_err(&error)?;
+        // A retained root has no lane/team authority. The sidebar lease and
+        // writer CAS fence its thread and intent; the per-run gate serializes
+        // Stop through registration. Taking the global lane restore gate here
+        // would make unrelated host commands wait for this writer ACK.
+        let stop_gate = self.stop_restore_gate(run_id);
+        let _stop_guard = stop_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.retained_endpoint_current(run_id, &incarnation) {
+            return Err(error(RuntimeError::RestartBusy));
+        }
+        self.require_manual_resume_open().map_err(&error)?;
+        self.deny_deleted_run(&run_id.to_string())
+            .map_err(|deleted| {
+                error(RuntimeError::RunRestoreFailed {
+                    run_id: run_id.to_string(),
+                    reason: RunRestoreFailure::ThreadDeleted(deleted),
+                })
+            })?;
+        let (mut authority, input) = prepare()?;
+        authority.initial_thread_goal = None;
+        self.continue_chat_under_gates(
+            run_id,
+            ChatContinuation::Retained {
+                incarnation,
+                archive_revision,
+                input,
+            },
+            authority,
+            None,
+            self.shared.run_store.get(),
+        )
+        .map_err(&error)
     }
 
     fn resume(
@@ -365,10 +372,10 @@ impl AgentRuntime {
         }
         #[cfg(test)]
         let source_execution = self.execution_snapshot(run_id).ok();
-        // Management commits share restore_gate. Validate inside that gate, and
-        // retain it through registration/admission: a pre-restore read alone
-        // lets detach commit between checking a claim and scheduling its root.
-        if !operator_resume {
+        // Ordinary automatic wakes share restore_gate with lane management so
+        // detach cannot commit between checking a claim and scheduling its root.
+        // Retained wakes neither accept nor act on a lane claim.
+        if !operator_resume && !archive_wake {
             self.validate_pending_lane_wake(run_id)
                 .map_err(|reason| fail(RunRestoreFailure::LaneDeliveryFenced(reason)))?;
         }
@@ -594,9 +601,10 @@ impl AgentRuntime {
                     .map(|proof| proof.successor_build().to_owned()),
             });
         }
-        if abort_waits {
+        if abort_waits || (operator_resume && record.terminal_phase == "Checkpoint") {
             // Retirement removes execution authority, not the last provider
-            // input. Without a receipt its source build cannot be attributed.
+            // input. An idle checkpoint need not have any durable tool wait.
+            // There is no separate retirement marker to attribute its build.
             restored.archive_cache_diagnostic = Some(crate::quiesce::ArchiveCacheDiagnostic {
                 old_build: None,
                 current_build: self
@@ -605,6 +613,8 @@ impl AgentRuntime {
                     .get()
                     .map(|proof| proof.successor_build().to_owned()),
             });
+        }
+        if abort_waits {
             descriptor.recovery_waits.clear();
             descriptor.recovery_boundary = None;
             record.messages_json =
@@ -817,6 +827,12 @@ impl AgentRuntime {
                     ));
                 }
             };
+            #[cfg(feature = "recovery-test-support")]
+            if archived {
+                self.recovery_activation_probe(
+                    super::recovery_activation::RecoveryActivationBoundary::RetainedContinuationAck,
+                )?;
+            }
             if let Some(recovery) = &recovery_continue {
                 self.shared.quiesce.adopt([recovery.intent.clone()], true);
             }

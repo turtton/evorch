@@ -314,7 +314,9 @@ pub(super) enum Scenario {
     ChangedCatalog,
     DisconnectedMcp,
     ArchivedCatalog,
+    RetiredIdleCatalog,
     ArchivedChild,
+    RetainedWakeCompetition,
     ExplicitRetained {
         send: bool,
         missing_binding: bool,
@@ -332,18 +334,25 @@ pub(super) enum Scenario {
 pub(super) async fn check(scenario: Scenario) {
     let changed_catalog = matches!(
         scenario,
-        Scenario::ChangedCatalog | Scenario::DisconnectedMcp | Scenario::ArchivedCatalog
+        Scenario::ChangedCatalog
+            | Scenario::DisconnectedMcp
+            | Scenario::ArchivedCatalog
+            | Scenario::RetiredIdleCatalog
     );
     let disconnected_mcp = matches!(scenario, Scenario::DisconnectedMcp);
     let archived = matches!(
         scenario,
-        Scenario::ArchivedCatalog | Scenario::ArchivedChild
+        Scenario::ArchivedCatalog | Scenario::ArchivedChild | Scenario::RetiredIdleCatalog
     );
     let explicit = matches!(scenario, Scenario::ExplicitRetained { .. });
     let retired = matches!(scenario, Scenario::Retired { .. });
+    let competing = matches!(scenario, Scenario::RetainedWakeCompetition);
     let restart_pending = matches!(scenario, Scenario::RestartPendingChild { .. });
-    let archived_child =
-        matches!(scenario, Scenario::ArchivedChild) || explicit || retired || restart_pending;
+    let archived_child = matches!(scenario, Scenario::ArchivedChild)
+        || explicit
+        || retired
+        || restart_pending
+        || competing;
     let archived = archived || archived_child;
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
@@ -363,13 +372,14 @@ pub(super) async fn check(scenario: Scenario) {
     let (parent_gate, parent_arrived) = mock_openai::ResponseGate::new();
     let (child_gate, child_arrived) = mock_openai::ResponseGate::new();
     let (first_reply, next_reply) = (ReplyGate::new(), ReplyGate::new());
+    let side_reply = ReplyGate::new();
     let successor = [
         ScriptedResponse::text_stream("boundary", model, ["first successor turn"])
             .with_gate(first_reply.gate.clone()),
         ScriptedResponse::text_stream("reuse", model, ["reused new prefix"])
             .with_gate(next_reply.gate.clone()),
     ];
-    struct ReleaseGates<'a>([&'a mock_openai::ResponseGate; 4]);
+    struct ReleaseGates<'a>([&'a mock_openai::ResponseGate; 5]);
     impl Drop for ReleaseGates<'_> {
         fn drop(&mut self) {
             for gate in self.0 {
@@ -401,6 +411,7 @@ pub(super) async fn check(scenario: Scenario) {
         &child_gate,
         &first_reply.gate,
         &next_reply.gate,
+        &side_reply.gate,
     ]);
     fixture(root.path(), &mock);
     let product = stripped_copy(
@@ -467,7 +478,16 @@ pub(super) async fn check(scenario: Scenario) {
             "wait",
             [json!({"run_ids": [child["run"]], "mode":"all"}).to_string()],
         );
-        mock.enqueue([wait].into_iter().chain(successor));
+        mock.enqueue([wait]);
+        if competing {
+            mock.enqueue([ScriptedResponse::text_stream(
+                "side-first",
+                "mock-model",
+                ["ordinary history"],
+            )
+            .with_gate(side_reply.gate.clone())]);
+        }
+        mock.enqueue(successor);
         parent_gate.release();
         Some(child["run"].as_str().unwrap().to_owned())
     } else {
@@ -496,12 +516,21 @@ pub(super) async fn check(scenario: Scenario) {
     }
     if archived_child {
         assert!(process.0.wait().unwrap().success());
+        let fixture_stdin = if competing {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         process = Process(
             OsCommand::new(&predecessor_path)
                 .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
                 .current_dir(root.path())
                 .env("EVORCH_MASKED_TEST_CHILD", "1")
                 .env("EVORCH_EXEC_CACHE_ARCHIVED_CHILD_RESTORE", "1")
+                .env(
+                    "EVORCH_EXEC_CACHE_RETAINED_COMPETITION",
+                    u8::from(competing).to_string(),
+                )
                 .env(
                     "EVORCH_EXEC_CACHE_PUBLIC_SUCCESSOR",
                     u8::from(restart_pending).to_string(),
@@ -517,7 +546,7 @@ pub(super) async fn check(scenario: Scenario) {
                 .env("XDG_RUNTIME_DIR", sockets.path())
                 .env("XDG_STATE_HOME", sockets.path().join("state"))
                 .env("XDG_CACHE_HOME", root.path().join("cache"))
-                .stdin(Stdio::null())
+                .stdin(fixture_stdin)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
@@ -580,7 +609,18 @@ pub(super) async fn check(scenario: Scenario) {
             if archived_child { 3 } else { 2 },
             "archived root cannot make a provider request before Workspace unarchive"
         );
-        if explicit || restart_pending {
+        if competing {
+            let mut input = process.0.stdin.take().unwrap();
+            retained::competing_commands(
+                &client,
+                Path::new(ready["socket"].as_str().unwrap()),
+                &mut output,
+                &mut input,
+                &side_reply,
+                run,
+            )
+            .await;
+        } else if explicit || restart_pending {
             // This fixture rejects only the new incarnation's CAS, after the
             // Workspace save and binding publication. No real DB readers are pinned.
             let conn = fixture_database(root.path());
@@ -617,6 +657,10 @@ pub(super) async fn check(scenario: Scenario) {
                 unarchive(&client).await;
                 assert_eq!(provider_requests(&mock).len(), 3);
             }
+        } else if matches!(scenario, Scenario::RetiredIdleCatalog) {
+            stop_chat(&client).await;
+            unarchive(&client).await;
+            assert_eq!(provider_requests(&mock).len(), 2);
         } else {
             unarchive(&client).await;
         }
@@ -734,6 +778,34 @@ pub(super) async fn check(scenario: Scenario) {
         ..Default::default()
     };
     let db = storage::Database::open(&config).unwrap();
+    if matches!(scenario, Scenario::RetiredIdleCatalog) {
+        let logs = sockets.path().join("state/evorch/logs");
+        let log =
+            std::fs::read_to_string(logs.join(format!("core-{}.log", process.0.id()))).unwrap();
+        let mut boundaries = log.lines().filter(|line| {
+            line.contains("runtime::archive_cache:") && line.contains(&format!("run={run} "))
+        });
+        let boundary = boundaries
+            .next()
+            .expect("record the retired input's new tools");
+        assert!(boundaries.next().is_none(), "{log}");
+        assert!(boundary.contains("old_build=unknown "), "{boundary}");
+        assert!(
+            boundary.contains(&format!("current_build={successor} ")),
+            "{boundary}"
+        );
+        let fingerprint = |field: &str| {
+            boundary
+                .split_whitespace()
+                .find_map(|value| value.strip_prefix(field))
+                .filter(|value| !value.is_empty() && *value != "unknown")
+                .expect("effective tools fingerprint")
+        };
+        assert_ne!(
+            fingerprint("old_tools_fingerprint="),
+            fingerprint("current_tools_fingerprint=")
+        );
+    }
     if !archived_child {
         let tx = db.restart_transaction("exec-cache").unwrap().unwrap();
         assert!(matches!(
@@ -786,6 +858,19 @@ pub(super) async fn check(scenario: Scenario) {
         .filter(|r| r.path == "/v1/chat/completions")
         .map(|r| r.body)
         .collect::<Vec<_>>();
+    if competing {
+        let (other, original): (Vec<_>, Vec<_>) = requests.into_iter().partition(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user" && message["content"] == "Continue unrelated-history"
+                })
+        });
+        assert_eq!(other.len(), 1);
+        requests = original;
+    }
     if archived_child {
         assert_eq!(
             requests.len(),
