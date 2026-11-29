@@ -78,9 +78,7 @@ impl SettingsFeature {
                 }
                 _ => {
                     if let Some(modal) = &mut self.modal {
-                        save = modal
-                            .body(ui, snapshot.as_ref(), busy, height)
-                            .or(save.take());
+                        save = modal.body(ui, busy, height).or(save.take());
                     }
                 }
             },
@@ -122,7 +120,8 @@ impl SettingsFeature {
             egui_ctx.request_repaint();
         }
         if let Some(save) = save {
-            let id = self.send_document(ctx, save.expected_revision.clone(), save.text.clone());
+            let id = new_operation();
+            self.send(ctx, save.command(id.clone()));
             self.modal_saves.insert(id, save);
         }
     }

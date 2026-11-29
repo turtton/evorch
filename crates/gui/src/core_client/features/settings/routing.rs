@@ -6,7 +6,7 @@ use super::rows::{
     chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip, warning_chip,
 };
 use crate::model::role_settings::ROLES;
-use crate::model::routing_settings::{ModelChoices, RouteCandidateConfig, RoutingSettingsModel};
+use crate::model::routing_settings::{ModelChoices, RouteCandidate, RoutingSettingsModel};
 use crate::theme::{
     icons,
     text::{medium, muted},
@@ -115,7 +115,7 @@ fn address_label(address: &str) -> String {
 }
 
 fn infos(model: &RoutingSettingsModel) -> Vec<RouteInfo> {
-    let target = |candidate: &RouteCandidateConfig| {
+    let target = |candidate: &RouteCandidate| {
         let model_id = candidate.model.clone().or_else(|| {
             model
                 .providers

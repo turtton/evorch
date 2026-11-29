@@ -181,7 +181,7 @@ fn snapshot_reply(providers: Vec<ProviderView>, saved: char) -> FeatureReply {
             document: "version = 3\n".into(),
             providers,
             problem: None,
-            provider_templates: vec![],
+            provider_templates: crate::core_client::features::settings::tests::provider_templates(),
         },
     )))))
 }

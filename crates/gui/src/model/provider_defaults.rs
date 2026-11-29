@@ -1,0 +1,93 @@
+//! What a new provider starts as. The core owns the values (the template of each kind it
+//! offers); this only picks a free name for it.
+
+use workbench_protocol::namespaces::settings::{ProviderKind, ProviderTemplate};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewProvider {
+    OpenaiCompatible,
+    Codex,
+    ClaudeSubscription,
+    Cursor,
+    Kimi,
+}
+
+impl NewProvider {
+    /// The kind of provider the choice makes.
+    pub const fn kind(self) -> ProviderKind {
+        match self {
+            Self::OpenaiCompatible => ProviderKind::OpenaiCompatible,
+            Self::Codex => ProviderKind::OpenaiCodex,
+            Self::ClaudeSubscription => ProviderKind::AnthropicSubscription,
+            Self::Cursor => ProviderKind::Cursor,
+            Self::Kimi => ProviderKind::KimiSubscription,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProviderDefaults {
+    pub name: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub default_model: String,
+}
+
+/// The defaults of a new provider of `kind`, from the template the core offers for it (a kind
+/// without one starts empty), under the first name `taken` does not refuse.
+pub fn new_provider_defaults(
+    kind: NewProvider,
+    templates: &[ProviderTemplate],
+    taken: impl Fn(&str) -> bool,
+) -> NewProviderDefaults {
+    let template = templates
+        .iter()
+        .find(|template| template.kind == kind.kind());
+    let prefix = template.map_or("provider", |template| template.name_prefix.as_str());
+    let mut name = prefix.to_owned();
+    let mut suffix = 2;
+    while taken(&name) {
+        name = format!("{prefix}-{suffix}");
+        suffix += 1;
+    }
+    NewProviderDefaults {
+        name,
+        base_url: template.map_or_else(String::new, |template| template.base_url.clone()),
+        models: template.map_or_else(Vec::new, |template| template.models.clone()),
+        default_model: template.map_or_else(String::new, |template| template.default_model.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kimi() -> ProviderTemplate {
+        ProviderTemplate {
+            kind: ProviderKind::KimiSubscription,
+            name_prefix: "kimi".into(),
+            base_url: "https://kimi.example.test/v1".into(),
+            models: vec!["kimi-a".into()],
+            default_model: "kimi-a".into(),
+        }
+    }
+
+    #[test]
+    fn new_provider_names_skip_the_taken_ones_and_values_come_from_the_template() {
+        let taken = ["kimi", "kimi-2"];
+        let defaults =
+            new_provider_defaults(NewProvider::Kimi, &[kimi()], |name| taken.contains(&name));
+        assert_eq!(defaults.name, "kimi-3");
+        assert_eq!(defaults.base_url, "https://kimi.example.test/v1");
+        assert_eq!(defaults.models, ["kimi-a"]);
+        assert_eq!(defaults.default_model, "kimi-a");
+    }
+
+    #[test]
+    fn a_kind_without_a_template_starts_empty() {
+        let open = new_provider_defaults(NewProvider::OpenaiCompatible, &[kimi()], |_| false);
+        assert!(
+            open.base_url.is_empty() && open.models.is_empty() && open.default_model.is_empty()
+        );
+    }
+}

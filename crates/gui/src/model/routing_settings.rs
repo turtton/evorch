@@ -2,8 +2,29 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use config::RouteCandidateConfig;
-use config::{Config, ConfigError, ModelKind};
+use workbench_protocol::namespaces::settings::{
+    BindingProvider, BindingSettingsView, ModelKind, RouteCandidate as WireCandidate,
+};
+
+/// One candidate of a route as it is drafted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouteCandidate {
+    /// The provider profile used.
+    pub profile: String,
+    /// The model override; without it the profile's default model is used.
+    pub model: Option<String>,
+    pub auto: bool,
+}
+
+impl RouteCandidate {
+    pub fn to_wire(&self) -> WireCandidate {
+        WireCandidate {
+            provider_profile: self.profile.clone(),
+            model: self.model.clone(),
+            auto: self.auto,
+        }
+    }
+}
 
 /// The model overrides one route candidate can pick (ADR 0038).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,15 +37,11 @@ pub struct ModelChoices {
 
 #[derive(Debug, Default)]
 pub struct RoutingSettingsModel {
-    pub routes: BTreeMap<String, Vec<RouteCandidateConfig>>,
+    pub routes: BTreeMap<String, Vec<RouteCandidate>>,
     /// The routes as last seeded or saved: edits are the difference from it.
-    pub base_routes: BTreeMap<String, Vec<RouteCandidateConfig>>,
+    pub base_routes: BTreeMap<String, Vec<RouteCandidate>>,
     /// Why saving is disabled: an in-app write changed the saved routing under unsaved edits.
     pub conflict: Option<String>,
-    /// 保存時に `[routing]` を置き換えても失わないよう、読み込んだ値を保持する。
-    pub cooldown: config::CooldownConfig,
-    /// `cooldown` と同じく、保存で失わないよう読み込んだ値を保持する。
-    pub fallback: config::FallbackConfig,
     pub route_users: BTreeMap<String, Vec<String>>,
     pub implicit_route_users: BTreeMap<String, Vec<String>>,
     pub routes_empty: bool,
@@ -40,118 +57,170 @@ pub struct RoutingSettingsModel {
     pub conflicted: BTreeSet<String>,
     pub profile_names: Vec<String>,
     pub profile_models: BTreeMap<String, Vec<String>>,
-    /// 候補の種別 (ADR 0038) を決めるプロバイダ設定。
-    pub providers: BTreeMap<String, config::ProviderProfileConfig>,
-    /// 保存前に、route を使うチェーンの種別を検査するための agents (編集前の route 名で参照する)。
-    pub agents: config::AgentsConfig,
+    /// The provider profiles a candidate picks from, with the kinds of their models (ADR 0038).
+    pub providers: BTreeMap<String, ProviderInfo>,
+    /// The kind each saved candidate resolves to, by (profile, model), for models a profile
+    /// does not list.
+    known_kinds: BTreeMap<(String, String), ModelKind>,
+    /// The saved routes' users, by route.
+    pub route_efforts: BTreeMap<String, Vec<String>>,
     pub route_name_edits: BTreeMap<String, String>,
     pub validation_error: Option<String>,
     pub profiles: super::role_profiles::RoleProfilePicker,
 }
 
-/// route の候補の実モデル (上書き、なければ profile 既定) で選べる推論強度の和集合。
-///
-/// 推論強度はロールのチェーン要素で指定する (ADR 0030)。汎用の推論強度を受け付けない
-/// provider の候補は寄与しない。
-pub fn route_effort_choices(config: &Config, route: &str) -> Vec<String> {
-    let mut choices = Vec::new();
-    for candidate in config.routing.routes.get(route).into_iter().flatten() {
-        let Some(profile) = config.providers.get(&candidate.profile) else {
-            continue;
-        };
-        if matches!(
-            profile.provider_type,
-            config::ProviderTypeConfig::Anthropic | config::ProviderTypeConfig::Cursor
-        ) {
-            continue;
-        }
-        let model = candidate.model.as_ref().unwrap_or(&profile.default_model);
-        let levels = profile.effort_levels_by_model();
-        let configured_levels = levels.get(model).map(Vec::as_slice);
-        let candidate_choices =
-            if profile.provider_type == config::ProviderTypeConfig::AnthropicSubscription {
-                super::effort::claude_effort_choices(model, configured_levels)
-            } else {
-                super::effort::effort_choices(configured_levels)
-            };
-        for effort in candidate_choices {
-            if !choices.contains(&effort) {
-                choices.push(effort);
-            }
+/// A provider profile as a candidate picks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub supports_image_generation: bool,
+    pub default_model: String,
+    pub default_kind: ModelKind,
+    /// Every model with whether it is enabled and the kind it has.
+    pub models: Vec<(String, bool, ModelKind)>,
+}
+
+impl From<&BindingProvider> for ProviderInfo {
+    fn from(provider: &BindingProvider) -> Self {
+        Self {
+            supports_image_generation: provider.supports_image_generation,
+            default_model: provider.default_model.clone(),
+            default_kind: provider.default_model_kind,
+            models: provider
+                .models
+                .iter()
+                .map(|model| (model.id.clone(), model.enabled, model.kind))
+                .collect(),
         }
     }
-    choices
+}
+
+impl ProviderInfo {
+    fn enabled_models(&self) -> impl Iterator<Item = &str> {
+        self.models
+            .iter()
+            .filter(|(_, enabled, _)| *enabled)
+            .map(|(id, _, _)| id.as_str())
+    }
 }
 
 impl RoutingSettingsModel {
-    /// The roles and categories whose settings name `route` explicitly, as settings addresses.
+    /// The roles and categories whose saved chains name `route`, as settings addresses.
     pub fn explicit_users(&self, route: &str) -> Vec<String> {
-        config::types::agents::roles_using(route, &self.agents)
+        self.route_users.get(route).cloned().unwrap_or_default()
     }
 
-    /// The roles and categories that only reach `route` because it is named like the role.
+    /// The roles that only reach `route` because it is named like the role.
     pub fn implicit_users(&self, route: &str) -> Vec<String> {
-        config::types::agents::implicit_roles_using(route, &self.agents)
+        self.implicit_route_users
+            .get(route)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Whether the candidates serve both chat and image models.
-    pub fn mixes_kinds(&self, candidates: &[RouteCandidateConfig]) -> bool {
-        config::types::routing::route_model_kinds(candidates, &self.providers).len() > 1
+    pub fn mixes_kinds(&self, candidates: &[RouteCandidate]) -> bool {
+        self.candidate_kinds(candidates).len() > 1
     }
 
-    pub fn seed_from_config(config: &Config) -> Self {
-        let mut profiles: Vec<_> = config.providers.iter().collect();
-        profiles.sort_by_key(|(name, profile)| {
-            use config::ProviderTypeConfig as Provider;
-            let group = match profile.provider_type {
-                Provider::AnthropicSubscription
-                | Provider::OpenAiCodex
-                | Provider::KimiSubscription
-                | Provider::Cursor => 0,
-                Provider::Anthropic
-                | Provider::OpenAi
-                | Provider::GithubCopilot
-                | Provider::Openrouter
-                | Provider::OpenAiCompatible => 1,
-            };
-            (group, *name)
-        });
+    fn candidate_kinds(&self, candidates: &[RouteCandidate]) -> Vec<ModelKind> {
+        let mut kinds: Vec<ModelKind> = Vec::new();
+        for kind in candidates
+            .iter()
+            .filter_map(|candidate| self.candidate_kind(candidate))
+        {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    }
+
+    /// The kind a candidate resolves to: the model it names (its registration, else the one the
+    /// route was saved with, else what its id implies), or the profile's default model. A
+    /// candidate of an unknown profile that names no model has none.
+    fn candidate_kind(&self, candidate: &RouteCandidate) -> Option<ModelKind> {
+        match &candidate.model {
+            Some(model) => Some(self.model_kind(&candidate.profile, model)),
+            None => self
+                .providers
+                .get(&candidate.profile)
+                .map(|provider| provider.default_kind),
+        }
+    }
+
+    pub fn seed_from_view(view: &BindingSettingsView) -> Self {
+        let routes: BTreeMap<String, Vec<RouteCandidate>> = view
+            .routes
+            .iter()
+            .map(|route| {
+                (
+                    route.name.clone(),
+                    route
+                        .candidates
+                        .iter()
+                        .map(|candidate| RouteCandidate {
+                            profile: candidate.provider_profile.clone(),
+                            model: candidate.model.clone(),
+                            auto: candidate.auto,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let known_kinds = view
+            .routes
+            .iter()
+            .flat_map(|route| &route.candidates)
+            .filter_map(|candidate| {
+                Some((
+                    (candidate.provider_profile.clone(), candidate.model.clone()?),
+                    candidate.kind?,
+                ))
+            })
+            .collect();
         Self {
-            routes: config.routing.routes.clone(),
-            base_routes: config.routing.routes.clone(),
-            cooldown: config.routing.cooldown.clone(),
-            fallback: config.routing.fallback.clone(),
-            route_users: config
-                .routing
+            routes: routes.clone(),
+            base_routes: routes,
+            route_users: view
                 .routes
-                .keys()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        config::types::agents::roles_using(name, &config.agents),
-                    )
-                })
+                .iter()
+                .map(|route| (route.name.clone(), route.explicit_users.clone()))
                 .collect(),
-            implicit_route_users: config
-                .routing
+            implicit_route_users: view
                 .routes
-                .keys()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        config::types::agents::implicit_roles_using(name, &config.agents),
-                    )
-                })
+                .iter()
+                .map(|route| (route.name.clone(), route.implicit_users.clone()))
                 .collect(),
-            routes_empty: config.routing.routes.is_empty(),
-            profile_names: profiles.into_iter().map(|(name, _)| name.clone()).collect(),
-            profile_models: config
+            route_efforts: view
+                .routes
+                .iter()
+                .map(|route| (route.name.clone(), route.efforts.clone()))
+                .collect(),
+            routes_empty: view.routes.is_empty(),
+            profile_names: view
                 .providers
                 .iter()
-                .map(|(name, profile)| (name.clone(), profile.enabled_model_ids()))
+                .map(|provider| provider.name.clone())
                 .collect(),
-            providers: config.providers.clone(),
-            agents: config.agents.clone(),
+            profile_models: view
+                .providers
+                .iter()
+                .map(|provider| {
+                    (
+                        provider.name.clone(),
+                        ProviderInfo::from(provider)
+                            .enabled_models()
+                            .map(str::to_owned)
+                            .collect(),
+                    )
+                })
+                .collect(),
+            providers: view
+                .providers
+                .iter()
+                .map(|provider| (provider.name.clone(), ProviderInfo::from(provider)))
+                .collect(),
+            known_kinds,
             ..Self::default()
         }
     }
@@ -232,7 +301,7 @@ impl RoutingSettingsModel {
     ///
     /// # Errors
     /// The name is blank, or another route or draft has it.
-    pub fn set_route_name(&mut self, key: &str, name: &str) -> Result<(), ConfigError> {
+    pub fn set_route_name(&mut self, key: &str, name: &str) -> Result<(), String> {
         let previous = self.route_name_edits.remove(key);
         let name = name.trim();
         if name == key {
@@ -247,20 +316,21 @@ impl RoutingSettingsModel {
         result
     }
 
-    /// Takes the saved-state fields of `config` (a profile view) and leaves the draft alone.
-    pub fn refresh_references(&mut self, config: &Config) {
-        let fresh = Self::seed_from_config(config);
+    /// Takes the saved-state fields of `view` and leaves the draft alone.
+    pub fn refresh_references(&mut self, view: &BindingSettingsView) {
+        let fresh = Self::seed_from_view(view);
         self.route_users = fresh.route_users;
         self.implicit_route_users = fresh.implicit_route_users;
+        self.route_efforts = fresh.route_efforts;
         self.profile_names = fresh.profile_names;
         self.profile_models = fresh.profile_models;
         self.providers = fresh.providers;
-        self.agents = fresh.agents;
+        self.known_kinds = fresh.known_kinds;
     }
 
     /// Adds `logical` as the route a role binding asks for and returns to roles after saving.
-    /// An existing route is shown instead of duplicated.
-    pub fn add_prefill_route(&mut self, logical: &str, agents: &config::AgentsConfig) {
+    /// An existing route is shown instead of duplicated. `agents` is the role draft.
+    pub fn add_prefill_route(&mut self, logical: &str, agents: &super::role_settings::Agents) {
         self.origin_role_settings = true;
         if self.routes.contains_key(logical) {
             self.expanded.insert(logical.into());
@@ -278,24 +348,20 @@ impl RoutingSettingsModel {
                     self.routes.insert(logical.into(), vec![candidate]);
                 }
                 self.pending_new_route = Some(logical.into());
-                self.route_users.insert(
-                    logical.into(),
-                    config::types::agents::roles_using(logical, agents),
-                );
-                self.implicit_route_users.insert(
-                    logical.into(),
-                    config::types::agents::implicit_roles_using(logical, agents),
-                );
+                self.route_users
+                    .insert(logical.into(), agents.explicit_users(logical));
+                self.implicit_route_users
+                    .insert(logical.into(), agents.implicit_users(logical));
             }
-            Err(error) => self.validation_error = Some(error.to_string()),
+            Err(error) => self.validation_error = Some(error),
         }
     }
 
-    pub fn add_route(&mut self, name: &str) -> Result<(), ConfigError> {
+    pub fn add_route(&mut self, name: &str) -> Result<(), String> {
         self.validate_name(name)?;
         self.routes.insert(
             name.into(),
-            vec![RouteCandidateConfig {
+            vec![RouteCandidate {
                 profile: self.profile_names.first().cloned().unwrap_or_default(),
                 model: None,
                 auto: false,
@@ -306,14 +372,19 @@ impl RoutingSettingsModel {
         Ok(())
     }
 
-    /// The kind of `model` served by `profile`: its registration, else its ID (ADR 0038).
-    fn model_kind(&self, profile: &str, model: &str) -> Option<ModelKind> {
-        RouteCandidateConfig {
-            profile: profile.into(),
-            model: Some(model.into()),
-            auto: false,
-        }
-        .kind(&self.providers)
+    /// The kind of `model` served by `profile`: its registration, the kind a saved candidate
+    /// resolved to, else what its id implies (ADR 0038).
+    fn model_kind(&self, profile: &str, model: &str) -> ModelKind {
+        self.providers
+            .get(profile)
+            .and_then(|provider| provider.models.iter().find(|(id, ..)| id == model))
+            .map(|(_, _, kind)| *kind)
+            .or_else(|| {
+                self.known_kinds
+                    .get(&(profile.to_owned(), model.to_owned()))
+                    .copied()
+            })
+            .unwrap_or_else(|| ModelKind::infer(model))
     }
 
     /// The kind every candidate of `route` except `skip` shares, when they agree.
@@ -327,7 +398,7 @@ impl RoutingSettingsModel {
             .filter(|(index, _)| Some(*index) != skip)
             .map(|(_, candidate)| candidate.clone())
             .collect();
-        let kinds = config::types::routing::route_model_kinds(&others, &self.providers);
+        let kinds = self.candidate_kinds(&others);
         match kinds.len() {
             1 => kinds.first().copied(),
             _ => None,
@@ -344,8 +415,7 @@ impl RoutingSettingsModel {
     }
 
     fn choices_for_profile(&self, profile: &str, kind: Option<ModelKind>) -> ModelChoices {
-        let fits =
-            |model: &str| kind.is_none_or(|kind| self.model_kind(profile, model) == Some(kind));
+        let fits = |model: &str| kind.is_none_or(|kind| self.model_kind(profile, model) == kind);
         ModelChoices {
             models: self
                 .profile_models
@@ -358,7 +428,7 @@ impl RoutingSettingsModel {
             profile_default: self
                 .providers
                 .get(profile)
-                .is_some_and(|profile| fits(&profile.default_model)),
+                .is_some_and(|provider| kind.is_none_or(|kind| provider.default_kind == kind)),
         }
     }
 
@@ -371,7 +441,7 @@ impl RoutingSettingsModel {
         };
         let kind = self
             .route_kind(route, Some(index))
-            .or_else(|| original.kind(&self.providers));
+            .or_else(|| self.candidate_kind(original));
         let choices = self.choices_for_profile(profile, kind);
         let model = if original
             .model
@@ -395,13 +465,13 @@ impl RoutingSettingsModel {
 
     /// The candidate "Add candidate" appends to `route`: the first profile's default, or
     /// an image model when the route already serves image models.
-    pub fn new_candidate(&self, route: &str) -> RouteCandidateConfig {
+    pub fn new_candidate(&self, route: &str) -> RouteCandidate {
         if self.route_kind(route, None) == Some(ModelKind::ImageGeneration)
             && let Some(candidate) = self.image_candidate()
         {
             return candidate;
         }
-        RouteCandidateConfig {
+        RouteCandidate {
             profile: self.profile_names.first().cloned().unwrap_or_default(),
             model: None,
             auto: false,
@@ -409,21 +479,23 @@ impl RoutingSettingsModel {
     }
 
     /// The first enabled image model, preferring profiles that can generate images.
-    fn image_candidate(&self) -> Option<RouteCandidateConfig> {
+    fn image_candidate(&self) -> Option<RouteCandidate> {
         let supported = |profile: &String| {
             self.providers
                 .get(profile)
-                .is_some_and(|config| config.provider_type.supports_image_generation())
+                .is_some_and(|provider| provider.supports_image_generation)
         };
         let (preferred, others): (Vec<_>, Vec<_>) = self
             .profile_names
             .iter()
             .partition(|profile| supported(profile));
         preferred.into_iter().chain(others).find_map(|profile| {
-            let model = self.profile_models.get(profile)?.iter().find(|model| {
-                self.model_kind(profile, model) == Some(ModelKind::ImageGeneration)
-            })?;
-            Some(RouteCandidateConfig {
+            let model = self
+                .profile_models
+                .get(profile)?
+                .iter()
+                .find(|model| self.model_kind(profile, model) == ModelKind::ImageGeneration)?;
+            Some(RouteCandidate {
                 profile: profile.clone(),
                 model: Some(model.clone()),
                 auto: false,
@@ -431,7 +503,7 @@ impl RoutingSettingsModel {
         })
     }
 
-    pub fn rename_route(&mut self, old: &str, name: &str) -> Result<(), ConfigError> {
+    pub fn rename_route(&mut self, old: &str, name: &str) -> Result<(), String> {
         if old == name {
             return Ok(());
         }
@@ -441,64 +513,49 @@ impl RoutingSettingsModel {
         Ok(())
     }
 
-    fn validate_name(&self, name: &str) -> Result<(), ConfigError> {
+    fn validate_name(&self, name: &str) -> Result<(), String> {
         if name.trim().is_empty()
             || self.routes.contains_key(name)
             || self.route_name_edits.values().any(|draft| draft == name)
         {
-            return Err(ConfigError::InvalidField {
-                path: "routing.routes".into(),
-                message: "Enter a non-blank, unique logical model name".into(),
-            });
+            return Err("routing.routes: Enter a non-blank, unique logical model name".into());
         }
         Ok(())
     }
 
     /// The name and candidates `key` would be saved with: its draft alone, checked against the
-    /// saved routes (`saved`) and the names the other drafts have, so another route's unsaved
-    /// edits cannot stop this one.
+    /// saved routes and the names the other drafts have, so another route's unsaved edits cannot
+    /// stop this one. The core checks the rest.
     ///
     /// # Errors
     /// The name is blank or taken, there is no candidate, or a candidate has no existing profile.
-    pub fn validated_route(
-        &self,
-        key: &str,
-        saved: &BTreeMap<String, Vec<RouteCandidateConfig>>,
-    ) -> Result<(String, Vec<RouteCandidateConfig>), ConfigError> {
+    pub fn validated_route(&self, key: &str) -> Result<(String, Vec<RouteCandidate>), String> {
         let name = self.shown_name(key).trim().to_owned();
         let draft = self
             .routes
             .get(key)
-            .ok_or_else(|| ConfigError::InvalidField {
-                path: format!("routing.routes.{key}"),
-                message: "This route no longer exists".into(),
-            })?;
-        let taken = (name != key && saved.contains_key(&name))
+            .ok_or_else(|| format!("routing.routes.{key}: This route no longer exists"))?;
+        let taken = (name != key && self.base_routes.contains_key(&name))
             || self
                 .routes
                 .keys()
                 .any(|other| other != key && self.shown_name(other) == name);
         if name.is_empty() || taken {
-            return Err(ConfigError::InvalidField {
-                path: "routing.routes".into(),
-                message: "Enter a non-blank, unique logical model name".into(),
-            });
+            return Err("routing.routes: Enter a non-blank, unique logical model name".into());
         }
         if draft.is_empty() {
-            return Err(ConfigError::InvalidField {
-                path: format!("routing.routes.{name}"),
-                message: "Each route needs a logical model name and at least one candidate".into(),
-            });
+            return Err(format!(
+                "routing.routes.{name}: Each route needs a logical model name and at least one candidate"
+            ));
         }
         let mut candidates = draft.clone();
         for candidate in &mut candidates {
             if candidate.profile.trim().is_empty()
                 || !self.profile_names.contains(&candidate.profile)
             {
-                return Err(ConfigError::InvalidField {
-                    path: format!("routing.routes.{name}.profile"),
-                    message: "Select an existing provider profile".into(),
-                });
+                return Err(format!(
+                    "routing.routes.{name}.profile: Select an existing provider profile"
+                ));
             }
             if candidate
                 .model
@@ -515,37 +572,38 @@ impl RoutingSettingsModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workbench_protocol::namespaces::settings::ProviderKind;
+
+    use crate::model::view_fixture::{candidate, provider, role, route, view};
+
+    fn two_routes() -> BindingSettingsView {
+        let local = provider(
+            "local",
+            ProviderKind::OpenaiCompatible,
+            "base",
+            &[("custom", ModelKind::Chat), ("external", ModelKind::Chat)],
+            false,
+        );
+        let routes = [("worker", "custom"), ("other", "external")].map(|(name, model)| {
+            route(name, vec![candidate("local", Some(model), ModelKind::Chat)])
+        });
+        view(vec![local], routes.to_vec(), vec![])
+    }
 
     #[test]
     fn seed_lists_roles_for_existing_routes() {
         // Given: 既存ルートとその論理名を使用するロール。
-        let mut config = Config::default();
-        config
-            .routing
-            .routes
-            .insert("shared".into(), vec![RouteCandidateConfig::default()]);
-        config.agents.explorer.models = vec![config::ChainEntryConfig::route("shared")];
+        let mut view = view(
+            vec![],
+            vec![route("shared", vec![])],
+            vec![role("explorer", &["shared"])],
+        );
+        view.routes[0].explicit_users = vec!["explorer".into()];
         // When: 設定を初期化する。
-        let model = RoutingSettingsModel::seed_from_config(&config);
+        let model = RoutingSettingsModel::seed_from_view(&view);
         // Then: 使用ロールと明示ルートの存在が反映される。
         assert_eq!(model.route_users["shared"], vec!["explorer"]);
         assert!(!model.routes_empty);
-    }
-
-    fn two_routes() -> Config {
-        let mut config = Config::default();
-        config.providers.insert("local".into(), Default::default());
-        for (route, model) in [("worker", "custom"), ("other", "external")] {
-            config.routing.routes.insert(
-                route.into(),
-                vec![RouteCandidateConfig {
-                    profile: "local".into(),
-                    model: Some(model.into()),
-                    auto: false,
-                }],
-            );
-        }
-        config
     }
 
     // Given: a route that already has a pending rename
@@ -554,7 +612,7 @@ mod tests {
     // draft as it was, and typing the original name back drops the draft
     #[test]
     fn renaming_the_same_route_again_keeps_only_the_latest_draft() {
-        let mut model = RoutingSettingsModel::seed_from_config(&two_routes());
+        let mut model = RoutingSettingsModel::seed_from_view(&two_routes());
         model.set_route_name("worker", "first").expect("first");
         model.set_route_name("worker", "latest").expect("latest");
         assert_eq!(model.shown_name("worker"), "latest");

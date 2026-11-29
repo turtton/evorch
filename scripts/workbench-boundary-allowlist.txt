@@ -38,5 +38,3 @@ evorch sandbox          normal  19b
 evorch storage          normal  19b
 evorch test-support     dev     unassigned
 evorch tools            normal  19b
-gui    config           normal  19b
-gui    providers        normal  19b

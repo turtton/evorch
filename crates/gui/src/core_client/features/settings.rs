@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::auth::{self as auth_controller, AuthFeature};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
-use crate::model::settings_document::new_provider_defaults;
+use crate::model::provider_defaults::new_provider_defaults;
 use crate::panes::provider_widgets::provider_kind_label;
 use crate::panes::settings::SettingsTab;
 use crate::theme::{
@@ -52,11 +52,11 @@ mod providers;
 mod roles;
 mod routing;
 mod rows;
+use self::providers::{LoginAfterSave, ProviderAction, form_edited};
 use feature_options::FeatureOptions;
-use modal::{Modal, ModalSave};
+use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
 use provider_form::{FormAction, FormKind, ProviderForm};
-use providers::{LoginAfterSave, ProviderAction, form_edited};
 
 /// What a menu or a button elsewhere asks of the settings screens. It is applied by the
 /// window (`apply_effect`); nothing of it is a protocol message.
@@ -84,6 +84,8 @@ enum Pending {
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
+    /// The view of one role profile the Routing and Agent roles screens edit.
+    Bindings(ViewRequest),
 }
 
 /// The document being edited and what it was made from.
@@ -288,6 +290,11 @@ impl SettingsFeature {
         }
     }
 
+    /// Whether the open modal is where a profile's view is read for.
+    fn modal_open_for_bindings(&self) -> bool {
+        self.modal.is_some()
+    }
+
     pub fn modal_tab(&self) -> Option<SettingsTab> {
         self.modal.as_ref().map(|modal| modal.tab)
     }
@@ -480,7 +487,7 @@ impl SettingsFeature {
                     self.auth.distrust();
                 }
                 if let (Some(save), Some(modal)) = (&modal_save, &mut self.modal) {
-                    modal.saved(&save.job, &save.text, revision);
+                    modal.saved(&save.job);
                 }
                 self.stale = true;
             }
@@ -665,6 +672,9 @@ impl Feature for SettingsFeature {
         // that is no longer wanted; the operations are asked for again.
         self.pending
             .retain(|_, pending| matches!(pending, Pending::Command(_)));
+        if let Some(modal) = &mut self.modal {
+            modal.view_lost();
+        }
         self.features.reset();
         for (id, view) in &self.operations {
             if !view.operation.state.is_final() && !self.lost.contains(id) {
@@ -714,6 +724,22 @@ impl Feature for SettingsFeature {
                 }
             }
             (Pending::FeatureView, FeatureReply::Query(result)) => self.features_reply(result),
+            (Pending::Bindings(request), FeatureReply::Query(result)) => {
+                let result = match result {
+                    Ok(QueryReply::Settings(SettingsReply::BindingSettings(view))) => Ok(*view),
+                    Ok(_) => Err(ViewError {
+                        code: None,
+                        message: "The core answered with something else.".to_owned(),
+                    }),
+                    Err(error) => Err(ViewError {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                };
+                if let Some(modal) = &mut self.modal {
+                    modal.view_arrived(&request, result);
+                }
+            }
             (Pending::Operation(id), FeatureReply::Query(result)) => match result {
                 Ok(QueryReply::Settings(SettingsReply::Operation(view))) => {
                     self.operation_update(view);
@@ -811,6 +837,16 @@ impl Feature for SettingsFeature {
                 Query::Settings(SettingsQuery::GetSettingsOperation { operation_id: id }),
             );
         }
+        if self.modal_open_for_bindings()
+            && let Some(request) = self.modal.as_mut().and_then(Modal::next_view_request)
+        {
+            let profile = request.profile.clone();
+            let tag = self.tag(Pending::Bindings(request));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetBindingSettings { profile }),
+            );
+        }
         self.features_maintain(ctx);
     }
 
@@ -831,4 +867,4 @@ impl Feature for SettingsFeature {
 #[cfg(test)]
 mod modal_tests;
 #[cfg(test)]
-mod tests;
+pub(in crate::core_client::features) mod tests;

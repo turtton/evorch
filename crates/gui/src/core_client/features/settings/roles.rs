@@ -8,8 +8,8 @@ use super::rows::{
     warning_chip,
 };
 use crate::model::role_settings::{
-    CategoryBindingConfig, ChainEntryConfig, ChainPurpose, ChainRoutes, ROLES, RoleBindingConfig,
-    RoleGroup, RoleInfo, RoleSettingsModel, categories_for_role, parts, parts_mut,
+    Binding as CategoryBindingConfig, Binding as RoleBindingConfig, ChainEntry as ChainEntryConfig,
+    ChainPurpose, ChainRoutes, ROLES, RoleGroup, RoleInfo, RoleSettingsModel, parts, parts_mut,
 };
 use crate::panes::role_settings::{
     CHAT_ROUTES, IMAGE_GENERATION_DISABLED, IMAGE_ROUTES, effort_picker, generation, optional_text,
@@ -49,6 +49,8 @@ struct Context {
     image: ChainRoutes,
     efforts: BTreeMap<String, Vec<String>>,
     route_names: BTreeSet<String>,
+    /// The categories the core offers for each role (by address).
+    category_ids: BTreeMap<String, Vec<String>>,
     /// What each route resolves to now: its first candidate, `profile · model`.
     targets: BTreeMap<String, String>,
 }
@@ -60,6 +62,7 @@ impl Context {
             image: model.chain_routes(ChainPurpose::ImageGeneration),
             efforts: model.route_efforts.clone(),
             route_names: model.route_names.clone(),
+            category_ids: model.category_ids.clone(),
             targets: model
                 .routes
                 .keys()
@@ -150,10 +153,12 @@ fn role_table(ui: &mut egui::Ui, model: &mut RoleSettingsModel, context: &Contex
                 |ui| {
                     ui.label(egui::RichText::new(icons::CARET_RIGHT).color(palette().TEXT_MUTED));
                     if let (_, Some(categories)) = parts(&model.agents, role.address) {
-                        let total = categories_for_role(role.key).count();
-                        let set = categories_for_role(role.key)
-                            .filter(|category| {
-                                categories.get(category.id.as_str()).is_some_and(|binding| {
+                        let ids = model.categories_of(role.address);
+                        let total = ids.len();
+                        let set = ids
+                            .iter()
+                            .filter(|id| {
+                                categories.get(id.as_str()).is_some_and(|binding| {
                                     *binding != CategoryBindingConfig::default()
                                 })
                             })
@@ -592,14 +597,16 @@ fn category_overrides(
     context: &Context,
     action: &mut Option<RolesAction>,
 ) {
-    let ids: Vec<&'static str> = categories_for_role(role.key)
-        .map(|category| category.id.as_str())
-        .collect();
+    let ids: Vec<String> = context
+        .category_ids
+        .get(role.address)
+        .cloned()
+        .unwrap_or_default();
     let set = ids
         .iter()
         .filter(|id| {
             categories
-                .get(**id)
+                .get(id.as_str())
                 .is_some_and(|binding| *binding != Default::default())
         })
         .count();
@@ -608,7 +615,7 @@ fn category_overrides(
         block_title(ui, "Category overrides");
         ui.label(muted(format!("{set} of {} set", ids.len())));
     });
-    for id in ids {
+    for id in ids.iter().map(String::as_str) {
         let binding = categories.get(id).cloned().unwrap_or_default();
         let overridden = binding != CategoryBindingConfig::default();
         let editing = state.editing.as_deref() == Some(id);
