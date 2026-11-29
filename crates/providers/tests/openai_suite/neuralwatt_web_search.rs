@@ -164,17 +164,22 @@ async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallba
             stream(sse([completed(json!([incomplete_call, message()]))])),
         ),
         (
-            "plain JSON body",
-            ResponseTemplate::new(200).set_body_json(json!({"output_text": "no search"})),
-        ),
-        ("empty stream", stream(String::new())),
-        (
-            "ended before completion",
-            stream(sse([json!({"type":"response.created","response":{"id":"r"}})])),
+            "output that cannot be read",
+            stream(sse([json!({"type":"response.completed","response":{
+                "id":"r","status":"completed","output":"not a list",
+                "usage":{"input_tokens":1,"output_tokens":1}}})])),
         ),
         (
-            "incomplete response",
-            stream(sse([json!({"type":"response.incomplete","response":{}})])),
+            "an unrelated tool call",
+            stream(sse([completed(json!([
+                json!({"type":"function_call","id":"fc","name":"other"}), message()
+            ]))])),
+        ),
+        (
+            "completed without a status",
+            stream(sse([json!({"type":"response.completed","response":{
+                "id":"r","output":[plain_message()],
+                "usage":{"input_tokens":1,"output_tokens":1}}})])),
         ),
         (
             "blank call id",
@@ -199,6 +204,18 @@ async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallba
             "unsupported tool status",
             ResponseTemplate::new(400).set_body_json(
                 json!({"error":{"code":"unsupported_tool_type","message":"anything","type":"invalid_request_error"}}),
+            ),
+        ),
+        (
+            "unsupported tool status with a very long diagnostic",
+            ResponseTemplate::new(400).set_body_json(
+                json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(100_000)}}),
+            ),
+        ),
+        (
+            "unsupported tool status with an unrelated diagnostic",
+            ResponseTemplate::new(400).set_body_json(
+                json!({"error":{"code":"unsupported_tool_type","message":"bad key","detail":{"a":1}}}),
             ),
         ),
     ];
@@ -268,13 +285,13 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
             400,
         ),
     ];
-    // A 400 too large to read whole is an ordinary rejection, not an unsupported tool.
+    // A 400 beyond the 1 MiB read limit is an ordinary rejection, not an unsupported tool.
     let mut cases = cases;
     cases.push((
-        "400 too large to read",
+        "400 beyond the read limit",
         rejected(
             400,
-            json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(100_000)}}),
+            json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(1024 * 1024 + 1)}}),
         ),
         400,
     ));
@@ -289,93 +306,170 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
     }
+}
 
-    let carried_by_success = [
+fn sse_event(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
+}
+
+/// Every way a provider can deliver an error object, for each of several error contents.
+fn wrapped_errors() -> Vec<(String, ResponseTemplate)> {
+    let contents = [
         (
-            "SSE error event",
-            stream(sse([
-                json!({"type":"error","error":{"code":"invalid_api_key","message":"bad key"}}),
-            ])),
+            "auth",
+            json!({"code":"invalid_api_key","message":"bad key"}),
         ),
         (
-            "JSON auth error body",
-            ResponseTemplate::new(200).set_body_json(
-                json!({"error":{"code":"invalid_api_key","message":"bad key","type":"authentication_error"}}),
-            ),
+            "model",
+            json!({"code":"model_not_found","message":"no model"}),
         ),
         (
-            "JSON model error body",
-            ResponseTemplate::new(200).set_body_json(
-                json!({"error":{"code":"model_not_found","message":"no model","type":"invalid_request_error"}}),
-            ),
+            "unsupported tool",
+            json!({"code":"unsupported_tool_type","message":"x"}),
         ),
+        ("plain", json!({"message":"something broke"})),
         (
-            "typeless SSE error event",
-            stream(sse([json!({"error":{"code":"invalid_api_key","message":"bad key"}})])),
-        ),
-        (
-            "unsupported tool inside an SSE error event",
-            stream(sse([
-                json!({"type":"error","error":{"code":"unsupported_tool_type","message":"x"}}),
-            ])),
-        ),
-        (
-            "unsupported tool inside response.failed",
-            stream(sse([json!({"type":"response.failed","response":{"error":{
-                "code":"unsupported_tool_type","message":"x"}}})])),
-        ),
-        (
-            "unsupported tool inside a typeless SSE event",
-            stream(sse([json!({"error":{"code":"unsupported_tool_type","message":"x"}})])),
-        ),
-        (
-            "unsupported tool inside a JSON body with a success status",
-            ResponseTemplate::new(200).set_body_json(
-                json!({"error":{"code":"unsupported_tool_type","message":"x","type":"invalid_request_error"}}),
-            ),
-        ),
-        (
-            "a response that did not complete and names its error",
-            stream(sse([json!({"type":"response.completed","response":{"id":"r","status":"failed",
-                "error":{"code":"invalid_api_key","message":"bad key"},"output":[],
-                "usage":{"input_tokens":1,"output_tokens":0}}})])),
-        ),
-        (
-            "an auth error too large to keep whole",
-            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"invalid_api_key",
-                "message":"bad key ".repeat(20_000),"type":"authentication_error"}})),
-        ),
-        (
-            "a model error too large to keep whole",
-            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"model_not_found",
-                "message":"no model ".repeat(20_000)}})),
-        ),
-        (
-            "unsupported tool in an error too large to keep whole",
-            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"unsupported_tool_type",
-                "message":"x".repeat(100_000)}})),
-        ),
-        (
-            "a JSON body too large to judge",
-            ResponseTemplate::new(200).set_body_json(json!({"output_text":"y".repeat(100_000)})),
-        ),
-        (
-            "top-level unsupported code in an SSE event",
-            stream(sse([
-                json!({"type":"error","code":"unsupported_tool_type","message":"x"}),
-            ])),
-        ),
-        (
-            "top-level unsupported code in a JSON body",
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"code":"unsupported_tool_type","message":"x"})),
+            "long",
+            json!({"code":"invalid_api_key","message":"y".repeat(100_000)}),
         ),
     ];
-    for (name, response) in carried_by_success {
+    let mut cases = Vec::new();
+    for (name, error) in contents {
+        let flat = json!({"type":"error","code":error["code"],"message":error["message"]});
+        let compatible_completed = completed(json!([search_call(), message()]));
+        let wrappings: Vec<(&str, ResponseTemplate)> = vec![
+            (
+                "JSON body",
+                ResponseTemplate::new(200).set_body_json(json!({"error":error})),
+            ),
+            (
+                "event: error",
+                stream(sse_event("error", &json!({"error":error}))),
+            ),
+            ("flat error event", stream(sse([flat]))),
+            (
+                "event: message",
+                stream(sse_event("message", &json!({"error":error}))),
+            ),
+            ("untyped frame", stream(sse([json!({"error":error})]))),
+            (
+                "unknown frame",
+                stream(sse([json!({"type":"response.mystery","error":error})])),
+            ),
+            (
+                "response.failed",
+                stream(sse([
+                    json!({"type":"response.failed","response":{"error":error}}),
+                ])),
+            ),
+            (
+                "a response that completed with an error",
+                stream(sse([json!({"type":"response.completed","response":{
+                    "id":"r","status":"completed","error":error,
+                    "output":[search_call(), message()],
+                    "usage":{"input_tokens":1,"output_tokens":1}}})])),
+            ),
+            (
+                "a response that failed inside completed",
+                stream(sse([json!({"type":"response.completed","response":{
+                    "id":"r","status":"failed","error":error,"output":[],
+                    "usage":{"input_tokens":1,"output_tokens":1}}})])),
+            ),
+            (
+                "an output item with an error",
+                stream(sse([completed(json!([
+                    search_call(),
+                    message(),
+                    json!({"type":"message","id":"m2","error":error,"content":[]})
+                ]))])),
+            ),
+            (
+                "an output item event with an error",
+                stream(sse([
+                    json!({"type":"response.output_item.done","output_index":0,
+                        "item":{"type":"web_search_call","id":"ws","error":error}}),
+                    compatible_completed.clone(),
+                ])),
+            ),
+            (
+                "an error frame before a compatible completion",
+                stream(sse([json!({"error":error}), compatible_completed])),
+            ),
+        ];
+        for (wrapping, response) in wrappings {
+            cases.push((format!("{name} error as {wrapping}"), response));
+        }
+    }
+    cases
+}
+
+// Given: an error object of any content, in any shape a provider can deliver one with
+//        HTTP 200
+// When: the search reads the response
+// Then: the search fails as a provider error at once and never asks for the fallback
+#[tokio::test]
+async fn an_error_in_any_frame_fails_the_search_without_the_fallback() {
+    for (name, response) in wrapped_errors() {
         let (result, server) = search(response, None).await;
         assert!(
             matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{name}: an explicit error carried by HTTP 200 stays an error: {result:?}"
+            "{name}: {result:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
+    }
+}
+
+// Given: successful responses that never deliver an error-free response.completed
+// When: the search reads them
+// Then: none is the unsupported case, so none reaches the fallback
+#[tokio::test]
+async fn a_response_without_an_error_free_completion_never_asks_for_the_fallback() {
+    let cases: Vec<(&str, ResponseTemplate)> = vec![
+        ("empty stream", stream(String::new())),
+        (
+            "plain JSON body",
+            ResponseTemplate::new(200).set_body_json(json!({"output_text": "no search"})),
+        ),
+        (
+            "HTML",
+            ResponseTemplate::new(200).set_body_raw("<html>gateway</html>", "text/html"),
+        ),
+        (
+            "ended before completion",
+            stream(sse([
+                json!({"type":"response.created","response":{"id":"r"}}),
+            ])),
+        ),
+        ("done marker only", stream("data: [DONE]\n\n".into())),
+        (
+            "incomplete response",
+            stream(sse([json!({"type":"response.incomplete","response":{}})])),
+        ),
+        (
+            "text-only deltas without completion",
+            stream(sse([
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":message()}),
+            ])),
+        ),
+        (
+            "completed with a non-completed status",
+            stream(sse([json!({"type":"response.completed","response":{
+                "id":"r","status":"incomplete","output":[plain_message()],
+                "usage":{"input_tokens":1,"output_tokens":1}}})])),
+        ),
+        (
+            "a long body of events that are not a search",
+            stream(sse((0..200).map(
+                |n| json!({"type":"response.mystery","n":n,"pad":"z".repeat(1000)}),
+            ))),
+        ),
+    ];
+    for (name, response) in cases {
+        let (result, server) = search(response, None).await;
+        assert!(
+            matches!(result, Err(HostedWebSearchError::Provider(_))),
+            "{name}: {result:?}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
     }

@@ -2,16 +2,30 @@
 //!
 //! The exchange is separate from ordinary chat: it carries only the search
 //! instruction and query, never conversation history, other tools or the
-//! chat-only tools opt-out header. A response is a success only when it follows the
-//! Codex-compatible completion format (a completed `web_search_call` plus at least
-//! one citation); any other successful response is [`HostedWebSearchError::Unsupported`]
-//! so the caller's single hosted fallback runs. Explicit provider errors (auth, model,
-//! other 400s) stay errors and never fall back.
+//! chat-only tools opt-out header.
+//!
+//! A response is judged in this order; the first row that applies wins.
+//!
+//! 1. Success: a 2xx stream whose error-free `response.completed` (status `completed` or
+//!    absent) holds a completed `web_search_call` with an ID and at least one safe
+//!    HTTP(S) citation.
+//! 2. [`HostedWebSearchError::Unsupported`] (the caller's single hosted fallback), created in
+//!    exactly two places: the completed frame in `SearchStream::interpret` when the search
+//!    cannot be confirmed, and [`http_error`] for an HTTP 400 whose body (at most
+//!    [`UNSUPPORTED_BODY_LIMIT`]) has `error.code == "unsupported_tool_type"`. Retryable
+//!    statuses (429, 5xx) and timeouts take the existing fallback rule of the caller.
+//! 3. Everything else is a provider error that never falls back: an empty, truncated or
+//!    non-SSE body, a stream without `response.completed`, `response.incomplete`, and any
+//!    frame or output item with a non-null `error`.
+//!
+//! The query is only ever sent to the fallback in the second row, so a final answer
+//! obtained that way is not evidence that Neuralwatt searched.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::OpenAiCompatibleClient;
@@ -33,62 +47,32 @@ const DIALECT: SearchDialect = SearchDialect {
     probe_compatibility: true,
 };
 
-/// Only an HTTP 400 whose body carries `error.code == "unsupported_tool_type"` asks for the
-/// fallback as a rejection. A "code" at the top level of the body and the message text are
-/// never inspected.
-fn unsupported_400(body: &Value) -> bool {
-    body.get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_str)
-        == Some("unsupported_tool_type")
+/// The only part of an HTTP 400 body that is read. Its other fields (the diagnostic text
+/// among them) are neither kept nor inspected.
+#[derive(Deserialize)]
+struct RejectionBody {
+    error: RejectionError,
+}
+
+#[derive(Deserialize)]
+struct RejectionError {
+    code: Option<String>,
+}
+
+/// How much of an HTTP 400 body is read to find its `error.code`. A longer body is an
+/// ordinary rejection.
+const UNSUPPORTED_BODY_LIMIT: usize = 1024 * 1024;
+
+fn unsupported_400(body: &[u8]) -> bool {
+    serde_json::from_slice::<RejectionBody>(body)
+        .is_ok_and(|body| body.error.code.as_deref() == Some("unsupported_tool_type"))
 }
 
 /// An error delivered inside a response that already succeeded (an `error` or
-/// `response.failed` event, or a JSON body) is the provider's answer whatever its code:
-/// it never asks for the fallback.
+/// `response.failed` event) is the provider's answer whatever its code: it never asks for
+/// the fallback.
 fn never_inside_a_success(_error: &Value) -> bool {
     false
-}
-
-/// A JSON error object delivered with a success status (as a body or as an event without
-/// a type). An error written flat ("code" and "message" at the top level) counts too.
-fn error_in_success(value: &Value) -> Option<HostedWebSearchError> {
-    let carries_error = value.get("error").is_some_and(|error| !error.is_null())
-        || (value["code"].is_string() && value["message"].is_string());
-    carries_error.then(|| invalid("request failed").into())
-}
-
-/// An event that carries an "error" object but no type of its own.
-fn typeless_error(frame: &crate::sse::SseFrame) -> Option<HostedWebSearchError> {
-    if frame.event.is_some() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&frame.data).ok()?;
-    if value.get("type").is_some() {
-        return None;
-    }
-    error_in_success(&value)
-}
-
-/// How much of a body is kept to recognise a JSON error delivered with a success status.
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
-/// A response judged incompatible is a format mismatch only if it is not a JSON error. A
-/// JSON object too large to keep cannot be told from an error, so it is a failure, never
-/// a reason to send the query to the fallback.
-fn judge_unsupported(
-    body: &[u8],
-    truncated: bool,
-) -> Result<HostedWebSearchResponse, HostedWebSearchError> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(value) => Err(error_in_success(&value).unwrap_or(HostedWebSearchError::Unsupported)),
-        Err(_)
-            if truncated && body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') =>
-        {
-            Err(invalid("response is too large to classify").into())
-        }
-        Err(_) => Err(HostedWebSearchError::Unsupported),
-    }
 }
 
 fn invalid(detail: &str) -> ProviderError {
@@ -122,16 +106,17 @@ fn sanitize(error: ProviderError) -> ProviderError {
     }
 }
 
-/// The body of an error response, up to [`ERROR_BODY_LIMIT`]; a longer one is not read on.
-async fn error_body(mut response: reqwest::Response) -> Option<Value> {
+/// The body of an error response, or `None` when it exceeds [`UNSUPPORTED_BODY_LIMIT`] or
+/// cannot be read to the end.
+async fn error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
     let mut body = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if body.len().saturating_add(chunk.len()) > ERROR_BODY_LIMIT {
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > UNSUPPORTED_BODY_LIMIT {
             return None;
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    Some(body)
 }
 
 async fn http_error(response: reqwest::Response) -> HostedWebSearchError {
@@ -145,8 +130,8 @@ async fn http_error(response: reqwest::Response) -> HostedWebSearchError {
             .map(Duration::from_secs);
         return ProviderError::RateLimited { retry_after }.into();
     }
-    // Only a readable, bounded 400 body can say the tool is unsupported; any other 400
-    // (including one too large to read) is an ordinary rejection.
+    // Unsupported creation point 2 of 2: only a 400 read to the end within the limit
+    // can say the tool is unsupported; any other 400 is an ordinary rejection.
     if status == 400
         && let Some(body) = error_body(response).await
         && unsupported_400(&body)
@@ -201,8 +186,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
         .with_known_secret(&auth.api_key);
         let emitter = UsageEmitter::new(self.event_bus.clone(), PROVIDER_LABEL);
         let mut completed_usage = None;
-        let mut body = Vec::new();
-        let mut truncated = false;
         let result = async {
             let http = build_http_client_without_redirects(None).map_err(sanitize)?;
             let http_request = http
@@ -236,14 +219,10 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                 // separately below, once the content has been judged.
                 completed_usage = Some(usage);
             };
-            // A transport failure is not a format mismatch. A response is judged on the
-            // frames read so far and abandoned at the first one that is not a compatible
-            // search, so a disconnect after that point is not observed.
+            // A transport failure, like any stream that ends without a completed
+            // response, is a provider error and never a request for the fallback.
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(map_request_error).map_err(sanitize)?;
-                let room = ERROR_BODY_LIMIT.saturating_sub(body.len());
-                truncated |= chunk.len() > room;
-                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 // Dispatch complete frames before looking at later bytes so a corrupt
                 // trailing frame in the same chunk cannot hide completed usage.
                 for line in chunk.split_inclusive(|byte| *byte == b'\n') {
@@ -251,9 +230,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                         .feed(line)
                         .map_err(|_| DIALECT.incompatible("SSE is invalid"))?
                     {
-                        if let Some(error) = typeless_error(&frame) {
-                            return Err(error);
-                        }
                         if let Some(result) = search.interpret(frame, &mut on_usage)? {
                             return Ok(result);
                         }
@@ -264,9 +240,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                 .finish()
                 .map_err(|_| DIALECT.incompatible("SSE ending is invalid"))?
             {
-                if let Some(error) = typeless_error(&frame) {
-                    return Err(error);
-                }
                 if let Some(result) = search.interpret(frame, &mut on_usage)? {
                     return Ok(result);
                 }
@@ -274,12 +247,6 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             Err(DIALECT.incompatible("ended without completion"))
         }
         .await;
-        // A body that is one JSON error object is the provider's answer, not a format
-        // mismatch, whatever the parser made of it.
-        let result = match result {
-            Err(HostedWebSearchError::Unsupported) => judge_unsupported(&body, truncated),
-            other => other,
-        };
         match &result {
             Ok(_) => match completed_usage {
                 Some(usage) => observer.emit_completed(&usage, FinishReason::Stop),
@@ -290,7 +257,7 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             },
             Err(HostedWebSearchError::Provider(error)) => observer.emit_failed(error),
             Err(HostedWebSearchError::Unsupported) => observer.emit_failed(&invalid(
-                "response is not a compatible completed search or the tool is unsupported",
+                "search was not confirmed or the tool is unsupported",
             )),
         }
         result

@@ -24,12 +24,14 @@ pub(crate) struct SearchDialect {
     pub(crate) explicit_unsupported: fn(&Value) -> bool,
     /// Probe an endpoint that may not implement the completion format.
     ///
-    /// A successful response the client judged incompatible (no completed
-    /// `web_search_call`, no safe citation, or content it cannot interpret) is reported
-    /// as [`HostedWebSearchError::Unsupported`] instead of a protocol error, and a
-    /// missing usage block is tolerated. That judgment is made on what was read up to
-    /// the first frame that cannot be a compatible search, not on a fully read body.
-    /// Explicit provider errors are never reclassified.
+    /// Only an error-free `response.completed` whose search the client cannot confirm
+    /// (no completed `web_search_call` with an ID, no safe citation, or an output it
+    /// cannot interpret) is reported as [`HostedWebSearchError::Unsupported`]; that is
+    /// the one place this dialect creates it from a response. Anything else that is not
+    /// a confirmed search is a provider error: an empty or truncated stream, a stream
+    /// without `response.completed`, `response.incomplete`, a non-SSE body, and any
+    /// frame (whatever its event name) or output item that carries a non-null `error`,
+    /// which fails the search as soon as it is read. A missing usage block is tolerated.
     pub(crate) probe_compatibility: bool,
 }
 
@@ -46,13 +48,9 @@ impl SearchDialect {
         id.is_some_and(|id| !id.is_empty() && !(self.probe_compatibility && id.trim().is_empty()))
     }
 
-    /// Classify a failure to understand an otherwise successful response.
+    /// A failure to understand a successful response: a provider error in both dialects.
     pub(crate) fn incompatible(self, detail: &str) -> HostedWebSearchError {
-        if self.probe_compatibility {
-            HostedWebSearchError::Unsupported
-        } else {
-            self.invalid(detail).into()
-        }
+        self.invalid(detail).into()
     }
 }
 
@@ -86,6 +84,9 @@ impl SearchStream {
         }
         let value: Value = serde_json::from_str(&frame.data)
             .map_err(|_| dialect.incompatible("event JSON is invalid"))?;
+        if dialect.probe_compatibility && carries_error(&value) {
+            return Err(dialect.invalid("request failed").into());
+        }
         let event = frame
             .event
             .as_deref()
@@ -118,43 +119,17 @@ impl SearchStream {
                 if let Some(status) = response.get("status")
                     && status != "completed"
                 {
-                    // A response that did not complete and says why is the provider's
-                    // answer, not a format the client failed to understand.
-                    if dialect.probe_compatibility
-                        && response.get("error").is_some_and(|error| !error.is_null())
-                    {
-                        return Err(dialect.invalid("request failed").into());
-                    }
                     return Err(dialect.incompatible("response is not completed"));
                 }
-                // Some subscription responses omit streamed items from the
-                // terminal output. Preserve all done items, replacing matching
-                // IDs with their final snapshots instead of losing real calls.
-                let mut items: Vec<_> = self.items.values().collect();
-                if let Some(output) = response.get("output") {
-                    for item in output
-                        .as_array()
-                        .ok_or_else(|| dialect.incompatible("output is invalid"))?
-                    {
-                        let matching = items.iter_mut().find(|existing| {
-                            item["id"].as_str().is_some_and(|id| existing["id"] == id)
-                                || **existing == item
-                        });
-                        if let Some(existing) = matching {
-                            *existing = item;
-                        } else {
-                            items.push(item);
-                        }
+                let (text, citations) = match self.decode_completed(response) {
+                    Ok(decoded) => decoded,
+                    // The one place a response asks for the fallback: it completed
+                    // without an error but the search cannot be confirmed.
+                    Err(_) if dialect.probe_compatibility => {
+                        return Err(HostedWebSearchError::Unsupported);
                     }
-                }
-                let (text, citations) =
-                    decode_output(items, self.max_results, dialect).map_err(|error| {
-                        if dialect.probe_compatibility {
-                            HostedWebSearchError::Unsupported
-                        } else {
-                            error.into()
-                        }
-                    })?;
+                    Err(error) => return Err(error.into()),
+                };
                 return Ok(Some(HostedWebSearchResponse {
                     response_id: response["id"]
                         .as_str()
@@ -191,6 +166,48 @@ impl SearchStream {
         }
         Ok(None)
     }
+}
+
+impl SearchStream {
+    /// Merge streamed items with the terminal output and decode them.
+    ///
+    /// Some subscription responses omit streamed items from the terminal output, so all
+    /// done items are kept, matching IDs replaced by their final snapshots.
+    fn decode_completed(
+        &self,
+        response: &Value,
+    ) -> Result<(String, Vec<HostedWebSearchCitation>), ProviderError> {
+        let dialect = self.dialect;
+        let mut items: Vec<_> = self.items.values().collect();
+        if let Some(output) = response.get("output") {
+            for item in output
+                .as_array()
+                .ok_or_else(|| dialect.invalid("output is invalid"))?
+            {
+                let matching = items.iter_mut().find(|existing| {
+                    item["id"].as_str().is_some_and(|id| existing["id"] == id) || **existing == item
+                });
+                if let Some(existing) = matching {
+                    *existing = item;
+                } else {
+                    items.push(item);
+                }
+            }
+        }
+        decode_output(items, self.max_results, dialect)
+    }
+}
+
+/// A frame that reports an error wherever a provider puts one: on the frame, on its
+/// response, or on an output item. `null` is absent.
+fn carries_error(value: &Value) -> bool {
+    let set = |error: &Value| !error.is_null();
+    set(&value["error"])
+        || set(&value["response"]["error"])
+        || set(&value["item"]["error"])
+        || value["response"]["output"]
+            .as_array()
+            .is_some_and(|output| output.iter().any(|item| set(&item["error"])))
 }
 
 fn decode_output(

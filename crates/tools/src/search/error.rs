@@ -18,8 +18,9 @@ pub enum SearchError {
     /// provider が application level で拒否した。
     #[error("provider が拒否しました: {0}")]
     ProviderRejected(String),
-    /// The selected provider cannot serve the hosted web_search tool: it rejected it, or its
-    /// adapter found no verifiable completed search in a successful response.
+    /// The selected provider cannot serve the hosted web_search tool: it rejected it, or (the
+    /// Neuralwatt adapter only) it sent a completed response without a verifiable search.
+    /// Any other failure, including a stream that ends without completing, is not this case.
     #[error("selected provider does not support hosted web_search")]
     HostedSearchUnsupported,
 }
