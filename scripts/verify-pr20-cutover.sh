@@ -133,7 +133,7 @@ cleanup() {
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
     exe=$(readlink "$p/exe" 2>/dev/null || true)
-    case "$exe" in "$work"/art-*/evorch-core|"$work"/art-*/evorch) kill -9 "$pid" 2>/dev/null || true ;; esac
+    case "$exe" in "$work"/art-*/evorch-core|"$work"/art-*/evorch|"$work"/art-*/evorch-offline|"$work"/art-*/evorch-js-worker) kill -9 "$pid" 2>/dev/null || true ;; esac
   done
   if [ "$keep" = 0 ]; then
     if [ -f "$work/roots" ]; then
@@ -164,17 +164,27 @@ record_sources() { # label core evorch phase
 record_sources old "$old_core" "$old_evorch" before
 record_sources new "$new_core" "$new_evorch" before
 
-# --- seal a private copy of one build: binaries + a guard bundle naming core and CLI
+# --- seal a private copy of one build: binaries + a guard bundle naming the callers.
+# The layout of a build decides the callers: a build from before ADR 0045 19b-C D2 has the CLI
+# (`evorch`) as a caller beside the core; a build from after it has `evorch-offline` beside the
+# CLI, the core and the JS worker, and names the core and `evorch-offline` (the CLI binds nothing).
 seal_build() { # label core evorch helper profile sha
   label=$1 core=$2 evo=$3 helper=$4 profile=$5 sha_of_build=$6
   out="$work/art-$label"
   mkdir -p "$out"
   src=$(dirname "$core")
+  second_caller=evorch second_role=cli
+  helpers=
+  if [ -f "$(dirname "$evo")/evorch-offline" ]; then
+    second_caller=evorch-offline second_role=offline
+    helpers="evorch-offline evorch-js-worker"
+    [ -f "$(dirname "$evo")/evorch-js-worker" ] || die "the $label build has evorch-offline but no evorch-js-worker beside the CLI"
+  fi
   source_bundle=
   [ -f "$src/guard-bundle.json" ] && source_bundle="$src/guard-bundle.json"
   how=
   if [ -n "$source_bundle" ] && [ "$(dirname "$evo")" = "$src" ] && \
-     jq -e '[.callers[].file] | (index("evorch-core") != null and index("evorch") != null)' "$source_bundle" >/dev/null 2>&1; then
+     jq -e --arg second "$second_caller" '[.callers[].file] | (index("evorch-core") != null and index($second) != null)' "$source_bundle" >/dev/null 2>&1; then
     # already a sealed delivery that names both binaries: copy it whole, bundle included
     src_profile=$(jq -r .helper.profile "$source_bundle")
     [ -z "$profile" ] || [ "$profile" = "$src_profile" ] || die "--$label-guard-profile $profile contradicts the profile $src_profile recorded in $source_bundle"
@@ -182,6 +192,7 @@ seal_build() { # label core evorch helper profile sha
     [ -d "$src/.evorch-guard" ] && cp -pR "$src/.evorch-guard" "$out/"
     [ -f "$src/evorch-process-guard" ] && cp -p "$src/evorch-process-guard" "$out/"
     cp -p "$core" "$out/evorch-core"; cp -p "$evo" "$out/evorch"
+    for h in $helpers; do cp -p "$(dirname "$evo")/$h" "$out/$h"; done
     "$repo/scripts/guard-artifact.sh" verify "$out/guard-bundle.json" >/dev/null || die "sealed copy of the $label build does not verify"
     how="copied-sealed-delivery"
   else
@@ -213,9 +224,10 @@ seal_build() { # label core evorch helper profile sha
       fi
     fi
     cp -p "$core" "$out/evorch-core"; cp -p "$evo" "$out/evorch"
+    for h in $helpers; do cp -p "$(dirname "$evo")/$h" "$out/$h"; done
     recipe_note="recipe as decided by how_decided (source bundle, or the canonical recipe of the profile)"
     if ! GITHUB_SHA=$sha_of_build "$repo/scripts/guard-artifact.sh" seal "$helper" "$out" development "$profile" "$recipe" \
-      "core:$out/evorch-core" "cli:$out/evorch" >/dev/null; then
+      "core:$out/evorch-core" "$second_role:$out/$second_caller" >/dev/null; then
       [ "$how" = source-bundle ] || die "could not seal the $label build (profile $profile, $how)"
       # The helper accepts a private (development) bundle only with the helper-only recipe; the combined
       # distribution recipe of a product bundle is valid only for purpose=distribution with the shipped
@@ -227,7 +239,7 @@ seal_build() { # label core evorch helper profile sha
         recipe='["build","--locked","-p","process-guard","--bin","evorch-process-guard"]'
       fi
       GITHUB_SHA=$sha_of_build "$repo/scripts/guard-artifact.sh" seal "$helper" "$out" development "$profile" "$recipe" \
-        "core:$out/evorch-core" "cli:$out/evorch" >/dev/null || die "could not seal the $label build (profile $profile, $how)"
+        "core:$out/evorch-core" "$second_role:$out/$second_caller" >/dev/null || die "could not seal the $label build (profile $profile, $how)"
       recipe_note="the PRIVATE bundle (work dir copy, evidence guard-bundle-*.private.json) carries the helper-only recipe because the helper accepts nothing else for a private core+cli bundle; the source product-manifest.json and guard-bundle.json are not modified and keep the real combined recipe (source_build_args; hashes in sourceFiles)"
     fi
   fi

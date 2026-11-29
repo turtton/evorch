@@ -197,7 +197,11 @@
         # a second time next to evorch-gui-cef (about five minutes of the CI
         # nix-build job). The only GUI package is the CEF build below, on
         # x86_64-linux; other systems get the CLI and evorch-core.
-        shippedPackageArgs = "-p evorch -p evorch-core${guardPackageArgs} --bin evorch --bin evorch-core${guardBinArgs}";
+        # The CLI is a thin client; the local tools and the JS worker it used to link are
+        # packages of their own (ADR 0045 19b-C), installed beside it: `evorch` replaces itself
+        # with `evorch-offline`, and the core and the offline tool start `evorch-js-worker`.
+        # Only the real core ELF and `evorch-offline` bind themselves to the guard bundle.
+        shippedPackageArgs = "-p evorch -p evorch-core -p evorch-offline -p evorch-js-worker${guardPackageArgs} --bin evorch --bin evorch-core --bin evorch-offline --bin evorch-js-worker${guardBinArgs}";
         # The recipe of the I0 sealed product (scripts/product-artifact.sh), which
         # seals this package's core and helper: it must stay these exact words.
         coreCargoArgs = "-p evorch-core${guardPackageArgs} --bin evorch-core${guardBinArgs}";
@@ -315,12 +319,13 @@
             wrapProgram "$out/bin/evorch-core" \
               --prefix PATH : "${pkgs.lib.makeBinPath ([ pkgs.which pkgs.git pkgs.coreutils ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap ])}"
           '';
-          # evorch (the CLI) and the real core ELF behind the evorch-core wrapper
-          # are the callers of the helper installed beside them.
+          # The real core ELF behind the evorch-core wrapper and evorch-offline are the
+          # callers of the helper installed beside them. The CLI (it starts no guarded child)
+          # and the JS worker (a target, not an owner) are not.
           preFixup = guardSealHook (guardSealCommand {
             dir = "$out/bin";
             args = shippedPackageArgs;
-            callers = [ ''cli:"$out/bin/evorch"'' ''core:"$out/bin/.evorch-core-wrapped"'' ];
+            callers = [ ''offline:"$out/bin/evorch-offline"'' ''core:"$out/bin/.evorch-core-wrapped"'' ];
           });
           doInstallCheck = true;
           installCheckPhase = ''
@@ -332,10 +337,35 @@
             cat evorch-help.txt
             test "$helpStatus" -eq 1
             grep -q '^usage: evorch ' evorch-help.txt
+            for program in evorch evorch-offline evorch-js-worker; do
+              test -f "$out/bin/$program"
+              test -x "$out/bin/$program"
+            done
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS \
-                ${pkgs.stdenv.cc.bintools.dynamicLinker} --list "$out/bin/evorch"
+              for program in evorch evorch-offline evorch-js-worker; do
+                env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS \
+                  ${pkgs.stdenv.cc.bintools.dynamicLinker} --list "$out/bin/$program" > /dev/null
+              done
+              # Exactly the core and the offline tool are callers of the guard bundle: the CLI
+              # and the JS worker are not.
+              jq -e '[.callers[] | [.role, .file]] | sort == [["core", ".evorch-core-wrapped"], ["offline", "evorch-offline"]]' \
+                "$out/bin/guard-bundle.json"
             ''}
+            # The CLI hands a local tool to the helper installed beside it, with no PATH to find
+            # one on: `maintenance` without a command is the helper's usage, exit 1. On Linux the
+            # helper binds itself to the installed guard bundle first, so a bundle that does not
+            # match it would answer with the bundle error instead.
+            toolStatus=0
+            env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS PATH=/nonexistent \
+              "$out/bin/evorch" maintenance > evorch-maintenance.txt 2>&1 || toolStatus=$?
+            cat evorch-maintenance.txt
+            test "$toolStatus" -eq 1
+            grep -q '^usage: evorch maintenance' evorch-maintenance.txt
+            # The JS worker speaks JSON Lines on its own, with no argument and no bundle.
+            printf '%s\n' '{"type":"run","code":"return 6 * 7;","timeout_ms":5000,"memory_limit_bytes":67108864,"tools":[]}' \
+              | env -u LD_LIBRARY_PATH -u LIBSQLITE3_FLAGS "$out/bin/evorch-js-worker" > js-worker.out
+            cat js-worker.out
+            grep -q '"type":"done".*"value":42' js-worker.out
             ${guardInstallCheck "$out/bin/guard-bundle.json"}
             runHook postInstallCheck
           '';
@@ -471,10 +501,10 @@
                 *) ln -s "$entry" $app/ ;;
               esac
             done
-            # run_js starts `evorch js-worker` from the evorch beside the running
-            # executable (ADR 0039), so the CLI is linked next to the GUI. The
-            # worker's sandbox mounts the link's target, the store's evorch.
-            ln -s ${evorch}/bin/evorch $app/evorch
+            # run_js starts the evorch-js-worker beside the running executable (ADR 0039,
+            # ADR 0045 19b-C), so the worker is linked next to the GUI. The worker's
+            # sandbox mounts the link's target, the store's evorch-js-worker.
+            ln -s ${evorch}/bin/evorch-js-worker $app/evorch-js-worker
             # With no option evorch-gui is a client of the single core (stage 19a):
             # its launcher starts the evorch-core beside the running executable and
             # refuses a symlink there. A wrapper is a regular file; it runs the
@@ -494,12 +524,12 @@
             runHook preInstallCheck
             # Every CEF symlink must resolve into cefDist.
             test -z "$(find "$out/libexec/evorch-gui-cef" -xtype l)"
-            # The run_js worker is the evorch beside the GUI executable. Start it
-            # as that path resolves (the Nix build sandbox has no bubblewrap) and
+            # The run_js worker is the evorch-js-worker beside the GUI executable. Start
+            # it as that path resolves (the Nix build sandbox has no bubblewrap) and
             # run a program through it.
-            worker="$(readlink -f "$out/libexec/evorch-gui-cef/evorch")"
+            worker="$(readlink -f "$out/libexec/evorch-gui-cef/evorch-js-worker")"
             test -f "$worker"
-            test "$worker" = "${evorch}/bin/evorch"
+            test "$worker" = "${evorch}/bin/evorch-js-worker"
             # The GUI's core launcher needs a regular executable named evorch-core
             # beside evorch-gui, and the core behind it must exist and print its help.
             test -f "$out/libexec/evorch-gui-cef/evorch-core"
@@ -508,7 +538,7 @@
             env -u LD_LIBRARY_PATH "$out/libexec/evorch-gui-cef/evorch-core" --help \
               | grep -q '^usage: evorch-core '
             printf '%s\n' '{"type":"run","code":"return 6 * 7;","timeout_ms":5000,"memory_limit_bytes":67108864,"tools":[]}' \
-              | env -u LD_LIBRARY_PATH "$out/libexec/evorch-gui-cef/evorch" js-worker > js-worker.out
+              | env -u LD_LIBRARY_PATH "$out/libexec/evorch-gui-cef/evorch-js-worker" > js-worker.out
             cat js-worker.out
             grep -q '"type":"done".*"value":42' js-worker.out
             # The renderer helper (ADR 0045) finds the CEF helper beside itself, so
@@ -557,6 +587,14 @@
           override="$(EVORCH_RENDERER_EXEC=/explicit/user/renderer \
             "$out/bin/evorch-core" --print-renderer-helper)"
           test "$override" = /explicit/user/renderer
+          # The CLI of this package hands a local tool to the evorch-offline installed beside
+          # the real CLI (the wrapper runs the store's evorch, whose helper is there), with
+          # no PATH to find one on.
+          toolStatus=0
+          result="$(env -u LD_LIBRARY_PATH PATH=/nonexistent \
+            "$out/bin/evorch" maintenance 2>&1)" || toolStatus=$?
+          test "$toolStatus" -eq 1
+          grep -q '^usage: evorch maintenance' <<< "$result"
         '';
         defaultPackage = if isCefSystem then evorch-with-cef else evorch;
         # The client CI pushes to attic with. attic builds its HTTP client with

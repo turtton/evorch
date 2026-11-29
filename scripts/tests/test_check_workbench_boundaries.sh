@@ -81,6 +81,7 @@ run_case() {
     WORKBENCH_BOUNDARY_PRODUCT_TREE="${CASE_PRODUCT_TREE:-}" \
     WORKBENCH_BOUNDARY_CORE_CRATES="${CASE_CORE_CRATES:-runtime storage config}" \
     WORKBENCH_BOUNDARY_ALLOWLIST="${CASE_ALLOWLIST_PATH:-$work/$name.allow}" \
+    WORKBENCH_BOUNDARY_ALLOWLIST_LOCK="${CASE_ALLOWLIST_LOCK:-ratchet}" \
     WORKBENCH_BOUNDARY_STALE_ALLOWLIST="${CASE_STALE:-warn}" \
     "$checker" "$work/$name.json" > "$work/$name.out" 2>&1 || status=$?
   local ok=1
@@ -97,7 +98,7 @@ run_case() {
   fi
 }
 
-WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority"]'
+WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","evorch-offline","evorch-js-worker","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority"]'
 EXT='"external": ["serde","serde_json","thiserror","tokio","tokio-util","regex","egui","wgpu","axum","http","futures-core","http-body-util","hyper","hyper-util","rustix","uuid"]'
 GOOD='{"from":"workbench-protocol","to":"serde"},{"from":"workbench-protocol","to":"serde_json"},{"from":"workbench-protocol","to":"thiserror"},
       {"from":"workbench-client","to":"workbench-protocol"},{"from":"workbench-client","to":"tokio"},{"from":"workbench-client","to":"thiserror"},
@@ -322,7 +323,7 @@ run_case core_crate_missing_from_a_small_workspace fail "core crate 'config' is 
 SPEC
 
 # The built-in list is what CI uses; a graph that lacks its crates fails.
-CASE_CORE_CRATES="agents apply-patch browser browser-cef catalog config event-bus js-engine model providers recorder routing runtime sandbox secret-guard storage tools"
+CASE_CORE_CRATES="agents apply-patch browser browser-cef catalog config evorch-js-worker evorch-offline event-bus js-engine model providers recorder routing runtime sandbox secret-guard storage tools"
 run_case built_in_core_list_requires_every_listed_crate fail "core crate 'agents' is not a workspace member" <<SPEC
 {$WS, $EXT, "deps": [$GOOD]}
 SPEC
@@ -430,6 +431,10 @@ run_case web_package_missing fail "workspace member 'workbench-web' not found" <
 SPEC
 
 
+# The mechanism of the gui / evorch dependency ratchet (ADR 0045 §11), which the migration
+# (19b-C) is over: the cases below select `WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=ratchet` (the
+# default of run_case) to test the mechanism with a non-empty list. The real repository is
+# locked at zero; see "the allowlist is locked at zero" further down.
 # gui / evorch dependency ratchet: direct workspace dependencies are frozen by an
 # allowlist. Only additions fail; the allowlisted ones may be optional, target-
 # specific or any kind that the list names.
@@ -569,6 +574,88 @@ gui workbench-host normal 19b"
 run_case ratchet_allowlist_covers_only_gui_and_evorch fail "crate runtime is not covered by the ratchet" <<SPEC
 {$WS, $EXT, "deps": [$GOOD]}
 SPEC
+
+# The allowlist is locked at zero (ADR 0045 19b-C), which is what the real repository runs. The
+# new packages evorch-offline and evorch-js-worker are core implementation crates, not free
+# targets: neither the CLI nor the GUI may depend on them in any kind, and they reach no
+# workbench-* crate.
+NO_GUI_HOST=${GOOD/'{"from":"gui","to":"workbench-host"},'/}
+ZERO_CORE="runtime storage config evorch-offline evorch-js-worker"
+CASE_ALLOWLIST_LOCK=zero
+CASE_CORE_CRATES=$ZERO_CORE
+CASE_ALLOWLIST='# no entries'
+run_case zero_lock_an_empty_allowlist_passes_a_cli_that_reaches_only_the_client_side ok "0 allowlisted gui/evorch dependencies" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"workbench-client"},{"from":"evorch","to":"workbench-protocol"},{"from":"evorch","to":"core-instance"},{"from":"evorch","to":"core-launcher"},{"from":"evorch","to":"test-socket-dir","kind":"dev"},
+  {"from":"evorch-offline","to":"runtime"},{"from":"evorch-offline","to":"storage"},{"from":"evorch-offline","to":"core-instance"},{"from":"evorch-js-worker","to":"runtime"}]}
+SPEC
+
+# Case 1 of the negative controls: only the dependency comes back.
+run_case zero_lock_a_dependency_coming_back_without_its_entry_fails fail "evorch declares workspace dependency runtime [normal; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"runtime"}]}
+SPEC
+
+# Case 2: only an entry comes back (its dependency is gone), which the stale check merely warns about.
+CASE_ALLOWLIST='evorch runtime normal 19b'
+run_case zero_lock_an_entry_coming_back_without_its_dependency_fails fail "the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST]}
+SPEC
+
+# Case 3: the dependency and the matching entry come back together, which no stale check sees.
+run_case zero_lock_a_dependency_and_its_matching_entry_put_back_together_fail fail "the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"runtime"}]}
+SPEC
+
+CASE_ALLOWLIST='evorch runtime normal 19b # the same, with a trailing comment'
+run_case zero_lock_an_entry_with_a_trailing_comment_is_still_an_entry fail "locked at zero" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"runtime"}]}
+SPEC
+
+CASE_ALLOWLIST='not a valid row'
+run_case zero_lock_a_malformed_row_is_an_entry_too fail "locked at zero" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST]}
+SPEC
+
+CASE_ALLOWLIST='# no entries'
+# Case 4: the CLI depends on a new helper package, in every kind and form.
+for kind in normal dev build; do
+  run_case "zero_lock_evorch_${kind}_dependency_on_evorch_offline_fails" fail "evorch declares workspace dependency evorch-offline [$kind; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"evorch-offline","kind":"$kind"}]}
+SPEC
+  run_case "zero_lock_evorch_${kind}_dependency_on_the_js_worker_fails" fail "evorch declares workspace dependency evorch-js-worker [$kind; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"evorch-js-worker","kind":"$kind"}]}
+SPEC
+done
+run_case zero_lock_evorch_optional_target_dependency_on_evorch_offline_fails fail "evorch declares workspace dependency evorch-offline [normal; declared, optional, target \"cfg(unix)\"]" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"evorch-offline","optional":true,"resolved":false,"target":"cfg(unix)"}]}
+SPEC
+run_case zero_lock_gui_dependency_on_a_helper_package_fails fail "gui declares workspace dependency evorch-offline [normal; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"evorch-offline"}]}
+SPEC
+run_case zero_lock_gui_dev_dependency_on_the_js_worker_fails fail "gui declares workspace dependency evorch-js-worker [dev; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"evorch-js-worker","kind":"dev"}]}
+SPEC
+
+# Case 5: a helper package reaches the client side (directly, and through the CLI).
+run_case zero_lock_the_offline_tool_depending_on_the_client_fails fail "core crate evorch-offline must not depend on workbench-client" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch-offline","to":"workbench-client"}]}
+SPEC
+run_case zero_lock_the_offline_tool_depending_on_the_protocol_fails fail "core crate evorch-offline must not depend on workbench-protocol" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch-offline","to":"workbench-protocol","kind":"dev"}]}
+SPEC
+run_case zero_lock_the_offline_tool_reaching_the_client_through_the_cli_fails fail "evorch-offline -> evorch" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"workbench-client"},{"from":"evorch-offline","to":"evorch","kind":"dev"}]}
+SPEC
+run_case zero_lock_the_js_worker_depending_on_the_host_fails fail "core crate evorch-js-worker must not depend on workbench-host" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch-js-worker","to":"workbench-host"}]}
+SPEC
+# The core list covers the new packages: a workspace that lacks them fails.
+CASE_CORE_CRATES="evorch-offline evorch-js-worker"
+WS_WITHOUT_HELPERS=${WS/'"evorch-offline","evorch-js-worker",'/}
+run_case zero_lock_core_list_requires_the_new_packages fail "core crate 'evorch-offline' is not a workspace member" <<SPEC
+{$WS_WITHOUT_HELPERS, $EXT, "deps": [$NO_GUI_HOST]}
+SPEC
+CASE_CORE_CRATES=
+CASE_ALLOWLIST_LOCK=
 
 CASE_ALLOWLIST=$DEFAULT_ALLOWLIST
 CASE_ALLOWLIST_PATH="$work/no-such-allowlist.txt"
@@ -1067,6 +1154,7 @@ if command -v cargo > /dev/null; then
     WORKBENCH_BOUNDARY_SOURCE_ROOT="$dir" \
       WORKBENCH_BOUNDARY_MANIFEST_PATH="$dir/Cargo.toml" WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
       WORKBENCH_BOUNDARY_ALLOWLIST="$work/$name.allow" \
+      WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=ratchet \
       "$checker" > "$work/$name.out" 2>&1 || status=$?
     local ok=1
     if [[ $expect == ok && $status -ne 0 ]]; then ok=0; fi
@@ -1096,6 +1184,17 @@ if command -v cargo > /dev/null; then
   REAL_WORKSPACE_EXTRA=
 else
   echo "skip - real-manifest cases (cargo not found)"
+fi
+
+# The real repository's allowlist has no entry at all (ADR 0045 19b-C), whatever the checker's
+# own lock says: a comment-only file.
+if grep -v '^[[:space:]]*#' scripts/workbench-boundary-allowlist.txt | grep -q '[^[:space:]]'; then
+  fail=$((fail + 1))
+  echo "FAIL - the real scripts/workbench-boundary-allowlist.txt has an entry"
+  grep -v '^[[:space:]]*#' scripts/workbench-boundary-allowlist.txt | sed 's/^/       | /'
+else
+  pass=$((pass + 1))
+  echo "ok   - the real allowlist has no entry"
 fi
 
 echo "$pass passed, $fail failed"

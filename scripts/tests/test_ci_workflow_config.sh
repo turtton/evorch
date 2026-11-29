@@ -801,7 +801,8 @@ check_sccache_tests() { # <tests job file>
     '          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}'; do
     grep -qxF -- "$label" <<< "$step" || { echo "the CLI build step lacks: $label" >&2; bad=1; }
   done
-  grep -qF 'cargo build --locked -p evorch --bin evorch' <<< "$step" || { echo "the CLI build step lacks its cargo build" >&2; bad=1; }
+  grep -qF 'cargo build --locked -p evorch --bin evorch -p evorch-js-worker --bin evorch-js-worker' <<< "$step" || { echo "the CLI build step lacks its cargo build (the CLI and the JS worker)" >&2; bad=1; }
+  grep -qF 'EVORCH_B3_JS_WORKER_EXE=$PWD/target/ci-shared/debug/evorch-js-worker' <<< "$step" || { echo "the CLI build step lacks the worker executable the B3 matrix runs" >&2; bad=1; }
   step=$(step_with "$f" 'scripts/sccache-ci.sh checkpoint runtime-debug') || step=''
   for label in "        if: matrix.group == 'runtime'" '          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}' '          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}'; do
     grep -qxF -- "$label" <<< "$step" || { echo "the sccache checkpoint step lacks: $label" >&2; bad=1; }
@@ -907,7 +908,7 @@ check_sccache_workflow() { # <ci.yml>
     'scripts/guard-cargo.sh prepare' 1 - 'always()' "$push_first" \
     'name: Build the CEF helper and renderer' 'scripts/product-artifact.sh install' 'scripts/release-expiry.sh run' 'name: release-expiry-evidence' || bad=1
   # The runtime group: any shard restores, only shard 1 of a main push's first attempt saves.
-  check_sccache_writer "$dir/tests" runtime-debug 'name: Build and list the runtime test inventory' 'scripts/run-test-group.sh inventory' 4 \
+  check_sccache_writer "$dir/tests" runtime-debug 'name: Build and list the runtime test inventory' 'scripts/run-test-group.sh inventory' 5 \
     "matrix.group == 'runtime'" "always() && matrix.group == 'runtime'" "$push_first && matrix.group == 'runtime' && matrix.shard == 1" \
     'scripts/wait-product-artifact.sh' 'name: Remaining tests' 'name: test-inventory-${{ matrix.group }}' || bad=1
   check_sccache_tests "$dir/tests" || bad=1

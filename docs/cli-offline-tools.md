@@ -1,7 +1,11 @@
 # CLI tools that stay outside the core (PR 17e, ADR 0045)
 
-`evorch maintenance <command>` (offline), `evorch inspect` and `evorch benchmark`
-do not go through the core. They keep their arguments and exit codes. `--db` of
+`evorch maintenance <command>` (offline), `evorch inspect`, `evorch eval clean` and
+`evorch benchmark` do not go through the core. They keep their arguments and exit codes.
+Since 19b-C they are the package `evorch-offline` (executable `evorch-offline`), not part of the
+`evorch` CLI: `evorch` replaces itself with the `evorch-offline` installed beside it, so the tools
+below behave as they did, and killing `evorch` kills the tool and releases its lease. See
+[single-core-integration.md](single-core-integration.md), "Stage 19b-C D2". `--db` of
 `maintenance` and `inspect` stays (the commands `eval`, `reindex-threads` and
 `maintenance backfill-events` move to `--user-config` in PRs 17c and 17d, not here).
 
@@ -28,7 +32,8 @@ before it reads or writes anything: no backup, no sidecar, no new lock file.
 - A hard link to the database file is *not* an alias: it canonicalizes to another path and
   therefore another lease file. SQLite itself does not support hard links to a database
   (WAL sidecars are named after the path). Do not point `--db` at one.
-- Tests: `crates/evorch/tests/maintenance_e2e.rs` (`live_core`). The in-progress tests run
+- Tests: `crates/evorch-offline/tests/maintenance_e2e.rs` (`live_core`), and through the installed
+  `evorch` `crates/evorch-offline/tests/entrance_e2e.rs` (the same kill and refusal). The in-progress tests run
   `compact-events --apply` as a child process and point `--sidebar` at a named pipe: the
   command reads the sidebar after it has taken both locks, and opening the pipe for writing
   returns exactly when the child has opened it, so the test knows the child is inside the
@@ -47,7 +52,7 @@ the 17e scope). The command therefore refuses a database that has no lease file,
 opening anything, and names the way out: start current evorch once and exit cleanly, or
 create the empty file (mode 0600). A copy of the database alone needs that once.
 
-- Tests: `crates/evorch/tests/inspect_e2e.rs`.
+- Tests: `crates/evorch-offline/tests/inspect_e2e.rs`.
 
 ## Benchmark
 
@@ -78,4 +83,4 @@ Known side effects, kept on purpose:
 
 - Tests: `record_never_opens_the_settings_database_or_rewrites_credentials`,
   `record_refuses_an_output_at_the_settings_databases_place` and the sentinel control in
-  `crates/evorch/tests/benchmark_e2e.rs`.
+  `crates/evorch-offline/tests/benchmark_e2e.rs`.

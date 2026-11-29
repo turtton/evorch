@@ -5,7 +5,9 @@
       "packages": [
         "runtime",
         "evorch",
-        "evorch-core"
+        "evorch-core",
+        "evorch-js-worker",
+        "evorch-offline"
       ],
       "features": [
         "storage/test-support",
