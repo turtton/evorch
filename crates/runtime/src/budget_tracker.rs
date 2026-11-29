@@ -426,10 +426,9 @@ pub(crate) fn presentation_texts(messages: &[providers::Message]) -> impl Iterat
                     is_error: false,
                     ..
                 } => {
-                    texts.extend(content.iter().filter_map(|part| match part {
-                        providers::ToolResultContent::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    }));
+                    if let Some(providers::ToolResultContent::Text { text }) = content.first() {
+                        texts.push(text.as_str());
+                    }
                 }
                 _ => {}
             }
@@ -578,6 +577,12 @@ impl BudgetCounters {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut hash = Sha256::new();
         if result.images.is_empty() {
+            if result.has_agent_redactions() {
+                // bytes_returned describes the original page; slicing the final
+                // body at that offset could count its footer as file content.
+                self.read(&path);
+                return;
+            }
             let detail = result.detail.as_ref();
             let Some(content) = detail
                 .and_then(|d| d["bytes_returned"].as_u64())

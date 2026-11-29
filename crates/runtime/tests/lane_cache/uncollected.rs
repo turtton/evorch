@@ -21,10 +21,10 @@ fn seed_lane(store: &storage::Storage, id: &str, at_ns: i64, terminal: bool) {
         .unwrap()
         .lane;
     if terminal {
-        ready(store, &lane.lane_id, at_ns);
+        ready(store, &lane.lane_id, at_ns, format!("artifact from {id}"));
     }
 }
-fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
+fn ready(store: &storage::Storage, id: &str, at_ns: i64, summary: String) -> u64 {
     let lane = store.handle().lane(id).unwrap().unwrap();
     store
         .handle()
@@ -35,7 +35,7 @@ fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
                 artifact_revision: None,
                 failure_episode: None,
                 status: event_bus::LaneStatus::Ready,
-                summary: format!("artifact from {id}"),
+                summary,
                 artifact_refs: vec![format!("artifact:{id}")],
                 needs_human: false,
                 question_refs: vec![],
@@ -44,7 +44,9 @@ fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
             },
             at_ns,
         )
-        .unwrap();
+        .unwrap()
+        .report
+        .report_seq
 }
 async fn lead_call(
     h: &mut Harness,
@@ -175,7 +177,20 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     .await;
     assert_eq!(still["uncollected_lane_open_count"], 100);
     // New report sequence/summary alone cannot collect the old cohort.
-    ready(&store, "B", i64::MAX - 2);
+    let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+    let report = ready(&store, "B", i64::MAX - 2, "artifact from B".into());
+    // Normal storage ingress rejects this; model results still have to handle
+    // a legacy row. Only mutate the test-owned database, in one autocommit.
+    assert_eq!(
+        rusqlite::Connection::open(&config.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE lane_reports SET summary=?1 WHERE lane_id='B' AND report_seq=?2",
+                rusqlite::params![format!("artifact from B {fixture}"), report],
+            )
+            .unwrap(),
+        1
+    );
     let partial = lead_call(
         &mut h,
         lead,
@@ -186,6 +201,11 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     )
     .await;
     assert_eq!(partial["items"][0]["lane_id"], "B");
+    let summary = partial["items"][0]["latest_report"]["summary"]
+        .as_str()
+        .unwrap();
+    assert!(!summary.contains(&fixture));
+    assert!(summary.ends_with("[REDACTED:github-token]"));
     let remaining = lead_call(
         &mut h,
         lead,
@@ -197,7 +217,7 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     .await;
     assert_eq!(remaining["uncollected_lane_open_count"], 100);
     assert_eq!(remaining["lane_ids"], json!(["C"]));
-    ready(&store, "C", i64::MAX - 1);
+    ready(&store, "C", i64::MAX - 1, "artifact from C".into());
     lead_call(
         &mut h,
         lead,
@@ -223,6 +243,11 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
         .map(|r| r.body)
         .collect();
     assert!(requests.len() > 10);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(&fixture))
+    );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }

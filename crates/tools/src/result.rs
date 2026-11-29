@@ -1,6 +1,10 @@
 //! ツール実行結果の型を定義します。
 
 use crate::origin::ContentOrigin;
+use secret_guard::SecretRedactor;
+
+mod redaction;
+pub use redaction::{REDACTION_NOTICE, redact_agent_json, redact_agent_text};
 
 /// ツール実行の結果。
 ///
@@ -33,6 +37,12 @@ pub struct ToolResult {
     pub runtime_only: Option<Box<RuntimeOnly>>,
     /// Images returned to the model with `content`.
     pub images: Vec<ToolImage>,
+    /// In-process provenance, never serialized or read from tool payloads.
+    agent_redacted: bool,
+    agent_body_omitted: bool,
+    /// Some producers append compact JSON on the final line. Do not try to
+    /// parse arbitrary file/command output as JSON.
+    structured_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +80,83 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
+    pub fn has_agent_redactions(&self) -> bool {
+        self.agent_redacted
+    }
+
+    pub fn agent_body_omitted(&self) -> bool {
+        self.agent_body_omitted
+    }
+
+    pub fn note_agent_redactions(&mut self, changed: bool) {
+        self.agent_redacted |= changed;
+    }
+
+    pub fn mark_structured_tail(&mut self) {
+        self.structured_line = Some(self.content.bytes().filter(|byte| *byte == b'\n').count());
+    }
+
+    pub(crate) fn with_structured_content(mut self, structured: bool) -> Self {
+        if structured {
+            self.mark_structured_tail();
+        }
+        self
+    }
+
+    pub(crate) fn clear_structured_tail(&mut self) {
+        self.structured_line = None;
+    }
+
+    /// Prepare a new result for the agent after publishing its live event.
+    /// The history ingress repeats this without adding further replacements.
+    pub fn redact_for_agent(&mut self) {
+        self.redact_with(&SecretRedactor::from_env());
+    }
+
+    fn redact_with(&mut self, redactor: &SecretRedactor) {
+        if let Some(line) = self.structured_line
+            && let Some(slice) = self.content.split('\n').nth(line)
+        {
+            let start = slice.as_ptr() as usize - self.content.as_ptr() as usize;
+            let end = start + slice.len();
+            if let Ok(mut value) = serde_json::from_str(slice) {
+                let (changed, omitted) = redact_agent_json(redactor, &mut value);
+                if changed {
+                    self.content.replace_range(start..end, &value.to_string());
+                    self.agent_redacted = true;
+                    self.agent_body_omitted |= omitted;
+                }
+            }
+        }
+        let safe = redact_agent_text(redactor, &self.content);
+        // Plain text before this line may have lost newlines (e.g. a PEM block).
+        if safe.replacements > 0 {
+            self.structured_line = None;
+        }
+        self.content = safe.text;
+        self.agent_redacted |= safe.replacements > 0;
+        self.agent_body_omitted |= safe.omitted;
+        if let Some(detail) = &mut self.detail {
+            let (changed, _) = redact_agent_json(redactor, detail);
+            self.agent_redacted |= changed;
+        }
+        if let Some(only) = &mut self.runtime_only {
+            if let Some(whole) = &mut only.whole_text {
+                let safe = redact_agent_text(redactor, whole);
+                *whole = safe.text;
+                self.agent_redacted |= safe.replacements > 0;
+            }
+            if let Some(told) = &mut only.cut_off_told {
+                let safe = redact_agent_text(redactor, &told.summary_line);
+                if self.agent_body_omitted || safe.omitted {
+                    only.cut_off_told = None;
+                } else {
+                    told.summary_line = safe.text;
+                }
+            }
+        }
+    }
+
     /// The whole text a `run_js` program gets of this result, if it is kept.
     pub fn whole_text(&self) -> Option<&str> {
         self.runtime_only.as_deref()?.whole_text.as_deref()
@@ -114,20 +201,17 @@ impl ToolResult {
             idle_wait_ms: 0,
             runtime_only: None,
             images: Vec::new(),
+            agent_redacted: false,
+            agent_body_omitted: false,
+            structured_line: None,
         }
     }
 
     /// 異常終了の結果を生成する。
     pub fn error(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
             is_error: true,
-            detail: None,
-            origin: ContentOrigin::WebUntrusted,
-            progress: None,
-            idle_wait_ms: 0,
-            runtime_only: None,
-            images: Vec::new(),
+            ..Self::success(content)
         }
     }
 
@@ -147,6 +231,44 @@ impl ToolResult {
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_preserves_format_while_structured_payload_redacts_decoded_keys_and_values() {
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let redactor = SecretRedactor::with_known_values([]);
+        let mut file = ToolResult::success(format!("{{\n  \"z\": \"{fixture}\", \"a\": 3\n}}\n"));
+        file.redact_with(&redactor);
+        assert!(!file.content.contains(&fixture));
+        assert_eq!(
+            file.content,
+            "{\n  \"z\": \"[REDACTED:github-token]\", \"a\": 3\n}\n"
+        );
+        let snapshot = file.clone();
+        file.redact_with(&redactor);
+        assert_eq!(file, snapshot);
+
+        let payload = serde_json::json!({fixture.clone(): ["safe", format!("\n{fixture}")]});
+        let mut structured = ToolResult::success(payload.to_string())
+            .with_detail(payload)
+            .with_structured_content(true);
+        structured.redact_with(&redactor);
+        let body: serde_json::Value = serde_json::from_str(&structured.content).unwrap();
+        assert!(
+            !body.to_string().contains(&fixture)
+                && body["[REDACTED:github-token]"][1] == "\n[REDACTED:github-token]"
+        );
+        assert!(
+            structured
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail == &body)
+        );
+
+        let unchanged = ToolResult::success("  [ \"no change\" ] ").with_structured_content(true);
+        let mut result = unchanged.clone();
+        result.redact_with(&redactor);
+        assert_eq!(result, unchanged);
+    }
+
     // Given: 本文となる文字列と String / When: success と error で生成 / Then: content と is_error が対応し detail は None・origin は fail-closed の WebUntrusted
     #[test]
     fn result_success_and_error_constructors() {
@@ -162,6 +284,9 @@ mod tests {
                 idle_wait_ms: 0,
                 runtime_only: None,
                 images: Vec::new(),
+                agent_redacted: false,
+                agent_body_omitted: false,
+                structured_line: None,
             }
         );
 
@@ -182,6 +307,9 @@ mod tests {
                 idle_wait_ms: 0,
                 runtime_only: None,
                 images: Vec::new(),
+                agent_redacted: false,
+                agent_body_omitted: false,
+                structured_line: None,
             }
         );
     }

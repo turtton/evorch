@@ -341,7 +341,17 @@ impl AgentContext {
     /// (Anthropic Messages API 互換の慣習)。
     /// サイズ制限・artifact 退避は返却時に適用済み。追加後の本文は書き換えず、
     /// モデル要求間の共通 prefix を保つ。履歴の縮小は圧縮チェックポイントで行う。
-    pub fn push_tool_result(&mut self, tool_call_id: impl Into<String>, result: ToolResult) {
+    pub fn push_tool_result(&mut self, tool_call_id: impl Into<String>, mut result: ToolResult) {
+        result.redact_for_agent();
+        let notice = result
+            .has_agent_redactions()
+            .then(|| ToolResultContent::Text {
+                text: tools::result::redact_agent_text(
+                    &secret_guard::SecretRedactor::from_env(),
+                    tools::result::REDACTION_NOTICE,
+                )
+                .text,
+            });
         self.messages.push(Message {
             role: MessageRole::User,
             content: vec![ContentBlock::ToolResult {
@@ -349,6 +359,7 @@ impl AgentContext {
                 content: std::iter::once(ToolResultContent::Text {
                     text: result.content,
                 })
+                .chain(notice)
                 .chain(
                     result
                         .images
@@ -585,6 +596,35 @@ mod tests {
                 is_error: true,
             }]
         );
+    }
+
+    #[test]
+    fn only_a_new_replacement_adds_a_notice_to_the_same_error_result() {
+        let mut context = AgentContext::new(RunId::new(1), Role::Worker);
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let mut error = ToolResult::error(format!("failed for {fixture}"));
+        error.redact_for_agent();
+        context.push_tool_result("redacted", error);
+        context.push_tool_result("example", ToolResult::success("[REDACTED:github-token]"));
+        let result = |index: usize| &context.messages[index].content[0];
+        let ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+        } = result(0)
+        else {
+            panic!("expected a tool result")
+        };
+        assert!(is_error);
+        assert_eq!(tool_call_id, "redacted");
+        assert_eq!(content.len(), 2);
+        assert!(
+            matches!(&content[0], ToolResultContent::Text {text} if text == "failed for [REDACTED:github-token]")
+        );
+        assert!(
+            matches!(&content[1], ToolResultContent::Text {text} if text.contains("not the original values"))
+        );
+        assert!(matches!(result(1), ContentBlock::ToolResult {content, ..} if content.len() == 1));
     }
 
     #[test]

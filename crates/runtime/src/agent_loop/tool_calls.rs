@@ -1317,8 +1317,9 @@ impl LoopState {
                         // A live wait may have projected recovery state while parked.
                         // Retire only this completed call, not other restored waits.
                         self.recovery_waits.retain(|wait| wait.tool_call_id != id);
-                        self.context.push_tool_result(id, dispatch.result);
-                        dispatch.observations.presented(self);
+                        dispatch
+                            .observations
+                            .present_result(self, id, dispatch.result);
                         self.publish_message_count();
                         match dispatch.terminal {
                             meta::Terminal::Continue => continue,
@@ -1335,10 +1336,11 @@ impl LoopState {
                     } else {
                         ToolResult::error("invalid prepared local call")
                     };
-                    let result = meta::bound_thread_result(&name, result);
+                    let mut result = meta::bound_thread_result(&name, result);
                     if !malformed_arguments {
                         self.ledger_tool_completed(&name, &id, &result);
                     }
+                    result.redact_for_agent();
                     let error_class = self.record_tool_outcome(&name, &result, typed_error_class);
                     if result.idle_wait_ms > 0 {
                         self.budget
@@ -1384,6 +1386,7 @@ impl LoopState {
                         (Some(host), true) => host.take_records(&id),
                         _ => Vec::new(),
                     };
+                    result.note_agent_redactions(children.iter().any(|child| child.redacted));
                     let mut accounting = super::run_js_accounting::ChildAccounting::new();
                     for child in &children {
                         let accounted = accounting.observe(child);

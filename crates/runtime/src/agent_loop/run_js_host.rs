@@ -161,6 +161,7 @@ pub(crate) struct ChildRecord {
     /// arguments or needed approval changed nothing; one that ran and failed, or was
     /// cut off while running, may have.
     pub executed: bool,
+    pub redacted: bool,
 }
 
 pub(crate) struct RuntimeRunJsHost {
@@ -299,6 +300,7 @@ impl Drop for UnfinishedCall<'_> {
                 continuation: self.continuation,
                 // Cut off while it ran: it may have changed something.
                 executed: true,
+                redacted: false,
             },
         );
     }
@@ -343,6 +345,10 @@ impl RunJsHost for RuntimeRunJsHost {
         } = call;
         let paths = call_paths(&name, &given);
         let refuse = |message: String| {
+            let safe = tools::result::redact_agent_text(
+                &secret_guard::SecretRedactor::from_env(),
+                &message,
+            );
             self.record(
                 &parent_call_id,
                 ChildRecord {
@@ -353,9 +359,10 @@ impl RunJsHost for RuntimeRunJsHost {
                     paths: paths.iter().map(PathBuf::from).collect(),
                     continuation,
                     executed: false,
+                    redacted: safe.replacements > 0,
                 },
             );
-            rejected(message)
+            rejected(safe.text)
         };
         if !self.tools.contains(&name) {
             return refuse(format!("tools.{name} is not available in this run"));
@@ -383,7 +390,7 @@ impl RunJsHost for RuntimeRunJsHost {
             Err(error) => {
                 self.executor
                     .report_invalid_call(&ctx, &name, &child_id, args, &error);
-                let message = error.agent_message();
+                let (outcome, redacted) = failed(&error.agent_message(), paths.clone());
                 self.record(
                     &parent_call_id,
                     ChildRecord {
@@ -394,9 +401,10 @@ impl RunJsHost for RuntimeRunJsHost {
                         paths: paths.iter().map(PathBuf::from).collect(),
                         continuation,
                         executed: false,
+                        redacted,
                     },
                 );
-                return failed(&message, paths);
+                return outcome;
             }
         };
         if matches!(validated.action(), Action::Deny | Action::AskFirst) {
@@ -423,21 +431,23 @@ impl RunJsHost for RuntimeRunJsHost {
         // point the guard closes it (one terminal event, one record), after it the
         // guard is finished and this is the only record.
         guard.finished = true;
+        let (outcome, redacted) = child_outcome(&name, &args, paths.clone(), outcome);
         self.record(
             &parent_call_id,
             ChildRecord {
                 seq,
                 name: name.clone(),
                 input: given,
-                is_error: outcome.as_ref().map_or(true, |result| result.is_error),
+                is_error: outcome.is_error,
                 paths: paths.iter().map(PathBuf::from).collect(),
                 continuation,
                 // It ran, so a failure does not show that nothing changed.
                 executed: true,
+                redacted,
             },
         );
         drop(guard);
-        child_outcome(&name, &args, paths, outcome)
+        outcome
     }
 }
 
@@ -447,7 +457,7 @@ fn child_outcome(
     args: &Value,
     paths: Vec<String>,
     outcome: Result<tools::ToolResult, tools::ToolError>,
-) -> ChildOutcome {
+) -> (ChildOutcome, bool) {
     let result = match outcome {
         Ok(result) => result,
         Err(error) => return failed(&error.agent_message(), paths),
@@ -474,14 +484,20 @@ fn child_outcome(
     let failure = result
         .is_error
         .then(|| first_line(&normalized.text).unwrap_or_else(|| "failed".into()));
-    ChildOutcome {
-        is_error: result.is_error,
-        result: Ok(normalized.into_value()),
-        paths,
-        written,
-        failure,
-        warning,
-    }
+    let mut value = normalized.into_value();
+    let (changed, _) =
+        tools::result::redact_agent_json(&secret_guard::SecretRedactor::from_env(), &mut value);
+    (
+        ChildOutcome {
+            is_error: result.is_error,
+            result: Ok(value),
+            paths,
+            written,
+            failure,
+            warning,
+        },
+        result.has_agent_redactions() || changed,
+    )
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -491,15 +507,19 @@ fn first_line(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn failed(message: &str, paths: Vec<String>) -> ChildOutcome {
-    ChildOutcome {
-        result: Ok(normalize::Normalized::failure(message).into_value()),
-        is_error: true,
-        paths,
-        written: Vec::new(),
-        failure: Some(first_line(message).unwrap_or_else(|| "failed".into())),
-        warning: None,
-    }
+fn failed(message: &str, paths: Vec<String>) -> (ChildOutcome, bool) {
+    let safe = tools::result::redact_agent_text(&secret_guard::SecretRedactor::from_env(), message);
+    (
+        ChildOutcome {
+            result: Ok(normalize::Normalized::failure(&safe.text).into_value()),
+            is_error: true,
+            paths,
+            written: Vec::new(),
+            failure: Some(first_line(&safe.text).unwrap_or_else(|| "failed".into())),
+            warning: None,
+        },
+        safe.replacements > 0,
+    )
 }
 
 #[cfg(test)]

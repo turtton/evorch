@@ -170,7 +170,11 @@ pub(crate) fn parse_run_id(value: &str) -> Result<RunId, String> {
 
 pub(super) fn serialize(value: &impl serde::Serialize) -> DispatchResult {
     match serde_json::to_string(value) {
-        Ok(json) => success(json),
+        Ok(json) => {
+            let mut dispatch = success(json);
+            dispatch.result.mark_structured_tail();
+            dispatch
+        }
         Err(serialize_error) => error(format!("serialization failed: {serialize_error}")),
     }
 }

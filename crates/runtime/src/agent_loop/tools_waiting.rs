@@ -176,8 +176,9 @@ impl LoopState {
             for (id, dispatch) in results {
                 let result = dispatch.result;
                 self.ledger_tool_completed(&wait.continuation.tool_name, &id, &result);
-                self.context.push_tool_result(id.clone(), result);
-                dispatch.observations.presented(self);
+                dispatch
+                    .observations
+                    .present_result(self, id.clone(), result);
                 self.recovery_waits.retain(|w| w.tool_call_id != id);
                 self.publish_message_count();
             }

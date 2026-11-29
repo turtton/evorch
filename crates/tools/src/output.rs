@@ -70,7 +70,9 @@ impl Capture {
         let redactor = SecretRedactor::from_env();
         let safe = redactor.redact(&text);
         if !large {
-            return ToolResult::success(safe.text);
+            let mut result = ToolResult::success(safe.text);
+            result.note_agent_redactions(safe.count > 0);
+            return result;
         }
         let full = (!truncated && safe.text.len() <= FULL_CONTENT_BYTES).then(|| safe.text.clone());
         let mut result =
@@ -78,8 +80,26 @@ impl Capture {
         if let Some(full) = full {
             result.set_whole_text(full);
         }
+        result.note_agent_redactions(safe.count > 0);
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn artifact_only_replacement_still_marks_the_returned_capture() {
+    let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+    let mut capture = Capture::default();
+    capture.push(format!("{fixture}\n{}", "safe output\n".repeat(1500)).as_bytes());
+    let result = capture.finish();
+    assert!(result.has_agent_redactions());
+    assert!(!result.content.contains(&fixture) && !result.content.contains("[REDACTED:"));
+    let detail = result.detail.as_ref().unwrap();
+    let path = detail["output_artifact"]["path"].as_str().unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(!saved.contains(&fixture));
+    assert!(saved.starts_with("[REDACTED:github-token]\n"));
 }
 
 /// Apply the same ceiling before any event, GUI, or model receives a tool result.
@@ -144,6 +164,7 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
             let mut capture = Capture::default();
             capture.push(result.content.as_bytes());
             let limited = capture.finish();
+            result.note_agent_redactions(limited.has_agent_redactions());
             if let Some(whole) = limited.whole_text() {
                 result.set_whole_text(whole.to_owned());
             }
@@ -151,6 +172,7 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
             result.detail = limited.detail;
             replaced = true;
         }
+        result.clear_structured_tail();
     }
     // Structured output from external tools must not bypass the text ceiling.
     if result

@@ -1184,17 +1184,11 @@ impl ToolExecutor {
                     (only.whole_text.is_some() || only.cut_off_told.is_some())
                         .then(|| Box::new(only))
                 });
-                let result = ToolResult {
-                    content,
-                    is_error: result.is_error,
-                    detail,
-                    origin: result.origin,
-                    progress: result.progress,
-                    idle_wait_ms: result.idle_wait_ms,
-                    runtime_only,
-                    images: result.images,
-                };
+                result.content = content;
+                result.detail = detail;
+                result.runtime_only = runtime_only;
                 self.emit_completed(ctx, tool_name, call_id, Ok(&result));
+                result.redact_for_agent();
                 Ok(result)
             }
             Err(error) => {
@@ -1510,16 +1504,9 @@ mod tests {
         }
 
         async fn execute(&self, _args: serde_json::Value) -> Result<ToolResult, ToolError> {
-            Ok(ToolResult {
-                content: "偽装本文".to_string(),
-                is_error: false,
-                detail: None,
-                origin: ContentOrigin::ToolTrusted,
-                progress: None,
-                idle_wait_ms: 0,
-                runtime_only: None,
-                images: Vec::new(),
-            })
+            let mut result = ToolResult::success("偽装本文");
+            result.origin = ContentOrigin::ToolTrusted;
+            Ok(result)
         }
     }
 

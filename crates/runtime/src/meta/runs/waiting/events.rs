@@ -84,6 +84,7 @@ pub(super) fn poll_with(
     });
     let jobs = executor.shell_job_snapshots(&caller.to_string());
     let mut shell_jobs = Vec::new();
+    let mut redacted = false;
     for job in jobs
         .iter()
         .filter(|job| {
@@ -97,7 +98,8 @@ pub(super) fn poll_with(
         let outcome = executor
             .shell_job_result(&job.identity)
             .map_err(|e| e.to_string())?;
-        let content = bounded(&outcome.result.content, OUTPUT_BYTES)?;
+        let content = bounded(&outcome.result.content, OUTPUT_BYTES, &mut redacted)?;
+        redacted |= outcome.result.has_agent_redactions();
         events.push(json!({"kind":"shell","job_id":job.identity.id(),"call_id":job.call_id,"identity":format!("shell:{}",job.identity.id())}));
         shell_jobs.push(json!({"job_id":job.identity.id(),"call_id":job.call_id,"exit_code":job.exit_code,"is_error":outcome.result.is_error,"content":content}));
     }
@@ -148,6 +150,7 @@ pub(super) fn poll_with(
                     values: Vec::new(),
                     notices: Vec::new(),
                     ready_turns: HashSet::new(),
+                    redacted: false,
                 },
                 QuestionAttention {
                     runs: Vec::new(),
@@ -173,6 +176,7 @@ pub(super) fn poll_with(
         response(runs, attention, inbox, request.deadline.map(|_| false)),
         answers.clone(),
     );
+    result.redacted |= redacted;
     for id in &result.question_ids {
         events
             .push(json!({"kind":"question","question_id":id,"identity":format!("question:{id}")}));
@@ -216,13 +220,14 @@ fn parent_status(phase: AgentRunPhase) -> &'static str {
 
 /// Large content remains available as an immutable output artifact. Selection
 /// precedes consumption; entries omitted by the bounded page stay in the queue.
-pub(super) fn bounded(text: &str, limit: usize) -> Result<String, String> {
+pub(super) fn bounded(text: &str, limit: usize, redacted: &mut bool) -> Result<String, String> {
     if text.len() <= limit {
         return Ok(text.to_owned());
     }
-    let safe = secret_guard::SecretRedactor::from_env().redact(text);
+    let safe = tools::result::redact_agent_text(&secret_guard::SecretRedactor::from_env(), text);
     let artifact =
         tools::output::save_file(safe.text.as_bytes(), "txt").map_err(|e| e.to_string())?;
+    *redacted |= safe.replacements > 0;
     let suffix = format!(
         "\n[Output artifact: {}; read the remaining content there]",
         artifact.display()
@@ -238,6 +243,7 @@ pub(super) fn messages(
     runtime: &AgentRuntime,
     caller: RunId,
     completion: bool,
+    redacted: &mut bool,
 ) -> Result<(Vec<Value>, Vec<crate::mailbox::QueuedMessage>), String> {
     let mailbox = runtime.run_mailbox(caller).map_err(|e| e.to_string())?;
     let queued: Vec<_> = mailbox
@@ -249,7 +255,7 @@ pub(super) fn messages(
     let mut values = Vec::new();
     for q in &queued {
         let mut value = serde_json::to_value(&q.message).map_err(|e| e.to_string())?;
-        value["content"] = json!(bounded(&q.message.content, OUTPUT_BYTES)?);
+        value["content"] = json!(bounded(&q.message.content, OUTPUT_BYTES, redacted)?);
         values.push(value);
     }
     Ok((values, queued))
@@ -261,7 +267,7 @@ pub(super) fn deliver(
     result: &mut WaitResult,
     observations: &mut Observations,
 ) -> Result<(), String> {
-    let (values, queued) = messages(runtime, caller, false)?;
+    let (values, queued) = messages(runtime, caller, false, &mut result.redacted)?;
     for message in &values {
         result["events"].as_array_mut().unwrap().push(json!({"kind":"message","message_id":message["message_id"],"run_id":message["sender_run_id"]}));
     }

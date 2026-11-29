@@ -681,6 +681,7 @@ pub(crate) async fn apply_post_edit(
         PostEditOutcome::Pass => {}
         PostEditOutcome::Warning { message } => {
             let (text, redactions) = safe_warning(&message);
+            result.note_agent_redactions(redactions > 0);
             let sections = [WarningSection {
                 path: None,
                 text: &text,
@@ -769,6 +770,7 @@ pub(crate) async fn apply_post_edit_many(
         summary["detail"] = serde_json::json!(detail);
     }
     if !warnings.is_empty() {
+        result.note_agent_redactions(redactions > 0);
         let sections: Vec<_> = warnings
             .iter()
             .map(|(_, path, text)| WarningSection {
@@ -795,6 +797,40 @@ pub(crate) async fn apply_post_edit_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Warning(String);
+
+    #[async_trait::async_trait]
+    impl PostEditHook for Warning {
+        async fn check(&self, _: &PostEditInput) -> PostEditOutcome {
+            PostEditOutcome::Warning {
+                message: self.0.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn checker_passes_replacement_provenance_to_its_returned_warning() {
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let input = PostEditInput {
+            tool_name: "write",
+            file_path: PathBuf::from("fixture.txt"),
+            content: Some("safe".into()),
+            old_string: None,
+            new_string: None,
+            edits: None,
+        };
+        for (warning, replaced) in [
+            (fixture.clone(), true),
+            ("[REDACTED:github-token]".into(), false),
+        ] {
+            let mut result = ToolResult::success("wrote file");
+            apply_post_edit(&Warning(warning), &input, &mut result).await;
+            assert!(!result.content.contains(&fixture));
+            assert!(result.content.contains("[REDACTED:github-token]"));
+            assert_eq!(result.has_agent_redactions(), replaced);
+        }
+    }
 
     fn executable(path: &Path) {
         std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();

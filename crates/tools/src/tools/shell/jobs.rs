@@ -170,7 +170,7 @@ struct State {
     observed: bool,
     completion_notified: bool,
     artifact: Option<serde_json::Value>,
-    artifact_notice: Option<String>,
+    artifact_notice: Option<(String, bool)>,
     // Stops the job's process group from any thread; it signals nothing once
     // the job's supervisor has reaped the group leader.
     process: Option<JobGroup>,
@@ -1019,8 +1019,8 @@ impl Job {
         } else {
             capture.finish()
         };
-        state.artifact_notice =
-            crate::output::artifact_reference(&result.content).map(str::to_owned);
+        state.artifact_notice = crate::output::artifact_reference(&result.content)
+            .map(|notice| (notice.to_owned(), result.has_agent_redactions()));
         state.artifact = result.detail.clone();
         if self.synchronous && state.final_result.is_none() {
             state.final_result = Some(Ok(result));
@@ -1216,7 +1216,7 @@ impl Job {
             content.push_str(&format!("{error}\n"));
         }
         content.push_str(&output.text[start..end]);
-        if let Some(notice) = &state.artifact_notice {
+        if let Some((notice, _)) = &state.artifact_notice {
             content.push('\n');
             content.push_str(notice);
         }
@@ -1225,6 +1225,13 @@ impl Job {
             "output_artifact": state.artifact.as_ref().and_then(|value| value.get("output_artifact"))
         }));
         result.is_error = matches!(status, "failed" | "timed_out" | "cancelled");
+        result.note_agent_redactions(
+            output.redacted_in(available_from + start as u64, next_cursor)
+                || state
+                    .artifact_notice
+                    .as_ref()
+                    .is_some_and(|(_, redacted)| *redacted),
+        );
         let seen = Some((total, status));
         // Paging through retained output also delivers something new.
         let changed = state.last_seen != seen || next_cursor > state.delivered_cursor;

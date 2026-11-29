@@ -26,8 +26,9 @@ use crate::{AgentRuntime, RunId, RunInterrupt};
 pub(in crate::meta) fn inbox_snapshot(
     runtime: &AgentRuntime,
     caller: RunId,
+    redacted: &mut bool,
 ) -> Result<(Vec<Value>, Vec<crate::mailbox::QueuedMessage>), String> {
-    events::messages(runtime, caller, true)
+    events::messages(runtime, caller, true, redacted)
 }
 
 pub(in crate::meta) const MAX_WAIT_RUNS: usize = 8;
@@ -75,6 +76,7 @@ struct Snapshots {
     values: Vec<Value>,
     notices: Vec<Arc<CompletionNotice>>,
     ready_turns: HashSet<String>,
+    redacted: bool,
 }
 
 impl Deref for Snapshots {
@@ -89,6 +91,7 @@ struct WaitResult {
     value: Value,
     notices: Vec<Arc<CompletionNotice>>,
     question_ids: Vec<String>,
+    redacted: bool,
 }
 
 impl Deref for WaitResult {
@@ -369,7 +372,8 @@ async fn wait_with(
         // A phase-only legacy response does not deliver the child's output.
         success(result["runs"][0]["phase"].as_str().unwrap_or("Error"))
     } else {
-        let dispatch = serialize(&result.value);
+        let mut dispatch = serialize(&result.value);
+        dispatch.result.note_agent_redactions(result.redacted);
         observations.completions = result.notices;
         dispatch
     };
@@ -573,6 +577,7 @@ fn response(
         values: runs,
         notices,
         ready_turns,
+        redacted,
     } = runs;
     let mut result = json!({
         "inbox_ready": inbox_ready,
@@ -589,6 +594,7 @@ fn response(
         question_ids: attention.ids,
         value: result,
         notices,
+        redacted,
     }
 }
 
@@ -601,6 +607,7 @@ thread_local! {
 fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Snapshots, String> {
     let mut notices = Vec::new();
     let mut ready_turns = HashSet::new();
+    let mut redacted = false;
     let values = runs.iter()
         .map(|run| {
             #[cfg(test)]
@@ -631,7 +638,7 @@ fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Sn
                     while !text.is_char_boundary(end) {
                         end -= 1;
                     }
-                    value[field] = Value::String(events::bounded(text, end)?);
+                    value[field] = Value::String(events::bounded(text, end, &mut redacted)?);
                 }
                 value[format!("{field}_truncated")] = Value::Bool(truncated);
             }
@@ -642,6 +649,7 @@ fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Sn
         values,
         notices,
         ready_turns,
+        redacted,
     })
 }
 

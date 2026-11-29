@@ -122,13 +122,15 @@ pub(super) fn inbox(
     if let Err(message) = parse::<EmptyArgs>(input) {
         return error(message);
     }
-    match super::runs::waiting::inbox_snapshot(runtime, state.caller_run_id()) {
+    let mut redacted = false;
+    match super::runs::waiting::inbox_snapshot(runtime, state.caller_run_id(), &mut redacted) {
         Ok((messages, queued)) => {
             // Received messages are new input, like a wait that returned them.
             if !messages.is_empty() {
                 state.budget.mark_progress();
             }
             let mut dispatch = serialize(&messages);
+            dispatch.result.note_agent_redactions(redacted);
             dispatch.observations.messages = queued;
             dispatch
         }
