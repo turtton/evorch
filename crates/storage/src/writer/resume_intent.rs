@@ -1,5 +1,11 @@
-use super::{Command, StorageHandle};
-use crate::StorageError;
+use super::{Command, IntentReplyTx, StorageHandle};
+use crate::{
+    StorageError,
+    resume_intent::IntentCommitError,
+    thread_index::{SnapshotApiError, SnapshotReceipt},
+};
+use std::sync::mpsc;
+
 impl StorageHandle {
     /// ACK means the single writer committed the intent to WAL with
     /// `synchronous=FULL`, after flushing earlier buffered usage. It does not
@@ -9,7 +15,9 @@ impl StorageHandle {
         record: crate::resume_intent::ResumeIntentRecord,
         expected_incarnation: Option<String>,
     ) -> Result<(), StorageError> {
-        self.request(|reply| Command::SaveResumeIntent(record, expected_incarnation, reply))
+        self.resume_intent_request(|reply| {
+            Command::SaveResumeIntent(record, expected_incarnation, reply)
+        })
     }
 
     /// Retire only this completed incarnation. An already-replaced incarnation
@@ -19,7 +27,7 @@ impl StorageHandle {
         &self,
         record: crate::resume_intent::ResumeIntentRecord,
     ) -> Result<crate::resume_intent::ResumeIntentWriteOutcome, StorageError> {
-        self.request(|reply| Command::RetireResumeIntent(record, reply))
+        self.resume_intent_request(|reply| Command::RetireResumeIntent(record, reply))
     }
 
     /// Call only while the runtime's A/R fence proves this execution is not
@@ -30,18 +38,19 @@ impl StorageHandle {
         &self,
         record: crate::resume_intent::ResumeIntentRecord,
     ) -> Result<crate::resume_intent::ResumeIntentWriteOutcome, StorageError> {
-        self.request(|reply| Command::StopUnregisteredResumeIntent(record, reply))
+        self.resume_intent_request(|reply| Command::StopUnregisteredResumeIntent(record, reply))
     }
 
     /// Consume a checkpoint and admit its new incarnation atomically. The writer
     /// returns the receipt after a FULL synchronous WAL commit of both records.
+    /// Failure to flush preceding usage is reported before either write starts.
     pub fn save_snapshot_bundle_with_resume_intent(
         &self,
         write: &crate::thread_index::SnapshotWrite,
         record: crate::resume_intent::ResumeIntentRecord,
         expected_incarnation: Option<String>,
-    ) -> Result<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError> {
-        self.snapshot_request(|reply| {
+    ) -> Result<SnapshotReceipt, IntentCommitError<SnapshotApiError>> {
+        self.snapshot_intent_request(|reply| {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
@@ -61,8 +70,8 @@ impl StorageHandle {
         record: crate::resume_intent::ResumeIntentRecord,
         expected_incarnation: String,
         expected_revision: u64,
-    ) -> Result<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError> {
-        self.snapshot_request(|reply| {
+    ) -> Result<SnapshotReceipt, SnapshotApiError> {
+        self.snapshot_intent_request(|reply| {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
@@ -71,6 +80,7 @@ impl StorageHandle {
                 reply,
             )
         })
+        .map_err(IntentCommitError::into_write_error)
     }
 
     /// Human recovery Continue preserves the ordinary evidence/input transaction
@@ -108,5 +118,48 @@ impl StorageHandle {
                 reply,
             )
         })
+    }
+
+    fn resume_intent_request<T>(
+        &self,
+        command: impl FnOnce(IntentReplyTx<T>) -> Command,
+    ) -> Result<T, StorageError> {
+        Self::assert_requests_allowed();
+        self.intent_request(command, |error| Some(error))
+            .map_err(IntentCommitError::into_write_error)
+    }
+
+    fn snapshot_intent_request(
+        &self,
+        command: impl FnOnce(IntentReplyTx<SnapshotReceipt, SnapshotApiError>) -> Command,
+    ) -> Result<SnapshotReceipt, IntentCommitError<SnapshotApiError>> {
+        self.intent_request(command, |error| match error {
+            SnapshotApiError::Storage(error) => Some(error),
+            _ => None,
+        })
+    }
+
+    fn intent_request<T, E: From<StorageError>>(
+        &self,
+        command: impl FnOnce(IntentReplyTx<T, E>) -> Command,
+        storage_error: impl FnOnce(&E) -> Option<&StorageError>,
+    ) -> Result<T, IntentCommitError<E>> {
+        let mut admission = self.request_admission();
+        let (reply, result) = mpsc::channel();
+        let closed = || IntentCommitError::Write(StorageError::WriterClosed.into());
+        let outcome = self
+            .0
+            .send(command(reply))
+            .map_err(|_| closed())
+            .and_then(|()| result.recv().map_err(|_| closed()))
+            .and_then(|r| r);
+        // Usage-only failure cannot leave a partially persisted mutation.
+        // The guard still protects the request until this writer reply.
+        if let Err(IntentCommitError::Write(error)) = &outcome
+            && let Some(error) = storage_error(error)
+        {
+            Self::retain_persistence_failure(&mut admission, error);
+        }
+        outcome
     }
 }

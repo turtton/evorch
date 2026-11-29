@@ -9,6 +9,25 @@ pub struct ResumeIntentRecord {
     pub payload: String,
 }
 
+/// Distinguishes failure to flush earlier usage from failure to write the
+/// intent or its accompanying snapshot.
+#[derive(Debug, PartialEq)]
+pub enum IntentCommitError<E> {
+    /// The intent/snapshot write did not start; buffered usage is retained.
+    FlushUsage(StorageError),
+    /// Failure in preparing or writing the intent/snapshot itself.
+    Write(E),
+}
+
+impl<E: From<StorageError>> IntentCommitError<E> {
+    pub(crate) fn into_write_error(self) -> E {
+        match self {
+            Self::FlushUsage(error) => error.into(),
+            Self::Write(error) => error,
+        }
+    }
+}
+
 /// Acknowledged conditional write for a completed or fenced, unregistered intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]

@@ -850,7 +850,7 @@ fn wal_wait_step(
     }
     // A failed probe permits waiting only while WAL is still the sole refusal.
     // In particular a restart must not restore an old WAL reason over current
-    // source suspension or total/reserve pressure.
+    // total/reserve pressure.
     let mut status =
         physical_capacity_status(env, rt, rt.paused_growth.unwrap_or(waiting.refused.growth))?;
     status.operation = waiting.refused.operation;

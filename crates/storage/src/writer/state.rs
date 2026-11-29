@@ -9,6 +9,7 @@ use super::{Command, StorageStatistics};
 use crate::db::file_sizes;
 use crate::projection;
 use crate::repo::{catalog, event, metrics};
+use crate::resume_intent::IntentCommitError;
 use crate::{HardLimits, StorageConfig, StorageError};
 
 #[path = "tool_body_retention.rs"]
@@ -48,7 +49,7 @@ fn immediate_transaction(conn: &Connection) -> Result<rusqlite::Transaction<'_>,
     rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
-/// All review mutations share the same suspension gate and rollback boundary.
+/// All review mutations share the same rollback boundary.
 fn review_transaction<T>(
     state: &WriterState,
     operation: impl FnOnce(&Connection) -> Result<T, StorageError>,
@@ -1034,20 +1035,20 @@ fn with_full_intent_commit<T, E: From<StorageError>>(
     state: &mut WriterState,
     flush_pending_usage: bool,
     operation: impl FnOnce(&WriterState) -> Result<T, E>,
-) -> Result<T, E> {
+) -> Result<T, IntentCommitError<E>> {
     let previous: i64 = state
         .conn
         .pragma_query_value(None, "synchronous", |row| row.get(0))
-        .map_err(StorageError::from)?;
+        .map_err(|error| IntentCommitError::Write(StorageError::from(error).into()))?;
     state
         .conn
         .pragma_update(None, "synchronous", "FULL")
-        .map_err(StorageError::from)?;
+        .map_err(|error| IntentCommitError::Write(StorageError::from(error).into()))?;
     let result = (|| {
         if flush_pending_usage {
-            flush_usage(state)?;
+            flush_usage(state).map_err(IntentCommitError::FlushUsage)?;
         }
-        operation(state)
+        operation(state).map_err(IntentCommitError::Write)
     })();
     // Staying at FULL is safe. A restore failure cannot undo a commit or make
     // it safe to retry an already-consumed snapshot or intent.
@@ -1355,18 +1356,24 @@ mod tests {
                 payload: "{}".into(),
             };
             let refusal = || StorageError::Serialization("test rollback".into());
-            let result: Result<(), StorageError> =
-                with_full_intent_commit(&mut state, true, |state| {
-                    let tx = immediate_transaction(&state.conn)?;
-                    assert_eq!(synchronous(&tx), 2);
-                    crate::resume_intent::save(&tx, &row, None)?;
-                    if fail {
-                        return Err(refusal());
-                    }
-                    tx.commit()?;
+            let result = with_full_intent_commit(&mut state, true, |state| {
+                let tx = immediate_transaction(&state.conn)?;
+                assert_eq!(synchronous(&tx), 2);
+                crate::resume_intent::save(&tx, &row, None)?;
+                if fail {
+                    return Err(refusal());
+                }
+                tx.commit()?;
+                Ok(())
+            });
+            assert_eq!(
+                result,
+                if fail {
+                    Err(IntentCommitError::Write(refusal()))
+                } else {
                     Ok(())
-                });
-            assert_eq!(result, if fail { Err(refusal()) } else { Ok(()) });
+                }
+            );
             assert_eq!(synchronous(&state.conn), 1);
             let exists: bool = state
                 .conn

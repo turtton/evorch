@@ -49,6 +49,8 @@ use state::{StartState, log_size_state, log_temp_state, run_writer_with_index, t
 type ReplyTx<T = ()> = mpsc::Sender<Result<T, StorageError>>;
 type SnapshotReplyTx<T = crate::thread_index::SnapshotReceipt> =
     mpsc::Sender<Result<T, crate::thread_index::SnapshotApiError>>;
+type IntentReplyTx<T, E = StorageError> =
+    mpsc::Sender<Result<T, crate::resume_intent::IntentCommitError<E>>>;
 type ReconcileReplyTx = mpsc::Sender<Result<ReconcileSummary, StorageError>>;
 
 // AgentRunStarted 追加で Event が大型化。Box 化は append hot path に alloc を
@@ -132,15 +134,15 @@ enum Command {
     SaveResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
         Option<String>,
-        ReplyTx,
+        IntentReplyTx<()>,
     ),
     RetireResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
-        ReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
+        IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
     ),
     StopUnregisteredResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
-        ReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
+        IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
     ),
     Barrier(ReplyTx),
     Recovery(crate::recovery::Write, ReplyTx<crate::recovery::Written>),
@@ -151,7 +153,7 @@ enum Command {
         crate::resume_intent::ResumeIntentRecord,
         Option<String>,
         Option<u64>,
-        SnapshotReplyTx,
+        IntentReplyTx<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError>,
     ),
     SaveSnapshotBundleWithEvidence(
         Box<crate::thread_index::SnapshotWrite>,
@@ -1603,13 +1605,7 @@ impl StorageHandle {
     }
 
     fn request<T>(&self, command: impl FnOnce(ReplyTx<T>) -> Command) -> Result<T, StorageError> {
-        #[cfg(any(test, feature = "test-support"))]
-        REQUESTS_FORBIDDEN.with(|flag| {
-            assert!(
-                !flag.get(),
-                "synchronous storage request in memory-only scope"
-            );
-        });
+        Self::assert_requests_allowed();
         let (reply, result) = mpsc::channel();
         let command = command(reply);
         let admission = admission::scope(&command);
@@ -1622,6 +1618,16 @@ impl StorageHandle {
             .and_then(|r| r);
         Self::retain_failed_admission(&mut retention_admission, &outcome);
         outcome
+    }
+
+    fn assert_requests_allowed() {
+        #[cfg(any(test, feature = "test-support"))]
+        REQUESTS_FORBIDDEN.with(|flag| {
+            assert!(
+                !flag.get(),
+                "synchronous storage request in memory-only scope"
+            );
+        });
     }
 
     fn index_request<T>(
@@ -1966,9 +1972,18 @@ impl StorageHandle {
         admission: &mut Option<Box<dyn MutationAdmission>>,
         result: &Result<T, StorageError>,
     ) {
+        if let Err(error) = result {
+            Self::retain_persistence_failure(admission, error);
+        }
+    }
+
+    fn retain_persistence_failure(
+        admission: &mut Option<Box<dyn MutationAdmission>>,
+        error: &StorageError,
+    ) {
         if matches!(
-            result,
-            Err(StorageError::Sqlite(_) | StorageError::Io(_) | StorageError::WriterClosed)
+            error,
+            StorageError::Sqlite(_) | StorageError::Io(_) | StorageError::WriterClosed
         ) && let Some(guard) = admission
         {
             guard.persistence_failed();

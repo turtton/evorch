@@ -275,7 +275,14 @@ impl Coordinator {
                 .handle
                 .save_snapshot_bundle_with_resume_intent(snapshot, record, expected)
                 .map(Some)
-                .map_err(AdmissionError::Snapshot);
+                .map_err(|error| match error {
+                    storage::resume_intent::IntentCommitError::FlushUsage(error) => {
+                        AdmissionError::Storage(error)
+                    }
+                    storage::resume_intent::IntentCommitError::Write(error) => {
+                        AdmissionError::Snapshot(error)
+                    }
+                });
         }
         store.handle.save_resume_intent(record, expected)?;
         Ok(None)

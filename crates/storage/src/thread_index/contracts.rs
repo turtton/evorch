@@ -352,8 +352,7 @@ pub enum IndexOperation {
 }
 
 /// Stop at P+G+R >= H or WAL+G_wal >= max_wal; resume only with +J strictly
-/// below BOTH limits and source writes resumed. IndexPaused does not imply
-/// source suspension. R/J/step bounds require measurements before job work.
+/// below BOTH limits. R/J/step bounds require measurements before job work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexCapacityStatus {
     pub state: CapacityState,
