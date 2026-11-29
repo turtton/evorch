@@ -444,6 +444,17 @@ fn choose_files() -> Result<Vec<PathBuf>, String> {
         })
 }
 
+/// A metadata-only attachment file for tests that only need a valid upload payload.
+#[cfg(test)]
+pub(crate) fn fixture_file() -> AttachmentFile {
+    AttachmentFile {
+        draft_id: uuid::Uuid::new_v4().to_string(),
+        filename: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        bytes: b"hello".to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -517,6 +517,47 @@ fn a_lane_card_names_what_wants_attention_and_offers_the_operation_that_clears_i
     assert_eq!(resume.expected_lead_root_run_id.as_str(), "run-1");
 }
 
+// Given: thr-4, whose lane has more questions than the lead may have open, and one whose
+//        notices are held and whose lead is stalled
+// When: thr-4 is selected
+// Then: the card says each in its own words and offers no way to resume or retry, since nothing
+//       here can lift a question limit
+#[test]
+fn a_lane_card_says_a_question_limit_and_a_stall_and_offers_no_retry() {
+    let detail = json!({
+    "summary": lane_summary(),
+    "delivery": {"held": false, "pending_count": 0},
+    "attention": [
+        {"tag": "question_capacity_blocked", "summary": "8 questions are open",
+            "revision": "1", "since": "1", "available_actions": []},
+        {"tag": "stall", "summary": "no report for 2 hours",
+            "revision": "1", "since": "1", "available_actions": []},
+        {"tag": "stop_pending", "summary": "2 notices wait for the lead",
+            "revision": "1", "since": "1", "available_actions": []},
+    ]});
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.harness.get_by_label(LANE_TITLE).click();
+    screen.settle_lanes_with(&detail);
+    screen
+        .harness
+        .get_by_label("Question limit: 8 questions are open");
+    screen
+        .harness
+        .get_by_label("Stalled: no report for 2 hours");
+    screen
+        .harness
+        .get_by_label("Notices held: 2 notices wait for the lead");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Resume notifications")
+            .is_none()
+    );
+    let (_, others) = screen.settle_lanes_with(&detail);
+    assert!(lanes_commands(&others).is_empty());
+}
+
 /// The lane as `ListLanes` lists it, with the close that stands, if any.
 fn detail_closed(kind: Option<&str>) -> serde_json::Value {
     let mut detail = held_detail();

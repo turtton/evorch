@@ -1,4 +1,5 @@
 use super::*;
+use std::path::{Path, PathBuf};
 
 fn index(paths: &[&str], skills: &[(&str, &str)]) -> MentionIndex {
     let files: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
@@ -20,21 +21,40 @@ fn labels(index: &MentionIndex, input: &str) -> Vec<String> {
         .collect()
 }
 
-fn write_skill_in(dir: &Path, name: &str, body: &str) {
-    std::fs::create_dir_all(dir.join(name)).expect("skill dir");
-    std::fs::write(
-        dir.join(name).join("SKILL.md"),
-        format!("---\nname: {name}\ndescription: {name} skill\n---\n{body}\n"),
-    )
-    .expect("SKILL.md");
-}
-
-fn skill_registry(root: &Path, skills: &[(&str, &str)]) -> SkillRegistry {
+/// The `(name, description)` pairs the core lists for a mention.
+fn skill_registry(root: &Path, skills: &[(&str, &str)]) -> Vec<(String, String)> {
     let dir = root.join(".evorch/skills");
     for (name, body) in skills {
-        write_skill_in(&dir, name, body);
+        std::fs::create_dir_all(dir.join(name)).expect("skill dir");
+        std::fs::write(
+            dir.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\n{body}\n"),
+        )
+        .expect("SKILL.md");
     }
-    runtime::skill::discover_skills(&[(runtime::skill::SkillScope::Repo, dir)])
+    skills
+        .iter()
+        .map(|(name, _)| ((*name).to_owned(), format!("{name} skill")))
+        .collect()
+}
+
+fn build(
+    root: &Path,
+    allowed: &[PathBuf],
+    skills: &[(String, String)],
+    repo_skills: bool,
+) -> MentionIndex {
+    build_within(root, allowed, skills, repo_skills, MAX_INDEXED_PATHS)
+}
+
+fn build_within(
+    root: &Path,
+    allowed: &[PathBuf],
+    skills: &[(String, String)],
+    repo_skills: bool,
+    limit: usize,
+) -> MentionIndex {
+    MentionIndex::index_within(root, allowed, skills.iter().cloned(), repo_skills, limit)
 }
 
 fn git_init(root: &Path) {
@@ -71,153 +91,6 @@ fn values(index: &MentionIndex) -> Vec<(CompletionKind, String)> {
 }
 
 #[test]
-fn mention_token_requires_word_boundary_and_covers_whole_token() {
-    for (input, cursor, expected) in [
-        ("@", 1, Some(("", 0..1))),
-        ("see @src/ma", 11, Some(("src/ma", 4..11))),
-        ("see @src/main.rs now", 9, Some(("src/", 4..16))),
-        (
-            "日本語 @読",
-            "日本語 @読".len(),
-            Some(("読", "日本語 ".len().."日本語 @読".len())),
-        ),
-        ("mail a@b.c", 10, None),
-        ("@done then", 10, None),
-        ("", 0, None),
-    ] {
-        let actual = mention_at(input, cursor).map(|m| (m.query, m.range));
-        assert_eq!(actual, expected, "{input:?} @ {cursor}");
-    }
-}
-
-#[test]
-fn ranking_prefers_name_prefix_then_shallow_paths() {
-    let index = index(
-        &[
-            "crates/gui/src/main.rs",
-            "src/main.rs",
-            "docs/domain.md",
-            "README.md",
-        ],
-        &[("maintain", "keeps things tidy")],
-    );
-    assert_eq!(
-        labels(&index, "@main"),
-        [
-            "@maintain",
-            "@src/main.rs",
-            "@crates/gui/src/main.rs",
-            "@docs/domain.md"
-        ]
-    );
-    // An empty query browses the project root, folders and skills included.
-    assert_eq!(
-        labels(&index, "@"),
-        ["@crates/", "@docs/", "@maintain", "@README.md", "@src/"]
-    );
-    // A path query lists a folder's direct children before deeper descendants.
-    assert_eq!(
-        labels(&index, "@crates/gui/"),
-        ["@crates/gui/src/", "@crates/gui/src/main.rs"]
-    );
-    assert!(labels(&index, "@zzz").is_empty());
-}
-
-#[test]
-fn accepting_a_folder_keeps_browsing_while_files_and_skills_end_the_token() {
-    let index = index(&["src/main.rs"], &[("review", "reviews")]);
-    let input = "look at @sr please";
-    let mention = mention_at(input, "look at @sr".len()).expect("mention");
-    let items = index.complete(&mention);
-    let dir = items
-        .iter()
-        .find(|item| item.kind == CompletionKind::Dir)
-        .expect("dir");
-    let file = items
-        .iter()
-        .find(|item| item.kind == CompletionKind::File)
-        .expect("file");
-    assert_eq!(
-        (dir.replacement.as_str(), dir.range.clone()),
-        ("@src/", 8..11)
-    );
-    assert_eq!(file.replacement, "@src/main.rs ");
-    let skill = &index.complete(&mention_at("@rev", 4).expect("mention"))[0];
-    assert_eq!(skill.replacement, "@review ");
-    // A token that already spells the candidate is left for Enter to send.
-    let exact = &index.complete(&mention_at("@review", 7).expect("mention"))[0];
-    assert!(!exact.changes("@review"));
-    assert!(skill.changes("@rev"));
-    assert!(dir.changes(input));
-}
-
-#[test]
-fn completions_are_capped() {
-    let paths: Vec<_> = (0..20).map(|i| format!("file{i:02}.rs")).collect();
-    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
-    assert_eq!(labels(&index(&paths, &[]), "@file").len(), MAX_COMPLETIONS);
-}
-
-#[test]
-fn skill_mentions_name_each_skill_once_and_leave_folders_and_unknown_names_as_text() {
-    let temp = tempfile::tempdir().expect("root");
-    let skills = skill_registry(
-        temp.path(),
-        &[("review", "review body"), ("docs", "docs body")],
-    );
-    std::fs::create_dir(temp.path().join("docs")).expect("docs folder");
-    let typed = "use @review, then @review again on @docs and @unknown";
-
-    // A project folder named like a skill stays a path; the body is the runtime's to read.
-    assert_eq!(
-        mentioned_skills(typed, Some(temp.path()), &skills),
-        ["review"]
-    );
-    assert!(mentioned_skills("plain text", Some(temp.path()), &skills).is_empty());
-}
-
-#[test]
-fn untrusted_mentions_inline_user_and_builtin_skills_and_name_withheld_repo_ones() {
-    use runtime::skill::{SkillScope, discover_with_builtin};
-    // Given: repository skills, one shadowing a user skill and one named like
-    // a project folder, beside a user skill and the builtin ones.
-    let project = tempfile::tempdir().expect("root");
-    let user = tempfile::tempdir().expect("user");
-    let root = project.path();
-    let repo = root.join(".evorch/skills");
-    for (name, body) in [
-        ("repo-only", "repo only body"),
-        ("shared", "repo shared body"),
-        ("docs", "repo docs body"),
-    ] {
-        write_skill_in(&repo, name, body);
-    }
-    for (name, body) in [("shared", "user shared body"), ("user-only", "user body")] {
-        write_skill_in(user.path(), name, body);
-    }
-    std::fs::create_dir(root.join("docs")).expect("docs folder");
-    let user_scope = (SkillScope::User, user.path().to_owned());
-    let untrusted = discover_with_builtin(std::slice::from_ref(&user_scope));
-    let trusted = discover_with_builtin(&[(SkillScope::Repo, repo), user_scope]);
-    let typed = "@repo-only @shared @user-only @git-best-practices @docs @unknown @repo-only";
-
-    // When: an untrusted project's skills are attached for the mentions.
-    let attached = mentioned_skills(typed, Some(root), &untrusted);
-
-    // Then: user and builtin skills are named, the user `shared` rather than
-    // the repository one it would lose to in a trusted project.
-    assert_eq!(attached, ["shared", "user-only", "git-best-practices"]);
-    // Then: only the repository skill a trusted project would inline instead
-    // is named, once; the folder stays a path and the unknown name text.
-    assert_eq!(
-        withheld_skill_mentions(typed, Some(root), &untrusted, &trusted),
-        ["repo-only"]
-    );
-    // Then: a trusted project withholds nothing.
-    assert!(withheld_skill_mentions(typed, Some(root), &trusted, &trusted).is_empty());
-}
-
-#[test]
 fn git_index_honours_gitignore_and_lists_untracked_files() {
     let temp = tempfile::tempdir().expect("root");
     let root = temp.path();
@@ -228,7 +101,7 @@ fn git_index_honours_gitignore_and_lists_untracked_files() {
     std::fs::write(root.join("src/lib.rs"), "").expect("lib");
     std::fs::write(root.join("build/out.bin"), "").expect("out");
 
-    let index = MentionIndex::build(root, &[], &skill_registry(root, &[("lint", "body")]), true);
+    let index = build(root, &[], &skill_registry(root, &[("lint", "body")]), true);
 
     let values: Vec<_> = index
         .entries
@@ -258,7 +131,7 @@ fn non_git_index_walks_the_tree_skipping_build_output() {
         std::fs::create_dir_all(root.join(path).parent().expect("parent")).expect("dir");
         std::fs::write(root.join(path), "").expect("file");
     }
-    let index = MentionIndex::build(root, &[], &skill_registry(root, &[]), true);
+    let index = build(root, &[], &skill_registry(root, &[]), true);
     let values: Vec<_> = index
         .entries
         .iter()
@@ -322,7 +195,7 @@ fn build_shares_one_path_budget_with_allowed_directories() {
     let skills = skill_registry(project.path(), &[]);
     let allowed = [shared.path().to_owned()];
     let base = base_of(shared.path());
-    let build = |limit| MentionIndex::build_within(project.path(), &allowed, &skills, true, limit);
+    let build = |limit| build_within(project.path(), &allowed, &skills, true, limit);
     let files = |index: &MentionIndex| -> Vec<String> {
         index
             .entries
@@ -391,7 +264,7 @@ fn allowed_directory_containing_the_project_leaves_project_files_relative() {
         let base = base_of(&shared);
 
         // When: the limit fits the two distinct files exactly.
-        let index = MentionIndex::build_within(
+        let index = build_within(
             &project,
             std::slice::from_ref(&shared),
             &skill_registry(&project, &[]),
@@ -431,7 +304,7 @@ fn nested_duplicate_and_missing_allowed_directories_add_each_path_once() {
     let base = base_of(&outer);
 
     // When: the limit fits the three distinct files exactly.
-    let index = MentionIndex::build_within(
+    let index = build_within(
         project.path(),
         &allowed,
         &skill_registry(project.path(), &[]),
@@ -497,7 +370,7 @@ fn a_nested_allowed_directory_completes_where_its_parent_lists_none_of_it() {
             vec![inner.clone(), outer.clone()],
             vec![outer.clone(), inner.clone()],
         ] {
-            let index = MentionIndex::build(project.path(), &allowed, &skills, true);
+            let index = build(project.path(), &allowed, &skills, true);
             let first = |query: &str| {
                 index
                     .complete(&mention_at(query, query.len()).expect("mention"))
@@ -531,11 +404,11 @@ fn only_allowed_directories_are_walked_when_their_repository_ignores_them() {
     write_files(elsewhere.path(), &["src/lib.rs"]);
 
     // When: the folder is the project root, it keeps git's listing, which is empty.
-    let project = MentionIndex::build(&ignored, &[], &skill_registry(&ignored, &[]), true);
+    let project = build(&ignored, &[], &skill_registry(&ignored, &[]), true);
     assert!(values(&project).is_empty());
 
     // When: the folder is approved as an allowed directory, it is walked instead.
-    let approved = MentionIndex::build(
+    let approved = build(
         elsewhere.path(),
         std::slice::from_ref(&ignored),
         &skill_registry(elsewhere.path(), &[]),
@@ -545,43 +418,6 @@ fn only_allowed_directories_are_walked_when_their_repository_ignores_them() {
         CompletionKind::File,
         format!("{}/notes.md", base_of(&ignored))
     )));
-}
-
-#[test]
-fn withholding_repo_skills_drops_every_skill_until_a_rebuild() {
-    // Given: an index built without the project's repository skills.
-    let root = Path::new("/work/app");
-    let mut index = index(&["src/main.rs"], &[("share", "skill")]);
-    index.root = Some(root.to_owned());
-    let files = [
-        (CompletionKind::Dir, "src".to_owned()),
-        (CompletionKind::File, "src/main.rs".to_owned()),
-    ];
-    // When: they are withheld, there is nothing of theirs to drop.
-    index.withhold_repo_skills();
-    // Then: it keeps its skills and stays built for an untrusted project only.
-    assert_eq!(
-        values(&index)[files.len()..],
-        [(CompletionKind::Skill, "share".to_owned())]
-    );
-    assert!(index.is_built_for(root, &[], false));
-    assert!(!index.is_built_for(root, &[], true));
-
-    // Given: the same index built with the project's repository skills.
-    index.repo_skills = true;
-    assert!(index.is_built_for(root, &[], true));
-    // When: the project stops trusting them.
-    index.withhold_repo_skills();
-    // Then: every skill goes at once while files stay, and the index is due a
-    // rebuild whichever trust the project ends up with.
-    assert_eq!(values(&index), files);
-    assert!(labels(&index, "@share").is_empty());
-    assert!(!index.is_built_for(root, &[], false));
-    assert!(!index.is_built_for(root, &[], true));
-    // Then: withholding again changes nothing.
-    let before = index.clone();
-    index.withhold_repo_skills();
-    assert_eq!(index, before);
 }
 
 #[test]

@@ -700,6 +700,105 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_is_named_by_variable_or_keyring_entry_and_never_typed_into_the_form() {
+        let mut form = form(FormKind::OpenaiCompatible);
+        form.env_var = "  OPENAI_KEY ".into();
+        let ProviderInput::OpenaiCompatible { credential, .. } = form.to_input().unwrap() else {
+            panic!("expected an OpenAI-compatible provider");
+        };
+        assert_eq!(
+            credential,
+            CredentialRef::Env {
+                var: "OPENAI_KEY".into()
+            }
+        );
+        form.env_var = "  ".into();
+        assert_eq!(
+            form.to_input().unwrap_err(),
+            "Enter the environment variable name."
+        );
+
+        form.env_credential = false;
+        form.keyring_service = "evorch".into();
+        form.account = " ".into();
+        assert_eq!(
+            form.to_input().unwrap_err(),
+            "Enter the keyring service and account."
+        );
+        form.account = " p ".into();
+        let ProviderInput::OpenaiCompatible { credential, .. } = form.to_input().unwrap() else {
+            panic!("expected an OpenAI-compatible provider");
+        };
+        assert_eq!(
+            credential,
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "p".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_edited_provider_gives_back_the_credential_it_was_opened_with() {
+        for credential in [
+            CredentialRef::Env {
+                var: "KEY_VAR".into(),
+            },
+            CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "work".into(),
+            },
+        ] {
+            let view = ProviderView {
+                name: "work".into(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://x.test".into(),
+                credential: credential.clone(),
+                models: Vec::new(),
+                excluded_models: Vec::new(),
+                default_model: "chat-a".into(),
+                show_quota: true,
+                quota_supported: false,
+            };
+            let form = ProviderForm::from_view(&view).expect("an editable provider");
+            let ProviderInput::OpenaiCompatible {
+                credential: sent, ..
+            } = form.to_input().unwrap()
+            else {
+                panic!("expected an OpenAI-compatible provider");
+            };
+            assert_eq!(sent, credential);
+        }
+    }
+
+    #[test]
+    fn a_login_provider_needs_its_account_and_each_new_one_starts_on_its_own_name() {
+        let named = |name: &str| {
+            ProviderForm::new(
+                FormKind::Codex,
+                NewProviderDefaults {
+                    name: name.into(),
+                    base_url: "https://x.test".into(),
+                    models: vec!["chat-a".into()],
+                    default_model: "chat-a".into(),
+                },
+            )
+        };
+        let account_of = |form: &ProviderForm| match form.to_input().unwrap() {
+            ProviderInput::Codex { account, .. } => account,
+            other => panic!("expected a Codex provider: {other:?}"),
+        };
+        assert_eq!(account_of(&named("codex")), "codex");
+        assert_eq!(account_of(&named("codex-2")), "codex-2");
+        let mut blank = named("codex");
+        blank.account = "  ".into();
+        assert_eq!(
+            blank.to_input().unwrap_err(),
+            "Enter the credential account that holds the sign-in."
+        );
+    }
+
+    #[test]
     fn the_quota_switch_is_sent_only_when_off_and_only_for_a_kind_with_a_quota() {
         for (kind, supported) in [
             (FormKind::Codex, true),

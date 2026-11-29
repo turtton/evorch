@@ -970,3 +970,188 @@ fn the_model_button_waits_while_the_thread_is_sending() {
             .is_disabled()
     );
 }
+
+fn set_root_phase(screen: &mut Screen, phase: RunPhase) {
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut("run-1")
+        .unwrap()
+        .phase = phase;
+    screen.harness.run_steps(2);
+}
+
+fn is_disabled(screen: &Screen, label: &str) -> bool {
+    screen
+        .harness
+        .query_all_by_label_contains(label)
+        .rfind(|node| {
+            node.accesskit_node()
+                .label()
+                .is_some_and(|text| text.ends_with(label))
+        })
+        .unwrap()
+        .accesskit_node()
+        .is_disabled()
+}
+
+// Given: thr-1 whose root waits on the person, then the same thread with its root done
+// When: the draft is empty, blank and a message
+// Then: a working root offers Stop and a Queue that follows the draft, with the hover words
+//       of both; a finished root offers a Send that follows the draft and no Stop or Queue
+#[test]
+fn send_and_queue_follow_the_draft_and_the_run() {
+    let mut screen = composer();
+    let stops = |screen: &Screen| screen.harness.query_all_by_label("Stop").count();
+    let working = stops(&screen);
+    assert!(working >= 1);
+    assert!(is_disabled(&screen, "Queue"));
+    assert!(screen.harness.query_by_label("Send").is_none());
+    screen.type_message("   ");
+    assert!(is_disabled(&screen, "Queue"));
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.type_message("follow-up");
+    assert!(!is_disabled(&screen, "Queue"));
+    screen.harness.get_by_label("Queue").hover();
+    screen.harness.run_steps(6);
+    screen.harness.get_by_label("Queue as a follow-up (Enter)");
+    screen
+        .harness
+        .query_all_by_label("Stop")
+        .next_back()
+        .unwrap()
+        .hover();
+    screen.harness.run_steps(6);
+    screen
+        .harness
+        .get_by_label("Stop the run (Esc). Its subagents keep running until stopped separately.");
+
+    set_root_phase(&mut screen, RunPhase::Done);
+    assert!(screen.harness.query_by_label("Queue").is_none());
+    assert!(
+        stops(&screen) < working,
+        "the composer's Stop goes with the root"
+    );
+    assert!(!is_disabled(&screen, "Send"));
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.harness.run_steps(2);
+    assert!(is_disabled(&screen, "Send"));
+    screen.type_message("  ");
+    assert!(is_disabled(&screen, "Send"));
+}
+
+// Given: thr-1 whose root is done, with a draft typed
+// When: Esc is pressed
+// Then: nothing is sent and the draft stays; Enter on a blank draft sends nothing either
+#[test]
+fn esc_with_nothing_to_stop_and_enter_on_a_blank_draft_send_nothing() {
+    let mut screen = composer();
+    set_root_phase(&mut screen, RunPhase::Done);
+    screen.type_message("draft");
+    screen.press(Key::Escape);
+    assert!(screen.commands().is_empty());
+    assert_eq!(screen.draft("thr-1"), "draft");
+
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.type_message("  ");
+    screen.press(Key::Enter);
+    assert!(screen.commands().is_empty());
+}
+
+// Given: "hi" typed in the focused composer, with an IME composing
+// When: Enter is pressed during the preedit, then again after the commit
+// Then: the first only belongs to the IME and sends nothing; the second sends the message
+#[test]
+fn enter_waits_for_the_ime_composition_to_commit() {
+    let mut screen = composer();
+    set_root_phase(&mut screen, RunPhase::Done);
+    screen.type_message("hi");
+    screen
+        .harness
+        .input_mut()
+        .events
+        .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "あ".into(),
+            active_range_chars: None,
+        }));
+    screen.harness.run_steps(2);
+    screen.press(Key::Enter);
+    assert!(screen.commands().is_empty());
+
+    screen
+        .harness
+        .input_mut()
+        .events
+        .push(egui::Event::Ime(egui::ImeEvent::Commit("あ".into())));
+    screen.harness.run_steps(2);
+    screen.press(Key::Enter);
+    let commands = screen.commands();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [Command::Conversation(ConversationCommand::SendChat(_))]
+        ),
+        "{commands:?}"
+    );
+}
+
+// Given: a focused composer
+// When: a slash prefix is typed one character at a time, and a space ends the completion
+// Then: the draft keeps what was typed and the composer keeps the focus through each step, so the
+//       next character still lands in it
+#[test]
+fn the_composer_keeps_its_focus_while_completions_come_and_go() {
+    let mut screen = composer();
+    for (typed, draft) in [("/", "/"), ("g", "/g"), ("o", "/go"), (" ", "/go ")] {
+        if draft == "/" {
+            screen.type_message(typed);
+        } else {
+            screen.harness.get_by_label("Message").type_text(typed);
+            screen.harness.run_steps(2);
+        }
+        assert_eq!(screen.draft("thr-1"), draft);
+        assert!(
+            screen
+                .harness
+                .ctx
+                .memory(|memory| memory.focused())
+                .is_some(),
+            "focus lost after {draft:?}"
+        );
+    }
+}
+
+// Given: "/" typed in the focused composer
+// When: a candidate is clicked, and in another try Shift+Tab then Enter are used
+// Then: the click fills the draft with that command; Shift+Tab moves the highlight backwards,
+//       wrapping to the last candidate, which Enter accepts
+#[test]
+fn a_clicked_or_shift_tabbed_candidate_fills_the_draft() {
+    let mut screen = composer();
+    screen.type_message("/");
+    screen.harness.get_by_label("/goal <text>").click();
+    screen.harness.run_steps(3);
+    assert_eq!(screen.draft("thr-1"), "/goal ");
+
+    screen.shared.lock().unwrap().drafts.clear();
+    screen.harness.run_steps(1);
+    screen.type_message("/");
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+        ..egui::RawInput::default()
+    };
+    screen.harness.state_mut().raw_input_hook(&mut raw);
+    assert!(raw.events.is_empty());
+    screen.harness.run_steps(2);
+    screen.press(Key::Enter);
+    assert_eq!(screen.draft("thr-1"), "/btw ");
+}

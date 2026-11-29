@@ -33,6 +33,10 @@ pub struct NotificationRowView<'a> {
 pub struct NotificationRowClicks<R> {
     pub summary: bool,
     pub rect: egui::Rect,
+    #[expect(
+        dead_code,
+        reason = "the result of the `trailing` closure is part of this widget's contract; the core client's rows add nothing after the summary, so no caller reads it yet"
+    )]
     pub trailing: R,
 }
 

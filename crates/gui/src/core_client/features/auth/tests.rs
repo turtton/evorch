@@ -865,6 +865,11 @@ fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
     );
     screen.get_by_label("Signed in · token expires in 5h 20m");
     screen.get_by_label("Claude subscription");
+    screen
+        .get_by_label("Signed in · token expires in 5h 20m")
+        .hover();
+    screen.run_steps(4);
+    screen.get_by_label("2026-10-03 09:20 UTC");
     screen.get_by_label("codex").click();
     screen.run_steps(4);
     screen.get_by_label("Signed in · token expired");
@@ -874,6 +879,34 @@ fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
     screen.run_steps(4);
     screen.get_by_label("Signed in · token expiry unknown");
     assert!(screen.query_by_label_contains("UNIX").is_none());
+}
+
+// Given: a sign-in whose store cannot be read (the host reports it unavailable)
+// When: its provider is selected
+// Then: the Account card says it is unreadable and asks about the keychain, and does not
+//       claim the person is signed in
+#[test]
+fn an_unreadable_credential_store_is_not_shown_as_a_sign_in() {
+    let screen = opened(
+        SettingsFeature::with_clock(|| NOW),
+        vec![provider(
+            "claude",
+            ProviderKind::AnthropicSubscription,
+            keyring("claude"),
+        )],
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+            revision: Revision(1),
+            slots: vec![CredentialSlot {
+                profile: "claude".into(),
+                kind: ProviderKind::AnthropicSubscription,
+                storage: keyring("claude"),
+                state: CredentialState::Unavailable,
+                login: Some(LoginMethod::Claude),
+            }],
+        })))),
+    );
+    screen.get_by_label("Unreadable (is the keychain locked?)");
+    assert!(screen.query_by_label_contains("Signed in").is_none());
 }
 
 // Given: a stored API key

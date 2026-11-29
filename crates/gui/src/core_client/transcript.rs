@@ -1112,6 +1112,109 @@ mod tests {
         assert!(harness.state().requested.contains("why"));
     }
 
+    // Given: an assistant reply and a person's message, each written in markdown
+    // Then: the reply is rendered as markdown, the person's message is shown as typed
+    #[test]
+    fn a_reply_renders_markdown_and_the_persons_message_is_shown_as_typed() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = harness(history(vec![
+            committed("r", 0, "assistant", "**agent answer**"),
+            committed("r", 1, "user", "**user input**"),
+        ]));
+        harness.run_steps(3);
+        harness.get_by_label("agent answer");
+        assert!(harness.query_by_label("**agent answer**").is_none());
+        harness.get_by_label_contains("**user input**");
+    }
+
+    // Given: a table wider than the pane, followed by a long unbroken paragraph and a short one
+    // When: the transcript is drawn in a 200px pane
+    // Then: the paragraph wraps, and what is drawn of it stays inside the pane's inset
+    #[test]
+    fn prose_after_a_wide_table_wraps_inside_the_pane() {
+        let table = format!(
+            "| First | Second |\n| --- | --- |\n| {} | {} |",
+            "wide".repeat(30),
+            "cell".repeat(30)
+        );
+        let long = "abcdefghijklmno".repeat(20);
+        let state = State {
+            cache: history(vec![
+                committed("r", 0, "assistant", &table),
+                committed("r", 1, "assistant", &long),
+                committed("r", 2, "assistant", "short"),
+            ]),
+            requested: BTreeSet::new(),
+            effects: Vec::new(),
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 1200.0))
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    crate::theme::install(ui.ctx());
+                    ui.set_width(200.0);
+                    let thread = ThreadId::new("thr").unwrap();
+                    transcript(
+                        ui,
+                        &mut state.requested,
+                        TranscriptView {
+                            cache: &state.cache,
+                            scope: Scope::Thread(&thread),
+                            base: None,
+                            chips: None,
+                        },
+                        |_| {},
+                        |_, _| {},
+                        &mut state.effects,
+                    );
+                },
+                state,
+            );
+        harness.run_steps(3);
+        let prose = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == long => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the paragraph is drawn");
+        assert!(prose.galley.rows.len() > 1, "the paragraph wraps");
+        let right = prose.pos.x + prose.galley.mesh_bounds.right();
+        assert!(
+            right <= 8.0 + 200.0 - crate::theme::tokens::SP_1,
+            "the drawn text reaches {right}, past the inset of the 200px pane"
+        );
+    }
+
+    // Given: a call whose input and result are plain text, opened
+    // Then: both are drawn as code, in the monospace font, not as prose
+    #[test]
+    fn an_opened_cards_input_and_output_are_drawn_as_code() {
+        use egui_kittest::kittest::Queryable;
+        let call = tool_row(
+            "r",
+            0,
+            serde_json::json!({"input": inline("const x = 1;")}),
+            inline("the result"),
+        );
+        let mut harness = harness(history(vec![call]));
+        harness.run_steps(3);
+        harness.get_by_label_contains("run_js").click();
+        harness.run_steps(3);
+        for text in ["const x = 1;", "the result"] {
+            let monospace = harness.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(shape)
+                if shape.galley.text().contains(text)
+                    && shape.galley.job.sections.iter().all(|section| {
+                        section.format.font_id.family == egui::FontFamily::Monospace
+                    }))
+            });
+            assert!(monospace, "{text} is drawn in monospace");
+        }
+    }
+
     // Given: thr's first messages, scrolled to the first, and an older page of opened tool calls
     // When: the page arrives, and the bodies of its calls arrive in a later frame
     // Then: the message stays where it was on screen after each
