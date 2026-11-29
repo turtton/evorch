@@ -1,0 +1,638 @@
+//! Routing, Agent roles and role profiles: the form-shaped view the settings screens edit and
+//! the commands that save one item of it.
+//!
+//! * The view is one **role profile** of the saved file (`default` is the top-level
+//!   `[routing]` / `[agents]`): its routes, the role bindings, and what a screen needs to
+//!   offer choices (provider names, models with their kind, what a route can be used for,
+//!   the effort levels a route accepts). It is read from the file alone (the built-in layer
+//!   and `config.toml`): drop-ins and the environment are not part of it, and the core
+//!   checks every save in its layered configuration.
+//! * A command changes **one item** of one profile: a route, a role with its categories, or a
+//!   whole profile (create, delete). Every command quotes the revision the view was read at
+//!   and ends as a settings operation, like the other saves; none of them applies anything
+//!   (`reload_models` does).
+//! * Nothing here is a TOML patch: values are the ones a form shows. What a value means
+//!   (names, kinds, inheritance, references between routes and chains) is decided by the
+//!   core, and a refusal comes back as the operation's message.
+//! * A profile the screen cannot edit safely (the file does not load, or what it holds does
+//!   not fit the bounds below) is answered with a [`SettingsProblem`] and no content, never
+//!   with a cut-off view that could be saved.
+use super::{
+    MAX_MODELS, MAX_PROVIDERS, ModelKind, ProviderKind, SettingsProblem, SettingsRevision,
+};
+use crate::{
+    ids::OperationId,
+    limits::MAX_NAME_BYTES,
+    validation::{ValidationError, check_count, check_line},
+};
+use serde::{Deserialize, Serialize};
+
+/// Most routes a profile view holds.
+pub const MAX_ROUTES: usize = 256;
+/// Most candidates one route holds.
+pub const MAX_ROUTE_CANDIDATES: usize = 32;
+/// Most entries one chain holds.
+pub const MAX_CHAIN_ENTRIES: usize = 16;
+/// Most role profiles a view lists, `default` included.
+pub const MAX_ROLE_PROFILES: usize = 64;
+/// Most roles a view holds (there are eleven).
+pub const MAX_ROLES: usize = 16;
+/// Most categories one role holds.
+pub const MAX_ROLE_CATEGORIES: usize = 32;
+/// Most effort levels listed for a route.
+pub const MAX_EFFORTS: usize = 32;
+/// Most roles and categories listed as users of a route.
+pub const MAX_ROUTE_USERS: usize = 64;
+/// Longest preset reference or effort, in bytes.
+const MAX_REFERENCE: usize = MAX_NAME_BYTES;
+/// Longest decimal text of a temperature.
+pub const MAX_TEMPERATURE_BYTES: usize = 32;
+/// Highest temperature an override may carry.
+pub const MAX_TEMPERATURE: f64 = 2.0;
+
+fn invalid(field: &'static str, reason: &'static str) -> ValidationError {
+    ValidationError::OutOfRange { field, reason }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+// ---- values -----------------------------------------------------------------
+
+/// One candidate of a route: a provider profile, optionally with a model override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteCandidate {
+    pub provider_profile: String,
+    /// Without it the profile's default model is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Added by the automatic grouping of the same model.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+}
+
+impl RouteCandidate {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line(
+            "candidate.provider_profile",
+            &self.provider_profile,
+            MAX_NAME_BYTES,
+            false,
+        )?;
+        if let Some(model) = &self.model {
+            check_line("candidate.model", model, MAX_NAME_BYTES, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// One entry of a role's or category's chain: a route and the effort sent to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainEntry {
+    pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+impl ChainEntry {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line("chain.route", &self.route, MAX_NAME_BYTES, false)?;
+        if let Some(effort) = &self.reasoning_effort {
+            check_line("chain.reasoning_effort", effort, MAX_REFERENCE, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Generation overrides. The temperature is a decimal text so the commands stay `Eq` and no
+/// precision is lost on the way; `None` and `"0"` are different values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+impl GenerationOverrides {
+    /// The temperature as a number.
+    ///
+    /// # Errors
+    /// The text is not a finite decimal in `0..=2`.
+    pub fn temperature_value(&self) -> Result<Option<f64>, ValidationError> {
+        self.temperature
+            .as_deref()
+            .map(|text| {
+                check_line("temperature", text, MAX_TEMPERATURE_BYTES, false)?;
+                let value: f64 = text
+                    .parse()
+                    .map_err(|_| invalid("temperature", "not a decimal number"))?;
+                if value.is_finite() && (0.0..=MAX_TEMPERATURE).contains(&value) {
+                    Ok(value)
+                } else {
+                    Err(invalid("temperature", "out of range"))
+                }
+            })
+            .transpose()
+    }
+
+    fn validate(&self) -> Result<(), ValidationError> {
+        self.temperature_value()?;
+        if self.max_tokens == Some(0) {
+            return Err(invalid("max_tokens", "must be 1 or more"));
+        }
+        Ok(())
+    }
+}
+
+/// What a role or one of its categories is bound to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingValue {
+    /// The chain, in order. Empty: not set here (the role is inherited).
+    #[serde(default)]
+    pub models: Vec<ChainEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub generation: GenerationOverrides,
+}
+
+impl BindingValue {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_count("binding.models", self.models.len(), MAX_CHAIN_ENTRIES)?;
+        self.models.iter().try_for_each(ChainEntry::validate)?;
+        if let Some(preset) = &self.preset {
+            check_line("binding.preset", preset, MAX_REFERENCE, false)?;
+        }
+        self.generation.validate()
+    }
+}
+
+/// One category of a role with its override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryBinding {
+    pub category: String,
+    pub binding: BindingValue,
+}
+
+fn validate_categories(categories: &[CategoryBinding]) -> Result<(), ValidationError> {
+    check_count("categories", categories.len(), MAX_ROLE_CATEGORIES)?;
+    for category in categories {
+        check_line("category", &category.category, MAX_NAME_BYTES, false)?;
+        category.binding.validate()?;
+    }
+    Ok(())
+}
+
+// ---- the view ---------------------------------------------------------------
+
+/// One model of a provider profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingModel {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: ModelKind,
+}
+
+/// A provider profile as a route candidate can pick it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingProvider {
+    pub name: String,
+    pub kind: ProviderKind,
+    /// Whether the image generator may use the profile.
+    pub supports_image_generation: bool,
+    pub default_model: String,
+    /// The kind a candidate without a model override has.
+    pub default_model_kind: ModelKind,
+    pub models: Vec<BindingModel>,
+}
+
+/// A saved candidate with the kind it resolves to (`None` when it cannot be decided).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteCandidateView {
+    pub provider_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ModelKind>,
+}
+
+impl RouteCandidateView {
+    /// The candidate as a command carries it.
+    pub fn candidate(&self) -> RouteCandidate {
+        RouteCandidate {
+            provider_profile: self.provider_profile.clone(),
+            model: self.model.clone(),
+            auto: self.auto,
+        }
+    }
+}
+
+/// A saved route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteView {
+    pub name: String,
+    pub candidates: Vec<RouteCandidateView>,
+    /// The effort levels a chain entry naming this route can pick, from the saved candidates.
+    pub efforts: Vec<String>,
+    /// Roles and categories (settings addresses) whose chains name the route.
+    pub explicit_users: Vec<String>,
+    /// Roles that reach the route only because it is named like the role.
+    pub implicit_users: Vec<String>,
+    /// Whether the chains of conversation roles and the compactor may use the route.
+    pub fits_conversation: bool,
+    /// Whether the image generator's chain may use the route.
+    pub fits_image_generation: bool,
+}
+
+/// A role (by its settings address, such as `worker` or `roles.planner`) with its binding and,
+/// for the roles that have them, every category the screen offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleBinding {
+    pub role: String,
+    pub binding: BindingValue,
+    pub categories: Vec<CategoryBinding>,
+}
+
+/// One role profile of the saved file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingSettingsView {
+    /// The file this was read from.
+    pub revision: SettingsRevision,
+    /// The profile shown (`default` for the top-level one).
+    pub profile: String,
+    /// Every profile, `default` first.
+    pub profiles: Vec<String>,
+    pub providers: Vec<BindingProvider>,
+    pub routes: Vec<RouteView>,
+    pub roles: Vec<RoleBinding>,
+    /// Why there is nothing to edit: the lists above are then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<SettingsProblem>,
+}
+
+impl BindingSettingsView {
+    /// The view of a file that cannot be edited here.
+    pub fn unavailable(
+        revision: SettingsRevision,
+        profile: String,
+        problem: SettingsProblem,
+    ) -> Self {
+        Self {
+            revision,
+            profiles: vec![profile.clone()],
+            profile,
+            providers: Vec::new(),
+            routes: Vec::new(),
+            roles: Vec::new(),
+            problem: Some(problem),
+        }
+    }
+
+    /// # Errors
+    /// A list or text beyond its bound.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        check_count("profiles", self.profiles.len(), MAX_ROLE_PROFILES)?;
+        for profile in &self.profiles {
+            check_line("profiles", profile, MAX_NAME_BYTES, false)?;
+        }
+        check_count("providers", self.providers.len(), MAX_PROVIDERS)?;
+        for provider in &self.providers {
+            check_line("provider.name", &provider.name, MAX_NAME_BYTES, false)?;
+            check_line(
+                "provider.default_model",
+                &provider.default_model,
+                MAX_NAME_BYTES,
+                true,
+            )?;
+            check_count("provider.models", provider.models.len(), MAX_MODELS)?;
+            for model in &provider.models {
+                check_line("provider.model", &model.id, MAX_NAME_BYTES, false)?;
+            }
+        }
+        check_count("routes", self.routes.len(), MAX_ROUTES)?;
+        for route in &self.routes {
+            check_line("route.name", &route.name, MAX_NAME_BYTES, false)?;
+            check_count(
+                "route.candidates",
+                route.candidates.len(),
+                MAX_ROUTE_CANDIDATES,
+            )?;
+            for candidate in &route.candidates {
+                candidate.candidate().validate()?;
+            }
+            check_count("route.efforts", route.efforts.len(), MAX_EFFORTS)?;
+            for effort in &route.efforts {
+                check_line("route.effort", effort, MAX_REFERENCE, false)?;
+            }
+            for users in [&route.explicit_users, &route.implicit_users] {
+                check_count("route.users", users.len(), MAX_ROUTE_USERS)?;
+                for user in users {
+                    check_line("route.user", user, MAX_NAME_BYTES, false)?;
+                }
+            }
+        }
+        check_count("roles", self.roles.len(), MAX_ROLES)?;
+        for role in &self.roles {
+            check_line("role", &role.role, MAX_NAME_BYTES, false)?;
+            role.binding.validate()?;
+            validate_categories(&role.categories)?;
+        }
+        Ok(())
+    }
+}
+
+// ---- commands ---------------------------------------------------------------
+
+/// Add a route, or change (and possibly rename) the saved route `original_name`. A rename
+/// moves the explicit role and category chains of the same profile that name it, in the same
+/// write; a role that only reaches the route by being named like it is not renamed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveRoute {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub profile: String,
+    /// The saved route being edited; `None` adds a new one (a draft's temporary name is
+    /// never sent here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    pub name: String,
+    pub candidates: Vec<RouteCandidate>,
+}
+
+/// Remove one saved route. The chains that name it are left as they are: the core refuses the
+/// save when one of the profile still names it explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRoute {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub profile: String,
+    pub name: String,
+}
+
+/// Replace one role's binding and the categories named here. A visible category of the role
+/// that is not named, or named with an empty binding, is removed; categories the screens do
+/// not offer are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveRoleBinding {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub profile: String,
+    /// The role's settings address, as [`RoleBinding::role`].
+    pub role: String,
+    pub binding: BindingValue,
+    pub categories: Vec<CategoryBinding>,
+}
+
+/// Copy the saved profile `source` under a new name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRoleProfile {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub source: String,
+    pub name: String,
+}
+
+/// Delete a named profile. `default` cannot be deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRoleProfile {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub name: String,
+}
+
+impl SaveRoute {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        if let Some(original) = &self.original_name {
+            check_line("original_name", original, MAX_NAME_BYTES, false)?;
+        }
+        check_line("name", &self.name, MAX_NAME_BYTES, false)?;
+        check_count("candidates", self.candidates.len(), MAX_ROUTE_CANDIDATES)?;
+        self.candidates
+            .iter()
+            .try_for_each(RouteCandidate::validate)
+    }
+}
+
+impl DeleteRoute {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        check_line("name", &self.name, MAX_NAME_BYTES, false)
+    }
+}
+
+impl SaveRoleBinding {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("profile", &self.profile, MAX_NAME_BYTES, false)?;
+        check_line("role", &self.role, MAX_NAME_BYTES, false)?;
+        self.binding.validate()?;
+        validate_categories(&self.categories)
+    }
+}
+
+impl CreateRoleProfile {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("source", &self.source, MAX_NAME_BYTES, false)?;
+        check_line("name", &self.name, MAX_NAME_BYTES, false)
+    }
+}
+
+impl DeleteRoleProfile {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        check_line("name", &self.name, MAX_NAME_BYTES, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op() -> OperationId {
+        OperationId::new("op").unwrap()
+    }
+
+    fn revision() -> SettingsRevision {
+        SettingsRevision::from_bytes(&[3; 32])
+    }
+
+    fn temperature(text: &str) -> GenerationOverrides {
+        GenerationOverrides {
+            temperature: Some(text.into()),
+            max_tokens: None,
+        }
+    }
+
+    /// Unset, zero, a fraction and the top of the range are four different values; a
+    /// number that is not finite or is out of range is refused.
+    #[test]
+    fn a_temperature_is_a_bounded_decimal_text_and_unset_is_not_zero() {
+        let value = |generation: &GenerationOverrides| generation.temperature_value().unwrap();
+        assert_eq!(value(&GenerationOverrides::default()), None);
+        assert_eq!(value(&temperature("0")), Some(0.0));
+        assert_eq!(value(&temperature("0.35")), Some(0.35));
+        assert_eq!(value(&temperature("2")), Some(2.0));
+        for refused in [
+            "2.0001", "-0.1", "NaN", "inf", "-inf", "1e999", "", " 1", "abc",
+        ] {
+            assert!(
+                temperature(refused).temperature_value().is_err(),
+                "{refused:?}"
+            );
+        }
+        assert!(
+            temperature(&"1".repeat(MAX_TEMPERATURE_BYTES + 1))
+                .temperature_value()
+                .is_err()
+        );
+        let wire = serde_json::to_value(GenerationOverrides::default()).unwrap();
+        assert_eq!(wire, serde_json::json!({}));
+        let zero = serde_json::to_value(temperature("0")).unwrap();
+        assert_eq!(zero, serde_json::json!({ "temperature": "0" }));
+        assert_ne!(wire, zero);
+        assert!(
+            GenerationOverrides {
+                temperature: None,
+                max_tokens: Some(0),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    fn route(candidates: usize) -> SaveRoute {
+        SaveRoute {
+            operation_id: op(),
+            expected_revision: revision(),
+            profile: "default".into(),
+            original_name: None,
+            name: "fast".into(),
+            candidates: (0..candidates)
+                .map(|_| RouteCandidate {
+                    provider_profile: "local".into(),
+                    model: None,
+                    auto: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn counts_and_texts_are_bounded_at_the_edge() {
+        assert!(route(MAX_ROUTE_CANDIDATES).validate().is_ok());
+        assert!(route(MAX_ROUTE_CANDIDATES + 1).validate().is_err());
+        let mut long = route(1);
+        long.name = "n".repeat(MAX_NAME_BYTES);
+        assert!(long.validate().is_ok());
+        long.name.push('n');
+        assert!(long.validate().is_err());
+        let mut control = route(1);
+        control.candidates[0].model = Some("a\nb".into());
+        assert!(control.validate().is_err());
+        let mut chain = BindingValue {
+            models: vec![ChainEntry {
+                route: "fast".into(),
+                reasoning_effort: None,
+            }],
+            ..BindingValue::default()
+        };
+        chain.models = vec![chain.models[0].clone(); MAX_CHAIN_ENTRIES];
+        assert!(chain.validate().is_ok());
+        chain.models.push(chain.models[0].clone());
+        assert!(chain.validate().is_err());
+    }
+
+    /// A payload that smuggles a TOML fragment, a secret or a restart target is a payload with
+    /// a field these commands do not have.
+    #[test]
+    fn a_field_the_commands_do_not_have_is_refused() {
+        let wire = serde_json::json!({
+            "operation_id": "op",
+            "expected_revision": "03".repeat(32),
+            "profile": "default",
+            "name": "fast",
+            "candidates": [],
+            "toml": "[core.restart.targets.x]\npath = \"/bin/sh\"",
+        });
+        assert!(serde_json::from_value::<SaveRoute>(wire).is_err());
+        let wire = serde_json::json!({ "route": "fast", "api_key": "secret" });
+        assert!(serde_json::from_value::<ChainEntry>(wire).is_err());
+    }
+
+    #[test]
+    fn a_view_round_trips_and_its_lists_are_bounded() {
+        let view = BindingSettingsView {
+            revision: revision(),
+            profile: "default".into(),
+            profiles: vec!["default".into(), "cheap".into()],
+            providers: vec![BindingProvider {
+                name: "local".into(),
+                kind: ProviderKind::OpenaiCompatible,
+                supports_image_generation: false,
+                default_model: "m".into(),
+                default_model_kind: ModelKind::Chat,
+                models: vec![BindingModel {
+                    id: "m".into(),
+                    enabled: true,
+                    kind: ModelKind::Chat,
+                }],
+            }],
+            routes: vec![RouteView {
+                name: "fast".into(),
+                candidates: vec![RouteCandidateView {
+                    provider_profile: "local".into(),
+                    model: Some("m".into()),
+                    auto: true,
+                    kind: Some(ModelKind::Chat),
+                }],
+                efforts: vec!["high".into()],
+                explicit_users: vec!["worker".into()],
+                implicit_users: vec![],
+                fits_conversation: true,
+                fits_image_generation: false,
+            }],
+            roles: vec![RoleBinding {
+                role: "worker".into(),
+                binding: BindingValue::default(),
+                categories: vec![],
+            }],
+            problem: None,
+        };
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            serde_json::from_value::<BindingSettingsView>(wire).unwrap(),
+            view
+        );
+        view.validate().unwrap();
+        let mut many = view.clone();
+        many.routes = vec![view.routes[0].clone(); MAX_ROUTES + 1];
+        assert!(many.validate().is_err());
+        let unavailable = BindingSettingsView::unavailable(
+            revision(),
+            "default".into(),
+            SettingsProblem::DocumentTooLarge,
+        );
+        unavailable.validate().unwrap();
+        assert!(unavailable.routes.is_empty() && unavailable.roles.is_empty());
+    }
+}

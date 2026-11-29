@@ -1,4 +1,16 @@
 {
+  "command/settings/create_role_profile": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "cheap",
+        "operation_id": "op-profile-create",
+        "source": "default"
+      },
+      "type": "create_role_profile"
+    },
+    "type": "settings"
+  },
   "command/settings/delete_provider": {
     "payload": {
       "payload": {
@@ -7,6 +19,29 @@
         "operation_id": "op-delete"
       },
       "type": "delete_provider"
+    },
+    "type": "settings"
+  },
+  "command/settings/delete_role_profile": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "cheap",
+        "operation_id": "op-profile-delete"
+      },
+      "type": "delete_role_profile"
+    },
+    "type": "settings"
+  },
+  "command/settings/delete_route": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "slow",
+        "operation_id": "op-route-delete",
+        "profile": "cheap"
+      },
+      "type": "delete_route"
     },
     "type": "settings"
   },
@@ -118,6 +153,86 @@
     },
     "type": "settings"
   },
+  "command/settings/save_role_binding": {
+    "payload": {
+      "payload": {
+        "binding": {
+          "generation": {
+            "max_tokens": 4000,
+            "temperature": "0.2"
+          },
+          "models": [
+            {
+              "reasoning_effort": "high",
+              "route": "fast"
+            },
+            {
+              "route": "slow"
+            }
+          ],
+          "preset": "careful"
+        },
+        "categories": [
+          {
+            "binding": {
+              "generation": {
+                "max_tokens": 4000,
+                "temperature": "0.2"
+              },
+              "models": [
+                {
+                  "reasoning_effort": "high",
+                  "route": "fast"
+                },
+                {
+                  "route": "slow"
+                }
+              ],
+              "preset": "careful"
+            },
+            "category": "deep"
+          }
+        ],
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "operation_id": "op-role",
+        "profile": "default",
+        "role": "worker"
+      },
+      "type": "save_role_binding"
+    },
+    "type": "settings"
+  },
+  "command/settings/save_route": {
+    "payload": {
+      "payload": {
+        "candidates": [
+          {
+            "provider_profile": "work"
+          },
+          {
+            "model": "model-a",
+            "provider_profile": "work"
+          }
+        ],
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "quick",
+        "operation_id": "op-route",
+        "original_name": "fast",
+        "profile": "default"
+      },
+      "type": "save_route"
+    },
+    "type": "settings"
+  },
+  "query/settings/get_binding_settings": {
+    "payload": {
+      "payload": {
+        "profile": "cheap"
+      },
+      "type": "get_binding_settings"
+    },
+    "type": "settings"
+  },
   "query/settings/get_feature_settings": {
     "payload": {
       "payload": {},
@@ -163,6 +278,91 @@
         "project": "project-1"
       },
       "type": "model_choices"
+    },
+    "type": "settings"
+  },
+  "query_reply/settings/binding_settings": {
+    "payload": {
+      "payload": {
+        "profile": "default",
+        "profiles": [
+          "default",
+          "cheap"
+        ],
+        "providers": [
+          {
+            "default_model": "model-a",
+            "default_model_kind": "chat",
+            "kind": "openai_compatible",
+            "models": [
+              {
+                "enabled": true,
+                "id": "model-a",
+                "kind": "chat"
+              }
+            ],
+            "name": "work",
+            "supports_image_generation": false
+          }
+        ],
+        "revision": "2222222222222222222222222222222222222222222222222222222222222222",
+        "roles": [
+          {
+            "binding": {
+              "generation": {
+                "max_tokens": 4000,
+                "temperature": "0.2"
+              },
+              "models": [
+                {
+                  "reasoning_effort": "high",
+                  "route": "fast"
+                },
+                {
+                  "route": "slow"
+                }
+              ],
+              "preset": "careful"
+            },
+            "categories": [
+              {
+                "binding": {
+                  "generation": {},
+                  "models": []
+                },
+                "category": "deep"
+              }
+            ],
+            "role": "worker"
+          }
+        ],
+        "routes": [
+          {
+            "candidates": [
+              {
+                "kind": "chat",
+                "model": "model-a",
+                "provider_profile": "work"
+              }
+            ],
+            "efforts": [
+              "low",
+              "high"
+            ],
+            "explicit_users": [
+              "worker",
+              "worker.categories.deep"
+            ],
+            "fits_conversation": true,
+            "fits_image_generation": false,
+            "implicit_users": [
+              "roles.planner"
+            ],
+            "name": "fast"
+          }
+        ]
+      },
+      "type": "binding_settings"
     },
     "type": "settings"
   },

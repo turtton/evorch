@@ -123,6 +123,77 @@ pub fn feature_settings() -> FeatureSettingsView {
     }
 }
 
+fn binding_value() -> BindingValue {
+    BindingValue {
+        models: vec![
+            ChainEntry {
+                route: "fast".into(),
+                reasoning_effort: Some("high".into()),
+            },
+            ChainEntry {
+                route: "slow".into(),
+                reasoning_effort: None,
+            },
+        ],
+        preset: Some("careful".into()),
+        generation: GenerationOverrides {
+            temperature: Some("0.2".into()),
+            max_tokens: Some(4000),
+        },
+    }
+}
+
+fn candidate(model: Option<&str>) -> RouteCandidate {
+    RouteCandidate {
+        provider_profile: "work".into(),
+        model: model.map(Into::into),
+        auto: false,
+    }
+}
+
+pub fn binding_settings() -> BindingSettingsView {
+    BindingSettingsView {
+        revision: revision(0x22),
+        profile: "default".into(),
+        profiles: vec!["default".into(), "cheap".into()],
+        providers: vec![BindingProvider {
+            name: "work".into(),
+            kind: ProviderKind::OpenaiCompatible,
+            supports_image_generation: false,
+            default_model: "model-a".into(),
+            default_model_kind: ModelKind::Chat,
+            models: vec![BindingModel {
+                id: "model-a".into(),
+                enabled: true,
+                kind: ModelKind::Chat,
+            }],
+        }],
+        routes: vec![RouteView {
+            name: "fast".into(),
+            candidates: vec![RouteCandidateView {
+                provider_profile: "work".into(),
+                model: Some("model-a".into()),
+                auto: false,
+                kind: Some(ModelKind::Chat),
+            }],
+            efforts: vec!["low".into(), "high".into()],
+            explicit_users: vec!["worker".into(), "worker.categories.deep".into()],
+            implicit_users: vec!["roles.planner".into()],
+            fits_conversation: true,
+            fits_image_generation: false,
+        }],
+        roles: vec![RoleBinding {
+            role: "worker".into(),
+            binding: binding_value(),
+            categories: vec![CategoryBinding {
+                category: "deep".into(),
+                binding: BindingValue::default(),
+            }],
+        }],
+        problem: None,
+    }
+}
+
 pub fn samples() -> AreaSamples {
     AreaSamples {
         name: "settings",
@@ -178,6 +249,44 @@ pub fn samples() -> AreaSamples {
                 expected_revision: revision(0x11),
                 provider: "work".into(),
             })),
+            Command::Settings(SettingsCommand::SaveRoute(SaveRoute {
+                operation_id: op("op-route"),
+                expected_revision: revision(0x11),
+                profile: "default".into(),
+                original_name: Some("fast".into()),
+                name: "quick".into(),
+                candidates: vec![candidate(None), candidate(Some("model-a"))],
+            })),
+            Command::Settings(SettingsCommand::DeleteRoute(DeleteRoute {
+                operation_id: op("op-route-delete"),
+                expected_revision: revision(0x11),
+                profile: "cheap".into(),
+                name: "slow".into(),
+            })),
+            Command::Settings(SettingsCommand::SaveRoleBinding(Box::new(
+                SaveRoleBinding {
+                    operation_id: op("op-role"),
+                    expected_revision: revision(0x11),
+                    profile: "default".into(),
+                    role: "worker".into(),
+                    binding: binding_value(),
+                    categories: vec![CategoryBinding {
+                        category: "deep".into(),
+                        binding: binding_value(),
+                    }],
+                },
+            ))),
+            Command::Settings(SettingsCommand::CreateRoleProfile(CreateRoleProfile {
+                operation_id: op("op-profile-create"),
+                expected_revision: revision(0x11),
+                source: "default".into(),
+                name: "cheap".into(),
+            })),
+            Command::Settings(SettingsCommand::DeleteRoleProfile(DeleteRoleProfile {
+                operation_id: op("op-profile-delete"),
+                expected_revision: revision(0x11),
+                name: "cheap".into(),
+            })),
         ],
         queries: vec![
             Query::Settings(SettingsQuery::ModelChoices {
@@ -191,6 +300,9 @@ pub fn samples() -> AreaSamples {
             Query::Settings(SettingsQuery::ListSettingsOperations {}),
             Query::Settings(SettingsQuery::GetProviderModels {
                 operation_id: op("op-fetch"),
+            }),
+            Query::Settings(SettingsQuery::GetBindingSettings {
+                profile: Some("cheap".into()),
             }),
         ],
         ui_events: vec![
@@ -217,6 +329,7 @@ pub fn samples() -> AreaSamples {
             })),
             QueryReply::Settings(SettingsReply::Settings(Box::new(snapshot()))),
             QueryReply::Settings(SettingsReply::FeatureSettings(Box::new(feature_settings()))),
+            QueryReply::Settings(SettingsReply::BindingSettings(Box::new(binding_settings()))),
             QueryReply::Settings(SettingsReply::Operation(operation(
                 OperationState::Pending,
                 SettingsOperationKind::ReloadModels,

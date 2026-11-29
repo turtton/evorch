@@ -30,7 +30,9 @@
 //! * No secret is part of this namespace. A credential is only a reference
 //!   (environment variable name, keychain service and account); the secret
 //!   itself belongs to the `auth` namespace.
+mod bindings;
 mod feature_options;
+pub use bindings::*;
 pub use feature_options::*;
 
 use crate::{
@@ -50,6 +52,11 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "reload_models",
     "save_feature_settings",
     "fetch_provider_models",
+    "save_route",
+    "delete_route",
+    "save_role_binding",
+    "create_role_profile",
+    "delete_role_profile",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "model_choices",
@@ -58,6 +65,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_settings_operation",
     "list_settings_operations",
     "get_provider_models",
+    "get_binding_settings",
 ];
 pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
 /// The tagged choice inside `save_provider`'s payload that classification names.
@@ -297,6 +305,11 @@ pub enum SettingsOperationKind {
     ReloadModels,
     SaveFeatureSettings,
     FetchProviderModels,
+    SaveRoute,
+    DeleteRoute,
+    SaveRoleBinding,
+    CreateRoleProfile,
+    DeleteRoleProfile,
 }
 
 /// An operation with what a settings client needs to explain its end. The
@@ -542,6 +555,11 @@ pub enum SettingsCommand {
     ReloadModels(ReloadModels),
     SaveFeatureSettings(SaveFeatureSettings),
     FetchProviderModels(FetchProviderModels),
+    SaveRoute(SaveRoute),
+    DeleteRoute(DeleteRoute),
+    SaveRoleBinding(Box<SaveRoleBinding>),
+    CreateRoleProfile(CreateRoleProfile),
+    DeleteRoleProfile(DeleteRoleProfile),
 }
 
 impl SettingsCommand {
@@ -559,6 +577,11 @@ impl SettingsCommand {
             Self::ReloadModels(c) => &c.operation_id,
             Self::SaveFeatureSettings(c) => &c.operation_id,
             Self::FetchProviderModels(c) => &c.operation_id,
+            Self::SaveRoute(c) => &c.operation_id,
+            Self::DeleteRoute(c) => &c.operation_id,
+            Self::SaveRoleBinding(c) => &c.operation_id,
+            Self::CreateRoleProfile(c) => &c.operation_id,
+            Self::DeleteRoleProfile(c) => &c.operation_id,
         }
     }
 
@@ -571,6 +594,11 @@ impl SettingsCommand {
             Self::ReloadModels(_) => SettingsOperationKind::ReloadModels,
             Self::SaveFeatureSettings(_) => SettingsOperationKind::SaveFeatureSettings,
             Self::FetchProviderModels(_) => SettingsOperationKind::FetchProviderModels,
+            Self::SaveRoute(_) => SettingsOperationKind::SaveRoute,
+            Self::DeleteRoute(_) => SettingsOperationKind::DeleteRoute,
+            Self::SaveRoleBinding(_) => SettingsOperationKind::SaveRoleBinding,
+            Self::CreateRoleProfile(_) => SettingsOperationKind::CreateRoleProfile,
+            Self::DeleteRoleProfile(_) => SettingsOperationKind::DeleteRoleProfile,
         }
     }
 
@@ -591,6 +619,11 @@ impl SettingsCommand {
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
             Self::SaveFeatureSettings(c) => c.changes.validate(),
             Self::FetchProviderModels(c) => c.validate(),
+            Self::SaveRoute(c) => c.validate(),
+            Self::DeleteRoute(c) => c.validate(),
+            Self::SaveRoleBinding(c) => c.validate(),
+            Self::CreateRoleProfile(c) => c.validate(),
+            Self::DeleteRoleProfile(c) => c.validate(),
         }
     }
 }
@@ -634,6 +667,12 @@ pub enum SettingsQuery {
     GetProviderModels {
         operation_id: OperationId,
     },
+    /// One role profile of the saved file as the Routing and Agent roles screens edit it
+    /// (`None`: `default`). An unknown named profile is `not_found`.
+    GetBindingSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
 }
 
 impl SettingsQuery {
@@ -642,6 +681,12 @@ impl SettingsQuery {
     }
 
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
+        if let Self::GetBindingSettings {
+            profile: Some(profile),
+        } = self
+        {
+            check_line("profile", profile, MAX_NAME_BYTES, false)?;
+        }
         Ok(())
     }
 }
@@ -662,6 +707,7 @@ pub enum SettingsReply {
         operations: Vec<SettingsOperationView>,
     },
     ProviderModels(ProviderModelCandidates),
+    BindingSettings(Box<BindingSettingsView>),
 }
 
 /// Credential-free metadata from one applied project-model snapshot.
@@ -734,6 +780,7 @@ impl SettingsReply {
                 MAX_FEATURE_SECTIONS,
             ),
             Self::ProviderModels(found) => found.validate(),
+            Self::BindingSettings(view) => view.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;
