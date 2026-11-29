@@ -48,8 +48,10 @@ fn world() -> World {
         leases.db_lease(),
     )
     .unwrap();
-    let scratch =
-        Arc::new(runtime::scratch::ThreadScratch::for_ownership_root(sockets.path()).unwrap());
+    let scratch = Arc::new(
+        runtime::scratch::ThreadScratch::for_ownership_root_in(sockets.path(), sockets.path())
+            .unwrap(),
+    );
     let archive = runtime::scratch::archive::ArchiveService::new(
         &scratch,
         runtime::scratch::archive::authority(
@@ -109,10 +111,11 @@ impl World {
         // the owner treats the parent as its own.
         let canonical = self.sockets.path().canonicalize().unwrap();
         let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-        let prepared = ScratchRoot::fixed(&digest[..8], &digest)
-            .unwrap()
-            .prepare(name)
-            .unwrap();
+        let prepared =
+            ScratchRoot::fixed_for_owner_in(self.sockets.path(), &digest[..8], &digest, &canonical)
+                .unwrap()
+                .prepare(name)
+                .unwrap();
         assert_eq!(prepared, dir);
         std::fs::write(dir.join("keep"), b"scratch").unwrap();
         dir
@@ -230,7 +233,7 @@ fn collection_never_touches_attachments() {
     install(&w.archive, Some(w.sidebar.clone()));
     let dir = w.scratch("t");
     let canonical = Path::new(w.sockets.path()).canonicalize().unwrap();
-    let root = AttachmentRoot::for_scope(&canonical);
+    let root = AttachmentRoot::for_scope_in(w.sockets.path(), &canonical);
     let files = root.files("t").unwrap();
     files
         .file(

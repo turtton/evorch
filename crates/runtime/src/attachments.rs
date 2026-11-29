@@ -78,7 +78,7 @@ impl AgentRuntime {
 pub struct AttachmentArchive {
     root: AttachmentRoot,
     threads: BTreeSet<String>,
-    _locks: Vec<std::fs::File>,
+    _locks: Vec<sandbox::attachments::ThreadLock>,
 }
 
 impl AttachmentArchive {

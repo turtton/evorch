@@ -262,9 +262,11 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        // The scratch parent lives under /var/tmp, outside the temporary directory.
+        // The startup phase builds its own scratch under /var/tmp, outside the temporary
+        // directory: both its parent and its attachments root must go with the world.
         if let Ok(scratch) = ThreadScratch::for_ownership_root(&self.root) {
             let _ = std::fs::remove_dir_all(scratch.parent());
+            let _ = std::fs::remove_dir_all(scratch.attachment_root().path());
         }
     }
 }

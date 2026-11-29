@@ -275,7 +275,7 @@ impl CommandHost {
     fn finalize_chat_attachments(
         &mut self,
         chat: &mut ChatInput,
-    ) -> Result<Option<std::fs::File>, WorkbenchError> {
+    ) -> Result<Option<sandbox::attachments::ThreadLock>, WorkbenchError> {
         use crate::attachments::ChatAttachment;
         if chat.attachments.is_empty() {
             return Ok(None);
@@ -368,7 +368,7 @@ impl CommandHost {
         &self,
         root: &sandbox::attachments::AttachmentRoot,
         thread: &str,
-    ) -> Result<std::fs::File, WorkbenchError> {
+    ) -> Result<sandbox::attachments::ThreadLock, WorkbenchError> {
         let lock = root
             .lock_thread(thread)
             .map_err(|_| reject_error(RejectKind::Unavailable, "attachment lock unavailable"))?;

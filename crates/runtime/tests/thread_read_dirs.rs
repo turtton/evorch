@@ -808,7 +808,9 @@ fn attachment_files_are_read_only_and_staging_and_other_threads_are_invisible_in
             use std::io::Write;
             let dirs = Dirs::new();
             BwrapSandbox::detect(BwrapConfig::new(dirs.repo.clone())).unwrap();
-            let root = AttachmentRoot::for_scope(dirs.scratch.parent());
+            // Where `ThreadScratch::at` keeps attachments; the assertion below checks the runtime agrees.
+            let root =
+                AttachmentRoot::at(dirs.scratch.parent().with_file_name("scratch.attachments"));
             let files = root.files("thread-a").unwrap();
             let seed = files.path().join("seed.txt");
             files

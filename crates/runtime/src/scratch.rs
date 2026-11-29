@@ -174,17 +174,23 @@ impl ThreadScratch {
     /// # Errors
     /// Propagates [`ScratchRoot::fixed`] failures.
     pub fn for_ownership_root(ownership_root: &Path) -> io::Result<Self> {
+        Self::for_ownership_root_in(Path::new("/var/tmp"), ownership_root)
+    }
+
+    /// [`Self::for_ownership_root`] with both parents under `base` instead of `/var/tmp`,
+    /// so a test can keep them inside its temporary directory.
+    ///
+    /// # Errors
+    /// Propagates [`ScratchRoot::fixed_for_owner_in`] failures.
+    pub fn for_ownership_root_in(base: &Path, ownership_root: &Path) -> io::Result<Self> {
         let canonical = ownership_root.canonicalize()?;
         let digest = hex_digest(canonical.as_os_str().as_bytes());
-        let mut scratch = Self::new(ScratchRoot::fixed_for_owner(
-            &digest[..8],
-            &digest,
-            &canonical,
-        )?);
         // Attachments use the complete ownership identity, not the scratch
         // parent's short hash (whose collision guard belongs only to scratch).
-        scratch.attachments = sandbox::attachments::AttachmentRoot::for_scope(&canonical);
-        Ok(scratch)
+        Ok(Self::new(
+            ScratchRoot::fixed_for_owner_in(base, &digest[..8], &digest, &canonical)?,
+            sandbox::attachments::AttachmentRoot::for_scope_in(base, &canonical),
+        ))
     }
 
     /// Isolated attachment root for a synthetic exclusive-writer fixture.
@@ -199,17 +205,31 @@ impl ThreadScratch {
     /// # Errors
     /// Propagates directory creation failures.
     pub fn ephemeral() -> io::Result<Self> {
-        Ok(Self::new(ScratchRoot::ephemeral()?))
+        let root = ScratchRoot::ephemeral()?;
+        // Hidden from the per-thread directory names, and removed with the parent.
+        let attachments =
+            sandbox::attachments::AttachmentRoot::at(root.parent().join(".attachments"));
+        Ok(Self::new(root, attachments))
     }
 
     /// Directories under a caller-chosen parent, such as a test's temporary directory.
+    /// Attachments sit next to it as `<parent>.attachments`, so they stay with the caller's
+    /// directory instead of `/var/tmp`.
     pub fn at(parent: PathBuf) -> Self {
-        Self::new(ScratchRoot::at(parent))
+        let attachments = match (parent.parent(), parent.file_name()) {
+            (Some(base), Some(name)) if !base.as_os_str().is_empty() => {
+                let mut name = name.to_os_string();
+                name.push(".attachments");
+                sandbox::attachments::AttachmentRoot::at(base.join(name))
+            }
+            _ => sandbox::attachments::AttachmentRoot::for_scope(&parent),
+        };
+        Self::new(ScratchRoot::at(parent), attachments)
     }
 
-    fn new(root: ScratchRoot) -> Self {
+    fn new(root: ScratchRoot, attachments: sandbox::attachments::AttachmentRoot) -> Self {
         Self {
-            attachments: sandbox::attachments::AttachmentRoot::for_scope(root.parent()),
+            attachments,
             root,
             state: Mutex::default(),
             archive_wake: Mutex::default(),
@@ -732,6 +752,20 @@ mod tests {
             scratch.attachment_root().path(),
             sandbox::attachments::AttachmentRoot::for_scope(scratch.parent()).path()
         );
+    }
+
+    // Given: a scratch under a caller-chosen parent / When: asking for its attachments /
+    // Then: they stay beside that parent, never under /var/tmp
+    #[test]
+    fn a_scratch_at_a_chosen_parent_keeps_its_attachments_beside_it() {
+        let base = tempfile::tempdir().unwrap();
+        let at = ThreadScratch::at(base.path().join("scratch"));
+        assert_eq!(
+            at.attachment_root().path(),
+            base.path().join("scratch.attachments")
+        );
+        at.attachment_root().files("thread").unwrap();
+        assert!(base.path().join("scratch.attachments").is_dir());
     }
 
     // Given: thread ids and unbound runs / When: deriving directories / Then: they depend

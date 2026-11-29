@@ -11,12 +11,14 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod cleanup;
 mod managed;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
+pub(crate) use managed::Lease;
 
 const TRASH_PREFIX: &str = ".trash-";
 /// Records which ownership root a fixed parent belongs to. Dot-prefixed, so
@@ -99,25 +101,36 @@ impl ScratchRoot {
     /// # Errors
     /// Rejects a `scope` that is not a short ASCII alphanumeric name.
     pub fn fixed(scope: &str, identity: &str) -> io::Result<Self> {
-        if scope.is_empty()
-            || scope.len() > 64
-            || !scope.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "scratch scope must be 1-64 ASCII alphanumeric characters",
-            ));
-        }
+        check_scope(scope)?;
         Ok(
             Self::at(PathBuf::from(format!("/var/tmp/evo-{}-{scope}", euid())))
                 .identified(identity),
         )
     }
 
-    /// A fixed root whose newly-created directory can be reclaimed after its owner disappears.
-    /// Existing directories are never marked retroactively.
+    /// A fixed root whose directory can be reclaimed after its owner disappears.
+    /// [`Self::prepare`] marks the directory, also when it already existed unmarked.
     pub fn fixed_for_owner(scope: &str, identity: &str, owner: &Path) -> io::Result<Self> {
-        let mut root = Self::fixed(scope, identity)?;
+        Self::fixed_for_owner_in(Path::new("/var/tmp"), scope, identity, owner)
+    }
+
+    /// [`Self::fixed_for_owner`] under a caller-chosen base instead of `/var/tmp`,
+    /// such as a test's temporary directory.
+    pub fn fixed_for_owner_in(
+        base: &Path,
+        scope: &str,
+        identity: &str,
+        owner: &Path,
+    ) -> io::Result<Self> {
+        check_scope(scope)?;
+        let digest = managed::owner_digest(owner.as_os_str().as_bytes());
+        if identity != digest || !digest.starts_with(scope) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a marked scratch root's scope and identity must derive from its owner",
+            ));
+        }
+        let mut root = Self::at(base.join(format!("evo-{}-{scope}", euid()))).identified(identity);
         root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
         Ok(root)
     }
@@ -198,15 +211,17 @@ impl ScratchRoot {
             .lease
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let created = private_dir(&self.parent)?;
+        private_dir(&self.parent)?;
         if lease.is_none() {
             *lease = Some(managed::Lease::acquire(&self.parent)?);
         }
         let held = lease.as_ref().expect("lease acquired");
         held.validate(&self.parent)?;
         self.check_identity(true)?;
-        if created && let Some(format) = &self.managed {
-            format.write(held.fd())?;
+        // Reaching here proves the parent is this owner's: this call created or
+        // initialized it, or its identity marker was already there and matched.
+        if let Some(format) = &self.managed {
+            format.ensure(held.fd())?;
         }
         private_dir(&dir)?;
         ensure_layout(&dir)?;
@@ -403,13 +418,24 @@ impl ScratchRoot {
 }
 
 impl ScratchRoot {
+    fn has_visible_entries(&self) -> io::Result<bool> {
+        for entry in fs::read_dir(&self.parent)? {
+            if !entry?.file_name().as_bytes().starts_with(b".") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the parent is this root's, failing when it is another identity's.
-    /// `create` claims a parent without a marker (atomically, so concurrent first users
-    /// agree); otherwise such a parent is not this root's yet and reads as absent. A
-    /// directory only appears under a parent after its marker, so an unmarked parent
-    /// holds nothing, and a colliding root can never delete what its owner is about to
-    /// create. The parent is private to this user, so only this user's processes write
-    /// the marker.
+    /// `create` claims a parent without an identity marker (atomically, so concurrent
+    /// first users agree); otherwise such a parent is not this root's yet and reads as
+    /// absent. A directory only appears under a parent after its marker, so an unmarked
+    /// parent holds nothing, and a colliding root can never delete what its owner is
+    /// about to create. The one exception is a collector-managed parent that already
+    /// holds visible entries: it predates the markers, so `create` refuses it instead of
+    /// claiming it, and every other call reads it as absent. The parent is private to this user, so only
+    /// this user's processes write the marker.
     fn check_identity(&self, create: bool) -> io::Result<bool> {
         let Some(identity) = &self.identity else {
             return Ok(true);
@@ -430,8 +456,30 @@ impl ScratchRoot {
         };
         match read_marker(&marker) {
             Ok(found) => return matches(&found),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
+                // A collector-managed parent holding contents without an identity marker
+                // is older than the markers: nothing proves whose they are, so it is
+                // neither claimed nor marked, and is refused rather than used.
+                if self.managed.is_some() && self.has_visible_entries()? {
+                    // A concurrent first user writes its marker before any entry, so
+                    // the entries may be its own: read the marker once more first.
+                    match read_marker(&marker) {
+                        Ok(found) => return matches(&found),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(with_path(error, &marker)),
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} holds entries but no ownership marker; remove it to start afresh",
+                            self.parent.display()
+                        ),
+                    ));
+                }
+            }
             Err(error) => return Err(with_path(error, &marker)),
         }
         let mut staged = tempfile::NamedTempFile::new_in(&self.parent)?;
@@ -480,6 +528,9 @@ pub(super) struct Scratch {
     path: PathBuf,
     identity: cleanup::Identity,
     _lease: managed::Lease,
+    /// Declared last so the directory outlives the lease and the exact-removal request.
+    #[cfg(test)]
+    _base: Option<tempfile::TempDir>,
 }
 
 impl Scratch {
@@ -501,7 +552,18 @@ impl Scratch {
             path,
             identity,
             _lease: lease,
+            #[cfg(test)]
+            _base: None,
         })
+    }
+
+    /// A scratch under a temporary directory that goes away with it, instead of `/var/tmp`.
+    #[cfg(test)]
+    pub(super) fn in_temporary_base() -> io::Result<Self> {
+        let base = tempfile::tempdir()?;
+        let mut scratch = Self::new_in(base.path())?;
+        scratch._base = Some(base);
+        Ok(scratch)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -513,6 +575,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         cleanup::service().request_exact(&self.path, self.identity);
     }
+}
+
+/// Let the orphan collector reclaim an attachments root once `owner` is gone. `directory`
+/// is an already validated private directory; an existing marker is left as it is.
+pub(crate) fn mark_attachments(directory: impl std::os::fd::AsFd, owner: &Path) -> io::Result<()> {
+    managed::Format::new(managed::Kind::Attachments, Some(owner)).ensure(directory)?;
+    Ok(())
 }
 
 /// Keep HOME and Cargo's lock directory on disk.
@@ -532,6 +601,19 @@ pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
             Err(e) => return Err(e.into()),
         }
         fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(())
+}
+
+fn check_scope(scope: &str) -> io::Result<()> {
+    if scope.is_empty()
+        || scope.len() > 64
+        || !scope.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "scratch scope must be 1-64 ASCII alphanumeric characters",
+        ));
     }
     Ok(())
 }
@@ -560,8 +642,31 @@ fn not_private() -> io::Error {
     )
 }
 
-fn euid() -> u32 {
+#[cfg(test)]
+thread_local! {
+    /// Lets a test see the directories it created as another user's.
+    static EUID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn euid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = EUID_OVERRIDE.with(std::cell::Cell::get) {
+        return uid;
+    }
     rustix::process::geteuid().as_raw()
+}
+
+/// Run `f` on this thread as if the effective uid were `uid`.
+#[cfg(test)]
+pub(crate) fn as_euid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EUID_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(EUID_OVERRIDE.with(|cell| cell.replace(Some(uid))));
+    f()
 }
 
 #[cfg(test)]

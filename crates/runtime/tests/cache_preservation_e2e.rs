@@ -4897,8 +4897,9 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
         1,
     )
     .unwrap();
-    let scratch =
-        Arc::new(runtime::scratch::ThreadScratch::for_ownership_root(&thread_root).unwrap());
+    let scratch = Arc::new(
+        runtime::scratch::ThreadScratch::for_ownership_root_in(&thread_root, &thread_root).unwrap(),
+    );
     let archive = runtime::scratch::archive::ArchiveService::new(
         &scratch,
         runtime::scratch::archive::authority(

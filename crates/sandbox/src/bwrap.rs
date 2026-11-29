@@ -361,7 +361,7 @@ mod tests {
     }
 
     pub(super) fn sandbox(config: BwrapConfig) -> BwrapSandbox {
-        let owned = Arc::new(crate::scratch::Scratch::new().unwrap());
+        let owned = Arc::new(crate::scratch::Scratch::in_temporary_base().unwrap());
         BwrapSandbox {
             program: PathBuf::from("bwrap"),
             config,
@@ -389,17 +389,21 @@ mod tests {
     // Given: 既定構成 / When: 引数を構築 / Then: 読取 bind・作業領域・一時 HOME・ネットワーク拒否が含まれる
     #[test]
     fn default_argv_contains_isolation() {
-        let argv = sandbox(BwrapConfig::new(PathBuf::from("/workspace"))).build_argv(&spec(None));
+        let sandbox = sandbox(BwrapConfig::new(PathBuf::from("/workspace")));
+        let scratch = sandbox.scratch.to_string_lossy().into_owned();
+        let argv = sandbox.build_argv(&spec(None));
         assert!(
             argv.windows(3)
                 .any(|args| args == ["--bind", "/workspace", "/workspace"])
         );
-        assert!(argv.windows(3).any(|args| args[0] == "--bind"
-            && args[1].starts_with("/var/tmp/evo-")
-            && args[2] == "/tmp"));
-        assert!(argv.windows(3).any(|args| args[0] == "--bind"
-            && args[1].starts_with("/var/tmp/evo-")
-            && args[2] == args[1]));
+        assert!(
+            argv.windows(3)
+                .any(|args| args[0] == "--bind" && args[1] == scratch && args[2] == "/tmp")
+        );
+        assert!(
+            argv.windows(3)
+                .any(|args| args[0] == "--bind" && args[1] == scratch && args[2] == args[1])
+        );
         assert!(!argv.iter().any(|arg| arg == "--tmpfs"));
         assert!(argv.contains(&"--unshare-net".to_owned()));
         for path in DEFAULT_RO_BINDS {

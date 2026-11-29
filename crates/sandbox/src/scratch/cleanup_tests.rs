@@ -297,6 +297,7 @@ fn missing_tree_completes_but_enumeration_and_io_errors_preserve_data() {
         enumeration_error: None,
         foreign_inode: None,
         throttle: None,
+        guard_step: None,
     };
     assert_eq!(
         remove_tree(&parent, c"missing", None, &mut pace).unwrap(),
