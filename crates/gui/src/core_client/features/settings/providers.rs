@@ -170,6 +170,7 @@ impl SettingsFeature {
                     .fetch
                     .as_ref()
                     .is_some_and(|fetch| matches!(fetch.phase, model_fetch::FetchPhase::Running)),
+                fetch_target: self.fetch.as_ref().map(|fetch| &fetch.target),
                 can_start_login: self.auth.can_start_login(),
                 signing_in: state
                     .view()
@@ -188,13 +189,18 @@ impl SettingsFeature {
             None
         };
         let state = self.classify_provider(snapshot, self.form.as_ref(), previous);
+        if self
+            .provider_decision(&state, Operation::InvalidateFetch, self.form.as_ref())
+            .allowed()
+        {
+            self.fetch = None;
+        }
         match self.provider_decision(&state, Operation::Reconcile, self.form.as_ref()) {
             Decision::Allow => {}
             Decision::DeferGone => {
                 if let Some(save) = &mut self.provider_saving {
                     save.observed_gone = true;
                 }
-                self.fetch = None;
                 return;
             }
             _ => return,
@@ -212,11 +218,8 @@ impl SettingsFeature {
                     self.open_provider(view, &list.revision);
                 }
             }
-            FormState::Saved { view, draft } => {
+            FormState::Saved { view, .. } => {
                 if let Some(list) = state.list {
-                    if draft.is_some() {
-                        self.fetch = None;
-                    }
                     self.open_provider(view, &list.revision);
                 }
             }
@@ -597,19 +600,20 @@ impl SettingsFeature {
         let name_locked = profile.is_some_and(|view| self.auth.login_of(&view.name));
         let busy = !decide(self, Operation::Edit).allowed();
         let can_fetch = decide(self, Operation::Fetch).allowed();
-        let fetch_target = saved.filter(|_| decide(self, Operation::FetchPanel).allowed());
-        let fetch_name = fetch_target.map(|view| view.name.as_str());
+        let show_fetch = decide(self, Operation::FetchPanel).allowed();
         ui.add_space(SP_2);
         ui.label(section("CONNECTION"));
         ui.add_enabled_ui(!busy, |ui| form.draw_connection(ui, name_locked));
         ui.add_space(SP_2);
         ui.horizontal(|ui| {
             ui.label(section(format!("MODELS ({})", form.models.len())));
-            if let Some(fetch) = self.fetch_header(ui, fetch_name, can_fetch) {
+            if let Some(fetch) = self.fetch_header(ui, can_fetch, show_fetch) {
                 action = Some(fetch);
             }
         });
-        self.fetch_panel(ui, fetch_name, Some(&mut form), &|_| false, busy);
+        if show_fetch {
+            self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
+        }
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
@@ -686,20 +690,21 @@ impl SettingsFeature {
         };
         ui.label(format!("Credential: {credential}"));
         ui.add_space(SP_2);
-        let fetch_name = allow(self, Operation::FetchPanel).then_some(view.name.as_str());
+        let show_fetch = allow(self, Operation::FetchPanel);
         ui.horizontal(|ui| {
             ui.label(section(format!("MODELS ({})", view.models.len())));
-            if let Some(fetch) = self.fetch_header(ui, fetch_name, allow(self, Operation::Fetch)) {
+            if let Some(fetch) = self.fetch_header(ui, allow(self, Operation::Fetch), show_fetch) {
                 action = Some(fetch);
             }
         });
-        self.fetch_panel(
-            ui,
-            fetch_name,
-            None,
-            &|id| view.models.iter().any(|model| model.id == id),
-            false,
-        );
+        if show_fetch {
+            self.fetch_panel(
+                ui,
+                None,
+                &|id| view.models.iter().any(|model| model.id == id),
+                false,
+            );
+        }
         for model in &view.models {
             ui.horizontal(|ui| {
                 let (icon, color) = if model.enabled {
@@ -864,7 +869,7 @@ impl SettingsFeature {
             ProviderAction::RefreshCredentials => self.auth.refresh(ctx),
             ProviderAction::FetchModels => {
                 if let Some(view) = state.view() {
-                    self.start_fetch(ctx, &list.revision, view.name.clone());
+                    self.start_fetch(ctx, &list.revision, view);
                 }
             }
             ProviderAction::Form(_) | ProviderAction::SaveAndSignIn => {
@@ -936,7 +941,7 @@ impl SettingsFeature {
             .as_ref()
             .is_some_and(|form| form.serial == save.serial);
         if worked {
-            self.fetch = None;
+            // The policy hides results until a snapshot can verify the saved connection.
             let name = Some(save.name);
             if let Some(form) = self.form.as_mut().filter(|_| current) {
                 form.saved = true;

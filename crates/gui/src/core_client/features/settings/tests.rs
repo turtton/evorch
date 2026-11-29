@@ -742,12 +742,21 @@ fn answer_read_with(
     saved: char,
     excluded: &str,
 ) {
+    let mut written = provider("local");
+    written.excluded_models = vec![excluded.into()];
+    answer_provider_read(screen, read, saved, written);
+}
+
+fn answer_provider_read(
+    screen: &mut Harness<'static, Screen>,
+    read: &crate::core_client::features::FeatureAction,
+    saved: char,
+    written: ProviderView,
+) {
     assert!(matches!(
         query_of(read),
         Query::Settings(SettingsQuery::GetSettingsSnapshot {})
     ));
-    let mut written = provider("local");
-    written.excluded_models = vec![excluded.into()];
     answer(
         screen,
         read.tag,
@@ -1957,7 +1966,8 @@ fn a_context_window_override_is_saved_as_tokens_and_a_bad_one_is_refused_in_the_
 // Given: models picked from a fetch result and a provider save that is running
 // When: the save is pending
 // Then: the candidates cannot be added (the form is opened again from the snapshot of the save,
-//       and what was added meanwhile would be lost), also after it ended and before that snapshot
+//       and what was added meanwhile would be lost). The result stays hidden until that snapshot,
+//       then the same connection gets the filtered result back without another fetch.
 #[test]
 fn candidates_are_not_added_while_the_provider_is_being_saved() {
     let mut screen = loaded('a');
@@ -1989,6 +1999,14 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
     screen.get_by_label("alpha").scroll_to_me();
     screen.run_steps(4);
     screen.get_by_label("alpha").click();
+    screen.run_steps(2);
+    screen.get_by_label("Add selected (1)").click();
+    screen.run_steps(4);
+    screen.get_by_label("Filter fetched models").focus();
+    screen.run_steps(2);
+    screen.get_by_label("Filter fetched models").type_text("a");
+    screen.run_steps(2);
+    screen.get_by_label("beta").click();
     screen.run_steps(2);
     edit_provider(&mut screen);
     screen.get_by_label("Add selected (1)").scroll_to_me();
@@ -2028,6 +2046,54 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
     screen.run_steps(4);
     assert!(
         screen.query_by_label("Add selected (1)").is_none(),
-        "the result no longer belongs to an editable saved provider while the write is settling"
+        "the result must stay hidden while the write is settling"
+    );
+
+    // The saved connection is unchanged, only its models and exclusions changed.
+    let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
+        models, ..
+    } = &save.provider
+    else {
+        panic!("expected the existing provider to be saved");
+    };
+    assert!(models.iter().any(|model| model.id == "alpha"));
+    let read = settings_asked(&mut screen);
+    let mut written = provider("local");
+    written.excluded_models.push("x".into());
+    written.models.push(ModelView {
+        id: "alpha".into(),
+        ..written.models[0].clone()
+    });
+    answer_provider_read(&mut screen, &read[0], 'b', written);
+    assert_eq!(
+        screen
+            .get_by_label("Filter fetched models")
+            .value()
+            .as_deref(),
+        Some("a")
+    );
+    assert!(
+        screen
+            .get_by_role_and_label(Role::CheckBox, "alpha")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !screen
+            .get_by_label("Add selected (1)")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.get_by_label("Add selected (1)").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .get_by_role_and_label(Role::CheckBox, "beta")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        settings_asked(&mut screen).is_empty(),
+        "the remaining candidate needs no refetch"
     );
 }

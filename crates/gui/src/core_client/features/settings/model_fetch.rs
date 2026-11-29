@@ -2,6 +2,7 @@
 //! state of the fetch behind it. A fetch asks the core, by provider name, for the models of the
 //! provider as it is saved; nothing is changed by it. The user picks ids and adds them to the
 //! form, and they are saved with the provider like any other edit.
+use super::provider_policy::FetchTarget;
 use super::*;
 use crate::theme::text::{medium, muted};
 use crate::theme::widgets::{accessible, spinner};
@@ -23,7 +24,7 @@ pub(super) enum FetchPhase {
 }
 
 pub(super) struct Fetch {
-    pub provider: String,
+    pub target: FetchTarget,
     pub operation: OperationId,
     pub phase: FetchPhase,
 }
@@ -33,11 +34,11 @@ impl SettingsFeature {
         &mut self,
         ctx: &mut FeatureContext<'_>,
         revision: &SettingsRevision,
-        provider: String,
+        provider: &ProviderView,
     ) {
         let operation_id = new_operation();
         self.fetch = Some(Fetch {
-            provider: provider.clone(),
+            target: FetchTarget::of(provider),
             operation: operation_id.clone(),
             phase: FetchPhase::Running,
         });
@@ -46,7 +47,7 @@ impl SettingsFeature {
             SettingsCommand::FetchProviderModels(FetchProviderModels {
                 operation_id,
                 expected_revision: revision.clone(),
-                provider,
+                provider: provider.name.clone(),
             }),
         );
     }
@@ -124,8 +125,8 @@ impl SettingsFeature {
     pub(super) fn fetch_header(
         &self,
         ui: &mut egui::Ui,
-        name: Option<&str>,
         can_fetch: bool,
+        show_result: bool,
     ) -> Option<ProviderAction> {
         let mut action = None;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -134,7 +135,7 @@ impl SettingsFeature {
                 egui::Button::new(icons::with_icon(icons::CLOUD_ARROW_DOWN, "Fetch models")),
             );
             accessible(&button, "Fetch models");
-            let button = if name.is_none() {
+            let button = if !can_fetch && !show_result {
                 button.on_disabled_hover_text(
                     "Models are fetched only for a provider with current saved settings.",
                 )
@@ -144,12 +145,11 @@ impl SettingsFeature {
             if button.clicked() {
                 action = Some(ProviderAction::FetchModels);
             }
-            if let Some(Fetch {
-                provider,
-                phase: FetchPhase::Found { found, .. },
-                ..
-            }) = &self.fetch
-                && Some(provider.as_str()) == name
+            if show_result
+                && let Some(Fetch {
+                    phase: FetchPhase::Found { found, .. },
+                    ..
+                }) = &self.fetch
             {
                 ui.label(muted(format!(
                     "Fetched \u{b7} {} available",
@@ -160,22 +160,17 @@ impl SettingsFeature {
         action
     }
 
-    /// The panel of what the fetch of `provider` found, over the models table. With a form the
+    /// The authorized fetch results, over the models table. With a form the
     /// checked ids can be added to it; without one (a kind the form cannot write back) it only
     /// lists them, and `has` says which the provider already has.
     pub(super) fn fetch_panel(
         &mut self,
         ui: &mut egui::Ui,
-        provider: Option<&str>,
         form: Option<&mut ProviderForm>,
         has: &dyn Fn(&str) -> bool,
         busy: bool,
     ) {
-        let Some(fetch) = self
-            .fetch
-            .as_mut()
-            .filter(|fetch| Some(fetch.provider.as_str()) == provider)
-        else {
+        let Some(fetch) = self.fetch.as_mut() else {
             return;
         };
         let mut close = false;

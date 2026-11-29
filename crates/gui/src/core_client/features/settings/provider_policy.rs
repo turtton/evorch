@@ -1,6 +1,6 @@
 //! Provider form classification, and the shared policy for UI, commands and reconciliation.
 use super::*;
-use workbench_protocol::namespaces::settings::ProviderInput;
+use workbench_protocol::namespaces::settings::{CredentialRef, ProviderInput, ProviderKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FormState<'a> {
@@ -114,6 +114,7 @@ pub(super) enum Operation<'a> {
     Reopen,
     Fetch,
     FetchPanel,
+    InvalidateFetch,
     KeepAsNew,
     Add,
     Duplicate,
@@ -128,11 +129,40 @@ pub(super) enum Operation<'a> {
     RefreshCredentials,
 }
 
+/// The saved connection used by a fetch. Model choices and quota display do not change
+/// that connection, so updating them need not lose the results or their filter.
+#[derive(Debug)]
+pub(super) struct FetchTarget {
+    name: String,
+    kind: ProviderKind,
+    base_url: String,
+    credential: CredentialRef,
+}
+
+impl FetchTarget {
+    pub(super) fn of(view: &ProviderView) -> Self {
+        Self {
+            name: view.name.clone(),
+            kind: view.kind,
+            base_url: view.base_url.clone(),
+            credential: view.credential.clone(),
+        }
+    }
+
+    fn matches(&self, view: &ProviderView) -> bool {
+        self.name == view.name
+            && self.kind == view.kind
+            && self.base_url == view.base_url
+            && self.credential == view.credential
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Activity {
+pub(super) struct Activity<'a> {
     pub busy: bool,
     pub saving_provider: bool,
     pub fetching: bool,
+    pub fetch_target: Option<&'a FetchTarget>,
     pub can_start_login: bool,
     pub signing_in: bool,
     pub auth_busy: bool,
@@ -168,7 +198,7 @@ impl<'a> ProviderState<'a> {
         &self,
         op: Operation<'_>,
         form: Option<&ProviderForm>,
-        activity: &Activity,
+        activity: &Activity<'_>,
     ) -> Decision {
         use FormState::*;
         let state = self.form;
@@ -190,14 +220,38 @@ impl<'a> ProviderState<'a> {
                 Decision::Deny
             };
         }
+        let fetchable = matches!(
+            state,
+            Saved {
+                draft: None | Some(Draft { current: true, .. }),
+                ..
+            }
+        );
+        let matching_fetch = activity
+            .fetch_target
+            .is_some_and(|target| self.view().is_some_and(|view| target.matches(view)));
         if matches!(op, Operation::FetchPanel) {
-            return if matches!(
-                state,
-                Saved {
-                    draft: None | Some(Draft { current: true, .. }),
-                    ..
-                }
-            ) {
+            return if fetchable && matching_fetch {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            };
+        }
+        if matches!(op, Operation::InvalidateFetch) {
+            // A failed read is not evidence of a change. While waiting for the write, no
+            // provider is attached, but a readable snapshot can still show that the fetched
+            // connection disappeared. After the wait only the attached target can retain it.
+            let changed = activity
+                .fetch_target
+                .zip(self.list)
+                .is_some_and(|(target, list)| {
+                    if matches!(state, Written) {
+                        !list.providers.iter().any(|view| target.matches(view))
+                    } else {
+                        !matching_fetch
+                    }
+                });
+            return if changed {
                 Decision::Allow
             } else {
                 Decision::Deny
@@ -269,9 +323,7 @@ impl<'a> ProviderState<'a> {
                         ..
                     }
             ),
-            Operation::Fetch => {
-                !activity.fetching && self.decide(Operation::FetchPanel, form, activity).allowed()
-            }
+            Operation::Fetch => fetchable && !activity.fetching,
             Operation::KeepAsNew => matches!(state, Orphan),
             Operation::Add => clean,
             Operation::Duplicate => {
@@ -309,7 +361,9 @@ impl<'a> ProviderState<'a> {
                 matches!(state, Saved { view, draft: None } if ProviderForm::from_view(view).is_none())
             }
             Operation::RefreshCredentials => !activity.auth_busy,
-            Operation::CloseWithoutConfirmation | Operation::FetchPanel => {
+            Operation::CloseWithoutConfirmation
+            | Operation::FetchPanel
+            | Operation::InvalidateFetch => {
                 unreachable!("handled above")
             }
         };

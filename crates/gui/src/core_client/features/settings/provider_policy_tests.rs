@@ -1,4 +1,6 @@
-use super::provider_policy::{Activity, Decision, FormState, Operation, classify, new_form};
+use super::provider_policy::{
+    Activity, Decision, FetchTarget, FormState, Operation, classify, new_form,
+};
 use super::tests::{provider, provider_templates, revision};
 use super::*;
 use crate::core_client::{
@@ -63,7 +65,9 @@ fn provider_form_operation_table() {
     orphan.deleted = true;
     let mut written = orphan.clone();
     written.saved = true;
+    let target = FetchTarget::of(&list.providers[0]);
     let activity = Activity {
+        fetch_target: Some(&target),
         can_start_login: true,
         ..Activity::default()
     };
@@ -232,7 +236,9 @@ fn a_pending_save_defers_disappearance_and_a_running_fetch_only_blocks_another_f
     );
 
     let saved = classify(Some(&list), Some(&form), None, false, None);
+    let target = FetchTarget::of(&list.providers[0]);
     let fetching = Activity {
+        fetch_target: Some(&target),
         fetching: true,
         ..Activity::default()
     };
@@ -255,6 +261,119 @@ fn a_pending_save_defers_disappearance_and_a_running_fetch_only_blocks_another_f
         !saved
             .decide(Operation::Select("missing"), Some(&form), &fetching)
             .allowed()
+    );
+}
+
+#[test]
+fn fetch_results_only_follow_the_connection_they_were_obtained_from() {
+    let original = listing();
+    let target = FetchTarget::of(&original.providers[0]);
+    let activity = Activity {
+        fetch_target: Some(&target),
+        ..Activity::default()
+    };
+    let mut updated = original.clone();
+    updated.revision = revision('b');
+    updated.providers[0].models.clear();
+    updated.providers[0].default_model = "changed-model".into();
+    updated.providers[0].show_quota = !updated.providers[0].show_quota;
+    let mut url = updated.clone();
+    url.providers[0].base_url.push_str("/different");
+    let mut credential = updated.clone();
+    credential.providers[0].credential = provider("key").credential;
+    let mut kind = updated.clone();
+    kind.providers[0].kind = ProviderKind::OpenaiCompatible;
+    let mut deleted = updated.clone();
+    deleted.providers.remove(0);
+    let mut problem = deleted.clone();
+    problem.problem = Some(SettingsProblem::Unreadable);
+    // The original name is still present in the rename row, but is no longer the selection.
+    for (row, snapshot, selected, waiting, show, invalidate) in [
+        (
+            "models and quota only",
+            &updated,
+            "existing",
+            false,
+            true,
+            false,
+        ),
+        (
+            "write not reflected",
+            &original,
+            "existing",
+            true,
+            false,
+            false,
+        ),
+        ("list unknown", &problem, "existing", false, false, false),
+        ("renamed", &updated, "other", false, false, true),
+        ("different URL", &url, "existing", false, false, true),
+        (
+            "different credential reference",
+            &credential,
+            "existing",
+            false,
+            false,
+            true,
+        ),
+        ("different kind", &kind, "existing", false, false, true),
+        ("deleted", &deleted, "existing", false, false, true),
+        (
+            "deletion observed during wait",
+            &deleted,
+            "existing",
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let state = classify(Some(snapshot), None, Some(selected), waiting, None);
+        assert_eq!(
+            state
+                .decide(Operation::FetchPanel, None, &activity)
+                .allowed(),
+            show,
+            "{row}: display result"
+        );
+        assert_eq!(
+            state
+                .decide(Operation::InvalidateFetch, None, &activity)
+                .allowed(),
+            invalidate,
+            "{row}: discard result"
+        );
+    }
+}
+
+#[test]
+fn a_fetch_from_a_read_only_provider_is_detached_on_deletion_without_rendering() {
+    let mut original = listing();
+    original.providers[0].kind = ProviderKind::Openai;
+    let mut feature = SettingsFeature {
+        snapshot: Some(original.clone()),
+        selected: Some("existing".into()),
+        ..SettingsFeature::default()
+    };
+    let mut frame = FeatureFrame::default();
+    dispatch(&mut feature, &mut frame, ProviderAction::FetchModels);
+    let before = feature
+        .fetch
+        .as_ref()
+        .expect("read-only provider can fetch")
+        .operation
+        .clone();
+    let mut deleted = original.clone();
+    deleted.providers.remove(0);
+    feature.snapshot_arrived(deleted, false);
+    feature.snapshot_arrived(original, false);
+    assert!(
+        feature.fetch.is_none(),
+        "no result can reappear for the recreated provider"
+    );
+    dispatch(&mut feature, &mut frame, ProviderAction::FetchModels);
+    assert_ne!(
+        feature.fetch.expect("a new fetch is allowed").operation,
+        before
     );
 }
 
