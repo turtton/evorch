@@ -68,6 +68,61 @@ async fn lead_call(
 }
 
 #[tokio::test]
+async fn lane_list_rejected_by_provider_does_not_collect_report() {
+    let mut h = harness(vec![text_response("lead idle")], 1_000_000);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("rejected-lane-list.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    seed_lane(&store, "B", 1, true);
+    h.runtime = h
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    let credits = serde_json::from_value(json!({
+        "spawned":[],"observed":[],"unobserved":20,
+        "uncollected_lane_open_count":100,"uncollected_lane_ids":["B"]
+    }))
+    .unwrap();
+    let lead = h
+        .runtime
+        .delegate_chat(
+            "uncollected-lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                spawn_credits: credits,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
+    // Once the list is returned the mock has no further scripts: any request
+    // carrying its report receives HTTP 500, including a transport retry.
+    h.mock
+        .enqueue(vec![call("rejected-B", "lane_list", json!({"limit":1}))]);
+    h.runtime.send_message(lead, "list reports".into()).unwrap();
+    through_phase(&mut h.receiver, lead, AgentRunPhase::Error).await;
+    assert_eq!(h.runtime.wait(lead).await.unwrap(), AgentRunPhase::Error);
+    let body = result(&h, "rejected-B");
+    assert_eq!(
+        body["items"][0]["latest_report"]["summary"],
+        "artifact from B"
+    );
+    let db = storage::Database::open(&config).unwrap();
+    let snapshot = db.run_context(&lead.to_string()).unwrap().unwrap();
+    let credits: Value = serde_json::from_str(&snapshot.config_json).unwrap();
+    assert_eq!(
+        credits["spawn_credits"]["uncollected_lane_ids"],
+        json!(["B"])
+    );
+    assert_eq!(credits["spawn_credits"]["uncollected_lane_open_count"], 100);
+}
+
+#[tokio::test]
 async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix() {
     let mut h = harness(vec![text_response("lead idle")], 1_000_000);
     let config = storage::StorageConfig {

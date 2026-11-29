@@ -1340,7 +1340,14 @@ impl LoopState {
                     if !malformed_arguments {
                         self.ledger_tool_completed(&name, &id, &result);
                     }
-                    result.redact_for_agent();
+                    // Child provenance must be known before bounding the final body
+                    // used by the cut-off and budget checks below.
+                    let children = match (&js_host, name == tools::tools::run_js::NAME) {
+                        (Some(host), true) => host.take_records(&id),
+                        _ => Vec::new(),
+                    };
+                    result.note_agent_redactions(children.iter().any(|child| child.redacted));
+                    let result = result.prepare_for_agent();
                     let error_class = self.record_tool_outcome(&name, &result, typed_error_class);
                     if result.idle_wait_ms > 0 {
                         self.budget
@@ -1382,11 +1389,6 @@ impl LoopState {
                     // repeat guard too. They come from the host's own record, which the
                     // result's detail (owned by the interface, replaceable by the output
                     // limiter) cannot change.
-                    let children = match (&js_host, name == tools::tools::run_js::NAME) {
-                        (Some(host), true) => host.take_records(&id),
-                        _ => Vec::new(),
-                    };
-                    result.note_agent_redactions(children.iter().any(|child| child.redacted));
                     let mut accounting = super::run_js_accounting::ChildAccounting::new();
                     for child in &children {
                         let accounted = accounting.observe(child);

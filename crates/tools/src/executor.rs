@@ -1165,18 +1165,27 @@ impl ToolExecutor {
                     self.emit_completed(ctx, tool_name, call_id, Err(&error));
                     return Err(error);
                 }
+                let live = self.completed_event(ctx, tool_name, call_id, Ok(&result), true);
+                let artifact_path = crate::output::artifact_path(&result).map(str::to_owned);
+                result = result.prepare_for_agent();
                 escape_completed(&mut result, ctx.parent_call_id.is_some());
-                self.emit_completed(ctx, tool_name, call_id, Ok(&result));
-                if result.use_agent_capture() {
-                    if self.isolate_output_artifact(&mut result).is_err() {
-                        result.content = "[Tool output omitted]".into();
-                        result.detail = None;
-                        result.runtime_only = None;
-                        result.note_agent_omission(true);
-                    }
-                    escape_completed(&mut result, ctx.parent_call_id.is_some());
+                result = result.prepare_for_agent();
+                if crate::output::artifact_path(&result) != artifact_path.as_deref()
+                    && self.isolate_output_artifact(&mut result).is_err()
+                {
+                    result.content = "[Tool output omitted]".into();
+                    result.detail = None;
+                    result.runtime_only = None;
+                    result.note_agent_omission(true);
+                    result.redact_for_agent();
                 }
-                result.redact_for_agent();
+                let persisted = self.completed_event(ctx, tool_name, call_id, Ok(&result), false);
+                if live.kind == persisted.kind {
+                    self.event_bus.emit(live);
+                } else {
+                    self.event_bus
+                        .emit_with_persistence_copy(live, persisted.kind);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -1194,15 +1203,37 @@ impl ToolExecutor {
         call_id: &str,
         result: Result<&ToolResult, &ToolError>,
     ) {
+        self.event_bus
+            .emit(self.completed_event(ctx, tool_name, call_id, result, true));
+    }
+
+    fn completed_event(
+        &self,
+        ctx: &ToolExecutionContext,
+        tool_name: &str,
+        call_id: &str,
+        result: Result<&ToolResult, &ToolError>,
+        live: bool,
+    ) -> Event {
         let completed = ToolEvent::ToolCompleted {
             tool_name: tool_name.to_string(),
             call_id: call_id.to_string(),
             is_error: result.map_or(true, |result| result.is_error),
             output: Some(match result {
+                Ok(result) if live => escape_control_markers(&result.content),
                 Ok(result) => result.content.clone(),
                 Err(error) => escape_control_markers(&error.to_string()),
             }),
-            detail: result.ok().and_then(|result| result.detail.clone()),
+            detail: result
+                .ok()
+                .and_then(|result| result.detail.clone())
+                .map(|detail| {
+                    if live {
+                        escape_control_markers_in_value(detail)
+                    } else {
+                        detail
+                    }
+                }),
             run_id: Some(ctx.run_id.clone()),
             parent_call_id: ctx.parent_call_id.clone(),
         };
@@ -1216,7 +1247,7 @@ impl ToolExecutor {
             ),
             "ToolCompleted には ctx の run_id が stamp 済みであること"
         );
-        self.event_bus.emit(Event::new(completed));
+        Event::new(completed)
     }
 
     fn deny<T>(

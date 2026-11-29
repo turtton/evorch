@@ -41,10 +41,10 @@ impl Observations {
         mut self,
         state: &mut LoopState,
         id: String,
-        mut result: tools::ToolResult,
+        result: tools::ToolResult,
     ) {
-        result.redact_for_agent();
-        let omitted = result.agent_body_omitted();
+        let result = result.prepare_for_agent();
+        let omitted = result.agent_body_bounded();
         let lanes = std::mem::take(&mut self.lane_reports);
         state.context.push_tool_result(id, result);
         if omitted {

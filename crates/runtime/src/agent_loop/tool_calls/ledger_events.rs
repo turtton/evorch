@@ -37,7 +37,7 @@ impl LoopState {
         result: &ToolResult,
     ) {
         if is_visible_op(name) {
-            self.shared.bus.emit(Event::new(ToolEvent::ToolCompleted {
+            let completion = |result: &ToolResult| ToolEvent::ToolCompleted {
                 tool_name: name.into(),
                 call_id: id.into(),
                 is_error: result.is_error,
@@ -45,7 +45,17 @@ impl LoopState {
                 detail: result.detail.clone(),
                 run_id: Some(self.caller_run_id().to_string()),
                 parent_call_id: None,
-            }));
+            };
+            let live = Event::new(completion(result));
+            let mut safe = result.clone();
+            safe.redact_for_agent();
+            if result.content == safe.content && result.detail == safe.detail {
+                self.shared.bus.emit(live);
+            } else {
+                self.shared
+                    .bus
+                    .emit_with_persistence_copy(live, completion(&safe).into());
+            }
         }
     }
 }

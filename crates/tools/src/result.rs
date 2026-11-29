@@ -40,6 +40,7 @@ pub struct ToolResult {
     /// In-process provenance, never serialized or read from tool payloads.
     agent_redacted: bool,
     agent_body_omitted: bool,
+    agent_body_bounded: bool,
     // Separate from the legacy live capture so owner-facing events stay unchanged.
     agent_capture: Option<Box<ToolResult>>,
     /// Some producers append compact JSON on the final line. Do not try to
@@ -88,6 +89,10 @@ impl ToolResult {
 
     pub fn agent_body_omitted(&self) -> bool {
         self.agent_body_omitted
+    }
+
+    pub fn agent_body_bounded(&self) -> bool {
+        self.agent_body_bounded || self.agent_body_omitted
     }
 
     pub fn note_agent_redactions(&mut self, changed: bool) {
@@ -152,16 +157,31 @@ impl ToolResult {
     pub(crate) fn redacted_structured_text(
         &self,
         redactor: &SecretRedactor,
+        escape_markers: bool,
     ) -> Option<(String, usize, bool)> {
-        let slice = self.content.split('\n').nth(self.structured_line?)?;
-        let mut value = serde_json::from_str(slice).ok()?;
-        let (replacements, omitted) = redact_agent_json(redactor, &mut value);
-        if replacements == 0 && !omitted {
-            return None;
-        }
+        let line = self.structured_line?;
+        let Some(slice) = self.content.split('\n').nth(line) else {
+            return Some((String::new(), 0, true));
+        };
+        let (serialized, replacements, omitted) = match serde_json::from_str(slice) {
+            Ok(mut value) => {
+                let (mut replacements, mut omitted) = redact_agent_json(redactor, &mut value);
+                let escaped = escape_markers && redaction::escape_structured_body(&mut value);
+                if escaped {
+                    let (more, not_serializable) = redact_agent_json(redactor, &mut value);
+                    replacements += more;
+                    omitted |= not_serializable;
+                }
+                if replacements == 0 && !omitted && !escaped {
+                    return None;
+                }
+                (value.to_string(), replacements, omitted)
+            }
+            Err(_) => ("null".into(), 0, true),
+        };
         let start = slice.as_ptr() as usize - self.content.as_ptr() as usize;
         let mut content = self.content.clone();
-        content.replace_range(start..start + slice.len(), &value.to_string());
+        content.replace_range(start..start + slice.len(), &serialized);
         Some((content, replacements, omitted))
     }
 
@@ -172,9 +192,11 @@ impl ToolResult {
     }
 
     fn redact_with(&mut self, redactor: &SecretRedactor) {
-        if let Some((content, _, omitted)) = self.redacted_structured_text(redactor) {
+        if let Some((content, replacements, omitted)) =
+            self.redacted_structured_text(redactor, true)
+        {
             self.content = content;
-            self.agent_redacted = true;
+            self.agent_redacted |= replacements > 0 || omitted;
             self.agent_body_omitted |= omitted;
         }
         let safe = redact_agent_text(redactor, &self.content);
@@ -204,6 +226,43 @@ impl ToolResult {
                 }
             }
         }
+    }
+
+    /// Fresh result only: bound the remapped body before a reader can account
+    /// for it or add it to history.
+    pub fn prepare_for_agent(mut self) -> Self {
+        let original_len = self.content.len();
+        self.use_agent_capture();
+        self.redact_for_agent();
+        if self.content.len() <= original_len && !self.has_agent_redactions() {
+            return self;
+        }
+        let oversized_body = crate::output::exceeds_result_limit(&self.content);
+        let oversized_detail = self
+            .detail
+            .as_ref()
+            .is_some_and(|value| value.to_string().len() > crate::output::PREVIEW_BYTES);
+        if oversized_body || oversized_detail {
+            self.agent_body_bounded |= oversized_body;
+            let original_detail = (!oversized_detail).then(|| self.detail.clone()).flatten();
+            self = crate::output::limit_result(self);
+            self.use_agent_capture();
+            if oversized_body
+                && let Some(serde_json::Value::Object(original)) = original_detail
+                && let Some(serde_json::Value::Object(bounded)) = self.detail.as_mut()
+            {
+                // Keep original positions and cursors alongside the artifact;
+                // they describe the source, not offsets into the new preview.
+                let mut merged = original;
+                merged.extend(bounded.clone());
+                let merged = serde_json::Value::Object(merged);
+                if merged.to_string().len() <= crate::output::PREVIEW_BYTES {
+                    self.detail = Some(merged);
+                }
+            }
+            self.redact_for_agent();
+        }
+        self
     }
 
     /// The whole text a `run_js` program gets of this result, if it is kept.
@@ -252,6 +311,7 @@ impl ToolResult {
             images: Vec::new(),
             agent_redacted: false,
             agent_body_omitted: false,
+            agent_body_bounded: false,
             agent_capture: None,
             structured_line: None,
         }

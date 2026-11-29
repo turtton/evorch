@@ -664,6 +664,7 @@ fn show_warning(
     let full = quoted_warning(sections, &complete, false);
     let artifact =
         crate::output::artifact_result(&full, &warning, full.len() as u64, true, redactions);
+    result.note_agent_redactions(artifact.has_agent_redactions());
     if placement == WarningPlacement::AppendToContent {
         result.content.push_str(&artifact.content);
     }

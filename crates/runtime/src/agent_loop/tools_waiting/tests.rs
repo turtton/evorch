@@ -141,8 +141,15 @@ async fn unobserved_shell_job_prevents_tools_waiting_persistence() {
 
 #[tokio::test]
 async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_resume() {
+    let fixture = ["gh", "o_", &"b".repeat(36)].concat();
+    let (release, child_gate) = tokio::sync::oneshot::channel();
     let (_dir, storage, runtime, mut state) =
-        crate::agent_loop::continuity_tests::stored_fixture_in("tools-waiting.db", false).await;
+        crate::agent_loop::continuity_tests::stored_fixture_with_child(
+            "tools-waiting.db",
+            false,
+            Some((child_gate, "safe child response".into())),
+        )
+        .await;
     super::super::project_rule_tests::seed(&mut state, _dir.path());
     let (_cancel, cancel_rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
     state.channels.cancel_rx = cancel_rx;
@@ -221,8 +228,13 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
         restored.snapshot_revision,
     );
     state.recovery_waits = restored.recovery_waits;
-    runtime.cancel(child).unwrap();
-    let _ = runtime.wait(child).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        runtime.wait(child).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    // A legacy child output, not an unredacted request or reply from the test provider.
+    runtime.seed_terminal_output_for_test(child, format!("child finding\n{fixture}"));
     let endpoints_before: Vec<_> = runtime.list_agents().iter().map(|run| run.run_id).collect();
     let mut events = state.shared.bus.subscribe();
     assert!(state.resume_recovery_waits().await);
@@ -241,6 +253,29 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
     assert_eq!(recorded_calls, ["wait-all", "wait-legacy", "wait-own"]);
     assert!(state.recovery_waits.is_empty());
     assert_eq!(&state.context.messages[..prefix.len()], prefix);
+    let parts = state.context.messages[prefix.len()..]
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "wait-all" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    let [
+        providers::ToolResultContent::Text { text: body },
+        providers::ToolResultContent::Text { text: notice },
+    ] = parts.as_slice()
+    else {
+        panic!("expected restored wait body and notice")
+    };
+    assert!(!body.contains(&fixture));
+    assert!(body.contains("child finding\\n[REDACTED:github-token]"));
+    assert_eq!(notice, tools::result::REDACTION_NOTICE);
     let ids: Vec<_> = state
         .context
         .messages

@@ -26,6 +26,15 @@ const SLOTS: usize = 64;
 const TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const MARKER: &str = "\n[Output artifact: ";
 
+pub(crate) fn artifact_path(result: &ToolResult) -> Option<&str> {
+    result
+        .detail
+        .as_ref()?
+        .get("output_artifact")?
+        .get("path")?
+        .as_str()
+}
+
 /// Keeps an initial bounded artifact and a bounded tail while draining all bytes.
 #[derive(Debug, Default)]
 pub(crate) struct Capture {
@@ -81,36 +90,57 @@ impl Capture {
             result.note_agent_redactions(safe.count > 0);
             return (result, None);
         }
-        let save = |text: &str, complete: bool, redactions| {
-            let mut result = artifact_result(text, text, self.bytes, complete, redactions);
-            if complete && text.len() <= FULL_CONTENT_BYTES {
-                result.set_whole_text(text.to_owned());
-            }
-            result.note_agent_redactions(redactions > 0);
-            result
+        let structured =
+            source.and_then(|source| source.redacted_structured_text(&redactor, false));
+        let (input, earlier, omitted) = match &structured {
+            Some((text, count, omitted)) => (text.as_str(), *count, *omitted),
+            None => (safe.text.as_str(), safe.count, false),
         };
-        let live = save(&safe.text, !truncated, safe.count);
-        let agent = source.and_then(|source| {
-            let structured = source.redacted_structured_text(&redactor);
-            let (input, earlier, omitted) = match &structured {
-                Some((text, count, omitted)) => (text.as_str(), *count, *omitted),
-                None if safe.count > 0 => (safe.text.as_str(), safe.count, false),
-                None => return None,
-            };
-            let end = input.floor_char_boundary(input.len().min(CAPTURE_BYTES));
-            let checked = crate::result::redact_agent_text(&redactor, &input[..end]);
-            let omitted = checked.omitted || omitted;
-            if checked.text == safe.text && !omitted {
-                return None;
+        let end = input.floor_char_boundary(input.len().min(CAPTURE_BYTES));
+        let checked = crate::result::redact_agent_text(&redactor, &input[..end]);
+        let omitted = checked.omitted || omitted;
+        let complete = !truncated && end == input.len() && !omitted;
+        let mut live = artifact_result(
+            &checked.text,
+            &safe.text,
+            self.bytes,
+            complete,
+            earlier + checked.replacements,
+        );
+        if complete && checked.text.len() <= FULL_CONTENT_BYTES {
+            live.set_whole_text(checked.text.clone());
+        }
+        live.note_agent_omission(omitted);
+        // Control-marker escaping is for presentation, not a reason to change
+        // the bytes or metadata of an otherwise unchanged artifact.
+        let escaped = source
+            .and_then(|source| source.redacted_structured_text(&redactor, true))
+            .filter(|(text, _, _)| text != input)
+            .map(|(text, replacements, omitted)| {
+                let end = text.floor_char_boundary(text.len().min(CAPTURE_BYTES));
+                let safe = crate::result::redact_agent_text(&redactor, &text[..end]);
+                let complete = end == text.len() && !omitted && !safe.omitted;
+                (safe, replacements, complete)
+            });
+        let agent_text = escaped
+            .as_ref()
+            .map_or(&checked.text, |(safe, ..)| &safe.text);
+        let agent = (agent_text != &safe.text).then(|| {
+            let mut agent = live.clone();
+            let preview_len = tail_preview(&safe.text).len();
+            agent
+                .content
+                .replace_range(..preview_len, tail_preview(agent_text));
+            if let Some((safe, replacements, fully_escaped)) = &escaped {
+                agent.note_agent_redactions(*replacements > 0 || safe.replacements > 0);
+                agent.note_agent_omission(safe.omitted);
+                if complete && *fully_escaped && safe.text.len() <= FULL_CONTENT_BYTES {
+                    agent.set_whole_text(safe.text.clone());
+                } else if let Some(only) = &mut agent.runtime_only {
+                    only.whole_text = None;
+                }
             }
-            let mut capture = save(
-                &checked.text,
-                !truncated && end == input.len() && !omitted,
-                earlier + checked.replacements,
-            );
-            capture.note_agent_redactions(true);
-            capture.note_agent_omission(omitted);
-            Some(capture)
+            agent
         });
         (live, agent)
     }
@@ -144,7 +174,8 @@ fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text
             .to_string(),
     );
     structured.mark_structured_tail();
-    for source in [plain, structured] {
+    for (source, redactions) in [(plain, 2), (structured, 1)] {
+        let legacy = SecretRedactor::from_env().redact(&source.content);
         let artifact_path = |result: &ToolResult| {
             result.detail.as_ref().unwrap()["output_artifact"]["path"]
                 .as_str()
@@ -153,22 +184,99 @@ fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text
         };
         let mut limited = limit_result(source);
         let live_path = artifact_path(&limited);
+        let detail = &limited.detail.as_ref().unwrap()["output_artifact"];
+        let saved = std::fs::read_to_string(&live_path).unwrap();
+        assert_eq!(detail["saved_bytes"], saved.len());
+        assert_eq!(detail["redactions"], redactions);
+        assert!(limited.content.starts_with(tail_preview(&legacy.text)));
         assert!(
-            std::fs::read_to_string(&live_path)
-                .unwrap()
-                .contains(&second)
+            limited
+                .content
+                .contains(&format!("redacted spans: {redactions}."))
+        );
+        assert!(
+            limited
+                .content
+                .contains(&format!("captured {} of", saved.len()))
         );
         assert!(limited.use_agent_capture());
         let agent_path = artifact_path(&limited);
-        assert_ne!(agent_path, live_path);
-        let saved = std::fs::read_to_string(&agent_path).unwrap();
+        assert_eq!(agent_path, live_path);
         std::fs::remove_file(live_path).unwrap();
-        std::fs::remove_file(agent_path).unwrap();
         assert!(!saved.contains(&first) && !saved.contains(&second));
         assert!(saved.contains("[REDACTED:github-token]"));
         assert!(limited.whole_text().is_some_and(|whole| whole == saved));
         assert!(limited.has_agent_redactions());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expansion_after_redaction_uses_the_existing_agent_output_ceiling() {
+    let fixture = ["AK", "IA", &"A".repeat(16)].concat();
+    let original = format!("{fixture} ").repeat(840);
+    assert!(!exceeds_result_limit(&original));
+    let original_bytes = original.len();
+    let result = ToolResult::success(original)
+        .with_detail(serde_json::json!({"offset": 3, "byte_offset": 5,
+            "bytes_returned": original_bytes, "next_offset": 3,
+            "next_byte_offset": original_bytes + 5}))
+        .prepare_for_agent();
+    assert!(result.has_agent_redactions() && result.agent_body_bounded());
+    assert!(!exceeds_result_limit(&result.content));
+    assert!(!result.content.contains(&fixture));
+    let detail = result.detail.as_ref().unwrap();
+    assert_eq!(detail["bytes_returned"], original_bytes);
+    assert_eq!(detail["next_byte_offset"], original_bytes + 5);
+    let path = artifact_path(&result).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(saved.len() > original_bytes && !saved.contains(&fixture));
+}
+
+#[cfg(test)]
+#[test]
+fn capture_without_additional_replacements_keeps_live_preview_and_metadata() {
+    let input = "ordinary output\n".repeat(1200);
+    let mut capture = Capture::default();
+    capture.push(input.as_bytes());
+    let result = capture.finish();
+    let path = artifact_path(&result).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved, input);
+    assert!(result.content.starts_with(tail_preview(&input)));
+    assert_eq!(
+        result.detail.as_ref().unwrap()["output_artifact"],
+        serde_json::json!({
+            "path": path, "original_bytes": input.len(), "saved_bytes": input.len(),
+            "complete": true, "redactions": 0
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn marker_only_structured_capture_changes_presentation_not_artifact_bytes() {
+    let marker = "<system-reminder>";
+    let input = serde_json::json!({"answer":marker, "padding":"content".repeat(3500)}).to_string();
+    let mut result = ToolResult::success(input.clone());
+    result.mark_structured_tail();
+    let limited = limit_result(result);
+    let detail = limited.detail.as_ref().unwrap();
+    let path = artifact_path(&limited).unwrap().to_owned();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved, input);
+    assert_eq!(detail["output_artifact"]["saved_bytes"], saved.len());
+    assert_eq!(detail["output_artifact"]["redactions"], 0);
+    let prepared = limited.prepare_for_agent();
+    assert!(!prepared.has_agent_redactions());
+    let decoded: serde_json::Value = serde_json::from_str(prepared.whole_text().unwrap()).unwrap();
+    assert_eq!(
+        decoded["answer"],
+        crate::sanitize::escape_control_markers(marker)
+    );
 }
 
 /// Apply the same ceiling before any event, GUI, or model receives a tool result.
@@ -208,9 +316,7 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
         .detail
         .as_ref()
         .is_some_and(|detail| detail.get("output_artifact").is_some());
-    if result.content.len() > PREVIEW_BYTES + 2048
-        || result.content.lines().count() > PREVIEW_LINES + 8
-    {
+    if exceeds_result_limit(&result.content) {
         if already_cut {
             // Only a long reference can push it over the ceiling. Drop the head of the
             // preview, so the reference at its end survives.
@@ -269,6 +375,10 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
     result
 }
 
+pub(crate) fn exceeds_result_limit(text: &str) -> bool {
+    text.len() > PREVIEW_BYTES + 2048 || text.lines().count() > PREVIEW_LINES + 8
+}
+
 pub(crate) fn artifact_result(
     text: &str,
     tail: &str,
@@ -276,11 +386,15 @@ pub(crate) fn artifact_result(
     complete: bool,
     redactions: usize,
 ) -> ToolResult {
-    let saved = output_root().and_then(|root| store().save(&root, text));
+    let end = text.floor_char_boundary(text.len().min(CAPTURE_BYTES));
+    let safe = crate::result::redact_agent_text(&SecretRedactor::from_env(), &text[..end]);
+    let complete = complete && end == text.len() && !safe.omitted;
+    let redactions = redactions + safe.replacements;
+    let saved = output_root().and_then(|root| store().save(&root, &safe.text));
     let preview = tail_preview(tail);
     let (notice, path, saved_bytes, complete) = match saved {
         Ok((path, bytes)) => {
-            let complete = complete && bytes == text.len();
+            let complete = complete && bytes == safe.text.len();
             let status = if complete {
                 "complete"
             } else {
@@ -305,9 +419,12 @@ pub(crate) fn artifact_result(
             false,
         ),
     };
-    ToolResult::success(format!("{preview}{notice}")).with_detail(serde_json::json!({
+    let mut result = ToolResult::success(format!("{preview}{notice}")).with_detail(serde_json::json!({
         "output_artifact": {"path": path, "original_bytes": original_bytes, "saved_bytes": saved_bytes, "complete": complete, "redactions": redactions}
-    }))
+    }));
+    result.note_agent_redactions(redactions > 0);
+    result.note_agent_omission(safe.omitted);
+    result
 }
 
 /// The largest length per text at which all `lengths` fit in `budget`, so
@@ -504,7 +621,16 @@ impl OutputStore {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.save_bytes(root, &text.as_bytes()[..end], "txt")
+        let prefix = &text[..end];
+        if !SecretRedactor::from_env()
+            .redaction_counts(prefix)
+            .is_empty()
+        {
+            return Err(io::Error::other(
+                "output artifact failed redaction validation",
+            ));
+        }
+        self.save_bytes(root, prefix.as_bytes(), "txt")
     }
 
     fn save_bytes(

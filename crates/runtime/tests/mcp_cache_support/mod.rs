@@ -77,6 +77,7 @@ pub fn hashed_name() -> String {
 }
 pub struct Peer {
     pub tools: Mutex<Vec<Value>>,
+    pub call_result: Mutex<Option<Value>>,
     pub calls: Mutex<Vec<String>>,
     pub connections: AtomicUsize,
     pub lists: AtomicUsize,
@@ -87,6 +88,7 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             tools: Mutex::new(definitions()),
+            call_result: Mutex::default(),
             calls: Mutex::new(vec![]),
             connections: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
@@ -149,7 +151,9 @@ impl McpTransport for Session {
                     }));
                     self.peer.notifications.fetch_add(1, Ordering::SeqCst);
                 }
-                json!({"resultType":"complete","content":[{"type":"text","text":format!("remote-ok-{name}: evidence\n").repeat(80)}]})
+                self.peer.call_result.lock().unwrap().clone().unwrap_or_else(|| {
+                    json!({"resultType":"complete","content":[{"type":"text","text":format!("remote-ok-{name}: evidence\n").repeat(80)}]})
+                })
             }
             other => panic!("unexpected MCP method {other}"),
         };
@@ -426,6 +430,7 @@ pub fn configuration(provider: &Provider) -> Config {
 pub struct Harness {
     pub runtime: AgentRuntime,
     pub receiver: EventReceiver,
+    pub bus: Arc<EventBus>,
 }
 pub fn harness(project: &Project, config: &Config) -> Harness {
     project.secrets.set("claude",&Secret::from(json!({"access_token":"fixture-mcp-token","refresh_token":"fixture-refresh","expires_at":4102444800u64}).to_string())).unwrap();
@@ -434,7 +439,7 @@ pub fn harness(project: &Project, config: &Config) -> Harness {
     let runtime = compose_runtime(RuntimeComposition {
         config,
         bus: bus.clone(),
-        executor: Arc::new(ToolExecutor::new(bus)),
+        executor: Arc::new(ToolExecutor::new(bus.clone())),
         credential_store: project.secrets.clone(),
         env: Arc::new(MapEnv::from_iter([("MCP_CACHE_KEY", "fixture-key")])),
         model_source: ModelSource::Configured,
@@ -450,7 +455,11 @@ pub fn harness(project: &Project, config: &Config) -> Harness {
     runtime
         .set_project_root(project.root().canonicalize().unwrap())
         .unwrap();
-    Harness { runtime, receiver }
+    Harness {
+        runtime,
+        receiver,
+        bus,
+    }
 }
 pub fn authority() -> RunConfig {
     RunConfig {

@@ -69,6 +69,35 @@ pub fn redact_agent_json(redactor: &SecretRedactor, value: &mut Value) -> (usize
     (replacements, true)
 }
 
+pub(super) fn escape_structured_body(value: &mut Value) -> bool {
+    use crate::sanitize::escape_control_markers;
+    match value {
+        Value::String(text) => {
+            let safe = escape_control_markers(text);
+            let changed = safe != *text;
+            *text = safe;
+            changed
+        }
+        Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            escape_structured_body(value) | changed
+        }),
+        Value::Object(fields) => {
+            let mut changed = false;
+            for (key, mut child) in std::mem::take(fields) {
+                let mut safe = escape_control_markers(&key);
+                changed |= safe != key;
+                changed |= escape_structured_body(&mut child);
+                while fields.contains_key(&safe) {
+                    safe.push('_');
+                }
+                fields.insert(safe, child);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

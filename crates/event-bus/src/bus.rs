@@ -10,7 +10,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::broadcast;
 
-use crate::event::{Event, FaultEvent};
+use crate::event::{Event, EventKind, FaultEvent};
+
+#[derive(Clone)]
+struct Publication {
+    live: Event,
+    persistence: Option<std::sync::Arc<EventKind>>,
+}
+
+impl Publication {
+    fn into_event(self, for_storage: bool) -> Event {
+        let mut event = self.live;
+        if for_storage && let Some(kind) = self.persistence {
+            event.kind = std::sync::Arc::unwrap_or_clone(kind);
+        }
+        event
+    }
+}
 
 /// A memory-only pre-publication permit. None explicitly fences a deleted target.
 pub type PublishAdmission = std::sync::Arc<dyn Fn(&Event) -> Option<Box<dyn Send>> + Send + Sync>;
@@ -20,7 +36,7 @@ pub type PublishAdmission = std::sync::Arc<dyn Fn(&Event) -> Option<Box<dyn Send
 /// `Arc<EventBus>` として共有することを想定しており、`Clone` 実装は意図的に
 /// 提供しない。
 pub struct EventBus {
-    tx: broadcast::Sender<Event>,
+    tx: broadcast::Sender<Publication>,
     next_subscriber_id: AtomicU64,
     persistence: std::sync::Arc<crate::PersistenceNotifications>,
     publish_admission: std::sync::OnceLock<PublishAdmission>,
@@ -90,6 +106,17 @@ impl EventBus {
     }
 
     pub fn emit(&self, event: Event) -> usize {
+        self.publish(event, None)
+    }
+
+    /// Attach a safe copy for durable recorders without changing the live event
+    /// or consuming a second slot in the bounded channel.
+    pub fn emit_with_persistence_copy(&self, event: Event, persisted: EventKind) -> usize {
+        debug_assert_eq!(event.kind.subkind_name(), persisted.subkind_name());
+        self.publish(event, Some(std::sync::Arc::new(persisted)))
+    }
+
+    fn publish(&self, event: Event, persistence: Option<std::sync::Arc<EventKind>>) -> usize {
         let _admission = if let Some(hook) = self.publish_admission.get() {
             let Some(permit) = hook(&event) else {
                 tracing::debug!(target: "thread_retention", "event fenced: deleted target");
@@ -101,7 +128,12 @@ impl EventBus {
         };
         self.persistence
             .notify(&event, crate::PersistenceStage::Published);
-        self.tx.send(event).unwrap_or(0)
+        self.tx
+            .send(Publication {
+                live: event,
+                persistence,
+            })
+            .unwrap_or(0)
     }
 
     /// Internal ACK seam; does not keep the bus or subscriber alive.
@@ -114,12 +146,23 @@ impl EventBus {
     /// 受信者は登録時点でチャネルに存在するイベントの末尾から受信を開始する
     /// （登録済みの過去イベントは受信しない）。
     pub fn subscribe(&self) -> EventReceiver {
+        self.subscribe_impl(false)
+    }
+
+    /// Select the persistence copy when one was provided, including when
+    /// draining the receiver at shutdown.
+    pub fn subscribe_for_storage(&self) -> EventReceiver {
+        self.subscribe_impl(true)
+    }
+
+    fn subscribe_impl(&self, for_storage: bool) -> EventReceiver {
         let subscriber_id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
         EventReceiver {
             rx: self.tx.subscribe(),
             tx: self.tx.clone(),
             subscriber_id,
             lag_gate: LagGate::default(),
+            for_storage,
         }
     }
 
@@ -145,12 +188,13 @@ pub enum RecvError {
 /// 内部に `Sender` のクローンを保持するため、[`EventBus`] が drop されても
 /// この受信者が生きている限りチャネルは閉じない。
 pub struct EventReceiver {
-    rx: broadcast::Receiver<Event>,
+    rx: broadcast::Receiver<Publication>,
     /// fault 再 emit 用の送信者クローン。
-    tx: broadcast::Sender<Event>,
+    tx: broadcast::Sender<Publication>,
     subscriber_id: u64,
     /// lag エピソードごとの warn と fault の発行を制御するゲート。
     lag_gate: LagGate,
+    for_storage: bool,
 }
 
 #[derive(Default)]
@@ -199,7 +243,7 @@ impl EventReceiver {
                 Ok(event) => {
                     remaining -= 1;
                     self.lag_gate.note_ok();
-                    events.push(event);
+                    events.push(event.into_event(self.for_storage));
                 }
                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                     lagged = lagged.saturating_add(skipped);
@@ -245,7 +289,7 @@ impl EventReceiver {
         match self.rx.recv().await {
             Ok(event) => {
                 self.lag_gate.note_ok();
-                Ok(event)
+                Ok(event.into_event(self.for_storage))
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 let (warn, fault) = self.lag_gate.note_lag();
@@ -265,10 +309,13 @@ impl EventReceiver {
                 if fault {
                     // 受信者がゼロの場合 fault は届かないが、それは観測者が
                     // 存在しないことと同義であるため送信結果は無視してよい。
-                    let _ = self.tx.send(Event::new(FaultEvent::SubscriberLagged {
-                        subscriber_id: self.subscriber_id,
-                        skipped,
-                    }));
+                    let _ = self.tx.send(Publication {
+                        live: Event::new(FaultEvent::SubscriberLagged {
+                            subscriber_id: self.subscriber_id,
+                            skipped,
+                        }),
+                        persistence: None,
+                    });
                 }
                 Err(RecvError::Lagged(skipped))
             }
@@ -281,7 +328,7 @@ impl EventReceiver {
 mod tests {
     use tokio::sync::broadcast;
 
-    use super::{EventBus, EventReceiver, LagGate, RecvError};
+    use super::{EventBus, EventReceiver, LagGate, Publication, RecvError};
     use crate::event::{Event, EventKind, FaultEvent, LifecycleEvent};
 
     #[test]
@@ -345,15 +392,17 @@ mod tests {
             tx: bus.tx.clone(),
             subscriber_id: 0,
             lag_gate: LagGate::default(),
+            for_storage: false,
         };
         let mut observer = bus.subscribe();
-        let started = |id: &str| {
-            Event::new(LifecycleEvent::Started {
+        let started = |id: &str| Publication {
+            live: Event::new(LifecycleEvent::Started {
                 session_id: id.into(),
-            })
+            }),
+            persistence: None,
         };
         for index in 0..4 {
-            event_tx.send(started(&index.to_string())).unwrap();
+            assert!(event_tx.send(started(&index.to_string())).is_ok());
         }
         assert_eq!(receiver.recv().await, Err(RecvError::Lagged(2)));
         assert!(matches!(
@@ -364,17 +413,47 @@ mod tests {
         // When: it receives an event and then lags again.
         assert!(receiver.recv().await.is_ok());
         for index in 4..8 {
-            event_tx.send(started(&index.to_string())).unwrap();
+            assert!(event_tx.send(started(&index.to_string())).is_ok());
         }
         assert!(matches!(receiver.recv().await, Err(RecvError::Lagged(_))));
 
         // Then: the new lag episode emits its own fault.
         assert!(matches!(
-            observer.rx.try_recv(),
+            observer
+                .rx
+                .try_recv()
+                .map(|publication| publication.into_event(false)),
             Ok(Event {
                 kind: EventKind::Fault(FaultEvent::SubscriberLagged { .. }),
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn persistence_copy_preserves_one_event_and_its_live_metadata() {
+        let bus = EventBus::new(2);
+        let mut live = bus.subscribe();
+        let mut storage = bus.subscribe_for_storage();
+        let event = Event::new(LifecycleEvent::Started {
+            session_id: "live".into(),
+        });
+        let kind = EventKind::Lifecycle(LifecycleEvent::Started {
+            session_id: "stored".into(),
+        });
+        let expected = Event {
+            meta: event.meta.clone(),
+            kind: kind.clone(),
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                bus.emit_with_persistence_copy(event.clone(), kind.clone()),
+                2
+            );
+        }
+        assert_eq!(live.recv().await.unwrap(), event);
+        assert_eq!(storage.recv().await.unwrap(), expected);
+        assert_eq!(live.drain_pending_snapshot(), vec![event]);
+        assert_eq!(storage.drain_pending_snapshot(), vec![expected]);
     }
 }

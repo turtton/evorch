@@ -262,6 +262,7 @@ async fn run_js_notifies_even_when_the_program_discards_the_child_value() {
 printf '%s\n' '{call}'
 IFS= read -r child
 case "$child" in
+  *'{fixture}'*) printf '%s\n' '{{"type":"done","value":"child contained raw data"}}';;
   *'[REDACTED:github-token]'*) printf '%s\n' '{{"type":"done","value":"discarded"}}';;
   *) printf '%s\n' '{{"type":"done","value":"child was not protected"}}';;
 esac"#

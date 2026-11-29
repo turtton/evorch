@@ -341,8 +341,8 @@ impl AgentContext {
     /// (Anthropic Messages API 互換の慣習)。
     /// サイズ制限・artifact 退避は返却時に適用済み。追加後の本文は書き換えず、
     /// モデル要求間の共通 prefix を保つ。履歴の縮小は圧縮チェックポイントで行う。
-    pub fn push_tool_result(&mut self, tool_call_id: impl Into<String>, mut result: ToolResult) {
-        result.redact_for_agent();
+    pub fn push_tool_result(&mut self, tool_call_id: impl Into<String>, result: ToolResult) {
+        let result = result.prepare_for_agent();
         let notice = result
             .has_agent_redactions()
             .then(|| ToolResultContent::Text {

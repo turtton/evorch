@@ -24,6 +24,19 @@ pub(super) async fn stored_fixture_in(
     crate::AgentRuntime,
     LoopState,
 ) {
+    stored_fixture_with_child(db_name, thread_index, None).await
+}
+
+pub(super) async fn stored_fixture_with_child(
+    db_name: &str,
+    thread_index: bool,
+    child_output: Option<(tokio::sync::oneshot::Receiver<()>, String)>,
+) -> (
+    tempfile::TempDir,
+    storage::Storage,
+    crate::AgentRuntime,
+    LoopState,
+) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = storage::StorageConfig {
         db_path: dir.path().join(db_name),
@@ -32,7 +45,8 @@ pub(super) async fn stored_fixture_in(
     config.thread_index.enabled = thread_index;
     let storage = storage::Storage::open(config.clone()).unwrap();
     let (_, cancel_rx) = watch::channel(RunInterrupt::None);
-    let (runtime, mut state) = super::delegate_cleanup_tests::started_fixture(cancel_rx).await;
+    let (runtime, mut state) =
+        super::delegate_cleanup_tests::started_fixture_with_child(cancel_rx, child_output).await;
     let runtime = runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
     state.shared.compaction.summarizer = crate::compaction::policy::SummarizerKindSel::Structural;
     state.shared.compaction.keep_recent_tokens = 1;
