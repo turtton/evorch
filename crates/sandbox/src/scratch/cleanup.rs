@@ -344,6 +344,7 @@ fn remove_tree_managed(
     if pace.stopped() {
         return Ok(Outcome::Stopped);
     }
+    let root_name = name;
     let root = match openat(parent, name, FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Outcome::Complete),
@@ -382,12 +383,17 @@ fn remove_tree_managed(
                 if name == c"." || name == c".." {
                     continue;
                 }
-                if managed.is_some()
+                if let Some(managed) = managed
                     && top_level
-                    && (name.to_bytes() == super::managed::MARKER.as_bytes()
-                        || name.to_bytes() == IDENTITY_MARKER.as_bytes())
                 {
-                    continue;
+                    if name.to_bytes() == super::managed::MARKER.as_bytes()
+                        || name.to_bytes() == IDENTITY_MARKER.as_bytes()
+                    {
+                        continue;
+                    }
+                    // Re-prove the owner is gone before each top-level entry, so one that
+                    // came back during a long walk stops it with the rest still in place.
+                    managed.validate(parent, root_name)?;
                 }
                 let fd = entries.fd()?;
                 match openat(fd, name, FLAGS, Mode::empty()) {

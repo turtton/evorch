@@ -7,12 +7,16 @@ use std::{
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use rustix::fs::{AtFlags, Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 
-use crate::{ScratchRoot, ThreadReadDirectory};
+use crate::{
+    ScratchRoot, ThreadReadDirectory,
+    scratch::{Lease, euid},
+};
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -42,20 +46,19 @@ fn component(name: &str) -> io::Result<()> {
 pub struct PrivateDirectory {
     file: File,
     path: PathBuf,
+    /// Keeps the root's shared lock for as long as this handle or any child of it lives.
+    lease: Option<Arc<Lease>>,
 }
 
 impl PrivateDirectory {
-    fn from_file(file: File, path: PathBuf) -> io::Result<Self> {
+    fn from_file(file: File, path: PathBuf, lease: Option<Arc<Lease>>) -> io::Result<Self> {
         let meta = file.metadata()?;
-        if !meta.is_dir()
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o7777 != 0o700
-        {
+        if !meta.is_dir() || meta.uid() != euid() || meta.mode() & 0o7777 != 0o700 {
             return Err(invalid(
                 "attachment directory must be owned by this uid with mode 0700",
             ));
         }
-        let directory = Self { file, path };
+        let directory = Self { file, path, lease };
         directory.validate_current()?;
         Ok(directory)
     }
@@ -67,7 +70,7 @@ impl PrivateDirectory {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
-        Self::from_file(file, path.to_owned())
+        Self::from_file(file, path.to_owned(), None)
     }
 
     pub fn path(&self) -> &Path {
@@ -78,7 +81,7 @@ impl PrivateDirectory {
         let current = self.path.symlink_metadata()?;
         let held = self.file.metadata()?;
         if !current.is_dir()
-            || current.uid() != rustix::process::geteuid().as_raw()
+            || current.uid() != euid()
             || current.mode() & 0o7777 != 0o700
             || (current.dev(), current.ino()) != (held.dev(), held.ino())
         {
@@ -100,7 +103,7 @@ impl PrivateDirectory {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
-        let child = Self::from_file(file, self.path.join(name))?;
+        let child = Self::from_file(file, self.path.join(name), self.lease.clone())?;
         self.validate_current()?;
         Ok(child)
     }
@@ -115,7 +118,7 @@ impl PrivateDirectory {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
-        let child = Self::from_file(file, self.path.join(name))?;
+        let child = Self::from_file(file, self.path.join(name), self.lease.clone())?;
         self.validate_current()?;
         Ok(child)
     }
@@ -131,7 +134,7 @@ impl PrivateDirectory {
         )?);
         let meta = file.metadata()?;
         if !meta.is_file()
-            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.uid() != euid()
             || meta.mode() & 0o7777 != 0o600
             || meta.nlink() != 1
         {
@@ -205,6 +208,31 @@ impl PrivateDirectory {
     }
 }
 
+/// An exclusive lock file. Besides the lock it holds the root's shared lock, so an
+/// orphan collection cannot delete the root while the lock is held.
+#[derive(Debug)]
+pub struct ThreadLock {
+    file: File,
+    _lease: Option<Arc<Lease>>,
+}
+
+impl ThreadLock {
+    fn new(file: File, locks: &PrivateDirectory) -> Self {
+        Self {
+            file,
+            _lease: locks.lease.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for ThreadLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
 /// The scope is the canonical ownership root, never scratch contents or its
 /// shortened directory name. Host and runtime share the full identity.
 #[derive(Debug, Clone)]
@@ -213,6 +241,9 @@ pub struct AttachmentRoot {
     /// Set for a root named after its scope: the orphan collector may reclaim it
     /// once this path no longer exists.
     owner: Option<PathBuf>,
+    /// The collector only takes a root it can lock exclusively. Clones share one shared
+    /// lock, taken at the first `prepare`, so the root stays while any user exists.
+    lease: Arc<Mutex<Option<Arc<Lease>>>>,
 }
 
 impl AttachmentRoot {
@@ -225,16 +256,21 @@ impl AttachmentRoot {
         Self {
             path: base.join(format!(
                 "evo-attachments-{}-{}",
-                rustix::process::geteuid().as_raw(),
+                euid(),
                 digest(scope.as_os_str().as_encoded_bytes())
             )),
             owner: Some(scope.to_owned()),
+            lease: Arc::default(),
         }
     }
 
     /// A caller-owned private parent, useful for isolated tests.
     pub fn at(path: PathBuf) -> Self {
-        Self { path, owner: None }
+        Self {
+            path,
+            owner: None,
+            lease: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -263,11 +299,34 @@ impl AttachmentRoot {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
-        let directory = PrivateDirectory::open(&self.path)?;
+        let mut directory = PrivateDirectory::open(&self.path)?;
         if let Some(owner) = &self.owner {
+            let lease = self.lease(&directory)?;
             crate::scratch::mark_attachments(&directory.file, owner)?;
+            directory.lease = Some(lease);
         }
         Ok(directory)
+    }
+
+    /// The shared lock on this root, taken once and then revalidated against the path.
+    fn lease(&self, opened: &PrivateDirectory) -> io::Result<Arc<Lease>> {
+        let mut held = self
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(Arc::new(Lease::acquire(&self.path)?));
+        }
+        let lease = held.as_ref().expect("lease acquired");
+        lease.validate(&self.path)?;
+        let (locked, opened) = (
+            rustix::fs::fstat(lease.fd())?,
+            rustix::fs::fstat(&opened.file)?,
+        );
+        if (locked.st_dev, locked.st_ino) != (opened.st_dev, opened.st_ino) {
+            return Err(invalid("attachment directory changed identity"));
+        }
+        Ok(Arc::clone(lease))
     }
 
     pub fn thread(&self, thread: &str) -> io::Result<PrivateDirectory> {
@@ -280,26 +339,22 @@ impl AttachmentRoot {
 
     /// Locks live outside the removable thread tree, preventing lock replacement
     /// between an archive and a concurrent sender or unarchive.
-    pub fn lock_thread(&self, thread: &str) -> io::Result<File> {
+    pub fn lock_thread(&self, thread: &str) -> io::Result<ThreadLock> {
         self.lock(&Self::thread_name(thread))
     }
 
-    pub fn try_lock_thread(&self, thread: &str) -> io::Result<File> {
-        let file = self
-            .prepare()?
-            .directory("locks")?
-            .file(&Self::thread_name(thread), OFlags::RDWR | OFlags::CREATE)?;
+    pub fn try_lock_thread(&self, thread: &str) -> io::Result<ThreadLock> {
+        let locks = self.prepare()?.directory("locks")?;
+        let file = locks.file(&Self::thread_name(thread), OFlags::RDWR | OFlags::CREATE)?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(file)
+        Ok(ThreadLock::new(file, &locks))
     }
 
-    pub fn lock(&self, name: &str) -> io::Result<File> {
-        let file = self
-            .prepare()?
-            .directory("locks")?
-            .file(name, OFlags::RDWR | OFlags::CREATE)?;
+    pub fn lock(&self, name: &str) -> io::Result<ThreadLock> {
+        let locks = self.prepare()?.directory("locks")?;
+        let file = locks.file(name, OFlags::RDWR | OFlags::CREATE)?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
-        Ok(file)
+        Ok(ThreadLock::new(file, &locks))
     }
 
     /// Synchronous bounded deletion; a partial removal is an error, never success.

@@ -686,11 +686,10 @@ mod tests {
         );
     }
 
-    // Given: scratches that are not tied to an ownership root / When: asking for their
-    // attachments / Then: those stay beside the caller's parent or inside the ephemeral one,
-    // never under /var/tmp
+    // Given: a scratch under a caller-chosen parent / When: asking for its attachments /
+    // Then: they stay beside that parent, never under /var/tmp
     #[test]
-    fn unowned_scratches_keep_their_attachments_out_of_var_tmp() {
+    fn a_scratch_at_a_chosen_parent_keeps_its_attachments_beside_it() {
         let base = tempfile::tempdir().unwrap();
         let at = ThreadScratch::at(base.path().join("scratch"));
         assert_eq!(
@@ -699,14 +698,6 @@ mod tests {
         );
         at.attachment_root().files("thread").unwrap();
         assert!(base.path().join("scratch.attachments").is_dir());
-
-        let ephemeral = ThreadScratch::ephemeral().unwrap();
-        assert_eq!(
-            ephemeral.attachment_root().path(),
-            ephemeral.parent().join(".attachments")
-        );
-        ephemeral.attachment_root().files("thread").unwrap();
-        assert!(ephemeral.parent().join(".attachments").is_dir());
     }
 
     // Given: thread ids and unbound runs / When: deriving directories / Then: they depend

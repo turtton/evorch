@@ -11,12 +11,14 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod cleanup;
 mod managed;
 pub use cleanup::{request_orphan_scratch_cleanup, resume_scratch_cleanup, stop_scratch_cleanup};
+pub(crate) use managed::Lease;
 
 const TRASH_PREFIX: &str = ".trash-";
 /// Records which ownership root a fixed parent belongs to. Dot-prefixed, so
@@ -121,6 +123,13 @@ impl ScratchRoot {
         owner: &Path,
     ) -> io::Result<Self> {
         check_scope(scope)?;
+        let digest = managed::owner_digest(owner.as_os_str().as_bytes());
+        if identity != digest || !digest.starts_with(scope) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a marked scratch root's scope and identity must derive from its owner",
+            ));
+        }
         let mut root = Self::at(base.join(format!("evo-{}-{scope}", euid()))).identified(identity);
         root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
         Ok(root)
@@ -202,16 +211,19 @@ impl ScratchRoot {
             .lease
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        private_dir(&self.parent)?;
+        let created = private_dir(&self.parent)?;
         if lease.is_none() {
             *lease = Some(managed::Lease::acquire(&self.parent)?);
         }
         let held = lease.as_ref().expect("lease acquired");
         held.validate(&self.parent)?;
-        self.check_identity(true)?;
-        // The identity check above proved the parent is this owner's, so an existing
-        // unmarked one can be adopted by the collector from now on.
-        if let Some(format) = &self.managed {
+        let proof = self.check_identity(true)?;
+        // Mark a parent this call created, or one whose identity marker was already there
+        // and matched. A parent this call only claimed (it had no identity marker, so
+        // nothing says whose contents it holds) stays unmarked and is never collected.
+        if let Some(format) = &self.managed
+            && (created || proof == Proof::Existing)
+        {
             format.ensure(held.fd())?;
         }
         private_dir(&dir)?;
@@ -400,6 +412,7 @@ impl ScratchRoot {
                     .expect("lease acquired")
                     .validate(&self.parent)?;
                 self.check_identity(false)
+                    .map(|proof| proof != Proof::Absent)
             }
             Ok(_) => Err(not_private()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -416,14 +429,14 @@ impl ScratchRoot {
     /// holds nothing, and a colliding root can never delete what its owner is about to
     /// create. The parent is private to this user, so only this user's processes write
     /// the marker.
-    fn check_identity(&self, create: bool) -> io::Result<bool> {
+    fn check_identity(&self, create: bool) -> io::Result<Proof> {
         let Some(identity) = &self.identity else {
-            return Ok(true);
+            return Ok(Proof::Existing);
         };
         let marker = self.parent.join(IDENTITY_MARKER);
-        let matches = |found: &str| -> io::Result<bool> {
+        let matches = |found: &str| -> io::Result<Proof> {
             if found == identity {
-                Ok(true)
+                Ok(Proof::Existing)
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -437,19 +450,30 @@ impl ScratchRoot {
         match read_marker(&marker) {
             Ok(found) => return matches(&found),
             Err(error) if error.kind() == io::ErrorKind::NotFound && create => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Proof::Absent),
             Err(error) => return Err(with_path(error, &marker)),
         }
         let mut staged = tempfile::NamedTempFile::new_in(&self.parent)?;
         io::Write::write_all(&mut staged, identity.as_bytes())?;
         match staged.persist_noclobber(&marker) {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(Proof::Claimed),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 matches(&read_marker(&marker).map_err(|error| with_path(error, &marker))?)
             }
             Err(error) => Err(with_path(error.error, &marker)),
         }
     }
+}
+
+/// What [`ScratchRoot::check_identity`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// No identity marker, and none was written.
+    Absent,
+    /// There was none and this call wrote it.
+    Claimed,
+    /// A matching one was already there (or this root has no identity to check).
+    Existing,
 }
 
 fn read_marker(path: &Path) -> io::Result<String> {
@@ -600,8 +624,31 @@ fn not_private() -> io::Error {
     )
 }
 
-fn euid() -> u32 {
+#[cfg(test)]
+thread_local! {
+    /// Lets a test see the directories it created as another user's.
+    static EUID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn euid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = EUID_OVERRIDE.with(std::cell::Cell::get) {
+        return uid;
+    }
     rustix::process::geteuid().as_raw()
+}
+
+/// Run `f` on this thread as if the effective uid were `uid`.
+#[cfg(test)]
+pub(crate) fn as_euid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EUID_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(EUID_OVERRIDE.with(|cell| cell.replace(Some(uid))));
+    f()
 }
 
 #[cfg(test)]

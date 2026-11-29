@@ -62,17 +62,30 @@ impl Format {
         if bytes.len() as u64 > LIMIT {
             return Err(invalid());
         }
-        let staged = format!(
-            "{MARKER}.tmp-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let file = openat(
-            fd,
-            &staged,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?;
+        // A name left by an interrupted writer with a reused pid and counter is skipped, so
+        // only the final rename can report that a marker already exists.
+        let (staged, file) = (0..16)
+            .find_map(|_| {
+                let staged = format!(
+                    "{MARKER}.tmp-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                match openat(
+                    fd,
+                    &staged,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Err(Errno::EXIST) => None,
+                    other => Some(other.map(|file| (staged, file))),
+                }
+            })
+            .unwrap_or_else(|| Err(Errno::EXIST))?;
         let published = fs::File::from(file).write_all(&bytes).and_then(|()| {
             renameat_with(fd, &staged, fd, MARKER, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
@@ -113,18 +126,19 @@ pub(super) fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 #[derive(Debug)]
-pub(super) struct Lease {
+pub(crate) struct Lease {
     fd: OwnedFd,
 }
 impl Lease {
-    pub(super) fn acquire(path: &Path) -> io::Result<Self> {
+    /// Shared lock on the directory: the collector only deletes a root it can lock exclusively.
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         let fd = open(path, FLAGS, Mode::empty())?;
         flock(&fd, FlockOperation::NonBlockingLockShared)?;
         let lease = Self { fd };
         lease.validate(path)?;
         Ok(lease)
     }
-    pub(super) fn validate(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn validate(&self, path: &Path) -> io::Result<()> {
         let s = fstat(&self.fd)?;
         let current = rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
         if !private(&s) || !same(&s, &current) {
@@ -132,9 +146,15 @@ impl Lease {
         }
         Ok(())
     }
-    pub(super) fn fd(&self) -> &OwnedFd {
+    pub(crate) fn fd(&self) -> &OwnedFd {
         &self.fd
     }
+}
+pub(super) fn owner_digest(owner: &[u8]) -> String {
+    Sha256::digest(owner)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 fn read(fd: &OwnedFd) -> io::Result<(Stat, Vec<u8>, Format, SystemTime)> {
     let file = openat(
@@ -199,10 +219,7 @@ fn owner_absent(format: &Format, name: &[u8], fd: &OwnedFd) -> io::Result<bool> 
     if !path.is_absolute() {
         return Ok(false);
     }
-    let digest: String = Sha256::digest(owner)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = owner_digest(owner);
     if format.kind == Kind::Attachments {
         // The name is the owner's full digest; attachments carry no identity marker.
         if name != format!("evo-attachments-{}-{digest}", euid()).as_bytes() {
