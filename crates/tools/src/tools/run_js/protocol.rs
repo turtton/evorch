@@ -1,4 +1,4 @@
-//! JSON Lines protocol between evorch and its `js-worker` process (ADR 0039).
+//! JSON Lines protocol between evorch and its `evorch-js-worker` process (ADR 0039).
 //!
 //! One JSON object per line over the worker's stdin / stdout. The worker is
 //! untrusted: the host bounds every line it reads and treats any malformed

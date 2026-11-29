@@ -11,34 +11,27 @@ name = "evorch"
 name = "evorch"
 path = "src/main.rs"
 
+# The CLI is a thin client of the core (ADR 0045 §20): its only workspace dependencies are the
+# client side of the protocol (workbench-client, workbench-protocol) and the ways to find or
+# start a core (core-instance, core-launcher). scripts/check-workbench-boundaries.sh holds
+# that, with no exceptions. The local tools are the separate package `evorch-offline`, the JS
+# worker `evorch-js-worker`; neither may be a dependency of this crate (they are installed
+# beside the `evorch` executable, which starts `evorch-offline` by path).
 [dependencies]
 async-trait = { workspace = true }
-agents = { path = "../agents" }
-config = { path = "../config" }
 core-instance = { path = "../core-instance" }
 core-launcher = { path = "../core-launcher" }
-eval = { path = "../eval" }
-event-bus = { path = "../event-bus" }
-js-engine = { path = "../js-engine" }
-routing = { path = "../routing" }
-runtime = { path = "../runtime" }
-sandbox = { path = "../sandbox", features = ["keychain"] }
-storage = { path = "../storage" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
-tools = { path = "../tools" }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 workbench-client = { path = "../workbench-client" }
 workbench-protocol = { path = "../workbench-protocol" }
 
 [dev-dependencies]
-test-support = { path = "../test-support" }
-mock-openai = { path = "../mock-openai" }
-rusqlite = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",

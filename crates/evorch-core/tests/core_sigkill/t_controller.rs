@@ -56,8 +56,8 @@ pub async fn run(
         if cell == "js_direct_t" {
             let worker = tree.descendants.values().find(|p|
                 fs::read(format!("/proc/{}/cmdline", p.identity.pid)).is_ok_and(|c|
-                    c.split(|b| *b == 0).any(|a| a == b"js-worker")))
-                .ok_or_else(|| io::Error::other("actual DirectSandbox js-worker missing"))?;
+                    c.split(|b| *b == 0).next().is_some_and(|a| a.ends_with(b"/evorch-js-worker"))))
+                .ok_or_else(|| io::Error::other("actual DirectSandbox evorch-js-worker missing"))?;
             super::trace::assert_no_process_spawn(&trace, worker.identity.pid, false)?;
             super::evidence::emit(cell, "worker", &json!({
                 "worker":worker.identity,

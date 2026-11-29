@@ -22,9 +22,15 @@
 #      crate to reach workbench-host, the client or any core crate.
 #   7. gui or evorch (the CLI) declares a direct dependency on a workspace
 #      crate that is not in scripts/workbench-boundary-allowlist.txt. That list
-#      is a ratchet: it freezes the dependencies the two crates have today
-#      (normal, dev, build, optional and target-specific alike), may only
-#      shrink, and records the migration PR that removes each entry. The
+#      was a ratchet that froze the dependencies the two crates had (normal,
+#      dev, build, optional and target-specific alike), shrank with each
+#      migration PR and recorded the PR that removes each entry. The migration is
+#      done (ADR 0045 19b-C): the list is locked at zero, so ANY entry in the real
+#      list fails the check (WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=zero, the default;
+#      a dependency and its entry cannot be put back together). The new packages
+#      evorch-offline and evorch-js-worker are core implementation crates (rule 4)
+#      and are not free targets, so neither gui nor evorch may depend on them in
+#      any kind. The
 #      client-side crates workbench-client, workbench-protocol, core-instance
 #      and core-launcher are the intended way to reach the core and need no
 #      entry. An entry whose dependency is gone is reported as stale
@@ -108,7 +114,7 @@ HOST_FORBIDDEN_EXTERNAL='^(eframe|egui|egui[-_][a-z_-]+|epaint|emath|ecolor|wgpu
 # client protocol; the core-side workbench-host crate is where DTO
 # conversion belongs. gui, evorch and workspace-ui are the clients and are
 # deliberately not listed.
-CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browser-cef catalog config event-bus js-engine model providers recorder routing runtime sandbox secret-guard storage tools}"
+CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browser-cef catalog config evorch-js-worker evorch-offline event-bus js-engine model providers recorder routing runtime sandbox secret-guard storage tools}"
 # WORKBENCH_BOUNDARY_CORE_CRATES exists only so the fixture tests can use small
 # graphs; CI runs the script with the built-in list.
 
@@ -123,6 +129,14 @@ TEST_LEAF=test-socket-dir
 ALLOWLIST="${WORKBENCH_BOUNDARY_ALLOWLIST:-scripts/workbench-boundary-allowlist.txt}"
 # WORKBENCH_BOUNDARY_ALLOWLIST lets the fixture tests supply their own list.
 STALE_ALLOWLIST="${WORKBENCH_BOUNDARY_STALE_ALLOWLIST:-warn}"
+# `zero` (the default, and what CI runs): the allowlist must have no entry at all. `ratchet`
+# is the former behaviour (entries are allowed and must not go stale), which only the fixture
+# tests of the mechanism itself select.
+ALLOWLIST_LOCK="${WORKBENCH_BOUNDARY_ALLOWLIST_LOCK:-zero}"
+case "$ALLOWLIST_LOCK" in
+  zero | ratchet) ;;
+  *) echo "check-workbench-boundaries: WORKBENCH_BOUNDARY_ALLOWLIST_LOCK must be zero or ratchet" >&2; exit 2 ;;
+esac
 
 command -v jq >/dev/null || { echo "check-workbench-boundaries: jq is required" >&2; exit 2; }
 
@@ -382,6 +396,14 @@ ratchet_violations() {
     }' "$work/allow.tsv" "$work/edges.tsv"
 }
 ratchet_violations >> "$violations"
+# The allowlist is locked at zero: an entry is a violation by itself, so putting a dependency
+# back together with its entry cannot pass (the stale check only sees an entry whose dependency
+# is gone).
+if [[ $ALLOWLIST_LOCK == zero && -f $ALLOWLIST ]]; then
+  awk -v file="$ALLOWLIST" '
+    { sub(/#.*/, "") }
+    NF != 0 { print "VIOLATION: " file ":" NR ": the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused; remove the dependency instead of listing it: " $0 }' "$ALLOWLIST" >> "$violations"
+fi
 
 # Rule 7, relays. The allowlist above sees only the direct workspace
 # dependencies of gui and evorch. A crate outside the workspace (a path

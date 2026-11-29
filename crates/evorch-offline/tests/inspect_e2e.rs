@@ -17,13 +17,15 @@ use storage::usage::{UsageRequestRecord, UsageStatus};
 use storage::{RunContextRecord, Storage, StorageConfig};
 
 fn inspect(db: &Path, args: &[&str]) -> Result<Value, String> {
-    let output = Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("inspect")
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
+    )
+    .arg("inspect")
+    .arg("--db")
+    .arg(db)
+    .args(args)
+    .output()
+    .unwrap();
     if output.status.success() {
         Ok(serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"].clone())
     } else {
@@ -275,13 +277,15 @@ fn inspection_refused_by_the_lease_prints_an_error_and_no_json() {
     let maintenance = std::fs::OpenOptions::new().write(true).open(lease).unwrap();
     maintenance.try_lock().unwrap();
 
-    let output = Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("inspect")
-        .arg("--db")
-        .arg(&db)
-        .arg("storage")
-        .output()
-        .unwrap();
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
+    )
+    .arg("inspect")
+    .arg("--db")
+    .arg(&db)
+    .arg("storage")
+    .output()
+    .unwrap();
 
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -722,13 +726,15 @@ fn blob_store(dir: &Path) -> (PathBuf, rusqlite::Connection) {
 
 /// Runs `evorch inspect` and returns its exit code with the document it printed.
 fn inspect_status(db: &Path, args: &[&str]) -> (i32, Value) {
-    let output = Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("inspect")
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
+    )
+    .arg("inspect")
+    .arg("--db")
+    .arg(db)
+    .args(args)
+    .output()
+    .unwrap();
     let document = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
     (output.status.code().unwrap(), document["result"].clone())
 }

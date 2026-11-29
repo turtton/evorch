@@ -1,4 +1,4 @@
-//! Offline repair and read-only preview. No runtime is started. The online `backfill-events` is in [`crate::backfill`].
+//! Offline repair and read-only preview. No runtime is started. The online `backfill-events` is a task of the core, in the `evorch` CLI.
 
 use serde_json::{Value, json};
 use std::path::PathBuf;

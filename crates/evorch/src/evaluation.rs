@@ -1,4 +1,4 @@
-//! `evorch eval run/report/clean`: replay a recorded thread under
+//! `evorch eval run/report`: replay a recorded thread under
 //! the user's configuration and a candidate overlay, then judge, reprice and
 //! report the replays (ADR 0036).
 //!
@@ -6,8 +6,9 @@
 //! §10): this module turns the command line into the core's request, follows
 //! the job until it settles and prints what it left. The core owns the
 //! configuration database, the credentials and the evaluation directory; the
-//! CLI never opens them, and without a core it does nothing. `clean` removes
-//! workspaces on the local disk and stays here.
+//! CLI never opens them, and without a core it does nothing. `eval clean`
+//! removes workspaces on the local disk and is a local tool: the CLI hands it to
+//! `evorch-offline` before this module sees the command line.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -79,7 +80,6 @@ not actual disk space freed.";
 pub enum Command {
     Run(RunRequest),
     Report(ReportRequest),
-    Clean(CleanArgs),
 }
 
 /// `evorch eval run`, as typed.
@@ -108,96 +108,7 @@ pub struct ReportRequest {
     pub checks_only: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CleanArgs {
-    pub outputs: Vec<PathBuf>,
-    pub user_config_dir: Option<PathBuf>,
-    pub dry_run: bool,
-    pub include_unfinished: bool,
-}
-
-fn parse_clean(mut argv: impl Iterator<Item = String>) -> Result<Command, String> {
-    let mut args = CleanArgs::default();
-    while let Some(flag) = argv.next() {
-        match flag.as_str() {
-            "--dry-run" => args.dry_run = true,
-            "--include-unfinished" => args.include_unfinished = true,
-            "--output" => args
-                .outputs
-                .push(argv.next().ok_or_else(|| USAGE.to_owned())?.into()),
-            "--user-config" => {
-                args.user_config_dir = Some(argv.next().ok_or_else(|| USAGE.to_owned())?.into())
-            }
-            _ => return Err(USAGE.into()),
-        }
-    }
-    Ok(Command::Clean(args))
-}
-
-fn clean(args: CleanArgs) -> Result<String, String> {
-    let home = if args.outputs.is_empty() {
-        Some(
-            args.user_config_dir
-                .or_else(config::user_config_dir)
-                .ok_or("cannot resolve user config directory; pass --user-config <dir>")?
-                .join("eval"),
-        )
-    } else {
-        None
-    };
-    let report = eval::cleanup::clean(
-        &args.outputs,
-        home.as_deref(),
-        eval::cleanup::Options {
-            dry_run: args.dry_run,
-            include_unfinished: args.include_unfinished,
-        },
-    );
-    format_cleanup(&report)
-}
-
-fn format_cleanup(report: &eval::cleanup::Report) -> Result<String, String> {
-    use eval::cleanup::{Action, Size};
-    let mut lines = Vec::new();
-    for path in &report.unfinished_legacy {
-        lines.push(format!("warning: {}: unfinished legacy evaluation; user must confirm the old evaluation is NOT running", path.display()));
-    }
-    let mut total = Some(0_u64);
-    let mut unknown = 0;
-    for entry in &report.entries {
-        let action = match &entry.action {
-            Action::WouldRemove => "would-remove".to_owned(),
-            Action::Removed => "removed".to_owned(),
-            Action::Skip(reason) => format!("skip ({reason})"),
-            Action::Failed(reason) => format!("failed ({reason})"),
-        };
-        let size = match &entry.size {
-            Size::Bytes(bytes) => {
-                total = total.and_then(|total| total.checked_add(*bytes));
-                format!("{bytes} bytes")
-            }
-            Size::Unknown(reason) => {
-                unknown += 1;
-                format!("unknown ({reason})")
-            }
-            Size::NotMeasured => {
-                unknown += 1;
-                "unknown (not measured)".into()
-            }
-        };
-        lines.push(format!("{action}: {}: {size}", entry.path.display()));
-    }
-    lines.push(format!("total: {} bytes known, {unknown} unknown; logical size estimate, not actual disk space freed",
-        total.map_or_else(|| "unknown (overflow)".into(), |bytes| bytes.to_string())));
-    let text = lines.join("\n");
-    if report.has_failures() {
-        Err(text)
-    } else {
-        Ok(text)
-    }
-}
-
-/// Parses everything after `evorch`, starting with `eval run`, `report` or `clean`.
+/// Parses everything after `evorch`, starting with `eval run` or `report`.
 pub fn parse_args(argv: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut argv = argv;
     if argv.next().as_deref() != Some("eval") {
@@ -206,7 +117,6 @@ pub fn parse_args(argv: impl Iterator<Item = String>) -> Result<Command, String>
     match argv.next().as_deref() {
         Some("run") => parse_run(argv),
         Some("report") => parse_report(argv),
-        Some("clean") => parse_clean(argv),
         _ => Err(USAGE.into()),
     }
 }
@@ -637,14 +547,13 @@ async fn report_job(request: ReportRequest, root: &Path) -> Result<Rendered, Cli
     Ok(render_report(&view, root, checks_only))
 }
 
-/// Run the command; `clean` locally, the others in the core.
+/// Run the command in the core.
 ///
 /// # Errors
 /// The command could not be carried out (no core, a refusal, a lost reply);
 /// a job that ran and failed is the `Err` of the text, not of this.
 pub async fn execute(command: Command) -> Result<Rendered, CliError> {
     match command {
-        Command::Clean(args) => Ok(clean(args)),
         Command::Run(request) => {
             let root = eval_root(request.user_config_dir.as_deref()).map_err(CliError::Failed)?;
             run_job(request, &root).await
@@ -997,66 +906,5 @@ mod tests {
             summary(&line),
             "baseline-1: completed (done); 2 user turns, 300 tokens, 4 tool calls, 1.5 s, 0 denied, 1 pushed refs, verification failed"
         );
-    }
-}
-
-#[cfg(test)]
-mod cleanup_tests {
-    use super::*;
-    #[tokio::test]
-    async fn clean_parses_all_flags_and_needs_no_core() {
-        let temp = tempfile::tempdir().unwrap();
-        let command = parse_args(
-            [
-                "eval",
-                "clean",
-                "--output",
-                "a",
-                "--output",
-                "b",
-                "--user-config",
-                "user",
-                "--dry-run",
-                "--include-unfinished",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
-        .unwrap();
-        assert_eq!(
-            command,
-            Command::Clean(CleanArgs {
-                outputs: vec!["a".into(), "b".into()],
-                user_config_dir: Some("user".into()),
-                dry_run: true,
-                include_unfinished: true
-            })
-        );
-        // No core runs here: clean must never try to reach one.
-        let text = execute(Command::Clean(CleanArgs {
-            user_config_dir: Some(temp.path().into()),
-            ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(text.contains("0 bytes known"));
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-    }
-    #[test]
-    fn clean_failure_and_unknown_sizes_are_not_reported_as_success_or_zero() {
-        use eval::cleanup::{Action, Entry, Report, Size};
-        let report = Report {
-            entries: vec![Entry {
-                path: "workspace".into(),
-                action: Action::Failed("permission denied".into()),
-                size: Size::Unknown("permission denied".into()),
-            }],
-            ..Default::default()
-        };
-        let text = format_cleanup(&report).unwrap_err();
-        assert!(text.contains("failed (permission denied)"));
-        assert!(text.contains("unknown (permission denied)"));
-        assert!(text.contains("1 unknown"));
     }
 }

@@ -12,13 +12,15 @@ use storage::threads::ThreadUpsert;
 use storage::{RunContextRecord, Storage, StorageConfig};
 
 fn inspect(db: &Path, args: &[&str]) -> Result<Value, String> {
-    let output = Command::new(std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"))
-        .arg("inspect")
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()
-        .unwrap();
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
+    )
+    .arg("inspect")
+    .arg("--db")
+    .arg(db)
+    .args(args)
+    .output()
+    .unwrap();
     if output.status.success() {
         Ok(serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"].clone())
     } else {

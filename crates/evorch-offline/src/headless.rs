@@ -1,5 +1,5 @@
 //! How the benchmark tool runs tools. `evorch run` no longer runs an agent in
-//! this process: it is a client of the core (see [`crate::cli::run`]).
+//! this process: it is a client of the core (see `evorch`'s `cli::run`).
 
 /// tool 実行の sandbox 方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

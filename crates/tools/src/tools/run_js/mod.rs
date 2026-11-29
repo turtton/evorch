@@ -1,6 +1,6 @@
 //! The `run_js` tool (ADR 0039): JavaScript that calls the agent's own tools.
 //!
-//! The program runs in a sandboxed `evorch js-worker` process. Each
+//! The program runs in a sandboxed `evorch-js-worker` process. Each
 //! `tools.<name>(args)` becomes a request over [`protocol`] that this module
 //! forwards to the [`RunJsHost`] the runtime attaches to the execution context,
 //! so role limits, path boundaries and approvals stay the runtime's job. The

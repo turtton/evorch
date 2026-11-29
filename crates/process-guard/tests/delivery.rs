@@ -183,10 +183,116 @@ fn installed_fixture() {
             .success()
     );
 }
+/// The shipped product's build: the thin CLI and the JS worker are built and installed beside the
+/// callers but are not callers; the core and the offline tool are.
+const PRODUCT_PACKAGES: [&str; 5] = [
+    "evorch",
+    "evorch-core",
+    "evorch-js-worker",
+    "evorch-offline",
+    "process-guard",
+];
+const PRODUCT_BINS: [&str; 5] = [
+    "evorch",
+    "evorch-core",
+    "evorch-js-worker",
+    "evorch-offline",
+    "evorch-process-guard",
+];
+
+fn distribution_bundle(
+    dir: &Path,
+    packages: &[&str],
+    bins: &[&str],
+    roles: &[&str],
+) -> std::path::PathBuf {
+    let path = copy_bundle(dir);
+    replace_json(&path, |j| {
+        j["purpose"] = "distribution".into();
+        j["helper"]["profile"] = "release".into();
+        j["callers"] = serde_json::Value::Array(
+            roles
+                .iter()
+                .map(|role| serde_json::json!({"role":role,"file":format!("{role}-elf"),"size_bytes":1,"sha256":"0".repeat(64)}))
+                .collect(),
+        );
+        let mut args = vec!["build", "--locked", "--release"];
+        for package in packages {
+            args.extend(["-p", package]);
+        }
+        for bin in bins {
+            args.extend(["--bin", bin]);
+        }
+        j["helper"]["build_args"] = serde_json::json!(args);
+    });
+    path
+}
+
+/// A distribution bundle records the cargo invocation of the shipped product and names exactly
+/// the callers it has: the real core and `evorch-offline`. The old `cli` role (the CLI no longer
+/// binds), a CLI-only or worker-less build, and any other set are refused.
+#[test]
+fn distribution_recipes_accept_only_the_exact_product_sets() {
+    let accepted = |packages: &[&str], bins: &[&str], roles: &[&str]| {
+        let temp = tempfile::tempdir().unwrap();
+        let path = distribution_bundle(temp.path(), packages, bins, roles);
+        GuardImage::open(&path, None).is_ok()
+    };
+    assert!(accepted(
+        &PRODUCT_PACKAGES,
+        &PRODUCT_BINS,
+        &["core", "offline"]
+    ));
+    // The core-only sealed product is unchanged.
+    assert!(accepted(
+        &["evorch-core", "process-guard"],
+        &["evorch-core", "evorch-process-guard"],
+        &["core"]
+    ));
+    // The previous product: the CLI as a caller, no offline tool, no worker.
+    assert!(!accepted(
+        &["evorch", "evorch-core", "process-guard"],
+        &["evorch", "evorch-core", "evorch-process-guard"],
+        &["cli", "core"]
+    ));
+    assert!(!accepted(
+        &PRODUCT_PACKAGES,
+        &PRODUCT_BINS,
+        &["cli", "core"]
+    ));
+    assert!(!accepted(
+        &PRODUCT_PACKAGES,
+        &PRODUCT_BINS,
+        &["core", "offline", "cli"]
+    ));
+    assert!(!accepted(&PRODUCT_PACKAGES, &PRODUCT_BINS, &["core"]));
+    assert!(!accepted(&PRODUCT_PACKAGES, &PRODUCT_BINS, &["offline"]));
+    // A product without the worker or the CLI is not this product.
+    assert!(!accepted(
+        &["evorch", "evorch-core", "evorch-offline", "process-guard"],
+        &[
+            "evorch",
+            "evorch-core",
+            "evorch-offline",
+            "evorch-process-guard"
+        ],
+        &["core", "offline"]
+    ));
+    assert!(!accepted(
+        &["evorch-core", "evorch-offline", "process-guard"],
+        &["evorch-core", "evorch-offline", "evorch-process-guard"],
+        &["core", "offline"]
+    ));
+    // An extra package or bin, even a harmless-looking one.
+    let mut more = PRODUCT_PACKAGES.to_vec();
+    more.push("gui");
+    assert!(!accepted(&more, &PRODUCT_BINS, &["core", "offline"]));
+}
+
 #[test]
 fn two_actual_elf_layouts_ignore_environment_override() {
     for (role, relative) in [
-        ("cli", "bin/.evorch-wrapped"),
+        ("offline", "bin/evorch-offline"),
         ("core", "bin/.evorch-core-wrapped"),
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -202,10 +308,7 @@ fn two_actual_elf_layouts_ignore_environment_override() {
             j["callers"] = serde_json::json!([{"role":role,"file":exe.file_name().unwrap().to_str().unwrap(),"size_bytes":size,"sha256":sha}]);
             let mut args = vec!["build", "--locked", "--release"];
             let (packages, bins) = match role {
-                "cli" => (
-                    vec!["evorch", "evorch-core", "process-guard"],
-                    vec!["evorch", "evorch-core", "evorch-process-guard"],
-                ),
+                "offline" => (PRODUCT_PACKAGES.to_vec(), PRODUCT_BINS.to_vec()),
                 "core" => (
                     vec!["evorch-core", "process-guard"],
                     vec!["evorch-core", "evorch-process-guard"],
@@ -219,7 +322,7 @@ fn two_actual_elf_layouts_ignore_environment_override() {
                 args.extend(["--bin", bin]);
             }
             j["helper"]["build_args"] = serde_json::json!(args);
-            if role == "cli" {
+            if role == "offline" {
                 let sibling = exe.parent().unwrap().join(".evorch-core-wrapped");
                 fs::copy(&exe, &sibling).unwrap();
                 j["callers"].as_array_mut().unwrap().push(serde_json::json!({"role":"core","file":".evorch-core-wrapped","size_bytes":size,"sha256":sha}));

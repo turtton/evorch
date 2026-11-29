@@ -86,11 +86,13 @@ pub async fn prepare(
             ),
         )?;
     }
+    // The run_js worker is its own executable (ADR 0045 19b-C), not the CLI.
     let cli = if matches!(cell, "js_worker" | "libraries") {
-        let cli = std::env::var_os("EVORCH_B3_CLI_EXE")
-            .ok_or_else(|| io::Error::other("EVORCH_B3_CLI_EXE (actual evorch CLI) required"))?;
-        let path = root.join("bin/evorch");
-        fs::copy(cli, &path)?;
+        let worker = std::env::var_os("EVORCH_B3_JS_WORKER_EXE").ok_or_else(|| {
+            io::Error::other("EVORCH_B3_JS_WORKER_EXE (actual evorch-js-worker) required")
+        })?;
+        let path = root.join("bin/evorch-js-worker");
+        fs::copy(worker, &path)?;
         Some(path)
     } else {
         None
