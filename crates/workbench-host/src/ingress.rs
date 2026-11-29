@@ -982,13 +982,19 @@ impl CommandHost {
         } else {
             None
         };
+        if let Some(title) = &title {
+            self.service.keep_model_at_acceptance(title.root.to_owned());
+        }
         let events = self.service.submit_authorized_tracked(command, restart);
-        // The model of the moment of acceptance, before anything the acceptance sets off.
+        // The model kept when the root was created, not one read after the acceptance
+        // was published.
+        let accepted_model = self.service.take_model_at_acceptance();
         if let Some(title) = title
             && events
                 .iter()
                 .any(|event| matches!(event, HostEvent::ChatAccepted { .. }))
-            && let Some(model) = self.areas.workspace.quick_model(title.root)
+            && let Some(model) =
+                accepted_model.and_then(crate::areas::workspace::WorkspaceArea::quick_model)
         {
             self.areas
                 .workspace

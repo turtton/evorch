@@ -93,6 +93,10 @@ pub struct CommandService {
     background_work: Arc<tokio::sync::Notify>,
     /// What the lane delivery host reads; republished after every change of the bindings.
     lane_bindings: BindingTable,
+    /// The project of a message that may begin a conversation, until its root is created.
+    title_root: Option<PathBuf>,
+    /// The model applied to that project when the root was created.
+    title_model: Option<Arc<dyn runtime::AgentModel>>,
 }
 
 impl CommandService {
@@ -122,6 +126,8 @@ impl CommandService {
             compaction_jobs: BTreeMap::new(),
             background_work: Arc::new(tokio::sync::Notify::new()),
             lane_bindings: BindingTable::default(),
+            title_root: None,
+            title_model: None,
         }
     }
 
@@ -227,6 +233,19 @@ impl CommandService {
 
     pub fn team_writer(&self) -> Option<&storage::StorageHandle> {
         self.team_writer.as_ref()
+    }
+
+    /// Asks for the model applied to the project at `root` to be kept when the next
+    /// chat creates its conversation root, before the acceptance is published.
+    pub(crate) fn keep_model_at_acceptance(&mut self, root: PathBuf) {
+        self.title_root = Some(root);
+        self.title_model = None;
+    }
+
+    /// The model kept at acceptance, if the chat created a root; clears the request.
+    pub(crate) fn take_model_at_acceptance(&mut self) -> Option<Arc<dyn runtime::AgentModel>> {
+        self.title_root = None;
+        self.title_model.take()
     }
 
     /// Republish the bindings the lane delivery host reads. Every change of the

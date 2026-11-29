@@ -9,7 +9,7 @@
 //! while the thread is still marked, so a rename by the user is never
 //! overwritten. The request is a separate call with its own run identity: it
 //! never enters the thread's provider input.
-use super::{Arc, Path, Service, WorkspaceArea};
+use super::{Arc, Service, WorkspaceArea};
 use runtime::{AgentInvocationContext, AgentModel, Role};
 use std::time::Duration;
 use workspace_state::{StoreError, ThreadId};
@@ -80,15 +80,6 @@ enum Saved {
 }
 
 impl Service {
-    /// The model applied to the project at `root` when it defines the `quick`
-    /// category; the one snapshot that both decides and serves the request.
-    fn quick_model(&self, root: &Path) -> Option<Arc<dyn AgentModel>> {
-        let model = self.runtime.as_ref()?.project_model_snapshot(root);
-        model
-            .category_configured(Role::Worker, QUICK_CATEGORY)
-            .then_some(model)
-    }
-
     /// Whether the saved record of `thread` still awaits its generated title.
     fn awaits_title(&self, thread: &str) -> bool {
         let id = ThreadId::new(thread);
@@ -150,11 +141,13 @@ impl Service {
 }
 
 impl WorkspaceArea {
-    /// The model applied to the project at `root` now, when it defines the `quick`
-    /// category. Taken when a message is accepted, it decides whether that message
-    /// is titled and serves the request.
-    pub(crate) fn quick_model(&self, root: &Path) -> Option<Arc<dyn AgentModel>> {
-        self.inner.as_ref()?.quick_model(root)
+    /// `model`, the one applied when a message was accepted, when it defines the
+    /// `quick` category: it decides whether that message is titled and serves the
+    /// request.
+    pub(crate) fn quick_model(model: Arc<dyn AgentModel>) -> Option<Arc<dyn AgentModel>> {
+        model
+            .category_configured(Role::Worker, QUICK_CATEGORY)
+            .then_some(model)
     }
 
     /// Asks the quick model for the title of a conversation that the message
