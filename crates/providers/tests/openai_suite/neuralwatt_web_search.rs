@@ -183,6 +183,26 @@ async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallba
             ])),
         ),
         (
+            "blank call id",
+            stream(sse([completed(json!([
+                json!({"type":"web_search_call","id":"  \t","status":"completed","action":{"type":"search"}}),
+                message()
+            ]))])),
+        ),
+        (
+            "missing call id",
+            stream(sse([completed(json!([
+                json!({"type":"web_search_call","status":"completed","action":{"type":"search"}}),
+                message()
+            ]))])),
+        ),
+        (
+            "unsupported tool in a JSON body with a success status",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"error":{"code":"unsupported_tool_type","message":"x","type":"invalid_request_error"}}),
+            ),
+        ),
+        (
             "unsupported tool status",
             ResponseTemplate::new(400).set_body_json(
                 json!({"error":{"code":"unsupported_tool_type","message":"anything","type":"invalid_request_error"}}),
@@ -239,6 +259,14 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
             404,
         ),
         (
+            "400 with the unsupported code only at the top level",
+            rejected(
+                400,
+                json!({"code":"unsupported_tool_type","message":"web_search is not supported"}),
+            ),
+            400,
+        ),
+        (
             "other 400 mentioning the tool",
             rejected(
                 400,
@@ -259,17 +287,49 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
         assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
     }
 
-    let (result, _server) = search(
-        stream(sse([
-            json!({"type":"error","error":{"code":"invalid_api_key","message":"bad key"}}),
-        ])),
-        None,
-    )
-    .await;
-    assert!(
-        matches!(result, Err(HostedWebSearchError::Provider(_))),
-        "an auth error carried by HTTP 200 stays an error: {result:?}"
-    );
+    let carried_by_success = [
+        (
+            "SSE error event",
+            stream(sse([
+                json!({"type":"error","error":{"code":"invalid_api_key","message":"bad key"}}),
+            ])),
+        ),
+        (
+            "JSON auth error body",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"error":{"code":"invalid_api_key","message":"bad key","type":"authentication_error"}}),
+            ),
+        ),
+        (
+            "JSON model error body",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"error":{"code":"model_not_found","message":"no model","type":"invalid_request_error"}}),
+            ),
+        ),
+        (
+            "typeless SSE error event",
+            stream(sse([json!({"error":{"code":"invalid_api_key","message":"bad key"}})])),
+        ),
+        (
+            "top-level unsupported code in an SSE event",
+            stream(sse([
+                json!({"type":"error","code":"unsupported_tool_type","message":"x"}),
+            ])),
+        ),
+        (
+            "top-level unsupported code in a JSON body",
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"code":"unsupported_tool_type","message":"x"})),
+        ),
+    ];
+    for (name, response) in carried_by_success {
+        let (result, server) = search(response, None).await;
+        assert!(
+            matches!(result, Err(HostedWebSearchError::Provider(_))),
+            "{name}: an explicit error carried by HTTP 200 stays an error: {result:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -330,4 +390,89 @@ async fn a_body_that_cannot_be_read_to_the_end_is_not_a_fallback_trigger() {
         matches!(result, Err(HostedWebSearchError::Provider(_))),
         "{result:?}"
     );
+}
+
+// Given: a search whose content is rejected after a valid completed usage block
+// When: it is observed on the event bus
+// Then: the cost is counted once and the failure is recorded as a failure, never as a
+//       completed request; a good search is recorded once as completed
+#[tokio::test]
+async fn usage_is_counted_once_while_a_rejected_search_is_recorded_as_failed() {
+    use event_bus::{EventBus, EventKind, ProviderEvent, RequestPurpose, UsageEvent};
+    let cases = [
+        ("no citations", completed(json!([plain_message()])), false),
+        (
+            "blank call id",
+            completed(json!([
+                json!({"type":"web_search_call","id":" ","status":"completed","action":{"type":"search"}}),
+                message()
+            ])),
+            false,
+        ),
+        (
+            "compatible",
+            completed(json!([search_call(), message()])),
+            true,
+        ),
+    ];
+    for (name, terminal, succeeds) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(stream(sse([terminal])))
+            .mount(&server)
+            .await;
+        let bus = std::sync::Arc::new(EventBus::new(64));
+        let mut events = bus.subscribe();
+        let client = OpenAiCompatibleClient::neuralwatt(
+            &format!("{}/v1", server.uri()),
+            Duration::from_secs(5),
+            Some(bus),
+        )
+        .unwrap();
+        let sunk = Arc::new(Mutex::new(Vec::new()));
+
+        let result = client
+            .hosted_web_search()
+            .unwrap()
+            .search(
+                &ProviderAuth::new("fixture-nw-key"),
+                &request(Some(sunk.clone())),
+            )
+            .await;
+
+        assert_eq!(result.is_ok(), succeeds, "{name}: {result:?}");
+        assert_eq!(sunk.lock().unwrap().len(), 1, "{name}: sink");
+        let seen = events.drain_pending_snapshot();
+        let count =
+            |wanted: fn(&EventKind) -> bool| seen.iter().filter(|e| wanted(&e.kind)).count();
+        assert_eq!(
+            count(|kind| matches!(kind, EventKind::Usage(UsageEvent::Usage { .. }))),
+            1,
+            "{name}: usage events"
+        );
+        assert_eq!(
+            count(|kind| matches!(
+                kind,
+                EventKind::Provider(ProviderEvent::RequestCompleted { .. })
+            )),
+            usize::from(succeeds),
+            "{name}: completed"
+        );
+        assert_eq!(
+            count(|kind| matches!(
+                kind,
+                EventKind::Provider(ProviderEvent::RequestFailed { .. })
+            )),
+            usize::from(!succeeds),
+            "{name}: failed"
+        );
+        assert!(seen.iter().all(|event| match &event.kind {
+            EventKind::Provider(
+                ProviderEvent::RequestCompleted { purpose, .. }
+                | ProviderEvent::RequestFailed { purpose, .. },
+            ) => *purpose == Some(RequestPurpose::WebSearch),
+            _ => true,
+        }));
+    }
 }

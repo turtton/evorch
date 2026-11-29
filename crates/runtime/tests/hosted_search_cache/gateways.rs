@@ -182,6 +182,19 @@ fn completed_search() -> ResponseTemplate {
     ])
 }
 
+fn blank_call_id() -> ResponseTemplate {
+    let call = json!({"type":"web_search_call", "id":"   ", "status":"completed",
+        "action":{"type":"search", "query":"query"}});
+    let message = json!({"type":"message", "id":"m", "role":"assistant", "status":"completed",
+        "content":[{"type":"output_text", "text":"A supported answer.", "annotations":[
+            {"type":"url_citation", "url":NEURALWATT_URL, "title":"Source"}]}]});
+    responses_stream(
+        &[json!({"type":"response.completed", "response":{"id":"resp",
+        "status":"completed", "output":[call, message],
+        "usage":{"input_tokens":30, "output_tokens":5}}})],
+    )
+}
+
 fn text_only() -> ResponseTemplate {
     let message = json!({"type":"message", "id":"m", "role":"assistant", "status":"completed",
         "content":[{"type":"output_text", "text":"See https://elsewhere.example for it."}]});
@@ -479,6 +492,7 @@ async fn an_incompatible_search_reply_falls_back_once_per_search_and_keeps_the_c
         || failure(400, "unsupported_tool_type"),
         || failure(429, "rate_limit_exceeded"),
         || failure(503, "unavailable"),
+        blank_call_id,
     ] {
         let outcome = research("neuralwatt", 1, Some(Arc::new(reply))).await;
 
@@ -502,6 +516,8 @@ async fn explicit_provider_errors_are_not_searched_again_elsewhere() {
         || failure(403, "forbidden"),
         || failure(404, "model_not_found"),
         || failure(400, "invalid_request"),
+        || failure(200, "invalid_api_key"),
+        || failure(200, "model_not_found"),
     ] {
         let outcome = research("neuralwatt", 1, Some(Arc::new(reply))).await;
 
@@ -548,4 +564,78 @@ async fn opencode_go_keeps_its_prefix_and_one_session_per_run() {
     assert!(sessions[..3].iter().all(|s| s == &sessions[0]));
     assert!(sessions[3..].iter().all(|s| s == &sessions[3]));
     assert_ne!(sessions[0], sessions[3], "another run is another session");
+}
+
+const LISTING_SECRET: &str = "SYNTHETIC-LISTING-SECRET-7f3a";
+
+// Given: a gateway whose first model listing fails with text that carries a secret
+// When: a run is admitted against it
+// Then: the run stops before any inference, and no event, diagnostic or error text of
+//       the run carries the secret
+#[tokio::test]
+async fn a_failed_first_listing_stops_the_run_without_leaking_response_text() {
+    for kind in ["neuralwatt", "opencode-go"] {
+        for listing in [
+            ResponseTemplate::new(500).set_body_string(LISTING_SECRET),
+            ResponseTemplate::new(200)
+                .set_body_string(format!("{{\"data\":\"{LISTING_SECRET}\"}}")),
+        ] {
+            let server = MockServer::start().await;
+            let (models_path, base) = if kind == "neuralwatt" {
+                ("/v1/models", format!("{}/v1", server.uri()))
+            } else {
+                (
+                    "/inference/go/v1/models",
+                    format!("{}/inference/go", server.uri()),
+                )
+            };
+            Mock::given(method("GET"))
+                .and(path(models_path))
+                .respond_with(listing)
+                .mount(&server)
+                .await;
+            let bus = Arc::new(EventBus::new(256));
+            let mut events = bus.subscribe();
+            let (model, _directory) = model(kind, base, bus.clone());
+            let runtime =
+                AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus.clone())), model);
+            let run = runtime.delegate_background(
+                Role::WebResearcher,
+                "Research the topic.".into(),
+                RunConfig::default(),
+            );
+
+            let result = runtime.wait(run).await;
+            bus.emit(event_bus::Event::new(
+                event_bus::MessageEvent::MessageDelta {
+                    delta: String::new(),
+                    run_id: None,
+                },
+            ));
+            let mut diagnostics = Vec::new();
+            loop {
+                match events.recv().await.unwrap().kind {
+                    EventKind::Message(_) => break,
+                    EventKind::Diagnostic(event) => diagnostics.push(event),
+                    _ => {}
+                }
+            }
+
+            let Err(runtime::RuntimeError::Model { reason }) = result else {
+                panic!("{kind}: admission must refuse the run: {result:?}");
+            };
+            assert_eq!(diagnostics.len(), 1, "{kind}");
+            let everything = format!("{reason} {diagnostics:?}");
+            assert!(!everything.contains(LISTING_SECRET), "{kind}: {everything}");
+            assert!(!everything.contains("fixture-gateway-key"), "{kind}");
+            assert!(!everything.contains(&server.uri()), "{kind}: {everything}");
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.method.as_str() == "GET"),
+                "{kind}: nothing but the listing was sent"
+            );
+        }
+    }
 }

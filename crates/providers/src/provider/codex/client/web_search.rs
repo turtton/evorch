@@ -17,9 +17,14 @@ use crate::{
 };
 use errors::{explicit_unsupported, http_error, invalid, sanitize};
 
+/// Codex reads the error wherever the event put it; where it sat does not matter.
+fn explicit_unsupported_anywhere(error: &Value, _nested: bool) -> bool {
+    explicit_unsupported(error)
+}
+
 const DIALECT: SearchDialect = SearchDialect {
     label: "Codex",
-    explicit_unsupported,
+    explicit_unsupported: explicit_unsupported_anywhere,
     probe_compatibility: false,
 };
 

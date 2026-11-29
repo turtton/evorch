@@ -611,3 +611,234 @@ fn a_read_only_provider_can_fetch_models_and_only_lists_them() {
     assert_english(&screen, &before);
     screen.capture("fetch-models-read-only");
 }
+
+/// What the host would read back for a saved API-key gateway, under whatever name it was saved.
+fn view_of_saved(input: &workbench_protocol::namespaces::settings::ProviderInput) -> ProviderView {
+    use workbench_protocol::namespaces::settings::{OpenaiCompatibleKind, ProviderInput};
+    let ProviderInput::OpenaiCompatible {
+        name,
+        kind,
+        base_url,
+        credential,
+        models,
+        excluded_models,
+        default_model,
+        show_quota,
+    } = input
+    else {
+        panic!("a gateway is saved as an API-key provider");
+    };
+    ProviderView {
+        name: name.clone(),
+        kind: match kind {
+            OpenaiCompatibleKind::OpencodeGo => ProviderKind::OpencodeGo,
+            OpenaiCompatibleKind::Neuralwatt => ProviderKind::Neuralwatt,
+            other => panic!("not a hosted gateway: {other:?}"),
+        },
+        base_url: base_url.clone(),
+        credential: credential.clone(),
+        models: models
+            .iter()
+            .map(|model| ModelView {
+                id: model.id.clone(),
+                enabled: model.enabled,
+                kind: ModelKind::Chat,
+                context_override: model.context_override,
+            })
+            .collect(),
+        excluded_models: excluded_models.clone(),
+        default_model: default_model.clone(),
+        show_quota: show_quota.unwrap_or(true),
+        quota_supported: true,
+    }
+}
+
+/// Model Settings → Providers over a snapshot that also holds `extra`.
+fn settings_with(extra: ProviderView) -> (Screen, std::collections::BTreeSet<String>) {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let before = open(&mut screen, "Model Settings", |action| {
+        matches!(
+            action.request,
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+        )
+        .then(|| {
+            let mut with = snapshot();
+            with.providers.push(extra.clone());
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+                with,
+            )))))
+        })
+        .or_else(|| auth_status(action))
+    });
+    (screen, before)
+}
+
+// Given: OpenCode Go or Neuralwatt added from the Add menu and saved under an alias
+// When: the saved provider is read back, edited again, asked for its models and offered in the
+//       model picker
+// Then: every step keeps the dedicated kind, its environment credential, its default model and
+//       its quota switch, whatever the profile is called
+#[test]
+fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    use workbench_protocol::{
+        commands::Command,
+        ids::ProjectId,
+        namespaces::settings::{
+            CredentialRef, ModelProfileChoice, ProjectModelChoices, ProviderInput, RoleModelChoice,
+            SettingsCommand,
+        },
+    };
+
+    use crate::{
+        model::model_picker::{PickerRow, picker_rows},
+        panes::core_model_picker::profiles,
+    };
+
+    for (entry, kind, key, model, label) in [
+        (
+            "OpenCode Go",
+            ProviderKind::OpencodeGo,
+            "OPENCODE_API_KEY",
+            "kimi-k3",
+            "opencode-go",
+        ),
+        (
+            "Neuralwatt",
+            ProviderKind::Neuralwatt,
+            "NEURALWATT_API_KEY",
+            "nw-small",
+            "neuralwatt",
+        ),
+    ] {
+        let alias = "team-gateway";
+        // Add → save under the alias, with the quota switch off.
+        let (mut screen, _) = settings("Providers");
+        screen.harness.get_by_label("Add").click();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role_and_label(Role::Button, entry)
+            .click();
+        screen.harness.run_steps(8);
+        let name = screen
+            .harness
+            .get_by_role_and_label(Role::TextInput, "Name");
+        name.focus();
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .key_press_modifiers(Modifiers::COMMAND, Key::A);
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .get_by_role_and_label(Role::TextInput, "Name")
+            .type_text(alias);
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role_and_label(Role::CheckBox, "Show quota in the status bar")
+            .scroll_to_me();
+        screen.harness.run_steps(4);
+        screen
+            .harness
+            .get_by_role_and_label(Role::CheckBox, "Show quota in the status bar")
+            .click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Save").scroll_to_me();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Save").click();
+        let saved =
+            screen
+                .settle()
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::Feature(FeatureAction {
+                        request:
+                            FeatureRequest::Command(Command::Settings(SettingsCommand::SaveProvider(
+                                save,
+                            ))),
+                        ..
+                    }) => Some(save.provider),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{entry}: Save sent a provider"));
+        let ProviderInput::OpenaiCompatible {
+            name: saved_name,
+            credential,
+            default_model,
+            show_quota,
+            kind: saved_kind,
+            ..
+        } = &saved
+        else {
+            panic!("{entry}: an API-key provider was expected");
+        };
+        assert_eq!(saved_name, alias, "{entry}");
+        assert_eq!(default_model, model, "{entry}");
+        assert_eq!(*show_quota, Some(false), "{entry}");
+        assert_eq!(
+            credential,
+            &CredentialRef::Env { var: key.into() },
+            "{entry}"
+        );
+        assert_eq!(format!("{saved_kind:?}"), format!("{kind:?}"), "{entry}");
+
+        // Read back → edit again → fetch models.
+        let (mut screen, before) = settings_with(view_of_saved(&saved));
+        screen
+            .harness
+            .get_by_role_and_label(Role::Button, alias)
+            .click();
+        screen.harness.run_steps(8);
+        screen.harness.get_by_label_contains(entry);
+        assert!(
+            screen.harness.query_all_by_value(key).next().is_some(),
+            "{entry}: {key} in the form"
+        );
+        fetch_models_of(&mut screen, alias, &[model, "listed-by-the-gateway"]);
+        screen.harness.get_by_label("listed-by-the-gateway");
+        assert_english(&screen, &before);
+
+        // The picker names the dedicated kind for the alias and lists its models.
+        let choices = ProjectModelChoices {
+            project: ProjectId::new("p").unwrap(),
+            profiles: vec![ModelProfileChoice {
+                name: alias.into(),
+                provider_type: kind,
+                models: vec![model.into(), "listed-by-the-gateway".into()],
+                default_model: Some(model.into()),
+                effort_levels: Default::default(),
+            }],
+            worker: RoleModelChoice {
+                model: model.into(),
+                reasoning_effort: None,
+            },
+            orchestrator: RoleModelChoice {
+                model: model.into(),
+                reasoning_effort: None,
+            },
+        };
+        let summaries = profiles(&choices);
+        let rows = picker_rows(&summaries, label);
+        let listed: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PickerRow::Model(option) => Some((
+                    option.preference.profile.as_str(),
+                    option.preference.model.as_deref(),
+                    option.provider,
+                )),
+                PickerRow::Automatic => None,
+            })
+            .collect();
+        assert!(
+            listed.contains(&(alias, Some(model), label)),
+            "{entry}: {listed:?}"
+        );
+        assert!(
+            listed.contains(&(alias, Some("listed-by-the-gateway"), label)),
+            "{entry}: {listed:?}"
+        );
+    }
+}

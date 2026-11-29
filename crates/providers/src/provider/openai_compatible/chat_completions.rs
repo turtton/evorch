@@ -8,7 +8,10 @@ use event_bus::EventBus;
 use crate::auth::ProviderAuth;
 use crate::error::ProviderError;
 use crate::http::stream::{WireStreamInterpreter, adapt_sse_stream};
-use crate::http::{UsageEmitter, build_http_client, map_request_error, map_response_error};
+use crate::http::{
+    UsageEmitter, build_http_client, build_http_client_without_redirects, map_request_error,
+    map_response_error,
+};
 use crate::message::{ChatRequest, ChatResponse};
 use crate::observe::AttemptObserver;
 use crate::stream::DeltaStream;
@@ -115,8 +118,14 @@ impl ChatCompletionsClient {
     /// # Errors
     /// reqwest クライアントの構築に失敗した場合 [`ProviderError`] を返す。
     pub(crate) fn new(config: ChatCompletionsConfig) -> Result<Self, ProviderError> {
+        // A hosted gateway receives an API key it must never hand to a redirect target.
+        let http = if config.headers == ChatHeaders::Generic {
+            build_http_client(None)?
+        } else {
+            build_http_client_without_redirects(None)?
+        };
         Ok(Self {
-            http: build_http_client(None)?,
+            http,
             output_limit_field: config.output_limit_field,
             endpoint: format!("{}/chat/completions", config.base_url.trim_end_matches('/')),
             provider_label: config.provider_label,

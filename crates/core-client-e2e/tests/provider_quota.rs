@@ -118,6 +118,14 @@ async fn refresh(actions: &tokio::sync::mpsc::Sender<Action>, tag: u64, id: &str
         .await
         .unwrap();
 }
+/// Replaces the config in one step, so the host never reads a half-written file as a changed
+/// profile.
+fn write_config(root: &std::path::Path, text: impl AsRef<[u8]>) {
+    let scratch = root.join("config.toml.next");
+    std::fs::write(&scratch, text).unwrap();
+    std::fs::rename(scratch, root.join("config.toml")).unwrap();
+}
+
 const CONFIG: &str = r#"version = 3
 [providers.work]
 provider_type = "openai-codex"
@@ -150,7 +158,7 @@ async fn launch(config: &str) -> Rig {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("config.toml"), config).unwrap();
-    let (calls, received) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
     let boot = with_fetch(
         Arc::new(move |profile, _| {
             let calls = calls.clone();
@@ -174,6 +182,9 @@ async fn launch(config: &str) -> Rig {
     )
     .await
     .unwrap();
+    // Host construction, including subscription profiles, does not fetch: checked before any
+    // client exists to ask for the quota.
+    assert!(received.try_recv().is_err());
     let identity = core_instance::ConfigIdentity::new(&root.join("config")).unwrap();
     let instance = evorch_core::instance::Instance::acquire(
         &core_instance::LaunchGuard::acquire(&identity).unwrap(),
@@ -250,9 +261,7 @@ impl Rig {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
-    // Host construction, including subscription profiles, does not fetch.
     let mut rig = launch(CONFIG).await;
-    assert!(rig.received.try_recv().is_err());
     until(&mut rig.window, |w| !profiles(w).is_empty()).await;
     rig.window.get_by_label("Codex · work · loading…");
     let (profile, answer) = rig.received.recv().await.unwrap();
@@ -306,20 +315,12 @@ async fn quota_updates_and_profile_switch_reach_footer_without_manual_reload() {
     rig.window.get_by_label("Codex · work · 75% 5h");
     assert!(rig.received.try_recv().is_err());
     // The existing profile setting controls both display and acquisition.
-    std::fs::write(
-        rig.root.join("config.toml"),
-        format!("{CONFIG}\nshow_quota = false\n"),
-    )
-    .unwrap();
+    write_config(&rig.root, format!("{CONFIG}\nshow_quota = false\n"));
     refresh(&rig.actions, 999, "quota-off").await;
     until(&mut rig.window, |w| profiles(w).is_empty()).await;
     assert!(rig.window.query_by_label_contains("Codex").is_none());
     assert!(rig.received.try_recv().is_err());
-    std::fs::write(
-        rig.root.join("config.toml"),
-        format!("{CONFIG}\nshow_quota = true\n"),
-    )
-    .unwrap();
+    write_config(&rig.root, format!("{CONFIG}\nshow_quota = true\n"));
     refresh(&rig.actions, 1000, "quota-on").await;
     until(&mut rig.window, |w| !profiles(w).is_empty()).await;
     rig.window.get_by_label("Codex · work · loading…");
@@ -404,14 +405,13 @@ async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() 
     rig.window.get_by_label("$32.68 remaining");
 
     // Switching one profile off removes it from the footer and Usage, and only it.
-    std::fs::write(
-        rig.root.join("config.toml"),
+    write_config(
+        &rig.root,
         GATEWAYS.replace(
             "api_key_env = \"EVORCH_E2E_NW_KEY\"",
             "api_key_env = \"EVORCH_E2E_NW_KEY\"\nshow_quota = false",
         ),
-    )
-    .unwrap();
+    );
     refresh(&rig.actions, 2000, "nw-off").await;
     until(&mut rig.window, |w| profiles(w).len() == 1).await;
     assert!(rig.window.query_by_label_contains("Neuralwatt").is_none());
@@ -424,7 +424,7 @@ async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() 
     );
 
     // Switching it back on fetches it once.
-    std::fs::write(rig.root.join("config.toml"), GATEWAYS).unwrap();
+    write_config(&rig.root, GATEWAYS);
     refresh(&rig.actions, 2001, "nw-on").await;
     answer_next(&mut rig, "nw").await;
     until(&mut rig.window, |w| {
@@ -432,5 +432,151 @@ async fn hosted_gateway_quotas_follow_each_profile_switch_in_footer_and_usage() 
     })
     .await;
     rig.window.get_by_label("$32.68 remaining");
+    rig.shutdown().await;
+}
+
+fn go_off() -> String {
+    GATEWAYS.replace(
+        "api_key_env = \"EVORCH_E2E_GO_KEY\"",
+        "api_key_env = \"EVORCH_E2E_GO_KEY\"\nshow_quota = false",
+    )
+}
+
+/// Both gateway profiles asked once and answered, and shown as ready.
+async fn both_ready(rig: &mut Rig) {
+    until(&mut rig.window, |w| profiles(w).len() == 2).await;
+    let mut asked = vec![
+        rig.received.recv().await.unwrap(),
+        rig.received.recv().await.unwrap(),
+    ];
+    asked.sort_by(|a, b| a.0.cmp(&b.0));
+    for (profile, answer) in asked {
+        answer.send(Ok(gateway_windows(&profile))).unwrap();
+    }
+    until(&mut rig.window, |w| {
+        profiles(w).len() == 2 && profiles(w).iter().all(|q| q.state == QuotaState::Ready)
+    })
+    .await;
+}
+
+// Given: both gateway profiles showing their quota
+// When: OpenCode Go alone is switched off
+// Then: its chip and its Usage rows go and the other profile's stay, with no new fetch
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_opencode_go_off_alone_leaves_neuralwatt_in_footer_and_usage() {
+    let mut rig = launch(GATEWAYS).await;
+    both_ready(&mut rig).await;
+    rig.window.get_by_label("70.0%");
+
+    write_config(&rig.root, go_off());
+    refresh(&rig.actions, 3000, "go-off").await;
+    until(&mut rig.window, |w| profiles(w).len() == 1).await;
+    assert!(rig.window.query_by_label_contains("OpenCode Go").is_none());
+    assert!(rig.window.query_by_label("70.0%").is_none());
+    rig.window
+        .get_by_label("Neuralwatt · nw · Balance $32.68 remaining");
+    rig.window.get_by_label("$32.68 remaining");
+    assert!(rig.received.try_recv().is_err());
+    rig.shutdown().await;
+}
+
+// Given: a profile that has been switched off while its fetch was still in flight
+// When: the answer to that fetch arrives, and the profile is switched on again
+// Then: the old answer is refused (nobody is left to take it), the profile shows as loading
+//       in footer and Usage, and only the answer to the new fetch fills it in
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_arrives_after_the_profile_went_off_is_never_shown() {
+    let mut rig = launch(GATEWAYS).await;
+    until(&mut rig.window, |w| profiles(w).len() == 2).await;
+    let mut asked = vec![
+        rig.received.recv().await.unwrap(),
+        rig.received.recv().await.unwrap(),
+    ];
+    asked.sort_by(|a, b| a.0.cmp(&b.0));
+    let (go, mut go_answer) = asked.remove(0);
+    let (nw, nw_answer) = asked.remove(0);
+    assert_eq!((go.as_str(), nw.as_str()), ("go", "nw"));
+    nw_answer.send(Ok(gateway_windows("nw"))).unwrap();
+    // Go is still being fetched when it is switched off.
+    write_config(&rig.root, go_off());
+    refresh(&rig.actions, 3001, "go-off").await;
+    until(&mut rig.window, |w| {
+        profiles(w).len() == 1 && profiles(w)[0].state == QuotaState::Ready
+    })
+    .await;
+    go_answer.closed().await;
+    assert!(
+        go_answer.send(Ok(gateway_windows("go"))).is_err(),
+        "the fetch of a profile that went off is dropped, not delivered"
+    );
+    assert!(rig.window.query_by_label_contains("OpenCode Go").is_none());
+    assert!(rig.window.query_by_label("70.0%").is_none());
+
+    // Switched on again: a fresh fetch starts from loading, and the dropped one shows nothing.
+    write_config(&rig.root, GATEWAYS);
+    refresh(&rig.actions, 3002, "go-on").await;
+    let (profile, answer) = rig.received.recv().await.unwrap();
+    assert_eq!(profile, "go");
+    until(&mut rig.window, |w| {
+        profiles(w)
+            .iter()
+            .any(|q| q.profile == "go" && q.state == QuotaState::Loading)
+    })
+    .await;
+    rig.window.get_by_label("OpenCode Go · go · loading…");
+    assert!(rig.window.query_by_label("70.0%").is_none());
+    answer.send(Ok(gateway_windows("go"))).unwrap();
+    until(&mut rig.window, |w| {
+        profiles(w)
+            .iter()
+            .any(|q| q.profile == "go" && q.state == QuotaState::Ready)
+    })
+    .await;
+    rig.window.get_by_label("OpenCode Go · go · 70% 5h");
+    rig.window.get_by_label("70.0%");
+    rig.shutdown().await;
+}
+
+// Given: a gateway profile that showed its quota and whose next fetch fails
+// When: the failure is shown
+// Then: footer and Usage keep the last value and mark it stale; switching the profile off
+//       then removes it from both
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_failed_refresh_keeps_the_last_gateway_value_marked_stale() {
+    let mut rig = launch(GATEWAYS).await;
+    both_ready(&mut rig).await;
+    // The next period is due; the virtual clock reaches it while everything waits.
+    let mut asked = vec![
+        rig.received.recv().await.unwrap(),
+        rig.received.recv().await.unwrap(),
+    ];
+    asked.sort_by(|a, b| a.0.cmp(&b.0));
+    let (go, go_answer) = asked.remove(0);
+    let (nw, nw_answer) = asked.remove(0);
+    assert_eq!((go.as_str(), nw.as_str()), ("go", "nw"));
+    nw_answer.send(Ok(gateway_windows("nw"))).unwrap();
+    go_answer
+        .send(Err(QuotaIssue {
+            code: QuotaIssueCode::Http,
+            http_status: Some(429),
+        }))
+        .unwrap();
+    until(&mut rig.window, |w| {
+        profiles(w)
+            .iter()
+            .any(|q| q.profile == "go" && q.state == QuotaState::Stale)
+    })
+    .await;
+    rig.window.get_by_label("OpenCode Go · go · 70% 5h · stale");
+    rig.window.get_by_label("70.0%");
+    rig.window.get_by_label_contains("Stale");
+    rig.window
+        .get_by_label("Neuralwatt · nw · Balance $32.68 remaining");
+
+    write_config(&rig.root, go_off());
+    refresh(&rig.actions, 3003, "go-off").await;
+    until(&mut rig.window, |w| profiles(w).len() == 1).await;
+    assert!(rig.window.query_by_label_contains("OpenCode Go").is_none());
+    assert!(rig.window.query_by_label_contains("Stale").is_none());
     rig.shutdown().await;
 }

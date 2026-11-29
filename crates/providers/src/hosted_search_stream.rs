@@ -20,7 +20,7 @@ pub(crate) struct SearchDialect {
     /// Provider name used in error details.
     pub(crate) label: &'static str,
     /// Whether a structured error object explicitly rejects the search tool.
-    pub(crate) explicit_unsupported: fn(&Value) -> bool,
+    pub(crate) explicit_unsupported: fn(&Value, bool) -> bool,
     /// Probe an endpoint that may not implement the completion format.
     ///
     /// A fully read response without a completed `web_search_call` and at least one
@@ -35,6 +35,12 @@ impl SearchDialect {
         ProviderError::InvalidSse {
             detail: format!("{} web search {detail}", self.label),
         }
+    }
+
+    /// A completed call must be identifiable. The probing dialect also refuses an ID of
+    /// blanks only, which names nothing; the Codex dialect keeps its existing rule.
+    fn valid_call_id(self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| !id.is_empty() && !(self.probe_compatibility && id.trim().is_empty()))
     }
 
     /// Classify a failure to understand an otherwise successful response.
@@ -150,17 +156,21 @@ impl SearchStream {
                 }));
             }
             "response.failed" | "error" => {
-                let error = if event == "response.failed" {
-                    &value["response"]["error"]
+                // `nested` tells whether the error object sat under an `error` key or the
+                // event itself was taken for it.
+                let (error, nested) = if event == "response.failed" {
+                    (&value["response"]["error"], true)
                 } else {
-                    value.get("error").unwrap_or(&value)
+                    value
+                        .get("error")
+                        .map_or((&value, false), |error| (error, true))
                 };
                 let status = value
                     .get("status")
                     .or_else(|| value.get("status_code"))
                     .and_then(Value::as_u64);
                 if status.is_none_or(|status| status == 400)
-                    && (dialect.explicit_unsupported)(error)
+                    && (dialect.explicit_unsupported)(error, nested)
                 {
                     return Err(HostedWebSearchError::Unsupported);
                 }
@@ -189,7 +199,7 @@ fn decode_output(
     for item in items {
         match item["type"].as_str() {
             Some("web_search_call") => {
-                if item["status"] != "completed" || item["id"].as_str().is_none_or(str::is_empty) {
+                if item["status"] != "completed" || !dialect.valid_call_id(item["id"].as_str()) {
                     return Err(dialect.invalid("call is not completed"));
                 }
                 searched = true;

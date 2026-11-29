@@ -7,6 +7,7 @@
 // once per old test file, exactly as when each file was its own binary.
 #![allow(clippy::duplicate_mod)]
 
+mod hosted_gateway_hardening;
 mod hosted_gateway_quota;
 mod hosted_gateways;
 mod kimi_quota;

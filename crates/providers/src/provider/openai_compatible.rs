@@ -216,19 +216,37 @@ impl ProviderClient for OpenAiCompatibleClient {
             .stream(
                 auth,
                 request,
-                OpenAiCompatibleInterpreterAdapter(OpenAiStreamInterpreter::new()),
+                OpenAiCompatibleInterpreterAdapter::new(self.gateway.is_some()),
             )
             .await
     }
 }
 
-struct OpenAiCompatibleInterpreterAdapter(OpenAiStreamInterpreter);
+struct OpenAiCompatibleInterpreterAdapter {
+    interpreter: OpenAiStreamInterpreter,
+    /// A hosted gateway that sent no usage chunk has not measured zero tokens; the pump
+    /// then records the usage as missing instead of emitting and observing a zero. The
+    /// other compatible endpoints keep their existing handling.
+    missing_usage_is_unreported: bool,
+    reported: bool,
+}
+
+impl OpenAiCompatibleInterpreterAdapter {
+    fn new(missing_usage_is_unreported: bool) -> Self {
+        Self {
+            interpreter: OpenAiStreamInterpreter::new(),
+            missing_usage_is_unreported,
+            reported: true,
+        }
+    }
+}
 
 impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
     fn interpret(&mut self, frame: SseFrame) -> Result<FrameInterpretation, ProviderError> {
-        let events = self.0.interpret(&frame)?;
-        let completion = if self.0.is_done() {
-            let (usage, reason) = self.0.take_result();
+        let events = self.interpreter.interpret(&frame)?;
+        let completion = if self.interpreter.is_done() {
+            let (usage, reason) = self.interpreter.take_result();
+            self.reported = usage.is_some() || !self.missing_usage_is_unreported;
             Some((
                 usage.unwrap_or_default(),
                 reason.unwrap_or(FinishReason::Stop),
@@ -241,5 +259,9 @@ impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
 
     fn finish(&mut self) -> Result<FrameInterpretation, ProviderError> {
         Ok(FrameInterpretation::default())
+    }
+
+    fn usage_reported(&self) -> bool {
+        self.reported
     }
 }

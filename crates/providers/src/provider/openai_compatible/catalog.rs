@@ -52,11 +52,33 @@ pub(super) async fn list_chat_models(
     let request = build_http_client_without_redirects(Some(CATALOG_TIMEOUT))?
         .get(gateway.models_url(base_url))
         .bearer_auth(&auth.api_key);
-    let list: ModelList = crate::models::fetch_list(request).await?;
+    let list: ModelList = crate::models::fetch_list(request).await.map_err(sanitize)?;
     Ok(list
         .data
         .into_iter()
         .filter(|entry| entry.is_chat(gateway))
         .map(|entry| entry.id)
         .collect())
+}
+
+/// What a failed listing may say. The status and kind are kept; the response body, the URL
+/// and the parser's excerpt are replaced by fixed text because the error reaches
+/// diagnostics, and an upstream or proxy can echo a secret into any of them.
+fn sanitize(error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::Http { status, .. } => ProviderError::Http {
+            status,
+            body: "the model list request was rejected".into(),
+        },
+        ProviderError::Transport { .. } => ProviderError::Transport {
+            message: "the model list request could not be completed".into(),
+        },
+        ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {
+            detail: "the model list response is not valid JSON".into(),
+        },
+        ProviderError::Request(_) => {
+            ProviderError::Request("the model list response is unusable".into())
+        }
+        other => other,
+    }
 }
