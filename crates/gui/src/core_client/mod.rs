@@ -1280,6 +1280,8 @@ impl CoreClientScreen {
                 effect,
             );
         }
+        let shared_state: &mut Shared = &mut shared;
+        shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
             // The branch is shown when the person is still where they pressed; a person who
             // moved on keeps their screen.

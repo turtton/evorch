@@ -1,5 +1,6 @@
 use super::*;
 use crate::core_client::branches::Branching;
+use workbench_protocol::namespaces::workspace::ThreadDetail;
 use workbench_protocol::{ids::PageCursor, wire::Revision};
 
 fn thread(id: &str, origin: Option<(&str, &str, u64)>, lane: bool) -> ThreadSummary {
@@ -303,9 +304,33 @@ fn footers<'a>(
     branching: &'a Branching,
     project: &'a ProjectId,
     shown: &'a ThreadId,
+    details: &'a BTreeMap<String, ThreadDetail>,
 ) -> Footers<'a> {
-    let view = BranchView { project, branching };
+    let view = BranchView {
+        project,
+        branching,
+        details,
+    };
     Footers::new(cache, view, shown)
+}
+
+/// What the workspace read of `id`: a thread of the given lineage (none: a conversation of
+/// its own).
+fn details(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, ThreadDetail> {
+    entries
+        .iter()
+        .map(|(id, lineage)| {
+            let detail = serde_json::from_value(serde_json::json!({
+                "thread": id, "project": "p", "title": id,
+                "lineage": lineage,
+                "model_choice": {"type": "role_default"}, "extra_read_dirs": [],
+                "archived": false, "pinned": false,
+                "revision": "1",
+            }))
+            .unwrap();
+            ((*id).to_owned(), detail)
+        })
+        .collect()
 }
 
 fn point(run: &str, len: u64) -> Point {
@@ -331,7 +356,8 @@ fn the_versions_of_a_turn_are_its_owner_and_its_forks() {
         .insert("rewind".into(), thread("rewind", None, false));
     let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
     let shown = id("parent");
-    let footers = footers(&cache, &branching, &project, &shown);
+    let details = details(&[("parent", None)]);
+    let footers = footers(&cache, &branching, &project, &shown, &details);
     let versions = |point: &Point| {
         footers
             .versions(&id("parent"), point)
@@ -342,6 +368,37 @@ fn the_versions_of_a_turn_are_its_owner_and_its_forks() {
     assert_eq!(versions(&point("run-p", 2)), ["parent", "fork-a", "fork-b"]);
     assert_eq!(versions(&point("run-p", 5)), ["parent", "later-turn"]);
     assert_eq!(versions(&point("run-p", 4)), ["parent"]);
+}
+
+// Given: a turn owned by an old rewind (and by a thread whose detail is not read yet), each
+//        with two forks of the turn
+// Then: the owner is not among the versions, only its forks are; a conversation of its own
+//       whose detail names no lineage still is
+#[test]
+fn an_old_rewind_or_an_unread_owner_is_not_listed_as_the_original_version() {
+    let mut cache = cache_with_parent();
+    for owner in ["rewound", "unread"] {
+        cache
+            .threads
+            .insert(owner.into(), thread(owner, None, false));
+        for fork in ["a", "b"] {
+            add_branch(&mut cache, &format!("{owner}-{fork}"), owner, "run-p", 2);
+        }
+    }
+    let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
+    let shown = id("parent");
+    let details = details(&[("parent", None), ("rewound", Some("rewind"))]);
+    let footers = footers(&cache, &branching, &project, &shown, &details);
+    let versions = |owner: &str| {
+        footers
+            .versions(&id(owner), &point("run-p", 2))
+            .iter()
+            .map(|v| v.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions("rewound"), ["rewound-a", "rewound-b"]);
+    assert_eq!(versions("unread"), ["unread-a", "unread-b"]);
+    assert_eq!(versions("parent"), ["parent"]);
 }
 
 // Given: boundary rows of a root worker run, a subagent run, an advisor run, a run the cache
@@ -368,7 +425,8 @@ fn only_a_completed_turn_of_a_root_chat_outside_a_lane_gets_a_footer() {
         .insert("run-lane".into(), run("run-lane", "lane", "worker", None));
     let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
     let shown = id("parent");
-    let footers = footers(&cache, &branching, &project, &shown);
+    let details = details(&[("parent", None)]);
+    let footers = footers(&cache, &branching, &project, &shown, &details);
     let boundary = |thread: &str, run: &str| row(thread, run, 2, "turn_boundary", Some(2));
     assert!(footers.wants(&boundary("parent", "run-p")));
     assert!(footers.wants(&boundary("parent", "run-orc")));

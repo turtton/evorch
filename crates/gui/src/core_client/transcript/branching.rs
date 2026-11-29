@@ -326,12 +326,16 @@ impl<'a> Footers<'a> {
             && !self.view.is_lane(self.cache, &message.thread)
     }
 
-    /// The conversation that owns the turn, then the forks of it.
+    /// The conversation that owns the turn (unless it is an old rewind, which is never a
+    /// version), then the forks of it.
     pub(super) fn versions(&self, owner: &ThreadId, point: &Point) -> Vec<&'a ThreadSummary> {
         let Some(owner_summary) = self.cache.threads.get(owner.as_str()) else {
             return Vec::new();
         };
-        let mut versions = vec![owner_summary];
+        let mut versions = Vec::new();
+        if self.view.is_original(self.cache, owner) {
+            versions.push(owner_summary);
+        }
         if let Some(forks) = self.forks.get(&(owner, &point.run, point.context_len)) {
             versions.extend(
                 forks
@@ -378,7 +382,7 @@ impl<'a> Footers<'a> {
                 ui.label(muted("分岐を作成中…"));
             }
             if versions.len() > 1 {
-                self.version_controls(ui, &versions, effects);
+                self.version_controls(ui, owner, &versions, effects);
             }
         });
         if let Some(reason) = branching.refusal(owner, &point) {
@@ -411,6 +415,7 @@ impl<'a> Footers<'a> {
     fn version_controls(
         &self,
         ui: &mut Ui,
+        owner: &ThreadId,
         versions: &[&ThreadSummary],
         effects: &mut Vec<Effect>,
     ) {
@@ -434,7 +439,7 @@ impl<'a> Footers<'a> {
             muted(format!("版 {}/{}", current + 1, versions.len())),
             |ui| {
                 for (at, version) in versions.iter().enumerate() {
-                    let label = if at == 0 {
+                    let label = if &version.id == owner {
                         format!("版 {} (元): {}", at + 1, version.title)
                     } else {
                         format!("版 {}: {}", at + 1, version.title)

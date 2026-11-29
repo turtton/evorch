@@ -967,6 +967,22 @@ async fn reconcile_uncertain(
                         s.status = error.to_string();
                     }),
                     CommandReceiptState::Unknown => {
+                        if let Pending::Branch { thread } = &pending {
+                            // Creating a branch is named by its destination, so it is not
+                            // asked about again: the projection settles it, or the person
+                            // presses again and the core answers the same thread.
+                            update(shared, ctx, |s| {
+                                s.outcome_unknown.remove(request.as_str());
+                                s.branching.unsettled(
+                                    thread,
+                                    format!(
+                                        "コアが分岐の作成を確認できませんでした（{request}）。再送はしていません。もう一度押すと同じ分岐を再試行します"
+                                    ),
+                                );
+                                s.status = format!("Outcome unknown: {request}. Not resent.");
+                            });
+                            continue;
+                        }
                         update(shared, ctx, |s| {
                             s.status = format!("Outcome unknown: {request}. Not resent.")
                         });
@@ -1632,6 +1648,100 @@ mod tests {
         assert_eq!(target_of_command(&retry), Some(&target));
     }
 
+    // Given: a branch whose reply was lost and whose receipt the core cannot give after the
+    //        reconnect
+    // Then: the receipt is not asked for again and nothing is resent; the same press names the
+    //       same destination, and a projection that holds the thread settles it as created
+    #[tokio::test]
+    async fn a_branch_with_an_unknown_receipt_is_pressed_again_for_the_same_thread_or_settled_by_the_projection()
+     {
+        use super::super::branches::{BranchRequest, Point, target_of_command};
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            queries::CommandReceipt,
+        };
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let ctx = egui::Context::default();
+        let (mut uncertain, mut held) = (Vec::new(), Vec::new());
+        let request = BranchRequest {
+            project: ProjectId::new("p").unwrap(),
+            from: ThreadId::new("parent").unwrap(),
+            parent: ThreadId::new("parent").unwrap(),
+            point: Point {
+                run: workbench_protocol::ids::RunId::new("run").unwrap(),
+                context_len: workbench_protocol::wire::MessageCount(2),
+            },
+        };
+        let (parent, point) = (request.parent.clone(), request.point.clone());
+        let command = shared
+            .lock()
+            .unwrap()
+            .branching
+            .begin(request.clone())
+            .unwrap();
+        let target = target_of_command(&command).unwrap().clone();
+        let pending = Pending::command(&command, None);
+
+        let (client, mut core) = connect().await;
+        let (_, request_id) = tokio::join!(
+            send_command(&client, &shared, &ctx, &mut uncertain, command, pending),
+            async {
+                let request = core.recv_request().await.unwrap();
+                core.close();
+                request.request_id
+            },
+        );
+        assert_eq!(uncertain.len(), 1);
+        assert!(shared.lock().unwrap().branching.creating(&parent, &point));
+
+        let (client, mut core) = connect().await;
+        tokio::join!(
+            reconcile_uncertain(&client, &shared, &ctx, &mut uncertain, &mut held),
+            async {
+                let asked = core.recv_request().await.unwrap();
+                core.reply(
+                    &asked.request_id,
+                    ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+                        ProjectionReply::CommandReceipt(CommandReceipt {
+                            request_id: request_id.clone(),
+                            state: CommandReceiptState::Unknown,
+                        }),
+                    ))),
+                );
+            },
+        );
+        assert!(uncertain.is_empty(), "it is not asked about again");
+        assert!(held.is_empty());
+        {
+            let mut state = shared.lock().unwrap();
+            assert!(state.outcome_unknown.is_empty());
+            assert!(!state.branching.creating(&parent, &point));
+            assert!(state.branching.refusal(&parent, &point).is_some());
+            let retry = state.branching.begin(request.clone()).unwrap();
+            assert_eq!(target_of_command(&retry), Some(&target));
+        }
+
+        // The projection that follows holds the thread: the branch is settled as created.
+        let summary = serde_json::from_value(serde_json::json!({
+            "id": target.as_str(), "project": "p", "title": "t", "state": "idle",
+            "branch_origin": {
+                "parent_thread": "parent",
+                "point": {"source_run_id": "run", "context_len": "2"},
+            },
+            "revision": "1", "updated_at": "1",
+        }))
+        .unwrap();
+        let mut state = shared.lock().unwrap();
+        state.cache.threads.insert(target.to_string(), summary);
+        let state = &mut *state;
+        state.branching.settle(&state.cache);
+        assert_eq!(state.branching.take_created().unwrap().target, target);
+        assert!(!state.branching.creating(&parent, &point));
+        assert!(state.branching.refusal(&parent, &point).is_none());
+        drop(client);
+        core.close();
+        assert!(core.recv_request().await.is_none(), "nothing was resent");
+    }
     #[tokio::test(start_paused = true)]
     async fn disconnect_keeps_unwritten_input_but_never_replays_queued_commands() {
         let (tx, mut rx) = mpsc::channel(4);

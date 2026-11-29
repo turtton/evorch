@@ -275,6 +275,13 @@ fn every_completed_turn_offers_one_branch_and_no_version_without_a_fork() {
 fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
     for reply_first in [true, false] {
         let (mut screen, core) = world(&[], &[], 100);
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .runs
+            .insert("run-1".into(), run("run-1", "thr-1", "orchestrator"));
         read_first_page(&screen, &core, "thr-1");
         let mut ledger = Ledger::default();
         drive(&mut screen, &core, &mut ledger);
@@ -327,11 +334,35 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
         }
         screen.shared.lock().unwrap().branching.created(&target);
         screen.harness.run_steps(2);
-        assert_eq!(selected(&screen), target.as_str());
         if reply_first {
+            // The core accepted it, but the projection does not hold the thread yet: the
+            // composer could not know the role reserved for it, so the screen stays where it
+            // is, still creating, and a press of the same turn sends nothing.
+            assert_eq!(selected(&screen), "thr-1");
+            assert!(shows(&screen, "分岐を作成中…"));
+            screen
+                .harness
+                .query_all_by_label(BRANCH)
+                .nth(1)
+                .unwrap()
+                .click();
+            drive(&mut screen, &core, &mut ledger);
+            assert_eq!(ledger.branch_commands().len(), 1);
             announce(&screen);
         }
         drive(&mut screen, &core, &mut ledger);
+        assert_eq!(selected(&screen), target.as_str());
+        // The first frame the branch is selected in already holds the composer to the role
+        // of the conversation it was made from.
+        let activity = {
+            let shared = screen.shared.lock().unwrap();
+            super::super::conversation::activity(&shared.cache, &target, None)
+        };
+        assert!(activity.started);
+        assert_eq!(
+            activity.role(workbench_protocol::commands::ComposerRole::Worker),
+            workbench_protocol::commands::ComposerRole::Orchestrator
+        );
         assert!(shows(&screen, "You: one question"));
         assert!(shows(&screen, "two reply"));
         assert!(
@@ -769,4 +800,127 @@ fn a_run_tab_draws_no_footer() {
         "the run tab shows its rows"
     );
     assert_eq!(footers(&screen), in_conversation);
+}
+
+// Given: a branch whose own history has older pages not read, its newest page tall enough to
+//        fill the view, and a parent not read yet
+// When: the branch is selected, and its own older page is not read (nothing is scrolled to it)
+// Then: the parent's pages are asked for one after another until the branch point is found,
+//       nothing of the parent shows above the unread rows of the branch, and the unread
+//       stretch of the branch is named
+#[test]
+fn a_branch_with_its_own_unread_history_still_reads_the_parent_without_scrolling() {
+    let tall = "line\n".repeat(120);
+    let own: Vec<_> = (0..4)
+        .map(|at| {
+            row(
+                "thr-branch-f",
+                "run-f",
+                at,
+                "assistant",
+                &format!("{tall}own{at}"),
+                None,
+            )
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-f", "thr-1", "run-1", 2)],
+        &[("thr-branch-f", own)],
+        3,
+    );
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("run-f".into(), run("run-f", "thr-branch-f", "worker"));
+    select(&mut screen, "thr-branch-f");
+    // The branch's own older page is never answered: whatever asks for it, its history stays
+    // unread, as before a person scrolls up to it. Everything else is answered.
+    let mut ledger = Ledger::default();
+    for _ in 0..40 {
+        let mut answered = false;
+        for action in screen.settle() {
+            if let Action::History(thread, None, older) = action {
+                ledger.reads.push((thread.to_string(), older));
+                if !(thread.as_str() == "thr-branch-f" && older) {
+                    core.answer(&screen, &thread, older);
+                    answered = true;
+                }
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    screen.harness.run_steps(2);
+    assert!(
+        ledger.reads.contains(&("thr-1".to_owned(), false)),
+        "{:?}",
+        ledger.reads
+    );
+    assert!(
+        ledger.older_reads("thr-1") >= 1,
+        "the parent is read back to the point: {:?}",
+        ledger.reads
+    );
+    assert!(
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .older
+            .get("thr-branch-f")
+            .is_some_and(Option::is_some)
+    );
+    assert!(!shows(&screen, "You: one question"));
+    assert!(
+        matches!(
+            super::super::transcript::branching::inheritance(
+                &screen.shared.lock().unwrap().cache,
+                &ThreadId::new("thr-branch-f").unwrap()
+            ),
+            super::super::transcript::branching::Inheritance::OwnUnread
+        ),
+        "the unread stretch of the branch's own history is named"
+    );
+}
+
+// Given: a turn owned by an old rewind with two forks
+// When: the rewind's conversation is opened
+// Then: its versions are the two forks, the rewind itself is not listed as the original, and
+//       the footer still offers to branch from it
+#[test]
+fn an_old_rewind_that_owns_the_turn_is_not_listed_among_its_versions() {
+    let own = turn("thr-branch-rw", "run-rw", 0, "rewound", 2);
+    let (mut screen, core) = world(
+        &[
+            ("thr-branch-wa", "thr-branch-rw", "run-rw", 2),
+            ("thr-branch-wb", "thr-branch-rw", "run-rw", 2),
+        ],
+        &[("thr-branch-rw", own)],
+        100,
+    );
+    add_threads(
+        &screen,
+        &[("thr-branch-rw", None)],
+        &[("run-rw", "thr-branch-rw", "worker")],
+    );
+    select(&mut screen, "thr-branch-rw");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "rewound reply"));
+    assert_eq!(footers(&screen), 1);
+    screen.harness.get_by_label("版 1/2").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label_contains("版 1: Branch thr-branch-wa");
+    screen
+        .harness
+        .get_by_label_contains("版 2: Branch thr-branch-wb");
+    assert!(screen.harness.query_by_label_contains("(元)").is_none());
+    assert!(screen.harness.query_by_label_contains("版 3").is_none());
 }

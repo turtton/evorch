@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use workbench_protocol::{
     commands::{Command, ForkSeed},
     ids::{ProjectId, RunId, ThreadId},
-    namespaces::ConversationCommand,
+    namespaces::{
+        ConversationCommand,
+        workspace::{LineageType, ThreadDetail},
+    },
     views::RunRole,
     wire::MessageCount,
 };
@@ -90,6 +93,14 @@ pub struct Branching {
     /// Branches whose reply is awaited, by destination. A reply that was lost stays here
     /// until the core's receipt settles it after a reconnect.
     inflight: BTreeMap<ThreadId, Attempt>,
+    /// Branches the core accepted whose thread the projection does not show yet. The branch
+    /// is shown once it does: until then the composer could not know the role the core
+    /// reserved for it, and the point is still being created as far as a press goes.
+    awaiting: BTreeMap<ThreadId, Attempt>,
+    /// Branches whose receipt the core could not give: neither made nor refused as far as
+    /// anyone can tell. They are not resent. The same press names the same destination
+    /// again, and a projection that shows the thread settles them.
+    unsettled: BTreeMap<ThreadId, Attempt>,
     refused: Option<Refused>,
     created: Option<Created>,
 }
@@ -113,6 +124,7 @@ impl Branching {
             fork_seed: request.point.seed(),
         });
         self.refused = None;
+        self.unsettled.remove(&target);
         self.inflight.insert(
             target.clone(),
             Attempt {
@@ -126,18 +138,67 @@ impl Branching {
         Some(command)
     }
 
-    /// The core has the thread (newly made, or made by an earlier send of the same press).
+    /// The core accepted the branch (newly made, or made by an earlier send of the same
+    /// press). It is shown once the projection has the thread ([`Self::settle`]).
     pub fn created(&mut self, target: &ThreadId) {
         let Some(attempt) = self.inflight.remove(target) else {
             return;
         };
-        self.targets.remove(&(attempt.parent, attempt.point));
         self.refused = None;
-        self.created = Some(Created {
-            project: attempt.project,
-            from: attempt.from,
-            target: attempt.target,
+        self.awaiting.insert(target.clone(), attempt);
+    }
+
+    /// The core could not say whether the thread was made. Nothing is resent; the person may
+    /// press again, which names the same destination, and a projection that has the thread
+    /// ends the doubt.
+    pub fn unsettled(&mut self, target: &ThreadId, reason: impl Into<String>) {
+        let Some(attempt) = self.inflight.remove(target) else {
+            return;
+        };
+        self.refused = Some(Refused {
+            parent: attempt.parent.clone(),
+            point: attempt.point.clone(),
+            reason: reason.into(),
         });
+        self.unsettled.insert(target.clone(), attempt);
+    }
+
+    /// Ends the attempts whose thread the projection shows as the fork of their point of
+    /// their parent in their project, however the reply or the receipt went. Such a thread
+    /// carries the reserved role the composer needs.
+    pub fn settle(&mut self, cache: &Cache) {
+        let shown = |attempt: &Attempt| {
+            cache
+                .threads
+                .get(attempt.target.as_str())
+                .is_some_and(|summary| {
+                    summary.project == attempt.project
+                        && summary.branch_origin.as_ref().is_some_and(|origin| {
+                            origin.parent_thread == attempt.parent
+                                && Point::of(&origin.point) == attempt.point
+                        })
+                })
+        };
+        for map in [&mut self.inflight, &mut self.awaiting, &mut self.unsettled] {
+            let done: Vec<_> = map
+                .iter()
+                .filter(|(_, attempt)| shown(attempt))
+                .map(|(target, _)| target.clone())
+                .collect();
+            for target in done {
+                let Some(attempt) = map.remove(&target) else {
+                    continue;
+                };
+                self.targets
+                    .remove(&(attempt.parent.clone(), attempt.point.clone()));
+                self.refused = None;
+                self.created = Some(Created {
+                    project: attempt.project,
+                    from: attempt.from,
+                    target: attempt.target,
+                });
+            }
+        }
     }
 
     /// The core did not make the thread, or the command was not sent. What the person saw
@@ -162,6 +223,7 @@ impl Branching {
     pub fn creating(&self, parent: &ThreadId, point: &Point) -> bool {
         self.inflight
             .values()
+            .chain(self.awaiting.values())
             .any(|attempt| &attempt.parent == parent && &attempt.point == point)
     }
 
@@ -185,11 +247,16 @@ impl Branching {
     }
 }
 
+/// What a view without the workspace feature knows of the threads' details.
+pub static NO_DETAILS: BTreeMap<String, ThreadDetail> = BTreeMap::new();
+
 /// What the transcript needs to offer branching in the thread it draws.
 #[derive(Clone, Copy)]
 pub struct BranchView<'a> {
     pub project: &'a ProjectId,
     pub branching: &'a Branching,
+    /// The details of the threads the workspace read, which name a thread's lineage.
+    pub details: &'a BTreeMap<String, ThreadDetail>,
 }
 
 impl BranchView<'_> {
@@ -201,6 +268,20 @@ impl BranchView<'_> {
             .threads
             .get(thread.as_str())
             .is_some_and(|summary| summary.lane)
+    }
+
+    /// Whether `thread`, as the owner of a turn, is the original of the versions of that turn.
+    /// A fork is known by its origin; any other thread must be known not to be an old rewind
+    /// (a rewind replaces its source, and is never a version), which its detail says.
+    pub fn is_original(&self, cache: &Cache, thread: &ThreadId) -> bool {
+        let Some(summary) = cache.threads.get(thread.as_str()) else {
+            return false;
+        };
+        summary.branch_origin.is_some()
+            || self
+                .details
+                .get(thread.as_str())
+                .is_some_and(|detail| detail.lineage != Some(LineageType::Rewind))
     }
 }
 
@@ -231,6 +312,19 @@ pub fn start(
         shared.branching.failed(&target, reason);
         shared.status = reason.into();
     }
+}
+
+/// Whether `thread` is a branch that has not had its first message: it has its origin and no
+/// root run of its own. The core takes only a chat message there.
+pub fn is_unsent(cache: &Cache, thread: &ThreadId) -> bool {
+    cache
+        .threads
+        .get(thread.as_str())
+        .is_some_and(|summary| summary.branch_origin.is_some())
+        && !cache
+            .runs
+            .values()
+            .any(|run| &run.thread == thread && run.parent_run.is_none())
 }
 
 /// The role a thread's composer is held to before its first message: the role of the
@@ -284,6 +378,26 @@ mod tests {
         target_of_command(command).unwrap().clone()
     }
 
+    /// A projection holding `target` as the fork `request` asked for.
+    fn projection_of(target: &ThreadId, request: &BranchRequest) -> Cache {
+        let mut cache = Cache::default();
+        let summary = serde_json::from_value(serde_json::json!({
+            "id": target.as_str(), "project": request.project.as_str(), "title": "t",
+            "state": "idle",
+            "branch_origin": {
+                "parent_thread": request.parent.as_str(),
+                "point": {
+                    "source_run_id": request.point.run.as_str(),
+                    "context_len": request.point.context_len.0.to_string(),
+                },
+            },
+            "revision": "1", "updated_at": "1",
+        }))
+        .unwrap();
+        cache.threads.insert(target.to_string(), summary);
+        cache
+    }
+
     // Given: a press that the core refused, and one whose reply was lost
     // When: the same point is pressed again
     // Then: it names the same destination; once the thread exists, a press of the same
@@ -305,6 +419,7 @@ mod tests {
                 .is_none()
         );
         branching.created(&second);
+        branching.settle(&projection_of(&second, &request("r", 2)));
         let third = destination(&branching.begin(request("r", 2)).unwrap());
         assert_ne!(first, third);
         branching.failed(&third, "no");
@@ -313,8 +428,9 @@ mod tests {
     }
 
     // Given: a branch being created
-    // Then: a second press of the same point waits while another point is free, and a
-    //       reply for another destination changes nothing
+    // Then: a second press of the same point waits while another point is free, a reply for
+    //       another destination changes nothing, and the branch is offered for showing only
+    //       once the projection holds the thread, however early the reply came
     #[test]
     fn a_point_is_created_once_at_a_time() {
         let mut branching = Branching::default();
@@ -327,6 +443,15 @@ mod tests {
         assert!(branching.creating(&parent, &point));
         assert!(branching.take_created().is_none());
         branching.created(&target);
+        assert!(
+            branching.take_created().is_none(),
+            "the projection lacks the thread"
+        );
+        assert!(branching.creating(&parent, &point));
+        assert!(branching.begin(request("r", 2)).is_none());
+        branching.settle(&Cache::default());
+        assert!(branching.take_created().is_none());
+        branching.settle(&projection_of(&target, &request("r", 2)));
         assert!(!branching.creating(&parent, &point));
         let created = branching.take_created().unwrap();
         assert_eq!(created.target, target);
@@ -336,5 +461,45 @@ mod tests {
                 .target_of(&request("r", 2).parent, &request("r", 2).point)
                 .is_none()
         );
+    }
+
+    // Given: a thread of the same name that is not the fork of the pressed point
+    // Then: it does not end the attempt
+    #[test]
+    fn only_the_fork_of_the_pressed_point_settles_an_attempt() {
+        let mut branching = Branching::default();
+        let target = destination(&branching.begin(request("r", 2)).unwrap());
+        branching.settle(&projection_of(&target, &request("r", 4)));
+        branching.settle(&projection_of(&target, &request("other", 2)));
+        assert!(branching.take_created().is_none());
+        let mut foreign = request("r", 2);
+        foreign.project = ProjectId::new("elsewhere").unwrap();
+        branching.settle(&projection_of(&target, &foreign));
+        assert!(branching.take_created().is_none());
+    }
+
+    // Given: a branch whose reply was lost and whose receipt is unknown
+    // Then: a projection that holds the thread settles it as created; without one, a press
+    //       names the same destination again, with the reason shown meanwhile
+    #[test]
+    fn an_unsettled_branch_is_settled_by_the_projection_or_pressed_again() {
+        let mut branching = Branching::default();
+        let (parent, point) = (request("r", 2).parent, request("r", 2).point);
+        let target = destination(&branching.begin(request("r", 2)).unwrap());
+        branching.unsettled(&target, "Outcome unknown");
+        assert!(!branching.creating(&parent, &point));
+        assert_eq!(branching.refusal(&parent, &point), Some("Outcome unknown"));
+        branching.settle(&Cache::default());
+        assert!(branching.take_created().is_none());
+        assert_eq!(branching.refusal(&parent, &point), Some("Outcome unknown"));
+
+        let again = destination(&branching.begin(request("r", 2)).unwrap());
+        assert_eq!(again, target);
+        assert!(branching.refusal(&parent, &point).is_none());
+        branching.unsettled(&target, "Outcome unknown");
+        branching.settle(&projection_of(&target, &request("r", 2)));
+        assert_eq!(branching.take_created().unwrap().target, target);
+        assert!(branching.refusal(&parent, &point).is_none());
+        assert!(branching.target_of(&parent, &point).is_none());
     }
 }

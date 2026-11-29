@@ -166,6 +166,14 @@ fn extra_lane(id: &str) -> Option<Fixture> {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         return Some(thread(id, title, 0));
     }
+    // The old rewind of thr-1 the branching tests give a turn of its own.
+    if id == "thr-branch-rw" {
+        return Some(Fixture {
+            parent: Some(("thr-1", LineageType::Rewind)),
+            family: "thr-1",
+            ..thread("thr-branch-rw", "Branch thr-branch-rw", 0)
+        });
+    }
     // Threads the branching tests add to the cache: "Branch <id>".
     if BRANCH_THREADS.with_borrow(|threads| threads.contains(id)) {
         let title: &'static str = Box::leak(format!("Branch {id}").into_boxed_str());

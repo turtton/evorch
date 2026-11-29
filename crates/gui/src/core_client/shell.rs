@@ -534,6 +534,9 @@ impl TabViewer for Viewer<'_, '_> {
                 let branch = self.selection.project.as_ref().map(|project| BranchView {
                     project,
                     branching: self.io.branching,
+                    details: workspace.map_or(&branches::NO_DETAILS, |workspace| {
+                        &workspace.model().details
+                    }),
                 });
                 conversation::show(
                     ui,
