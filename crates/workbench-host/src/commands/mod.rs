@@ -18,7 +18,7 @@ pub(crate) use invocation::InvocationRun;
 mod lanes;
 mod question;
 mod recovery;
-pub use recovery::RootRecoveryGuard;
+pub use recovery::{RootRecoveryActivity, RootRecoveryGuard};
 mod root;
 mod stop;
 mod types;

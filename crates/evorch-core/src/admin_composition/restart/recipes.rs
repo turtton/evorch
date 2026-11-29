@@ -19,6 +19,7 @@ use workbench_host::{
     admin::{AdminFailure, AdminIo, AdminReader},
     areas::workspace::{SidebarArchiveReader, SidebarThreadArchive},
     bootstrap::BootstrappedHost,
+    commands::RootRecoveryActivity,
     ingress::CommandHost,
     lane::BindingObservation,
 };
@@ -35,6 +36,7 @@ pub struct HostRecipeSource {
 }
 struct Bindings {
     observed: BindingObservation,
+    recovery: RootRecoveryActivity,
     chats: BTreeMap<String, RunId>,
     goals: BTreeMap<String, RunId>,
     projects: BTreeMap<String, String>,
@@ -58,13 +60,15 @@ impl HostRecipeSource {
     fn bindings(&self) -> Result<Bindings, AdminFailure> {
         let host = self.host.lock().map_err(|_| unavailable())?;
         let service = host.service();
-        if service.root_recovery_in_flight() {
+        let recovery = service.observe_root_recovery();
+        if recovery.in_flight() {
             return Err(conflict());
         }
         let observed = service.lane_bindings().observe();
         // Only memory copies under CommandHost; all storage I/O is outside.
         Ok(Bindings {
             observed,
+            recovery,
             chats: service.bindings.chat_runs.clone(),
             goals: service.bindings.goal_runs.clone(),
             projects: service.bindings.goal_projects.clone(),
@@ -86,6 +90,7 @@ impl HostRecipeSource {
         cause: &mut Option<PreparationCause>,
     ) -> Result<ObservedRecipes, AdminFailure> {
         let bindings = self.bindings()?;
+        let recovery = bindings.recovery.clone();
         let initial = self
             .runtime
             .restart_recipe_inventory()
@@ -241,13 +246,7 @@ impl HostRecipeSource {
         // Evidence, not an admission reservation. Public preflight independently
         // binds this inventory to its opaque runtime observation.
         self.check_inventory(&members)?;
-        if self
-            .host
-            .lock()
-            .map_err(|_| unavailable())?
-            .service()
-            .root_recovery_in_flight()
-        {
+        if recovery.in_flight() {
             return Err(conflict());
         }
         if !recipes.bindings.is_current() {

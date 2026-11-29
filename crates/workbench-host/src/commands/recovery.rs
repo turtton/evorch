@@ -17,6 +17,20 @@ pub struct RootRecoveryGuard {
 }
 pub(super) type PendingRoots = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
 
+/// Allows restart to recheck the recovery fence without the command host.
+#[derive(Clone)]
+pub struct RootRecoveryActivity(PendingRoots);
+
+impl RootRecoveryActivity {
+    pub fn in_flight(&self) -> bool {
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
 impl RootRecoveryGuard {
     pub(crate) fn invalidated(&self) -> bool {
         self.invalidated.load(Ordering::Acquire)
@@ -35,12 +49,8 @@ impl Drop for RootRecoveryGuard {
     }
 }
 impl CommandService {
-    pub fn root_recovery_in_flight(&self) -> bool {
-        !self
-            .recovering_roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+    pub fn observe_root_recovery(&self) -> RootRecoveryActivity {
+        RootRecoveryActivity(self.recovering_roots.clone())
     }
 
     pub fn root_recovery_pending(&self, thread: &str) -> bool {

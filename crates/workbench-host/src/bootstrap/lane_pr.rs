@@ -125,11 +125,13 @@ pub async fn stop_and_drain(
             );
         }
     }
+    let mut failed_retirements = std::collections::BTreeSet::new();
     for run in runs {
         if runtime.is_retained_waiting(run.run_id) {
             // A failed durable retirement leaves a passive endpoint with no
             // task to make it terminal. Keep its recovery state for next boot.
             tracing::error!(run = %run.run_id, "shutdown did not retire retained Waiting endpoint");
+            failed_retirements.insert(run.run_id);
         } else {
             remember(&mut failure, runtime.wait(run.run_id).await.map(|_| ()));
         }
@@ -141,7 +143,12 @@ pub async fn stop_and_drain(
     }
     remember(&mut failure, runtime.drain_lane_admissions().await);
     if let Ok(fence) = fence {
-        remember(&mut failure, runtime.drain_dispatch_tails(&fence).await);
+        remember(
+            &mut failure,
+            runtime
+                .drain_shutdown_dispatch_tails(&fence, &failed_retirements)
+                .await,
+        );
     }
     remember(&mut failure, services.shutdown().await);
     failure.map_or(Ok(()), Err)
