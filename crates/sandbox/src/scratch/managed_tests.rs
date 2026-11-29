@@ -797,7 +797,7 @@ fn orphan_scratch_attachments_unsafe_roots_are_refused_and_mismatched_names_reta
 // Given: parents in different states / When: their owner prepares them, repeatedly and
 // from fresh instances / Then: a parent created now, empty, or holding only hidden leftovers
 // is initialized and marked; one holding visible entries without an identity marker is
-// used as it is and never claimed, marked or collected
+// refused every time and never claimed, marked, changed or collected
 #[test]
 fn orphan_scratch_only_created_initialized_or_proven_parents_are_marked() {
     let owner = Path::new("/nonexistent-owner");
@@ -827,7 +827,11 @@ fn orphan_scratch_only_created_initialized_or_proven_parents_are_marked() {
         for round in 0..3 {
             let root =
                 ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
-            root.prepare("thread").unwrap();
+            assert_eq!(
+                root.prepare("thread").is_ok(),
+                expect_marker,
+                "{case} {round}"
+            );
             assert_eq!(
                 parent.join(MARKER).exists(),
                 expect_marker,
@@ -839,8 +843,8 @@ fn orphan_scratch_only_created_initialized_or_proven_parents_are_marked() {
                 "{case} {round}"
             );
             if !expect_marker {
-                // Still usable: its directories are listed and can be discarded.
-                assert_eq!(root.names().unwrap(), ["thread"]);
+                assert!(root.names().unwrap().is_empty(), "read as absent");
+                assert!(!root.discard("thread").unwrap());
             }
         }
         if !expect_marker {

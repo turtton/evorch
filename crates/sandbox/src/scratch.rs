@@ -211,19 +211,16 @@ impl ScratchRoot {
             .lease
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let created = private_dir(&self.parent)?;
+        private_dir(&self.parent)?;
         if lease.is_none() {
             *lease = Some(managed::Lease::acquire(&self.parent)?);
         }
         let held = lease.as_ref().expect("lease acquired");
         held.validate(&self.parent)?;
-        let proof = self.check_identity(true)?;
-        // Mark a parent this call created or initialized, or one whose identity marker
-        // was already there and matched. A legacy parent (no identity marker, but
-        // contents of unknown origin) is used as before and never marked or collected.
-        if let Some(format) = &self.managed
-            && (created || matches!(proof, Proof::Claimed | Proof::Existing))
-        {
+        self.check_identity(true)?;
+        // Reaching here proves the parent is this owner's: this call created or
+        // initialized it, or its identity marker was already there and matched.
+        if let Some(format) = &self.managed {
             format.ensure(held.fd())?;
         }
         private_dir(&dir)?;
@@ -412,7 +409,6 @@ impl ScratchRoot {
                     .expect("lease acquired")
                     .validate(&self.parent)?;
                 self.check_identity(false)
-                    .map(|proof| proof != Proof::Absent)
             }
             Ok(_) => Err(not_private()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -437,17 +433,17 @@ impl ScratchRoot {
     /// absent. A directory only appears under a parent after its marker, so an unmarked
     /// parent holds nothing, and a colliding root can never delete what its owner is
     /// about to create. The one exception is a collector-managed parent that already
-    /// holds visible entries: it predates the markers, is reported as [`Proof::Legacy`],
-    /// and is neither claimed nor changed. The parent is private to this user, so only
+    /// holds visible entries: it predates the markers, so `create` refuses it instead of
+    /// claiming it, and every other call reads it as absent. The parent is private to this user, so only
     /// this user's processes write the marker.
-    fn check_identity(&self, create: bool) -> io::Result<Proof> {
+    fn check_identity(&self, create: bool) -> io::Result<bool> {
         let Some(identity) = &self.identity else {
-            return Ok(Proof::Existing);
+            return Ok(true);
         };
         let marker = self.parent.join(IDENTITY_MARKER);
-        let matches = |found: &str| -> io::Result<Proof> {
+        let matches = |found: &str| -> io::Result<bool> {
             if found == identity {
-                Ok(Proof::Existing)
+                Ok(true)
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -461,14 +457,20 @@ impl ScratchRoot {
         match read_marker(&marker) {
             Ok(found) => return matches(&found),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
                 // A collector-managed parent holding contents without an identity marker
                 // is older than the markers: nothing proves whose they are, so it is
-                // used as it is, neither claimed nor marked.
+                // neither claimed nor marked, and is refused rather than used.
                 if self.managed.is_some() && self.has_visible_entries()? {
-                    return Ok(Proof::Legacy);
-                }
-                if !create {
-                    return Ok(Proof::Absent);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} holds entries but no ownership marker; remove it to start afresh",
+                            self.parent.display()
+                        ),
+                    ));
                 }
             }
             Err(error) => return Err(with_path(error, &marker)),
@@ -476,26 +478,13 @@ impl ScratchRoot {
         let mut staged = tempfile::NamedTempFile::new_in(&self.parent)?;
         io::Write::write_all(&mut staged, identity.as_bytes())?;
         match staged.persist_noclobber(&marker) {
-            Ok(_) => Ok(Proof::Claimed),
+            Ok(_) => Ok(true),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 matches(&read_marker(&marker).map_err(|error| with_path(error, &marker))?)
             }
             Err(error) => Err(with_path(error.error, &marker)),
         }
     }
-}
-
-/// What [`ScratchRoot::check_identity`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Proof {
-    /// No identity marker, and none was written.
-    Absent,
-    /// There was none, the parent held nothing but hidden leftovers, and this call wrote it.
-    Claimed,
-    /// There was none but the parent holds visible entries of unknown origin; unchanged.
-    Legacy,
-    /// A matching one was already there (or this root has no identity to check).
-    Existing,
 }
 
 fn read_marker(path: &Path) -> io::Result<String> {
