@@ -1,13 +1,39 @@
 //! Destination single flight, lease fencing and durable receipt/ACK repair.
 use super::*;
 pub(crate) const LIVE_NOTICE: &str = "n.source_kind='lane' AND (n.event_kind IN ('answer','instruction') OR n.source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=n.lane_id AND l.management_revision=n.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))";
+/// Full durable inbox: every non-obsolete notice, acknowledged ones included.
+/// Receipt scans (`resume_forwarded_lane_answers`) rely on seeing acknowledged rows.
 pub(crate) fn inbox(
     conn: &Connection,
     destination: &str,
     after: &str,
 ) -> Result<Vec<LaneNotification>, StorageError> {
+    page(conn, destination, after, false)
+}
+/// The lead's reading view: [`inbox`] without acknowledged notices of closed lanes.
+/// Such a notice was read and its lane is settled, so keeping it only grows every
+/// later page. Unread (pending) notices of a closed lane stay listed, and a lane that
+/// is reopened (its close cleared) lists its acknowledged notices again.
+pub(crate) fn lead_inbox(
+    conn: &Connection,
+    destination: &str,
+    after: &str,
+) -> Result<Vec<LaneNotification>, StorageError> {
+    page(conn, destination, after, true)
+}
+fn page(
+    conn: &Connection,
+    destination: &str,
+    after: &str,
+    hide_settled: bool,
+) -> Result<Vec<LaneNotification>, StorageError> {
     live_thread(conn, destination)?;
-    let mut statement=conn.prepare(&format!("SELECT n.payload FROM lane_notifications n WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE} ORDER BY n.notification_id LIMIT 20"))?;
+    let settled = if hide_settled {
+        " AND NOT (n.state='acked' AND EXISTS(SELECT 1 FROM lanes c WHERE c.lane_id=n.lane_id AND c.current_close_id IS NOT NULL))"
+    } else {
+        ""
+    };
+    let mut statement=conn.prepare(&format!("SELECT n.payload FROM lane_notifications n WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE}{settled} ORDER BY n.notification_id LIMIT 20"))?;
     let values = statement
         .query_map(params![destination, after], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
