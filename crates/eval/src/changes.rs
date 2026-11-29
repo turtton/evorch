@@ -57,8 +57,8 @@ same; with a role_profile active, change role_profiles.<name>";
 ///   could not be told apart
 /// - a changed description reaches no role: no role uses that model or can
 ///   see that tool
-/// - a changed description is never sent to that model: its edit interface or
-///   wire does not carry it (see [`description_delivered`])
+/// - a description-only comparison cannot attribute outcomes if the model's
+///   edit interface omits that tool (see [`description_delivered`])
 pub fn derive(
     baseline: &Config,
     candidate: &Config,
@@ -93,9 +93,8 @@ pub fn derive(
                 ) {
                     return Err(format!(
                         "the description of `{}` for {}/{} is never sent to that model: its edit \
-                         interface or wire does not carry it (`edit` and `write` are sent only \
-                         with the edit interface, and an `apply_patch` description is replaced on \
-                         the Responses wire, so it cannot be confirmed to arrive)",
+                         interface does not carry that tool (`edit` and `write` are sent only \
+                         with the edit interface)",
                         change.tool, change.profile, change.route_model_id
                     ));
                 }

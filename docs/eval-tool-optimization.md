@@ -316,7 +316,6 @@ pending の間は、成功にも退行にも数えない。
 既知の制限（詳細は ADR 0036 の追補）:
 
 - tool calling に対応しないモデルは、送信時に tools が空になる。確認はしない。
-- `apply_patch` の説明は、確認できないため数えず、評価では拒否する。
 - 3 は role 単位の保守的な照合である。同じ role の run のモデルが一意に決まらなければ、実際に使われていても保留になる。
 
 ### 採用の基準
@@ -336,7 +335,7 @@ pending の間は、成功にも退行にも数えない。
 
 ## 注意
 
-- 既知の別件: B は Responses 系モデルへの `apply_patch` override を受理するが wire には届かない。preview には override 後の文が出る。
+- Responses 系の freeform `apply_patch` にも model 別の説明を送信できる。説明変更は他の tool と同様に preflight で到達性を確認する。
 - `evorch eval` の usage 文には、「説明を変える candidate はまだ受理されない」という古い記述が残っている。#856 以降は、説明だけの candidate を受理する。
 - `eval run` と `eval report` は core の job として動く。core が無ければ起動される。
 - 実 provider での再発率と費用は、この文書の時点では実測していない。

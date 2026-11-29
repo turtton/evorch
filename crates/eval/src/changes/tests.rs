@@ -158,13 +158,10 @@ fn with_edit_tool(mut config: Config, edit_tool: config::EditToolConfig) -> Conf
 fn a_description_the_models_edit_interface_never_sends_is_refused_before_any_request() {
     use config::EditToolConfig::{ApplyPatch, Edit};
 
-    // Given: a model that uses apply-patch, so edit and write are not sent to it, and a model
-    // that uses the edit interface, so apply_patch is not.
     for (edit_tool, tool) in [
         (ApplyPatch, "write"),
         (ApplyPatch, "edit"),
         (Edit, "apply_patch"),
-        (ApplyPatch, "apply_patch"),
     ] {
         let baseline = with_edit_tool(baseline(), edit_tool);
         let candidate = with_description(baseline.clone(), "m", tool, "x");
@@ -183,7 +180,12 @@ fn a_description_of_the_tool_the_models_edit_interface_sends_is_accepted() {
     use config::EditToolConfig::{ApplyPatch, Edit};
 
     // Given: the edit interface and its own tool, and apply-patch with a tool it keeps.
-    for (edit_tool, tool) in [(Edit, "edit"), (Edit, "write"), (ApplyPatch, "read")] {
+    for (edit_tool, tool) in [
+        (Edit, "edit"),
+        (Edit, "write"),
+        (ApplyPatch, "read"),
+        (ApplyPatch, "apply_patch"),
+    ] {
         let baseline = with_edit_tool(baseline(), edit_tool);
         let candidate = with_description(baseline.clone(), "m", tool, "x");
 

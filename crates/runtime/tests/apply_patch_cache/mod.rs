@@ -11,7 +11,9 @@ mod codex_switch;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use apply_patch::tool_contract::{LARK_GRAMMAR, NAME, json_schema};
+use apply_patch::tool_contract::{
+    FREEFORM_DESCRIPTION, JSON_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema,
+};
 use config::EditToolConfig;
 use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, EventKind};
 use mock_openai::ScriptedResponse;
@@ -64,6 +66,15 @@ const fn served_model(wire: Wire) -> &'static str {
 }
 
 fn patch_harness(wire: Wire, script: Vec<ScriptedResponse>, root: &Path) -> Harness {
+    patch_harness_with_description(wire, script, root, None)
+}
+
+fn patch_harness_with_description(
+    wire: Wire,
+    script: Vec<ScriptedResponse>,
+    root: &Path,
+    description: Option<&str>,
+) -> Harness {
     let harness = harness_with_model(
         wire,
         served_model(wire),
@@ -77,6 +88,15 @@ fn patch_harness(wire: Wire, script: Vec<ScriptedResponse>, root: &Path) -> Harn
             if matches!(wire, Wire::ChatCompletions) {
                 config.providers.get_mut("local").unwrap().models[0].edit_tool =
                     Some(EditToolConfig::ApplyPatch);
+            }
+            if let Some(description) = description {
+                config
+                    .model_tool_descriptions
+                    .entry("local".into())
+                    .or_default()
+                    .entry(served_model(wire).into())
+                    .or_default()
+                    .insert(NAME.into(), description.into());
             }
         },
     );
@@ -146,10 +166,12 @@ fn assert_only_apply_patch(wire: Wire, request: &Value) {
     match wire {
         Wire::ChatCompletions => {
             assert_eq!(patch[0]["type"], "function");
+            assert_eq!(patch[0]["function"]["description"], JSON_DESCRIPTION);
             assert_eq!(patch[0]["function"]["parameters"], json_schema());
         }
         Wire::Responses | Wire::Codex => {
             assert_eq!(patch[0]["type"], "custom");
+            assert_eq!(patch[0]["description"], FREEFORM_DESCRIPTION);
             assert_eq!(
                 patch[0]["format"],
                 json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
@@ -254,6 +276,51 @@ async fn codex_freeform_patch_turns_reuse_the_whole_previous_request() {
 #[tokio::test]
 async fn chat_function_patch_turns_reuse_the_whole_previous_request() {
     patch_turns_reuse_the_whole_previous_request(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn openai_responses_apply_patch_description_override_reaches_the_wire() {
+    const OVERRIDE: &str = "Use these configured patch instructions.";
+    let (_workspace, root) = workspace();
+    let model = served_model(Wire::Responses);
+    let mut harness = patch_harness_with_description(
+        Wire::Responses,
+        vec![
+            patch_call(Wire::Responses, "patch-override", &PATCH),
+            read_call(model, 0),
+            text(model, "done"),
+        ],
+        &root,
+        Some(OVERRIDE),
+    );
+    let run = harness.runtime.delegate_background(
+        Role::Worker,
+        "Patch the notes".into(),
+        RunConfig::default(),
+    );
+    let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Done).await;
+    assert_eq!(
+        harness.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    verify_trace(&harness, run, &events, 0);
+
+    let requests = wire_requests(&harness);
+    assert_eq!(requests.len(), 3);
+    for request in requests {
+        let patch = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == NAME)
+            .unwrap();
+        assert_eq!(patch["type"], "custom");
+        assert_eq!(patch["description"], OVERRIDE);
+        assert_eq!(
+            patch["format"],
+            json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
+        );
+    }
 }
 
 /// Given: a patch and a long reply on `wire`, then a manual compaction

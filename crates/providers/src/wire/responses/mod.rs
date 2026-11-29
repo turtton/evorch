@@ -17,7 +17,9 @@ mod sse;
 
 use std::collections::BTreeSet;
 
-use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema};
+use apply_patch::tool_contract::{
+    FREEFORM_DESCRIPTION, JSON_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema,
+};
 use serde::Serialize;
 
 use crate::message::{
@@ -213,7 +215,7 @@ impl NamespaceTools {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct CustomTool {
     name: &'static str,
-    description: &'static str,
+    description: String,
     format: GrammarFormat,
 }
 
@@ -662,7 +664,11 @@ fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect, lite: bool) -> Tool 
     if tool.name == NAME && tool.input_schema == json_schema() {
         return Tool::Custom(CustomTool {
             name: NAME,
-            description: FREEFORM_DESCRIPTION,
+            description: if tool.description == JSON_DESCRIPTION {
+                FREEFORM_DESCRIPTION.to_owned()
+            } else {
+                tool.description.clone()
+            },
             format: GrammarFormat {
                 r#type: "grammar",
                 syntax: "lark",

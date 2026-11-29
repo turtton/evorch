@@ -5,20 +5,29 @@ use crate::message::ChatRequest;
 
 #[test]
 fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
-    use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema};
+    use apply_patch::tool_contract::{
+        FREEFORM_DESCRIPTION, JSON_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema,
+    };
     let mut request = minimal_request();
     request.tools = serde_json::from_value(json!([{
-        "name": NAME, "description": "canonical description is not the freeform contract",
+        "name": NAME, "description": JSON_DESCRIPTION,
         "input_schema": json_schema()
     }]))
     .unwrap();
     for dialect in [ResponsesDialect::Codex, ResponsesDialect::OpenAi] {
+        let serialized =
+            serde_json::to_string(&to_wire_request(&request, &options(dialect, None))).unwrap();
         assert_eq!(
             wire(&request, dialect, None)["tools"],
             json!([{
                 "type": "custom", "name": NAME, "description": FREEFORM_DESCRIPTION,
                 "format": {"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR}
             }])
+        );
+        assert_eq!(
+            serialized_tools(&serialized),
+            expected_custom_tool_bytes(FREEFORM_DESCRIPTION),
+            "the default freeform tool bytes are a prompt-cache prefix contract"
         );
         let mut collision = request.clone();
         collision.tools[0].input_schema = json!({"type": "object"});
@@ -33,6 +42,51 @@ fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
             "function"
         );
     }
+}
+
+#[test]
+fn apply_patch_description_override_reaches_the_freeform_custom_tool() {
+    use apply_patch::tool_contract::{LARK_GRAMMAR, NAME, json_schema};
+    const OVERRIDE: &str = "Use the configured patch instructions.";
+    let mut request = minimal_request();
+    request.tools = serde_json::from_value(json!([{
+        "name": NAME, "description": OVERRIDE, "input_schema": json_schema()
+    }]))
+    .unwrap();
+    for dialect in [ResponsesDialect::Codex, ResponsesDialect::OpenAi] {
+        let serialized =
+            serde_json::to_string(&to_wire_request(&request, &options(dialect, None))).unwrap();
+        assert_eq!(
+            wire(&request, dialect, None)["tools"][0]["description"],
+            OVERRIDE
+        );
+        assert_eq!(
+            serialized_tools(&serialized),
+            expected_custom_tool_bytes(OVERRIDE)
+        );
+        assert_eq!(
+            wire(&request, dialect, None)["tools"][0]["format"],
+            json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
+        );
+    }
+}
+
+fn serialized_tools(request: &str) -> &str {
+    let start = request.find("\"tools\":").unwrap() + "\"tools\":".len();
+    let end = request[start..]
+        .find(",\"tool_choice\":")
+        .map(|offset| start + offset)
+        .unwrap();
+    &request[start..end]
+}
+
+fn expected_custom_tool_bytes(description: &str) -> String {
+    use apply_patch::tool_contract::{LARK_GRAMMAR, NAME};
+    format!(
+        r#"[{{"type":"custom","name":"{NAME}","description":{},"format":{{"type":"grammar","syntax":"lark","definition":{}}}}}]"#,
+        serde_json::to_string(description).unwrap(),
+        serde_json::to_string(LARK_GRAMMAR).unwrap()
+    )
 }
 
 #[test]
