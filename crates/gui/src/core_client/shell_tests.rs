@@ -708,6 +708,7 @@ fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
             crate::core_client::Draft {
                 text: "line\n".repeat(lines),
                 revision: 1,
+                ..Default::default()
             },
         );
         screen.harness.run_steps(6);
@@ -1164,6 +1165,7 @@ mod progress_band {
                 crate::core_client::Draft {
                     text: text.into(),
                     revision: 1,
+                    ..Default::default()
                 },
             );
         };
