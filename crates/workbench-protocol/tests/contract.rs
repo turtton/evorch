@@ -474,6 +474,67 @@ fn page_request_defaults_apply_when_fields_are_omitted() {
     assert_eq!(list.page.cursor, None);
 }
 
+#[test]
+fn turn_boundary_metadata_is_reserved_for_bodyless_boundary_rows() {
+    let boundary = boundary_message();
+    boundary.validate().unwrap();
+    for bad in [
+        CommittedMessage {
+            context_len: None,
+            ..boundary.clone()
+        },
+        CommittedMessage {
+            context_len: Some(MessageCount(0)),
+            ..boundary.clone()
+        },
+        CommittedMessage {
+            role: MessageRole::Assistant,
+            ..boundary.clone()
+        },
+        CommittedMessage {
+            content: MessageContent::Inline {
+                text: "not metadata".into(),
+            },
+            ..boundary.clone()
+        },
+        CommittedMessage {
+            tool: Some(tool_call()),
+            ..boundary.clone()
+        },
+        CommittedMessage {
+            presentation: artifacts_message().presentation,
+            ..boundary
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn branch_requires_a_positive_decimal_turn_count() {
+    let command = ConversationCommand::BranchThread {
+        project: project(),
+        thread: thread(),
+        fork_seed: fork_point(),
+    };
+    assert_eq!(command.required_capability(), Capability::Conversation);
+    let mut zero = serde_json::to_value(command).unwrap();
+    zero["payload"]["fork_seed"]["context_len"] = json!("0");
+    assert!(
+        serde_json::from_value::<ConversationCommand>(zero.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    zero["payload"]["fork_seed"]
+        .as_object_mut()
+        .unwrap()
+        .remove("context_len");
+    assert!(serde_json::from_value::<ConversationCommand>(zero.clone()).is_err());
+    zero["payload"]["fork_seed"]["context_len"] = json!(2);
+    assert!(serde_json::from_value::<ConversationCommand>(zero).is_err());
+}
+
 // --- capability gating ---------------------------------------------------
 
 #[test]
@@ -616,14 +677,14 @@ fn received_pages_chunks_and_text_over_their_bounds_fail_validation() {
     let mut long_title = thread_summary();
     long_title.title = "t".repeat(MAX_TITLE_BYTES + 1);
     invalid(ReplyPayload::Query(QueryReply::Workspace(
-        WorkspaceReply::Thread(ThreadView {
+        WorkspaceReply::Thread(Box::new(ThreadView {
             summary: long_title.clone(),
             root_run: None,
             active_run: None,
             pending_questions: 0,
             pending_approvals: 0,
             queued_follow_ups: 0,
-        }),
+        })),
     )));
     let event = ServerFrame::Event(Box::new(event_envelope(UiEvent::Workspace(
         WorkspaceEvent::ThreadChanged { thread: long_title },

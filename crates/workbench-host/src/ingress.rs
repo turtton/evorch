@@ -32,7 +32,7 @@ use workbench_protocol::queries::{CommandReceipt, Query, QueryReply};
 
 use crate::commands::{
     ChatInput, CommandService, ComposerRole, GoalInput, HostCommand, HostEvent, NoticeOutcome,
-    PacketReference, ReferenceKind, RejectKind,
+    PacketReference, ReferenceKind, RejectKind, ReservedFork,
 };
 use crate::projects::{ProjectDirectory, StaticProjects};
 use crate::receipts::fingerprint::chat_fingerprint;
@@ -107,6 +107,10 @@ enum Executed {
         run_id: Option<String>,
     },
     Events(Vec<HostEvent>),
+}
+
+struct WireChat {
+    reserved_fork: Option<ReservedFork>,
 }
 
 impl CommandHost {
@@ -889,7 +893,7 @@ impl CommandHost {
             Ok(permit) => permit,
             Err(refusal) => return vec![refusal],
         };
-        match self.execute(command, provenance, Some(restart.clone()), false, None) {
+        match self.execute(command, provenance, Some(restart.clone()), None, None) {
             Executed::Duplicate { thread_id, run_id } => vec![HostEvent::ChatAccepted {
                 thread_id,
                 run_id: run_id.unwrap_or_default(),
@@ -904,7 +908,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
     ) -> Result<Vec<HostEvent>, WorkbenchError> {
-        match self.execute(command, provenance, restart, false, None) {
+        match self.execute(command, provenance, restart, None, None) {
             Executed::Events(events) => Ok(events),
             Executed::Duplicate { .. } => unreachable!("only a chat can be a duplicate"),
         }
@@ -916,7 +920,7 @@ impl CommandHost {
         mut command: HostCommand,
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
-        resolve_wire_choice: bool,
+        wire_chat: Option<WireChat>,
         title: Option<TitleStart<'_>>,
     ) -> Executed {
         let submission = match &command {
@@ -941,7 +945,18 @@ impl CommandHost {
                 }
             }
         }
-        if resolve_wire_choice && let HostCommand::SendChat(chat) = &mut command {
+        if let Some(wire) = &wire_chat
+            && let HostCommand::SendChat(chat) = &mut command
+        {
+            if let Some(fork) = &wire.reserved_fork
+                && let Err((kind, message)) = self.service.preflight_fork_role(chat, fork)
+            {
+                return Executed::Events(vec![HostEvent::chat_rejected(
+                    &chat.thread_id,
+                    kind,
+                    message,
+                )]);
+            }
             let explicit = match &chat.model_preference {
                 runtime::ModelPreferenceUpdate::Explicit(p) => Some(p.as_ref()),
                 _ => None,
@@ -985,7 +1000,11 @@ impl CommandHost {
         if let Some(title) = &title {
             self.service.keep_model_at_acceptance(title.root.to_owned());
         }
-        let events = self.service.submit_authorized_tracked(command, restart);
+        let events = self.service.submit_authorized_tracked(
+            command,
+            restart,
+            wire_chat.and_then(|chat| chat.reserved_fork),
+        );
         // The model kept when the root was created, not one read after the acceptance
         // was published.
         let accepted_model = self.service.take_model_at_acceptance();
@@ -1216,8 +1235,8 @@ impl CommandHost {
                 "submission was already used for a different message",
             ));
         }
-        // Validate attachments before creating even a thread; the common
-        // host gate has already accepted this command.
+        let reserved_fork = self.validate_wire_fork(send)?;
+        // Invalid attachments must not leave a new thread reserved.
         let command = HostCommand::SendChat(self.chat_input(send)?);
         self.reserve_chat_after_gate(send)?;
         let root = self.project_root(&send.project)?;
@@ -1228,7 +1247,13 @@ impl CommandHost {
                 text: &send.text,
                 root: &root,
             });
-        match self.execute(command, provenance, None, true, title) {
+        match self.execute(
+            command,
+            provenance,
+            None,
+            Some(WireChat { reserved_fork }),
+            title,
+        ) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
                 submission_id: Some(send.submission_id.clone()),
@@ -1394,6 +1419,7 @@ pub fn reject_error(kind: RejectKind, reason: &str) -> WorkbenchError {
         RejectKind::Unsupported => (ErrorCode::UnsupportedCapability, RetryAdvice::Never),
         RejectKind::Invalid => (ErrorCode::InvalidRequest, RetryAdvice::Never),
         RejectKind::Unavailable => (ErrorCode::StorageUnavailable, RetryAdvice::SameRequest),
+        RejectKind::RestoreBlocked => (ErrorCode::RestoreBlocked, RetryAdvice::Never),
         RejectKind::Failed => (ErrorCode::Internal, RetryAdvice::Never),
     };
     WorkbenchError::new(code, reason, retry)

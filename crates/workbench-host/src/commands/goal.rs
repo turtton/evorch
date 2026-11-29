@@ -54,6 +54,7 @@ impl CommandService {
             },
             false,
             initial,
+            None,
         );
         let accepted = events
             .iter()

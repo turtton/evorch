@@ -1626,6 +1626,7 @@ mod tests {
             title: id.into(),
             state,
             lead_thread: None,
+            branch_origin: None,
             revision: Revision(1),
             updated_at: workbench_protocol::wire::UnixMillis(1),
         }

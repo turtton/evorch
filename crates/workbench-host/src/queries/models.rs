@@ -83,16 +83,35 @@ pub(crate) fn collect(
                     let Ok(id) = ThreadId::new(&row.thread_id) else {
                         continue;
                     };
-                    let lead_thread = db
-                        .lane_by_thread(&row.thread_id)?
-                        .and_then(|l| l.lead_thread_id)
+                    let lane = db.lane_by_thread(&row.thread_id)?;
+                    let lead_thread = lane
+                        .as_ref()
+                        .and_then(|l| l.lead_thread_id.as_deref())
                         .and_then(|id| ThreadId::new(id).ok());
+                    let branch_origin = (|| {
+                        if row.lineage_kind != Some(storage::threads::ThreadLineageKind::Fork)
+                            || lane.is_some()
+                            || row.escalation_source_run_id.is_some()
+                        {
+                            return None;
+                        }
+                        let context_len = row.fork_point_context_len.filter(|count| *count > 0)?;
+                        Some(BranchOrigin {
+                            parent_thread: ThreadId::new(row.parent_thread_id.as_deref()?).ok()?,
+                            point: workbench_protocol::commands::ForkSeed {
+                                source_run_id: RunId::new(row.fork_point_run_id.as_deref()?)
+                                    .ok()?,
+                                context_len: MessageCount(context_len),
+                            },
+                        })
+                    })();
                     let mut summary = ThreadSummary {
                         id,
                         project: ProjectId::new(project_id).unwrap(),
                         title: text(row.title.as_deref().unwrap_or("Untitled"), 1024),
                         state: ThreadState::Idle,
                         lead_thread,
+                        branch_origin,
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };

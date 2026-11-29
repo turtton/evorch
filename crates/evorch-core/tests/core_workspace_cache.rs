@@ -18,6 +18,8 @@ use workspace_state::{
     ProjectId as StateProject, SidebarDocument, SidebarStore, ThreadId as StateThread, ThreadRecord,
 };
 
+#[path = "core_workspace_cache/branch.rs"]
+mod branch;
 #[allow(dead_code)]
 #[path = "../../runtime/tests/mcp_cache_support/mod.rs"]
 mod cache;
@@ -469,6 +471,7 @@ async fn a_message_to_an_unbound_lane_keeps_the_lane_roots_sent_prefix_on_the_pr
             )
             .unwrap();
         cache::through(&mut h.receiver, lane.root_run_id, AgentRunPhase::Waiting).await;
+        branch::assert_lane_cannot_be_branch_source(&core, lane.root_run_id);
 
         // The lane's input is also an intervention notice to its lead, which wakes the lead for
         // a request of its own: scripts are queued for it too, and only the lane's turns are

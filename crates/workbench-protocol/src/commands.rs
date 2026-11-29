@@ -78,6 +78,18 @@ pub struct ForkSeed {
     pub context_len: MessageCount,
 }
 
+impl ForkSeed {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if self.context_len.get() == 0 {
+            return Err(ValidationError::OutOfRange {
+                field: "context_len",
+                reason: "a fork point requires a positive context length",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Send a user message to a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,6 +393,9 @@ impl SendChat {
             check_line("skills", s, MAX_NAME_BYTES, false)
         })?;
         check_count("attachments", self.attachments.len(), 32)?;
+        if let Some(seed) = &self.fork_seed {
+            seed.validate()?;
+        }
         self.model_preference
             .as_ref()
             .map_or(Ok(()), ModelPreference::validate)

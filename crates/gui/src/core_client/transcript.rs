@@ -383,6 +383,7 @@ fn drawn(message: &CommittedMessage) -> bool {
         MessageRole::User | MessageRole::Assistant => true,
         MessageRole::Tool => message.tool.is_some(),
         MessageRole::Artifacts => message.presentation.is_some(),
+        MessageRole::TurnBoundary => false,
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             !matches!(&message.content, MessageContent::Inline { text } if text.is_empty())
         }
@@ -566,7 +567,7 @@ fn message_row(
                     });
             }
             // A tool call is always drawn as part of its group.
-            MessageRole::Tool => {}
+            MessageRole::Tool | MessageRole::TurnBoundary => {}
             MessageRole::Artifacts => {
                 let mut env = cards::Env {
                     requested_bodies,
@@ -706,6 +707,25 @@ mod tests {
 
     fn call(run: &str, index: u64) -> CommittedMessage {
         tool_row(run, index, serde_json::json!({}), inline("done"))
+    }
+
+    #[test]
+    fn completed_turn_metadata_does_not_draw_between_messages() {
+        let before = committed("r", 0, "assistant", "before");
+        let after = committed("r", 2, "user", "after");
+        let boundary = CommittedMessage {
+            context_len: Some(workbench_protocol::wire::MessageCount(2)),
+            ..committed("r", 1, "turn_boundary", "")
+        };
+        assert!(!drawn(&boundary));
+        let visible: Vec<_> = items(&[&before, &boundary, &after])
+            .into_iter()
+            .map(|item| match item {
+                Item::Message(message) => message,
+                Item::Tools { .. } => panic!("unexpected tool row"),
+            })
+            .collect();
+        assert_eq!(visible, [&before, &after]);
     }
 
     fn shapes(history: &[CommittedMessage]) -> Vec<(usize, bool)> {

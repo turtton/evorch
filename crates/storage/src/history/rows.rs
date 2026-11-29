@@ -108,6 +108,7 @@ pub struct Committed<'a> {
     pub parts: Parts,
     pub tool: Option<ToolRow>,
     pub presentation: Option<PresentationRow>,
+    pub context_len: Option<u64>,
 }
 
 /// A `ToolStarted` of a run: `(run, call_id, input)`; the input is absent for old events.
@@ -145,6 +146,7 @@ pub fn committed(
             parts: vec![(text.to_owned(), tokenized)],
             tool: None,
             presentation: None,
+            context_len: None,
         })
     };
     match kind {
@@ -161,6 +163,17 @@ pub fn committed(
             user_text,
             ..
         }) => text(run_id, Role::User, user_text.as_deref().unwrap_or(prompt)),
+        EventKind::Lifecycle(LifecycleEvent::TurnCompleted {
+            run_id,
+            context_len,
+        }) => Some(Committed {
+            run: run_id,
+            role: Role::TurnBoundary,
+            parts: vec![],
+            tool: None,
+            presentation: None,
+            context_len: Some(*context_len),
+        }),
         EventKind::Tool(ToolEvent::ToolCompleted {
             tool_name,
             call_id,
@@ -188,6 +201,7 @@ pub fn committed(
                     .map(|detail| super::normalize(render(detail, tokenized))),
             }),
             presentation: None,
+            context_len: None,
         }),
         EventKind::Tool(ToolEvent::ArtifactsPresented {
             run_id,
@@ -198,6 +212,7 @@ pub fn committed(
             parts: vec![],
             tool: None,
             presentation: Some(presentation_row(presentation, tokenized)),
+            context_len: None,
         }),
         _ => notice(kind, tokenized),
     }
@@ -421,6 +436,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             parts: vec![(text, false)],
             tool: None,
             presentation: None,
+            context_len: None,
         })
     };
     match kind {
@@ -499,6 +515,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
                 parts: super::normalize(parts),
                 tool: None,
                 presentation: None,
+                context_len: None,
             })
         }
         _ => None,

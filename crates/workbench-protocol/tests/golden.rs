@@ -382,7 +382,34 @@ fn errors_golden_covers_every_code_and_retry() {
 
 #[test]
 fn views_golden() {
-    check("views", vec![("thread_summary".into(), thread_summary())]);
+    check(
+        "views",
+        vec![
+            ("thread_summary".into(), thread_summary()),
+            ("branched_thread".into(), branched_thread()),
+        ],
+    );
+    check(
+        "branch_events",
+        vec![
+            (
+                "turn_boundary".into(),
+                UiEvent::Conversation(
+                    workbench_protocol::namespaces::ConversationEvent::MessageCommitted {
+                        message: boundary_message(),
+                    },
+                ),
+            ),
+            (
+                "branch_summary".into(),
+                UiEvent::Workspace(
+                    workbench_protocol::namespaces::WorkspaceEvent::ThreadChanged {
+                        thread: branched_thread(),
+                    },
+                ),
+            ),
+        ],
+    );
     check(
         "provenance",
         vec![("human".into(), human()), ("agent".into(), agent())],
@@ -415,6 +442,7 @@ fn views_golden() {
             ("body".into(), message(MessageContent::Body(body_ref()))),
             ("tool".into(), tool_message()),
             ("artifacts".into(), artifacts_message()),
+            ("turn_boundary".into(), boundary_message()),
             (
                 "reasoning".into(),
                 CommittedMessage {

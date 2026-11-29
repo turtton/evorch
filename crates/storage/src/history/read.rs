@@ -62,6 +62,8 @@ pub struct Descriptor {
     pub tool: Option<super::ToolRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presentation: Option<super::PresentationRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_len: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -359,6 +361,7 @@ fn inputs(
                 }),
                 tool: None,
                 presentation: None,
+                context_len: None,
             };
             result.push(Input {
                 id,
@@ -590,6 +593,7 @@ impl PreparedHistory<'_> {
                     }),
                     tool: None,
                     presentation: None,
+                    context_len: None,
                 })
             }
             Choice::Event(header) => {
@@ -661,6 +665,7 @@ impl PreparedHistory<'_> {
                     input: None,
                     tool: message.tool,
                     presentation: message.presentation,
+                    context_len: message.context_len,
                 })
             }
         }
