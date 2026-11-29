@@ -465,6 +465,11 @@ impl CommandService {
         self.bindings.chat_runs.insert(thread_id.clone(), run_id);
         self.bindings.stop_marked.remove(&thread_id);
         self.bindings.stopped_by_us.remove(&thread_id);
+        // The model applied at this moment decides the title; later steps of the
+        // acceptance (the lane bindings published) must not change it.
+        if let Some(root) = self.title_root.take() {
+            self.title_model = Some(self.runtime.project_model_snapshot(&root));
+        }
         vec![HostEvent::ChatAccepted {
             thread_id,
             run_id: run_id.to_string(),

@@ -15,6 +15,8 @@
 
 #[cfg(test)]
 mod attachment_race;
+#[cfg(test)]
+mod begins_conversation;
 pub(crate) mod namespaces;
 mod restart;
 
@@ -87,6 +89,13 @@ enum Seen {
         run_id: Option<String>,
         sent_by: Option<Provenance>,
     },
+}
+
+/// The message that may begin a conversation, to be titled once it is accepted.
+struct TitleStart<'a> {
+    thread: &'a str,
+    text: &'a str,
+    root: &'a std::path::Path,
 }
 
 /// What running a command came to.
@@ -360,6 +369,7 @@ impl CommandHost {
             send.fork_seed
                 .as_ref()
                 .map(|seed| (seed.source_run_id.to_string(), seed.context_len.get())),
+            true,
         )
     }
 
@@ -370,6 +380,7 @@ impl CommandHost {
         title_hint: &str,
         orchestrator: bool,
         fork: Option<(String, u64)>,
+        title_by_model: bool,
     ) -> Result<(), WorkbenchError> {
         let root = self.project_root(project)?;
         crate::lane::current_thread_project(
@@ -388,6 +399,7 @@ impl CommandHost {
                 project,
                 thread,
                 title_hint,
+                title_by_model,
                 project_root: Some(root),
                 orchestrator,
                 fork,
@@ -881,7 +893,7 @@ impl CommandHost {
             Ok(permit) => permit,
             Err(refusal) => return vec![refusal],
         };
-        match self.execute(command, provenance, Some(restart.clone()), None) {
+        match self.execute(command, provenance, Some(restart.clone()), None, None) {
             Executed::Duplicate { thread_id, run_id } => vec![HostEvent::ChatAccepted {
                 thread_id,
                 run_id: run_id.unwrap_or_default(),
@@ -896,7 +908,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
     ) -> Result<Vec<HostEvent>, WorkbenchError> {
-        match self.execute(command, provenance, restart, None) {
+        match self.execute(command, provenance, restart, None, None) {
             Executed::Events(events) => Ok(events),
             Executed::Duplicate { .. } => unreachable!("only a chat can be a duplicate"),
         }
@@ -909,6 +921,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
         wire_chat: Option<WireChat>,
+        title: Option<TitleStart<'_>>,
     ) -> Executed {
         let submission = match &command {
             HostCommand::SendChat(chat) if !chat.submission_id.is_empty() => Some(chat.clone()),
@@ -979,7 +992,24 @@ impl CommandHost {
         } else {
             None
         };
+        if let Some(title) = &title {
+            self.service.keep_model_at_acceptance(title.root.to_owned());
+        }
         let events = self.service.submit_authorized_tracked(command, restart);
+        // The model kept when the root was created, not one read after the acceptance
+        // was published.
+        let accepted_model = self.service.take_model_at_acceptance();
+        if let Some(title) = title
+            && events
+                .iter()
+                .any(|event| matches!(event, HostEvent::ChatAccepted { .. }))
+            && let Some(model) =
+                accepted_model.and_then(crate::areas::workspace::WorkspaceArea::quick_model)
+        {
+            self.areas
+                .workspace
+                .title_by_model(title.thread, title.text, model);
+        }
         for event in &events {
             match event {
                 HostEvent::ChatAccepted { run_id, .. } => {
@@ -1201,7 +1231,15 @@ impl CommandHost {
         let command = HostCommand::SendChat(self.chat_input(send)?);
         let seed = self.seed_for_wire_send(send)?;
         self.reserve_chat_after_gate(send)?;
-        match self.execute(command, provenance, None, Some(WireChat { seed })) {
+        let root = self.project_root(&send.project)?;
+        let title = self
+            .begins_conversation(send.thread.as_str())
+            .then_some(TitleStart {
+                thread: send.thread.as_str(),
+                text: &send.text,
+                root: &root,
+            });
+        match self.execute(command, provenance, None, Some(WireChat { seed }), title) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
                 submission_id: Some(send.submission_id.clone()),
@@ -1210,6 +1248,24 @@ impl CommandHost {
             }),
             Executed::Events(events) => reply_from_events(events, Some(send.submission_id.clone())),
         }
+    }
+
+    /// Whether a message accepted now creates the conversation's root: no root is bound,
+    /// none has a saved history, and none is recorded for the thread. A record that cannot
+    /// be read is taken as older.
+    fn begins_conversation(&self, thread: &str) -> bool {
+        let runtime = self.service.runtime();
+        self.service.bindings.root_of(thread).is_none()
+            && matches!(runtime.latest_chat_run(thread), Ok(None))
+            && matches!(
+                runtime.with_storage_reader(|db| db.thread(thread)),
+                Ok(None
+                    | Some(None)
+                    | Some(Some(storage::threads::ThreadRow {
+                        root_run_id: None,
+                        ..
+                    })))
+            )
     }
 
     fn project_root(&self, project: &ProjectId) -> Result<std::path::PathBuf, WorkbenchError> {

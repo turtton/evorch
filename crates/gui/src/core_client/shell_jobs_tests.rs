@@ -1,5 +1,6 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
+use std::time::{Duration, Instant};
 fn job(run: &str, uid: &str, state: ShellJobState) -> ShellJobView {
     ShellJobView {
         thread: ThreadId::new("thread").unwrap(),
@@ -107,7 +108,7 @@ fn panel_shows_command_state_exit_code_and_selected_live_output() {
             ShellJobsPanel::default(),
         );
     harness
-        .get_by_label("job-1 · Completed · exit 0 · cargo check")
+        .get_by_label("exit 0 · seen — · job-1 · cargo check")
         .click();
     harness.run();
     harness
@@ -152,4 +153,347 @@ fn snapshot_then_changed_event_update_the_shell_catalog_once() {
     let projected = cache.shell_jobs.jobs.values().next().unwrap();
     assert_eq!(projected.state, ShellJobState::Completed);
     assert_eq!(projected.exit_code, Some(0));
+}
+fn fake_clock() -> (Clock, std::sync::Arc<std::sync::Mutex<Instant>>) {
+    let now = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    let shared = now.clone();
+    (Clock::from_fn(move || *shared.lock().unwrap()), now)
+}
+fn key(run: &str, uid: &str) -> JobKey {
+    (RunId::new(run).unwrap(), uid.into())
+}
+#[test]
+fn list_summary_is_one_line_and_marks_what_was_cut() {
+    assert_eq!(summary(Some("cargo check")), "cargo check");
+    assert_eq!(summary(Some("\n  set -e \ncargo check\n")), "set -e…");
+    let long = "x".repeat(SUMMARY_CHARS + 10);
+    let cut = summary(Some(&long));
+    assert_eq!(cut.chars().count(), SUMMARY_CHARS + 1);
+    assert!(cut.ends_with('…'));
+    assert_eq!(summary(None), "command unavailable");
+}
+#[test]
+fn status_tells_running_from_ended_and_success_from_failure() {
+    let with = |state, exit_code| {
+        let mut j = job("run", "uid", state);
+        j.exit_code = exit_code;
+        status(&j)
+    };
+    assert_eq!(
+        with(ShellJobState::Running, None),
+        ("running".into(), Tone::Running)
+    );
+    assert_eq!(
+        with(ShellJobState::Completed, Some(0)),
+        ("exit 0".into(), Tone::Success)
+    );
+    assert_eq!(
+        with(ShellJobState::Completed, Some(2)),
+        ("exit 2".into(), Tone::Failure)
+    );
+    assert_eq!(
+        with(ShellJobState::Failed, None),
+        ("failed".into(), Tone::Failure)
+    );
+    assert_eq!(
+        with(ShellJobState::TimedOut, None),
+        ("timed out".into(), Tone::Failure)
+    );
+    assert_eq!(
+        with(ShellJobState::Cancelled, None),
+        ("cancelled".into(), Tone::Stopped)
+    );
+    assert_eq!(
+        with(ShellJobState::Interrupted, None),
+        ("interrupted".into(), Tone::Stopped)
+    );
+}
+#[test]
+fn duration_runs_while_running_stops_at_the_end_and_is_unknown_for_unseen_starts() {
+    let (clock, now) = fake_clock();
+    let mut catalog = JobCatalog::with_clock(clock);
+    catalog.insert(job("run", "live", ShellJobState::Running));
+    assert_eq!(catalog.duration(&key("run", "live")), Some(Duration::ZERO));
+    *now.lock().unwrap() += Duration::from_secs(5);
+    catalog.insert(job("run", "live", ShellJobState::Running)); // a repeat keeps the start
+    assert_eq!(
+        catalog.duration(&key("run", "live")),
+        Some(Duration::from_secs(5))
+    );
+    *now.lock().unwrap() += Duration::from_secs(7);
+    catalog.insert(job("run", "live", ShellJobState::Completed));
+    *now.lock().unwrap() += Duration::from_secs(100);
+    assert_eq!(
+        catalog.duration(&key("run", "live")),
+        Some(Duration::from_secs(12))
+    );
+    catalog.insert(job("run", "late", ShellJobState::Completed));
+    assert_eq!(catalog.duration(&key("run", "late")), None);
+}
+const SCRIPT: &str = "set -e\ncargo build\ncargo test";
+/// A running job with a three-line script, a finished one, and one first seen already
+/// stopped (as from a snapshot), 65 s after the first two started.
+fn mixed_catalog() -> JobCatalog {
+    let (clock, now) = fake_clock();
+    let mut catalog = JobCatalog::with_clock(clock);
+    let mut live = job("run", "live", ShellJobState::Running);
+    live.command = Some(SCRIPT.into());
+    catalog.insert(live);
+    catalog.insert(job("run", "done", ShellJobState::Running));
+    *now.lock().unwrap() += Duration::from_secs(65);
+    catalog.insert(job("run", "done", ShellJobState::Completed));
+    catalog.insert(job("run", "late", ShellJobState::Interrupted));
+    catalog
+}
+const LIVE_ROW: &str = "running · seen 1m 5s · job-1 · set -e…";
+fn panel_harness(catalog: JobCatalog, width: f32) -> Harness<'static, ShellJobsPanel> {
+    let thread = ThreadId::new("thread").unwrap();
+    Harness::builder()
+        .with_size(egui::vec2(width, 300.0))
+        .build_ui_state(
+            move |ui, panel: &mut ShellJobsPanel| panel.render(ui, Some(&thread), &catalog),
+            ShellJobsPanel::default(),
+        )
+}
+#[test]
+fn list_row_is_one_line_with_status_and_observed_time_and_detail_holds_the_whole_script() {
+    let mut harness = panel_harness(mixed_catalog(), 800.0);
+    harness.get_by_label(LIVE_ROW);
+    harness.get_by_label("exit 0 · seen 1m 5s · job-1 · cargo check");
+    harness.get_by_label("interrupted · seen — · job-1 · cargo check");
+    assert!(harness.query_by_label(SCRIPT).is_none());
+    harness.get_by_label(LIVE_ROW).click();
+    harness.run();
+    harness.get_by_label(SCRIPT);
+    harness.get_by_label("seen 1m 5s");
+    harness.get_by_label("job-1");
+    harness
+        .get_by_label("interrupted · seen — · job-1 · cargo check")
+        .click();
+    harness.run();
+    harness.get_by_label("seen —");
+}
+// Given: every state the core can report, with a known and an unknown observed time, and a
+// long command / When: a row is laid out at the width a 220 pt panel gives it
+// Then: the status and the time are whole and fit before the command, and the row height does
+// not change; the detail of a failed job (exit code included) stays inside the panel.
+#[test]
+fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut() {
+    use crate::theme::style::{ThemePreset, visuals_for};
+    let (clock, now) = fake_clock();
+    let mut catalog = JobCatalog::with_clock(clock);
+    let states = [
+        (ShellJobState::Completed, Some(0)),
+        (ShellJobState::Completed, Some(127)),
+        (ShellJobState::Failed, Some(127)),
+        (ShellJobState::Failed, None),
+        (ShellJobState::TimedOut, None),
+        (ShellJobState::Cancelled, None),
+        (ShellJobState::Interrupted, None),
+    ];
+    let mut uid = 0;
+    let mut add = |catalog: &mut JobCatalog, state, exit_code, known: Option<Duration>| {
+        uid += 1;
+        let mut j = job("run", &format!("uid-{uid}"), ShellJobState::Running);
+        j.command = Some("x".repeat(500));
+        j.exit_code = exit_code;
+        if let Some(took) = known {
+            catalog.insert(j.clone());
+            *now.lock().unwrap() += took;
+        }
+        j.state = state;
+        catalog.insert(j.clone());
+        j
+    };
+    let mut jobs = Vec::new();
+    for took in [
+        Some(Duration::from_secs(65)),
+        Some(Duration::from_secs(43_140)),
+        None,
+    ] {
+        for (state, code) in states {
+            jobs.push(add(&mut catalog, state, code, took));
+        }
+    }
+    let live = add(
+        &mut catalog,
+        ShellJobState::Running,
+        None,
+        Some(Duration::ZERO),
+    );
+    *now.lock().unwrap() += Duration::from_secs(65);
+    jobs.push(live);
+    let durations: Vec<_> = jobs
+        .iter()
+        .map(|j| catalog.duration(&(j.run.clone(), j.job_uid.clone())))
+        .collect();
+    assert!(durations.iter().any(Option::is_none));
+
+    let mut harness = panel_harness(
+        {
+            let mut one = JobCatalog::default();
+            one.insert(jobs[0].clone());
+            one
+        },
+        220.0,
+    );
+    harness.run();
+    let ctx = harness.ctx.clone();
+    let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+    let visuals = visuals_for(ThemePreset::Graphite);
+    let probe = Row::layout(
+        &ctx,
+        &font,
+        &visuals,
+        egui::Color32::WHITE,
+        &jobs[0],
+        None,
+        0.0,
+    );
+    let width = harness.get_by_label(&probe.label).rect().width();
+    let mut height = None;
+    // A running job whose start was not observed cannot come from the catalog, but the row must
+    // still fit it.
+    let mut cases: Vec<_> = jobs.iter().cloned().zip(durations).collect();
+    cases.push((job("run", "unseen", ShellJobState::Running), None));
+    for (view, duration) in &cases {
+        let (view, duration) = (view, *duration);
+        let row = Row::layout(
+            &ctx,
+            &font,
+            &visuals,
+            egui::Color32::WHITE,
+            view,
+            duration,
+            width,
+        );
+        let (status, _) = status(view);
+        assert_eq!(row.status.rows[0].row.text(), status);
+        assert_eq!(row.seen.rows[0].row.text(), seen(duration));
+        assert!(
+            row.fixed_width() <= width,
+            "{}: status and time need {} of {width}",
+            row.label,
+            row.fixed_width()
+        );
+        assert!(
+            row.tail.is_some(),
+            "{}: no room is left for the command",
+            row.label
+        );
+        assert_eq!(*height.get_or_insert(row.height()), row.height());
+    }
+
+    let mut failed = job("run", "failed", ShellJobState::Failed);
+    failed.exit_code = Some(127);
+    let mut catalog = JobCatalog::default();
+    catalog.insert(failed);
+    let mut harness = panel_harness(catalog, 220.0);
+    harness.run();
+    harness.get_by_label_contains("failed · seen —").click();
+    harness.run();
+    for label in ["failed", "exit 127", "seen —", "job-1"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.right() <= 220.0,
+            "{label} sticks out of the panel: {rect:?}"
+        );
+    }
+}
+/// WCAG-style contrast ratio between two opaque colours.
+fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+    let lum = |c: egui::Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (lum(a) + 0.05, lum(b) + 0.05);
+    x.max(y) / x.min(y)
+}
+// Given: every preset's status colours / When: a row is selected
+// Then: each status and the row text stay readable on the selected row's fill, which is
+// not the theme's selection fill (the accent in Graphite, the warning colour in High Contrast).
+#[test]
+fn status_stays_readable_on_the_selected_row_in_every_theme() {
+    use crate::theme::style::{ThemePreset, visuals_for};
+    for preset in [
+        ThemePreset::Graphite,
+        ThemePreset::HighContrast,
+        ThemePreset::TokyoNight,
+    ] {
+        let (visuals, palette) = (visuals_for(preset), preset.palette());
+        let fill = selected_fill(&palette);
+        for tone in [Tone::Running, Tone::Success, Tone::Failure, Tone::Stopped] {
+            let ratio = contrast(tone_color(&visuals, tone), fill);
+            assert!(ratio >= 3.0, "{tone:?} on the selected row: {ratio}");
+        }
+        let ratio = contrast(palette.TEXT, fill);
+        assert!(ratio >= 3.0, "row text on the selected row: {ratio}");
+    }
+}
+// Given: the product themes / When: the running or the interrupted job is selected
+// Then: the frame is saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-<preset>-<job>-<width>` on the
+// stem, when that variable is set.
+#[test]
+fn selected_row_capture_in_every_theme() {
+    use crate::theme::style::{ThemePreset, install_preset};
+    let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+        return;
+    };
+    let rows = [
+        ("running", LIVE_ROW),
+        ("interrupted", "interrupted · seen — · job-1 · cargo check"),
+    ];
+    for (name, preset) in [
+        ("graphite", ThemePreset::Graphite),
+        ("high-contrast", ThemePreset::HighContrast),
+        ("tokyo-night", ThemePreset::TokyoNight),
+    ] {
+        for ((job, row), width) in rows.iter().flat_map(|&r| [(r, 460.0), (r, 220.0)]) {
+            let mut harness = panel_harness(mixed_catalog(), width);
+            install_preset(&harness.ctx, preset);
+            harness.run();
+            harness.get_by_label(row).click();
+            harness.run();
+            let mut path = std::path::PathBuf::from(&path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            path.set_file_name(format!("{stem}-{name}-{job}-{width}.png"));
+            harness.render().unwrap().save(path).unwrap();
+        }
+    }
+}
+// Given: the rows are drawn by hand / When: Tab moves through them and Enter acts
+// Then: the focused row is the one Enter selects, and its outline differs from a selected row's.
+#[test]
+fn keyboard_focus_moves_with_tab_selects_with_enter_and_is_outlined() {
+    use crate::theme::tokens::palette;
+    let mut harness = panel_harness(mixed_catalog(), 800.0);
+    harness.run();
+    assert!(harness.query_by_label("job-1").is_none());
+    // Tab lands on the "Shell jobs" header first, then on each row in turn.
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label("seen 1m 5s");
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label("seen —");
+    let p = palette();
+    let selected = outline(true, false, &p);
+    let focused = outline(false, true, &p);
+    assert!(selected.is_some() && focused.is_some());
+    assert_ne!(selected, focused);
+    assert_ne!(outline(true, true, &p), selected);
+    assert_eq!(outline(false, false, &p), None);
 }

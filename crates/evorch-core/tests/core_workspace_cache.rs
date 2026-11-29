@@ -567,3 +567,213 @@ async fn completed(
         }
     }
 }
+
+/// A new conversation whose applied model defines `quick`: the title is asked of the quick
+/// model in a request of its own, so the conversation's requests stay append-only with the same
+/// model, settings, tools and cache affinity, and the turn after the title reuses the provider's
+/// input-derived cache. Everything is read from the requests the provider recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intact_on_the_production_wire()
+ {
+    for subscription in [false, true] {
+        let project = cache::Project::new();
+        let provider = cache::Provider::new(subscription).await;
+        let quick_model = if subscription {
+            "claude-haiku-4-5"
+        } else {
+            "mock-quick"
+        };
+        let mut config = cache::configuration(&provider);
+        config
+            .providers
+            .get_mut("fixture")
+            .unwrap()
+            .models
+            .push(config::ModelEntryConfig::enabled(quick_model));
+        config.routing.routes.insert(
+            "quick".into(),
+            vec![config::RouteCandidateConfig {
+                profile: "fixture".into(),
+                model: Some(quick_model.into()),
+                ..Default::default()
+            }],
+        );
+        config.agents.worker.categories.insert(
+            "quick".into(),
+            config::types::agents::CategoryBindingConfig {
+                models: vec![config::types::agents::ChainEntryConfig::route("quick")],
+                ..Default::default()
+            },
+        );
+        let root = project.root().canonicalize().unwrap();
+        let user = root.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let store = SidebarStore::new(user.join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        document
+            .sidebar
+            .add_project(StateProject::new("p"), "repo", &root)
+            .unwrap();
+        document.sidebar.refresh_derived();
+        {
+            let lock = store.lock().unwrap();
+            store.write(&lock, &document).unwrap();
+        }
+        project
+            .secrets
+            .set(
+                "claude",
+                &sandbox::Secret::from(
+                    serde_json::json!({
+                        "access_token": "fixture-mcp-token",
+                        "refresh_token": "fixture-refresh",
+                        "expires_at": 4_102_444_800u64
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+        let mut provider_events = provider_bus.subscribe();
+        let model = workbench_host::bootstrap::models::compose_production_model(
+            &config,
+            &workbench_host::bootstrap::models::ProductionModel {
+                load_options: config::LoadOptions {
+                    user_config_dir: Some(user.clone()),
+                    ..Default::default()
+                },
+                credential_store: project.secrets.clone(),
+                bus: provider_bus.clone(),
+                env: Arc::new(routing::MapEnv::from_iter([(
+                    "MCP_CACHE_KEY",
+                    "fixture-key",
+                )])),
+                model_catalog_dir: Some(test_support::model_catalog_dir()),
+            },
+        )
+        .unwrap();
+        let mut core = BootstrappedHost::open_with_test_seams(
+            BootstrapOptions {
+                config_dir: user.clone(),
+                project_root: root.clone(),
+                ownership_root: project.sockets().to_path_buf(),
+            },
+            TestSeams {
+                model,
+                sandbox: Arc::new(Unisolated),
+            },
+        )
+        .await
+        .unwrap();
+        let mut h = cache::Harness {
+            runtime: core.runtime.clone(),
+            receiver: core.runtime.event_bus().subscribe(),
+        };
+        let title_work = core.area_work_notify();
+
+        // One answer for the conversation turn and one for the title request, whichever the
+        // provider is asked first.
+        provider.enqueue(vec![cache::answer(), cache::answer()]);
+        let run: runtime::RunId = {
+            let send = SendChat {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("fresh").unwrap(),
+                submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000011").unwrap(),
+                composer_role: ComposerRole::Worker,
+                text: cache::GOAL.into(),
+                skills: vec![],
+                attachments: vec![],
+                model_preference: None,
+                fork_seed: None,
+            };
+            let mut host = core.host.lock().unwrap();
+            host.reserve_new_chat_thread(&send).unwrap();
+            host.handle_command(
+                Command::Conversation(
+                    workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+                ),
+                local_desktop(),
+            )
+            .unwrap()
+            .run_id
+            .unwrap()
+            .as_str()
+            .parse()
+            .unwrap()
+        };
+        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+        title_work.notified().await;
+        assert!(
+            store
+                .read_unlocked()
+                .unwrap()
+                .sidebar
+                .threads
+                .iter()
+                .any(|t| t.id.to_string() == "fresh" && !t.title_is_placeholder),
+            "the title request was answered and the placeholder settled"
+        );
+
+        provider.enqueue(vec![cache::answer()]);
+        core.runtime
+            .send_message(run, "Continue after the title".into())
+            .unwrap();
+        cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let (titles, conversation): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .partition(|request| request.to_string().contains("concise thread title"));
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert_eq!(titles[0]["model"], quick_model);
+        assert!(
+            titles[0]
+                .get("tools")
+                .and_then(|tools| tools.as_array())
+                .is_none_or(Vec::is_empty),
+            "the title request offers no tools"
+        );
+        assert_eq!(conversation.len(), 2);
+        for request in &conversation {
+            assert_eq!(request["model"], provider.model());
+            assert!(!request.to_string().contains(quick_model));
+        }
+        let conversation: Vec<_> = conversation.into_iter().cloned().collect();
+        cache::assert_frozen(&provider, &conversation);
+
+        let mut usage = Vec::new();
+        let mut titled = false;
+        while usage.len() < 2 || !titled {
+            let event = provider_events.recv().await.unwrap();
+            match &event.kind {
+                event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                    run_id,
+                    input_tokens,
+                    cache_read_tokens,
+                    ..
+                }) => {
+                    if run_id.as_deref() == Some(&run.to_string()) {
+                        usage.push((*input_tokens, *cache_read_tokens));
+                    } else if run_id.as_deref() == Some("auto-title:fresh") {
+                        titled = true;
+                    }
+                }
+                event_bus::EventKind::Diagnostic(d) => {
+                    assert_ne!(d.code, "CacheRegression", "{d:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            usage[1].1 >= usage[0].0,
+            "the turn after the title reuses the entire prior input: {usage:?}"
+        );
+        provider.assert_drained();
+        core.runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        core.runtime.wait(run).await.unwrap();
+        core.shutdown().await.unwrap();
+    }
+}
