@@ -103,6 +103,7 @@ mod tests {
                             }),
                         base: None,
                         chips: None,
+                        branch: None,
                     },
                     |ui| {
                         ui.label("Empty transcript");

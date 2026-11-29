@@ -88,6 +88,11 @@ pub struct ThreadSummary {
     /// The owning thread and completed turn this fork was created from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin: Option<BranchOrigin>,
+    /// True when this is the thread of a lane, attached or detached, whether or not its
+    /// lead is known: clients that must not treat a lane as an ordinary conversation
+    /// (no branching from it) read this, never an id or a lead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lane: bool,
     pub revision: Revision,
     pub updated_at: UnixMillis,
 }

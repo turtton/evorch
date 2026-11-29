@@ -47,6 +47,10 @@ pub struct Cache {
     older_failed: std::collections::BTreeSet<String>,
     /// The older page of each thread read for the thread view ([`Self::read_older_for_roots`]).
     older_for_roots: BTreeMap<String, PageCursor>,
+    /// The oldest row a thread's history had read when an older read of it failed and it was
+    /// read again from its newest page: the pages in between are read again by themselves
+    /// ([`Self::regains`]), so the view gets back what it showed.
+    reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
@@ -406,7 +410,50 @@ impl Cache {
         true
     }
 
+    /// Whether the history of `thread`, read again from its newest page after an older read
+    /// failed, is still being read back: to the oldest row it held, and then one older page
+    /// beyond it, the one whose read had failed. The next older page may be asked for.
+    pub fn regains(&self, thread: &str) -> bool {
+        self.reach.contains_key(thread)
+            && matches!(self.older.get(thread), Some(Some(_)))
+            && !self.older_loading(thread)
+            && !self.older_read_failed(thread)
+    }
+
+    fn holds(
+        &self,
+        thread: &str,
+        (run, index): &(RunId, workbench_protocol::wire::Sequence),
+    ) -> bool {
+        self.history
+            .get(thread)
+            .into_iter()
+            .flatten()
+            .any(|message| &message.run == run && message.index == *index)
+    }
+
     pub fn history_page(&mut self, thread: &str, page: Page<CommittedMessage>, older: bool) {
+        if !older && self.older_failed.contains(thread) {
+            let reached = self
+                .reach
+                .get(thread)
+                .is_none_or(|target| self.holds(thread, target));
+            let kept = self.history.get(thread).and_then(|rows| rows.first());
+            if reached && let Some(first) = kept {
+                self.reach
+                    .insert(thread.into(), (first.run.clone(), first.index));
+            }
+        }
+        // The page read once the oldest row held before is back ends the reading back, as
+        // does the end of the history.
+        let beyond = older
+            && self
+                .reach
+                .get(thread)
+                .is_some_and(|target| self.holds(thread, target));
+        if beyond || page.next_cursor.is_none() {
+            self.reach.remove(thread);
+        }
         if !older {
             self.history_asked.insert(thread.into());
             self.history_loading.remove(thread);

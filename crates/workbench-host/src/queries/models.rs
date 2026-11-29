@@ -88,9 +88,10 @@ pub(crate) fn collect(
                         .as_ref()
                         .and_then(|l| l.lead_thread_id.as_deref())
                         .and_then(|id| ThreadId::new(id).ok());
+                    let is_lane = crate::lane::belongs_to_lane(lane.is_some(), row.lineage_kind);
                     let branch_origin = (|| {
                         if row.lineage_kind != Some(storage::threads::ThreadLineageKind::Fork)
-                            || lane.is_some()
+                            || is_lane
                             || row.escalation_source_run_id.is_some()
                         {
                             return None;
@@ -114,6 +115,7 @@ pub(crate) fn collect(
                         state: ThreadState::Idle,
                         lead_thread,
                         branch_origin,
+                        lane: is_lane,
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };

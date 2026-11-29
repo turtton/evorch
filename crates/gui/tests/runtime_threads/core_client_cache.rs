@@ -24,6 +24,7 @@ fn thread(title: &str, revision: u64) -> ThreadSummary {
         state: ThreadState::Idle,
         lead_thread: None,
         branch_origin: None,
+        lane: false,
         revision: Revision(revision),
         updated_at: UnixMillis(0),
     }

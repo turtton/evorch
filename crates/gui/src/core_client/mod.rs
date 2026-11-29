@@ -3,6 +3,7 @@
 pub mod attachments;
 mod attention;
 pub mod auto_reconnect;
+pub mod branches;
 pub mod cache;
 mod composing;
 mod disconnect_log;
@@ -92,6 +93,8 @@ pub struct Shared {
     pub conversation_selection_epoch: u64,
     /// What the window says until the first projection is in (see `launch_progress`).
     pub launch: launch_progress::LaunchProgress,
+    /// The branch being created from a completed turn, and why the last one was refused.
+    pub branching: branches::Branching,
 }
 
 impl Shared {
@@ -1205,6 +1208,7 @@ impl CoreClientScreen {
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
                     thread_usage: thread_usage.as_ref(),
+                    branching: &s.branching,
                 },
                 selection: &selection,
                 effects: &mut effects,
@@ -1275,6 +1279,28 @@ impl CoreClientScreen {
                 &mut shared,
                 effect,
             );
+        }
+        let shared_state: &mut Shared = &mut shared;
+        shared_state.branching.settle(&shared_state.cache);
+        if let Some(created) = shared.branching.take_created() {
+            // The branch is shown when the person is still where they pressed; a person who
+            // moved on keeps their screen.
+            if self.selected.as_ref() == Some(&created.from) {
+                let navigation = Navigation::SelectThread {
+                    project: created.project,
+                    thread: created.target,
+                };
+                apply_navigation(
+                    &self.actions,
+                    &mut shared,
+                    &mut self.project,
+                    &mut self.selected,
+                    navigation,
+                );
+                ui.ctx().request_repaint();
+            } else {
+                shared.status = "Branch created".into();
+            }
         }
         self.theme.show(ui.ctx());
         let (model, search) = shared.features.workspace().map_or(
@@ -1368,6 +1394,13 @@ impl CoreClientScreen {
             {
                 let action = Action::History(thread.clone(), None, true);
                 enqueue(&self.actions, &mut shared, action);
+            }
+            // A branch shows its parent's rows through the branch point: the pages that hold
+            // them are read as the view needs them.
+            if let Some(thread) = &self.selected
+                && let Some(pull) = transcript::branching::pull(&shared.cache, thread)
+            {
+                enqueue(&self.actions, &mut shared, pull.action());
             }
             if shared
                 .features
@@ -1466,6 +1499,9 @@ fn apply_effect(
                 }
             }
             shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
+            shell::Effect::Branch(request) => branches::start(actions, shared, request),
+            // Taken out of the frame's effects where the selection is made.
+            shell::Effect::Navigate(_) => {}
             shell::Effect::CloseBtw(thread) => {
                 if let Some(execution) = shared.features.execution_mut() {
                     execution.close_btw(&thread);
