@@ -141,6 +141,9 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         .data(|data| data.get_temp::<String>(selection_id))
         .and_then(|name| group.iter().copied().find(|q| q.profile == name))
         .unwrap_or(group[0]);
+    // The shown profile becomes the choice, so one that is hidden and shown again does not
+    // take the footer back from the fallback.
+    ui.data_mut(|data| data.insert_temp(selection_id, quota.profile.clone()));
     let summary = format!("{service} · {} · {}", quota.profile, summary(quota));
     let stale = if quota.state == wire::QuotaState::Stale {
         " · stale"
@@ -192,13 +195,17 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         .response
     };
     // The bars carry no text, so the title's accessible name keeps the textual summary.
-    crate::theme::widgets::accessible(&response, &summary);
+    if group.len() == 1 {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &summary));
+    } else {
+        crate::theme::widgets::accessible(&response, &summary);
+    }
     let details = tooltip(quota);
     if group.len() == 1 {
         // A picker's menu already lists these details.
         response.on_hover_text(&details);
     }
-    for window in &quota.windows {
+    for window in quota.windows.iter().filter(|w| !is_code_review(w)) {
         let Some(points) = window.remaining_basis_points else {
             continue;
         };
@@ -227,6 +234,7 @@ fn summary(quota: &wire::ProviderQuota) -> String {
     let parts: Vec<_> = quota
         .windows
         .iter()
+        .filter(|w| !is_code_review(w))
         .map(|w| {
             w.remaining_basis_points.map_or_else(
                 || format!("{} unknown", w.label),
@@ -259,9 +267,13 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
         text.push_str(issue_text(issue.code));
     }
     for w in &quota.windows {
+        let name = if is_code_review(w) {
+            format!("Code review ({})", w.label)
+        } else {
+            w.label.clone()
+        };
         text.push_str(&format!(
-            "\n{}: {} remaining",
-            w.label,
+            "\n{name}: {} remaining",
             w.remaining_basis_points.map_or_else(
                 || "unknown".into(),
                 |p| format!("{:.1}%", f64::from(p) / 100.0)
@@ -282,6 +294,11 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
         }
     }
     text
+}
+/// Codex's code review allowance: its own window, often as long as the weekly one, so it
+/// stays out of the footer bars and is named in the details.
+fn is_code_review(window: &wire::QuotaWindow) -> bool {
+    window.id == "code_review"
 }
 fn issue_text(code: wire::QuotaIssueCode) -> &'static str {
     use wire::QuotaIssueCode::*;
@@ -460,10 +477,61 @@ mod tests {
                 ("Cursor solo month remaining".to_owned(), 90.0),
             ]
         );
-        // A chosen profile that disappears falls back to the first remaining one.
+        // A chosen profile that disappears falls back to the first remaining one, and that
+        // fallback stays the choice when the hidden profile is shown again.
+        let spare = screen
+            .state()
+            .iter()
+            .find(|q| q.profile == "spare")
+            .cloned()
+            .unwrap();
         screen.state_mut().retain(|q| q.profile != "spare");
         screen.run_steps(2);
         screen.get_by_label("Claude · work · 75% 5h");
+        screen.state_mut().insert(1, spare);
+        screen.run_steps(2);
+        screen.get_by_label("Claude · work · 75% 5h");
+        assert!(screen.query_by_label_contains("Claude · spare").is_none());
+    }
+
+    // Given: Codex with a weekly window and a code review window of the same 7d length
+    // When: drawn / Then: only the weekly one is a bar and in the summary; the details name
+    // the code review allowance
+    #[test]
+    fn codex_code_review_window_is_named_in_details_and_not_drawn_as_a_bar() {
+        use egui_kittest::kittest::Queryable;
+        let mut review = window("7d", Some(9000));
+        review.id = "code_review".into();
+        let mut weekly = window("7d", Some(4000));
+        weekly.id = "secondary".into();
+        let mut primary = window("5h", Some(7500));
+        primary.id = "primary".into();
+        let codex = ready(
+            "work",
+            wire::QuotaProvider::Codex,
+            vec![primary, weekly, review],
+        );
+        let details = tooltip(&codex);
+        assert!(details.contains("\n7d: 40.0% remaining"), "{details}");
+        assert!(
+            details.contains("\nCode review (7d): 90.0% remaining"),
+            "{details}"
+        );
+        let mut screen = screen(vec![codex]);
+        screen.run_steps(2);
+        screen.get_by_label("Codex · work · 75% 5h · 40% 7d");
+        assert_eq!(
+            bars(&screen),
+            vec![
+                ("Codex work 5h remaining".to_owned(), 75.0),
+                ("Codex work 7d remaining".to_owned(), 40.0),
+            ]
+        );
+        screen
+            .get_by_label("Codex · work · 75% 5h · 40% 7d")
+            .hover();
+        screen.run_steps(2);
+        screen.get_by_label_contains("Code review (7d): 90.0% remaining");
     }
 
     // Given: a stale and an unavailable profile / When: hovered and then the list emptied
