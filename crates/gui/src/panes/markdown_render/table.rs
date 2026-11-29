@@ -177,11 +177,10 @@ fn show_cell(ui: &mut Ui, source: &str, width: f32, header: bool, link_menu: &Re
                 if header {
                     ui.visuals_mut().override_text_color = Some(palette().TEXT);
                 }
-                CommonMarkViewer::new().link_menu_fn(Some(link_menu)).show(
-                    ui,
-                    &mut CommonMarkCache::default(),
-                    source,
-                );
+                CommonMarkViewer::new()
+                    .link_menu_fn(Some(link_menu))
+                    .link_filter_fn(Some(&crate::panes::web_link::is_clickable_link))
+                    .show(ui, &mut CommonMarkCache::default(), source);
             });
     });
 }

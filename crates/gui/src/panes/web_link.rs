@@ -23,6 +23,18 @@ pub fn is_web_url(url: &str) -> bool {
         })
 }
 
+/// A link to a local file: a path, relative or absolute, or a `file:` URL of this
+/// machine. These go to the embedded viewer, never to the desktop.
+fn is_local_link(url: &str) -> bool {
+    resolve_file_link(url, Some(Path::new("/"))).is_some()
+}
+
+/// Whether a markdown link to `destination` is drawn as a link. Anything else, a
+/// `mailto:` or a custom scheme, is plain text.
+pub fn is_clickable_link(destination: &str) -> bool {
+    destination.starts_with('#') || is_web_url(destination) || is_local_link(destination)
+}
+
 /// Asks the desktop to open `open`, unless it is not a web address. Returns whether
 /// the request was made.
 pub fn open_web_url(ctx: &egui::Context, open: egui::OpenUrl) -> bool {
@@ -39,7 +51,6 @@ pub fn open_web_url(ctx: &egui::Context, open: egui::OpenUrl) -> bool {
 /// ends; this is for widgets, such as markdown hyperlinks, that call
 /// `ctx.open_url` themselves with whatever the text says.
 pub fn retain_openable(ctx: &egui::Context, from: usize) {
-    let any_base = Some(Path::new("/"));
     ctx.output_mut(|output| {
         let mut index = 0;
         output.commands.retain(|command| {
@@ -47,7 +58,7 @@ pub fn retain_openable(ctx: &egui::Context, from: usize) {
             index += 1;
             !(eligible
                 && matches!(command, egui::OutputCommand::OpenUrl(open)
-                    if !is_web_url(&open.url) && resolve_file_link(&open.url, any_base).is_none()))
+                    if !is_web_url(&open.url) && !is_local_link(&open.url)))
         });
     });
 }
@@ -86,6 +97,30 @@ mod tests {
             "",
         ] {
             assert!(!is_web_url(url), "{url:?}");
+        }
+    }
+
+    // Given: web, fragment, local and foreign-scheme destinations
+    // When: each is asked whether it is drawn as a link
+    // Then: web, fragment and local ones are, the others are plain text
+    #[test]
+    fn only_web_fragment_and_local_destinations_are_clickable() {
+        for url in [
+            "https://example.com",
+            "#heading",
+            "src/main.rs:3",
+            "/etc/hosts",
+            "file:///etc/hosts",
+        ] {
+            assert!(is_clickable_link(url), "{url}");
+        }
+        for url in [
+            "mailto:me@example.com",
+            "file://otherhost/etc/hosts",
+            "evil-scheme://run",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_clickable_link(url), "{url}");
         }
     }
 

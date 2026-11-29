@@ -6,7 +6,7 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 
-use super::super::render_markdown_with_base;
+use super::super::{clear_link_base, render_markdown, render_markdown_with_base, set_link_base};
 
 fn project() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -106,39 +106,38 @@ fn external_link_menu_opens_in_browser_and_copies_url() {
 }
 
 #[test]
-fn a_link_with_another_scheme_is_never_handed_to_the_desktop() {
-    // Given: links whose schemes are not http or https, one of them in a table cell.
+fn a_link_with_another_scheme_is_text_and_never_handed_to_the_desktop() {
+    // Given: links whose schemes are not http or https, one of them in a table cell,
+    // and a web link beside them.
     let (_dir, root) = project();
     let mut harness = harness(
-        "[mail](mailto:me@example.com)\n\n[remote](file://otherhost/etc/hosts)\n\n\
-         [custom](evil-scheme://run)\n\n| Link |\n| --- |\n| [cell](vscode://open) |\n",
+        "[web](https://example.com)\n\n[mail](mailto:me@example.com)\n\n\
+         [remote](file://otherhost/etc/hosts)\n\n[custom](evil-scheme://run)\n\n\
+         | Link |\n| --- |\n| [cell](vscode://open) |\n",
         &root,
     );
 
+    // Then: only the web link shows the pointing hand of a link; the others are plain
+    // text.
+    let pointing = |harness: &mut Harness<'_>, label: &str| {
+        harness.get_by_label(label).hover();
+        harness.run();
+        harness.output().platform_output.cursor_icon == egui::CursorIcon::PointingHand
+    };
+    assert!(pointing(&mut harness, "web"));
     for label in ["mail", "remote", "custom", "cell"] {
-        // When: it is clicked, or its menu is opened.
+        assert!(!pointing(&mut harness, label), "{label} is still a link");
+        // When: it is clicked, or its menu is asked for.
         harness.get_by_label(label).click();
         harness.step();
-        let commands = &harness.output().platform_output.commands;
-        assert!(
-            !commands
-                .iter()
-                .any(|command| matches!(command, OutputCommand::OpenUrl(_))),
-            "{label} left click: {commands:?}"
-        );
         harness.get_by_label(label).click_secondary();
         harness.run();
 
-        // Then: the menu cannot open it, and no OpenUrl command is emitted.
+        // Then: no menu offers to open it and no OpenUrl command is emitted.
         assert!(
-            harness
-                .get_by_label("Open in browser")
-                .accesskit_node()
-                .is_disabled(),
+            harness.query_by_label("Open in browser").is_none(),
             "{label}"
         );
-        harness.get_by_label("Open in browser").click();
-        harness.step();
         let commands = &harness.output().platform_output.commands;
         assert!(
             !commands
@@ -146,9 +145,51 @@ fn a_link_with_another_scheme_is_never_handed_to_the_desktop() {
                 .any(|command| matches!(command, OutputCommand::OpenUrl(_))),
             "{label}: {commands:?}"
         );
-        harness.key_press(egui::Key::Escape);
-        harness.run();
     }
+}
+
+#[test]
+fn a_relative_link_menu_follows_the_base_the_shell_collects_links_with() {
+    // Given: markdown with no base of its own, as an evaluation report is drawn, and a
+    // shell that resolves local links against a project.
+    let (_dir, root) = project();
+    let source = "[main](src/main.rs#L3)";
+    let mut harness = Harness::new_ui({
+        let root = root.clone();
+        move |ui| {
+            set_link_base(ui.ctx(), Some(&root));
+            render_markdown(ui, source, "ambient-base");
+            clear_link_base(ui.ctx());
+        }
+    });
+    harness.run_steps(2);
+
+    // When / Then: Open takes the same route as a left click, and the path copies
+    // are offered from that base.
+    let commands = choose(&mut harness, "main", "Open");
+    assert!(commands.iter().any(
+        |command| matches!(command, OutputCommand::OpenUrl(url) if url.url == "src/main.rs#L3")
+    ));
+    let commands = choose(&mut harness, "main", "Copy absolute path");
+    let absolute = root.join("src/main.rs").display().to_string();
+    assert_eq!(copied(&commands), Some(absolute.as_str()));
+}
+
+#[test]
+fn a_relative_link_menu_without_a_shell_base_says_it_cannot_open() {
+    // Given: the shell has no base to resolve local links against.
+    let mut harness = Harness::new_ui(|ui| {
+        set_link_base(ui.ctx(), None);
+        render_markdown(ui, "[main](src/main.rs)", "no-base");
+        clear_link_base(ui.ctx());
+    });
+    harness.run_steps(2);
+
+    // When / Then: its menu offers no browser, and Open is disabled.
+    harness.get_by_label("main").click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Open in browser").is_none());
+    assert!(harness.get_by_label("Open").accesskit_node().is_disabled());
 }
 
 #[test]

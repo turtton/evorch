@@ -120,6 +120,21 @@ pub fn render_markdown_with_base(
     render(ui, source, id_salt, base, root, false);
 }
 
+fn link_base_id() -> egui::Id {
+    egui::Id::new("markdown-render-link-base")
+}
+
+/// Tells the markdown drawn from now until [`clear_link_base`] where the shell
+/// resolves the local links it collects (`None`: nowhere), so a link menu judges a
+/// relative link as the shell will. Images keep resolving against their own base.
+pub fn set_link_base(ctx: &egui::Context, base: Option<&Path>) {
+    ctx.data_mut(|data| data.insert_temp(link_base_id(), base.map(Path::to_path_buf)));
+}
+
+pub fn clear_link_base(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<Option<PathBuf>>(link_base_id()));
+}
+
 /// Markdown whose relative links resolve against `workspace`, the working tree on
 /// this machine, and are never handed to the desktop. While there is no workspace,
 /// a relative link's menu says it cannot open instead of offering the browser.
@@ -149,7 +164,25 @@ fn render(
 ) {
     super::file_viewer::install_image_loader(ui.ctx());
     let commands_before = ui.ctx().output(|output| output.commands.len());
-    let (link_base, link_root) = (base.map(Path::to_path_buf), root.map(Path::to_path_buf));
+    let ambient = if base.is_none() && !missing_workspace {
+        ui.ctx()
+            .data(|data| data.get_temp::<Option<PathBuf>>(link_base_id()))
+    } else {
+        None
+    };
+    let (link_base, link_root, missing_workspace) = match ambient {
+        Some(Some(shell_base)) => (
+            Some(shell_base.clone()),
+            root.map(Path::to_path_buf).or(Some(shell_base)),
+            false,
+        ),
+        Some(None) => (None, root.map(Path::to_path_buf), true),
+        None => (
+            base.map(Path::to_path_buf),
+            root.map(Path::to_path_buf),
+            missing_workspace,
+        ),
+    };
     let link_menu = move |ui: &mut Ui, destination: &str| {
         show_link_menu(
             ui,
@@ -175,6 +208,7 @@ fn render(
         let html_blocks = Arc::clone(&prepared);
         CommonMarkViewer::new()
             .link_menu_fn(Some(&link_menu))
+            .link_filter_fn(Some(&super::web_link::is_clickable_link))
             .render_html_fn(Some(&move |ui, html| {
                 if let Some((id, Block::Table(table))) =
                     html_blocks.blocks.iter().find(|(id, _)| html.trim() == id)
@@ -229,7 +263,9 @@ fn render(
                     );
                     ui.end_row();
                 } else {
-                    CommonMarkViewer::new().show(ui, &mut CommonMarkCache::default(), html);
+                    CommonMarkViewer::new()
+                        .link_filter_fn(Some(&super::web_link::is_clickable_link))
+                        .show(ui, &mut CommonMarkCache::default(), html);
                 }
             }))
             .show(ui, &mut cache, markdown);
@@ -372,14 +408,9 @@ fn show_link_menu(
         }
         return;
     }
-    let web = super::web_link::is_web_url(destination);
-    let open = ui.add_enabled(web, egui::Button::new("Open in browser"));
-    let open = if web {
-        open
-    } else {
-        open.on_disabled_hover_text("Only http and https links open in the browser.")
-    };
-    if open.clicked()
+    // Only web links reach this menu (see `is_clickable_link`); `open_web_url`
+    // keeps the check at the one place that opens a URL externally.
+    if ui.button("Open in browser").clicked()
         && super::web_link::open_web_url(ui.ctx(), egui::OpenUrl::same_tab(destination))
     {
         ui.close();

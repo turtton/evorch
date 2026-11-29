@@ -35,3 +35,5 @@ pub type RenderMathFn = dyn Fn(&mut egui::Ui, &str, bool);
 pub type RenderHtmlFn = dyn Fn(&mut egui::Ui, &str);
 /// Takes [`egui::Ui`] of a link's context menu and the link destination
 pub type RenderLinkMenuFn = dyn Fn(&mut egui::Ui, &str);
+/// Takes a link destination and says whether it may be drawn as a clickable link
+pub type LinkFilterFn = dyn Fn(&str) -> bool;
