@@ -1448,10 +1448,22 @@ impl LoopState {
             if self.task.parent.is_none()
                 && self.task.config.lane_scope.is_some()
                 && let Some(runtime) = self.runtime()
-                && let Err(error) = runtime.record_lane_activity(self.task.run_id)
             {
-                self.finish_error(format!("Cannot persist lane activity: {error}"));
-                return;
+                #[cfg(test)]
+                if let Ok(execution) = runtime.execution_snapshot(self.task.run_id) {
+                    runtime
+                        .execution_hook(crate::runtime::HookPoint::BeforeLaneActivity, &execution);
+                }
+                if let Err(error) = runtime.record_lane_activity(self.task.run_id) {
+                    // Stop/Cancel can fence this write after the earlier
+                    // interrupt checks. Preserve the interruption outcome.
+                    if let Some(kind) = self.interrupted() {
+                        self.finish_interrupted(kind);
+                    } else {
+                        self.finish_error(format!("Cannot persist lane activity: {error}"));
+                    }
+                    return;
+                }
             }
             self.publish_context(&visible_messages, estimated, window);
             if let Some(runtime) = self.runtime() {
