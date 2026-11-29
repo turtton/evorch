@@ -576,6 +576,11 @@ pub fn ui_events() -> Vec<UiEvent> {
         UiEvent::Conversation(ConversationEvent::MessageCommitted {
             message: message(MessageContent::Body(body_ref())),
         }),
+        UiEvent::Conversation(ConversationEvent::ComposingChanged {
+            thread: thread(),
+            run: run(),
+            text: Some("Working on it…".into()),
+        }),
         UiEvent::Projection(ProjectionEvent::ResyncRequired {
             reason: ResyncReason::SlowSubscriber,
         }),

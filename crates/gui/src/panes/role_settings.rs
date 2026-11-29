@@ -57,7 +57,7 @@ pub(crate) fn optional_text(ui: &mut egui::Ui, label: &str, value: &mut Option<S
     }
 }
 
-pub(crate) fn generation(ui: &mut egui::Ui, value: &mut config::GenerationOverridesConfig) {
+pub(crate) fn generation(ui: &mut egui::Ui, value: &mut crate::model::role_settings::Generation) {
     optional_number(ui, "Temperature", (&mut value.temperature, 0.0..=2.0));
     optional_number(ui, "Max tokens", (&mut value.max_tokens, 1..=u32::MAX));
 }

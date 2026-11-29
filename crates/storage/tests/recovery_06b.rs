@@ -625,6 +625,7 @@ fn human_continue_evidence_bundle_rolls_back_when_the_release_revision_changed()
         record: request.intents[0].clone(),
         expected_incarnation: "old".into(),
         expected_revision: 0,
+        archived_waiting: None,
     };
     let mut wrong_identity = fence.clone();
     wrong_identity.record.run_id = "run-b".into();

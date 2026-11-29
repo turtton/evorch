@@ -13,6 +13,8 @@
 //! (this scenario has none: its turns are text).
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
+#[path = "../shared-test-support/public_restart_archive.rs"]
+mod public_restart_archive;
 #[path = "../shared-test-support/public_restart_lanes.rs"]
 mod public_restart_lanes;
 #[path = "../shared-test-support/public_restart_product.rs"]
@@ -83,6 +85,28 @@ fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_resolved(
         &ProductArtifact::require(),
     ));
+}
+
+#[test]
+fn archived_waiting_survives_two_public_restarts_without_repeating_provider_input() {
+    public_restart_archive::drive(&ProductArtifact::require());
+}
+
+#[test]
+fn archived_waiting_stop_retires_without_wake_and_shutdown_does_not_hang() {
+    let artifact = ProductArtifact::require();
+    use public_restart_archive::RetainedStop;
+    public_restart_archive::stop_retained(&artifact, RetainedStop::Explicit);
+    public_restart_archive::stop_retained(&artifact, RetainedStop::Shutdown);
+}
+
+#[test]
+fn failed_retained_retirement_exits_and_cold_boot_does_not_wake() {
+    let artifact = ProductArtifact::require();
+    public_restart_archive::stop_retained(
+        &artifact,
+        public_restart_archive::RetainedStop::FailedRetirement,
+    );
 }
 
 #[test]

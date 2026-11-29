@@ -21,10 +21,10 @@ fn seed_lane(store: &storage::Storage, id: &str, at_ns: i64, terminal: bool) {
         .unwrap()
         .lane;
     if terminal {
-        ready(store, &lane.lane_id, at_ns);
+        ready(store, &lane.lane_id, at_ns, format!("artifact from {id}"));
     }
 }
-fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
+fn ready(store: &storage::Storage, id: &str, at_ns: i64, summary: String) -> u64 {
     let lane = store.handle().lane(id).unwrap().unwrap();
     store
         .handle()
@@ -35,7 +35,7 @@ fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
                 artifact_revision: None,
                 failure_episode: None,
                 status: event_bus::LaneStatus::Ready,
-                summary: format!("artifact from {id}"),
+                summary,
                 artifact_refs: vec![format!("artifact:{id}")],
                 needs_human: false,
                 question_refs: vec![],
@@ -44,7 +44,9 @@ fn ready(store: &storage::Storage, id: &str, at_ns: i64) {
             },
             at_ns,
         )
-        .unwrap();
+        .unwrap()
+        .report
+        .report_seq
 }
 async fn lead_call(
     h: &mut Harness,
@@ -63,6 +65,61 @@ async fn lead_call(
     )
     .await;
     result(h, id)
+}
+
+#[tokio::test]
+async fn lane_list_rejected_by_provider_does_not_collect_report() {
+    let mut h = harness(vec![text_response("lead idle")], 1_000_000);
+    let config = storage::StorageConfig {
+        db_path: h._directory.path().join("rejected-lane-list.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    seed_lane(&store, "B", 1, true);
+    h.runtime = h
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    let credits = serde_json::from_value(json!({
+        "spawned":[],"observed":[],"unobserved":20,
+        "uncollected_lane_open_count":100,"uncollected_lane_ids":["B"]
+    }))
+    .unwrap();
+    let lead = h
+        .runtime
+        .delegate_chat(
+            "uncollected-lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                spawn_credits: credits,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
+    // Once the list is returned the mock has no further scripts: any request
+    // carrying its report receives HTTP 500, including a transport retry.
+    h.mock
+        .enqueue(vec![call("rejected-B", "lane_list", json!({"limit":1}))]);
+    h.runtime.send_message(lead, "list reports".into()).unwrap();
+    through_phase(&mut h.receiver, lead, AgentRunPhase::Error).await;
+    assert_eq!(h.runtime.wait(lead).await.unwrap(), AgentRunPhase::Error);
+    let body = result(&h, "rejected-B");
+    assert_eq!(
+        body["items"][0]["latest_report"]["summary"],
+        "artifact from B"
+    );
+    let db = storage::Database::open(&config).unwrap();
+    let snapshot = db.run_context(&lead.to_string()).unwrap().unwrap();
+    let credits: Value = serde_json::from_str(&snapshot.config_json).unwrap();
+    assert_eq!(
+        credits["spawn_credits"]["uncollected_lane_ids"],
+        json!(["B"])
+    );
+    assert_eq!(credits["spawn_credits"]["uncollected_lane_open_count"], 100);
 }
 
 #[tokio::test]
@@ -175,7 +232,35 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     .await;
     assert_eq!(still["uncollected_lane_open_count"], 100);
     // New report sequence/summary alone cannot collect the old cohort.
-    ready(&store, "B", i64::MAX - 2);
+    let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+    let report = ready(&store, "B", i64::MAX - 2, "artifact from B".into());
+    // Emulate a legacy row in this test database without changing the current
+    // validation or leaving the normal immutability trigger disabled.
+    {
+        let mut conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let trigger: String = tx
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute_batch("DROP TRIGGER lane_reports_immutable")
+            .unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE lane_reports SET summary=?1 WHERE lane_id='B' AND report_seq=?2",
+                rusqlite::params![format!("artifact from B {fixture}"), report],
+            )
+            .unwrap(),
+            1
+        );
+        tx.execute_batch(&trigger).unwrap();
+        tx.commit().unwrap();
+    }
     let partial = lead_call(
         &mut h,
         lead,
@@ -186,6 +271,11 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     )
     .await;
     assert_eq!(partial["items"][0]["lane_id"], "B");
+    let summary = partial["items"][0]["latest_report"]["summary"]
+        .as_str()
+        .unwrap();
+    assert!(!summary.contains(&fixture));
+    assert!(summary.ends_with("[REDACTED:github-token]"));
     let remaining = lead_call(
         &mut h,
         lead,
@@ -197,7 +287,7 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     .await;
     assert_eq!(remaining["uncollected_lane_open_count"], 100);
     assert_eq!(remaining["lane_ids"], json!(["C"]));
-    ready(&store, "C", i64::MAX - 1);
+    ready(&store, "C", i64::MAX - 1, "artifact from C".into());
     lead_call(
         &mut h,
         lead,
@@ -223,6 +313,11 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
         .map(|r| r.body)
         .collect();
     assert!(requests.len() > 10);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(&fixture))
+    );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }

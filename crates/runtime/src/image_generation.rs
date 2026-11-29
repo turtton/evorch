@@ -143,6 +143,7 @@ pub(crate) async fn dispatch(
     let result = execute(state, runtime, input).await;
     DispatchResult {
         observations: Default::default(),
+        live_content: None,
         result: result.unwrap_or_else(tools::ToolResult::error),
         terminal: Terminal::Continue,
     }

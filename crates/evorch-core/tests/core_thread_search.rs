@@ -5,7 +5,7 @@
 //! search is the same one the GUI's modal reaches. The search is one page per
 //! request, runs outside the host lock, and its cursor is the runtime's own
 //! text, unchanged by the output guard.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use event_bus::{AgentRunPhase, Event, EventKind, EventReceiver, LifecycleEvent};
@@ -415,47 +415,37 @@ async fn no_read_transaction_outlives_a_page() {
         )
         .await;
     }
-    let db = find_database(&w.root.join("config"));
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection.busy_timeout(std::time::Duration::ZERO).unwrap();
-    // After each page a checkpoint that truncates the WAL is not blocked: the
-    // search left no statement or transaction pinning a snapshot.
-    let checkpoint = || -> i64 {
-        connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .unwrap()
+    // History building and other storage work can hold independent
+    // connections. Keep one such reader alive across both replies so this
+    // test cannot depend on when other readers release their snapshots.
+    let other = rusqlite::Connection::open_with_flags(
+        &w.core.storage_config().db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let other_snapshot = other.unchecked_transaction().unwrap();
+    other_snapshot
+        .query_row("SELECT 1 FROM run_contexts LIMIT 1", [], |_| Ok(()))
+        .unwrap();
+
+    // Each request returns only after the synchronous search has finished.
+    // Inspect the RunStore connection used by title and body search, not a
+    // database-wide checkpoint that can be busy because of unrelated work.
+    let assert_released = |page| {
+        assert!(
+            !w.core.runtime.has_run_store_transaction_for_test().unwrap(),
+            "page {page} left a transaction on the search connection"
+        );
     };
     let first = w.search("p", "carrot", None).unwrap();
-    assert_eq!(checkpoint(), 0, "the first page left a reader behind");
+    assert_eq!(first.hits.len(), 20);
+    assert_released(1);
     let cursor = first.next_cursor.unwrap();
     let second = w.search("p", "carrot", Some(cursor.as_str())).unwrap();
     assert_eq!(second.hits.len(), 1);
-    assert_eq!(checkpoint(), 0, "the second page left a reader behind");
+    assert_released(2);
+    other_snapshot.rollback().unwrap();
     w.finish().await;
-}
-
-fn find_database(dir: &Path) -> PathBuf {
-    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, found);
-            } else if path.extension().is_some_and(|e| e == "db")
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().contains("evorch"))
-            {
-                found.push(path);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    walk(dir, &mut found);
-    found.sort();
-    found
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no database under {}", dir.display()))
 }
 
 #[test]

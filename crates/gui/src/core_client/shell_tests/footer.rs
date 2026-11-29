@@ -496,6 +496,7 @@ fn the_settings_menu_opens_model_settings_without_a_config_file_tab() {
         document: "version = 3\n".into(),
         providers: vec![],
         problem: None,
+        provider_templates: vec![],
     };
     screen.shared.lock().unwrap().features.reply(
         FeatureId::Settings,

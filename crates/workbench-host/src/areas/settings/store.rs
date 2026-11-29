@@ -14,9 +14,80 @@ use std::{
 };
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_DOCUMENT_BYTES, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, ProviderView, SettingsProblem, SettingsRevision, SettingsSnapshot,
-    SubscriptionKind,
+    ProviderInput, ProviderKind, ProviderTemplate, ProviderView, SettingsProblem, SettingsRevision,
+    SettingsSnapshot, SubscriptionKind,
 };
+
+const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+/// What a new provider of each kind the screens offer starts as: credential-free, and from the
+/// configuration crate's own defaults so a screen keeps no copy of them.
+pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
+    use config::types::provider as defaults;
+    let template =
+        |kind, name_prefix: &str, base_url: &str, models: &[&str], default_model: &str| {
+            ProviderTemplate {
+                kind,
+                name_prefix: name_prefix.to_owned(),
+                base_url: base_url.to_owned(),
+                models: models.iter().map(|id| (*id).to_owned()).collect(),
+                default_model: default_model.to_owned(),
+                credential_env: None,
+            }
+        };
+    // A hosted gateway names the variable its key is documented under, so a new provider
+    // starts reading it rather than another provider's.
+    let gateway =
+        |kind, name_prefix: &str, base_url: &str, model: &str, env: &str| ProviderTemplate {
+            credential_env: Some(env.to_owned()),
+            ..template(kind, name_prefix, base_url, &[model], model)
+        };
+    vec![
+        template(ProviderKind::OpenaiCompatible, "openai-compat", "", &[], ""),
+        template(
+            ProviderKind::OpenaiCodex,
+            "codex",
+            CODEX_DEFAULT_BASE_URL,
+            defaults::CODEX_DEFAULT_MODELS,
+            defaults::CODEX_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::AnthropicSubscription,
+            "claude",
+            defaults::CLAUDE_DEFAULT_BASE_URL,
+            defaults::CLAUDE_DEFAULT_MODELS,
+            defaults::CLAUDE_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::Cursor,
+            "cursor",
+            defaults::CURSOR_DEFAULT_BASE_URL,
+            defaults::CURSOR_DEFAULT_MODELS,
+            defaults::CURSOR_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::KimiSubscription,
+            "kimi",
+            defaults::KIMI_DEFAULT_BASE_URL,
+            defaults::KIMI_DEFAULT_MODELS,
+            defaults::KIMI_DEFAULT_MODEL,
+        ),
+        gateway(
+            ProviderKind::OpencodeGo,
+            "opencode-go",
+            defaults::OPENCODE_GO_DEFAULT_BASE_URL,
+            defaults::OPENCODE_GO_DEFAULT_MODEL,
+            defaults::OPENCODE_GO_API_KEY_ENV,
+        ),
+        gateway(
+            ProviderKind::Neuralwatt,
+            "neuralwatt",
+            defaults::NEURALWATT_DEFAULT_BASE_URL,
+            defaults::NEURALWATT_DEFAULT_MODEL,
+            defaults::NEURALWATT_API_KEY_ENV,
+        ),
+    ]
+}
 
 pub(super) const CONFIG_FILE: &str = "config.toml";
 
@@ -113,37 +184,54 @@ impl ConfigStore {
         Ok(revision_of(&self.read()?))
     }
 
-    /// What a client reads now. Never fails: a file that does not read or load
-    /// is a `problem` of the snapshot.
-    pub(super) fn snapshot(&self, applied: Option<&SettingsRevision>) -> SettingsSnapshot {
-        let (bytes, mut problem) = match std::fs::read(self.path()) {
-            Ok(bytes) => (bytes, None),
-            Err(error) if error.kind() == ErrorKind::NotFound => (Vec::new(), None),
-            Err(_) => (Vec::new(), Some(SettingsProblem::Unreadable)),
+    /// The file's text, with the revision of the very bytes it was read from; why it cannot
+    /// be shown when it cannot.
+    pub(super) fn saved_text(&self) -> (SettingsRevision, Result<String, SettingsProblem>) {
+        let bytes = match std::fs::read(self.path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(_) => return (revision_of(&[]), Err(SettingsProblem::Unreadable)),
         };
         let revision = revision_of(&bytes);
-        let mut document = String::new();
         if bytes.len() > MAX_DOCUMENT_BYTES {
-            problem = Some(SettingsProblem::DocumentTooLarge);
-        } else if problem.is_none() {
-            match String::from_utf8(bytes) {
-                Ok(text) => document = text,
-                Err(_) => problem = Some(SettingsProblem::Unreadable),
-            }
+            return (revision, Err(SettingsProblem::DocumentTooLarge));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| SettingsProblem::Unreadable);
+        (revision, text)
+    }
+
+    /// What a client reads now. Never fails: a file that does not read or load
+    /// is a `problem` of the snapshot.
+    /// The snapshot of a file read already by [`Self::saved_text`]: its document, revision and
+    /// providers come from those very bytes, so whatever else is made from the same read (the
+    /// binding view) quotes the same revision.
+    pub(super) fn snapshot_of(
+        &self,
+        saved: &(SettingsRevision, Result<String, SettingsProblem>),
+        applied: Option<&SettingsRevision>,
+    ) -> SettingsSnapshot {
+        let (revision, text) = saved;
+        let mut problem = None;
+        let mut document = String::new();
+        match text {
+            Ok(text) => document.clone_from(text),
+            Err(why) => problem = Some(*why),
         }
         let mut providers = Vec::new();
         if problem.is_none() {
-            match Config::load_unresolved(&self.options()) {
+            match Config::load_unresolved_with_file_text(&self.options(), &self.path(), &document) {
                 Ok(config) => providers = config.providers.iter().map(provider_view).collect(),
                 Err(_) => problem = Some(SettingsProblem::InvalidConfig),
             }
         }
+        let revision = revision.clone();
         SettingsSnapshot {
             revision,
             applied_revision: applied.cloned(),
             apply_failure: None,
             document,
             providers,
+            provider_templates: provider_templates(),
             problem,
         }
     }

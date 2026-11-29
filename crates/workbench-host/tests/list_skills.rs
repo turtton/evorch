@@ -157,7 +157,7 @@ fn an_unknown_project_is_not_found() {
 }
 
 #[test]
-fn a_description_is_one_bounded_line_and_secrets_are_redacted() {
+fn a_description_is_one_bounded_line() {
     let long = "é".repeat(MAX_SKILL_DESCRIPTION_BYTES);
     let world = world(1, &long);
     let skills = world.list(project()).unwrap();
@@ -171,7 +171,7 @@ fn a_description_is_one_bounded_line_and_secrets_are_redacted() {
 }
 
 #[test]
-fn a_credential_in_a_description_does_not_leave_the_core() {
+fn a_credential_shaped_word_in_a_description_reaches_the_owner_as_written() {
     // Assembled at run time so the source holds no credential-shaped literal.
     let secret = format!("{}_{}", "ghp", "a1B2".repeat(9));
     let world = world(1, &format!("uses {secret} to push"));
@@ -180,12 +180,7 @@ fn a_credential_in_a_description_does_not_leave_the_core() {
         .iter()
         .find(|skill| skill.name == "skill-000")
         .unwrap();
-    assert!(
-        !skill.description.contains(&secret),
-        "{}",
-        skill.description
-    );
-    assert!(skill.description.starts_with("uses "));
+    assert_eq!(skill.description, format!("uses {secret} to push"));
 }
 
 #[test]

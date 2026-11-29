@@ -459,6 +459,9 @@ pub trait Feature: Send {
         self.id().namespace() == namespace
     }
 
+    /// The actor took this query from its queue and is about to dispatch it.
+    fn query_sending(&mut self, _tag: u64) {}
+
     /// The answer to the request tagged `tag`.
     fn reply(&mut self, _tag: u64, _reply: FeatureReply) {}
 
@@ -685,6 +688,12 @@ impl Features {
     /// Route the answer to a request back to the feature that made it.
     pub fn reply(&mut self, feature: FeatureId, tag: u64, reply: FeatureReply) {
         route_reply(&mut self.features, feature, tag, reply);
+    }
+
+    pub(super) fn query_sending(&mut self, feature: FeatureId, tag: u64) {
+        if let Some(owner) = self.features.iter_mut().find(|owner| owner.id() == feature) {
+            owner.query_sending(tag);
+        }
     }
 
     /// A request that never left the client (the queue was full or closed).

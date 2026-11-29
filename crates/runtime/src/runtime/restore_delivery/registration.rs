@@ -183,6 +183,7 @@ impl AgentRuntime {
                 compact_tx,
                 model_preference_tx,
                 result_rx,
+                archived_waiting: None,
                 compaction_busy,
                 mailbox,
                 _join: None,
@@ -274,6 +275,7 @@ mod review_tests {
                     execution,
                     (run, None, Role::Worker, RunConfig::default(), run),
                     RestoredState {
+                        archive_cache_diagnostic: None,
                         input_selection_transition: None,
                         recovery_waits: Vec::new(),
                         tool_descriptions: None,

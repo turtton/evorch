@@ -1,6 +1,7 @@
 //! Complete-line redaction plus bounded live history and final artifact capture.
 use crate::output::Capture;
 use secret_guard::SecretRedactor;
+use std::{collections::VecDeque, ops::Range};
 const LIVE_BYTES: usize = 64 * 1024;
 
 pub(super) struct LiveOutput {
@@ -8,6 +9,7 @@ pub(super) struct LiveOutput {
     separate_streams: bool,
     pub(super) text: String,
     pub(super) offset: u64,
+    redacted_lines: VecDeque<Range<u64>>,
     pending: [Vec<u8>; 2],
     discarding: [bool; 2],
     private_key: [bool; 2],
@@ -20,6 +22,7 @@ impl Default for LiveOutput {
             separate_streams: false,
             text: String::new(),
             offset: 0,
+            redacted_lines: VecDeque::new(),
             pending: [Vec::new(), Vec::new()],
             discarding: [false; 2],
             private_key: [false; 2],
@@ -54,7 +57,7 @@ impl LiveOutput {
                     self.private_key[stream] |= partial.contains("[REDACTED:private-key-block]");
                     self.pending[stream].clear();
                     self.discarding[stream] = true;
-                    self.append("[oversized output line omitted from live preview]\n");
+                    self.append("[oversized output line omitted from live preview]\n", false);
                 }
             }
             if *byte == b'\n' {
@@ -74,12 +77,26 @@ impl LiveOutput {
                 }
                 return;
             }
-            let text = self.redactor.redact(&raw).text;
-            self.private_key[stream] = text.contains("[REDACTED:private-key-block]") && !end_key;
-            self.append(&text);
+            let safe = self.redactor.redact(&raw);
+            self.private_key[stream] =
+                safe.text.contains("[REDACTED:private-key-block]") && !end_key;
+            self.append(&safe.text, safe.count > 0);
         }
     }
-    fn append(&mut self, text: &str) {
+    pub(super) fn redacted_in(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self
+                .redacted_lines
+                .iter()
+                .any(|line| line.start < end && line.end > start)
+    }
+
+    fn append(&mut self, text: &str, redacted: bool) {
+        if redacted {
+            let start = self.offset + self.text.len() as u64;
+            self.redacted_lines
+                .push_back(start..start + text.len() as u64);
+        }
         self.text.push_str(text);
         let mut remove = if self.text.len() > LIVE_BYTES {
             self.text
@@ -95,6 +112,13 @@ impl LiveOutput {
         if remove > 0 {
             self.text.drain(..remove);
             self.offset += remove as u64;
+            while self
+                .redacted_lines
+                .front()
+                .is_some_and(|line| line.end <= self.offset)
+            {
+                self.redacted_lines.pop_front();
+            }
         }
     }
 }
@@ -102,6 +126,23 @@ impl LiveOutput {
 #[cfg(test)]
 mod tests {
     use super::LiveOutput;
+
+    #[test]
+    fn a_live_page_reports_only_replacements_in_output_overlapping_the_page() {
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let mut output = LiveOutput::default();
+        let innocent = "[REDACTED:github-token]\n";
+        output.push(0, innocent.as_bytes());
+        let start = output.text.len() as u64;
+        output.push(0, format!("{fixture}\n").as_bytes());
+        let end = output.text.len() as u64;
+        output.push(0, b"safe\n");
+        assert!(!output.text.contains(&fixture));
+        assert!(!output.redacted_in(0, start));
+        assert!(output.redacted_in(start, end));
+        assert!(!output.redacted_in(end, output.text.len() as u64));
+    }
+
     #[test]
     fn live_cursor_marks_dropped_output_and_remains_utf8_aligned() {
         let mut output = LiveOutput::default();

@@ -1,23 +1,22 @@
-use gui::model::role_settings::categories_for_role;
+use super::view_fixture::{category, role, view};
+use gui::model::role_settings::{ROLES, RoleSettingsModel};
 
+// Given: a view in which the core offers the reviewer two categories and the worker none
+// When: the roles are seeded
+// Then: the screen offers exactly the categories the view lists, for the role that has them;
+// it keeps no registry of its own
 #[test]
-fn editor_categories_follow_settings_registry_including_shell_audits() {
-    for role in ["worker", "reviewer", "explorer"] {
-        let actual: Vec<_> = categories_for_role(role)
-            .map(|category| category.id.as_str())
-            .collect();
-        let expected: Vec<_> = config::agent_categories::settings_categories()
-            .filter(|category| category.role == role)
-            .map(|category| category.id.as_str())
-            .collect();
-        assert_eq!(actual, expected);
-        assert!(!actual.contains(&"lesson"));
-        assert!(!actual.contains(&"lesson_review"));
-    }
+fn editor_categories_are_the_ones_the_view_offers() {
+    let mut reviewer = role("reviewer", &[]);
+    reviewer.categories = vec![
+        category("plan-review", &[]),
+        category("tool-execution", &[]),
+    ];
+    let model = RoleSettingsModel::seed_from_view(&view(vec![], vec![], vec![reviewer]));
     assert_eq!(
-        categories_for_role("reviewer")
-            .map(|category| category.id.as_str())
-            .collect::<Vec<_>>(),
+        model.categories_of("reviewer"),
         ["plan-review", "tool-execution"]
     );
+    assert!(model.categories_of("worker").is_empty());
+    assert!(ROLES.iter().any(|role| role.address == "reviewer"));
 }

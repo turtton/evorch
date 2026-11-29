@@ -2,6 +2,8 @@
 //! schedules a stop. Only explicit human actions can issue state-changing wire
 //! commands, and a command with a lost reply is reconciled, never replayed.
 mod data;
+#[cfg(test)]
+mod detail_dispatch_tests;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -13,12 +15,13 @@ use data::DataReaders;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
 use workbench_protocol::namespaces::{
     ApprovalsQuery, ApprovalsReply, ConversationQuery, ConversationReply, ProjectionQuery,
-    ProjectionReply,
+    ProjectionReply, artifacts::ArtifactsCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
@@ -57,6 +60,8 @@ pub enum Action {
     /// A request of a feature (`features/`): typed, tagged, answered through
     /// `Shared::features`. The feature gets no connection of its own.
     Feature(FeatureAction),
+    /// A tab-creating Open, carrying the conversation selection epoch at enqueue.
+    PreviewOpen(FeatureAction, u64),
     Data(DataAction),
     /// Read a thread's input receipts again (the retry of a read that failed).
     Receipts(ThreadId),
@@ -68,6 +73,24 @@ pub enum Action {
     },
     Reconnect,
     Shutdown,
+}
+
+impl Action {
+    pub(super) fn scope_preview_open(self, selection_epoch: u64) -> Self {
+        match self {
+            Self::Feature(action)
+                if matches!(
+                    action.request,
+                    FeatureRequest::Command(Command::Artifacts(
+                        ArtifactsCommand::OpenPreview { .. }
+                    ))
+                ) =>
+            {
+                Self::PreviewOpen(action, selection_epoch)
+            }
+            action => action,
+        }
+    }
 }
 
 fn update(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, f: impl FnOnce(&mut Shared)) {
@@ -495,15 +518,9 @@ pub async fn serve(
                                 let pending = Pending::command(&command, draft);
                                 send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
                             }
-                            Action::Feature(FeatureAction { feature, tag, request }) => match request {
-                                FeatureRequest::Command(command) => {
-                                    send_command(&client, &shared, &ctx, &mut uncertain, command, Pending::Feature { feature, tag }).await;
-                                }
-                                FeatureRequest::Query(query) => {
-                                    let result = client.query(query).await.map_err(|e| feature_error(&e));
-                                    update(&shared, &ctx, |s| s.features.reply(feature, tag, FeatureReply::Query(result)));
-                                }
-                            },
+                            action @ (Action::Feature(_) | Action::PreviewOpen(..)) => {
+                                send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
+                            }
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
                             Action::History(thread, run, older) => {
                                 let cursor = if older {
@@ -966,8 +983,6 @@ async fn reconcile_uncertain(
     }
 }
 
-/// Send one command. A lost reply is reconciled after the next connect through
-/// its receipt, never replayed.
 fn feature_error(error: &ClientError) -> FeatureError {
     let refused = FeatureError::new(error.to_string());
     match error {
@@ -976,6 +991,87 @@ fn feature_error(error: &ClientError) -> FeatureError {
     }
 }
 
+const BINDING_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryReply, FeatureError> {
+    use workbench_protocol::namespaces::settings::SettingsQuery;
+    let settings_view = matches!(
+        query,
+        Query::Settings(SettingsQuery::GetBindingSettings { .. })
+    );
+    let reply = client.query(query);
+    let result = if settings_view {
+        // The actor waits on queries in order. Bound all binding reads so an
+        // earlier read cannot indefinitely block confirmation or recovery.
+        tokio::time::timeout(BINDING_VIEW_TIMEOUT, reply)
+            .await
+            .map_err(|_| FeatureError::new("The settings view request timed out."))?
+    } else {
+        reply.await
+    };
+    result.map_err(|error| feature_error(&error))
+}
+
+async fn send_feature(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    uncertain: &mut Vec<(RequestId, Pending)>,
+    action: Action,
+) {
+    let action = match action {
+        Action::Feature(action) => action,
+        Action::PreviewOpen(action, epoch) => {
+            // Claim a queued Open against navigation, which uses the same lock.
+            let current_epoch = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .conversation_selection_epoch;
+            if epoch != current_epoch {
+                update(shared, ctx, |s| {
+                    s.features
+                        .refuse(&action, "The conversation changed before this was sent");
+                });
+                return;
+            }
+            action
+        }
+        _ => unreachable!("only feature actions are dispatched here"),
+    };
+
+    let FeatureAction {
+        feature,
+        tag,
+        request,
+    } = action;
+    match request {
+        FeatureRequest::Command(command) => {
+            send_command(
+                client,
+                shared,
+                ctx,
+                uncertain,
+                command,
+                Pending::Feature { feature, tag },
+            )
+            .await;
+        }
+        FeatureRequest::Query(query) => {
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .features
+                .query_sending(feature, tag);
+            let result = feature_query(client, query).await;
+            update(shared, ctx, |s| {
+                s.features.reply(feature, tag, FeatureReply::Query(result));
+            });
+        }
+    }
+}
+
+/// Send one command. A lost reply is reconciled after the next connect through
+/// its receipt, never replayed.
 async fn send_command(
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
@@ -1315,7 +1411,9 @@ pub(super) fn refuse_while_disconnected(
                 &super::transcript_shell_output::key_of_request(&request),
                 "disconnected",
             ),
-            Action::Feature(action) => s.features.refuse(&action, "disconnected"),
+            Action::Feature(action) | Action::PreviewOpen(action, _) => {
+                s.features.refuse(&action, "disconnected");
+            }
             Action::Data(action) if s.features.data.current(&action) => {
                 s.features.data_notice(
                     action.feature,
@@ -1376,6 +1474,53 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_binding_query_times_out_and_its_late_reply_is_not_used_for_the_next_query() {
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            namespaces::settings::{
+                BindingSettingsView, SettingsProblem, SettingsQuery, SettingsReply,
+                SettingsRevision,
+            },
+        };
+        let (client, mut core) = connect().await;
+        let query = Query::Settings(SettingsQuery::GetBindingSettings { profile: None });
+        let pending = {
+            let client = client.clone();
+            let query = query.clone();
+            tokio::spawn(async move { feature_query(&client, query).await })
+        };
+        let late = core.recv_request().await.unwrap().request_id;
+        tokio::time::advance(BINDING_VIEW_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().message,
+            "The settings view request timed out."
+        );
+
+        let view = |byte| {
+            QueryReply::Settings(SettingsReply::BindingSettings(Box::new(
+                BindingSettingsView::unavailable(
+                    SettingsRevision::from_bytes(&[byte; 32]),
+                    "default".into(),
+                    SettingsProblem::InvalidConfig,
+                ),
+            )))
+        };
+        let (reply, ()) = tokio::join!(feature_query(&client, query), async {
+            let current = core.recv_request().await.unwrap().request_id;
+            assert_ne!(late, current);
+            core.reply(&late, ReplyResult::Success(ReplyPayload::Query(view(1))));
+            core.reply(&current, ReplyResult::Success(ReplyPayload::Query(view(2))));
+        });
+        let QueryReply::Settings(SettingsReply::BindingSettings(view)) = reply.unwrap() else {
+            panic!("expected the binding view");
+        };
+        assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
+    }
+
     #[tokio::test]
     async fn a_probe_of_the_core_does_not_hold_back_a_reconnect_or_the_window_closing() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -1781,6 +1926,110 @@ mod tests {
             core.handshake(&hello),
         );
         (client, core)
+    }
+
+    #[tokio::test]
+    async fn queued_preview_opens_do_not_reach_core_after_a_conversation_switch() {
+        use super::super::{apply_navigation, enqueue, features::Navigation};
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult, RequestBody},
+            namespaces::{
+                artifacts::ArtifactRef,
+                browser::{RendererId, RendererSessionRef, RendererViewport},
+            },
+        };
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let (mut project, mut selected) = (None, None);
+        let mut state = Shared {
+            connected: true,
+            ..Default::default()
+        };
+        let project_id = ProjectId::new("p").unwrap();
+        let mut select = |state: &mut Shared, thread: &ThreadId| {
+            apply_navigation(
+                &tx,
+                state,
+                &mut project,
+                &mut selected,
+                Navigation::SelectThread {
+                    project: project_id.clone(),
+                    thread: thread.clone(),
+                },
+            );
+        };
+        let open = |state: &mut Shared, thread: &ThreadId, tag: u64| {
+            let command = Command::Artifacts(ArtifactsCommand::OpenPreview {
+                artifact: ArtifactRef {
+                    project: project_id.clone(),
+                    thread: thread.clone(),
+                    artifact_id: format!("artifact-{tag:032x}"),
+                    digest: "0".repeat(64),
+                },
+                session: RendererSessionRef {
+                    core_epoch: 7,
+                    id: RendererId::new("1".repeat(32)).unwrap(),
+                },
+                viewport: RendererViewport {
+                    width: 640,
+                    height: 480,
+                },
+            });
+            enqueue(
+                &tx,
+                state,
+                Action::Feature(FeatureAction {
+                    feature: FeatureId::Browser,
+                    tag,
+                    request: FeatureRequest::Command(command.clone()),
+                }),
+            );
+            command
+        };
+        let a = ThreadId::new("a").unwrap();
+        let b = ThreadId::new("b").unwrap();
+
+        // Keep the receiver idle until navigation is done. Returning to A must
+        // not revive its stale Open; reselecting A must not cancel a fresh one.
+        select(&mut state, &a);
+        open(&mut state, &a, 1);
+        select(&mut state, &b);
+        open(&mut state, &b, 2);
+        select(&mut state, &a);
+        let fresh = open(&mut state, &a, 3);
+        select(&mut state, &a);
+        drop(tx);
+
+        let (client, mut core) = connect().await;
+        let shared = Arc::new(Mutex::new(state));
+        let ctx = egui::Context::default();
+        let mut uncertain = Vec::new();
+        tokio::join!(
+            async {
+                while let Some(action) = rx.recv().await {
+                    if !matches!(action, Action::History(..)) {
+                        send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
+                    }
+                }
+                drop(client);
+            },
+            async {
+                let request = core
+                    .recv_request()
+                    .await
+                    .expect("a fresh Open reaches core");
+                assert_eq!(
+                    request.body,
+                    RequestBody::Command(fresh),
+                    "only the fresh Open may reach the core"
+                );
+                core.reply(
+                    &request.request_id,
+                    ReplyResult::Success(ReplyPayload::Command(CommandReply::accepted())),
+                );
+                assert!(core.recv_request().await.is_none());
+            },
+        );
     }
 
     #[tokio::test]

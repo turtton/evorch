@@ -58,7 +58,7 @@ impl ExecutionControl {
         Ok(Self::with_incarnation(false, incarnation))
     }
 
-    fn with_incarnation(cancelled: bool, incarnation: RunId) -> Arc<Self> {
+    pub(super) fn with_incarnation(cancelled: bool, incarnation: RunId) -> Arc<Self> {
         let approvals = Arc::new(sandbox::approval::ApprovalOwner::default());
         if cancelled {
             approvals.close();
@@ -267,6 +267,33 @@ impl AgentRuntime {
         self.with_terminal_dispatch(|| self.cancel_with_dispatch(run))
     }
     fn cancel_with_dispatch(&self, run: RunId) -> Result<(), RuntimeError> {
+        let retained = {
+            let runs = lock_runs(&self.shared.runs);
+            runs.get(&run)
+                .filter(|entry| entry.archived_waiting.is_some())
+                .map(|entry| Arc::clone(&entry.execution))
+        };
+        if let Some(expected) = retained {
+            let restore = self.stop_restore_gate(run);
+            let _guard = restore
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let phase = lock_runs(&self.shared.runs)
+                .get(&run)
+                .filter(|entry| Arc::ptr_eq(&entry.execution, &expected))
+                .map(|entry| *entry.phase_rx.borrow())
+                .ok_or_else(|| RuntimeError::RunTerminated {
+                    run_id: run.to_string(),
+                })?;
+            if phase == AgentRunPhase::Waiting {
+                self.retire_archived_waiting(
+                    run,
+                    &expected,
+                    crate::quiesce::StopReason::Cancelled,
+                )?;
+            }
+            return Ok(());
+        }
         loop {
             let execution = self.execution_snapshot(run)?;
             #[cfg(test)]
@@ -446,6 +473,7 @@ pub(crate) enum HookPoint {
     TerminalRegistered,
     TerminalRetiring,
     TerminalIntentRetired,
+    RunReturning,
     CancelGate,
     SubtreeCollected,
     AdmissionReady,

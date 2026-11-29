@@ -38,19 +38,64 @@ impl<'a> StopDelivery<'a> {
     }
     /// After the lifecycle owner chooses shutdown, commit terminal-only runtime
     /// admission before Stop. This cannot cancel/replay the pending restart.
-    pub fn deliver_for_shutdown(self) -> Result<(), RuntimeError> {
+    pub(crate) fn deliver_for_shutdown(self) -> Result<(), RuntimeError> {
+        self.runtime.begin_dispatch_shutdown()?;
+        self.deliver_inner(true)
+    }
+    pub fn deliver_during_shutdown(self) -> Result<(), RuntimeError> {
         self.runtime.begin_dispatch_shutdown()?;
         self.deliver()
     }
     pub fn deliver(self) -> Result<(), RuntimeError> {
-        self.runtime.with_terminal_dispatch(|| {
+        self.deliver_inner(false)
+    }
+    fn deliver_inner(self, shutdown: bool) -> Result<(), RuntimeError> {
+        // Check capture in the outer boundary before probing the gates. For
+        // retained endpoints, probe *all* subtree gates in ID order before
+        // terminal admission can cancel the restart. Never wait here under a
+        // host/coordinator lock. Shutdown waits outside those locks instead.
+        let targets = self.runtime.stop_targets(self.run, self.scope);
+        let gates = targets
+            .iter()
+            .map(|run| self.runtime.stop_restore_gate(*run))
+            .collect::<Vec<_>>();
+        let retained = targets
+            .iter()
+            .any(|run| self.runtime.is_retained_waiting(*run));
+        let stop = || {
             self.runtime.stop_with_dispatch(
                 self.run,
-                self.scope,
+                &targets,
                 self.expected_incarnation.as_deref(),
                 self.between_turns_only,
             )
-        })
+        };
+        if shutdown || retained || self.between_turns_only {
+            // No checkpoint gate or quiesce lock while acquiring restore gates;
+            // terminal dispatch in turn releases both before doing Stop I/O.
+            let observed = (retained && !shutdown).then(|| {
+                targets
+                    .iter()
+                    .map(|run| self.runtime.run_incarnation(*run).ok())
+                    .collect::<Vec<_>>()
+            });
+            let _guards = self
+                .runtime
+                .lock_stop_targets(&targets, &gates, !shutdown)?;
+            if observed.is_some_and(|observed| {
+                targets.iter().zip(observed).any(|(run, incarnation)| {
+                    self.runtime.run_incarnation(*run).ok() != incarnation
+                })
+            }) {
+                return Err(RuntimeError::RestartBusy);
+            }
+            self.runtime.with_terminal_dispatch(stop)
+        } else {
+            self.runtime.with_terminal_dispatch(|| {
+                let _guards = self.runtime.lock_stop_targets(&targets, &gates, false)?;
+                stop()
+            })
+        }
     }
 }
 impl AgentRuntime {

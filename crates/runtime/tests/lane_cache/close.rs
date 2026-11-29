@@ -441,3 +441,102 @@ async fn a_close_attaching_a_review_with_observation_limits_keeps_the_prefix_thr
         );
     }
 }
+
+#[tokio::test]
+async fn the_leads_notification_listing_omits_read_notices_of_a_lane_it_closed() {
+    let mut h = harness(vec![text_response("lead idle")], 1_000_000);
+    let mut events = Vec::new();
+    let (lead, lane, lane_id, db) = ready_lane(&mut h, &mut events).await;
+    let context = db.handle().lane_close_context(lane_id.clone()).unwrap();
+    input(
+        &mut h,
+        lead,
+        "close the lane",
+        vec![
+            call(
+                "close-now",
+                "lane_close",
+                json!({
+                    "lane_id":lane_id,"ready_seq":1,
+                    "expected_management_revision":context.management_revision,
+                    "expected_request_revision":context.request_revision,
+                    "note":"accepted without a review"
+                }),
+            ),
+            text_response("closed"),
+        ],
+        &mut events,
+    )
+    .await;
+    assert_eq!(result(&h, "close-now")["outcome"], "closed");
+    // The harness leaves delivery unclaimed; mark the Ready as read the way an ACK would
+    // (fixture-only SQL), so the lane is closed with one read and other unread notices.
+    let read: String = {
+        let conn = rusqlite::Connection::open(h._directory.path().join("close.db")).unwrap();
+        let id = conn
+            .query_row(
+                "SELECT notification_id FROM lane_notifications WHERE event_kind='ready'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE lane_notifications SET state='acked' WHERE notification_id=?1",
+            [&id],
+        )
+        .unwrap();
+        id
+    };
+    input(
+        &mut h,
+        lead,
+        "read persistent notifications",
+        vec![
+            call("notices", "lane_list", json!({"notifications_after":""})),
+            text_response("read references"),
+        ],
+        &mut events,
+    )
+    .await;
+    let lead_thread = storage::Database::open(&storage::StorageConfig {
+        db_path: h._directory.path().join("close.db"),
+        ..Default::default()
+    })
+    .unwrap()
+    .lane(&lane_id)
+    .unwrap()
+    .unwrap()
+    .lead_thread_id
+    .unwrap();
+    let ids = |notices: &[event_bus::lane::LaneNotification]| {
+        notices
+            .iter()
+            .map(|n| n.notification_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let full = ids(&db
+        .handle()
+        .lane_inbox(lead_thread.clone(), String::new())
+        .unwrap());
+    let unread = ids(&db
+        .handle()
+        .lane_lead_inbox(lead_thread, String::new())
+        .unwrap());
+    let listed = result(&h, "notices")["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["notification_id"].as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(full.contains(&read), "the ledger keeps the read notice");
+    assert!(
+        !listed.contains(&read),
+        "a read notice of a closed lane is not listed"
+    );
+    assert_eq!(listed, unread, "every unread notice is still listed");
+    assert_eq!(listed.len() + 1, full.len());
+    for run in [lead, lane] {
+        h.runtime.cancel(run).unwrap();
+        h.runtime.wait(run).await.unwrap();
+    }
+}

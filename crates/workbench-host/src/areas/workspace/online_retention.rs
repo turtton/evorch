@@ -10,14 +10,32 @@ pub(crate) struct OnlineSnapshot {
     pub writer: storage::StorageHandle,
     pub scratch_hint: Option<ScratchHint>,
 }
+/// The workspace service's shared handle. Taking it does no I/O, so it is taken under the
+/// host mutex; `snapshot` reads the ledger and the sidebar and may wait for the database
+/// writer, so it runs after the mutex is released.
+pub(crate) struct OnlineSource(Arc<Service>);
+// `OnlineSource` must not borrow the host (nor hold its mutex guard): the callers release the
+// host mutex before `snapshot`, and this fails to compile if the handle ever cannot outlive it.
+const _: () = {
+    const fn owned<T: 'static>() {}
+    owned::<OnlineSource>();
+};
 impl WorkspaceArea {
-    pub(crate) fn online_retention_snapshot(
+    pub(crate) fn online_retention_source(&self) -> Result<OnlineSource, String> {
+        self.inner
+            .clone()
+            .map(OnlineSource)
+            .ok_or_else(|| "WorkspaceUnavailable".to_owned())
+    }
+}
+impl OnlineSource {
+    pub(crate) fn snapshot(
         &self,
         closure: Option<&OnlineClosure>,
         root: &Path,
         now_ns: i64,
     ) -> Result<OnlineSnapshot, String> {
-        let service = self.inner.as_ref().ok_or("WorkspaceUnavailable")?;
+        let service = &self.0;
         let runtime = service.runtime.as_ref().ok_or("RuntimeUnavailable")?;
         let writer = service.mirror.clone().ok_or("WriterUnavailable")?;
         let guard = runtime
@@ -64,6 +82,27 @@ impl WorkspaceArea {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|id| guard.check_thread(id).is_ok());
+        }
+        // Same repair and save as a sidebar read: a lane only the ledger holds would
+        // otherwise be a family member the saved file lacks (SidebarMemberMissing) until
+        // some client happened to read the sidebar.
+        let before_repair = document.clone();
+        let snapshot = service
+            .repair_membership(&mut document.sidebar)
+            .map_err(|_| "LaneLedgerUnavailable")?;
+        let repaired = document != before_repair;
+        if repaired {
+            service
+                .store
+                .write(&lock, &document)
+                .map_err(|_| "SidebarRepairPending")?;
+            service.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        if repaired
+            || service.needs_projection.load(Ordering::Relaxed)
+            || snapshot.as_ref().is_some_and(|s| s.projection_pending)
+        {
+            service.project_saved(&lock, &mut document, snapshot);
         }
         let mut threads = sidebar_threads(&document.sidebar);
         if let Some(closure) = closure {

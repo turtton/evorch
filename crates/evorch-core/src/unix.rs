@@ -71,7 +71,7 @@ async fn say_goodbye(
     // cancel a running synchronous operation.
     let mut notice = backend.blocking(Job::Goodbye, move |backend| {
         ids.iter()
-            .filter_map(|id| backend.mask(backend.projection.shutdown_notice(id)).ok())
+            .map(|id| backend.projection.shutdown_notice(id))
             .collect::<Vec<_>>()
     });
     let mut joined = false;
@@ -154,8 +154,7 @@ async fn serve_connection(
         }
         Err(e) => HandshakeReply::Rejected(e),
     };
-    let wire = backend.protect_output(serde_json::to_value(&reply).map_err(invalid)?);
-    let frame = encode_frame(&wire, hello.limits.max_frame_bytes).map_err(invalid)?;
+    let frame = encode_frame(&reply, hello.limits.max_frame_bytes).map_err(invalid)?;
     tokio::select! { r = write.write_all(&frame) => r?, _ = shutdown.changed() => return Ok(()) }
     if matches!(reply, HandshakeReply::Rejected(_)) {
         return Ok(());
@@ -164,7 +163,6 @@ async fn serve_connection(
     let mut pumps = JoinSet::new();
     let (output, mut frames) = mpsc::channel::<ServerFrame>(64);
     let max = hello.limits.max_frame_bytes;
-    let writer_backend = backend.clone();
     // `finish` asks the writer to write what is queued and stop; `flushed`
     // says it did. An orderly shutdown sends its goodbye through the same queue
     // and closes only after that.
@@ -184,8 +182,6 @@ async fn serve_connection(
             };
             let Some(frame) = frame else { break };
             // Includes early Subscribe replies and connection-generated errors.
-            let frame =
-                writer_backend.protect_output(serde_json::to_value(frame).map_err(invalid)?);
             let bytes = encode_frame(&frame, max).map_err(invalid)?;
             write.write_all(&bytes).await?;
         }
@@ -234,12 +230,10 @@ async fn serve_connection(
             Ok(r) => r,
             Err(rejected) => {
                 if let Some(id) = rejected.request_id {
-                    let reply = backend
-                        .mask(ReplyEnvelope {
-                            request_id: id,
-                            result: ReplyResult::Error(rejected.error),
-                        })
-                        .map_err(invalid)?;
+                    let reply = ReplyEnvelope {
+                        request_id: id,
+                        result: ReplyResult::Error(rejected.error),
+                    };
                     tokio::select! { _ = shutdown.changed() => break, r = output.send(ServerFrame::Reply(reply)) => { r.map_err(invalid)?; } }
                     continue;
                 }
@@ -286,14 +280,13 @@ async fn serve_connection(
                             Ok(mut sub) => {
                                 let sub_id = sub.started.subscription_id.to_string();
                                 let sub_started_id = sub.started.subscription_id.clone();
-                                let started = backend.mask(sub.started.clone()).map_err(invalid)?;
+                                let started = sub.started.clone();
                                 // Reply is enqueued before any event from this subscription.
                                 tokio::select! {
                                     _ = shutdown.changed() => break,
                                     r = output.send(ServerFrame::Reply(ReplyEnvelope { request_id, result: ReplyResult::Success(ReplyPayload::SubscriptionStarted(started)) })) => { r.map_err(invalid)?; }
                                 }
                                 let tx = output.clone();
-                                let backend = backend.clone();
                                 let task = pumps.spawn(async move {
                                     loop {
                                         let Ok(permit) = tx.reserve().await else {
@@ -303,9 +296,7 @@ async fn serve_connection(
                                             break;
                                         };
                                         let terminal = event.event.ends_subscription();
-                                        permit.send(ServerFrame::Event(Box::new(
-                                            backend.mask(event).map_err(invalid)?,
-                                        )));
+                                        permit.send(ServerFrame::Event(Box::new(event)));
                                         if terminal {
                                             break;
                                         }
@@ -348,7 +339,7 @@ async fn serve_connection(
                             .handle_request(&session, request, context.clone())
                             .await;
                         output
-                            .send(ServerFrame::Reply(backend.mask(reply).map_err(invalid)?))
+                            .send(ServerFrame::Reply(reply))
                             .await
                             .map_err(invalid)?;
                         continue;
@@ -377,9 +368,7 @@ async fn serve_connection(
                             client_id: context.provenance().client_id.clone().unwrap(),
                         };
                         let reply = backend.handle_request(&session, request, context).await;
-                        tx.send(ServerFrame::Reply(backend.mask(reply).map_err(invalid)?))
-                            .await
-                            .map_err(invalid)?;
+                        tx.send(ServerFrame::Reply(reply)).await.map_err(invalid)?;
                         Ok(false)
                     });
                     continue;
@@ -393,9 +382,7 @@ async fn serve_connection(
                 }
             }
         };
-        let reply = backend
-            .mask(ReplyEnvelope { request_id, result })
-            .map_err(invalid)?;
+        let reply = ReplyEnvelope { request_id, result };
         tokio::select! { _ = shutdown.changed() => break, r = output.send(ServerFrame::Reply(reply)) => { r.map_err(invalid)?; } }
     }
     if *shutdown.borrow() {

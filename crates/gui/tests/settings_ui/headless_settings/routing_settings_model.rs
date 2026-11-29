@@ -1,136 +1,74 @@
-use config::{Config, RouteCandidateConfig};
-use gui::model::routing_settings::{RoutingSettingsModel, route_effort_choices};
+//! The routing draft over views the core would send.
 
-fn fixture() -> Config {
-    let mut config = Config::default();
-    config.providers.insert("local".into(), Default::default());
-    config.routing.routes.insert(
-        "worker".into(),
+use super::view_fixture::{candidate, provider, role, route, view};
+use gui::model::routing_settings::{RouteCandidate, RoutingSettingsModel};
+use workbench_protocol::namespaces::settings::{BindingSettingsView, ModelKind, ProviderKind};
+
+fn local() -> workbench_protocol::namespaces::settings::BindingProvider {
+    provider(
+        "local",
+        ProviderKind::OpenaiCompatible,
+        "base",
+        &[
+            ("base", ModelKind::Chat),
+            ("custom", ModelKind::Chat),
+            ("external", ModelKind::Chat),
+        ],
+        false,
+    )
+}
+
+fn fixture() -> BindingSettingsView {
+    let mut worker = route(
+        "worker",
         vec![
-            RouteCandidateConfig {
-                profile: "local".into(),
-                model: Some("custom".into()),
-                auto: false,
-            },
-            RouteCandidateConfig {
-                profile: "local".into(),
-                model: None,
-                auto: false,
-            },
+            candidate("local", Some("custom"), ModelKind::Chat),
+            candidate("local", None, ModelKind::Chat),
         ],
     );
-    config.routing.routes.insert(
-        "other".into(),
-        vec![RouteCandidateConfig {
-            profile: "local".into(),
-            model: Some("external".into()),
-            auto: false,
-        }],
+    worker.implicit_users = vec!["worker".into()];
+    worker.efforts = vec!["minimal".into(), "high".into()];
+    let other = route(
+        "other",
+        vec![candidate("local", Some("external"), ModelKind::Chat)],
     );
-    config
+    view(vec![local()], vec![worker, other], vec![])
 }
 
-#[test]
-fn seed_profile_models_excludes_disabled_entries() {
-    // Given: a profile declaring an enabled model followed by a disabled model.
-    let mut config = fixture();
-    config.providers.get_mut("local").expect("profile").models = vec![
-        config::ModelEntryConfig::enabled("enabled-model"),
-        config::ModelEntryConfig {
-            enabled: false,
-            ..config::ModelEntryConfig::enabled("disabled-model")
-        },
-    ];
-    // When: seeding the routing editor choices.
-    let model = RoutingSettingsModel::seed_from_config(&config);
-    // Then: only enabled IDs remain in declaration order.
-    assert_eq!(model.profile_models["local"], ["enabled-model"]);
-}
-
-#[test]
-fn route_effort_choices_follow_override_or_profile_default_model() {
-    // Given: the profile default model has restricted levels, the override model has none.
-    let mut config = fixture();
-    let profile = config.providers.get_mut("local").expect("profile");
-    profile.provider_type = config::ProviderTypeConfig::OpenAiCompatible;
-    profile.default_model = "base".into();
-    let mut base = config::ModelEntryConfig::enabled("base");
-    base.effort_levels = Some(vec!["minimal".into(), "high".into()]);
-    profile.models = vec![base, config::ModelEntryConfig::enabled("custom")];
-    let [overridden, inherited] = config.routing.routes["worker"].clone().try_into().unwrap();
-    config
-        .routing
-        .routes
-        .insert("overridden".into(), vec![overridden]);
-    config
-        .routing
-        .routes
-        .insert("inherited".into(), vec![inherited]);
-    // When/Then: the inherited default uses its levels, the override falls back to defaults.
-    assert_eq!(
-        route_effort_choices(&config, "inherited"),
-        ["minimal", "high"]
-    );
-    assert_eq!(
-        route_effort_choices(&config, "overridden"),
-        gui::model::effort::DEFAULT_EFFORT_LEVELS.map(str::to_owned)
-    );
-    assert!(route_effort_choices(&config, "missing").is_empty());
-}
-
-#[test]
-fn claude_routes_use_model_capabilities_and_restrict_configured_efforts() {
-    let config: Config = toml::from_str(
-        r#"
-[providers.claude]
-type = "anthropic-subscription"
-default_model = "claude-sonnet-4-5"
-models = [
-  "claude-sonnet-4-5",
-  { id = "claude-sonnet-5-5", effort_levels = ["max", "high", "none", "minimal", "xhigh"] },
-  "claude-mythos-preview",
-  { id = "claude-opus-4-7", effort_levels = [] },
-  { id = "unknown", effort_levels = ["high"] },
-]
-[providers.local]
-type = "openai-compatible"
-default_model = "base"
-models = [{ id = "base", effort_levels = ["minimal", "high"] }]
-[routing.routes]
-inherited = [{ profile = "claude" }]
-overridden = [{ profile = "claude", model = "claude-sonnet-5-5" }]
-required = [{ profile = "claude", model = "claude-mythos-preview" }]
-empty = [{ profile = "claude", model = "claude-opus-4-7" }]
-unknown = [{ profile = "claude", model = "unknown" }]
-mixed = [{ profile = "claude" }, { profile = "claude", model = "claude-sonnet-5-5" }, { profile = "local" }]
-"#,
-    )
-    .unwrap();
-    assert_eq!(
-        route_effort_choices(&config, "inherited"),
-        ["none", "low", "medium", "high"]
-    );
-    assert_eq!(
-        route_effort_choices(&config, "overridden"),
-        ["max", "high", "xhigh"]
-    );
-    assert_eq!(
-        route_effort_choices(&config, "required"),
-        ["low", "medium", "high", "max"]
-    );
-    for route in ["empty", "unknown"] {
-        assert!(route_effort_choices(&config, route).is_empty(), "{route}");
+fn wire(profile: &str, model: Option<&str>) -> RouteCandidate {
+    RouteCandidate {
+        profile: profile.into(),
+        model: model.map(Into::into),
+        auto: false,
     }
-    assert_eq!(
-        route_effort_choices(&config, "mixed"),
-        ["none", "low", "medium", "high", "max", "xhigh", "minimal"]
-    );
+}
+
+#[test]
+fn seed_profile_models_come_from_the_view_in_its_order() {
+    // Given: a profile listing an enabled model followed by a disabled model.
+    let mut view = fixture();
+    view.providers[0].models.truncate(2);
+    view.providers[0].models[1].enabled = false;
+    // When: seeding the routing editor choices.
+    let model = RoutingSettingsModel::seed_from_view(&view);
+    // Then: only enabled IDs remain, in the order the view lists them.
+    assert_eq!(model.profile_models["local"], ["base"]);
+}
+
+#[test]
+fn a_routes_effort_choices_are_what_the_core_resolved() {
+    // Given: a view whose route lists the levels the core resolved for its candidates.
+    let model = RoutingSettingsModel::seed_from_view(&fixture());
+    // Then: the screen shows exactly those, and none for a route without any.
+    assert_eq!(model.route_efforts["worker"], ["minimal", "high"]);
+    assert!(model.route_efforts["other"].is_empty());
+    assert!(!model.route_efforts.contains_key("missing"));
 }
 
 #[test]
 fn duplicate_add_and_rename_never_overwrite_candidates() {
     // Given: 既存の異なるルート。
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let mut model = RoutingSettingsModel::seed_from_view(&fixture());
     let before = model.routes.clone();
     // When: 衝突する名前を指定する。
     assert!(model.add_route("worker").is_err());
@@ -141,27 +79,20 @@ fn duplicate_add_and_rename_never_overwrite_candidates() {
 }
 
 #[test]
-fn seed_tracks_implicit_users_only_for_role_name_fallbacks() {
-    // Given: worker falls back to its role name while other has no implicit users.
-    let mut config = fixture();
+fn seed_tracks_implicit_users_as_the_core_reports_them() {
+    // Given: a view where worker is reached by its role name and other by nothing.
+    let mut view = fixture();
     // When: seeding the routing editor.
-    let model = RoutingSettingsModel::seed_from_config(&config);
+    let model = RoutingSettingsModel::seed_from_view(&view);
     // Then: every existing route has an entry, independent of explicit route users.
     assert_eq!(model.implicit_route_users["worker"], ["worker"]);
     assert!(model.implicit_route_users["other"].is_empty());
     assert!(model.route_users["worker"].is_empty());
-    config.agents.worker.base.models = vec![config::ChainEntryConfig::route("worker")];
-    let explicit = RoutingSettingsModel::seed_from_config(&config);
+    view.routes[0].implicit_users.clear();
+    view.routes[0].explicit_users = vec!["worker".into()];
+    let explicit = RoutingSettingsModel::seed_from_view(&view);
     assert!(explicit.implicit_route_users["worker"].is_empty());
     assert_eq!(explicit.route_users["worker"], ["worker"]);
-}
-
-fn candidate(profile: &str) -> RouteCandidateConfig {
-    RouteCandidateConfig {
-        profile: profile.into(),
-        model: None,
-        auto: false,
-    }
 }
 
 // Given: route drafts with a blank name, no candidate, an unknown profile or an empty one
@@ -170,26 +101,26 @@ fn candidate(profile: &str) -> RouteCandidateConfig {
 // not stop another route
 #[test]
 fn a_route_draft_is_refused_when_it_cannot_be_saved() {
-    let saved = fixture().routing.routes;
     for (name, candidates) in [
-        (" ", vec![candidate("local")]),
+        (" ", vec![wire("local", None)]),
         ("worker", vec![]),
-        ("worker", vec![candidate("unknown")]),
-        ("worker", vec![RouteCandidateConfig::default()]),
+        ("worker", vec![wire("unknown", None)]),
+        ("worker", vec![RouteCandidate::default()]),
     ] {
-        let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+        let mut model = RoutingSettingsModel::seed_from_view(&fixture());
         model.routes = [(name.into(), candidates)].into();
-        assert!(model.validated_route(name, &saved).is_err(), "{name:?}");
+        assert!(model.validated_route(name).is_err(), "{name:?}");
     }
 
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let mut model = RoutingSettingsModel::seed_from_view(&fixture());
+    let saved = model.routes["worker"].clone();
     assert_eq!(
-        model.validated_route("worker", &saved).expect("valid"),
-        ("worker".to_owned(), saved["worker"].clone())
+        model.validated_route("worker").expect("valid"),
+        ("worker".to_owned(), saved)
     );
     model.routes.get_mut("other").unwrap().clear();
-    assert!(model.validated_route("other", &saved).is_err());
-    assert!(model.validated_route("worker", &saved).is_ok());
+    assert!(model.validated_route("other").is_err());
+    assert!(model.validated_route("worker").is_ok());
 }
 
 // Given: a saved route whose candidates are reordered and whose model override is blank
@@ -197,12 +128,11 @@ fn a_route_draft_is_refused_when_it_cannot_be_saved() {
 // Then: the order is kept, the blank override becomes none and a typed model stays
 #[test]
 fn reordered_candidates_and_a_blank_override_are_saved_as_typed() {
-    let saved = fixture().routing.routes;
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let mut model = RoutingSettingsModel::seed_from_view(&fixture());
     let candidates = model.routes.get_mut("worker").expect("worker");
     candidates.swap(0, 1);
     candidates[0].model = Some("  ".into());
-    let (_, candidates) = model.validated_route("worker", &saved).expect("valid");
+    let (_, candidates) = model.validated_route("worker").expect("valid");
     assert_eq!(candidates[0].model, None);
     assert_eq!(candidates[1].model.as_deref(), Some("custom"));
 }
@@ -213,14 +143,14 @@ fn reordered_candidates_and_a_blank_override_are_saved_as_typed() {
 // another route holds, saved or drafted, is refused; renaming twice keeps only the latest
 #[test]
 fn a_renamed_route_keeps_its_candidates_and_cannot_take_another_routes_name() {
-    let saved = fixture().routing.routes;
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let mut model = RoutingSettingsModel::seed_from_view(&fixture());
+    let saved = model.routes.clone();
     model.expanded.insert("worker".into());
     let expanded = model.expanded.clone();
     model.rename_route("worker", "first").expect("first");
     model.rename_route("worker", "latest").expect("latest");
     assert_eq!(model.routes, saved, "a rename is a draft until it is saved");
-    let (name, candidates) = model.validated_route("worker", &saved).expect("valid");
+    let (name, candidates) = model.validated_route("worker").expect("valid");
     assert_eq!((name.as_str(), &candidates), ("latest", &saved["worker"]));
     assert_eq!(model.shown_name("worker"), "latest");
     assert_eq!(
@@ -236,17 +166,21 @@ fn a_renamed_route_keeps_its_candidates_and_cannot_take_another_routes_name() {
     );
     assert!(model.rename_route("worker", "worker").is_ok());
     assert_eq!(model.shown_name("worker"), "latest");
-    assert!(model.validated_route("worker", &saved).is_ok());
+    assert!(model.validated_route("worker").is_ok());
 }
 
-// Given: a model that is seeded from a file with two routes and one profile
+// Given: a model that is seeded from a view with two routes and one profile
 // When: nothing is edited
 // Then: every route and its candidate order are held as read and nothing is marked as edited
 #[test]
 fn seeding_keeps_every_route_and_candidate_unedited() {
-    let config = fixture();
-    let model = RoutingSettingsModel::seed_from_config(&config);
-    assert_eq!(model.routes, config.routing.routes);
+    let view = fixture();
+    let model = RoutingSettingsModel::seed_from_view(&view);
+    assert_eq!(
+        model.routes["worker"],
+        [wire("local", Some("custom")), wire("local", None)]
+    );
+    assert_eq!(model.routes["other"], [wire("local", Some("external"))]);
     assert_eq!(model.profile_names, ["local"]);
     assert!(model.dirty_routes().is_empty());
     assert!(!model.route_is_dirty("worker"));
@@ -258,25 +192,23 @@ fn seeding_keeps_every_route_and_candidate_unedited() {
 // the pending new route, the role that names it is its user, and it validates as it stands
 #[test]
 fn a_prefilled_route_starts_on_the_first_profile_and_names_the_roles_that_use_it() {
-    let mut config = Config::default();
-    config
-        .providers
-        .insert("first".into(), config::ProviderProfileConfig::default());
-    config.agents.explorer.models = vec![config::ChainEntryConfig::route("role-model")];
-    let mut model = RoutingSettingsModel::seed_from_config(&config);
-    model.add_prefill_route("role-model", &config.agents);
-    let expected = vec![RouteCandidateConfig {
-        profile: "first".into(),
-        model: None,
-        auto: false,
-    }];
+    use gui::model::role_settings::RoleSettingsModel;
+    let view = view(
+        vec![local()],
+        vec![],
+        vec![role("explorer", &["role-model"])],
+    );
+    let agents = RoleSettingsModel::seed_from_view(&view).agents;
+    let mut model = RoutingSettingsModel::seed_from_view(&view);
+    model.add_prefill_route("role-model", &agents);
+    let expected = vec![wire("local", None)];
     assert_eq!(model.routes["role-model"], expected);
     assert_eq!(model.pending_new_route.as_deref(), Some("role-model"));
     assert_eq!(model.route_users["role-model"], ["explorer"]);
     assert!(model.validation_error.is_none());
     assert_eq!(
         model
-            .validated_route("role-model", &config.routing.routes)
+            .validated_route("role-model")
             .expect("the prefilled route can be saved"),
         ("role-model".to_owned(), expected)
     );
@@ -288,38 +220,25 @@ fn a_prefilled_route_starts_on_the_first_profile_and_names_the_roles_that_use_it
 // and a blank name adds nothing and says why
 #[test]
 fn a_prefill_keeps_an_existing_route_and_refuses_a_blank_name() {
-    let mut config = Config::default();
-    config
-        .providers
-        .insert("original".into(), Default::default());
-    let existing = vec![RouteCandidateConfig {
-        profile: "original".into(),
-        model: Some("custom".into()),
-        auto: false,
-    }];
-    config
-        .routing
-        .routes
-        .insert("worker".into(), existing.clone());
-    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    use gui::model::role_settings::RoleSettingsModel;
+    let view = fixture();
+    let agents = RoleSettingsModel::seed_from_view(&view).agents;
+    let mut model = RoutingSettingsModel::seed_from_view(&view);
+    let routes = model.routes.clone();
     let implicit_users = model.implicit_route_users.clone();
     assert_eq!(implicit_users["worker"], ["worker"]);
-    model.add_prefill_route("worker", &config.agents);
+    model.add_prefill_route("worker", &agents);
     assert_eq!(
         model.implicit_route_users, implicit_users,
         "a prefill keeps the users a route has by its role name"
     );
-    assert_eq!(model.routes, config.routing.routes);
-    assert_eq!(model.routes["worker"], existing);
+    assert_eq!(model.routes, routes);
     assert!(model.expanded.contains("worker"));
     assert_eq!(model.pending_new_route, None);
     assert!(model.validation_error.is_none());
 
-    model.add_prefill_route("  ", &config.agents);
-    assert_eq!(
-        model.routes, config.routing.routes,
-        "a blank name adds no route"
-    );
+    model.add_prefill_route("  ", &agents);
+    assert_eq!(model.routes, routes, "a blank name adds no route");
     assert_eq!(model.pending_new_route, None);
     assert!(
         model

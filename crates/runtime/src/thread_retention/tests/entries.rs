@@ -64,7 +64,18 @@ fn table() -> BTreeMap<&'static str, Guard> {
         (
             "runtime/chat_restore.rs::wake_chat",
             Guarded {
-                via: &["resume", "continue_chat", "continue_chat_fenced"],
+                via: &[
+                    "resume",
+                    "continue_chat",
+                    "continue_chat_fenced",
+                    "continue_chat_under_gates",
+                ],
+            },
+        ),
+        (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
+            Guarded {
+                via: &["continue_chat_under_gates"],
             },
         ),
         (
@@ -74,13 +85,18 @@ fn table() -> BTreeMap<&'static str, Guard> {
                     "continue_goal_with_model_update",
                     "continue_chat",
                     "continue_chat_fenced",
+                    "continue_chat_under_gates",
                 ],
             },
         ),
         (
             "runtime/chat_restore.rs::continue_goal_with_model_update",
             Guarded {
-                via: &["continue_chat", "continue_chat_fenced"],
+                via: &[
+                    "continue_chat",
+                    "continue_chat_fenced",
+                    "continue_chat_under_gates",
+                ],
             },
         ),
         (
@@ -365,6 +381,10 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         ("runtime/chat_restore.rs::resume_chat_observed", "G3"),
         ("runtime/chat_restore.rs::wake_chat", "G3"),
         (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
+            "G3",
+        ),
+        (
             "runtime/restart_handoff.rs::persist_restart_tool_snapshot",
             "G3",
         ),
@@ -488,6 +508,7 @@ fn internal_activation_routes_are_closed_and_reach_the_mutable_guard() {
         ".admit_run(",
         ".start_seeded_chat(",
         ".continue_chat_fenced(",
+        ".continue_chat_under_gates(",
         ".commit_chat_resume(",
     ];
     let methods = Regex::new(
@@ -550,15 +571,23 @@ fn internal_activation_routes_are_closed_and_reach_the_mutable_guard() {
         ),
         (
             "runtime/chat_restore.rs::resume_chat_fenced",
-            Some(("runtime/chat_restore.rs", "continue_chat_fenced")),
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
         ),
         (
             "runtime/chat_restore.rs::continue_chat",
-            Some(("runtime/chat_restore.rs", "continue_chat_fenced")),
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
+        ),
+        (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
         ),
         (
             "runtime/chat_restore.rs::continue_chat_fenced",
-            Some(("runtime/chat_restore.rs", "continue_chat_fenced")),
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
+        ),
+        (
+            "runtime/chat_restore.rs::continue_chat_under_gates",
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
         ),
         (
             "runtime/chat_restore.rs::delegate_chat_seeded",

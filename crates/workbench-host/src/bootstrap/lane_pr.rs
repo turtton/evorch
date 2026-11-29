@@ -121,12 +121,20 @@ pub async fn stop_and_drain(
         ) {
             remember(
                 &mut failure,
-                runtime.stop(run.run_id, runtime::StopScope::Subtree),
+                runtime.stop_for_shutdown(run.run_id, runtime::StopScope::Subtree),
             );
         }
     }
+    let mut failed_retirements = std::collections::BTreeSet::new();
     for run in runs {
-        remember(&mut failure, runtime.wait(run.run_id).await.map(|_| ()));
+        if runtime.is_retained_waiting(run.run_id) {
+            // A failed durable retirement leaves a passive endpoint with no
+            // task to make it terminal. Keep its recovery state for next boot.
+            tracing::error!(run = %run.run_id, "shutdown did not retire retained Waiting endpoint");
+            failed_retirements.insert(run.run_id);
+        } else {
+            remember(&mut failure, runtime.wait(run.run_id).await.map(|_| ()));
+        }
         executor.cancel_shell_jobs(&run.run_id.to_string());
         remember(
             &mut failure,
@@ -135,7 +143,12 @@ pub async fn stop_and_drain(
     }
     remember(&mut failure, runtime.drain_lane_admissions().await);
     if let Ok(fence) = fence {
-        remember(&mut failure, runtime.drain_dispatch_tails(&fence).await);
+        remember(
+            &mut failure,
+            runtime
+                .drain_shutdown_dispatch_tails(&fence, &failed_retirements)
+                .await,
+        );
     }
     remember(&mut failure, services.shutdown().await);
     failure.map_or(Ok(()), Err)

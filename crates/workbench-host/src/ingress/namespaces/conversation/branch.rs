@@ -1,5 +1,6 @@
 //! Validate the saved boundary independently of the sidebar reservation.
 use super::*;
+use crate::areas::workspace::WorkspaceArea;
 use crate::commands::{ComposerRole as HostRole, ReservedFork};
 use workbench_protocol::commands::{ComposerRole, ForkSeed, SendChat};
 use workbench_protocol::ids::ProjectId;
@@ -21,7 +22,13 @@ impl CommandHost {
         thread: &ThreadId,
         seed: &ForkSeed,
     ) -> Result<CommandReply, WorkbenchError> {
-        let (parent_thread, role) = self.validate_fork_source(project, seed, None)?;
+        let (parent_thread, role) = Self::validate_fork_source(
+            self.service.runtime(),
+            self.project_root(project)?,
+            project,
+            seed,
+            None,
+        )?;
         if &parent_thread == thread {
             return Err(error(
                 ErrorCode::Conflict,
@@ -52,7 +59,20 @@ impl CommandHost {
         &self,
         send: &SendChat,
     ) -> Result<Option<ReservedFork>, WorkbenchError> {
-        let recorded = self.areas.workspace.recorded_fork(&send.thread)?;
+        Self::validate_wire_fork_with(&self.areas.workspace, self.service.runtime(), send, || {
+            self.project_root(&send.project)
+        })
+    }
+
+    // The retained ingress supplies its prepared handles so it can do the
+    // same validation without holding CommandHost during sidebar or DB reads.
+    pub(in crate::ingress) fn validate_wire_fork_with(
+        workspace: &WorkspaceArea,
+        runtime: &runtime::AgentRuntime,
+        send: &SendChat,
+        project_root: impl FnOnce() -> Result<PathBuf, WorkbenchError>,
+    ) -> Result<Option<ReservedFork>, WorkbenchError> {
+        let recorded = workspace.recorded_fork(&send.thread)?;
         // The sidebar commits the reservation even if its SQLite row is still missing.
         if recorded.as_ref().is_some_and(|fork| {
             fork.project_id != workspace_state::ProjectId::new(send.project.as_str())
@@ -72,8 +92,13 @@ impl CommandHost {
                     "fork seed differs from the reserved branch point",
                 ));
             }
-            let (parent, _) =
-                self.validate_fork_source(&send.project, seed, Some(send.composer_role))?;
+            let (parent, _) = Self::validate_fork_source(
+                runtime,
+                project_root()?,
+                &send.project,
+                seed,
+                Some(send.composer_role),
+            )?;
             if parent == send.thread {
                 return Err(error(
                     ErrorCode::Conflict,
@@ -88,16 +113,15 @@ impl CommandHost {
     }
 
     fn validate_fork_source(
-        &self,
+        runtime: &runtime::AgentRuntime,
+        root: PathBuf,
         project: &ProjectId,
         seed: &ForkSeed,
         expected_role: Option<ComposerRole>,
     ) -> Result<(ThreadId, ThreadChatRole), WorkbenchError> {
-        let root = self
-            .project_root(project)?
+        let root = root
             .canonicalize()
             .map_err(|_| error(ErrorCode::NotFound, "project root is unavailable"))?;
-        let runtime = self.service.runtime();
         let run = seed.source_run_id.as_str();
         let resolved = runtime
             .with_storage_reader(|db| {

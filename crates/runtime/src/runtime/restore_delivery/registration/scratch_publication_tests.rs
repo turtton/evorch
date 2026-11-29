@@ -51,6 +51,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                     execution,
                     (run, parent, Role::Worker, RunConfig::default(), run),
                     RestoredState {
+                        archive_cache_diagnostic: None,
                         input_selection_transition: None,
                         recovery_waits: Vec::new(),
                         tool_descriptions: None,

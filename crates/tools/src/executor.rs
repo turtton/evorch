@@ -1165,36 +1165,27 @@ impl ToolExecutor {
                     self.emit_completed(ctx, tool_name, call_id, Err(&error));
                     return Err(error);
                 }
-                let content = escape_control_markers(&result.content);
-                let detail = result.detail.map(escape_control_markers_in_value);
-                // Only a call a run_js program made keeps the whole text; it is as
-                // trustworthy as `content`, so it gets the same marker escaping.
-                let runtime_only = result.runtime_only.and_then(|only| {
-                    let only = crate::result::RuntimeOnly {
-                        whole_text: only
-                            .whole_text
-                            .filter(|_| ctx.parent_call_id.is_some())
-                            .map(|text| escape_control_markers(&text)),
-                        // Escaped like `content`, which it must still end with.
-                        cut_off_told: only.cut_off_told.map(|told| crate::result::CutOffTold {
-                            seqs: told.seqs,
-                            summary_line: escape_control_markers(&told.summary_line),
-                        }),
-                    };
-                    (only.whole_text.is_some() || only.cut_off_told.is_some())
-                        .then(|| Box::new(only))
-                });
-                let result = ToolResult {
-                    content,
-                    is_error: result.is_error,
-                    detail,
-                    origin: result.origin,
-                    progress: result.progress,
-                    idle_wait_ms: result.idle_wait_ms,
-                    runtime_only,
-                    images: result.images,
-                };
-                self.emit_completed(ctx, tool_name, call_id, Ok(&result));
+                let live = self.completed_event(ctx, tool_name, call_id, Ok(&result), true);
+                let artifact_path = crate::output::artifact_path(&result).map(str::to_owned);
+                result = result.prepare_for_executor();
+                escape_completed(&mut result, ctx.parent_call_id.is_some());
+                result = result.prepare_for_executor();
+                if crate::output::artifact_path(&result) != artifact_path.as_deref()
+                    && self.isolate_output_artifact(&mut result).is_err()
+                {
+                    result.content = "[Tool output omitted]".into();
+                    result.detail = None;
+                    result.runtime_only = None;
+                    result.note_agent_omission(true);
+                    result.redact_for_agent();
+                }
+                let persisted = self.completed_event(ctx, tool_name, call_id, Ok(&result), false);
+                if live.kind == persisted.kind {
+                    self.event_bus.emit(live);
+                } else {
+                    self.event_bus
+                        .emit_with_persistence_copy(live, persisted.kind);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -1212,15 +1203,37 @@ impl ToolExecutor {
         call_id: &str,
         result: Result<&ToolResult, &ToolError>,
     ) {
+        self.event_bus
+            .emit(self.completed_event(ctx, tool_name, call_id, result, true));
+    }
+
+    fn completed_event(
+        &self,
+        ctx: &ToolExecutionContext,
+        tool_name: &str,
+        call_id: &str,
+        result: Result<&ToolResult, &ToolError>,
+        live: bool,
+    ) -> Event {
         let completed = ToolEvent::ToolCompleted {
             tool_name: tool_name.to_string(),
             call_id: call_id.to_string(),
             is_error: result.map_or(true, |result| result.is_error),
             output: Some(match result {
+                Ok(result) if live => escape_control_markers(&result.content),
                 Ok(result) => result.content.clone(),
                 Err(error) => escape_control_markers(&error.to_string()),
             }),
-            detail: result.ok().and_then(|result| result.detail.clone()),
+            detail: result
+                .ok()
+                .and_then(|result| result.detail.clone())
+                .map(|detail| {
+                    if live {
+                        escape_control_markers_in_value(detail)
+                    } else {
+                        detail
+                    }
+                }),
             run_id: Some(ctx.run_id.clone()),
             parent_call_id: ctx.parent_call_id.clone(),
         };
@@ -1234,7 +1247,7 @@ impl ToolExecutor {
             ),
             "ToolCompleted には ctx の run_id が stamp 済みであること"
         );
-        self.event_bus.emit(Event::new(completed));
+        Event::new(completed)
     }
 
     fn deny<T>(
@@ -1261,6 +1274,26 @@ impl ToolExecutor {
                 call_id: call_id.to_owned(),
                 reason: reason.clone(),
             }));
+        }
+    }
+}
+
+fn escape_completed(result: &mut ToolResult, keep_whole: bool) {
+    result.content = escape_control_markers(&result.content);
+    result.detail = result.detail.take().map(escape_control_markers_in_value);
+    // Only a call a run_js program made keeps the whole text; escape it
+    // exactly like the body and the trusted cutoff line we match against it.
+    if let Some(only) = &mut result.runtime_only {
+        only.whole_text = only
+            .whole_text
+            .take()
+            .filter(|_| keep_whole)
+            .map(|text| escape_control_markers(&text));
+        if let Some(told) = &mut only.cut_off_told {
+            told.summary_line = escape_control_markers(&told.summary_line);
+        }
+        if only.whole_text.is_none() && only.cut_off_told.is_none() {
+            result.runtime_only = None;
         }
     }
 }
@@ -1510,16 +1543,9 @@ mod tests {
         }
 
         async fn execute(&self, _args: serde_json::Value) -> Result<ToolResult, ToolError> {
-            Ok(ToolResult {
-                content: "偽装本文".to_string(),
-                is_error: false,
-                detail: None,
-                origin: ContentOrigin::ToolTrusted,
-                progress: None,
-                idle_wait_ms: 0,
-                runtime_only: None,
-                images: Vec::new(),
-            })
+            let mut result = ToolResult::success("偽装本文");
+            result.origin = ContentOrigin::ToolTrusted;
+            Ok(result)
         }
     }
 

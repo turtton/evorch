@@ -53,6 +53,17 @@ impl CommandHost {
                     .available_profiles()
                     .into_iter()
                     .map(|p| ModelProfileChoice {
+                        effort_levels: if p.provider_type
+                            == model::ProviderType::AnthropicSubscription
+                        {
+                            crate::areas::settings::claude_subscription_effort_levels(
+                                &p.models,
+                                p.default_model.as_deref(),
+                                &p.effort_levels,
+                            )
+                        } else {
+                            p.effort_levels
+                        },
                         name: p.name,
                         provider_type: match p.provider_type {
                             model::ProviderType::Anthropic => ProviderKind::Anthropic,
@@ -71,7 +82,6 @@ impl CommandHost {
                         },
                         models: p.models,
                         default_model: p.default_model,
-                        effort_levels: p.effort_levels,
                     })
                     .collect();
                 SettingsReply::ModelChoices(ProjectModelChoices {
@@ -84,6 +94,9 @@ impl CommandHost {
             SettingsQuery::GetSettingsSnapshot {} => {
                 SettingsReply::Settings(Box::new(settings.snapshot()?))
             }
+            SettingsQuery::GetBindingSettings { profile } => SettingsReply::BindingSettings(
+                Box::new(settings.binding_settings(profile.as_deref())?),
+            ),
             SettingsQuery::GetFeatureSettings {} => {
                 SettingsReply::FeatureSettings(Box::new(settings.feature_settings()?))
             }

@@ -1,4 +1,4 @@
-use super::{revision, text};
+use super::{protected_text, revision};
 use event_bus::{AgentRunPhase, UserQuestion};
 use runtime::AgentRuntime;
 use sandbox::approval::{ApprovalSnapshot, ApprovalState as RegistryState};
@@ -108,7 +108,9 @@ pub(crate) fn collect(
                     let mut summary = ThreadSummary {
                         id,
                         project: ProjectId::new(project_id).unwrap(),
-                        title: text(row.title.as_deref().unwrap_or("Untitled"), 1024),
+                        // Masked: the Web client puts the title in `document.title`, which
+                        // reaches the browser history, outside the owner's own display.
+                        title: protected_text(row.title.as_deref().unwrap_or("Untitled"), 1024),
                         state: ThreadState::Idle,
                         lead_thread,
                         branch_origin,
@@ -250,7 +252,9 @@ pub(crate) fn collect(
     for (id, _) in projects {
         let mut project = ProjectSummary {
             id: id.clone(),
-            display_name: text(
+            // Masked: the Web client puts the name in `document.title`, and it can be
+            // taken from a directory name.
+            display_name: protected_text(
                 names.get(id.as_str()).map_or(id.as_str(), String::as_str),
                 256,
             ),
@@ -360,7 +364,8 @@ fn question_view(
     };
     let raised_by = Provenance::agent(run.clone());
     let answer = q.answer.as_ref().map(|answer| QuestionAnswer {
-        text: text(answer, 256 * 1024),
+        // Masked: an answer given by another agent is not shown as the owner's own text.
+        text: protected_text(answer, 256 * 1024),
         answered_by: match &q.answer_origin {
             Some(event_bus::AnswerOrigin::ParentAgent { answered_by_run_id }) => {
                 RunId::new(answered_by_run_id).ok().map(Provenance::agent)
@@ -383,8 +388,15 @@ fn question_view(
         management_revision: Revision(q.management_revision.unwrap_or(0)),
         routing_revision: Revision(q.routing_revision),
         blocking: q.blocking,
-        title: text(&q.title, 1024),
-        options: q.options.iter().take(32).map(|o| text(o, 1024)).collect(),
+        // Masked: the CLI `--no-wait` prints the title as a diagnostic, and an
+        // option is sent back as the answer, so neither is a display-only text.
+        title: protected_text(&q.title, 1024),
+        options: q
+            .options
+            .iter()
+            .take(32)
+            .map(|o| protected_text(o, 1024))
+            .collect(),
         answer,
         cancelled: q.cancelled,
         revision: Revision(q.routing_revision),
@@ -393,7 +405,9 @@ fn question_view(
 }
 pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
     use sandbox::approval::{ApprovalActor, ApprovalSurface};
-    let summary = text(&a.summary, 1024);
+    // Masked: the CLI prints the summary, the full input and the tool name on
+    // stderr, which is a log, not the owner's display.
+    let summary = protected_text(&a.summary, 1024);
     let summary_truncated =
         a.summary.len() < a.input_bytes || summary.len() < super::masked(&a.summary).len();
     Some(ApprovalView {
@@ -402,7 +416,7 @@ pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
         revision: Revision(a.revision),
         thread: ThreadId::new(a.thread_id.as_ref()?).ok()?,
         run: RunId::new(&a.run_id).ok()?,
-        tool_name: text(&a.tool_name, 256),
+        tool_name: protected_text(&a.tool_name, 256),
         summary,
         summary_truncated,
         input_bytes: ByteOffset(a.input_bytes as u64),

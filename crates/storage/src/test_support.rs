@@ -1,13 +1,18 @@
-//! Cross-thread accounting for decoded full-body reads through Database's read
-//! APIs. File-backed databases are keyed by SQLite's database path, so the meter
-//! also sees projection tasks using another thread/reader for the same store.
+//! Test-only transaction inspection and cross-thread read accounting.
 pub use crate::history::meter::HistoryCounts;
 pub use crate::history::meter::support::{HistoryMeter, meter_history};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionState};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
+
+/// Inspect just this SQLite connection, including a snapshot pinned by an
+/// unfinished statement in autocommit mode.
+pub fn has_active_transaction(db: &crate::Database) -> Result<bool, crate::StorageError> {
+    Ok(!db.conn.is_autocommit()
+        || db.conn.transaction_state(Some(rusqlite::MAIN_DB))? != TransactionState::None)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BodyReadCounts {
@@ -29,8 +34,9 @@ fn meters() -> &'static Mutex<Meters> {
     static METERS: OnceLock<Mutex<Meters>> = OnceLock::new();
     METERS.get_or_init(Mutex::default)
 }
-/// Meter explicit blob resolution and full host-receipt reads. Deferred event
-/// descriptors and bounded inline text are intentionally not full-body reads.
+/// Meter explicit blob resolution and full host-receipt reads. File-backed
+/// databases are keyed by SQLite path so the meter sees all readers of the same
+/// store. Deferred event descriptors and bounded inline text are not full reads.
 ///
 /// # Panics
 /// Requires a file-backed database, so readers on other threads share its key.

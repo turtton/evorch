@@ -2,7 +2,7 @@
 //! user types, and the typed `ProviderInput` it becomes. The form holds no secret: a
 //! credential is the name of an environment variable or a keychain entry, never the key
 //! itself, so nothing to hide reaches the screen, the command or a log.
-use crate::model::settings_document::{NewProvider, NewProviderDefaults};
+use crate::model::provider_defaults::{NewProvider, NewProviderDefaults};
 use crate::theme::{
     icons,
     text::muted,

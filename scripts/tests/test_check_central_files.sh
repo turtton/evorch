@@ -165,7 +165,8 @@ files crates/eval/src/lib.rs
 expect fail "pr17c does not own the rest of the eval crate" "$central" --scope pr17c --files-from "$work/files"
 
 # Every binary the cache gate names is a test target that exists: nextest rejects
-# a binary name that matches nothing, and a registered placeholder is a file.
+# a binary name that matches nothing. Use Cargo's target table so an explicit
+# [[test]] outside the conventional tests/ directory is checked too.
 # `filter_binaries <file>` prints the `binary(=...)` names of a filter file's
 # CACHE_CONTRACT_FILTER; `missing_targets` prints those without a target.
 filter_binaries() {
@@ -176,12 +177,23 @@ filter_binaries() {
   )
 }
 missing_targets() {
-  local name found
+  local name path found
   while IFS= read -r name; do
-    found=$(git ls-files --cached --others --exclude-standard "crates/*/tests/$name.rs" "crates/*/tests/$name/main.rs")
-    [[ -n "$found" ]] || echo "$name"
+    found=false
+    while IFS= read -r path; do
+      if [[ -f "$path" ]]; then
+        found=true
+        break
+      fi
+    done < <(jq -r --arg name "$name" '.packages[].targets[] |
+      select(.name == $name and (.kind | index("test"))) | .src_path' "$work/cargo-targets.json")
+    "$found" || echo "$name"
   done < <(filter_binaries "$1")
 }
+if ! cargo metadata --no-deps --locked --format-version=1 > "$work/cargo-targets.json"; then
+  echo "failed to enumerate Cargo test targets" >&2
+  exit 1
+fi
 no_missing_targets() { [[ -z "$(missing_targets "$1")" ]]; }
 expect ok "the cache gate names core_pr_cache" bash -c "grep -q 'binary(=core_pr_cache)' scripts/contract-test-filters.sh"
 expect ok "core_pr_cache has a test target" test -f crates/evorch-core/tests/core_pr_cache.rs

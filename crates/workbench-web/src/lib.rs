@@ -17,10 +17,11 @@
 //!   it to [`WebServer::start`]. This crate depends on no core crate.
 //! - **Provenance.** The ingress attaches `Human` × `Web`; a request body that
 //!   names a provenance is refused (the protocol rejects unknown fields).
-//! - **Secret masking.** The backend owns the masking policy. Every JSON
-//!   response and SSE data item, including adapter-generated output, passes
-//!   through [`WorkbenchBackend::protect_output`] at final serialization.
-//!   This crate does not depend on `secret-guard` or define masking rules.
+//! - **Output.** The web client is the owner's own client, so output is not
+//!   masked for display. Every JSON response and SSE data item, including
+//!   adapter-generated output, still passes through
+//!   [`WorkbenchBackend::protect_output`] (identity by default) at final
+//!   serialization. This crate does not depend on `secret-guard`.
 //! - **Network.** Only loopback addresses can be bound. Remote access is
 //!   Tailscale Serve in front of the loopback port, whose name must be added
 //!   to [`WebServerConfig::allowed_hosts`]. There is no authentication of

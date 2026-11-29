@@ -5,8 +5,8 @@ use egui_kittest::kittest::NodeT;
 use workbench_protocol::namespaces::{
     auth::{AuthQuery, AuthReply, AuthStatus, CredentialSlot, CredentialState, LoginMethod},
     settings::{
-        CredentialRef, ModelKind, ModelView, ProviderKind, ProviderView, SettingsQuery,
-        SettingsReply, SettingsRevision, SettingsSnapshot,
+        CredentialRef, ModelKind, ModelView, ProviderKind, ProviderTemplate, ProviderView,
+        SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot,
     },
 };
 
@@ -122,6 +122,30 @@ fn snapshot() -> SettingsSnapshot {
             ),
         ],
         problem: None,
+        provider_templates: [
+            (
+                ProviderKind::OpencodeGo,
+                "opencode-go",
+                "kimi-k3",
+                "OPENCODE_API_KEY",
+            ),
+            (
+                ProviderKind::Neuralwatt,
+                "neuralwatt",
+                "nw-small",
+                "NEURALWATT_API_KEY",
+            ),
+        ]
+        .into_iter()
+        .map(|(kind, prefix, model, env)| ProviderTemplate {
+            kind,
+            name_prefix: prefix.into(),
+            base_url: format!("https://{prefix}.example.test/v1"),
+            models: vec![model.into()],
+            default_model: model.into(),
+            credential_env: Some(env.into()),
+        })
+        .collect(),
     }
 }
 
@@ -186,6 +210,40 @@ fn open(
     before
 }
 
+/// The role profile the core shows for the file above: two routes, the explorer bound to one.
+fn binding_settings(action: &FeatureAction) -> Option<FeatureReply> {
+    use crate::model::view_fixture::{candidate, provider as view_provider, role, route, view};
+    use workbench_protocol::namespaces::settings::ProviderKind;
+    matches!(
+        action.request,
+        FeatureRequest::Query(Query::Settings(SettingsQuery::GetBindingSettings { .. }))
+    )
+    .then(|| {
+        let local = view_provider(
+            "local",
+            ProviderKind::OpenaiCompatible,
+            "qwen3-coder",
+            &[("qwen3-coder", ModelKind::Chat)],
+            false,
+        );
+        let mut fast = route(
+            "fast",
+            vec![candidate("local", Some("qwen3-coder"), ModelKind::Chat)],
+        );
+        fast.explicit_users = vec!["explorer".into()];
+        let worker = route("worker", vec![candidate("local", None, ModelKind::Chat)]);
+        let mut view = view(
+            vec![local],
+            vec![worker, fast],
+            vec![role("explorer", &["fast"])],
+        );
+        view.revision = SettingsRevision::new("a".repeat(64)).unwrap();
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(view),
+        ))))
+    })
+}
+
 fn settings_snapshot(action: &FeatureAction) -> Option<FeatureReply> {
     matches!(
         action.request,
@@ -206,6 +264,24 @@ fn settings(section: &str) -> (Screen, std::collections::BTreeSet<String>) {
     });
     if section != "Providers" {
         screen.harness.get_by_label(section).click();
+        screen.harness.run_steps(8);
+        let replies: Vec<_> = screen
+            .settle()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Feature(action) => {
+                    binding_settings(&action).map(|reply| (action.feature, action.tag, reply))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!replies.is_empty(), "{section} asked for no view");
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            for (feature, tag, reply) in replies {
+                shared.features.reply(feature, tag, reply);
+            }
+        }
         screen.harness.run_steps(8);
     }
     (screen, before)

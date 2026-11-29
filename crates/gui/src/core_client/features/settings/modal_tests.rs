@@ -1,52 +1,62 @@
-//! The settings modal drawn headless: each tab saves the whole document against the revision
-//! its draft was made from, keeps what it does not edit, and waits for the core's next
-//! snapshot when the file moved under it.
-use super::modal::STALE_DRAFT;
+//! The settings modal drawn headless: Routing and Agent roles are seeded from the core's view of a
+//! role profile, save one route or one role with a typed command that quotes the revision of that
+//! view, keep what they do not edit, and wait for the view that follows a save (or the next
+//! snapshot when the file moved under them).
+use super::modal::{PROFILE_GONE, STALE_DRAFT, UNCONFIRMED};
 use super::tests::{
-    add_provider, open_modal, provider, provider_save, revision, select_provider, settings_command,
-    view,
+    add_provider, provider, provider_save, revision, select_provider, settings_command, view,
 };
 use super::*;
-use crate::core_client::features::FeatureRequest;
 use crate::core_client::features::execution::tests::{Screen, answer, asked, query_of, screen};
-use crate::model::settings_document::SettingsDocument;
+use crate::core_client::features::{FeatureError, FeatureRequest};
+use crate::model::role_settings::{ChainEntry as DraftChain, ROLES, parts_mut};
+use crate::model::view_fixture::{
+    candidate, provider as view_provider, role as view_role, route as view_route,
+    view as binding_view,
+};
 use egui::accesskit::Role;
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
 use workbench_protocol::namespaces::settings::{
-    CredentialRef, OpenaiCompatibleKind, ProviderInput, ProviderKind,
+    BindingSettingsView, CredentialRef, ModelKind, OpenaiCompatibleKind, ProviderInput,
+    ProviderKind,
 };
 
-const DOCUMENT: &str = r#"version = 3
-# the person's note
-[core]
-idle_grace_secs = 123
+const DOCUMENT: &str = "version = 3\n";
 
-[core.restart.targets.next]
-path = "/local/core"
+/// The profile the core shows: one provider, the route `fast` that the Explorer names, and
+/// every role (the others bound to nothing).
+fn bindings_view(letter: char) -> BindingSettingsView {
+    let local = view_provider(
+        "local",
+        ProviderKind::OpenaiCompatible,
+        "m",
+        &[("m", ModelKind::Chat)],
+        false,
+    );
+    let mut fast = view_route("fast", vec![candidate("local", None, ModelKind::Chat)]);
+    fast.explicit_users = vec!["explorer".into()];
+    let roles = ROLES
+        .iter()
+        .map(|role| {
+            let chain: &[&str] = if role.address == "explorer" {
+                &["fast"]
+            } else {
+                &[]
+            };
+            view_role(role.address, chain)
+        })
+        .collect();
+    let mut view = binding_view(vec![local], vec![fast], roles);
+    view.revision = revision(letter);
+    view
+}
 
-[providers.local]
-type = "openai-compatible"
-base_url = "http://localhost:1/v1"
-api_key_env = "KEY"
-models = ["m"]
-default_model = "m"
-
-[routing.routes]
-fast = [{ profile = "local" }]
-
-[agents.explorer]
-models = [{ route = "fast" }]
-"#;
-
-const KEPT: [&str; 4] = [
-    "# the person's note",
-    "idle_grace_secs = 123",
-    "/local/core",
-    "[providers.local]",
-];
+fn slow_route() -> workbench_protocol::namespaces::settings::RouteView {
+    view_route("slow", vec![candidate("local", None, ModelKind::Chat)])
+}
 
 fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>) -> FeatureReply {
     let mut api = provider("api");
@@ -59,6 +69,7 @@ fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>)
             document: document.into(),
             providers: vec![provider("local"), api],
             problem,
+            provider_templates: super::tests::provider_templates(),
         },
     )))))
 }
@@ -90,6 +101,48 @@ fn answer_snapshot(screen: &mut Harness<'static, Screen>, saved: char, document:
     screen.run();
 }
 
+/// The profile of the view query among `sent`, with its tag.
+fn view_query(
+    sent: &[crate::core_client::features::FeatureAction],
+) -> Option<(u64, Option<String>)> {
+    sent.iter().find_map(|action| match query_of(action) {
+        Query::Settings(SettingsQuery::GetBindingSettings { profile }) => {
+            Some((action.tag, profile.clone()))
+        }
+        _ => None,
+    })
+}
+
+/// Answers the view the screen asks for with `view`.
+fn answer_view(screen: &mut Harness<'static, Screen>, view: BindingSettingsView) {
+    let sent = asked(screen);
+    let (tag, _) = view_query(&sent).expect("the view is asked for");
+    answer_view_at(screen, tag, view);
+}
+
+fn answer_view_at(screen: &mut Harness<'static, Screen>, tag: u64, view: BindingSettingsView) {
+    answer(
+        screen,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(view),
+        )))),
+    );
+    screen.run();
+}
+
+/// Opens Routing or Agent roles and answers the view it asks for.
+fn open_modal(screen: &mut Harness<'static, Screen>, tab: &str) {
+    open_with(screen, tab, bindings_view('a'));
+}
+
+fn open_with(screen: &mut Harness<'static, Screen>, tab: &str, view: BindingSettingsView) {
+    super::tests::open_modal(screen, tab);
+    if tab != "Providers" {
+        answer_view(screen, view);
+    }
+}
+
 fn type_into(screen: &mut Harness<'static, Screen>, label: &str, text: &str) {
     screen
         .get_by_role_and_label(Role::TextInput, label)
@@ -111,24 +164,38 @@ fn click(screen: &mut Harness<'static, Screen>, label: &str) {
     screen.run();
 }
 
-fn document_save(screen: &mut Harness<'static, Screen>) -> SaveDocument {
+/// The one command a click sent.
+fn typed_save(screen: &mut Harness<'static, Screen>) -> SettingsCommand {
     let sent = asked(screen);
     assert_eq!(sent.len(), 1, "one click, one command");
-    let SettingsCommand::SaveDocument(save) = settings_command(&sent[0]).clone() else {
-        panic!("a document save was expected");
-    };
-    save
+    settings_command(&sent[0]).clone()
 }
 
-fn end(screen: &mut Harness<'static, Screen>, save: &SaveDocument, state: OperationState) {
-    let mut ended = view(
-        &save.operation_id,
-        SettingsOperationKind::SaveDocument,
-        state,
-    );
+fn end(screen: &mut Harness<'static, Screen>, command: &SettingsCommand, state: OperationState) {
+    end_with(screen, command, state, None);
+}
+
+fn end_with(
+    screen: &mut Harness<'static, Screen>,
+    command: &SettingsCommand,
+    state: OperationState,
+    message: Option<&str>,
+) {
+    end_at(screen, command, state, message, 'e');
+}
+
+fn end_at(
+    screen: &mut Harness<'static, Screen>,
+    command: &SettingsCommand,
+    state: OperationState,
+    message: Option<&str>,
+    wrote: char,
+) {
+    let mut ended = view(command.operation_id(), command.kind(), state);
     if matches!(state, OperationState::Ready) {
-        ended.revision = Some(revision('e'));
+        ended.revision = Some(revision(wrote));
     }
+    ended.message = message.map(Into::into);
     screen.state_mut().feature.event(&UiEvent::Settings(
         SettingsEvent::SettingsOperationCompleted { operation: ended },
     ));
@@ -178,7 +245,7 @@ fn edit_selected_role(screen: &mut Harness<'static, Screen>) {
 #[test]
 fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
     let mut screen = loaded_with(DOCUMENT, None);
-    open_modal(&mut screen, "Providers");
+    super::tests::open_modal(&mut screen, "Providers");
     screen.get_by_label("Where models come from, with their sign-in and model list");
     screen.get_by_label("OpenAI-compatible");
     select_provider(&mut screen, "api");
@@ -218,7 +285,7 @@ fn a_provider_row_names_its_type_and_is_deleted_only_after_its_confirmation() {
 #[test]
 fn a_stale_provider_delete_asks_the_core_to_re_read_the_file() {
     let mut screen = loaded_with(DOCUMENT, None);
-    open_modal(&mut screen, "Providers");
+    super::tests::open_modal(&mut screen, "Providers");
     screen.get_by_label("Delete provider").click();
     screen.run();
     click(&mut screen, "Confirm delete");
@@ -270,7 +337,7 @@ fn a_tab_opened_before_the_first_snapshot_says_it_is_loading() {
 #[test]
 fn a_kimi_subscription_is_added_with_its_defaults() {
     let mut screen = loaded_with(DOCUMENT, None);
-    open_modal(&mut screen, "Providers");
+    super::tests::open_modal(&mut screen, "Providers");
     add_provider(&mut screen, "Kimi");
     click(&mut screen, "Save");
     let sent = asked(&mut screen);
@@ -304,12 +371,13 @@ fn a_kimi_subscription_is_added_with_its_defaults() {
     );
 }
 
-// Given: the Routing tab of a file with comments, restart targets and providers
+// Given: the Routing tab of a profile the core shows
 // When: a route is added and the routing saved, and the save ends
-// Then: the document is sent at the snapshot revision with the route and everything else it
-//       had, and the end names the route and asks for the reload
+// Then: a typed save of that one route is sent at the view's revision, naming the profile; the
+//       end names the route; nothing can be saved until the view that holds the write is in, and
+//       that view leaves nothing unsaved
 #[test]
-fn a_routing_save_quotes_its_revision_and_keeps_the_rest_of_the_file() {
+fn a_routing_save_quotes_its_revision_and_waits_for_the_view_that_holds_it() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Routing");
     screen.get_by_label(
@@ -317,32 +385,51 @@ fn a_routing_save_quotes_its_revision_and_keeps_the_rest_of_the_file() {
     );
     add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen).clone() else {
+        panic!("a route save was expected");
+    };
     assert_eq!(save.expected_revision, revision('a'));
-    for kept in KEPT {
-        assert!(save.text.contains(kept), "{kept} in {}", save.text);
-    }
-    assert!(save.text.contains("slow"));
+    assert_eq!(save.profile, "default");
+    assert_eq!(save.original_name, None);
+    assert_eq!(save.name, "slow");
+    assert_eq!(save.candidates.len(), 1);
+    assert_eq!(save.candidates[0].provider_profile, "local");
 
-    end(&mut screen, &save, OperationState::Ready);
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRoute(save),
+        OperationState::Ready,
+    );
+    assert!(
+        screen
+            .query_by_label_contains("Route 'slow' saved")
+            .is_none()
+    );
+    // The write is in the file, but its view is not here yet: no command can quote the old
+    // revision, and the screen does not look edited again.
+    assert!(disabled(&screen, "Save routing"));
+    assert!(disabled(&screen, "Profile menu"));
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view(&mut screen, written);
     screen.get_by_label("Route 'slow' saved. Reload models to apply it.");
-    answer_snapshot(&mut screen, 'e', &save.text);
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+    assert!(!disabled(&screen, "Profile menu"));
 }
 
 // Given: a routing draft with an added route
 // When: its save is refused as stale while the core still holds the refused revision, and
 //       the file the core then re-reads changed only a provider
 // Then: the modal asks the core to re-read the file, keeps the draft unsaved until the newer
-//       snapshot arrives, then rebases it so its save quotes the new revision and keeps the
-//       provider change
+//       snapshot arrives, then rebases it so its save quotes the new revision
 #[test]
-fn a_stale_routing_save_is_rebased_onto_a_file_whose_routes_did_not_change() {
+fn a_stale_routing_save_is_rebased_onto_a_view_whose_routes_did_not_change() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Routing");
     add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
+    let save = typed_save(&mut screen);
     end(
         &mut screen,
         &save,
@@ -387,15 +474,24 @@ fn a_stale_routing_save_is_rebased_onto_a_file_whose_routes_did_not_change() {
     ));
     screen.run();
     screen.get_by_label(STALE_REREAD);
-    let elsewhere = DOCUMENT.replace("localhost:1", "localhost:2");
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let mut elsewhere = bindings_view('c');
+    elsewhere.providers.push(view_provider(
+        "other",
+        ProviderKind::OpenaiCompatible,
+        "m",
+        &[("m", ModelKind::Chat)],
+        false,
+    ));
+    answer_view(&mut screen, elsewhere);
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
 
     click(&mut screen, "Save routing");
-    let again = document_save(&mut screen);
+    let SettingsCommand::SaveRoute(again) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
     assert_eq!(again.expected_revision, revision('c'));
-    assert!(again.text.contains("localhost:2"));
-    assert!(again.text.contains("slow"));
+    assert_eq!(again.name, "slow");
 }
 
 // Given: a draft of the route `fast` (a candidate added), and a draft of a new route
@@ -410,11 +506,8 @@ fn a_route_changed_elsewhere_under_unsaved_edits_is_not_saved_over() {
     open_route(&mut screen, "fast");
     click(&mut screen, "Add candidate");
     snapshot_changed(&mut screen, 'c');
-    let elsewhere = DOCUMENT.replace(
-        "fast = [{ profile = \"local\" }]",
-        "fast = [{ profile = \"local\", model = \"m\" }]",
-    );
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    answer_view(&mut screen, fast_with_a_model('c'));
     screen.get_by_label("Changed elsewhere");
     click(&mut screen, "Save routing");
     assert!(asked(&mut screen).is_empty());
@@ -423,10 +516,18 @@ fn a_route_changed_elsewhere_under_unsaved_edits_is_not_saved_over() {
     assert!(screen.query_by_label("Changed elsewhere").is_none());
     open_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
     assert_eq!(save.expected_revision, revision('c'));
-    assert!(save.text.contains("slow"));
-    assert!(save.text.contains("model = \"m\""), "{}", save.text);
+    assert_eq!(save.name, "slow");
+}
+
+/// The view in which \`fast\` was changed elsewhere: its candidate names a model.
+fn fast_with_a_model(letter: char) -> BindingSettingsView {
+    let mut view = bindings_view(letter);
+    view.routes[0].candidates[0].model = Some("m".into());
+    view
 }
 
 // Given: a new route whose name was typed but not accepted
@@ -439,9 +540,10 @@ fn save_takes_the_name_still_being_typed() {
     click(&mut screen, "Add route");
     type_into(&mut screen, "Logical model name", "typed-name");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
-    assert!(save.text.contains("typed-name"), "{}", save.text);
-    assert!(!save.text.contains("new-route"), "{}", save.text);
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(save.name, "typed-name");
 }
 
 // Given: edits of the saved route `fast` and of a new route, and `fast` changed elsewhere
@@ -456,18 +558,17 @@ fn saving_another_route_does_not_clear_a_conflict() {
     open_route(&mut screen, "fast");
     click(&mut screen, "Add candidate");
     snapshot_changed(&mut screen, 'c');
-    let elsewhere = DOCUMENT.replace(
-        "fast = [{ profile = \"local\" }]",
-        "fast = [{ profile = \"local\", model = \"m\" }]",
-    );
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    answer_view(&mut screen, fast_with_a_model('c'));
     screen.get_by_label("Changed elsewhere");
 
     open_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let slow = document_save(&mut screen);
+    let slow = typed_save(&mut screen);
     end(&mut screen, &slow, OperationState::Ready);
-    answer_snapshot(&mut screen, 'e', &slow.text);
+    let mut written = fast_with_a_model('e');
+    written.routes.push(slow_route());
+    answer_view(&mut screen, written);
 
     open_route(&mut screen, "fast");
     screen.get_by_label("Changed elsewhere");
@@ -488,14 +589,18 @@ fn saving_another_role_does_not_clear_a_conflict() {
     pick_role(&mut screen, "Explorer");
     edit_selected_role(&mut screen);
     snapshot_changed(&mut screen, 'c');
-    let elsewhere =
-        format!("{DOCUMENT}\n[agents.orchestrator]\ngeneration = {{ temperature = 0.7 }}\n");
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let mut elsewhere = bindings_view('c');
+    elsewhere.roles[0].binding.generation.temperature = Some("0.7".into());
+    answer_view(&mut screen, elsewhere.clone());
 
     click(&mut screen, "Save role");
-    let explorer = document_save(&mut screen);
+    let explorer = typed_save(&mut screen);
     end(&mut screen, &explorer, OperationState::Ready);
-    answer_snapshot(&mut screen, 'e', &explorer.text);
+    let mut written = elsewhere;
+    written.revision = revision('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written);
 
     pick_role(&mut screen, "Orchestrator");
     screen.get_by_label_contains("Changed elsewhere");
@@ -548,7 +653,7 @@ fn the_route_added_last_is_listed_first() {
 // Given: unsaved drafts of two routes
 // When: the first is saved and its end seen
 // Then: the second is still unsaved, is not in conflict, and saves at the revision the first
-//       wrote, with the first still in the file
+//       wrote
 #[test]
 fn saving_one_route_leaves_the_other_draft_saveable() {
     let mut screen = loaded_with(DOCUMENT, None);
@@ -557,24 +662,36 @@ fn saving_one_route_leaves_the_other_draft_saveable() {
     add_route(&mut screen, "second");
     open_route(&mut screen, "first");
     click(&mut screen, "Save routing");
-    let first = document_save(&mut screen);
-    assert!(first.text.contains("first") && !first.text.contains("second"));
+    let first = typed_save(&mut screen);
+    let SettingsCommand::SaveRoute(sent) = &first else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(sent.name, "first");
     end(&mut screen, &first, OperationState::Ready);
-    answer_snapshot(&mut screen, 'e', &first.text);
+    let mut written = bindings_view('e');
+    written.routes.push(view_route(
+        "first",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, written);
     screen.get_by_label("● 1 other route unsaved");
     assert!(screen.query_by_label("Changed elsewhere").is_none());
 
     open_route(&mut screen, "second");
     click(&mut screen, "Save routing");
-    let second = document_save(&mut screen);
+    let SettingsCommand::SaveRoute(second) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
     assert_eq!(second.expected_revision, revision('e'));
-    assert!(second.text.contains("first") && second.text.contains("second"));
+    assert_eq!(second.name, "second");
 }
 
 // Given: the Agent roles tab
-// When: the roles are saved, then a profile is created from the selected one and deleted
-// Then: each save is the whole document at the revision the previous one wrote, keeping
-//       the rest of the file, and each end names what changed
+// When: a role is saved, then a profile is created from the selected one, switched to, and
+//       deleted
+// Then: each command quotes the revision of the view it was made from and names the profile it
+//       edits, a created profile is shown once its view is in, and a deleted one gives way to
+//       the default profile
 #[test]
 fn agent_roles_and_role_profiles_are_saved_at_the_revision_they_were_made_from() {
     let mut screen = loaded_with(DOCUMENT, None);
@@ -582,65 +699,128 @@ fn agent_roles_and_role_profiles_are_saved_at_the_revision_they_were_made_from()
     screen.get_by_label("Which route each agent role uses, and how it is tuned");
     edit_selected_role(&mut screen);
     click(&mut screen, "Save role");
-    let roles = document_save(&mut screen);
+    let SettingsCommand::SaveRoleBinding(roles) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
     assert_eq!(roles.expected_revision, revision('a'));
-    for kept in KEPT.iter().chain(&["fast"]) {
-        assert!(roles.text.contains(kept), "{kept} in {}", roles.text);
-    }
-    end(&mut screen, &roles, OperationState::Ready);
+    assert_eq!(roles.profile, "default");
+    assert_eq!(roles.role, "orchestrator");
+    assert_eq!(roles.binding.generation.temperature.as_deref(), Some("0"));
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRoleBinding(roles),
+        OperationState::Ready,
+    );
+    let mut written = bindings_view('e');
+    written.roles[0].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written.clone());
     screen.get_by_label("Orchestrator saved. Reload models to apply it.");
-    answer_snapshot(&mut screen, 'e', &roles.text);
 
     click(&mut screen, "Profile menu");
     type_into(&mut screen, "New profile name", "night");
     click(&mut screen, "New profile");
-    let created = document_save(&mut screen);
-    assert_eq!(created.expected_revision, revision('e'));
-    assert!(created.text.contains("night"));
-    for kept in KEPT {
-        assert!(created.text.contains(kept), "{kept} in {}", created.text);
-    }
-    end(&mut screen, &created, OperationState::Ready);
+    let created = typed_save(&mut screen);
+    let SettingsCommand::CreateRoleProfile(command) = &created else {
+        panic!("a profile creation was expected");
+    };
+    assert_eq!(command.expected_revision, revision('e'));
+    assert_eq!(
+        (command.source.as_str(), command.name.as_str()),
+        ("default", "night")
+    );
+    end_at(&mut screen, &created, OperationState::Ready, None, 'f');
+    let sent = asked(&mut screen);
+    assert_eq!(
+        view_query(&sent).map(|(_, profile)| profile),
+        Some(Some("night".to_owned())),
+        "the created profile is the one asked for"
+    );
+    let mut night = written;
+    night.revision = revision('f');
+    night.profile = "night".into();
+    night.profiles = vec!["default".into(), "night".into()];
+    let (tag, _) = view_query(&sent).expect("the view is asked for");
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(night),
+        )))),
+    );
+    screen.run();
     screen.get_by_label("Role profile 'night' created. Reload models to apply it.");
-    answer_snapshot(&mut screen, 'e', &created.text);
 
     click(&mut screen, "Profile menu");
     click(&mut screen, "Delete profile");
-    let deleted = document_save(&mut screen);
-    assert!(!deleted.text.contains("night"));
-    for kept in KEPT {
-        assert!(deleted.text.contains(kept), "{kept} in {}", deleted.text);
-    }
+    let deleted = typed_save(&mut screen);
+    let SettingsCommand::DeleteRoleProfile(command) = &deleted else {
+        panic!("a profile deletion was expected");
+    };
+    assert_eq!(command.expected_revision, revision('f'));
+    assert_eq!(command.name, "night");
+    end(&mut screen, &deleted, OperationState::Ready);
+    let sent = asked(&mut screen);
+    assert_eq!(
+        view_query(&sent).map(|(_, profile)| profile),
+        Some(None),
+        "the default profile is shown after a deletion"
+    );
 }
 
-// Given: a snapshot whose document is too large to send, and one that is not valid TOML
+// Given: a view of a file that cannot be edited here (too large, or not valid), and a core that
+//        cannot answer the query at all
 // When: the Routing and the Agent roles tabs are opened
-// Then: each names why it cannot be edited and offers no save
+// Then: each names why it cannot be edited and offers no save, instead of staying on Loading
 #[test]
-fn an_unusable_document_is_named_and_offers_no_save() {
-    let mut screen = loaded_with("", Some(SettingsProblem::DocumentTooLarge));
-    open_modal(&mut screen, "Routing");
+fn an_unusable_view_is_named_and_offers_no_save() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Routing");
+    answer_view(
+        &mut screen,
+        BindingSettingsView::unavailable(
+            revision('a'),
+            "default".into(),
+            SettingsProblem::DocumentTooLarge,
+        ),
+    );
     screen.get_by_label("The settings file is too large to edit here.");
     assert!(screen.query_by_label("Save routing").is_none());
     assert!(asked(&mut screen).is_empty());
     drop(screen);
 
-    let mut screen = loaded_with("version = [", None);
-    open_modal(&mut screen, "Agent roles");
-    assert!(
-        screen
-            .query_all_by_label_contains("The settings file cannot be edited here")
-            .next()
-            .is_some()
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Agent roles");
+    answer_view(
+        &mut screen,
+        BindingSettingsView::unavailable(
+            revision('a'),
+            "default".into(),
+            SettingsProblem::InvalidConfig,
+        ),
     );
+    screen.get_by_label("The settings file is not a valid configuration.");
     assert!(screen.query_by_label("Save role").is_none());
-    assert!(asked(&mut screen).is_empty());
+    drop(screen);
+
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Routing");
+    let sent = asked(&mut screen);
+    let (tag, _) = view_query(&sent).expect("the view is asked for");
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new("the core cannot answer this query"))),
+    );
+    screen.run();
+    screen.get_by_label("the core cannot answer this query");
+    assert!(screen.query_by_label("Loading settings…").is_none());
+    assert!(asked(&mut screen).is_empty(), "no retry loop");
 }
 
 // Given: the Agent roles tab, whose roles name routes that do not exist
 // When: Create route is pressed and the routing saved
 // Then: the Routing tab opens with the route of that role, and the finished save returns to
-//       Agent roles
+//       Agent roles once its view is in
 #[test]
 fn create_route_opens_routing_and_returns_to_agent_roles_after_the_save() {
     let mut screen = loaded_with(DOCUMENT, None);
@@ -650,10 +830,19 @@ fn create_route_opens_routing_and_returns_to_agent_roles_after_the_save() {
         "Logical model name to real provider and model. Candidates are tried from the top",
     );
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
-    assert_eq!(save.expected_revision, revision('a'));
-    assert!(save.text.contains("orchestrator"), "{}", save.text);
+    let save = typed_save(&mut screen);
+    let SettingsCommand::SaveRoute(sent) = &save else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(sent.expected_revision, revision('a'));
+    assert_eq!(sent.name, "orchestrator");
     end(&mut screen, &save, OperationState::Ready);
+    let mut written = bindings_view('e');
+    written.routes.push(view_route(
+        "orchestrator",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, written);
     screen.get_by_label("Which route each agent role uses, and how it is tuned");
 }
 
@@ -667,41 +856,19 @@ fn snapshot_changed(screen: &mut Harness<'static, Screen>, saved: char) {
         }));
 }
 
-// Given: a routing draft with an added route, in a file without a cooldown
-// When: another client adds a cooldown, which leaves the routes as they were
-// Then: the draft is rebased, and its save quotes the new revision and keeps that cooldown
+// Given: a routing draft with an added route, saved at the view's revision
+// When: the newer snapshot arrives before the save is refused as stale
+// Then: the view is deferred until the refusal; the rebased draft can quote the new revision
 #[test]
-fn a_rebased_routing_draft_keeps_a_cooldown_set_elsewhere() {
-    let mut screen = loaded_with(DOCUMENT, None);
-    open_modal(&mut screen, "Routing");
-    add_route(&mut screen, "slow");
-    snapshot_changed(&mut screen, 'c');
-    let elsewhere =
-        format!("{DOCUMENT}\n[routing.cooldown]\nquota_secs = 600\nrate_limit_secs = 30\n");
-    answer_snapshot(&mut screen, 'c', &elsewhere);
-    assert!(screen.query_by_label("Changed elsewhere").is_none());
-
-    click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
-    assert_eq!(save.expected_revision, revision('c'));
-    assert!(save.text.contains("quota_secs = 600"), "{}", save.text);
-    assert!(save.text.contains("slow"));
-}
-
-// Given: a routing draft with an added route, saved at the snapshot revision
-// When: the newer snapshot, with the routes kept, arrives before the save is refused as stale
-// Then: the refusal leaves the rebased draft saveable, and its next save quotes the new
-//       revision
-#[test]
-fn a_stale_refusal_seen_after_the_rebase_does_not_lock_the_draft() {
+fn a_stale_refusal_releases_the_deferred_view() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Routing");
     add_route(&mut screen, "slow");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
+    let save = typed_save(&mut screen);
     snapshot_changed(&mut screen, 'c');
-    let elsewhere = DOCUMENT.replace("localhost:1", "localhost:2");
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    assert!(asked(&mut screen).is_empty(), "no view while saving");
     end(
         &mut screen,
         &save,
@@ -709,14 +876,15 @@ fn a_stale_refusal_seen_after_the_rebase_does_not_lock_the_draft() {
             code: ErrorCode::StaleRevision,
         },
     );
-    answer_snapshot(&mut screen, 'c', &elsewhere);
+    answer_view(&mut screen, bindings_view('c'));
     assert!(screen.query_by_label(STALE_DRAFT).is_none());
 
     click(&mut screen, "Save routing");
-    let again = document_save(&mut screen);
+    let SettingsCommand::SaveRoute(again) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
     assert_eq!(again.expected_revision, revision('c'));
-    assert!(again.text.contains("localhost:2"));
-    assert!(again.text.contains("slow"));
+    assert_eq!(again.name, "slow");
 }
 
 fn settings<'a>(screen: &'a mut Harness<'static, Screen>) -> &'a mut SettingsFeature {
@@ -729,18 +897,18 @@ fn settings<'a>(screen: &'a mut Harness<'static, Screen>) -> &'a mut SettingsFea
 
 // Given: an Agent roles draft with unsaved edits bound to route `fast`, and a routing save
 //       that renames `fast` to `faster`
-// When: a reconnect asks for the snapshot the save wrote before the save's own end
-// Then: the renamed route is flagged until the save's end is seen; the end clears it, the
-//       roles draft carries the rename and its save quotes the revision the rename wrote
+// When: the view the save wrote arrives before the save's own end
+// Then: neither tab adopts that view; the confirmed view moves the role draft's reference
 #[test]
-fn a_rename_seen_in_the_snapshot_before_its_own_save_ends_leaves_agent_roles_saveable() {
+fn a_rename_seen_in_the_view_before_its_own_save_ends_leaves_agent_roles_saveable() {
     let mut screen = loaded_with(DOCUMENT, None);
     open_modal(&mut screen, "Agent roles");
     screen.get_by_label("Which route each agent role uses, and how it is tuned");
     {
         let modal = settings(&mut screen).modal.as_mut().expect("the modal");
         let roles = modal.roles.as_mut().expect("the roles draft");
-        roles.model.agents.orchestrator = roles.model.agents.explorer.clone();
+        parts_mut(&mut roles.model.agents, "orchestrator").0.models =
+            vec![DraftChain::route("fast")];
         modal.select(SettingsTab::Routing);
     }
     screen.run();
@@ -748,34 +916,24 @@ fn a_rename_seen_in_the_snapshot_before_its_own_save_ends_leaves_agent_roles_sav
     click(&mut screen, "Rename route fast");
     type_into(&mut screen, "Logical model name", "faster");
     click(&mut screen, "Accept name");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let (early, _) = view_query(&asked(&mut screen)).expect("a read is already in flight");
     click(&mut screen, "Save routing");
-    let save = document_save(&mut screen);
-    assert!(save.text.contains("route = \"faster\""), "{}", save.text);
-
-    settings(&mut screen).reset();
-    screen.run();
-    let sent = asked(&mut screen);
-    let tag_of = |snapshot: bool| {
-        sent.iter()
-            .find(|action| match &action.request {
-                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {})) => {
-                    snapshot
-                }
-                FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsOperation {
-                    ..
-                })) => !snapshot,
-                _ => false,
-            })
-            .expect("the snapshot and the operation are asked for")
-            .tag
+    let save = typed_save(&mut screen);
+    let SettingsCommand::SaveRoute(sent) = &save else {
+        panic!("a route save was expected");
     };
-    let (snapshot_tag, operation_tag) = (tag_of(true), tag_of(false));
-    answer(
-        &mut screen,
-        snapshot_tag,
-        snapshot_reply('e', &save.text, None),
-    );
-    screen.run();
+    assert_eq!(sent.original_name.as_deref(), Some("fast"));
+    assert_eq!(sent.name, "faster");
+
+    let renamed = || {
+        let mut view = bindings_view('e');
+        view.routes[0].name = "faster".into();
+        view.roles[1].binding.models[0].route = "faster".into();
+        view
+    };
+    answer_view_at(&mut screen, early, renamed());
     let flagged = |screen: &mut Harness<'static, Screen>| {
         settings(screen)
             .modal
@@ -783,21 +941,21 @@ fn a_rename_seen_in_the_snapshot_before_its_own_save_ends_leaves_agent_roles_sav
             .and_then(|modal| modal.routing.as_ref())
             .is_some_and(|routing| !routing.model.conflicted.is_empty())
     };
-    assert!(flagged(&mut screen));
+    assert!(!flagged(&mut screen));
+    {
+        let modal = settings(&mut screen).modal.as_ref().unwrap();
+        assert_eq!(
+            modal.routing.as_ref().unwrap().bindings.revision(),
+            &revision('a')
+        );
+        assert_eq!(
+            modal.roles.as_ref().unwrap().bindings.revision(),
+            &revision('a')
+        );
+    }
 
-    let mut ended = view(
-        &save.operation_id,
-        SettingsOperationKind::SaveDocument,
-        OperationState::Ready,
-    );
-    ended.revision = Some(revision('e'));
-    answer(
-        &mut screen,
-        operation_tag,
-        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Operation(ended)))),
-    );
-    screen.run();
-    let _ = asked(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    answer_view(&mut screen, renamed());
     assert!(!flagged(&mut screen));
     settings(&mut screen)
         .modal
@@ -806,10 +964,193 @@ fn a_rename_seen_in_the_snapshot_before_its_own_save_ends_leaves_agent_roles_sav
         .select(SettingsTab::AgentRoles);
     screen.run();
     click(&mut screen, "Save role");
-    let roles = document_save(&mut screen);
+    let SettingsCommand::SaveRoleBinding(roles) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
     assert_eq!(roles.expected_revision, revision('e'));
-    assert!(!roles.text.contains("\"fast\""), "{}", roles.text);
-    assert!(roles.text.contains("faster"), "{}", roles.text);
+    assert_eq!(roles.role, "orchestrator");
+    assert_eq!(roles.binding.models[0].route, "faster");
+}
+
+// Given: a route that `fast`'s explicit user still names
+// When: its deletion is confirmed and the core refuses it as an unknown route
+// Then: the reason is shown, the route, its card and the other draft stay as they were, and
+//       nothing else is sent
+#[test]
+fn a_refused_route_deletion_keeps_the_route_and_the_other_drafts() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Delete route fast");
+    click(&mut screen, "Delete route");
+    let deletion = typed_save(&mut screen);
+    let SettingsCommand::DeleteRoute(sent) = &deletion else {
+        panic!("a route deletion was expected");
+    };
+    assert_eq!(
+        (sent.profile.as_str(), sent.name.as_str()),
+        ("default", "fast")
+    );
+    assert_eq!(sent.expected_revision, revision('a'));
+    end_with(
+        &mut screen,
+        &deletion,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest,
+        },
+        Some("unknown route 'fast' in agents.explorer"),
+    );
+    screen.get_by_label_contains("unknown route 'fast' in agents.explorer");
+    screen.get_by_label("Route fast");
+    screen.get_by_label("Route slow");
+    screen.get_by_label_contains("other route");
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| matches!(action.request, FeatureRequest::Query(_))),
+        "only the snapshot is read again"
+    );
+    // The refusal changed nothing: the draft can still be saved at the same revision.
+    open_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(save.expected_revision, revision('a'));
+}
+
+// Given: the Routing tab of the profile `night`, and the profile list the core sent
+// When: another profile is picked, and a route is saved there
+// Then: the core is asked for that profile, edits wait for its view, and the command names the
+//       profile of the view the draft was seeded from
+#[test]
+fn switching_the_profile_waits_for_its_view_and_names_it_in_commands() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let mut view = bindings_view('a');
+    view.profiles = vec!["default".into(), "night".into()];
+    open_with(&mut screen, "Routing", view.clone());
+    click(&mut screen, "Role profile");
+    click(&mut screen, "night");
+    let sent = asked(&mut screen);
+    let (tag, profile) = view_query(&sent).expect("the view is asked for");
+    assert_eq!(profile.as_deref(), Some("night"));
+    assert!(disabled(&screen, "Profile menu"), "edits wait for the view");
+    view.profile = "night".into();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(view),
+        )))),
+    );
+    screen.run();
+    assert!(!disabled(&screen, "Profile menu"));
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(save.profile, "night");
+}
+
+// Given: a view that was asked for, and a snapshot of another revision that arrives before it
+// When: the older view answers
+// Then: it is dropped, not adopted; the newer one is asked for and adopted
+#[test]
+fn a_view_that_a_newer_need_overtook_is_dropped() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    snapshot_changed(&mut screen, 'c');
+    let sent = asked(&mut screen);
+    let snapshot = sent
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Settings(SettingsQuery::GetSettingsSnapshot {})
+            )
+        })
+        .expect("the snapshot is asked for");
+    answer(
+        &mut screen,
+        snapshot.tag,
+        snapshot_reply('c', DOCUMENT, None),
+    );
+    screen.run();
+    // The view of the new revision is asked for; one of the old revision that was still on its
+    // way would be dropped, so ask twice and answer the older one last.
+    let sent = asked(&mut screen);
+    let (first, _) = view_query(&sent).expect("the new view is asked for");
+    snapshot_changed(&mut screen, 'd');
+    answer_snapshot(&mut screen, 'd', DOCUMENT);
+    answer(
+        &mut screen,
+        first,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(bindings_view('c')),
+        )))),
+    );
+    screen.run();
+    let held = |screen: &mut Harness<'static, Screen>| {
+        settings(screen)
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.routing.as_ref())
+            .map(|routing| routing.bindings.revision().clone())
+    };
+    assert_eq!(
+        held(&mut screen),
+        Some(revision('a')),
+        "the stale answer is not adopted"
+    );
+    answer_view(&mut screen, bindings_view('d'));
+    assert_eq!(held(&mut screen), Some(revision('d')));
+}
+
+// Given: a draft on the profile `night`, and a profile that was removed elsewhere
+// When: the view of that profile is refused as not found, with an unsaved route and without
+// Then: the unsaved draft is kept, flagged, and not saved onto another profile; a clean screen
+//       moves to the default profile
+#[test]
+fn a_profile_removed_elsewhere_is_never_replaced_by_the_default_under_a_draft() {
+    let night = || {
+        let mut view = bindings_view('a');
+        view.profile = "night".into();
+        view.profiles = vec!["default".into(), "night".into()];
+        view
+    };
+    let gone = |screen: &mut Harness<'static, Screen>| {
+        let sent = asked(screen);
+        let (tag, _) = view_query(&sent).expect("the view is asked for");
+        let mut error = FeatureError::new("no such role profile");
+        error.code = Some(ErrorCode::NotFound);
+        answer(screen, tag, FeatureReply::Query(Err(error)));
+        screen.run();
+    };
+
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", night());
+    add_route(&mut screen, "slow");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    gone(&mut screen);
+    screen.get_by_label(PROFILE_GONE);
+    click(&mut screen, "Save routing");
+    assert!(asked(&mut screen).is_empty());
+    drop(screen);
+
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(&mut screen, "Routing", night());
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    gone(&mut screen);
+    let sent = asked(&mut screen);
+    assert_eq!(
+        view_query(&sent).map(|(_, profile)| profile),
+        Some(None),
+        "a clean screen moves to the default profile"
+    );
 }
 
 // Given: a Claude subscription whose sign-in is kept under the keychain account of its name
@@ -836,10 +1177,11 @@ fn renaming_an_existing_subscription_keeps_its_keychain_account() {
                 document: DOCUMENT.into(),
                 providers: vec![claude],
                 problem: None,
+                provider_templates: super::tests::provider_templates(),
             },
         ))))),
     );
-    open_modal(&mut screen, "Providers");
+    super::tests::open_modal(&mut screen, "Providers");
     type_into(&mut screen, "Name", "-work");
     click(&mut screen, "Save");
     let sent = asked(&mut screen);
@@ -942,7 +1284,7 @@ fn disabled(screen: &Harness<'static, Screen>, label: &str) -> bool {
 
 // Given: unsaved edits in two roles (Orchestrator, then Explorer)
 // When: the Explorer is saved and its end seen
-// Then: only the Explorer is written, the Orchestrator is still unsaved and says so in the
+// Then: only the Explorer is sent, the Orchestrator is still unsaved and says so in the
 //       footer, the profile control stays locked until it is discarded, and Discard of the
 //       selected role leaves nothing else changed
 #[test]
@@ -956,14 +1298,17 @@ fn saving_one_role_leaves_the_other_edit_and_the_profile_waits_for_it() {
     assert!(disabled(&screen, "Profile menu"));
 
     click(&mut screen, "Save role");
-    let explorer = document_save(&mut screen);
-    let saved = SettingsDocument::parse(&explorer.text)
-        .unwrap()
-        .seed_roles(None);
-    assert_eq!(saved.agents.explorer.generation.temperature, Some(0.0));
-    assert_eq!(saved.agents.orchestrator.generation.temperature, None);
+    let explorer = typed_save(&mut screen);
+    let SettingsCommand::SaveRoleBinding(sent) = &explorer else {
+        panic!("a role save was expected");
+    };
+    assert_eq!(sent.role, "explorer");
+    assert_eq!(sent.binding.generation.temperature.as_deref(), Some("0"));
+    assert_eq!(sent.binding.models[0].route, "fast");
     end(&mut screen, &explorer, OperationState::Ready);
-    answer_snapshot(&mut screen, 'e', &explorer.text);
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written);
     screen.get_by_label("● 1 other role unsaved");
     assert!(disabled(&screen, "Profile menu"));
 
@@ -1019,7 +1364,7 @@ fn routing_and_roles_fit_the_smallest_window() {
     }
     screen.get_by_label("Discard").click();
     screen.run();
-    open_modal(&mut screen, "Agent roles");
+    super::tests::open_modal(&mut screen, "Agent roles");
     edit_selected_role(&mut screen);
     for label in ["Save role", "Discard", "Role route", "Temperature"] {
         let rect = screen.get_by_label(label).rect();
@@ -1029,4 +1374,577 @@ fn routing_and_roles_fit_the_smallest_window() {
         let rect = screen.get_by_role_and_label(Role::Button, role).rect();
         assert!(window.contains_rect(rect), "{role} at {rect:?}");
     }
+}
+
+// Given: a route saved, and its save ended with the file `e`
+// When: the view that arrives is of another revision, the file someone else wrote since, in which
+//       the route has other candidates than the ones sent
+// Then: the route is not taken as saved: it stays a draft and is shown as changed elsewhere, and
+//       it is not saved over that file
+#[test]
+fn a_route_overwritten_before_its_view_arrived_is_not_taken_as_saved() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut elsewhere = bindings_view('f');
+    elsewhere.routes.push(view_route(
+        "slow",
+        vec![candidate("local", Some("m"), ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, elsewhere);
+    screen.get_by_label("● Unsaved changes: slow");
+    let routing = settings(&mut screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded");
+    assert!(
+        routing
+            .model
+            .conflicted
+            .iter()
+            .any(|key| routing.model.shown_name(key) == "slow")
+    );
+    assert!(disabled(&screen, "Save routing"));
+    assert!(settings(&mut screen).modal.as_ref().unwrap().dirty());
+    screen.get_by_label(UNCONFIRMED);
+}
+
+#[test]
+fn identical_candidates_at_another_revision_do_not_confirm_a_save() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "new-route");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut later = bindings_view('f');
+    later.routes.push(view_route(
+        "new-route",
+        vec![candidate("local", None, ModelKind::Chat)],
+    ));
+    answer_view(&mut screen, later.clone());
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: new-route");
+    assert!(!disabled(&screen, "Discard"));
+
+    later.revision = revision('b');
+    later.routes[1] = view_route(
+        "new-route",
+        vec![candidate("local", Some("m"), ModelKind::Chat)],
+    );
+    reread_settings(&mut screen);
+    answer_view(&mut screen, later);
+    assert!(screen.query_by_label(UNCONFIRMED).is_none());
+    screen.get_by_label("● Unsaved changes: new-route");
+    let model = &settings(&mut screen)
+        .modal
+        .as_ref()
+        .unwrap()
+        .routing
+        .as_ref()
+        .unwrap()
+        .model;
+    assert_eq!(model.routes["new-route"][0].model, None);
+    assert_eq!(
+        model.base_routes["new-route"][0].model.as_deref(),
+        Some("m")
+    );
+    assert!(disabled(&screen, "Save routing"));
+    click(&mut screen, "Discard");
+    assert!(!disabled(&screen, "Profile menu"));
+}
+
+#[test]
+fn losing_the_operation_on_reconnect_keeps_its_draft_unconfirmed() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    screen.state_mut().feature.reset();
+    let pending = asked(&mut screen);
+    for action in pending {
+        match query_of(&action) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+            }
+            Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                assert_eq!(operation_id, save.operation_id());
+                answer(
+                    &mut screen,
+                    action.tag,
+                    FeatureReply::Query(Err(
+                        FeatureError::new("operation not found").with_code(ErrorCode::NotFound)
+                    )),
+                );
+            }
+            other => panic!("unexpected query {other:?}"),
+        }
+    }
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(view_query(&asked(&mut screen)).is_none());
+    reread_settings(&mut screen);
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written);
+    assert!(screen.query_by_label(UNCONFIRMED).is_none());
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(!disabled(&screen, "Discard"));
+    click(&mut screen, "Discard");
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+#[test]
+fn unconfirmed_drafts_can_each_be_selected_and_discarded_if_the_profile_disappears() {
+    for tab in ["Routing", "Agent roles"] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        let mut night = bindings_view('a');
+        night.profile = "night".into();
+        night.profiles.push("night".into());
+        open_with(&mut screen, tab, night);
+        if tab == "Routing" {
+            add_route(&mut screen, "first");
+            add_route(&mut screen, "second");
+            click(&mut screen, "Save routing");
+        } else {
+            pick_role(&mut screen, "Explorer");
+            edit_selected_role(&mut screen);
+            pick_role(&mut screen, "Orchestrator");
+            edit_selected_role(&mut screen);
+            click(&mut screen, "Save role");
+        }
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let missing_profile = |screen: &mut Harness<'static, Screen>| {
+            let (tag, profile) = view_query(&asked(screen)).unwrap();
+            assert_eq!(profile.as_deref(), Some("night"));
+            answer(
+                screen,
+                tag,
+                FeatureReply::Query(Err(
+                    FeatureError::new("no such profile").with_code(ErrorCode::NotFound)
+                )),
+            );
+        };
+        missing_profile(&mut screen);
+        reread_settings(&mut screen);
+        missing_profile(&mut screen);
+        screen.get_by_label(UNCONFIRMED);
+        assert!(disabled(
+            &screen,
+            if tab == "Routing" {
+                "Add route"
+            } else {
+                "Role route"
+            }
+        ));
+
+        click(&mut screen, "Discard");
+        if tab == "Routing" {
+            open_route(&mut screen, "first");
+        } else {
+            pick_role(&mut screen, "Explorer");
+        }
+        assert!(!disabled(&screen, "Discard"));
+        click(&mut screen, "Discard");
+        assert!(screen.query_by_label_contains("Unsaved").is_none());
+
+        reread_settings(&mut screen);
+        missing_profile(&mut screen);
+        let (tag, profile) = view_query(&asked(&mut screen)).unwrap();
+        assert_eq!(profile, None);
+        answer_view_at(&mut screen, tag, bindings_view('e'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+        assert!(!disabled(&screen, "Profile menu"));
+    }
+}
+
+#[test]
+fn a_confirmation_timeout_consumes_its_tag_and_a_late_matching_view_is_ignored() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new(
+            "The settings view request timed out.",
+        ))),
+    );
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view_at(&mut screen, tag, written);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: slow");
+    assert!(!disabled(&screen, "Re-read settings"));
+}
+
+#[test]
+fn an_early_view_does_not_clean_the_role_even_if_the_next_writer_restores_the_base() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let (early, _) = view_query(&asked(&mut screen)).expect("a read is already in flight");
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    written.routes.push(slow_route());
+    answer_view_at(&mut screen, early, written);
+    assert!(settings(&mut screen).modal.as_ref().unwrap().dirty());
+    end(&mut screen, &save, OperationState::Ready);
+    answer_view(&mut screen, bindings_view('f'));
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(disabled(&screen, "Save role"));
+    reread_settings(&mut screen);
+    answer_view(&mut screen, bindings_view('f'));
+    assert!(screen.query_by_label(UNCONFIRMED).is_none());
+    assert!(disabled(&screen, "Save role"), "the draft still conflicts");
+    assert!(!disabled(&screen, "Discard"));
+    click(&mut screen, "Discard");
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+#[test]
+fn the_first_post_ready_reply_decides_even_if_a_snapshot_arrives_while_it_is_in_flight() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    snapshot_changed(&mut screen, 'c');
+    answer_snapshot(&mut screen, 'c', DOCUMENT);
+    let (early, _) = view_query(&asked(&mut screen)).expect("a read is already in flight");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view_at(&mut screen, early, written.clone());
+    screen.get_by_label("● Unsaved changes: slow");
+    let sent = asked(&mut screen);
+    let (after_ready, _) = view_query(&sent).expect("asked again after Ready");
+    let snapshot = sent
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Settings(SettingsQuery::GetSettingsSnapshot {})
+            )
+        })
+        .unwrap();
+    answer(
+        &mut screen,
+        snapshot.tag,
+        snapshot_reply('f', DOCUMENT, None),
+    );
+    answer_view_at(&mut screen, after_ready, written);
+    screen.get_by_label("Route 'slow' saved. Reload models to apply it.");
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+#[test]
+fn recreating_the_old_name_does_not_confirm_a_rename_or_move_other_drafts() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    {
+        let modal = settings(&mut screen).modal.as_mut().unwrap();
+        parts_mut(
+            &mut modal.roles.as_mut().unwrap().model.agents,
+            "orchestrator",
+        )
+        .0
+        .models = vec![DraftChain::route("fast")];
+        modal.select(SettingsTab::Routing);
+    }
+    screen.run();
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Rename route fast");
+    type_into(&mut screen, "Logical model name", "faster");
+    click(&mut screen, "Accept name");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let mut recreated = bindings_view('f');
+    let mut renamed = recreated.routes[0].clone();
+    renamed.name = "faster".into();
+    recreated.routes.push(renamed);
+    recreated.roles[1].binding.models[0].route = "faster".into();
+    answer_view(&mut screen, recreated);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: faster");
+    let modal = settings(&mut screen).modal.as_mut().unwrap();
+    let roles = modal.roles.as_mut().unwrap();
+    let models = &parts_mut(&mut roles.model.agents, "orchestrator").0.models;
+    assert_eq!(models[0].route, "fast");
+}
+
+#[test]
+fn a_reread_does_not_allow_deleting_an_unconfirmed_route_draft() {
+    for new in [false, true] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        let key = if new {
+            add_route(&mut screen, "faster");
+            "new-route"
+        } else {
+            open_route(&mut screen, "fast");
+            click(&mut screen, "Delete route fast");
+            screen.get_by_label("Delete route");
+            click(&mut screen, "Rename route fast");
+            type_into(&mut screen, "Logical model name", "faster");
+            click(&mut screen, "Accept name");
+            "fast"
+        };
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+        answer(
+            &mut screen,
+            tag,
+            FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+        );
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+
+        assert!(disabled(&screen, "Delete route faster"));
+        assert!(screen.query_by_label("Delete route").is_none());
+        assert!(asked(&mut screen).is_empty());
+
+        let modal = settings(&mut screen).modal.as_mut().unwrap();
+        assert!(modal.delete_route(key).is_none());
+        assert_eq!(
+            modal.routing.as_ref().unwrap().model.shown_name(key),
+            "faster"
+        );
+        assert!(modal.dirty());
+
+        click(&mut screen, "Discard");
+        assert!(screen.query_by_label("Route faster").is_none());
+        if new {
+            add_route(&mut screen, "another");
+            assert!(!disabled(&screen, "Delete route another"));
+            click(&mut screen, "Delete route another");
+            assert!(screen.query_by_label("Route another").is_none());
+            assert!(asked(&mut screen).is_empty());
+        } else {
+            assert!(!disabled(&screen, "Delete route fast"));
+            click(&mut screen, "Delete route fast");
+            click(&mut screen, "Delete route");
+            let SettingsCommand::DeleteRoute(delete) = typed_save(&mut screen) else {
+                panic!("expected the intended delete after discarding the rename");
+            };
+            assert_eq!(delete.name, "fast");
+            assert_eq!(delete.expected_revision, revision('f'));
+        }
+    }
+}
+
+#[test]
+fn recreating_a_deleted_route_shows_the_route_and_an_unconfirmed_save() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let mut initial = bindings_view('a');
+    initial.routes.push(slow_route());
+    open_with(&mut screen, "Routing", initial.clone());
+    open_route(&mut screen, "slow");
+    click(&mut screen, "Delete route slow");
+    click(&mut screen, "Delete route");
+    let deletion = typed_save(&mut screen);
+    end(&mut screen, &deletion, OperationState::Ready);
+    initial.revision = revision('f');
+    answer_view(&mut screen, initial);
+    end(&mut screen, &deletion, OperationState::Ready);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("Route slow");
+    assert!(screen.query_by_label_contains("'slow' deleted").is_none());
+}
+
+#[test]
+fn a_failed_or_unreadable_post_ready_reply_ends_confirmation_without_dropping_drafts() {
+    let problem = BindingSettingsView::unavailable(
+        revision('e'),
+        "default".into(),
+        SettingsProblem::InvalidConfig,
+    );
+    for reply in [
+        FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(problem),
+        )))),
+    ] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        add_route(&mut screen, "slow");
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+        answer(&mut screen, tag, reply);
+        screen.get_by_label(UNCONFIRMED);
+        screen.get_by_label("● Unsaved changes: slow");
+        assert!(!disabled(&screen, "Re-read settings"));
+        assert!(
+            asked(&mut screen).is_empty(),
+            "no automatic confirmation retry"
+        );
+
+        // Re-reading the same revision leaves the route draft intact, even
+        // though that revision would have confirmed the save on the first read.
+        reread_settings(&mut screen);
+        let mut written = bindings_view('e');
+        written.routes.push(slow_route());
+        answer_view(&mut screen, written);
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+        assert!(disabled(&screen, "Save routing"));
+        assert!(!disabled(&screen, "Discard"));
+    }
+}
+
+fn reread_settings(screen: &mut Harness<'static, Screen>) {
+    click(screen, "Re-read settings");
+    let refresh = typed_save(screen);
+    assert!(matches!(refresh, SettingsCommand::RefreshSettings(_)));
+    end(screen, &refresh, OperationState::Ready);
+}
+
+#[test]
+fn losing_the_post_ready_read_ends_confirmation_without_retry() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let (lost, _) = view_query(&asked(&mut screen)).unwrap();
+
+    screen.state_mut().feature.reset();
+    answer_snapshot(&mut screen, 'e', DOCUMENT);
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view_at(&mut screen, lost, written);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: slow");
+    assert!(asked(&mut screen).is_empty());
+}
+
+// Given: a modal whose view was asked for and not answered, closed and opened again
+// When: the answer to the first ask arrives before the answer to the second
+// Then: it is not adopted, as the profile it names is not the one the new modal asked for
+#[test]
+fn a_view_asked_by_a_closed_modal_does_not_seed_the_one_opened_next() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    super::tests::open_modal(&mut screen, "Routing");
+    let (old, _) = view_query(&asked(&mut screen)).expect("the view is asked for");
+    screen.key_press(egui::Key::Escape);
+    screen.run();
+    assert!(settings(&mut screen).modal_tab().is_none());
+    super::tests::open_modal(&mut screen, "Routing");
+    let (new, _) = view_query(&asked(&mut screen)).expect("asked again");
+    assert_ne!(old, new);
+    let mut night = bindings_view('a');
+    night.profile = "night".into();
+    night.profiles = vec!["default".into(), "night".into()];
+    answer(
+        &mut screen,
+        old,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(night),
+        )))),
+    );
+    screen.run();
+    assert!(
+        settings(&mut screen)
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.routing.is_none()),
+        "the closed modal's answer seeds nothing"
+    );
+    answer(
+        &mut screen,
+        new,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+            Box::new(bindings_view('a')),
+        )))),
+    );
+    screen.run();
+    let routing = settings(&mut screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded by its own answer");
+    assert_eq!(routing.bindings.profile(), "default");
+}
+
+// Given: a route save in flight when its modal is discarded and closed, and a new modal open
+// When: the save's end arrives
+// Then: the new modal is not made to wait for a view, as the save was not its
+#[test]
+fn the_end_of_a_save_of_a_closed_modal_does_not_hold_the_new_one() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    settings(&mut screen).close_modal();
+    screen.run();
+    open_modal(&mut screen, "Routing");
+    end(&mut screen, &save, OperationState::Ready);
+    assert!(!disabled(&screen, "Profile menu"));
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| view_query(std::slice::from_ref(action)).is_none())
+    );
+}
+
+// Given: a role saved whose end is seen and whose view is not here yet
+// When: Discard is pressed, by the button and by the handler the button calls
+// Then: it is off and does nothing: what shows as unsaved is still the value the save wrote,
+//       and the view that arrives makes it clean
+#[test]
+fn discard_is_off_while_the_view_of_a_save_is_awaited() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    assert!(disabled(&screen, "Discard"));
+    click(&mut screen, "Discard");
+    settings(&mut screen)
+        .modal
+        .as_mut()
+        .unwrap()
+        .discard_selected();
+    screen.run();
+    screen.get_by_label("● Unsaved changes: Explorer");
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0.5".into());
+    answer_view(&mut screen, written);
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+    assert!(!disabled(&screen, "Profile menu"));
+    let modal = settings(&mut screen).modal.as_ref().unwrap();
+    let roles = &modal.roles.as_ref().unwrap().model;
+    let (binding, _) = roles.role_wire(
+        ROLES
+            .iter()
+            .find(|role| role.address == "explorer")
+            .unwrap(),
+    );
+    assert_eq!(binding.generation.temperature.as_deref(), Some("0.5"));
 }

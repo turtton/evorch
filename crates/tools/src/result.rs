@@ -1,6 +1,14 @@
 //! ツール実行結果の型を定義します。
 
 use crate::origin::ContentOrigin;
+use secret_guard::SecretRedactor;
+
+pub use secret_guard::{
+    redact_json_to_fixed_point as redact_agent_json,
+    redact_text_to_fixed_point as redact_agent_text,
+};
+
+pub const REDACTION_NOTICE: &str = "This tool result may have contained information you should not read, so some of it was redacted. The redaction markers are not the original values; do not use them as valid values. Consider whether to change your exploration strategy.";
 
 /// ツール実行の結果。
 ///
@@ -33,6 +41,15 @@ pub struct ToolResult {
     pub runtime_only: Option<Box<RuntimeOnly>>,
     /// Images returned to the model with `content`.
     pub images: Vec<ToolImage>,
+    /// In-process provenance, never serialized or read from tool payloads.
+    agent_redacted: bool,
+    agent_body_omitted: bool,
+    agent_body_bounded: bool,
+    // Separate from the legacy live capture so owner-facing events stay unchanged.
+    agent_capture: Option<Box<ToolResult>>,
+    /// Some producers append compact JSON on the final line. Do not try to
+    /// parse arbitrary file/command output as JSON.
+    structured_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +87,203 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
+    pub fn has_agent_redactions(&self) -> bool {
+        self.agent_redacted
+    }
+
+    pub fn agent_body_omitted(&self) -> bool {
+        self.agent_body_omitted
+    }
+
+    pub fn agent_body_bounded(&self) -> bool {
+        self.agent_body_bounded || self.agent_body_omitted
+    }
+
+    pub fn note_agent_redactions(&mut self, changed: bool) {
+        self.agent_redacted |= changed;
+    }
+
+    pub fn mark_structured_tail(&mut self) {
+        self.structured_line = Some(self.content.bytes().filter(|byte| *byte == b'\n').count());
+    }
+
+    pub(crate) fn with_structured_content(mut self, structured: bool) -> Self {
+        if structured {
+            self.mark_structured_tail();
+        }
+        self
+    }
+
+    pub(crate) fn clear_structured_tail(&mut self) {
+        self.structured_line = None;
+    }
+
+    pub(crate) fn set_agent_capture(&mut self, capture: Option<ToolResult>) {
+        self.agent_capture = capture.map(Box::new);
+    }
+
+    pub(crate) fn note_agent_omission(&mut self, omitted: bool) {
+        self.agent_body_omitted |= omitted;
+    }
+
+    pub(crate) fn use_agent_capture(&mut self) -> bool {
+        let Some(capture) = self.agent_capture.take() else {
+            return false;
+        };
+        self.content = capture.content;
+        if let Some(object) = self
+            .detail
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            object.remove("output_artifact");
+            if let Some(artifact) = capture
+                .detail
+                .and_then(|mut value| value.as_object_mut()?.remove("output_artifact"))
+            {
+                object.insert("output_artifact".into(), artifact);
+            }
+        } else {
+            self.detail = capture.detail;
+        }
+        let whole = capture.runtime_only.and_then(|only| only.whole_text);
+        if let Some(only) = &mut self.runtime_only {
+            only.whole_text = whole;
+        } else if let Some(whole) = whole {
+            self.set_whole_text(whole);
+        }
+        self.agent_redacted |= capture.agent_redacted;
+        self.agent_body_omitted |= capture.agent_body_omitted;
+        self.clear_structured_tail();
+        true
+    }
+
+    pub(crate) fn redacted_structured_text(
+        &self,
+        redactor: &SecretRedactor,
+        escape_structured_markers: bool,
+    ) -> Option<(String, usize, bool)> {
+        let line = self.structured_line?;
+        let Some(slice) = self.content.split('\n').nth(line) else {
+            return Some((String::new(), 0, true));
+        };
+        let (serialized, replacements, omitted) = match serde_json::from_str(slice) {
+            Ok(mut value) => {
+                let (mut replacements, mut omitted) = redact_agent_json(redactor, &mut value);
+                let escaped = escape_structured_markers
+                    && crate::sanitize::escape_structured_body_markers(&mut value);
+                if escaped {
+                    let (more, not_serializable) = redact_agent_json(redactor, &mut value);
+                    replacements += more;
+                    omitted |= not_serializable;
+                }
+                if replacements == 0 && !omitted && !escaped {
+                    return None;
+                }
+                (value.to_string(), replacements, omitted)
+            }
+            Err(_) => ("null".into(), 0, true),
+        };
+        let start = slice.as_ptr() as usize - self.content.as_ptr() as usize;
+        let mut content = self.content.clone();
+        content.replace_range(start..start + slice.len(), &serialized);
+        Some((content, replacements, omitted))
+    }
+
+    /// Prepare a new result for the agent after publishing its live event.
+    /// The history ingress repeats this without adding further replacements.
+    pub fn redact_for_agent(&mut self) {
+        self.redact_with(&SecretRedactor::from_env(), false);
+    }
+
+    fn redact_with(&mut self, redactor: &SecretRedactor, escape_structured_markers: bool) {
+        if let Some((content, replacements, omitted)) =
+            self.redacted_structured_text(redactor, escape_structured_markers)
+        {
+            self.content = content;
+            self.agent_redacted |= replacements > 0 || omitted;
+            self.agent_body_omitted |= omitted;
+        }
+        let safe = redact_agent_text(redactor, &self.content);
+        // Plain text before this line may have lost newlines (e.g. a PEM block).
+        if safe.replacements > 0 {
+            self.structured_line = None;
+        }
+        self.content = safe.text;
+        self.agent_redacted |= safe.replacements > 0;
+        self.agent_body_omitted |= safe.omitted;
+        if let Some(detail) = &mut self.detail {
+            let (replacements, omitted) = redact_agent_json(redactor, detail);
+            self.agent_redacted |= replacements > 0 || omitted;
+        }
+        if let Some(only) = &mut self.runtime_only {
+            if let Some(whole) = &mut only.whole_text {
+                let safe = redact_agent_text(redactor, whole);
+                *whole = safe.text;
+                self.agent_redacted |= safe.replacements > 0;
+            }
+            if let Some(told) = &mut only.cut_off_told {
+                let safe = redact_agent_text(redactor, &told.summary_line);
+                if self.agent_body_omitted || safe.omitted {
+                    only.cut_off_told = None;
+                } else {
+                    told.summary_line = safe.text;
+                }
+            }
+        }
+    }
+
+    /// Fresh result only: bound the remapped body before a reader can account
+    /// for it or add it to history.
+    pub fn prepare_for_agent(self) -> Self {
+        self.prepare(false)
+    }
+
+    /// Executor display also escapes markers inside decoded structured bodies.
+    /// Runtime-owned tool results only use the redaction path above.
+    pub(crate) fn prepare_for_executor(self) -> Self {
+        self.prepare(true)
+    }
+
+    fn prepare(mut self, escape_structured_markers: bool) -> Self {
+        let original_len = self.content.len();
+        self.use_agent_capture();
+        let redactor = SecretRedactor::from_env();
+        self.redact_with(&redactor, escape_structured_markers);
+        if self.content.len() <= original_len && !self.has_agent_redactions() {
+            return self;
+        }
+        let oversized_body = crate::output::exceeds_result_limit(&self.content);
+        let oversized_detail = self
+            .detail
+            .as_ref()
+            .is_some_and(|value| value.to_string().len() > crate::output::PREVIEW_BYTES);
+        if oversized_body || oversized_detail {
+            self.agent_body_bounded |= oversized_body;
+            let original_detail = (!oversized_detail).then(|| self.detail.clone()).flatten();
+            self = crate::output::limit_result_with_structured_escaping(
+                self,
+                escape_structured_markers,
+            );
+            self.use_agent_capture();
+            if oversized_body
+                && let Some(serde_json::Value::Object(original)) = original_detail
+                && let Some(serde_json::Value::Object(bounded)) = self.detail.as_mut()
+            {
+                // Keep original positions and cursors alongside the artifact;
+                // they describe the source, not offsets into the new preview.
+                let mut merged = original;
+                merged.extend(bounded.clone());
+                let merged = serde_json::Value::Object(merged);
+                if merged.to_string().len() <= crate::output::PREVIEW_BYTES {
+                    self.detail = Some(merged);
+                }
+            }
+            self.redact_with(&redactor, escape_structured_markers);
+        }
+        self
+    }
+
     /// The whole text a `run_js` program gets of this result, if it is kept.
     pub fn whole_text(&self) -> Option<&str> {
         self.runtime_only.as_deref()?.whole_text.as_deref()
@@ -114,20 +328,19 @@ impl ToolResult {
             idle_wait_ms: 0,
             runtime_only: None,
             images: Vec::new(),
+            agent_redacted: false,
+            agent_body_omitted: false,
+            agent_body_bounded: false,
+            agent_capture: None,
+            structured_line: None,
         }
     }
 
     /// 異常終了の結果を生成する。
     pub fn error(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
             is_error: true,
-            detail: None,
-            origin: ContentOrigin::WebUntrusted,
-            progress: None,
-            idle_wait_ms: 0,
-            runtime_only: None,
-            images: Vec::new(),
+            ..Self::success(content)
         }
     }
 
@@ -147,43 +360,60 @@ impl ToolResult {
 mod tests {
     use super::*;
 
-    // Given: 本文となる文字列と String / When: success と error で生成 / Then: content と is_error が対応し detail は None・origin は fail-closed の WebUntrusted
+    #[test]
+    fn text_preserves_format_while_structured_payload_redacts_decoded_keys_and_values() {
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let redactor = SecretRedactor::with_known_values([]);
+        let mut file = ToolResult::success(format!("{{\n  \"z\": \"{fixture}\", \"a\": 3\n}}\n"));
+        file.redact_with(&redactor, false);
+        assert!(!file.content.contains(&fixture));
+        assert_eq!(
+            file.content,
+            "{\n  \"z\": \"[REDACTED:github-token]\", \"a\": 3\n}\n"
+        );
+        let snapshot = file.clone();
+        file.redact_with(&redactor, false);
+        assert_eq!(file, snapshot);
+
+        let payload = serde_json::json!({fixture.clone(): ["safe", format!("\n{fixture}")]});
+        let mut structured = ToolResult::success(payload.to_string())
+            .with_detail(payload)
+            .with_structured_content(true);
+        structured.redact_with(&redactor, false);
+        let body: serde_json::Value = serde_json::from_str(&structured.content).unwrap();
+        assert!(
+            !body.to_string().contains(&fixture)
+                && body["[REDACTED:github-token]"][1] == "\n[REDACTED:github-token]"
+        );
+        assert!(
+            structured
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail == &body)
+        );
+
+        let unchanged = ToolResult::success("  [ \"no change\" ] ").with_structured_content(true);
+        let mut result = unchanged.clone();
+        result.redact_with(&redactor, false);
+        assert_eq!(result, unchanged);
+    }
+
     #[test]
     fn result_success_and_error_constructors() {
-        let ok = ToolResult::success("file content");
-        assert_eq!(
-            ok,
-            ToolResult {
-                content: "file content".to_string(),
-                is_error: false,
-                detail: None,
-                origin: ContentOrigin::WebUntrusted,
-                progress: None,
-                idle_wait_ms: 0,
-                runtime_only: None,
-                images: Vec::new(),
-            }
-        );
-
-        let owned = String::from("owned content");
-        let ok_owned = ToolResult::success(owned);
-        assert_eq!(ok_owned.content, "owned content");
-        assert!(!ok_owned.is_error);
-
-        let failure = ToolResult::error("command failed");
-        assert_eq!(
-            failure,
-            ToolResult {
-                content: "command failed".to_string(),
-                is_error: true,
-                detail: None,
-                origin: ContentOrigin::WebUntrusted,
-                progress: None,
-                idle_wait_ms: 0,
-                runtime_only: None,
-                images: Vec::new(),
-            }
-        );
+        for (result, expected_body, is_error) in [
+            (ToolResult::success("file content"), "file content", false),
+            (ToolResult::error("command failed"), "command failed", true),
+        ] {
+            assert_eq!(result.content, expected_body);
+            assert_eq!(result.is_error, is_error);
+            assert_eq!(result.origin, ContentOrigin::WebUntrusted);
+            assert!(result.detail.is_none());
+            assert!(result.runtime_only.is_none());
+            assert!(result.progress.is_none());
+            assert_eq!(result.idle_wait_ms, 0);
+            assert!(result.images.is_empty());
+            assert!(!result.has_agent_redactions());
+        }
     }
 
     // Given: 正常終了の結果 / When: with_detail でメタデータを添える / Then: detail に値が入り他のフィールドは不変

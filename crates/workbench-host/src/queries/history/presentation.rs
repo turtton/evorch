@@ -1,8 +1,9 @@
 //! The public view of an artifacts row. Its strings are read from storage as stored (a long
 //! or escape-led string is a body token), so this is where they become text: tokens are
 //! resolved once, in one short read of their own after the history snapshot is closed, then
-//! secrets are masked, control characters removed and the text cut to its public cap.
-use super::super::{error, masked};
+//! control characters are removed and the text cut to its public cap. It is shown to the
+//! owner's client as stored, with no masking (ADR 0045 §5).
+use super::super::error;
 use storage::history::rows::{
     PRESENTATION_CAPTION_BYTES, PRESENTATION_MEDIA_TYPE_BYTES, PRESENTATION_TITLE_BYTES,
 };
@@ -70,12 +71,12 @@ fn bounded(chars: impl Iterator<Item = char>, cap: usize) -> String {
 }
 
 fn single_line(value: &str, cap: usize) -> String {
-    bounded(masked(value).chars().filter(|ch| !ch.is_control()), cap)
+    bounded(value.chars().filter(|ch| !ch.is_control()), cap)
 }
 
 fn multi_line(value: &str, cap: usize) -> String {
     bounded(
-        masked(value)
+        value
             .chars()
             .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r')),
         cap,

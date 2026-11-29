@@ -1,0 +1,368 @@
+//! Archived idle root through two authenticated restart requests and real execs.
+use super::{product_exec, public_restart_product as common};
+use mock_openai::{
+    ScriptedResponse,
+    cache_contract::{CacheProtocol, assert_append_only},
+};
+use product_exec::{
+    artifact::ProductArtifact,
+    env::IsolatedEnv,
+    launch::{KEY_ENV, ProductLaunch},
+    wire::MockProvider,
+};
+use workbench_client::{
+    WorkbenchClient,
+    restart::{
+        confirmation::confirm,
+        intent::{TargetSelector, plan_restart, request_restart},
+        session::RestartAdmin,
+    },
+};
+use workbench_protocol::commands::{ContinueChat, ThreadTarget};
+use workbench_protocol::{
+    commands::{Command, CommandResult},
+    events::{Subscribe, SubscriptionScope},
+    handshake::LocalSurface,
+    ids::{ProjectId, ThreadId},
+    namespaces::{
+        ConversationCommand, ExecutionCommand, WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
+        lifecycle::AdminId,
+        workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceResult},
+    },
+    queries::{PageRequest, Query, QueryReply},
+};
+
+async fn archive(client: &WorkbenchClient, archived: bool) {
+    let QueryReply::Workspace(WorkspaceReply::Families(families)) = client
+        .query(Query::Workspace(WorkspaceQuery::ListFamilies(
+            PageRequest::default(),
+        )))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a workspace family listing")
+    };
+    let thread = ThreadId::new("restart-thread").unwrap();
+    let family = families
+        .items
+        .into_iter()
+        .find(|f| f.key == thread)
+        .expect("original family");
+    let reply = client
+        .command(Command::Workspace(WorkspaceCommand::SetFamilyArchived(
+            SetFamilyArchived {
+                thread,
+                archived,
+                expected_family: FamilyIdentity {
+                    key: family.key,
+                    membership_epoch: family.membership_epoch,
+                },
+                expected_revision: family.archive_revision,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            reply.result.as_deref(),
+            Some(CommandResult::Workspace(WorkspaceResult::Applied(_)))
+        ),
+        "{reply:?}"
+    );
+}
+
+async fn events(client: &WorkbenchClient) -> workbench_client::Subscription {
+    client
+        .subscribe(Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .await
+        .unwrap()
+}
+
+async fn restart(socket: &std::path::Path, operation: &str) -> WorkbenchClient {
+    let cli = common::connect(socket, operation, LocalSurface::Cli).await;
+    let admin = RestartAdmin::new(&cli);
+    let binding = plan_restart(
+        &admin.targets().await.unwrap(),
+        &TargetSelector::Current,
+        AdminId::new(operation).unwrap(),
+    )
+    .unwrap();
+    let req = request_restart(binding, confirm(false, true, false).unwrap());
+    admin
+        .send(req)
+        .await
+        .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+    cli
+}
+
+fn read_db(env: &IsolatedEnv) -> storage::Database {
+    storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap()
+}
+
+fn verify_retained(env: &IsolatedEnv, count: usize, stderr: &str) {
+    use storage::recovery::restart::{RestartDisposition, RestartPhase};
+    let db = read_db(env);
+    let tx = db.restart_transactions().unwrap();
+    assert_eq!(tx.len(), count, "{tx:?}");
+    for t in tx {
+        assert_eq!(t.phase, RestartPhase::Completed, "{t:?}\n{stderr}");
+        assert_eq!(t.components.len(), 1, "{t:?}");
+        let c = &t.components[0];
+        assert_eq!(c.disposition, RestartDisposition::ArchivedWaiting, "{c:?}");
+        assert!(c.claim_id.is_none(), "{c:?}");
+    }
+    assert!(!db.has_pending_adopted_restart().unwrap());
+}
+
+pub fn drive(artifact: &ProductArtifact) {
+    let env = IsolatedEnv::new();
+    let provider = MockProvider::scripted(
+        ["before-archive", "after-unarchive", "following-turn"]
+            .map(|id| ScriptedResponse::text_stream(id, "mock-model", [id]))
+            .into(),
+    );
+    env.write_product_config(&provider.base_url(), KEY_ENV);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
+    let ready = product.wait_ready_event().unwrap();
+    let pid = product.pid();
+    let (run, first_epoch, retained_clients) = rt.block_on(async {
+        let client = common::connect(&ready.socket, "archive-desktop", LocalSurface::Desktop).await;
+        let mut events = events(&client).await;
+        let run = client
+            .command(common::chat(
+                "original",
+                "Remember this archived conversation.",
+            ))
+            .await
+            .unwrap()
+            .run_id
+            .unwrap();
+        common::until_waiting(&client, &mut events, run.as_str()).await;
+        archive(&client, true).await;
+        let cli = restart(&ready.socket, "archive-first-restart").await;
+        (
+            run,
+            cli.server_hello().instance_epoch,
+            (client, cli, events),
+        )
+    });
+    let first = product
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+    drop(retained_clients);
+    verify_retained(&env, 1, &product.process.stderr());
+    let retained_clients = rt.block_on(async {
+        let client = common::connect(&first.socket, "first-successor", LocalSurface::Desktop).await;
+        assert!(client.server_hello().instance_epoch > first_epoch);
+        assert_eq!(provider.chat_requests().len(), 1);
+        for command in [
+            common::chat("refused-archived-send", "Do not start archived work."),
+            Command::Conversation(ConversationCommand::ContinueChat(ContinueChat {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("restart-thread").unwrap(),
+                composer_role: Default::default(),
+                model_preference: None,
+            })),
+        ] {
+            let refused = client.command(command).await.unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("retained conversation is archived"),
+                "{refused:?}"
+            );
+        }
+        // No intervening Send, Continue, release or unarchive may make this pass.
+        let cli = restart(&first.socket, "archive-second-restart").await;
+        (client, cli)
+    });
+    let second = product
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+    let second_epoch = retained_clients.0.server_hello().instance_epoch;
+    drop(retained_clients);
+    verify_retained(&env, 2, &product.process.stderr());
+    assert_eq!(
+        pid,
+        product.pid(),
+        "both successors exec in the original process"
+    );
+    let third_clients = rt.block_on(async {
+        let client =
+            common::connect(&second.socket, "second-successor", LocalSurface::Desktop).await;
+        assert!(client.server_hello().instance_epoch > second_epoch);
+        assert_eq!(provider.chat_requests().len(), 1);
+        archive(&client, false).await;
+        // Binding-only unarchive must make the passive root a valid recipe
+        // before the command replies, without an explicit Send or Continue.
+        let cli = restart(&second.socket, "unarchived-idle-restart").await;
+        assert_eq!(provider.chat_requests().len(), 1);
+        (client, cli)
+    });
+    let third = product
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+    let third_epoch = third_clients.0.server_hello().instance_epoch;
+    drop(third_clients);
+    rt.block_on(async {
+        let client = common::connect(&third.socket, "third-successor", LocalSurface::Desktop).await;
+        let mut events = events(&client).await;
+        assert!(client.server_hello().instance_epoch > third_epoch);
+        assert_eq!(provider.chat_requests().len(), 1);
+        for (id, input) in [
+            ("after", "Continue this same conversation."),
+            ("again", "Confirm the same history."),
+        ] {
+            let reply = client.command(common::chat(id, input)).await.unwrap();
+            assert_eq!(reply.run_id.as_ref(), Some(&run), "{reply:?}");
+            common::until_waiting(&client, &mut events, run.as_str()).await;
+        }
+    });
+    let (report, footprint) = product.stop_on_exit_event();
+    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+    let requests = provider.chat_requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
+    }
+    let db = read_db(&env);
+    let usage = db.usage_requests_for_runs(&[run.to_string()]).unwrap();
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    assert_eq!(usage[0].record.cache_read_tokens, 0);
+    assert!(
+        usage[1].record.cache_read_tokens > 0 && usage[2].record.cache_read_tokens > 0,
+        "{usage:?}"
+    );
+    assert!(!db.has_pending_adopted_restart().unwrap());
+    drop(db);
+    drop(env);
+    assert!(footprint.remains().is_empty());
+}
+
+pub enum RetainedStop {
+    Explicit,
+    Shutdown,
+    FailedRetirement,
+}
+
+pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
+    let env = IsolatedEnv::new();
+    let provider = MockProvider::scripted(vec![ScriptedResponse::text_stream(
+        "before-stop",
+        "mock-model",
+        ["before-stop"],
+    )]);
+    env.write_product_config(&provider.base_url(), KEY_ENV);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
+    let ready = product.wait_ready_event().unwrap();
+    let (run, clients) = rt.block_on(async {
+        let client =
+            common::connect(&ready.socket, "archive-before-stop", LocalSurface::Desktop).await;
+        let mut stream = events(&client).await;
+        let run = client
+            .command(common::chat("before-stop", "Become idle."))
+            .await
+            .unwrap()
+            .run_id
+            .unwrap();
+        common::until_waiting(&client, &mut stream, run.as_str()).await;
+        archive(&client, true).await;
+        let cli = restart(&ready.socket, "archive-restart-before-stop").await;
+        (run, (client, stream, cli))
+    });
+    let after = product
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+    drop(clients);
+    verify_retained(&env, 1, &product.process.stderr());
+    if matches!(kind, RetainedStop::Explicit) {
+        rt.block_on(async {
+            let client = common::connect(
+                &after.socket,
+                "archive-explicit-stop",
+                LocalSurface::Desktop,
+            )
+            .await;
+            client
+                .command(Command::Execution(ExecutionCommand::StopChat(
+                    ThreadTarget {
+                        thread: ThreadId::new("restart-thread").unwrap(),
+                    },
+                )))
+                .await
+                .unwrap();
+            assert_retired(&env, run.as_str());
+            archive(&client, false).await;
+            assert_retired(&env, run.as_str());
+        });
+    }
+    let before_failure = if matches!(kind, RetainedStop::FailedRetirement) {
+        let before = read_db(&env).resume_intent(run.as_str()).unwrap().unwrap();
+        rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_retirement BEFORE UPDATE ON resume_intents
+                 WHEN json_extract(NEW.payload, '$.active') = 0
+                 BEGIN SELECT RAISE(ABORT, 'fixture refused durable retirement'); END;",
+            )
+            .unwrap();
+        Some(before)
+    } else {
+        None
+    };
+    let (report, _) = product.stop_on_exit_event();
+    if let Some(before) = before_failure {
+        assert!(
+            !report.success(),
+            "failed retirement is not a successful stop"
+        );
+        assert!(
+            report.stderr.contains("fixture refused durable retirement"),
+            "{}",
+            report.stderr
+        );
+        assert_eq!(
+            read_db(&env).resume_intent(run.as_str()).unwrap(),
+            Some(before)
+        );
+        rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_retirement")
+            .unwrap();
+        let mut cold = ProductLaunch::new(artifact, &env).start().unwrap();
+        cold.wait_ready_event().unwrap();
+        let (report, _) = cold.stop_on_exit_event();
+        assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+        assert_eq!(
+            provider.chat_requests().len(),
+            1,
+            "cold boot must not wake the retained intent"
+        );
+        return;
+    }
+    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+    assert_retired(&env, run.as_str());
+    assert_eq!(provider.chat_requests().len(), 1, "no wake after Stop");
+}
+
+fn assert_retired(env: &IsolatedEnv, run: &str) {
+    let row = read_db(env).resume_intent(run).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&row.payload).unwrap();
+    assert!(!intent.active);
+    assert_eq!(
+        intent.stop_reason,
+        Some(runtime::quiesce::StopReason::OperatorStopped)
+    );
+}

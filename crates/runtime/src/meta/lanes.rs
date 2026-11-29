@@ -262,7 +262,7 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
                 "notification mode cannot use lane cursor/filter; after must be <=256 bytes",
             ));
         }
-        return match store.handle.lane_inbox(thread.clone(), after) {
+        return match store.handle.lane_lead_inbox(thread.clone(), after) {
             Ok(notices) => {
                 let next = notices.last().map(|n| n.notification_id.clone());
                 observed_result(
@@ -284,7 +284,7 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         limit: args.limit,
     }) {
         Ok(page) => {
-            let dispatch = observed_result(
+            let mut dispatch = observed_result(
                 &mut state.budget.lane_observations,
                 &page,
                 page.items.iter().map(|item| lane_key(&thread, item)),
@@ -294,7 +294,7 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
             }
             // Serialization is not provider observation. Compaction/Stop/restore
             // before the successful request must not collect these reports.
-            let lanes = page
+            dispatch.observations.lane_reports = page
                 .items
                 .iter()
                 .filter(|item| {
@@ -306,9 +306,6 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
                 })
                 .map(|item| item.lane_id.clone())
                 .collect();
-            state
-                .budget
-                .queue_lane_presentation(&dispatch.result.content, lanes);
             dispatch
         }
         Err(e) => failure(e.into()),

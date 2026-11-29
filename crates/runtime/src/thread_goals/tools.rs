@@ -61,6 +61,7 @@ pub(crate) fn dispatch(
     match result {
         Ok(value) if name == "submit_goal_review" => DispatchResult {
             observations: Default::default(),
+            live_content: None,
             result: ::tools::ToolResult::success(value.to_string()),
             terminal: Terminal::Finish("Independent goal review submitted.".into()),
         },

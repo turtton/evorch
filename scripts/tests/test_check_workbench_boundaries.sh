@@ -521,6 +521,28 @@ run_case ratchet_stale_entry_fails_in_strict_mode fail "stale allowlist entry: g
 SPEC
 CASE_STALE=
 
+# With no gui row left in the allowlist (ADR 0045 19b-G B2c), every workspace dependency of
+# gui is a violation, whatever its kind, while the evorch rows (the CLI, removed later) stay.
+GOOD_WITHOUT_GUI_HOST=${GOOD//'{"from":"gui","to":"workbench-host"},'/}
+CASE_ALLOWLIST="evorch runtime normal 19b
+evorch config normal 19b"
+run_case ratchet_empty_gui_allowlist_passes_a_gui_that_reaches_no_internal_crate ok "boundary check passed" <<SPEC
+{$WS, $EXT, "deps": [$GOOD_WITHOUT_GUI_HOST, {"from":"evorch","to":"runtime"},{"from":"evorch","to":"config"}]}
+SPEC
+
+run_case ratchet_empty_gui_allowlist_refuses_gui_config fail "gui declares workspace dependency config [normal; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$GOOD_WITHOUT_GUI_HOST, {"from":"gui","to":"config"}]}
+SPEC
+
+run_case ratchet_empty_gui_allowlist_refuses_gui_storage fail "gui declares workspace dependency storage [normal; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$GOOD_WITHOUT_GUI_HOST, {"from":"gui","to":"storage"}]}
+SPEC
+
+run_case ratchet_empty_gui_allowlist_refuses_a_gui_dev_dependency fail "gui declares workspace dependency config [dev; declared] that is not in" <<SPEC
+{$WS, $EXT, "deps": [$GOOD_WITHOUT_GUI_HOST, {"from":"gui","to":"config","kind":"dev"}]}
+SPEC
+
+
 CASE_ALLOWLIST="gui workbench-host normal 19b
 gui workbench-host normal 19b"
 run_case ratchet_duplicate_allowlist_entry fail "duplicate entry gui workbench-host normal" <<SPEC

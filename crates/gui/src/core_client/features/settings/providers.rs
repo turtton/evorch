@@ -56,9 +56,11 @@ pub(super) fn form_edited(snapshot: &SettingsSnapshot, form: &ProviderForm) -> b
             .and_then(ProviderForm::from_view),
         None => Some(ProviderForm::new(
             form.kind,
-            new_provider_defaults(form.kind.new_provider(), |name| {
-                snapshot.providers.iter().any(|p| p.name == name)
-            }),
+            new_provider_defaults(
+                form.kind.new_provider(),
+                &snapshot.provider_templates,
+                |name| snapshot.providers.iter().any(|p| p.name == name),
+            ),
         )),
     };
     source.is_none_or(|source| form.edited_from(&source))
@@ -674,9 +676,11 @@ impl SettingsFeature {
                 if self.provider_saving.is_none() {
                     self.leave_provider();
                     self.form_serial += 1;
-                    let defaults = new_provider_defaults(kind.new_provider(), |name| {
-                        snapshot.providers.iter().any(|p| p.name == name)
-                    });
+                    let defaults = new_provider_defaults(
+                        kind.new_provider(),
+                        &snapshot.provider_templates,
+                        |name| snapshot.providers.iter().any(|p| p.name == name),
+                    );
                     self.form = Some(ProviderForm {
                         based_on: Some(snapshot.revision.clone()),
                         serial: self.form_serial,

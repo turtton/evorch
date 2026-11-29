@@ -88,7 +88,7 @@ impl AgentRuntime {
             );
         }
         let publish = || {
-            self.publish_terminal_relay(run_id, event);
+            self.publish_terminal_relay(run_id, event, None);
             self.resume_deferred_chat(run_id);
         };
         if let Some(guard) = &dispatch {
@@ -100,7 +100,12 @@ impl AgentRuntime {
         dispatch
     }
 
-    fn publish_terminal_relay(&self, run_id: RunId, event: LifecycleEvent) {
+    pub(super) fn publish_terminal_relay(
+        &self,
+        run_id: RunId,
+        event: LifecycleEvent,
+        retired: Option<&Arc<ExecutionControl>>,
+    ) {
         let LifecycleEvent::AgentRunStateChanged { to, ref reason, .. } = event else {
             return;
         };
@@ -120,6 +125,14 @@ impl AgentRuntime {
             self.shared.bus.emit(Event::new(event));
             return;
         };
+        if let Some(execution) = retired {
+            // The restore gate pins the ACKed execution; clear the receipt
+            // under the same runs lock as terminal phase publication.
+            if !Arc::ptr_eq(execution, &child.execution) {
+                return;
+            }
+            child.archived_waiting = None;
+        }
         let content = match to {
             AgentRunPhase::Done => child
                 .result_rx

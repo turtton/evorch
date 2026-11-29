@@ -90,6 +90,7 @@ use crate::mailbox::{PushError, RunMailbox};
 use crate::prompt::{
     CatalogBuildInput, PromptCompositionError, SystemPromptCatalog, build_catalog,
 };
+use crate::quiesce::dispatch::DispatchGuard;
 use crate::rules::RulesSource;
 use crate::run::{RunConfig, WorkspaceInspection};
 
@@ -392,6 +393,12 @@ struct PreparedRunCandidate {
     review_run: crate::escalation_review::ReviewRunContext,
 }
 
+#[derive(Default)]
+struct RunReturn {
+    learning: Option<Arc<crate::learning_suspend::LearningExecution>>,
+    dispatch: Option<DispatchGuard>,
+}
+
 pub(crate) struct RunEntry {
     pub(crate) role: Role,
     name: String,
@@ -417,6 +424,7 @@ pub(crate) struct RunEntry {
     /// 実行中の圧縮を loop 側と共有するフラグ (compact() の in-flight 拒否判定用)。
     compaction_busy: Arc<AtomicBool>,
     pub(crate) mailbox: Arc<RunMailbox>,
+    archived_waiting: Option<storage::recovery::restart::ArchivedWaitingReceipt>,
     _join: Option<JoinHandle<()>>,
 }
 
@@ -1687,7 +1695,12 @@ impl AgentRuntime {
     ) -> Result<RunAdmission, RuntimeError> {
         let _retention = self.deny_deleted_spawn(run_id, parent, &config)?;
         let _dispatch = self.dispatch_registration_guard().inspect_err(|error| {
-            self.fail_admission(run_id, parent, &config, error.clone());
+            // A retained wake may have won the writer CAS just before shutdown
+            // closed registration. The old passive endpoint is still the Stop
+            // target; creating an admission for the new one would shadow it.
+            if !(preadmitted.is_some() && self.is_retained_waiting(run_id)) {
+                self.fail_admission(run_id, parent, &config, error.clone());
+            }
         })?;
         // Every spawn path ends here: an infallible entry point (`delegate_background`)
         // still cannot start a child Orchestrator. Its admission fails instead.
@@ -2233,6 +2246,7 @@ impl AgentRuntime {
             result_rx,
             compaction_busy: Arc::clone(&compaction_busy),
             mailbox: Arc::clone(&mailbox),
+            archived_waiting: None,
             _join: None,
         };
         Some(PreparedRunCandidate {
@@ -2393,14 +2407,16 @@ impl AgentRuntime {
         }
         let finish = weak.clone();
         let join = tokio::spawn(async move {
-            let learning_tail=async move {
+            let RunReturn { learning, dispatch: _dispatch } = async move {
             let learning = if let Some(mut gate) = start_gate {
                 while !*gate.borrow_and_update() {
                     if gate.changed().await.is_err() {
-                        return None;
+                        return RunReturn::default();
                     }
                 }
-                let shared = weak.upgrade()?;
+                let Some(shared) = weak.upgrade() else {
+                    return RunReturn::default();
+                };
                 let runtime = AgentRuntime { shared };
                 let model = task
                     .recovery_model
@@ -2455,7 +2471,7 @@ impl AgentRuntime {
                             &task.publication.incarnation(),
                             crate::quiesce::StopReason::Terminal,
                         );
-                        let _dispatch = runtime.publish_terminal(
+                        let dispatch = runtime.publish_terminal(
                             task.run_id,
                             LifecycleEvent::AgentRunStateChanged {
                                 run_id: task.run_id.to_string(),
@@ -2464,8 +2480,9 @@ impl AgentRuntime {
                                 reason: Some(reason), waiting: None,
                             },
                         );
+                        return RunReturn { learning: None, dispatch };
                     }
-                    return None;
+                    return RunReturn::default();
                 }
                 None => None,
             };
@@ -2484,11 +2501,16 @@ impl AgentRuntime {
             });
             Self::run_guarded_learning_tail(weak, task, channels, learning).await
             }.await;
-            // The dispatch scope AND whole run body, including slot and monitor,
-            // returned normally before either completion receipt is issued.
+            // The run body (including slot and monitor) has returned, but the
+            // terminal dispatch guard must outlive the receipts and their
+            // runtime reference. Shared can hold the exclusive DB writer lease.
             if let Some(shared) = finish.upgrade() {
                 let runtime = AgentRuntime { shared };
-                if let Some(entry) = learning_tail {
+                #[cfg(test)]
+                if let Ok(execution) = runtime.execution_snapshot(run_id) {
+                    runtime.execution_hook(HookPoint::RunReturning, &execution);
+                }
+                if let Some(entry) = learning {
                     runtime.learning_returned(&entry).await;
                 }
                 runtime.shared.learning_executions.internal_returned(run_id);
@@ -2507,8 +2529,11 @@ impl AgentRuntime {
         channels: LoopChannels,
         learning: Option<crate::memory_lifecycle::PendingLearning>,
     ) {
-        if let Some(entry) =
-            Self::run_guarded_learning_tail(weak.clone(), task, channels, learning).await
+        let RunReturn {
+            learning,
+            dispatch: _dispatch,
+        } = Self::run_guarded_learning_tail(weak.clone(), task, channels, learning).await;
+        if let Some(entry) = learning
             && let Some(shared) = weak.upgrade()
         {
             AgentRuntime { shared }.learning_returned(&entry).await;
@@ -2520,27 +2545,40 @@ impl AgentRuntime {
         task: RunTask,
         channels: LoopChannels,
         learning: Option<crate::memory_lifecycle::PendingLearning>,
-    ) -> Option<Arc<crate::learning_suspend::LearningExecution>> {
+    ) -> RunReturn {
         let run_id = task.run_id;
         let plan_authority = task.mailbox.clone();
         match crate::panic_capture::catch_panic(run_agent(weak.clone(), task, channels)).await {
             Ok(dispatch) => {
-                if let Some(learning) = learning {
-                    if let Some(dispatch) = dispatch {
-                        return dispatch.scope(learning.complete(weak, run_id)).await;
+                let learning = match (learning, &dispatch) {
+                    (Some(learning), Some(dispatch)) => {
+                        dispatch
+                            .clone()
+                            .scope(learning.complete(weak, run_id))
+                            .await
                     }
-                    tracing::warn!(%run_id,"learning skipped without terminal dispatch lineage");
-                }
+                    (Some(_), None) => {
+                        tracing::warn!(%run_id,"learning skipped without terminal dispatch lineage");
+                        None
+                    }
+                    (None, _) => None,
+                };
+                RunReturn { learning, dispatch }
             }
             Err(panic) => {
-                if let Some(shared) = weak.upgrade() {
-                    let _dispatch = AgentRuntime { shared }
+                let dispatch = if let Some(shared) = weak.upgrade() {
+                    AgentRuntime { shared }
                         .run_panicked(run_id, panic, plan_authority)
-                        .await;
+                        .await
+                } else {
+                    None
+                };
+                RunReturn {
+                    learning: None,
+                    dispatch,
                 }
             }
         }
-        None
     }
 
     pub(crate) fn spawn_lane_root(
@@ -3312,6 +3350,12 @@ impl AgentRuntime {
         }
     }
 
+    /// The teardown owner has selected shutdown. Wait for any earlier resume
+    /// without holding the operator's host/coordinator locks.
+    pub fn stop_for_shutdown(&self, run_id: RunId, scope: StopScope) -> Result<(), RuntimeError> {
+        crate::quiesce::StopDelivery::new(self, run_id, scope).deliver_for_shutdown()
+    }
+
     /// Stop an eligible retention member only at an idle chat boundary. The owner
     /// first passes common read-only deletion checks for the whole closure. This
     /// uses the existing lifecycle boundary/token/durable intent path, outside host locks.
@@ -3380,33 +3424,28 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn stop_with_dispatch(
-        &self,
-        run_id: RunId,
-        scope: StopScope,
-        expected: Option<&str>,
-        between_turns_only: bool,
-    ) -> Result<(), RuntimeError> {
-        // Collect before taking admissions: spawning locks intents before admissions.
+    pub(crate) fn stop_targets(&self, run: RunId, scope: StopScope) -> Vec<RunId> {
         let mut targets = match scope {
-            StopScope::SelfOnly => vec![run_id],
-            StopScope::Subtree => self.run_subtree_ids(run_id).into_iter().collect(),
+            StopScope::SelfOnly => vec![run],
+            StopScope::Subtree => self.run_subtree_ids(run).into_iter().collect(),
         };
         targets.sort_unstable();
-        let gates = targets
-            .iter()
-            .map(|run| self.stop_restore_gate(*run))
-            .collect::<Vec<_>>();
+        targets
+    }
+
+    pub(crate) fn lock_stop_targets<'a>(
+        &self,
+        targets: &[RunId],
+        gates: &'a [Arc<Mutex<()>>],
+        nonblocking: bool,
+    ) -> Result<Vec<std::sync::MutexGuard<'a, ()>>, RuntimeError> {
         // Renewals take only their own gate. Sort subtree stops so overlapping
         // stops agree on lock order, without waiting for unrelated chat storage.
-        let _restore_guards = targets
+        targets
             .iter()
-            .zip(&gates)
+            .zip(gates)
             .map(|(_target, gate)| {
-                if between_turns_only {
-                    // Retention already holds the input serializer. Continue
-                    // takes this gate before that serializer, so never wait
-                    // here: an in-flight Continue makes this candidate busy.
+                if nonblocking {
                     return match gate.try_lock() {
                         Ok(guard) => Ok(guard),
                         Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
@@ -3424,8 +3463,17 @@ impl AgentRuntime {
                         .unwrap_or_else(std::sync::PoisonError::into_inner))
                 }
             })
-            .collect::<Result<Vec<_>, RuntimeError>>()?;
-        // Under the restore gates a resume of this run cannot interleave.
+            .collect()
+    }
+
+    pub(crate) fn stop_with_dispatch(
+        &self,
+        run_id: RunId,
+        targets: &[RunId],
+        expected: Option<&str>,
+        between_turns_only: bool,
+    ) -> Result<(), RuntimeError> {
+        // The caller retains the restore gates, pinning the current incarnation.
         if let Some(expected) = expected
             && self.execution_snapshot(run_id)?.publication().incarnation() != expected
         {
@@ -3433,7 +3481,7 @@ impl AgentRuntime {
                 run_id: run_id.to_string(),
             });
         }
-        for target in &targets {
+        for target in targets {
             self.ensure_no_saved_compaction(*target)?;
         }
         let paused = {
@@ -3508,13 +3556,13 @@ impl AgentRuntime {
         {
             return Err(unknown_run(run_id));
         }
-        let durable = targets.clone();
+        let mut archived = Vec::new();
         let mut operator_stops = self
             .shared
             .operator_stops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for target in targets {
+        for &target in targets {
             if paused.contains_key(&target) {
                 operator_stops.insert(target);
                 continue;
@@ -3543,6 +3591,13 @@ impl AgentRuntime {
                     admission.finish_queued(target);
                 }
             } else if let Some(entry) = runs.get(&target) {
+                if entry.archived_waiting.is_some() {
+                    if *entry.phase_rx.borrow() == AgentRunPhase::Waiting {
+                        archived.push((target, Arc::clone(&entry.execution)));
+                        operator_stops.insert(target);
+                    }
+                    continue;
+                }
                 if !entry.completion_relayed {
                     entry
                         .execution
@@ -3570,7 +3625,16 @@ impl AgentRuntime {
         // restore gates still pin the selected incarnation against a concurrent
         // explicit resume until both Stop writes have acknowledged.
         let mut failure = None;
-        for target in durable {
+        for (run, execution) in archived {
+            if let Err(error) = self.retire_archived_waiting(
+                run,
+                &execution,
+                crate::quiesce::StopReason::OperatorStopped,
+            ) {
+                failure.get_or_insert(error);
+            }
+        }
+        for &target in targets {
             if let Err(error) = self
                 .persist_lane_start_cancellation(target, storage::lanes::LANE_START_OPERATOR_STOP)
             {
@@ -3637,20 +3701,37 @@ impl AgentRuntime {
     fn cancel_subtree_with_dispatch(&self, run_id: RunId) -> Result<(), RuntimeError> {
         let mut targets = self.run_subtree_ids(run_id).into_iter().collect::<Vec<_>>();
         targets.sort_unstable();
-        // Ordinary cancellation must still interrupt a Continue which holds its
-        // Stop gate. Only paused identities need this additional release fence.
-        let paused_targets = {
+        // Ordinary cancellation can interrupt a Continue. Only paused or
+        // retained identities need to pin the owner being retired.
+        let (paused_targets, archived_targets) = {
             let indexes = self
                 .shared
                 .spawn_intents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            targets
-                .into_iter()
-                .filter(|id| indexes.get(id).is_some_and(|i| i.paused_recovery.is_some()))
-                .collect::<HashSet<_>>()
+            let runs = lock_runs(&self.shared.runs);
+            (
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| indexes.get(id).is_some_and(|i| i.paused_recovery.is_some()))
+                    .collect::<HashSet<_>>(),
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        runs.get(id).is_some_and(|entry| {
+                            entry.archived_waiting.is_some()
+                                && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                        })
+                    })
+                    .collect::<HashSet<_>>(),
+            )
         };
-        let mut paused_ids = paused_targets.iter().copied().collect::<Vec<_>>();
+        let mut paused_ids = paused_targets
+            .union(&archived_targets)
+            .copied()
+            .collect::<Vec<_>>();
         paused_ids.sort_unstable();
         let gates = paused_ids
             .iter()
@@ -3681,10 +3762,15 @@ impl AgentRuntime {
         }
         let mut cancellations = Vec::new();
         let mut paused_stops = Vec::new();
+        let mut archived = Vec::new();
         let subtree = Self::collect_subtree_ids(run_id, &intents, &runs);
         if subtree.iter().any(|id| {
             intents.get(id).is_some_and(|i| i.paused_recovery.is_some())
                 && !paused_targets.contains(id)
+                || runs.get(id).is_some_and(|entry| {
+                    entry.archived_waiting.is_some()
+                        && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                }) && !archived_targets.contains(id)
         }) {
             return Err(RuntimeError::Model {
                 reason: "recovery registration raced subtree cancellation; retry cancellation"
@@ -3700,6 +3786,13 @@ impl AgentRuntime {
                     .and_then(|i| i.paused_recovery.as_ref())
                 {
                     paused_stops.push((target, paused.old_incarnation.clone()));
+                } else if runs
+                    .get(&target)
+                    .is_some_and(|entry| entry.archived_waiting.is_some())
+                {
+                    if archived_targets.contains(&target) {
+                        archived.push((target, Arc::clone(&execution)));
+                    }
                 } else if let Some(admission) = admissions.get_mut(&target)
                     && Arc::ptr_eq(&admission.execution, &execution)
                 {
@@ -3734,6 +3827,13 @@ impl AgentRuntime {
         drop(admissions);
         drop(intents);
         let mut paused_error = None;
+        for (run, execution) in archived {
+            if let Err(error) =
+                self.retire_archived_waiting(run, &execution, crate::quiesce::StopReason::Cancelled)
+            {
+                paused_error.get_or_insert(error);
+            }
+        }
         for (target, old) in paused_stops {
             if let Err(error) =
                 self.fence_paused_stop(target, &old, crate::quiesce::StopReason::Cancelled)

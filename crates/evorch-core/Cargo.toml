@@ -70,6 +70,10 @@ path = "tests/public_restart_deny.rs"
 name = "public_restart_product"
 path = "tests/public_restart_product.rs"
 
+[[test]]
+name = "public_retained_restart_cache"
+path = "src/admin_composition/public_retained_restart_cache.rs"
+
 [dependencies]
 sandbox = { path = "../sandbox" }
 workbench-authority = { path = "../workbench-authority" }
@@ -102,7 +106,7 @@ browser = { path = "../browser" }
 test-socket-dir = { path = "../test-socket-dir" }
 model = { path = "../model" }
 storage = { path = "../storage", features = ["test-support"] }
-runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support"] }
+runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support", "test-support"] }
 rusqlite = { workspace = true }
 wiremock = { workspace = true }
 mock-openai = { path = "../mock-openai" }

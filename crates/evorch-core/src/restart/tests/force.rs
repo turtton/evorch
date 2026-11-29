@@ -273,10 +273,11 @@ async fn fixed_force_deadline_after_capture_is_failed_closed_and_invalidates_the
 }
 
 #[test]
-fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
+fn a_pre_combination_snapshot_target_cannot_be_used_for_capture() {
     let current = crate::handoff_description::describe().unwrap();
-    assert_eq!(current.snapshot_format, 3);
-    for version in [1, 2] {
+    assert_eq!(current.snapshot_format, 4);
+    // Archive-only (2) and interruption-only (3) both lack part of the recovery state.
+    for version in [1, 2, 3] {
         let mut older = current.clone();
         older.snapshot_format = version;
         assert_eq!(

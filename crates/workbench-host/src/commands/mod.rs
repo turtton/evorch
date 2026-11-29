@@ -18,7 +18,7 @@ pub(crate) use invocation::InvocationRun;
 mod lanes;
 mod question;
 mod recovery;
-pub use recovery::RootRecoveryGuard;
+pub use recovery::{RootRecoveryActivity, RootRecoveryGuard};
 mod root;
 mod stop;
 mod types;
@@ -96,7 +96,7 @@ pub struct CommandService {
     team_writer: Option<storage::StorageHandle>,
     memory_config: Option<storage::StorageConfig>,
     sidebar_path: Option<PathBuf>,
-    recovering_roots: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    recovering_roots: recovery::PendingRoots,
     runtime: AgentRuntime,
     shell_cwd: Option<PathBuf>,
     handle: tokio::runtime::Handle,
@@ -466,6 +466,16 @@ impl CommandService {
     /// Run a command after host admission and submission deduplication.
     pub(crate) fn submit_authorized(&mut self, command: HostCommand) -> Vec<HostEvent> {
         self.submit_authorized_tracked(command, None, None)
+    }
+
+    /// Drive the in-process Continue adapter without exposing it to wire input.
+    #[cfg(feature = "test-support")]
+    pub fn submit_automatic_continue_for_test(
+        &mut self,
+        mut input: ContinueInput,
+    ) -> Vec<HostEvent> {
+        input.automatic = true;
+        self.submit_authorized(HostCommand::ContinueChat(input))
     }
 
     pub(crate) fn submit_authorized_tracked(

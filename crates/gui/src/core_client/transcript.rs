@@ -21,6 +21,7 @@ use crate::theme::widgets::{ghost, ghost_icon_button};
 
 pub(super) mod artifacts;
 mod cards;
+mod composing;
 mod shell_output;
 
 #[derive(Clone, Copy)]
@@ -146,6 +147,7 @@ pub(super) fn transcript(
         &live,
         (older.is_some_and(Option::is_some), older_failed),
     );
+    let previews = composing::shown(cache, scope);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
         ..ViewAnchor::default()
@@ -192,7 +194,7 @@ pub(super) fn transcript(
                 });
             }
             let items = items(&messages);
-            if items.is_empty() {
+            if items.is_empty() && previews.is_empty() {
                 empty(ui);
             }
             for item in items {
@@ -229,6 +231,7 @@ pub(super) fn transcript(
                 ticking = cards::live(ui, &mut env, &live, now, &mut view);
                 ui.add_space(SP_2);
             }
+            composing::rows(ui, &previews);
             cards(ui, effects);
             ui.add_space(SP_2);
         });

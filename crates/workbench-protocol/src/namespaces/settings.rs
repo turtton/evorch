@@ -30,7 +30,9 @@
 //! * No secret is part of this namespace. A credential is only a reference
 //!   (environment variable name, keychain service and account); the secret
 //!   itself belongs to the `auth` namespace.
+mod bindings;
 mod feature_options;
+pub use bindings::*;
 pub use feature_options::*;
 
 use crate::{
@@ -50,6 +52,11 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "reload_models",
     "save_feature_settings",
     "fetch_provider_models",
+    "save_route",
+    "delete_route",
+    "save_role_binding",
+    "create_role_profile",
+    "delete_role_profile",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "model_choices",
@@ -58,6 +65,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_settings_operation",
     "list_settings_operations",
     "get_provider_models",
+    "get_binding_settings",
 ];
 pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
 /// The tagged choice inside `save_provider`'s payload that classification names.
@@ -246,6 +254,26 @@ pub struct ProviderView {
     pub quota_supported: bool,
 }
 
+/// Most provider templates a snapshot lists.
+pub const MAX_PROVIDER_TEMPLATES: usize = 16;
+
+/// What a new provider of one kind starts as: credential-free values the core owns, so a screen
+/// shows them without keeping a copy of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTemplate {
+    pub kind: ProviderKind,
+    /// The start of the name a new provider gets.
+    pub name_prefix: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub default_model: String,
+    /// The environment variable a new provider of the kind reads its key from, when the kind
+    /// has a documented one (the name, never a value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_env: Option<String>,
+}
+
 /// Why a snapshot carries no usable document or providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,6 +307,8 @@ pub struct SettingsSnapshot {
     /// The text of `config.toml`. Empty when the file does not exist.
     pub document: String,
     pub providers: Vec<ProviderView>,
+    /// What a new provider of each kind the screens offer starts as.
+    pub provider_templates: Vec<ProviderTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,
 }
@@ -301,6 +331,11 @@ pub enum SettingsOperationKind {
     ReloadModels,
     SaveFeatureSettings,
     FetchProviderModels,
+    SaveRoute,
+    DeleteRoute,
+    SaveRoleBinding,
+    CreateRoleProfile,
+    DeleteRoleProfile,
 }
 
 /// An operation with what a settings client needs to explain its end. The
@@ -548,6 +583,11 @@ pub enum SettingsCommand {
     ReloadModels(ReloadModels),
     SaveFeatureSettings(SaveFeatureSettings),
     FetchProviderModels(FetchProviderModels),
+    SaveRoute(SaveRoute),
+    DeleteRoute(DeleteRoute),
+    SaveRoleBinding(Box<SaveRoleBinding>),
+    CreateRoleProfile(CreateRoleProfile),
+    DeleteRoleProfile(DeleteRoleProfile),
 }
 
 impl SettingsCommand {
@@ -565,6 +605,11 @@ impl SettingsCommand {
             Self::ReloadModels(c) => &c.operation_id,
             Self::SaveFeatureSettings(c) => &c.operation_id,
             Self::FetchProviderModels(c) => &c.operation_id,
+            Self::SaveRoute(c) => &c.operation_id,
+            Self::DeleteRoute(c) => &c.operation_id,
+            Self::SaveRoleBinding(c) => &c.operation_id,
+            Self::CreateRoleProfile(c) => &c.operation_id,
+            Self::DeleteRoleProfile(c) => &c.operation_id,
         }
     }
 
@@ -577,6 +622,11 @@ impl SettingsCommand {
             Self::ReloadModels(_) => SettingsOperationKind::ReloadModels,
             Self::SaveFeatureSettings(_) => SettingsOperationKind::SaveFeatureSettings,
             Self::FetchProviderModels(_) => SettingsOperationKind::FetchProviderModels,
+            Self::SaveRoute(_) => SettingsOperationKind::SaveRoute,
+            Self::DeleteRoute(_) => SettingsOperationKind::DeleteRoute,
+            Self::SaveRoleBinding(_) => SettingsOperationKind::SaveRoleBinding,
+            Self::CreateRoleProfile(_) => SettingsOperationKind::CreateRoleProfile,
+            Self::DeleteRoleProfile(_) => SettingsOperationKind::DeleteRoleProfile,
         }
     }
 
@@ -597,6 +647,11 @@ impl SettingsCommand {
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
             Self::SaveFeatureSettings(c) => c.changes.validate(),
             Self::FetchProviderModels(c) => c.validate(),
+            Self::SaveRoute(c) => c.validate(),
+            Self::DeleteRoute(c) => c.validate(),
+            Self::SaveRoleBinding(c) => c.validate(),
+            Self::CreateRoleProfile(c) => c.validate(),
+            Self::DeleteRoleProfile(c) => c.validate(),
         }
     }
 }
@@ -640,6 +695,12 @@ pub enum SettingsQuery {
     GetProviderModels {
         operation_id: OperationId,
     },
+    /// One role profile of the saved file as the Routing and Agent roles screens edit it
+    /// (`None`: `default`). An unknown named profile is `not_found`.
+    GetBindingSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
 }
 
 impl SettingsQuery {
@@ -648,6 +709,12 @@ impl SettingsQuery {
     }
 
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
+        if let Self::GetBindingSettings {
+            profile: Some(profile),
+        } = self
+        {
+            check_line("profile", profile, MAX_NAME_BYTES, false)?;
+        }
         Ok(())
     }
 }
@@ -668,6 +735,7 @@ pub enum SettingsReply {
         operations: Vec<SettingsOperationView>,
     },
     ProviderModels(ProviderModelCandidates),
+    BindingSettings(Box<BindingSettingsView>),
 }
 
 /// Credential-free metadata from one applied project-model snapshot.
@@ -732,7 +800,37 @@ impl SettingsReply {
             }
             Self::Settings(snapshot) => {
                 check_text("document", &snapshot.document, MAX_DOCUMENT_BYTES, true)?;
-                check_count("providers", snapshot.providers.len(), MAX_PROVIDERS)
+                check_count("providers", snapshot.providers.len(), MAX_PROVIDERS)?;
+                check_count(
+                    "provider_templates",
+                    snapshot.provider_templates.len(),
+                    MAX_PROVIDER_TEMPLATES,
+                )?;
+                for template in &snapshot.provider_templates {
+                    check_line(
+                        "template.name_prefix",
+                        &template.name_prefix,
+                        MAX_NAME_BYTES,
+                        false,
+                    )?;
+                    check_line(
+                        "template.base_url",
+                        &template.base_url,
+                        MAX_VALUE_BYTES,
+                        true,
+                    )?;
+                    check_line(
+                        "template.default_model",
+                        &template.default_model,
+                        MAX_NAME_BYTES,
+                        true,
+                    )?;
+                    check_count("template.models", template.models.len(), MAX_MODELS)?;
+                    for model in &template.models {
+                        check_line("template.model", model, MAX_NAME_BYTES, false)?;
+                    }
+                }
+                Ok(())
             }
             Self::FeatureSettings(view) => check_count(
                 "restart_pending",
@@ -740,6 +838,7 @@ impl SettingsReply {
                 MAX_FEATURE_SECTIONS,
             ),
             Self::ProviderModels(found) => found.validate(),
+            Self::BindingSettings(view) => view.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {
                 check_count("operations", operations.len(), MAX_OPERATIONS)?;
@@ -839,6 +938,7 @@ mod tests {
             apply_failure: Some("a project did not load".into()),
             document: String::new(),
             providers: vec![],
+            provider_templates: vec![],
             problem: None,
         };
         let wire = serde_json::to_value(&unknown).unwrap();

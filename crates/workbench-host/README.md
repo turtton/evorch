@@ -27,7 +27,13 @@ reading on a read-only connection of its own and taking the projection mutex onl
 to publish, so the hello, queries and lane reads never wait behind it.
 Projection::refresh reads both before it returns. MessageCommitted is read only
 from committed event rows and Delivered human receipts (assistant completions/finish,
-user task prompts/followups and tool output; message parts assemble in order). Deltas are ignored.
+user task prompts/followups and tool output; message parts assemble in order).
+Raw deltas are not published. The projection separately publishes coalesced
+`ComposingChanged` previews of the response being written, unmodified: they are
+held only in memory (the replay buffer), never enter committed history, a
+snapshot, storage or a checkpoint, and are cleared by the committed message.
+Each preview shows the most recent part of the response, up to the inline
+message limit.
 Other read models are compared with their last published DTOs. Host bus **and**
 approval notification lag invalidate the epoch and terminate all old streams;
 there is no silent lag recovery. Deletion or question routing scope removal also

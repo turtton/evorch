@@ -26,8 +26,9 @@ use crate::{AgentRuntime, RunId, RunInterrupt};
 pub(in crate::meta) fn inbox_snapshot(
     runtime: &AgentRuntime,
     caller: RunId,
+    previews: &mut PreviewRedactions,
 ) -> Result<(Vec<Value>, Vec<crate::mailbox::QueuedMessage>), String> {
-    events::messages(runtime, caller, true)
+    events::messages(runtime, caller, true, previews)
 }
 
 pub(in crate::meta) const MAX_WAIT_RUNS: usize = 8;
@@ -71,10 +72,43 @@ pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
     }
 }
 
+#[derive(Default)]
+pub(in crate::meta) struct PreviewRedactions {
+    redacted: bool,
+    // JSON pointers into the result we built, not paths taken from tool input.
+    live_fields: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for PreviewRedactions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewRedactions")
+            .field("redacted", &self.redacted)
+            .field("live_fields", &self.live_fields.len())
+            .finish()
+    }
+}
+
+impl PreviewRedactions {
+    pub(in crate::meta) fn serialize(&self, value: &Value) -> DispatchResult {
+        let mut dispatch = serialize(value);
+        dispatch.result.note_agent_redactions(self.redacted);
+        if !self.live_fields.is_empty() {
+            let mut live = value.clone();
+            for (pointer, text) in &self.live_fields {
+                let field = live.pointer_mut(pointer).expect("bounded preview field");
+                *field = json!(text);
+            }
+            dispatch.set_legacy_preview(live.to_string());
+        }
+        dispatch
+    }
+}
+
 struct Snapshots {
     values: Vec<Value>,
     notices: Vec<Arc<CompletionNotice>>,
     ready_turns: HashSet<String>,
+    previews: PreviewRedactions,
 }
 
 impl Deref for Snapshots {
@@ -89,6 +123,7 @@ struct WaitResult {
     value: Value,
     notices: Vec<Arc<CompletionNotice>>,
     question_ids: Vec<String>,
+    previews: PreviewRedactions,
 }
 
 impl Deref for WaitResult {
@@ -285,7 +320,7 @@ async fn wait_with(
     let caller = state.caller_run_id();
     let mut result = if state.channels.cancel_rx.borrow().is_interrupted() {
         Err("wait cancelled".into())
-    } else if state.has_pending_user_messages() {
+    } else if state.has_wait_interrupting_user_input() {
         // Another wait in this same tool batch may already have received input.
         user_input_response(runtime, caller, &request)
     } else {
@@ -303,7 +338,7 @@ async fn wait_with(
                 Some(message) = state.channels.inbox_rx.recv() => {
                     // Inject after ToolResults, never between ToolUse and ToolResult.
                     state.queue_user_message(message);
-                    if state.has_pending_user_messages() {
+                    if state.has_wait_interrupting_user_input() {
                         break user_input_response(runtime, caller, &request);
                     }
                 }
@@ -317,7 +352,7 @@ async fn wait_with(
         while let Ok(message) = state.channels.inbox_rx.try_recv() {
             state.queue_user_message(message);
         }
-        if state.has_pending_user_messages() {
+        if state.has_wait_interrupting_user_input() {
             result["user_input_ready"] = Value::Bool(true);
             result["status"] = json!("ready");
         }
@@ -369,7 +404,7 @@ async fn wait_with(
         // A phase-only legacy response does not deliver the child's output.
         success(result["runs"][0]["phase"].as_str().unwrap_or("Error"))
     } else {
-        let dispatch = serialize(&result.value);
+        let dispatch = result.previews.serialize(&result.value);
         observations.completions = result.notices;
         dispatch
     };
@@ -573,6 +608,7 @@ fn response(
         values: runs,
         notices,
         ready_turns,
+        previews,
     } = runs;
     let mut result = json!({
         "inbox_ready": inbox_ready,
@@ -589,6 +625,7 @@ fn response(
         question_ids: attention.ids,
         value: result,
         notices,
+        previews,
     }
 }
 
@@ -601,8 +638,9 @@ thread_local! {
 fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Snapshots, String> {
     let mut notices = Vec::new();
     let mut ready_turns = HashSet::new();
-    let values = runs.iter()
-        .map(|run| {
+    let mut previews = PreviewRedactions::default();
+    let values = runs.iter().enumerate()
+        .map(|(index, run)| {
             #[cfg(test)]
             SNAPSHOT_READS.with_borrow_mut(|reads| reads.push(*run));
             let output = runtime.run_output(caller, *run).map_err(|error| {
@@ -631,7 +669,7 @@ fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Sn
                     while !text.is_char_boundary(end) {
                         end -= 1;
                     }
-                    value[field] = Value::String(events::bounded(text, end)?);
+                    value[field] = Value::String(previews.bound(text, end, || format!("/runs/{index}/{field}"))?);
                 }
                 value[format!("{field}_truncated")] = Value::Bool(truncated);
             }
@@ -642,6 +680,7 @@ fn snapshots(runtime: &AgentRuntime, caller: RunId, runs: &[RunId]) -> Result<Sn
         values,
         notices,
         ready_turns,
+        previews,
     })
 }
 

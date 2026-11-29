@@ -118,6 +118,7 @@ pub(crate) async fn inspect(
     match run(state, runtime, input).await {
         Ok(result) => DispatchResult {
             observations: Default::default(),
+            live_content: None,
             result,
             terminal: Terminal::Continue,
         },
