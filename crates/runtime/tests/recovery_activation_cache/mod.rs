@@ -357,6 +357,7 @@ async fn recover_case(
             lane_send,
             wait_liveness,
             apply_patch_description,
+            apply_patch_description_override: apply_patch_description_change,
             ..Default::default()
         })
     });
@@ -522,7 +523,7 @@ async fn recover_case(
             .unwrap();
         assert_eq!(
             patch["description"],
-            apply_patch_description::OLD_DESCRIPTION
+            apply_patch_description::predecessor_tool_description(apply_patch_description_change)
         );
         assert!(
             patch.get("description_overridden").is_none(),

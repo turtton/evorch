@@ -1,12 +1,12 @@
 //! Apply-patch's Responses definition is a custom grammar tool, not its JSON
 //! ToolSpec. Restart boundaries must compare what was actually sent.
 use super::*;
-use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME};
+use apply_patch::tool_contract::{JSON_DESCRIPTION, LARK_GRAMMAR, NAME};
 use config::EditToolConfig;
 use providers::ToolSpec;
 
-pub(super) const OLD_DESCRIPTION: &str = FREEFORM_DESCRIPTION;
-const NEW_DESCRIPTION: &str = "Updated freeform patch instructions.";
+const OLD_WIRE_DESCRIPTION: &str = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.";
+pub(super) const OVERRIDE_DESCRIPTION: &str = "Updated freeform patch instructions.";
 
 pub(super) fn configure(config: &mut Config) {
     for provider in config.providers.values_mut() {
@@ -20,7 +20,15 @@ pub(super) fn configure(config: &mut Config) {
             .or_default()
             .entry(MODEL.into())
             .or_default()
-            .insert(NAME.into(), NEW_DESCRIPTION.into());
+            .insert(NAME.into(), OVERRIDE_DESCRIPTION.into());
+    }
+}
+
+pub(super) fn predecessor_tool_description(overridden: bool) -> &'static str {
+    if overridden {
+        OVERRIDE_DESCRIPTION
+    } else {
+        JSON_DESCRIPTION
     }
 }
 
@@ -75,7 +83,7 @@ pub(super) fn wire_tools(wire: Wire, tools: &[ToolSpec]) -> Value {
             let description = if tool.description_overridden {
                 tool.description.as_str()
             } else {
-                apply_patch::tool_contract::FREEFORM_DESCRIPTION
+                OLD_WIRE_DESCRIPTION
             };
             *wire_tool = expected_definition(description);
         }
@@ -88,12 +96,12 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
     let after = &requests[boundary];
     assert_eq!(
         custom_definition(before),
-        expected_definition(OLD_DESCRIPTION),
+        expected_definition(OLD_WIRE_DESCRIPTION),
         "the recorded predecessor request must contain the original custom tool"
     );
     assert_eq!(
         custom_definition(after),
-        expected_definition(NEW_DESCRIPTION),
+        expected_definition(OVERRIDE_DESCRIPTION),
         "the new custom tool text must reach the wire"
     );
     let mut expected_tools = before["tools"].clone();
@@ -103,7 +111,7 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
         .iter_mut()
         .find(|tool| tool["name"] == NAME)
         .unwrap();
-    *patch = expected_definition(NEW_DESCRIPTION);
+    *patch = expected_definition(OVERRIDE_DESCRIPTION);
     assert_eq!(
         after["tools"], expected_tools,
         "only the apply_patch wire definition changes"
@@ -113,7 +121,7 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
 pub(super) fn assert_unchanged(requests: &[Value], boundary: usize) {
     let before = &requests[boundary - 1];
     let after = &requests[boundary];
-    let expected = expected_definition(FREEFORM_DESCRIPTION);
+    let expected = expected_definition(OLD_WIRE_DESCRIPTION);
     assert_eq!(
         custom_definition(before),
         expected,
@@ -191,7 +199,7 @@ async fn default_apply_patch_keeps_the_wire_definition_and_cached_prefix() {
         assert_eq!(requests.len(), 2);
         assert_eq!(
             custom_definition(&requests[0]),
-            expected_definition(FREEFORM_DESCRIPTION),
+            expected_definition(OLD_WIRE_DESCRIPTION),
             "default settings retain the historical freeform description"
         );
         assert_eq!(requests[1]["tools"], requests[0]["tools"]);

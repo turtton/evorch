@@ -20,6 +20,7 @@ pub(super) struct PredecessorCatalog {
     pub lane_send: bool,
     pub wait_liveness: bool,
     pub apply_patch_description: bool,
+    pub apply_patch_description_override: bool,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
@@ -35,10 +36,10 @@ impl PredecessorCatalog {
                         successor.iter().map(|tool| &tool.name).collect::<Vec<_>>()
                     )
                 });
-            patch.description = super::apply_patch_description::OLD_DESCRIPTION.into();
-            // This predecessor models the old snapshot format, which had no
-            // override-provenance field. The old Responses build always sent
-            // FREEFORM_DESCRIPTION for apply_patch.
+            patch.description = super::apply_patch_description::predecessor_tool_description(
+                self.apply_patch_description_override,
+            )
+            .into();
             patch.description_overridden = false;
             return old;
         }
