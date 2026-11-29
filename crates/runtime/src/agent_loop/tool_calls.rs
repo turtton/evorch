@@ -1115,7 +1115,16 @@ impl LoopState {
                 }
                 let mut lifecycle = lifecycle::WaveInterrupts::new(self);
                 for (index, id, name, input, call) in prepared_wave {
-                    let metadata = (index, id.clone(), name.clone(), input.clone());
+                    let args = call.normalized_args();
+                    let metadata = lifecycle::PendingCall {
+                        index,
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        shell_poll: (name == "shell"
+                            && args.get("action").and_then(Value::as_str) == Some("poll"))
+                        .then(|| args.clone()),
+                    };
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
                     let run_id = ctx.run_id.clone();
@@ -1172,7 +1181,14 @@ impl LoopState {
                             completed.push(result);
                         }
                         Err(error) => {
-                            if let Some((index, id, name, input)) = pending.remove(&error.id()) {
+                            if let Some(lifecycle::PendingCall {
+                                index,
+                                id,
+                                name,
+                                input,
+                                ..
+                            }) = pending.remove(&error.id())
+                            {
                                 tracing::warn!(%error, %id, "tool task failed to return a result");
                                 // No normal result or teardown proof was returned by this task.
                                 let result = ToolResult::error("cancelled");

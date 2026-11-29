@@ -298,13 +298,19 @@ fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
 #[derive(Default)]
 struct HeldShell {
     model: Model,
-    poll: bool,
+    poll_args: Option<PollArgs>,
     second_entered: Notify,
     second_release: Notify,
     third_entered: Notify,
     third_release: Notify,
     fourth_entered: Notify,
     fourth_release: Notify,
+}
+
+#[derive(Clone, Copy)]
+enum PollArgs {
+    OmittedReturnOn,
+    NullReturnOn,
 }
 
 #[async_trait::async_trait]
@@ -352,7 +358,7 @@ impl runtime::AgentModel for HeldShell {
                 input: serde_json::json!({"command":"printf 'launch\n' >> launches; printf 'entered\n' > entered; read value < held", "yield_ms":0}),
             }];
             response.finish_reason = providers::FinishReason::ToolUse;
-        } else if (self.poll && turn == 2) || turn == 3 {
+        } else if (self.poll_args.is_some() && turn == 2) || turn == 3 {
             let job_id = messages
                 .iter()
                 .flat_map(|m| &m.content)
@@ -376,12 +382,13 @@ impl runtime::AgentModel for HeldShell {
                 })
                 .expect("the original shell result provides the handle");
             let (id, input) = if turn == 2 {
-                (
-                    "held-poll",
-                    serde_json::json!({"action":"poll", "job_id": job_id}),
-                )
+                let mut args = serde_json::json!({"action":"poll", "job_id": job_id});
+                if matches!(self.poll_args, Some(PollArgs::NullReturnOn)) {
+                    args["return_on"] = serde_json::Value::Null;
+                }
+                ("held-poll", args)
             } else {
-                if self.poll {
+                if self.poll_args.is_some() {
                     let requested_stop = format!("Stop shell {job_id}");
                     assert!(
                         messages.iter().any(|message| {
@@ -412,30 +419,36 @@ impl runtime::AgentModel for HeldShell {
 
 #[tokio::test]
 async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(true, false).await;
+    expired_shell_then_retry(true, None).await;
 }
 
 #[tokio::test]
 async fn natural_shell_timeout_retains_the_blocker_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(false, false).await;
+    expired_shell_then_retry(false, None).await;
 }
 
 #[tokio::test]
 async fn expired_shell_poll_reports_the_control_handle_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(true, true).await;
+    expired_shell_then_retry(true, Some(PollArgs::OmittedReturnOn)).await;
 }
 
 #[tokio::test]
 async fn natural_shell_poll_timeout_reports_the_control_handle_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(false, true).await;
+    expired_shell_then_retry(false, Some(PollArgs::OmittedReturnOn)).await;
 }
 
-async fn expired_shell_then_retry(force: bool, poll: bool) {
+#[tokio::test]
+async fn expired_shell_poll_with_null_return_on_reports_the_handle_and_allows_retry() {
+    expired_shell_then_retry(true, Some(PollArgs::NullReturnOn)).await;
+}
+
+async fn expired_shell_then_retry(force: bool, poll_args: Option<PollArgs>) {
     use std::io::Read;
     let model = Arc::new(HeldShell {
-        poll,
+        poll_args,
         ..Default::default()
     });
+    let poll = poll_args.is_some();
     let blocker_call = if poll { "held-poll" } else { "held-shell" };
     let (dir, mut host) = boot_composition(model.clone(), true).await;
     let root = dir.path().canonicalize().unwrap();
@@ -541,7 +554,11 @@ async fn expired_shell_then_retry(force: bool, poll: bool) {
     let tool = cause.uninterruptible_tool.as_ref().unwrap();
     assert_eq!((&*tool.call_id, &*tool.tool_name), (blocker_call, "shell"));
     assert!(tool.reason().contains("all shell descendants"));
-    let handle = tool.job_id.as_deref().filter(|id| !id.is_empty()).unwrap();
+    let handle = tool
+        .job_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .expect("the retained shell blocker identifies its job");
 
     drop(clock);
     if !force && !poll {

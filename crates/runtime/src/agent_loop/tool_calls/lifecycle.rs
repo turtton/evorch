@@ -3,7 +3,14 @@ use crate::quiesce::{ForceRequest, LifecycleInterrupt};
 use crate::restore::lifecycle::LifecycleReceipt;
 use tokio::sync::watch;
 
-pub(super) type CallIdentity = (usize, String, String, Value);
+pub(super) struct PendingCall {
+    pub(super) index: usize,
+    pub(super) id: String,
+    pub(super) name: String,
+    /// Original input for ordinary error handling, not tool dispatch.
+    pub(super) input: Value,
+    pub(super) shell_poll: Option<Value>,
+}
 
 /// Dispatched work always drains through its original owner. The watch is
 /// diagnostic only: it never queues a stop or changes the actual result.
@@ -28,7 +35,7 @@ impl WaveInterrupts {
         &self,
         state: &LoopState,
         ctx: &tools::executor::ToolExecutionContext,
-        pending: impl Iterator<Item = &'a CallIdentity>,
+        pending: impl Iterator<Item = &'a PendingCall>,
     ) {
         let Some(runtime) = state.runtime() else {
             return;
@@ -39,16 +46,21 @@ impl WaveInterrupts {
         let forcing = state.active_lifecycle_interrupt().is_some();
         // Prefer a pending shell for the retained cause, otherwise pick the
         // first original call position rather than HashMap iteration order.
-        if let Some((_, id, name, input)) = pending
-            .filter(|(_, _, name, _)| forcing || name == "shell")
-            .min_by_key(|(position, _, name, _)| (name != "shell", *position))
+        if let Some(PendingCall {
+            id,
+            name,
+            shell_poll,
+            ..
+        }) = pending
+            .filter(|call| forcing || call.name == "shell")
+            .min_by_key(|call| (call.name != "shell", call.index))
         {
             let job_id = if name != "shell" {
                 None
-            } else if input.get("action").and_then(Value::as_str) == Some("poll") {
+            } else if let Some(args) = shell_poll {
                 // Poll has its own call ID. Do not substitute a launch call
                 // or another job if this handle is stale or not owned.
-                state.shared.executor.running_shell_poll_handle(ctx, input)
+                state.shared.executor.running_shell_poll_handle(ctx, args)
             } else {
                 state
                     .shared
