@@ -23,7 +23,7 @@ pub mod theme;
 mod thread_search;
 pub mod tool_activity;
 mod transcript;
-mod transcript_shell_output;
+pub mod transcript_shell_output;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
 use connection::Action;

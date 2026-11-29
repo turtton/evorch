@@ -26,6 +26,7 @@ use workbench_protocol::{
         execution::{
             ThreadExecution,
             plan::{PlanProgress, PlanSummary},
+            shell::{ShellJobState, ShellJobView, ShellOutput},
         },
         settings::{
             CredentialRef, ModelKind, ModelView, ProviderKind, ProviderView, SettingsQuery,
@@ -73,10 +74,19 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["Failed", "Message"],
     },
     ScenarioSpec {
+        id: "shell-output",
+        required: &["Shell output · job-1 · Running", SHELL_TAIL, "Message"],
+    },
+    ScenarioSpec {
         id: "settings-models",
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
 ];
+
+/// What the fixture's core says a running shell job has printed; one drawn text.
+const SHELL_TAIL: &str =
+    "Compiling auth v0.1.0\nCompiling session v0.1.0\nFinished `release` profile in 12.3s";
+const SHELL_JOB_UID: &str = "uid-fixture";
 
 pub fn size() -> (u32, u32) {
     (WIDTH as u32, HEIGHT as u32)
@@ -476,6 +486,7 @@ fn action_name(action: &Action) -> String {
         Action::Feature(action) => format!("{:?} request", action.feature),
         Action::Data(_) => "data".into(),
         Action::Receipts(_) => "receipts".into(),
+        Action::ShellOutput { request, .. } => format!("shell output of {}", request.job_uid),
         Action::Reconnect => "reconnect".into(),
         Action::Shutdown => "shutdown".into(),
     }
@@ -530,6 +541,40 @@ impl Built {
             .insert("thr-1".into(), history);
     }
 
+    /// A call that started a shell job and went on without waiting for it, a later reply that
+    /// folds the call's group, and the job still running: nothing is pressed, so the group is
+    /// open and the call's card shows the job's output beside its own result.
+    fn show_shell_output(&mut self) {
+        let history = vec![
+            message(0, "user", "ビルドを実行して、終わるまで待ってください。"),
+            message(1, "assistant", "ビルドを開始します。"),
+            message(2, "tool", "cargo build --release\nProcess running: job-1"),
+            message(3, "assistant", "ビルドの完了を待っています。"),
+        ];
+        let job: ShellJobView = ShellJobView {
+            thread: ThreadId::new("thr-1").expect("a fixture id"),
+            run: RunId::new("run-1").expect("a fixture id"),
+            job_uid: SHELL_JOB_UID.into(),
+            handle: "job-1".into(),
+            source_call_id: Some("call-2".into()),
+            command: Some("cargo build --release".into()),
+            state: ShellJobState::Running,
+            exit_code: None,
+        };
+        let mut shared = self.shared.lock().expect("the fixture is not poisoned");
+        shared.cache.history.insert("thr-1".into(), history);
+        shared.cache.shell_jobs.insert(job);
+    }
+
+    /// The job list above the output shows how long a running job has run, which changes
+    /// between two captures; it is folded before the screen is captured.
+    fn fold_shell_jobs(&mut self) {
+        if let Some(header) = self.harness.query_by_label_contains("Shell jobs") {
+            header.click();
+            self.harness.run_steps(2);
+        }
+    }
+
     /// Runs frames and answers what the screen asks from the fixture until it asks nothing
     /// more and the workspace feature has what it needs.
     fn settle(&mut self) -> Result<(), String> {
@@ -538,6 +583,38 @@ impl Built {
             self.harness.run_steps(1);
             let mut answered = false;
             while let Ok(action) = self.actions.try_recv() {
+                if let Action::ShellOutput {
+                    projection,
+                    request,
+                } = &action
+                {
+                    if request.job_uid != SHELL_JOB_UID || request.offset != 0 {
+                        unknown.push(action_name(&action));
+                        continue;
+                    }
+                    let output = ShellOutput {
+                        thread: request.thread.clone(),
+                        run: request.run.clone(),
+                        job_uid: request.job_uid.clone(),
+                        available_from: 0,
+                        offset: 0,
+                        chunk: SHELL_TAIL.into(),
+                        output_end: SHELL_TAIL.len() as u64,
+                    };
+                    let key = gui::core_client::transcript_shell_output::key_of_request(request);
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .map_err(|_| "the shared state is poisoned".to_owned())?;
+                    gui::core_client::transcript_shell_output::answer(
+                        &mut shared,
+                        *projection,
+                        &key,
+                        Ok(output),
+                    );
+                    answered = true;
+                    continue;
+                }
                 let Action::Feature(FeatureAction {
                     feature,
                     tag,
@@ -779,7 +856,13 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "tool-calls" {
         built.show_tool_calls();
     }
+    if id == "shell-output" {
+        built.show_shell_output();
+    }
     built.settle()?;
+    if id == "shell-output" {
+        built.fold_shell_jobs();
+    }
     if id == "settings-models" {
         built.open_model_settings()?;
     }
