@@ -1450,14 +1450,29 @@ impl LoopState {
                 && let Some(runtime) = self.runtime()
             {
                 #[cfg(test)]
-                if let Ok(execution) = runtime.execution_snapshot(self.task.run_id) {
+                let execution = runtime.execution_snapshot(self.task.run_id).ok();
+                #[cfg(test)]
+                if let Some(execution) = &execution {
                     runtime
-                        .execution_hook(crate::runtime::HookPoint::BeforeLaneActivity, &execution);
+                        .execution_hook(crate::runtime::HookPoint::BeforeLaneActivity, execution);
                 }
                 if let Err(error) = runtime.record_lane_activity(self.task.run_id) {
+                    #[cfg(test)]
+                    if let Some(execution) = &execution {
+                        runtime.execution_hook(
+                            crate::runtime::HookPoint::LaneActivityFailed,
+                            execution,
+                        );
+                    }
                     // Stop/Cancel can fence this write after the earlier
-                    // interrupt checks. Preserve the interruption outcome.
-                    if let Some(kind) = self.interrupted() {
+                    // interrupt checks, but must not mask a ledger failure.
+                    if matches!(
+                        error,
+                        crate::lanes::LaneActivityError::Validation(
+                            crate::RuntimeError::RunTerminated { .. }
+                        )
+                    ) && let Some(kind) = self.interrupted()
+                    {
                         self.finish_interrupted(kind);
                     } else {
                         self.finish_error(format!("Cannot persist lane activity: {error}"));
