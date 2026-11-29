@@ -1,10 +1,11 @@
 # Embedded Browser
 
 The agent browser (launch, CDP, network guard) lives in `crates/browser` so
-runtime and tools can use it. The GUI tab that watches it is behind the
-`browser` feature of `gui`. `gui`'s default feature is `cef`, which includes
-`browser`, so a plain `cargo build` is the CEF GUI and needs the CEF distribution
-(see Building). The CEF GUI is the only supported GUI build.
+runtime and tools can use it. The GUI tab that watches it is always built: it
+reads the core through the protocol and links neither `browser` nor CEF, so a
+plain `cargo build -p gui` needs no CEF distribution. CEF is linked by
+`browser-cef` (its `cef` feature) and `evorch-renderer`; building those needs
+the distribution (see Building).
 Install Chromium separately. No browser is downloaded or opened automatically.
 
 The GUI used to have a manual **Browser** window (navigate a URL, click a CSS
@@ -196,13 +197,13 @@ layer matrix, where this test is layer L6.
 
 ## In-app HTML preview (CEF)
 
-The `cef` feature of `gui` opens presented HTML artifacts (`.html`/`.htm`) in
+The CEF renderer (`browser-cef`'s `cef` feature, run by `evorch-renderer`) opens presented HTML artifacts (`.html`/`.htm`) in
 an in-app window rendered off-screen by CEF (`crates/browser-cef`, ADR 0034 B).
 Other artifacts, and every artifact when CEF cannot start, still go to the XDG
 Portal. The Nix default package includes it on x86_64-linux (see Building).
-The cargo feature is on by default, so a cargo build of `gui` needs the CEF
-distribution: it reads `CEF_PATH`, and downloads CEF there when the variable is
-unset (see Building). `gui` refuses to build without the feature.
+A cargo build of `evorch-renderer`, or of `browser-cef` with `--features cef`, needs the
+CEF distribution: it reads `CEF_PATH`, and downloads CEF there when the variable is
+unset (see Building). `gui` does not link CEF.
 
 The preview is offline. The artifact is served from
 `https://artifact.evorch.invalid` by a scheme handler, every other request and
@@ -333,12 +334,12 @@ writes a verbose CEF log.
   on `LD_LIBRARY_PATH`, or use a directory holding only a `libcef.so` link where
   CEF is not started (CI does, except in `cef-e2e`).
 
-`cargo build -p gui` builds `evorch-gui` only; the helper is a binary of
+`cargo build -p gui` builds `evorch-gui` only (without CEF); the helper is a binary of
 `browser-cef`, and the GUI is a client of the single core, which it starts from
 the `evorch-core` beside it (stage 19a), so build all three together:
 
 ```sh
-cargo build --locked -p gui -p browser-cef -p evorch-core --bin evorch-gui --bin evorch-cef-helper --bin evorch-core
+cargo build --locked -p gui -p browser-cef -p evorch-core --features browser-cef/cef --bin evorch-gui --bin evorch-cef-helper --bin evorch-core
 target/debug/evorch-gui
 ```
 

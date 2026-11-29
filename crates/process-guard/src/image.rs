@@ -28,8 +28,7 @@ fn valid_recipe(b: &Bundle) -> bool {
         return false;
     }
     let (mut locked, mut release) = (false, false);
-    let (mut packages, mut bins, mut features) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut packages, mut bins) = (BTreeSet::new(), BTreeSet::new());
     while let Some(flag) = args.next() {
         match flag {
             "--locked" if !locked => locked = true,
@@ -48,18 +47,6 @@ fn valid_recipe(b: &Bundle) -> bool {
                     return false;
                 }
             }
-            "--features" if features.is_empty() => {
-                let Some(value) = args.next() else {
-                    return false;
-                };
-                for feature in value.split(',') {
-                    if !matches!(feature, "gui/cef" | "browser-cef/cef")
-                        || !features.insert(feature)
-                    {
-                        return false;
-                    }
-                }
-            }
             _ => return false,
         }
     }
@@ -68,9 +55,7 @@ fn valid_recipe(b: &Bundle) -> bool {
     }
     let set = |v: &[&'static str]| v.iter().copied().collect::<BTreeSet<_>>();
     if b.purpose != "distribution" {
-        return packages == set(&["process-guard"])
-            && bins == set(&["evorch-process-guard"])
-            && features.is_empty();
+        return packages == set(&["process-guard"]) && bins == set(&["evorch-process-guard"]);
     }
     if !release {
         return false;
@@ -85,22 +70,10 @@ fn valid_recipe(b: &Bundle) -> bool {
     }
     (packages == set(&["evorch-core", "process-guard"])
         && bins == set(&["evorch-core", "evorch-process-guard"])
-        && features.is_empty()
         && roles == set(&["core"]))
         || (packages == set(&["evorch", "evorch-core", "process-guard"])
             && bins == set(&["evorch", "evorch-core", "evorch-process-guard"])
-            && features.is_empty()
             && roles == set(&["cli", "core"]))
-        || (packages == set(&["gui", "browser-cef", "evorch-renderer", "process-guard"])
-            && bins
-                == set(&[
-                    "evorch-gui",
-                    "evorch-cef-helper",
-                    "evorch-renderer",
-                    "evorch-process-guard",
-                ])
-            && features == set(&["gui/cef", "browser-cef/cef"])
-            && roles == set(&["gui"]))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelperReceipt {

@@ -16,7 +16,7 @@
 //! `$EVORCH_MEASURE_OUT`). Run one test per process, with a real helper:
 //!
 //! `EVORCH_RENDERER_EXE=$PWD/target/debug/evorch-renderer EVORCH_MEASURE_OUT=out.jsonl \
-//!  cargo nextest run -p core-client-e2e --features gui/cef --test display_measure \
+//!  cargo nextest run -p core-client-e2e --test display_measure \
 //!  --run-ignored only --no-capture -E 'test(s720_one_tab)'`
 //!
 //! `EVORCH_MEASURE_ADAPTER=cpu` picks a software adapter; `EVORCH_MEASURE_SECS` and

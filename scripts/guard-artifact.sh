@@ -93,7 +93,7 @@ bind() {
   jq -rs '[.[] | if has("rust-build-meta") then
       .["rust-build-meta"] as $meta | $meta["non-test-binaries"] | to_entries[] | .value[] | select(.kind == "bin-exe") | {name:.name,path:(if (.path|startswith("/")) then .path else $meta["target-directory"] + "/" + .path end)}
     else select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bin")) and .profile.test == false) | {name:.target.name,path:.executable} end]
-    | map(select(.name == "evorch" or .name == "evorch-core" or .name == "evorch-gui")) | unique_by(.path) | .[] | [.name,.path] | @tsv' "$metadata" >"$paths"
+    | map(select(.name == "evorch" or .name == "evorch-core")) | unique_by(.path) | .[] | [.name,.path] | @tsv' "$metadata" >"$paths"
   while IFS=$'\t' read -r name p; do
     [[ -n "$p" ]] || continue
     p=$(realpath "$p"); regular "$p"; dest=$(dirname "$p"); rel=".evorch-guard/$sha/evorch-process-guard"
@@ -101,7 +101,7 @@ bind() {
     [[ ! -L "$dest/.evorch-guard" && ! -L "$dest/.evorch-guard/$sha" ]] || die 'symlink helper directory'
     if [[ ! -f "$dest/$rel" ]]; then install -m 0555 "$helper" "$dest/$rel"; fi
     [[ "$(hash "$dest/$rel")" == "$sha" ]] || die 'immutable development helper mismatch'
-    case "$name" in evorch) role=cli;;evorch-core) role=core;;evorch-gui) role=gui;; esac
+    case "$name" in evorch) role=cli;;evorch-core) role=core;; esac
     jq -cn --arg dir "$dest" --arg role "$role" --arg file "$(basename "$p")" --arg sha "$(hash "$p")" --argjson size "$(size "$p")" '{dir:$dir,caller:{role:$role,file:$file,size_bytes:$size,sha256:$sha}}' >>"$grouped"
   done <"$paths"
   while IFS= read -r dest; do

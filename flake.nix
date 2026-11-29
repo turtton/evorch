@@ -206,10 +206,11 @@
           cargoExtraArgs = shippedCargoArgs;
           doCheck = false;
         });
-        # The workspace builds gui with its default `cef` feature, so the test
-        # builds read the fixed CEF distribution (cefDist, below) through CEF_PATH
-        # and link its runtime libraries. gui is CEF-only and Nix has no CEF
-        # build elsewhere, so the other systems test the workspace without it.
+        # The workspace builds evorch-renderer, which enables browser-cef's `cef`
+        # feature, so the test builds read the fixed CEF distribution (cefDist,
+        # below) through CEF_PATH and link its runtime libraries. The renderer
+        # helper is CEF-only and Nix has no CEF build elsewhere, so the other
+        # systems test the workspace without it.
         workspaceCefArgs =
           if isCefSystem then
             {
@@ -423,8 +424,8 @@
           meta.platforms = [ "x86_64-linux" ];
         };
         # CEF systems are x86_64 Linux, so the helper is always part of this build.
-        guiPackageArgs = "-p gui -p browser-cef -p evorch-renderer -p process-guard --features gui/cef,browser-cef/cef";
-        guiBinArgs = "--bin evorch-gui --bin evorch-cef-helper --bin evorch-renderer --bin evorch-process-guard";
+        guiPackageArgs = "-p gui -p browser-cef -p evorch-renderer --features browser-cef/cef";
+        guiBinArgs = "--bin evorch-gui --bin evorch-cef-helper --bin evorch-renderer";
         cefArgs = commonArgs // {
           pname = "evorch-gui-cef";
           cargoExtraArgs = "--locked ${guiPackageArgs}";
@@ -462,7 +463,7 @@
           postInstall = ''
             app=$out/libexec/evorch-gui-cef
             mkdir -p $app
-            mv $out/bin/evorch-gui $out/bin/evorch-cef-helper $out/bin/evorch-renderer $out/bin/evorch-process-guard $app/
+            mv $out/bin/evorch-gui $out/bin/evorch-cef-helper $out/bin/evorch-renderer $app/
             rm -rf $out/bin
             for entry in ${cefDist}/*; do
               case "''${entry##*/}" in
@@ -487,14 +488,6 @@
               --set-default EVORCH_RENDERER_EXEC "$app/evorch-renderer" \
               --suffix PATH : "${evorch}/bin"
           '';
-          # The GUI's helper and bundle sit beside the real evorch-gui ELF (not
-          # the wrapper in bin/). The browser-cef feature belongs to the caller
-          # and is in the recorded recipe; the helper itself has no feature.
-          preFixup = guardSealHook (guardSealCommand {
-            dir = "$out/libexec/evorch-gui-cef";
-            args = "${guiPackageArgs} ${guiBinArgs}";
-            callers = [ ''gui:"$out/libexec/evorch-gui-cef/evorch-gui"'' ];
-          });
           doInstallCheck = true;
           nativeInstallCheckInputs = [ pkgs.jq ];
           installCheckPhase = ''
@@ -527,9 +520,6 @@
               env -u LD_LIBRARY_PATH ${pkgs.stdenv.cc.bintools.dynamicLinker} --list \
                 "$out/libexec/evorch-gui-cef/$binary" > /dev/null
             done
-            # The helper and bundle sealed beside evorch-gui: hashes, the helper's own
-            # check and a child started through the pinned image.
-            ${guardInstallCheck "$out/libexec/evorch-gui-cef/guard-bundle.json"}
             runHook postInstallCheck
           '';
           meta.mainProgram = "evorch-gui-cef";

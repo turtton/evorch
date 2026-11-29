@@ -46,7 +46,6 @@ if [[ "$mode" == full ]]; then
     run workspace-doc cargo test --workspace --doc --no-fail-fast || workspace_failed=1
     [[ "$workspace_failed" == 0 ]] || exit 1
     run lint cargo clippy --workspace --all-targets -- -D warnings
-    run gui-requires-cef scripts/tests/test_gui_requires_cef.sh
     run otel scripts/guard-cargo.sh run --no-tests fail -p event-bus --features otel-exporter
     run otel-doc cargo test -p event-bus --features otel-exporter --doc
 fi

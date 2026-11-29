@@ -6,7 +6,7 @@
 #  1. The `tests` matrix repeats the groups and shard counts of
 #     scripts/ci-test-groups.json: the same groups, every shard 1..N exactly once,
 #     the shard count of each cell equal to the JSON, and the CEF attribute set
-#     exactly for the groups that build `gui`. (run-test-group.sh and the merge
+#     exactly for the groups that build `evorch-renderer` (it links the CEF distribution). (run-test-group.sh and the merge
 #     gate of `ci` only catch a drift once a run has started.)
 #  2. A job that installs the sealed product artifact reaches it in one of two
 #     ways: it `needs: product-artifact` (the cache-save job), or it is a
@@ -89,7 +89,7 @@ check_matrix() { # <ci.yml> <groups.json>
       bad=1
     fi
     want_cef=false
-    if jq -e --arg g "$group" '.groups[$g].packages | index("gui")' "$groups" > /dev/null; then want_cef=true; fi
+    if jq -e --arg g "$group" '.groups[$g].packages | index("evorch-renderer")' "$groups" > /dev/null; then want_cef=true; fi
     if [[ "$(awk -v g="$group" '$1 == g { print $4 }' <<< "$cells" | sort -u | tr '\n' ' ')" != "$want_cef " ]]; then
       echo "group $group: cef must be $want_cef" >&2
       bad=1
@@ -282,9 +282,9 @@ check_cef_single() { # <ci.yml>
     'scripts/guard-cargo.sh run -p browser-cef --features cef --run-ignored all'
     'scripts/guard-cargo.sh run -p evorch-renderer --run-ignored all'
     'scripts/guard-cargo.sh run -p evorch-core --features renderer-test-helper --test renderer_owner_cef --run-ignored only'
-    'scripts/guard-cargo.sh run -p core-client-e2e --features gui/cef --test preview_cef --run-ignored only'
+    'scripts/guard-cargo.sh run -p core-client-e2e --test preview_cef --run-ignored only'
     'scripts/guard-cargo.sh run -p evorch-core --test f4_product_cef --test agent_observation_restart --test public_restart_product --run-ignored only'
-    'scripts/guard-cargo.sh run -p core-client-e2e --features gui/cef --test agent_observation_gui --run-ignored only'
+    'scripts/guard-cargo.sh run -p core-client-e2e --test agent_observation_gui --run-ignored only'
   )
   local helper='cargo build -p browser-cef --features cef --bin evorch-cef-helper' renderer='cargo build -p evorch-renderer'
   # needs[i]: what the step of invocation i must contain besides the invocation
@@ -1106,13 +1106,13 @@ mutate ci-cef-gui.yml '/--test agent_observation_gui --run-ignored only/d' "$ci"
 rejects "an invocation dropped from cef-e2e" check_cef_single "$work/ci-cef-gui.yml"
 mutate ci-cef-notests.yml '/--test preview_cef --run-ignored only/s/ --no-tests fail//' "$ci"
 rejects "an invocation that may select no test" check_cef_single "$work/ci-cef-notests.yml"
-mutate ci-cef-feature.yml 's/-p core-client-e2e --features gui\/cef --test agent_observation_gui/-p core-client-e2e --test agent_observation_gui/' "$ci"
+mutate ci-cef-feature.yml 's/-p core-client-e2e --test agent_observation_gui/-p core-client-e2e --features extra --test agent_observation_gui/' "$ci"
 rejects "an invocation with changed features" check_cef_single "$work/ci-cef-feature.yml"
 awk '/^  cef-e2e:/ { on = 1 } on && /export EVORCH_RENDERER_EXE=/ && !done { done = 1; next } { print }' "$ci" > "$work/ci-cef-env.yml"
 rejects "a CEF step without its renderer binary" check_cef_single "$work/ci-cef-env.yml"
 awk '/^  cef-e2e:/ { on = 1 } on && /cargo build -p browser-cef --features cef --bin evorch-cef-helper/ { n++; if (n == 3) next } { print }' "$ci" > "$work/ci-cef-helper.yml"
 rejects "a CEF step without its helper build" check_cef_single "$work/ci-cef-helper.yml"
-awk '/^  cef-e2e:/ { on = 1 } on && /scripts\/guard-cargo.sh run -p browser-cef --features cef --run-ignored all/ { hold = $0; next } on && /scripts\/guard-cargo.sh run -p core-client-e2e --features gui\/cef --test preview_cef/ && hold != "" { print; print hold; hold = ""; next } { print }' "$ci" > "$work/ci-cef-order.yml"
+awk '/^  cef-e2e:/ { on = 1 } on && /scripts\/guard-cargo.sh run -p browser-cef --features cef --run-ignored all/ { hold = $0; next } on && /scripts\/guard-cargo.sh run -p core-client-e2e --test preview_cef/ && hold != "" { print; print hold; hold = ""; next } { print }' "$ci" > "$work/ci-cef-order.yml"
 rejects "invocations out of order" check_cef_single "$work/ci-cef-order.yml"
 
 # cache-save: the cache-hit condition on every recipe step, and nothing else.
