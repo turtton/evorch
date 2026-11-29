@@ -203,6 +203,8 @@ pub struct RoleSettingsModel {
     /// Roles whose saved bindings were changed elsewhere while they had unsaved edits: they
     /// are not saved over the newer file, only discarded.
     pub conflicted: BTreeSet<&'static str>,
+    /// Submitted edits whose write was not confirmed, kept until explicitly discarded.
+    pub(super) unconfirmed: BTreeSet<&'static str>,
     pub profiles: super::role_profiles::RoleProfilePicker,
 }
 
@@ -303,7 +305,13 @@ impl RoleSettingsModel {
 
     /// Whether `role`'s chain, preset, generation or categories differ from the saved ones.
     pub fn role_is_dirty(&self, role: &RoleInfo) -> bool {
-        !role_eq(&self.agents, &self.base_agents, role.address)
+        self.unconfirmed.contains(role.address)
+            || !role_eq(&self.agents, &self.base_agents, role.address)
+    }
+
+    pub fn retain_unconfirmed(&mut self, address: &'static str) {
+        self.unconfirmed.insert(address);
+        self.conflicted.insert(address);
     }
 
     pub fn dirty_roles(&self) -> Vec<&'static RoleInfo> {
@@ -317,6 +325,7 @@ impl RoleSettingsModel {
     pub fn discard_role(&mut self, role: &RoleInfo) {
         copy_role(&mut self.agents, &self.base_agents, role.address);
         self.conflicted.remove(role.address);
+        self.unconfirmed.remove(role.address);
         self.error = None;
     }
 

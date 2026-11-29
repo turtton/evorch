@@ -199,6 +199,7 @@ pub(super) fn routing_body(
     model: &mut RoutingSettingsModel,
     state: &mut RoutingUi,
     height: f32,
+    editable: bool,
 ) -> Option<RouteAction> {
     let mut action = None;
     ui.spacing_mut().item_spacing = vec2(SP_2, SP_2);
@@ -226,7 +227,12 @@ pub(super) fn routing_body(
         };
         ui.label(muted(summary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add = primary_icon_button(ui, icons::PLUS, "Add route").clicked();
+            add = ui
+                .add_enabled_ui(editable, |ui| {
+                    primary_icon_button(ui, icons::PLUS, "Add route")
+                })
+                .inner
+                .clicked();
         });
     });
     if add {
@@ -259,7 +265,7 @@ pub(super) fn routing_body(
                 ui.label(muted("No route matches the filter."));
             }
             for info in shown {
-                if let Some(next) = card(ui, model, state, info) {
+                if let Some(next) = card(ui, model, state, info, editable) {
                     action = Some(next);
                 }
             }
@@ -283,6 +289,7 @@ fn card(
     model: &mut RoutingSettingsModel,
     state: &mut RoutingUi,
     info: &RouteInfo,
+    editable: bool,
 ) -> Option<RouteAction> {
     let open = model.selected.as_deref() == Some(info.key.as_str());
     let mut action = None;
@@ -306,13 +313,21 @@ fn card(
                     ROW_DENSE + SP_1,
                     false,
                     |ui| closed_row_left(ui, info, open),
-                    |ui| row_right(ui, model, state, info, open),
+                    |ui| {
+                        if !editable {
+                            ui.disable();
+                        }
+                        row_right(ui, model, state, info, open);
+                    },
                 );
                 named_row(&response, &format!("Route {}", info.name));
                 toggle = response.clicked();
                 if open {
                     ui.add_space(SP_1);
-                    if let Some(next) = card_body(ui, model, state, info) {
+                    if let Some(next) = ui
+                        .add_enabled_ui(editable, |ui| card_body(ui, model, state, info))
+                        .inner
+                    {
                         action = Some(next);
                     }
                 }
@@ -320,7 +335,7 @@ fn card(
         });
     if toggle {
         model.selected = (!open).then(|| info.key.clone());
-        if open {
+        if open && editable {
             state.stop_editing(&info.key);
         }
     }
@@ -506,8 +521,9 @@ fn name_editor(
             }
             state.focus_name = false;
         }
-        let entered =
-            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let entered = ui.is_enabled()
+            && response.lost_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let accept = icon_button(ui, icons::CHECK, "Accept name").clicked() || entered;
         let cancel = icon_button(ui, icons::X, "Cancel rename").clicked();
         if accept {

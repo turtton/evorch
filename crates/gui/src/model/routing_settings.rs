@@ -55,6 +55,8 @@ pub struct RoutingSettingsModel {
     /// Routes whose saved candidates were changed elsewhere while they had unsaved edits:
     /// they are not saved over the newer file, only discarded.
     pub conflicted: BTreeSet<String>,
+    /// Submitted edits whose write was not confirmed, kept until explicitly discarded.
+    pub(super) unconfirmed: BTreeSet<String>,
     pub profile_names: Vec<String>,
     pub profile_models: BTreeMap<String, Vec<String>>,
     /// The provider profiles a candidate picks from, with the kinds of their models (ADR 0038).
@@ -227,6 +229,9 @@ impl RoutingSettingsModel {
 
     /// Whether the route drafted under `key` is new, changed or renamed.
     pub fn route_is_dirty(&self, key: &str) -> bool {
+        if self.unconfirmed.contains(key) {
+            return true;
+        }
         let renamed = self
             .route_name_edits
             .get(key)
@@ -262,21 +267,29 @@ impl RoutingSettingsModel {
     pub fn discard_route(&mut self, key: &str) {
         self.route_name_edits.remove(key);
         self.conflicted.remove(key);
+        self.unconfirmed.remove(key);
+        if self.pending_new_route.as_deref() == Some(key) {
+            self.pending_new_route = None;
+        }
         match self.base_routes.get(key) {
             Some(saved) => {
                 self.routes.insert(key.into(), saved.clone());
             }
             None => {
                 self.routes.remove(key);
-                if self.pending_new_route.as_deref() == Some(key) {
-                    self.pending_new_route = None;
-                }
             }
         }
         if self.selected.as_deref() == Some(key) && !self.routes.contains_key(key) {
             self.selected = None;
         }
         self.validation_error = None;
+    }
+
+    pub fn retain_unconfirmed(&mut self, key: &str) {
+        if self.route_is_dirty(key) {
+            self.unconfirmed.insert(key.to_owned());
+            self.conflicted.insert(key.to_owned());
+        }
     }
 
     /// Adds a route under a name that is free, to be renamed and saved. It is the open one.

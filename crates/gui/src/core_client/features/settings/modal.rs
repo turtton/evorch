@@ -199,7 +199,14 @@ struct Origin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ViewRequest {
     pub profile: Option<String>,
-    confirms_save: bool,
+    purpose: ViewPurpose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewPurpose {
+    Follow,
+    Confirm,
+    Review,
 }
 
 impl ViewRequest {
@@ -230,13 +237,13 @@ pub(super) struct Modal {
     /// A view that is needed and not yet asked for.
     wanted: Option<Option<String>>,
     /// A view was asked for and has not answered.
-    in_flight: bool,
+    in_flight: Option<ViewPurpose>,
     /// The profile the screens are to be reseeded with once its view arrives.
     reseed_to: Option<Option<String>>,
     /// The save that worked, until the view that follows it is in.
     awaiting: Option<Awaiting>,
     /// A finished confirmation attempt, pending the user's review (not another confirmation).
-    unconfirmed: Option<ModalJob>,
+    unconfirmed: bool,
     review_refresh: Option<OperationId>,
 }
 
@@ -268,10 +275,10 @@ impl Modal {
             unavailable: None,
             known: None,
             wanted: None,
-            in_flight: false,
+            in_flight: None,
             reseed_to: None,
             awaiting: None,
-            unconfirmed: None,
+            unconfirmed: false,
             review_refresh: None,
         }
     }
@@ -310,7 +317,7 @@ impl Modal {
 
     /// The view to ask the core for now, if one is needed and none is on its way.
     pub(super) fn next_view_request(&mut self) -> Option<ViewRequest> {
-        if self.in_flight {
+        if self.in_flight.is_some() {
             return None;
         }
         if self.wanted.is_none()
@@ -321,29 +328,30 @@ impl Modal {
             self.wanted = Some(None);
         }
         let profile = self.wanted.take()?;
-        self.in_flight = true;
-        Some(ViewRequest {
-            profile,
-            confirms_save: self.awaiting.is_some(),
-        })
+        let purpose = if self.awaiting.is_some() {
+            ViewPurpose::Confirm
+        } else if self.needs_review() {
+            ViewPurpose::Review
+        } else {
+            ViewPurpose::Follow
+        };
+        self.in_flight = Some(purpose);
+        Some(ViewRequest { profile, purpose })
     }
 
     /// A reconnect drops what was asked. It ends a confirmation attempt; an
     /// ordinary read can be reissued.
     pub(super) fn view_lost(&mut self) {
+        let lost = self.in_flight.take();
         if let Some(awaiting) = self.awaiting.take() {
-            self.in_flight = false;
             self.unconfirm(awaiting.job, None);
             return;
         }
-        if self.in_flight {
-            self.in_flight = false;
-            if self.wanted.is_none() {
-                self.wanted = self.reseed_to.clone().or_else(|| {
-                    self.session_profile()
-                        .map(|profile| query_profile(&profile))
-                });
-            }
+        if lost.is_some()
+            && self.wanted.is_none()
+            && (!self.needs_review() || lost == Some(ViewPurpose::Review))
+        {
+            self.want_current();
         }
     }
 
@@ -362,14 +370,14 @@ impl Modal {
         result: Result<BindingSettingsView, ViewError>,
         save_pending: bool,
     ) -> Option<String> {
-        self.in_flight = false;
+        self.in_flight = None;
         if save_pending {
             // Do not even rebase unrelated drafts: a rename can change their references,
             // and a newly created route can look like a conflict with its own draft.
             self.wanted.get_or_insert_with(|| request.profile.clone());
             return None;
         }
-        if request.confirms_save
+        if request.purpose == ViewPurpose::Confirm
             && let Some(awaiting) = self.awaiting.take()
         {
             let bindings = result
@@ -395,8 +403,10 @@ impl Modal {
         if self.awaiting.is_some() || self.wanted.is_some() {
             return None;
         }
-        if self.unconfirmed.is_some() {
-            self.review(request, result);
+        if self.needs_review() {
+            if request.purpose == ViewPurpose::Review {
+                self.review(request, result);
+            }
             return None;
         }
         match result {
@@ -406,40 +416,33 @@ impl Modal {
         None
     }
 
+    pub(super) fn save_lost(&mut self, job: ModalJob) {
+        self.unconfirm(job, None);
+    }
+
     fn unconfirm(&mut self, job: ModalJob, bindings: Option<Bindings>) {
         self.reseed_to = None;
         self.wanted = None;
+        self.retain_unconfirmed(&job);
         if let Some(bindings) = bindings
             && self.session_profile().as_deref() == Some(bindings.profile())
         {
             // Ordinary rebase only: not a save confirmation and no draft reference moves.
             self.adopt(None, bindings);
-            self.mark_unconfirmed(&job);
         }
-        self.unconfirmed = Some(job);
+        self.unconfirmed = true;
     }
 
-    fn mark_unconfirmed(&mut self, job: &ModalJob) {
+    fn retain_unconfirmed(&mut self, job: &ModalJob) {
         match job {
             ModalJob::Route { key, .. } | ModalJob::RouteDeleted(key) => {
                 if let Some(routing) = &mut self.routing {
-                    if routing.model.route_is_dirty(key) {
-                        routing.model.conflicted.insert(key.clone());
-                    } else {
-                        // An identical new route can be clean after rebase. There is no
-                        // draft to discard; only the review warning should remain.
-                        routing.model.conflicted.remove(key);
-                        if routing.model.pending_new_route.as_ref() == Some(key) {
-                            routing.model.pending_new_route = None;
-                        }
-                    }
+                    routing.model.retain_unconfirmed(key);
                 }
             }
             ModalJob::Role(address) => {
-                if let Some(roles) = &mut self.roles
-                    && role_named(address).is_some_and(|role| roles.model.role_is_dirty(role))
-                {
-                    roles.model.conflicted.insert(address);
+                if let Some(roles) = &mut self.roles {
+                    roles.model.retain_unconfirmed(address);
                 }
             }
             ModalJob::Created(_) | ModalJob::Deleted(_) => {}
@@ -447,13 +450,13 @@ impl Modal {
     }
 
     pub(super) fn needs_review(&self) -> bool {
-        self.unconfirmed.is_some()
+        self.unconfirmed
     }
 
     pub(super) fn can_reread(&self) -> bool {
         self.needs_review()
             && self.review_refresh.is_none()
-            && !self.in_flight
+            && self.in_flight.is_none()
             && self.wanted.is_none()
     }
 
@@ -479,12 +482,10 @@ impl Modal {
                 let bindings = Bindings::new(view);
                 if self.session_profile().as_deref() == Some(bindings.profile()) {
                     self.adopt(None, bindings);
-                    if let Some(job) = self.unconfirmed.take() {
-                        self.mark_unconfirmed(&job);
-                    }
+                    self.unconfirmed = false;
                 } else if !self.dirty() && request.profile.is_none() {
                     self.reseed(&bindings);
-                    self.unconfirmed = None;
+                    self.unconfirmed = false;
                 }
             }
             Err(error) if error.code == Some(ErrorCode::NotFound) && request.profile.is_some() => {
@@ -669,8 +670,8 @@ impl Modal {
                     Some((key.as_str(), name.as_str()))
                 }
                 Some(ModalJob::RouteDeleted(key)) => {
+                    routing.model.discard_route(key);
                     routing.model.routes.remove(key);
-                    routing.model.route_name_edits.remove(key);
                     routing.model.base_routes.remove(key);
                     None
                 }
@@ -713,14 +714,21 @@ impl Modal {
             }
             return None;
         }
-        let busy = busy || self.syncing() || self.needs_review();
+        let busy = busy || self.syncing();
+        let editable = !self.needs_review();
         match self.tab {
             SettingsTab::Providers => None,
             SettingsTab::Routing => {
                 let routing = self.routing.as_mut()?;
                 let action = ui
                     .add_enabled_ui(!busy, |ui| {
-                        routing_body(ui, &mut routing.model, &mut self.routing_ui, height)
+                        routing_body(
+                            ui,
+                            &mut routing.model,
+                            &mut self.routing_ui,
+                            height,
+                            editable,
+                        )
                     })
                     .inner?;
                 match action {
@@ -737,6 +745,7 @@ impl Modal {
                             &mut self.roles_ui,
                             self.roles_stale.as_deref(),
                             height,
+                            editable,
                         )
                     })
                     .inner?;

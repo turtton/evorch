@@ -13,6 +13,7 @@ use data::DataReaders;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
@@ -500,7 +501,7 @@ pub async fn serve(
                                     send_command(&client, &shared, &ctx, &mut uncertain, command, Pending::Feature { feature, tag }).await;
                                 }
                                 FeatureRequest::Query(query) => {
-                                    let result = client.query(query).await.map_err(|e| feature_error(&e));
+                                    let result = feature_query(&client, query).await;
                                     update(&shared, &ctx, |s| s.features.reply(feature, tag, FeatureReply::Query(result)));
                                 }
                             },
@@ -976,6 +977,27 @@ fn feature_error(error: &ClientError) -> FeatureError {
     }
 }
 
+const BINDING_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryReply, FeatureError> {
+    use workbench_protocol::namespaces::settings::SettingsQuery;
+    let settings_view = matches!(
+        query,
+        Query::Settings(SettingsQuery::GetBindingSettings { .. })
+    );
+    let reply = client.query(query);
+    let result = if settings_view {
+        // The actor waits on queries in order. Bound all binding reads so an
+        // earlier read cannot indefinitely block confirmation or recovery.
+        tokio::time::timeout(BINDING_VIEW_TIMEOUT, reply)
+            .await
+            .map_err(|_| FeatureError::new("The settings view request timed out."))?
+    } else {
+        reply.await
+    };
+    result.map_err(|error| feature_error(&error))
+}
+
 async fn send_command(
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
@@ -1376,6 +1398,53 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_binding_query_times_out_and_its_late_reply_is_not_used_for_the_next_query() {
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            namespaces::settings::{
+                BindingSettingsView, SettingsProblem, SettingsQuery, SettingsReply,
+                SettingsRevision,
+            },
+        };
+        let (client, mut core) = connect().await;
+        let query = Query::Settings(SettingsQuery::GetBindingSettings { profile: None });
+        let pending = {
+            let client = client.clone();
+            let query = query.clone();
+            tokio::spawn(async move { feature_query(&client, query).await })
+        };
+        let late = core.recv_request().await.unwrap().request_id;
+        tokio::time::advance(BINDING_VIEW_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().message,
+            "The settings view request timed out."
+        );
+
+        let view = |byte| {
+            QueryReply::Settings(SettingsReply::BindingSettings(Box::new(
+                BindingSettingsView::unavailable(
+                    SettingsRevision::from_bytes(&[byte; 32]),
+                    "default".into(),
+                    SettingsProblem::InvalidConfig,
+                ),
+            )))
+        };
+        let (reply, ()) = tokio::join!(feature_query(&client, query), async {
+            let current = core.recv_request().await.unwrap().request_id;
+            assert_ne!(late, current);
+            core.reply(&late, ReplyResult::Success(ReplyPayload::Query(view(1))));
+            core.reply(&current, ReplyResult::Success(ReplyPayload::Query(view(2))));
+        });
+        let QueryReply::Settings(SettingsReply::BindingSettings(view)) = reply.unwrap() else {
+            panic!("expected the binding view");
+        };
+        assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
+    }
+
     #[tokio::test]
     async fn a_probe_of_the_core_does_not_hold_back_a_reconnect_or_the_window_closing() {
         let (tx, mut rx) = mpsc::channel(4);

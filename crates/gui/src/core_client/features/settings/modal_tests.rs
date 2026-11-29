@@ -1428,12 +1428,165 @@ fn identical_candidates_at_another_revision_do_not_confirm_a_save() {
     ));
     answer_view(&mut screen, later.clone());
     screen.get_by_label(UNCONFIRMED);
-    assert!(screen.query_by_label_contains("Unsaved").is_none());
-    assert!(disabled(&screen, "Discard"));
+    screen.get_by_label("● Unsaved changes: new-route");
+    assert!(!disabled(&screen, "Discard"));
+
+    later.revision = revision('b');
+    later.routes[1] = view_route(
+        "new-route",
+        vec![candidate("local", Some("m"), ModelKind::Chat)],
+    );
     reread_settings(&mut screen);
     answer_view(&mut screen, later);
     assert!(screen.query_by_label(UNCONFIRMED).is_none());
+    screen.get_by_label("● Unsaved changes: new-route");
+    let model = &settings(&mut screen)
+        .modal
+        .as_ref()
+        .unwrap()
+        .routing
+        .as_ref()
+        .unwrap()
+        .model;
+    assert_eq!(model.routes["new-route"][0].model, None);
+    assert_eq!(
+        model.base_routes["new-route"][0].model.as_deref(),
+        Some("m")
+    );
+    assert!(disabled(&screen, "Save routing"));
+    click(&mut screen, "Discard");
     assert!(!disabled(&screen, "Profile menu"));
+}
+
+#[test]
+fn losing_the_operation_on_reconnect_keeps_its_draft_unconfirmed() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Agent roles");
+    pick_role(&mut screen, "Explorer");
+    edit_selected_role(&mut screen);
+    click(&mut screen, "Save role");
+    let save = typed_save(&mut screen);
+    screen.state_mut().feature.reset();
+    let pending = asked(&mut screen);
+    for action in pending {
+        match query_of(&action) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+            }
+            Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                assert_eq!(operation_id, save.operation_id());
+                answer(
+                    &mut screen,
+                    action.tag,
+                    FeatureReply::Query(Err(
+                        FeatureError::new("operation not found").with_code(ErrorCode::NotFound)
+                    )),
+                );
+            }
+            other => panic!("unexpected query {other:?}"),
+        }
+    }
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(view_query(&asked(&mut screen)).is_none());
+    reread_settings(&mut screen);
+    let mut written = bindings_view('e');
+    written.roles[1].binding.generation.temperature = Some("0".into());
+    answer_view(&mut screen, written);
+    assert!(screen.query_by_label(UNCONFIRMED).is_none());
+    screen.get_by_label("● Unsaved changes: Explorer");
+    assert!(!disabled(&screen, "Discard"));
+    click(&mut screen, "Discard");
+    assert!(screen.query_by_label_contains("Unsaved").is_none());
+}
+
+#[test]
+fn unconfirmed_drafts_can_each_be_selected_and_discarded_if_the_profile_disappears() {
+    for tab in ["Routing", "Agent roles"] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        let mut night = bindings_view('a');
+        night.profile = "night".into();
+        night.profiles.push("night".into());
+        open_with(&mut screen, tab, night);
+        if tab == "Routing" {
+            add_route(&mut screen, "first");
+            add_route(&mut screen, "second");
+            click(&mut screen, "Save routing");
+        } else {
+            pick_role(&mut screen, "Explorer");
+            edit_selected_role(&mut screen);
+            pick_role(&mut screen, "Orchestrator");
+            edit_selected_role(&mut screen);
+            click(&mut screen, "Save role");
+        }
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let missing_profile = |screen: &mut Harness<'static, Screen>| {
+            let (tag, profile) = view_query(&asked(screen)).unwrap();
+            assert_eq!(profile.as_deref(), Some("night"));
+            answer(
+                screen,
+                tag,
+                FeatureReply::Query(Err(
+                    FeatureError::new("no such profile").with_code(ErrorCode::NotFound)
+                )),
+            );
+        };
+        missing_profile(&mut screen);
+        reread_settings(&mut screen);
+        missing_profile(&mut screen);
+        screen.get_by_label(UNCONFIRMED);
+        assert!(disabled(
+            &screen,
+            if tab == "Routing" {
+                "Add route"
+            } else {
+                "Role route"
+            }
+        ));
+
+        click(&mut screen, "Discard");
+        if tab == "Routing" {
+            open_route(&mut screen, "first");
+        } else {
+            pick_role(&mut screen, "Explorer");
+        }
+        assert!(!disabled(&screen, "Discard"));
+        click(&mut screen, "Discard");
+        assert!(screen.query_by_label_contains("Unsaved").is_none());
+
+        reread_settings(&mut screen);
+        missing_profile(&mut screen);
+        let (tag, profile) = view_query(&asked(&mut screen)).unwrap();
+        assert_eq!(profile, None);
+        answer_view_at(&mut screen, tag, bindings_view('e'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+        assert!(!disabled(&screen, "Profile menu"));
+    }
+}
+
+#[test]
+fn a_confirmation_timeout_consumes_its_tag_and_a_late_matching_view_is_ignored() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new(
+            "The settings view request timed out.",
+        ))),
+    );
+    let mut written = bindings_view('e');
+    written.routes.push(slow_route());
+    answer_view_at(&mut screen, tag, written);
+    screen.get_by_label(UNCONFIRMED);
+    screen.get_by_label("● Unsaved changes: slow");
+    assert!(!disabled(&screen, "Re-read settings"));
 }
 
 #[test]

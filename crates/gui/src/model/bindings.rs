@@ -4,7 +4,7 @@
 //! The view is the core's: it is read, never parsed or composed here, and the screens save one
 //! item at a time with commands that quote its revision.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use workbench_protocol::namespaces::settings::{BindingSettingsView, SettingsRevision};
 
@@ -71,13 +71,12 @@ impl Bindings {
             }
         }
         let drafted = model.dirty_routes();
-        // A conflict stays until the draft is discarded (or comes to equal the file): saving
-        // another route does not settle it, and the base below is overwritten by the file.
+        // An ordinary conflict stays until the draft is discarded or comes to equal the file.
+        // An unconfirmed save retains its draft independently of the new base.
         let held = std::mem::take(&mut model.conflicted);
-        let mut conflicted = BTreeSet::new();
+        let mut conflicted = model.unconfirmed.clone();
         for (name, candidates) in &fresh {
             if drafted.contains(name) {
-                // A draft the file already holds (a save whose result was not seen) is no conflict.
                 if model.routes.get(name) != Some(candidates)
                     && (held.contains(name) || model.base_routes.get(name) != Some(candidates))
                 {
@@ -133,9 +132,9 @@ impl Bindings {
             copy_role(&mut model.base_agents, &fresh, address);
         }
         let dirty = model.dirty_roles();
-        // As for routes: a conflict is kept until the role is discarded or matches the file.
+        // As for routes, equality with the new base cannot settle an unconfirmed save.
         let held = std::mem::take(&mut model.conflicted);
-        let mut conflicted = BTreeSet::new();
+        let mut conflicted = model.unconfirmed.clone();
         for role in ROLES.iter() {
             if dirty.contains(&role) {
                 if !role_eq(&model.agents, &fresh, role.address)

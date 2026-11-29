@@ -363,7 +363,12 @@ impl SettingsFeature {
         self.saving.remove(id);
         self.quiet_refreshes.remove(id);
         self.provider_quoted.remove(id);
-        self.modal_saves.remove(id);
+        if let Some((epoch, save)) = self.modal_saves.remove(id)
+            && epoch == self.modal_epoch
+            && let Some(modal) = &mut self.modal
+        {
+            modal.save_lost(save.job);
+        }
         if let Some(modal) = &mut self.modal {
             modal.refresh_ended(id, false);
         }

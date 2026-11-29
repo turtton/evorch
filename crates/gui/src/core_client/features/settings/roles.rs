@@ -88,6 +88,7 @@ pub(super) fn roles_body(
     state: &mut RolesUi,
     stale: Option<&str>,
     height: f32,
+    editable: bool,
 ) -> Option<RolesAction> {
     let mut action = None;
     ui.spacing_mut().item_spacing = vec2(SP_2, SP_2);
@@ -124,7 +125,9 @@ pub(super) fn roles_body(
         .auto_shrink([false, false])
         .show(&mut detail_ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(SP_2, SP_2);
-            action = detail(ui, model, state, &context);
+            action = ui
+                .add_enabled_ui(editable, |ui| detail(ui, model, state, &context))
+                .inner;
         });
     action
 }
