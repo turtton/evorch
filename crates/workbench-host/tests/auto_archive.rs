@@ -416,6 +416,74 @@ fn canonical_descendant_protections_hold_the_family() {
         assert!(!w.archived(), "{case}");
     }
 }
+// A runtime lane exists in the ledger only: the sidebar file does not list it. It must
+// still hold its lead's family.
+#[test]
+fn an_unlisted_open_lane_holds_its_lead_family() {
+    let w = World::new(1);
+    live!(w, leases, storage, host, a, c);
+    let sql = w.sql();
+    sql.execute("INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES('run-2','child','run-2',0)",[]).unwrap();
+    sql.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Message','MessageCompleted','run-2',0,'{}')",[]).unwrap();
+    sql.execute("INSERT INTO threads(thread_id,project_root,created_at_ns,updated_at_ns,source) VALUES('child',?1,0,0,'runtime')",[w.dir.path().to_string_lossy().into_owned()]).unwrap();
+    let brief=serde_json::json!({"objective":"objective","inputs":[],"deliverables":[],"acceptance_criteria":[],"constraints":[],"report_policy":"attached"}).to_string();
+    sql.execute("INSERT INTO lanes(lane_id,thread_id,origin_thread_id,origin_run_id,creation_key,request_hash,scope,lead_thread_id,policy,management_revision,brief_json,brief_revision,start_seed,root_run_id,generation,created_at_ns,updated_at_ns,last_activity_at_ns) VALUES('lane','child','thread','run-1','creation','hash','lane','thread','attached',1,?1,1,'{}','run-2',1,0,0,0)",[brief]).unwrap();
+    assert_eq!(w.store.read_unlocked().unwrap().sidebar.threads.len(), 1);
+    let r = w.drive(&mut c, &host, &a, 8 * DAY);
+    assert_eq!(r.published, 0);
+    assert!(r.holds.contains_key("OpenManagedLane"), "{:?}", r.holds);
+    assert!(!w.archived());
+}
+// Online deletion needs every family member the ledger names in the saved sidebar. A lane
+// only the ledger holds must be listed by retention itself, not by a client that reads
+// the sidebar.
+#[test]
+fn online_deletion_lists_an_unlisted_lane_instead_of_waiting_for_a_client() {
+    let w = World::new(1);
+    {
+        let lock = w.store.lock().unwrap();
+        let mut doc = w.store.read(&lock).unwrap();
+        doc.sidebar
+            .set_family_archived(&ThreadId::new("thread"), true, 0)
+            .unwrap();
+        w.store.write(&lock, &doc).unwrap();
+    }
+    live!(w, leases, storage, host, a, c);
+    let sql = w.sql();
+    sql.execute("INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) VALUES('run-2','child','run-2',0)",[]).unwrap();
+    sql.execute("INSERT INTO events(schema_version,monotonic_ns,kind,subkind,run_id,wall_clock_ns,payload) VALUES(1,0,'Message','MessageCompleted','run-2',0,'{}')",[]).unwrap();
+    sql.execute("INSERT INTO threads(thread_id,project_root,created_at_ns,updated_at_ns,source) VALUES('child',?1,0,0,'runtime')",[w.dir.path().to_string_lossy().into_owned()]).unwrap();
+    let brief=serde_json::json!({"objective":"objective","inputs":[],"deliverables":[],"acceptance_criteria":[],"constraints":[],"report_policy":"detached"}).to_string();
+    sql.execute("INSERT INTO lanes(lane_id,thread_id,origin_thread_id,origin_run_id,creation_key,request_hash,scope,lead_thread_id,policy,management_revision,brief_json,brief_revision,start_seed,root_run_id,generation,created_at_ns,updated_at_ns,last_activity_at_ns) VALUES('lane','child','thread','run-1','creation','hash','lane','thread','attached',1,?1,1,'{}','run-2',1,0,0,0)",[brief]).unwrap();
+    // A closed lane no longer holds its lead; only the missing sidebar entry can.
+    sql.execute_batch("INSERT INTO lane_closes(close_id,lane_id,payload) VALUES('close','lane','{}'); UPDATE lanes SET current_close_id='close' WHERE lane_id='lane';").unwrap();
+    w.runtime(&host)
+        .set_tombstone_guard(runtime::thread_retention::TombstoneGuard::new(
+            storage::thread_retention::TombstoneSet::default(),
+        ))
+        .unwrap();
+    c = c.with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
+        archived_delete_after_days: 1,
+        ..Default::default()
+    });
+    let mut missing = false;
+    let mut confirmed = 0;
+    for _ in 0..6 {
+        let r = c.tick(&host, Some(&a), 30 * DAY);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        missing |= r.holds.contains_key("SidebarMemberMissing");
+        confirmed += r.confirmed;
+    }
+    assert!(!missing, "the lane was never listed");
+    assert!(confirmed >= 1);
+    let tombstones = w
+        .sql()
+        .query_row("SELECT count(*) FROM thread_tombstones", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(tombstones, 2);
+}
 #[test]
 fn capability_cannot_authorize_another_mirror_writer() {
     let w = World::new(1);

@@ -598,7 +598,6 @@ impl Service {
     fn adopt_lane_threads(
         &self,
         sidebar: &mut workspace_state::SidebarState,
-        deleted: &dyn Fn(&str) -> bool,
     ) -> Result<(), String> {
         let Some(mirror) = &self.mirror else {
             return Ok(());
@@ -606,6 +605,10 @@ impl Service {
         let unlisted = mirror
             .unlisted_lane_threads(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
             .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
+        if unlisted.is_empty() {
+            return Ok(());
+        }
+        let deleted = (self.tombstones)()?;
         for (record, row) in unlisted {
             let thread = record.thread_id.clone();
             if deleted(&thread) {
@@ -794,8 +797,6 @@ impl Service {
         let before = document.clone();
         let deleted = (self.tombstones)().map_err(|e| internal(&e))?;
         document.prune_threads(&*deleted);
-        self.adopt_lane_threads(&mut document.sidebar, &*deleted)
-            .map_err(|e| internal(&e))?;
         let snapshot = self
             .repair_membership(&mut document.sidebar)
             .map_err(|e| internal(&e))?;
@@ -826,6 +827,7 @@ impl Service {
         let Some(mirror) = &self.mirror else {
             return Ok(None);
         };
+        self.adopt_lane_threads(sidebar)?;
         let snapshot = mirror
             .sidebar_projection_snapshot(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
             .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
@@ -942,8 +944,6 @@ impl Service {
         let mut document = self.store.read(&lock).map_err(store_rejection)?;
         document.prune_threads(&*deleted);
         let before = document.sidebar.clone();
-        self.adopt_lane_threads(&mut document.sidebar, &*deleted)
-            .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;
         let snapshot = self
             .repair_membership(&mut document.sidebar)
             .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;

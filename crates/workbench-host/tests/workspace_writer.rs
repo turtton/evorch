@@ -1256,7 +1256,7 @@ fn attached_lane_fixture() -> (Fixture, storage::Storage, storage::lanes::LaneRe
                 report_policy: LanePolicy::Attached,
             },
             start_seed: "seed".into(),
-            project_id: Some("p1".into()),
+            project_id: None,
             project_root: Some(f.root.to_string_lossy().into_owned()),
             title: Some("lane".into()),
             at_ns: 1,
@@ -1779,7 +1779,9 @@ fn a_lane_thread_only_the_ledger_holds_is_listed_with_its_lead_and_not_rewritten
         Some(wire_thread("lead")),
         "the lane joins its lead's family"
     );
-    let listed = std::fs::read(f.config.join("sidebar.json")).unwrap();
+    let path = f.config.join("sidebar.json");
+    let listed = std::fs::read(&path).unwrap();
+    let saved_at = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert!(
         f.on_disk()
             .sidebar
@@ -1788,8 +1790,12 @@ fn a_lane_thread_only_the_ledger_holds_is_listed_with_its_lead_and_not_rewritten
             .any(|t| t.id == ThreadId::new("lane-thread"))
     );
 
-    // Listed already: reading again changes nothing on disk.
+    // Listed already: reading again neither changes nor rewrites the file.
     assert_eq!(f.detail("lane-thread"), detail);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        saved_at
+    );
     assert_eq!(
         std::fs::read(f.config.join("sidebar.json")).unwrap(),
         listed

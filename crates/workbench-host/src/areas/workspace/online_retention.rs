@@ -65,6 +65,27 @@ impl WorkspaceArea {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|id| guard.check_thread(id).is_ok());
         }
+        // Same repair and save as a sidebar read: a lane only the ledger holds would
+        // otherwise be a family member the saved file lacks (SidebarMemberMissing) until
+        // some client happened to read the sidebar.
+        let before_repair = document.clone();
+        let snapshot = service
+            .repair_membership(&mut document.sidebar)
+            .map_err(|_| "LaneLedgerUnavailable")?;
+        let repaired = document != before_repair;
+        if repaired {
+            service
+                .store
+                .write(&lock, &document)
+                .map_err(|_| "SidebarRepairPending")?;
+            service.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        if repaired
+            || service.needs_projection.load(Ordering::Relaxed)
+            || snapshot.as_ref().is_some_and(|s| s.projection_pending)
+        {
+            service.project_saved(&lock, &mut document, snapshot);
+        }
         let mut threads = sidebar_threads(&document.sidebar);
         if let Some(closure) = closure {
             threads.retain(|t| closure.threads.contains(&t.thread_id));
