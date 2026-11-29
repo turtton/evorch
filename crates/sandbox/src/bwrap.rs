@@ -361,7 +361,7 @@ mod tests {
     }
 
     pub(super) fn sandbox(config: BwrapConfig) -> BwrapSandbox {
-        let owned = Arc::new(crate::scratch::Scratch::new().unwrap());
+        let owned = Arc::new(crate::scratch::Scratch::in_temporary_base().unwrap());
         BwrapSandbox {
             program: PathBuf::from("bwrap"),
             config,

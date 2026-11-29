@@ -1,7 +1,11 @@
 //! Opt-in scratch root format. Unmarked roots are never adopted by the collector.
 use super::{cleanup, euid};
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, open, openat, statat,
+use rustix::{
+    fs::{
+        AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, flock, fstat, open,
+        openat, renameat_with, statat, unlinkat,
+    },
+    io::Errno,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,10 +13,11 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::{
-        fd::OwnedFd,
+        fd::{AsFd, OwnedFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -30,6 +35,8 @@ pub(super) enum Kind {
     Fixed,
     Ephemeral,
     Standalone,
+    /// `/var/tmp/evo-attachments-<uid>-<sha256 of owner>`, reclaimed with its owner.
+    Attachments,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,18 +53,49 @@ impl Format {
             owner: owner.map(|p| p.as_os_str().as_bytes().to_vec()),
         }
     }
-    pub(super) fn write(&self, fd: &OwnedFd) -> io::Result<()> {
+    /// Publish the marker in one step, so a reader never sees a partial or empty one.
+    /// An existing marker is never replaced ([`io::ErrorKind::AlreadyExists`]).
+    pub(super) fn write(&self, fd: impl AsFd) -> io::Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let fd = fd.as_fd();
         let bytes = serde_json::to_vec(self)?;
         if bytes.len() as u64 > LIMIT {
             return Err(invalid());
         }
-        let marker = openat(
+        let staged = format!(
+            "{MARKER}.tmp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let file = openat(
             fd,
-            MARKER,
+            &staged,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?;
-        fs::File::from(marker).write_all(&bytes)
+        let published = fs::File::from(file).write_all(&bytes).and_then(|()| {
+            renameat_with(fd, &staged, fd, MARKER, RenameFlags::NOREPLACE).map_err(io::Error::from)
+        });
+        if published.is_err() {
+            let _ = unlinkat(fd, &staged, AtFlags::empty());
+        }
+        published
+    }
+    /// Write the marker unless the directory already has an entry by that name, whatever
+    /// it is: an existing marker is judged by the collector, never overwritten here.
+    /// Returns whether this call wrote it.
+    pub(super) fn ensure(&self, fd: impl AsFd) -> io::Result<bool> {
+        let fd = fd.as_fd();
+        match statat(fd, MARKER, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(false),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match self.write(fd) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 fn invalid() -> io::Error {
@@ -128,13 +166,19 @@ fn read(fd: &OwnedFd) -> io::Result<(Stat, Vec<u8>, Format, SystemTime)> {
     }
     Ok((s, bytes, format, modified))
 }
+fn hex(bytes: &[u8], len: usize) -> bool {
+    bytes.len() == len
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
 fn kind(name: &[u8]) -> Option<Kind> {
+    if let Some(digest) = name.strip_prefix(format!("evo-attachments-{}-", euid()).as_bytes()) {
+        return hex(digest, 64).then_some(Kind::Attachments);
+    }
     let suffix = name.strip_prefix(format!("evo-{}-", euid()).as_bytes());
     if let Some(s) = suffix {
-        if s.len() == 8
-            && s.iter()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-        {
+        if hex(s, 8) {
             return Some(Kind::Fixed);
         }
         if s.len() == 6 && s.iter().all(u8::is_ascii_alphanumeric) {
@@ -145,7 +189,7 @@ fn kind(name: &[u8]) -> Option<Kind> {
     (s.len() == 6 && s.iter().all(u8::is_ascii_alphanumeric)).then_some(Kind::Standalone)
 }
 fn owner_absent(format: &Format, name: &[u8], fd: &OwnedFd) -> io::Result<bool> {
-    if format.kind != Kind::Fixed {
+    if !matches!(format.kind, Kind::Fixed | Kind::Attachments) {
         return Ok(format.owner.is_none());
     }
     let Some(owner) = &format.owner else {
@@ -159,17 +203,24 @@ fn owner_absent(format: &Format, name: &[u8], fd: &OwnedFd) -> io::Result<bool> 
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if name != format!("evo-{}-{}", euid(), &digest[..8]).as_bytes() {
-        return Ok(false);
-    }
-    let marker = openat(
-        fd,
-        super::IDENTITY_MARKER,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?;
-    if super::read_marker_fd(marker)? != digest {
-        return Ok(false);
+    if format.kind == Kind::Attachments {
+        // The name is the owner's full digest; attachments carry no identity marker.
+        if name != format!("evo-attachments-{}-{digest}", euid()).as_bytes() {
+            return Ok(false);
+        }
+    } else {
+        if name != format!("evo-{}-{}", euid(), &digest[..8]).as_bytes() {
+            return Ok(false);
+        }
+        let marker = openat(
+            fd,
+            super::IDENTITY_MARKER,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        if super::read_marker_fd(marker)? != digest {
+            return Ok(false);
+        }
     }
     // Only a definitive ENOENT qualifies; permission/mount lookup errors retain it.
     match fs::symlink_metadata(path) {

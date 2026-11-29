@@ -200,15 +200,20 @@ mod tests {
             artifacts_dir: None,
             policy: ThreadRetentionPolicy::default(),
         };
-        let scratch = runtime::scratch::ThreadScratch::for_ownership_root(&root).unwrap();
+        let scratch =
+            runtime::scratch::ThreadScratch::for_ownership_root_in(dir.path(), &root).unwrap();
         let thread = scratch.thread_dir("cold-thread");
         let canonical = root.canonicalize().unwrap();
         let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-        let prepared =
-            sandbox::scratch::ScratchRoot::fixed_for_owner(&digest[..8], &digest, &canonical)
-                .unwrap()
-                .prepare(thread.file_name().unwrap().to_str().unwrap())
-                .unwrap();
+        let prepared = sandbox::scratch::ScratchRoot::fixed_for_owner_in(
+            dir.path(),
+            &digest[..8],
+            &digest,
+            &canonical,
+        )
+        .unwrap()
+        .prepare(thread.file_name().unwrap().to_str().unwrap())
+        .unwrap();
         assert_eq!(prepared, thread);
         let marker = thread.join("sentinel");
         std::fs::write(&marker, b"existing scratch").unwrap();

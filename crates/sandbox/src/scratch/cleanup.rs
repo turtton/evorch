@@ -230,7 +230,7 @@ pub(super) fn service() -> &'static CleanupService {
     SERVICE.get_or_init(|| CleanupService::new(DELAY))
 }
 /// Request an asynchronous scan of marked, expired scratch roots at cold startup.
-/// No attachments or unmarked legacy directories are collected.
+/// Unmarked legacy directories are never collected; attachments roots only once marked.
 pub fn request_orphan_scratch_cleanup() -> io::Result<()> {
     service().request_orphans(Path::new("/var/tmp"), std::time::SystemTime::now())
 }

@@ -177,7 +177,9 @@ fn archive_fixture() -> (
         1,
     )
     .unwrap();
-    let scratch = Arc::new(crate::scratch::ThreadScratch::for_ownership_root(&root).unwrap());
+    let scratch = Arc::new(
+        crate::scratch::ThreadScratch::for_ownership_root_in(dir.sockets(), &root).unwrap(),
+    );
     let archive = crate::scratch::archive::ArchiveService::new(
         &scratch,
         crate::scratch::archive::authority(config.clone(), root, sidebar, leases, scratch.clone()),

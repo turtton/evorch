@@ -210,22 +210,31 @@ impl PrivateDirectory {
 #[derive(Debug, Clone)]
 pub struct AttachmentRoot {
     path: PathBuf,
+    /// Set for a root named after its scope: the orphan collector may reclaim it
+    /// once this path no longer exists.
+    owner: Option<PathBuf>,
 }
 
 impl AttachmentRoot {
     pub fn for_scope(scope: &Path) -> Self {
+        Self::for_scope_in(Path::new("/var/tmp"), scope)
+    }
+
+    /// [`Self::for_scope`] under a caller-chosen base instead of `/var/tmp`.
+    pub fn for_scope_in(base: &Path, scope: &Path) -> Self {
         Self {
-            path: PathBuf::from("/var/tmp").join(format!(
+            path: base.join(format!(
                 "evo-attachments-{}-{}",
                 rustix::process::geteuid().as_raw(),
                 digest(scope.as_os_str().as_encoded_bytes())
             )),
+            owner: Some(scope.to_owned()),
         }
     }
 
     /// A caller-owned private parent, useful for isolated tests.
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, owner: None }
     }
 
     pub fn path(&self) -> &Path {
@@ -254,7 +263,11 @@ impl AttachmentRoot {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
-        PrivateDirectory::open(&self.path)
+        let directory = PrivateDirectory::open(&self.path)?;
+        if let Some(owner) = &self.owner {
+            crate::scratch::mark_attachments(&directory.file, owner)?;
+        }
+        Ok(directory)
     }
 
     pub fn thread(&self, thread: &str) -> io::Result<PrivateDirectory> {

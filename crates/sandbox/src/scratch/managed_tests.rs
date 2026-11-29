@@ -22,27 +22,29 @@ fn old() -> SystemTime {
 fn now() -> SystemTime {
     old() + TTL + Duration::from_secs(1)
 }
+fn owner_digest(owner: &Path) -> String {
+    Sha256::digest(owner.as_os_str().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 fn fixture(base: &Path, kind: Kind, owner: Option<&Path>) -> PathBuf {
-    let suffix = match kind {
-        Kind::Fixed => {
-            let digest: String = Sha256::digest(owner.unwrap().as_os_str().as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            format!("{}-{}", euid(), &digest[..8])
-        }
-        Kind::Ephemeral => format!("{}-a1B2c3", euid()),
-        Kind::Standalone => "Zx9876".into(),
+    let name = match kind {
+        Kind::Fixed => format!("evo-{}-{}", euid(), &owner_digest(owner.unwrap())[..8]),
+        Kind::Ephemeral => format!("evo-{}-a1B2c3", euid()),
+        Kind::Standalone => "evo-Zx9876".into(),
+        Kind::Attachments => format!(
+            "evo-attachments-{}-{}",
+            euid(),
+            owner_digest(owner.unwrap())
+        ),
     };
-    let path = base.join(format!("evo-{suffix}"));
+    let path = base.join(name);
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     let fd = open(&path, FLAGS, Mode::empty()).unwrap();
     Format::new(kind, owner).write(&fd).unwrap();
-    if let Some(owner) = owner {
-        let digest: String = Sha256::digest(owner.as_os_str().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+    if let (Kind::Fixed, Some(owner)) = (kind, owner) {
+        let digest = owner_digest(owner);
         fs::write(path.join(IDENTITY_MARKER), digest).unwrap();
         fs::set_permissions(
             path.join(IDENTITY_MARKER),
@@ -116,7 +118,7 @@ fn orphan_scratch_unmarked_wrong_names_attachments_and_top_level_trash_are_retai
         let path = temp.path().join(name);
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         Format::new(Kind::Standalone, None)
-            .write(&open(&path, FLAGS, Mode::empty()).unwrap())
+            .write(open(&path, FLAGS, Mode::empty()).unwrap())
             .unwrap();
         modified(&path.join(MARKER), old());
     }
@@ -181,7 +183,7 @@ fn orphan_scratch_marker_round_trips_a_long_non_utf8_owner_within_its_bound() {
     let temp = tempfile::tempdir().unwrap();
     let owner = PathBuf::from(std::ffi::OsString::from_vec([b'/', 0xff].repeat(2047)));
     Format::new(Kind::Fixed, Some(&owner))
-        .write(&open(temp.path(), FLAGS, Mode::empty()).unwrap())
+        .write(open(temp.path(), FLAGS, Mode::empty()).unwrap())
         .unwrap();
     let encoded = fs::read(temp.path().join(MARKER)).unwrap();
     assert!(encoded.len() > 8192);
@@ -410,7 +412,7 @@ fn orphan_scratch_worker_queues_while_stopped_and_rescans_after_resume() {
     assert!(!path.exists());
 }
 #[test]
-fn orphan_scratch_fixed_marker_is_new_only_and_hidden_from_normal_sweeps() {
+fn orphan_scratch_fixed_marker_is_added_to_new_and_existing_roots_and_hidden_from_normal_sweeps() {
     let temp = tempfile::tempdir().unwrap();
     for existing in [true, false] {
         let parent = temp.path().join(if existing { "existing" } else { "new" });
@@ -421,11 +423,21 @@ fn orphan_scratch_fixed_marker_is_new_only_and_hidden_from_normal_sweeps() {
         let mut root = ScratchRoot::at(parent.clone()).identified("full-digest");
         root.managed = Some(Format::new(Kind::Fixed, Some(&temp.path().join("owner"))));
         root.prepare("thread").unwrap();
+        root.prepare("again").unwrap();
         for name in root.names().unwrap() {
             root.remove_bounded(&name, usize::MAX).unwrap();
         }
-        assert_eq!(parent.join(MARKER).exists(), !existing);
+        assert!(parent.join(MARKER).exists(), "existing={existing}");
         assert!(parent.join(IDENTITY_MARKER).exists());
+        let marker = fs::metadata(parent.join(MARKER)).unwrap();
+        assert_eq!(marker.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::os::unix::fs::MetadataExt::nlink(&marker), 1);
+        let mut entries: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [MARKER, IDENTITY_MARKER], "no staged marker left");
     }
     let chosen = ScratchRoot::at(temp.path().join("chosen"));
     chosen.prepare("thread").unwrap();
@@ -495,4 +507,202 @@ fn orphan_scratch_marker_replaced_during_unlink_keeps_root_discoverable() {
     );
     assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
     assert!(path.join(MARKER).exists());
+}
+
+fn identified_legacy(base: &Path, owner: &Path) -> (String, ScratchRoot) {
+    let digest = owner_digest(owner);
+    let legacy =
+        ScratchRoot::at(base.join(format!("evo-{}-{}", euid(), &digest[..8]))).identified(&digest);
+    (digest, legacy)
+}
+
+// Given: an identity-only fixed root made before markers existed / When: its owner prepares
+// it again / Then: it is adopted, kept while in use or while the owner exists, and
+// collected only after both are gone
+#[test]
+fn orphan_scratch_existing_unmarked_fixed_root_is_adopted_and_then_collected() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = temp.path().join("owner");
+    let (digest, legacy) = identified_legacy(temp.path(), &owner);
+    let parent = legacy.parent().to_owned();
+    legacy.prepare("thread").unwrap();
+    drop(legacy);
+    assert!(!parent.join(MARKER).exists());
+    modified(&parent.join(IDENTITY_MARKER), old());
+    collect(temp.path(), now());
+    assert!(parent.exists(), "an unmarked root is never collected");
+
+    let root = ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, &owner).unwrap();
+    assert_eq!(root.parent(), parent);
+    let dir = root.prepare("thread").unwrap();
+    fs::write(dir.join("file"), "x").unwrap();
+    assert!(parent.join(MARKER).is_file());
+    modified(&parent.join(MARKER), old());
+    collect(temp.path(), now());
+    assert!(
+        parent.join("thread/file").exists(),
+        "a user holds the lease"
+    );
+
+    drop(root);
+    fs::create_dir(&owner).unwrap();
+    collect(temp.path(), now());
+    assert!(
+        parent.join("thread/file").exists(),
+        "the owner still exists"
+    );
+    fs::remove_dir(&owner).unwrap();
+    collect(temp.path(), now());
+    assert!(!parent.exists());
+}
+
+// Given: unsafe parents or markers / When: preparing an owned fixed root / Then: nothing
+// is written through a link or over an existing entry, and a non-private parent is refused
+#[test]
+fn orphan_scratch_adoption_refuses_unsafe_parents_and_keeps_existing_marker_entries() {
+    let owner = Path::new("/nonexistent-owner");
+    let digest = owner_digest(owner);
+    let new_root =
+        |base: &Path| ScratchRoot::fixed_for_owner_in(base, &digest[..8], &digest, owner).unwrap();
+    let prepare_legacy = |base: &Path| {
+        let (_, legacy) = identified_legacy(base, owner);
+        legacy.prepare("thread").unwrap();
+        legacy.parent().to_owned()
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let parent = prepare_legacy(temp.path());
+    symlink(outside.path().join("target"), parent.join(MARKER)).unwrap();
+    new_root(temp.path()).prepare("thread").unwrap();
+    assert!(parent.join(MARKER).symlink_metadata().unwrap().is_symlink());
+    assert!(!outside.path().join("target").exists());
+    modified(&parent.join(IDENTITY_MARKER), old());
+    collect(temp.path(), now());
+    assert!(parent.exists(), "a linked marker is never trusted");
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = prepare_legacy(temp.path());
+    fs::write(parent.join(MARKER), "junk").unwrap();
+    new_root(temp.path()).prepare("thread").unwrap();
+    assert_eq!(fs::read(parent.join(MARKER)).unwrap(), b"junk");
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = prepare_legacy(temp.path());
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(new_root(temp.path()).prepare("thread").is_err());
+    assert!(!parent.join(MARKER).exists());
+
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+    let parent = temp.path().join(format!("evo-{}-{}", euid(), &digest[..8]));
+    symlink(&real, &parent).unwrap();
+    assert!(new_root(temp.path()).prepare("thread").is_err());
+    assert!(!real.join(MARKER).exists());
+}
+
+// Given: several processes preparing the same unmarked root / When: they race / Then: one
+// publishes the marker and every other sees it, never a partial one
+#[test]
+fn orphan_scratch_concurrent_adoption_publishes_the_marker_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("root");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let fd = open(&dir, FLAGS, Mode::empty()).unwrap();
+    let format = Format::new(Kind::Fixed, Some(&temp.path().join("owner")));
+    let barrier = std::sync::Barrier::new(8);
+    let wrote = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    format.ensure(&fd).unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|wrote| *wrote)
+            .count()
+    });
+    assert_eq!(wrote, 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+// Given: an attachments root named after its scope, made before markers existed / When:
+// it is prepared / Then: it is marked, kept while the owner exists and collected with its
+// contents after the owner is gone
+#[test]
+fn orphan_scratch_attachments_root_is_marked_and_collected_with_its_missing_owner() {
+    use crate::attachments::AttachmentRoot;
+    use rustix::fs::OFlags;
+    let temp = tempfile::tempdir().unwrap();
+    let owner = temp.path().join("owner");
+    let root = AttachmentRoot::for_scope_in(temp.path(), &owner);
+    let path = root.path().to_owned();
+    let legacy = AttachmentRoot::at(path.clone());
+    legacy.files("thread").unwrap();
+    assert!(!path.join(MARKER).exists());
+
+    let files = root.files("thread").unwrap();
+    files
+        .file("a.txt", OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)
+        .unwrap();
+    drop(root.lock_thread("thread").unwrap());
+    assert!(path.join(MARKER).is_file());
+    modified(&path.join(MARKER), old());
+
+    fs::create_dir(&owner).unwrap();
+    collect(temp.path(), now());
+    assert!(
+        files.path().join("a.txt").exists(),
+        "the owner still exists"
+    );
+    fs::remove_dir(&owner).unwrap();
+    collect(temp.path(), now());
+    assert!(!path.exists());
+}
+
+// Given: attachments roots that are unsafe or not what their name claims / When: preparing
+// or collecting / Then: nothing is marked through a link or loosened, and nothing is deleted
+#[test]
+fn orphan_scratch_attachments_unsafe_roots_are_refused_and_mismatched_names_retained() {
+    use crate::attachments::AttachmentRoot;
+    let owner = Path::new("/nonexistent-owner");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = AttachmentRoot::for_scope_in(temp.path(), owner);
+    root.files("thread").unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(root.path().join(MARKER)).unwrap();
+    assert!(root.files("thread").is_err());
+    assert!(
+        !root.path().join(MARKER).exists(),
+        "a loose root is not adopted"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = AttachmentRoot::for_scope_in(temp.path(), owner);
+    let real = temp.path().join("real");
+    fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+    symlink(&real, root.path()).unwrap();
+    assert!(root.files("thread").is_err());
+    assert!(!real.join(MARKER).exists());
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = AttachmentRoot::for_scope_in(temp.path(), owner);
+    root.files("thread").unwrap();
+    modified(&root.path().join(MARKER), old());
+    let renamed = temp
+        .path()
+        .join(format!("evo-attachments-{}-{}", euid(), "b".repeat(64)));
+    fs::rename(root.path(), &renamed).unwrap();
+    collect(temp.path(), now());
+    assert!(renamed.join(AttachmentRoot::thread_name("thread")).exists());
+    assert!(
+        renamed.join(MARKER).exists(),
+        "the name must be the owner's digest"
+    );
 }

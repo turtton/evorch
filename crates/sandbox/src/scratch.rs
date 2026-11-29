@@ -99,25 +99,29 @@ impl ScratchRoot {
     /// # Errors
     /// Rejects a `scope` that is not a short ASCII alphanumeric name.
     pub fn fixed(scope: &str, identity: &str) -> io::Result<Self> {
-        if scope.is_empty()
-            || scope.len() > 64
-            || !scope.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "scratch scope must be 1-64 ASCII alphanumeric characters",
-            ));
-        }
+        check_scope(scope)?;
         Ok(
             Self::at(PathBuf::from(format!("/var/tmp/evo-{}-{scope}", euid())))
                 .identified(identity),
         )
     }
 
-    /// A fixed root whose newly-created directory can be reclaimed after its owner disappears.
-    /// Existing directories are never marked retroactively.
+    /// A fixed root whose directory can be reclaimed after its owner disappears.
+    /// [`Self::prepare`] marks the directory, also when it already existed unmarked.
     pub fn fixed_for_owner(scope: &str, identity: &str, owner: &Path) -> io::Result<Self> {
-        let mut root = Self::fixed(scope, identity)?;
+        Self::fixed_for_owner_in(Path::new("/var/tmp"), scope, identity, owner)
+    }
+
+    /// [`Self::fixed_for_owner`] under a caller-chosen base instead of `/var/tmp`,
+    /// such as a test's temporary directory.
+    pub fn fixed_for_owner_in(
+        base: &Path,
+        scope: &str,
+        identity: &str,
+        owner: &Path,
+    ) -> io::Result<Self> {
+        check_scope(scope)?;
+        let mut root = Self::at(base.join(format!("evo-{}-{scope}", euid()))).identified(identity);
         root.managed = Some(managed::Format::new(managed::Kind::Fixed, Some(owner)));
         Ok(root)
     }
@@ -198,15 +202,17 @@ impl ScratchRoot {
             .lease
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let created = private_dir(&self.parent)?;
+        private_dir(&self.parent)?;
         if lease.is_none() {
             *lease = Some(managed::Lease::acquire(&self.parent)?);
         }
         let held = lease.as_ref().expect("lease acquired");
         held.validate(&self.parent)?;
         self.check_identity(true)?;
-        if created && let Some(format) = &self.managed {
-            format.write(held.fd())?;
+        // The identity check above proved the parent is this owner's, so an existing
+        // unmarked one can be adopted by the collector from now on.
+        if let Some(format) = &self.managed {
+            format.ensure(held.fd())?;
         }
         private_dir(&dir)?;
         ensure_layout(&dir)?;
@@ -480,6 +486,9 @@ pub(super) struct Scratch {
     path: PathBuf,
     identity: cleanup::Identity,
     _lease: managed::Lease,
+    /// Declared last so the directory outlives the lease and the exact-removal request.
+    #[cfg(test)]
+    _base: Option<tempfile::TempDir>,
 }
 
 impl Scratch {
@@ -501,7 +510,18 @@ impl Scratch {
             path,
             identity,
             _lease: lease,
+            #[cfg(test)]
+            _base: None,
         })
+    }
+
+    /// A scratch under a temporary directory that goes away with it, instead of `/var/tmp`.
+    #[cfg(test)]
+    pub(super) fn in_temporary_base() -> io::Result<Self> {
+        let base = tempfile::tempdir()?;
+        let mut scratch = Self::new_in(base.path())?;
+        scratch._base = Some(base);
+        Ok(scratch)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -513,6 +533,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         cleanup::service().request_exact(&self.path, self.identity);
     }
+}
+
+/// Let the orphan collector reclaim an attachments root once `owner` is gone. `directory`
+/// is an already validated private directory; an existing marker is left as it is.
+pub(crate) fn mark_attachments(directory: impl std::os::fd::AsFd, owner: &Path) -> io::Result<()> {
+    managed::Format::new(managed::Kind::Attachments, Some(owner)).ensure(directory)?;
+    Ok(())
 }
 
 /// Keep HOME and Cargo's lock directory on disk.
@@ -532,6 +559,19 @@ pub(super) fn ensure_layout(dir: &Path) -> io::Result<()> {
             Err(e) => return Err(e.into()),
         }
         fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(())
+}
+
+fn check_scope(scope: &str) -> io::Result<()> {
+    if scope.is_empty()
+        || scope.len() > 64
+        || !scope.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "scratch scope must be 1-64 ASCII alphanumeric characters",
+        ));
     }
     Ok(())
 }
