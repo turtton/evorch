@@ -4,7 +4,8 @@
 use event_bus::AgentMessageKind;
 use serde::Deserialize;
 
-use super::{DispatchResult, EmptyArgs, error, parse, parse_run_id, serialize, success};
+use super::runs::waiting::{PreviewRedactions, inbox_snapshot};
+use super::{DispatchResult, EmptyArgs, error, parse, parse_run_id, success};
 use crate::AgentRuntime;
 use crate::agent_loop::LoopState;
 
@@ -122,15 +123,14 @@ pub(super) fn inbox(
     if let Err(message) = parse::<EmptyArgs>(input) {
         return error(message);
     }
-    let mut redacted = false;
-    match super::runs::waiting::inbox_snapshot(runtime, state.caller_run_id(), &mut redacted) {
+    let mut previews = PreviewRedactions::default();
+    match inbox_snapshot(runtime, state.caller_run_id(), &mut previews) {
         Ok((messages, queued)) => {
             // Received messages are new input, like a wait that returned them.
             if !messages.is_empty() {
                 state.budget.mark_progress();
             }
-            let mut dispatch = serialize(&messages);
-            dispatch.result.note_agent_redactions(redacted);
+            let mut dispatch = previews.serialize(&serde_json::Value::Array(messages));
             dispatch.observations.messages = queued;
             dispatch
         }

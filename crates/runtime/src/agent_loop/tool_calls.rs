@@ -1000,6 +1000,7 @@ impl LoopState {
                             Err(error) => Err(meta::DispatchResult {
                                 observations: Default::default(),
                                 result: ToolResult::error(error),
+                                live_content: None,
                                 terminal: meta::Terminal::Continue,
                             }),
                         };
@@ -1306,7 +1307,7 @@ impl LoopState {
                         self.meta_call_id = Some(id.clone());
                         let dispatch = meta::dispatch(self, &name, input).await;
                         self.meta_call_id = None;
-                        self.ledger_tool_completed(&name, &id, &dispatch.result);
+                        self.ledger_meta_completed(&name, &id, &dispatch);
                         let error_class = self.record_tool_outcome(&name, &dispatch.result, None);
                         if let Some(input) = progress_input
                             && self.observe_progress(&name, &input, &dispatch.result)

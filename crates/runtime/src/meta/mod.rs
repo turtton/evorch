@@ -57,8 +57,19 @@ pub(crate) enum Terminal {
 
 pub(crate) struct DispatchResult {
     pub(crate) result: ToolResult,
+    /// Legacy owner preview, for the live completion event only.
+    pub(crate) live_content: Option<Box<str>>,
     pub(crate) terminal: Terminal,
     pub(crate) observations: Observations,
+}
+
+impl DispatchResult {
+    fn set_legacy_preview(&mut self, content: String) {
+        if content != self.result.content {
+            self.result.note_agent_redactions(true);
+            self.live_content = Some(content.into_boxed_str());
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -127,6 +138,7 @@ fn finish(
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::success(&args.result),
+        live_content: None,
         terminal: Terminal::Finish(args.result),
     }
 }
@@ -183,6 +195,7 @@ pub(super) fn success(content: impl Into<String>) -> DispatchResult {
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::success(content),
+        live_content: None,
         terminal: Terminal::Continue,
     }
 }
@@ -191,6 +204,7 @@ pub(super) fn error(content: impl Into<String>) -> DispatchResult {
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::error(content),
+        live_content: None,
         terminal: Terminal::Continue,
     }
 }

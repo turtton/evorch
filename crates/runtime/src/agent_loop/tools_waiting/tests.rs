@@ -81,6 +81,147 @@ async fn target_completion_while_parked_does_not_observe_or_rewind_its_generatio
     parked.await;
 }
 
+#[tokio::test]
+async fn bounded_wait_keeps_the_live_preview_but_protects_the_saved_result_and_artifact() {
+    let (release, child_gate) = tokio::sync::oneshot::channel();
+    let (dir, storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_with_child(
+            "bounded-wait.db",
+            false,
+            Some((child_gate, "safe child response".into())),
+        )
+        .await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    state.channels.cancel_rx = cancel_rx;
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let parent = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(parent).unwrap().publication();
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        runtime.wait(child).await,
+        Ok(event_bus::AgentRunPhase::Done)
+    );
+    let first = ["AK", "IA", &"A".repeat(16)].concat();
+    let second = ["gh", "o_", &"b".repeat(36)].concat();
+    let padding = " finding".repeat(600);
+    runtime.seed_terminal_output_for_test(child, format!("before {first}{second}{padding}"));
+    let call_id = "bounded-wait";
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![call(
+            call_id,
+            "wait",
+            json!({"run_ids":[child.to_string()]}),
+        )],
+    });
+    state.recovery_waits = state.pending_waits().unwrap();
+    let bus = runtime.event_bus();
+    let mut live = bus.subscribe();
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        bus,
+        storage,
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "bounded-wait"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(state.resume_recovery_waits().await);
+    let parent = parent.to_string();
+    let completion = |event: &event_bus::Event| match &event.kind {
+        event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+            tool_name,
+            call_id: id,
+            run_id,
+            output,
+            is_error: false,
+            ..
+        }) if tool_name == "wait"
+            && id == call_id
+            && run_id.as_deref() == Some(parent.as_str()) =>
+        {
+            output.clone()
+        }
+        _ => None,
+    };
+    let live = live
+        .drain_pending_snapshot()
+        .iter()
+        .find_map(completion)
+        .expect("live wait completion");
+    let live_json: serde_json::Value = serde_json::from_str(&live).expect("live wait JSON");
+    let preview = live_json["runs"][0]["output"]
+        .as_str()
+        .expect("live preview");
+    let (prefix, reference) = preview
+        .split_once("\n[Output artifact: ")
+        .expect("artifact suffix");
+    let path = reference
+        .strip_suffix("; read the remaining content there]")
+        .expect("artifact path");
+    let artifact = std::fs::read_to_string(path).expect("shared artifact");
+    std::fs::remove_file(path).expect("remove test artifact");
+    let legacy = format!("before [REDACTED:aws-access-key-id]{second}{padding}");
+    let available = 4096 - (preview.len() - prefix.len());
+    assert!(
+        prefix == &legacy[..available],
+        "live preview differs from one-pass redaction"
+    );
+    let safe = format!("before [REDACTED:aws-access-key-id][REDACTED:github-token]{padding}");
+    assert!(artifact == safe, "shared artifact was not fully redacted");
+
+    let parts = state
+        .context
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == call_id => Some(content),
+            _ => None,
+        })
+        .expect("wait result in history");
+    let [
+        providers::ToolResultContent::Text { text: body },
+        providers::ToolResultContent::Text { text: notice },
+    ] = parts.as_slice()
+    else {
+        panic!("expected exactly one body and one notice");
+    };
+    assert_eq!(notice, tools::result::REDACTION_NOTICE);
+    let mut agent: serde_json::Value = serde_json::from_str(body).expect("agent wait JSON");
+    assert!(
+        agent["runs"][0]["output"].as_str().is_some_and(
+            |output| output == format!("{}\n[Output artifact: {reference}", &safe[..available])
+        ),
+        "agent preview is not the fully redacted text with the same artifact"
+    );
+    agent["runs"][0]["output"] = json!(preview);
+    assert!(
+        live == agent.to_string(),
+        "live wait bytes differ outside the preview"
+    );
+
+    writer.flush().expect("flush wait completion");
+    let db = storage::Database::open(&storage::StorageConfig {
+        db_path: dir.path().join("bounded-wait.db"),
+        ..Default::default()
+    })
+    .unwrap();
+    let rows = db.events_all_ordered().unwrap();
+    let saved = rows.iter().find_map(|row| completion(&row.event));
+    assert!(
+        saved.as_deref() == Some(body.as_str()),
+        "saved wait differs from agent preview"
+    );
+}
+
 struct UnobservedShell;
 #[async_trait::async_trait]
 impl tools::Tool for UnobservedShell {

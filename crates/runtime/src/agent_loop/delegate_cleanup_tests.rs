@@ -310,6 +310,7 @@ async fn rejected_waiting_transition_drains_all_spawned_children() {
             Err(crate::meta::DispatchResult {
                 observations: Default::default(),
                 result: tools::ToolResult::error("invalid child"),
+                live_content: None,
                 terminal: crate::meta::Terminal::Continue,
             }),
             second,
@@ -525,6 +526,7 @@ async fn partial_delegate_wave_records_its_wait_then_the_skipped_tail_in_call_or
         .send(crate::meta::DispatchResult {
             result: tools::ToolResult::success("Done"),
             observations: Default::default(),
+            live_content: None,
             terminal: crate::meta::Terminal::Continue,
         })
         .ok()

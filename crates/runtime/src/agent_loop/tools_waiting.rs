@@ -174,8 +174,8 @@ impl LoopState {
             let results = Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await;
             self.meta_call_id = None;
             for (id, dispatch) in results {
+                self.ledger_meta_completed(&wait.continuation.tool_name, &id, &dispatch);
                 let result = dispatch.result;
-                self.ledger_tool_completed(&wait.continuation.tool_name, &id, &result);
                 dispatch
                     .observations
                     .present_result(self, id.clone(), result);
