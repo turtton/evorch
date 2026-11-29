@@ -520,6 +520,38 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
         s[1].1 >= s[0].0 && s[2].1 >= s[1].0 && f[1].1 >= f[0].0,
         "source={s:?}; fork={f:?}"
     );
+    // A thread whose lineage says lane but that the lane ledger does not list (the ledger
+    // row is gone, the lineage stays for good) is a lane's thread all the same: the summary
+    // says so and the branch is refused for the same reason.
+    {
+        let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE threads SET lineage_kind = 'lane' WHERE thread_id = 'source'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let sub = subscribe(&core);
+    let summary = sub
+        .started
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SnapshotItem::Thread(t) if t.id.as_str() == "source" => Some(t),
+            _ => None,
+        })
+        .expect("the thread is in the snapshot");
+    assert!(summary.lane, "{summary:?}");
+    drop(sub);
+    let refused = command(&core, branch_into("p", "from-lane", &point)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("lane"), "{refused:?}");
     core.shutdown().await.unwrap();
     // Shutdown joins auxiliary work, including any title task accidentally
     // spawned by the first child input when a quick model is configured.

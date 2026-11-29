@@ -311,3 +311,13 @@ mod binding_observation_tests {
         assert!(!table.observe().is_current());
     }
 }
+
+/// Whether a thread belongs to a lane: it is in the lane ledger, or its lineage says so. The
+/// projection's lane mark and the refusal of a branch from a lane's thread both read this, so
+/// a thread the client is told is not a lane is never one the core refuses for being one.
+pub(crate) fn belongs_to_lane(
+    in_ledger: bool,
+    lineage: Option<storage::threads::ThreadLineageKind>,
+) -> bool {
+    in_ledger || lineage == Some(storage::threads::ThreadLineageKind::Lane)
+}

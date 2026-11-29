@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use egui::Key;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::Queryable;
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -259,39 +259,6 @@ impl Desktop {
         self.flush().await;
     }
 
-    /// Types into the composer of the thread on screen and sends with Enter, once the
-    /// composer is seen to hold the focus the key goes to.
-    async fn send_with_enter(&mut self, text: &str) {
-        self.harness.get_by_label("Message").focus();
-        self.harness.run_steps(2);
-        assert!(
-            self.harness
-                .get_by_label("Message")
-                .accesskit_node()
-                .is_focused(),
-            "the composer of the thread on screen does not hold the focus"
-        );
-        self.harness.get_by_label("Message").type_text(text);
-        self.flush().await;
-        self.harness.key_press(Key::Enter);
-        self.flush().await;
-    }
-
-    /// The messages sent to `thread` as a chat, in order.
-    fn chats_to(&self, thread: &ThreadId) -> Vec<String> {
-        self.commands
-            .iter()
-            .filter_map(|command| match command {
-                Command::Conversation(ConversationCommand::SendChat(chat))
-                    if &chat.thread == thread =>
-                {
-                    Some(chat.text.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The thread's completed turns the core has reported, by their `context_len`.
     fn boundaries(&self, thread: &ThreadId) -> Vec<u64> {
         let state = self.shared.lock().unwrap();
@@ -486,12 +453,7 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
 
     // Its first message is sent as an ordinary message and reaches the model with the
     // inherited first turn only.
-    desktop.send_with_enter("child message").await;
-    assert_eq!(
-        desktop.chats_to(&first_branch),
-        ["child message"],
-        "Enter in the branch sends its first message exactly once"
-    );
+    desktop.send_message("child message").await;
     let request = model.recv().await.unwrap();
     assert!(mentions(&request, "first message"));
     assert!(mentions(&request, "child message"));

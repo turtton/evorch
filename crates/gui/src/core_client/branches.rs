@@ -78,13 +78,6 @@ pub struct Created {
     pub target: ThreadId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused {
-    pub parent: ThreadId,
-    pub point: Point,
-    pub reason: String,
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct Branching {
     /// The destination of each branch whose creation did not end in a thread: a retry of the
@@ -101,7 +94,8 @@ pub struct Branching {
     /// anyone can tell. They are not resent. The same press names the same destination
     /// again, and a projection that shows the thread settles them.
     unsettled: BTreeMap<ThreadId, Attempt>,
-    refused: Option<Refused>,
+    /// Why the last attempt at each point of each parent was refused, until it is pressed again.
+    refused: BTreeMap<(ThreadId, Point), String>,
     created: Option<Created>,
 }
 
@@ -140,7 +134,7 @@ impl Branching {
 
     /// Drops the refusal shown for `point` of `parent`; the reason of another point stays.
     fn forget_refusal(&mut self, parent: &ThreadId, point: &Point) {
-        forget(&mut self.refused, parent, point);
+        self.refused.remove(&(parent.clone(), point.clone()));
     }
 
     /// The core accepted the branch (newly made, or made by an earlier send of the same
@@ -160,11 +154,10 @@ impl Branching {
         let Some(attempt) = self.inflight.remove(target) else {
             return;
         };
-        self.refused = Some(Refused {
-            parent: attempt.parent.clone(),
-            point: attempt.point.clone(),
-            reason: reason.into(),
-        });
+        self.refused.insert(
+            (attempt.parent.clone(), attempt.point.clone()),
+            reason.into(),
+        );
         self.unsettled.insert(target.clone(), attempt);
     }
 
@@ -196,7 +189,8 @@ impl Branching {
                 };
                 self.targets
                     .remove(&(attempt.parent.clone(), attempt.point.clone()));
-                forget(&mut self.refused, &attempt.parent, &attempt.point);
+                self.refused
+                    .remove(&(attempt.parent.clone(), attempt.point.clone()));
                 self.created = Some(Created {
                     project: attempt.project,
                     from: attempt.from,
@@ -212,11 +206,8 @@ impl Branching {
         let Some(attempt) = self.inflight.remove(target) else {
             return;
         };
-        self.refused = Some(Refused {
-            parent: attempt.parent,
-            point: attempt.point,
-            reason: reason.into(),
-        });
+        self.refused
+            .insert((attempt.parent, attempt.point), reason.into());
     }
 
     /// A branch created and not yet taken: shown once.
@@ -232,32 +223,22 @@ impl Branching {
             .any(|attempt| &attempt.parent == parent && &attempt.point == point)
     }
 
-    /// Whether the last attempt was refused and the reason is shown.
-    pub fn has_refusal(&self) -> bool {
-        self.refused.is_some()
+    /// How many refusals are shown.
+    pub fn refusals(&self) -> usize {
+        self.refused.len()
     }
 
-    /// Why the last attempt at `point` of `parent` was refused, until the next press.
+    /// Why the last attempt at `point` of `parent` was refused, until the next press of it.
     pub fn refusal(&self, parent: &ThreadId, point: &Point) -> Option<&str> {
         self.refused
-            .as_ref()
-            .filter(|refused| &refused.parent == parent && &refused.point == point)
-            .map(|refused| refused.reason.as_str())
+            .get(&(parent.clone(), point.clone()))
+            .map(String::as_str)
     }
 
     /// The destination a press of `point` of `parent` would name now.
     #[cfg(test)]
     pub fn target_of(&self, parent: &ThreadId, point: &Point) -> Option<&ThreadId> {
         self.targets.get(&(parent.clone(), point.clone()))
-    }
-}
-
-fn forget(refused: &mut Option<Refused>, parent: &ThreadId, point: &Point) {
-    if refused
-        .as_ref()
-        .is_some_and(|refused| &refused.parent == parent && &refused.point == point)
-    {
-        *refused = None;
     }
 }
 
@@ -534,5 +515,27 @@ mod tests {
         assert_eq!(branching.refusal(&parent, &point), Some("refused"));
         branching.begin(request("r", 2)).unwrap();
         assert!(branching.refusal(&parent, &point).is_none());
+    }
+
+    // Given: two points of one parent refused one after the other
+    // Then: each keeps its own reason, and pressing one again drops only its own
+    #[test]
+    fn each_point_keeps_the_reason_it_was_refused_for() {
+        let mut branching = Branching::default();
+        let (parent, first, second) = (
+            request("r", 2).parent,
+            request("r", 2).point,
+            request("r", 4).point,
+        );
+        let a = destination(&branching.begin(request("r", 2)).unwrap());
+        branching.failed(&a, "no first");
+        let b = destination(&branching.begin(request("r", 4)).unwrap());
+        branching.failed(&b, "no second");
+        assert_eq!(branching.refusal(&parent, &first), Some("no first"));
+        assert_eq!(branching.refusal(&parent, &second), Some("no second"));
+        assert_eq!(branching.refusals(), 2);
+        branching.begin(request("r", 4)).unwrap();
+        assert_eq!(branching.refusal(&parent, &first), Some("no first"));
+        assert!(branching.refusal(&parent, &second).is_none());
     }
 }

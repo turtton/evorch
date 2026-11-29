@@ -131,6 +131,18 @@ pub(super) fn transcript(
         }
     };
     let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
+    // A cursor into an ancestor's history may no longer be valid (the core refuses one whose
+    // history changed), so a retry there reads the ancestor again from its newest page, and
+    // the pages in between come back by themselves ([`Cache::regains`]).
+    let inherited_top =
+        matches!(scope, Scope::Thread(thread) if top.is_some_and(|top| top != thread));
+    let retry_earlier = || {
+        if inherited_top {
+            Effect::send(Action::History(earlier.0.clone(), None, false))
+        } else {
+            load_earlier()
+        }
+    };
     let older_id = match scope {
         Scope::Thread(thread) => top.unwrap_or(thread).as_str(),
         Scope::Run { run, .. } => run.as_str(),
@@ -195,7 +207,7 @@ pub(super) fn transcript(
                     ui.horizontal(|ui| {
                         ui.label(muted("Could not read earlier messages"));
                         if ui.add(ghost("Retry")).clicked() {
-                            effects.push(load_earlier());
+                            effects.push(retry_earlier());
                         }
                     });
                 } else {

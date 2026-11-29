@@ -498,3 +498,114 @@ fn only_a_completed_turn_of_a_root_chat_outside_a_lane_gets_a_footer() {
     assert!(!footers.wants(&boundary("lane", "run-lane")));
     assert!(!footers.wants(&row("parent", "run-p", 1, "assistant", None)));
 }
+
+// Given: the versions of a turn as seen from the owner, a fork, a thread that inherits the turn
+//        and a grandchild, with the owner listed or an old rewind
+// Then: two or more are offered; a lone one only when the owner is not listed and it is not
+//       the thread shown
+#[test]
+fn versions_are_offered_by_what_can_be_chosen_not_by_who_is_shown() {
+    let mut cache = cache_with_parent();
+    cache
+        .threads
+        .insert("rewound".into(), thread("rewound", None, false));
+    for (fork, owner) in [("fa", "rewound"), ("fb", "rewound"), ("pa", "parent")] {
+        add_branch(&mut cache, fork, owner, "run-p", 2);
+    }
+    cache.threads.insert(
+        "grand".into(),
+        thread("grand", Some(("fb", "run-p", 5)), false),
+    );
+    let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
+    let details = details(&[("parent", None), ("rewound", Some("rewind"))]);
+    let offered = |shown: &str, owner: &str| {
+        let shown = id(shown);
+        let footers = footers(&cache, &branching, &project, &shown, &details);
+        let versions = footers.versions(&id(owner), &point("run-p", 2));
+        footers.offers_versions(&id(owner), &versions)
+    };
+    // An owner that is not a rewind: two versions are a choice from anywhere, a lone owner is
+    // not, even where the turn is inherited.
+    assert!(offered("parent", "parent"));
+    assert!(offered("pa", "parent"));
+    assert!(offered("grand", "parent"));
+    let mut lone = cache.clone();
+    lone.threads.remove("pa");
+    let lone_offered = |shown: &str| {
+        let shown = id(shown);
+        let footers = footers(&lone, &branching, &project, &shown, &details);
+        let versions = footers.versions(&id("parent"), &point("run-p", 2));
+        footers.offers_versions(&id("parent"), &versions)
+    };
+    assert!(!lone_offered("parent"));
+    assert!(!lone_offered("grand"));
+    // An old rewind owner: its two forks, from the rewind, a fork and a grandchild.
+    assert!(offered("rewound", "rewound"));
+    assert!(offered("fa", "rewound"));
+    assert!(offered("grand", "rewound"));
+    // A lone fork of an old rewind: offered to all but itself.
+    let mut one = cache.clone();
+    one.threads.remove("fb");
+    let one_offered = |shown: &str| {
+        let shown = id(shown);
+        let footers = footers(&one, &branching, &project, &shown, &details);
+        let versions = footers.versions(&id("rewound"), &point("run-p", 2));
+        footers.offers_versions(&id("rewound"), &versions)
+    };
+    assert!(one_offered("rewound"));
+    assert!(one_offered("grand"));
+    assert!(!one_offered("fa"));
+}
+
+// Given: a branch point found in the parent's second page, the view read on to older pages
+//        above it, and then an older read refused
+// When: the parent is read again from its newest page
+// Then: once the point is found again the pages back to the oldest row held before are asked
+//       for one by one by themselves, and nothing beyond it; a second failure on the way keeps
+//       the old target
+#[test]
+fn rows_read_before_a_failure_are_read_back_after_the_newest_page_is_read_again() {
+    let (child, parent) = (id("child"), id("parent"));
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    let rows = parent_rows();
+    cache.history_requested("parent");
+    cache.history_page("parent", page(rows[4..].to_vec(), Some("a")), false);
+    for (slice, next) in [(2..4, "c"), (1..2, "d")] {
+        cache.older_asked("parent");
+        cache.history_page("parent", page(rows[slice].to_vec(), Some(next)), true);
+    }
+    assert_eq!(pull(&cache, &child), None, "everything asked for is read");
+    assert!(!cache.regains("parent"));
+
+    cache.older_asked("parent");
+    cache.older_failed("parent");
+    cache.history_requested("parent");
+    cache.history_page("parent", page(rows[4..].to_vec(), Some("a")), false);
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+    cache.older_asked("parent");
+    cache.history_page("parent", page(rows[2..4].to_vec(), Some("c")), true);
+    assert!(matches!(
+        inheritance(&cache, &child),
+        Inheritance::Ready { .. }
+    ));
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+
+    // A failure on the way: the target stays, and the next restart reaches it.
+    cache.older_asked("parent");
+    cache.older_failed("parent");
+    assert_eq!(pull(&cache, &child), None);
+    cache.history_requested("parent");
+    cache.history_page("parent", page(rows[4..].to_vec(), Some("a")), false);
+    cache.older_asked("parent");
+    cache.history_page("parent", page(rows[2..4].to_vec(), Some("c")), true);
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+    cache.older_asked("parent");
+    cache.history_page("parent", page(rows[1..2].to_vec(), Some("d")), true);
+    assert_eq!(
+        pull(&cache, &child),
+        None,
+        "back to the row held before, and no further"
+    );
+    assert!(!cache.regains("parent"));
+}

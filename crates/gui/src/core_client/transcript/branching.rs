@@ -227,6 +227,11 @@ pub(in crate::core_client) fn pull(cache: &Cache, thread: &ThreadId) -> Option<P
     cache.older.get(thread.as_str())?;
     match resolve(cache, thread) {
         Inheritance::Reading(pull) => pull,
+        // The rows are shown; what was read before a failure and a read from the newest page
+        // again is read back by itself, as far as it had been.
+        Inheritance::Ready { top, .. } => cache
+            .regains(top.as_str())
+            .then(|| Pull::Older(top.clone())),
         _ => None,
     }
 }
@@ -269,7 +274,7 @@ pub(super) fn layout_key(inheritance: &Inheritance<'_>, footers: Option<&Footers
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(inheritance).hash(&mut hasher);
     if let Some(footers) = footers {
-        footers.view.branching.has_refusal().hash(&mut hasher);
+        footers.view.branching.refusals().hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -350,6 +355,17 @@ impl<'a> Footers<'a> {
         versions
     }
 
+    /// Whether the versions of a turn are offered in the view of `self.shown`: two or more
+    /// are a choice. A lone one is a choice only when the owner is not among the versions (an
+    /// old rewind, which is never one) and it is not the thread shown: its forks are then the
+    /// only way over, from the rewind itself and from any thread that inherits the turn.
+    /// With the owner listed, a lone version is the owner, and nothing is offered.
+    pub(super) fn offers_versions(&self, owner: &ThreadId, versions: &[&ThreadSummary]) -> bool {
+        let owner_listed = versions.iter().any(|version| &version.id == owner);
+        versions.len() > 1
+            || (!owner_listed && versions.iter().any(|version| &version.id != self.shown))
+    }
+
     /// The footer under the completed turn `message` ends.
     pub(super) fn draw(&self, ui: &mut Ui, message: &CommittedMessage, effects: &mut Vec<Effect>) {
         let Some(context_len) = message.context_len else {
@@ -384,10 +400,7 @@ impl<'a> Footers<'a> {
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label(muted("分岐を作成中…"));
             }
-            // An old rewind that owns the turn is not a version, yet is shown: its only fork
-            // is still offered, as the one way to leave it.
-            let shown_outside = self.shown == owner && !versions.iter().any(|v| &v.id == owner);
-            if versions.len() > 1 || (shown_outside && !versions.is_empty()) {
+            if self.offers_versions(owner, &versions) {
                 self.version_controls(ui, owner, &versions, effects);
             }
         });

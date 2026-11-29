@@ -990,3 +990,135 @@ fn the_only_fork_of_an_old_rewind_can_be_chosen_from_it() {
     assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
     assert!(screen.harness.query_by_label_contains("版 ").is_none());
 }
+
+// Given: an old rewind R with two turns, a fork A of its first turn and a fork B of its second,
+//        and B on screen (it inherits both turns of R)
+// Then: at the first turn, whose only version is A, the fork is offered with none current, and
+//       choosing it is a selection only; at the second turn, B is the only version and the
+//       thread shown, so nothing is offered there
+#[test]
+fn a_lone_fork_of_an_inherited_turn_of_an_old_rewind_can_be_chosen_from_a_later_fork() {
+    let mut own = turn("thr-branch-rw", "run-rw", 0, "r1", 2);
+    own.extend(turn("thr-branch-rw", "run-rw", 3, "r2", 5));
+    let (mut screen, core) = world(
+        &[
+            ("thr-branch-wa", "thr-branch-rw", "run-rw", 2),
+            ("thr-branch-wb", "thr-branch-rw", "run-rw", 5),
+        ],
+        &[("thr-branch-rw", own)],
+        100,
+    );
+    add_threads(
+        &screen,
+        &[("thr-branch-rw", None)],
+        &[("run-rw", "thr-branch-rw", "worker")],
+    );
+    select(&mut screen, "thr-branch-wb");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "r1 reply"));
+    assert!(shows(&screen, "r2 reply"));
+    assert_eq!(screen.harness.query_all_by_label_contains("版 ").count(), 1);
+    screen.harness.get_by_label("版 -/1");
+    screen.harness.get_by_label("次の版").click();
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(selected(&screen), "thr-branch-wa");
+    assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
+    assert!(shows(&screen, "r1 reply"));
+    assert!(!shows(&screen, "r2 reply"));
+}
+
+// Given: a branch whose point was found and whose inherited rows were read further back by
+//        scrolling, until an older page of the parent was refused (its cursor went stale)
+// When: Retry is pressed
+// Then: the parent is read again from its newest page, the point is found again, and the pages
+//       in between are read back by themselves to the oldest row that was held before (and
+//       not past it, nothing being scrolled)
+#[test]
+fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_and_read_back() {
+    let tall = "line\n".repeat(120);
+    let rows: Vec<_> = (0..3)
+        .flat_map(|turn| {
+            let first = turn * 3;
+            [
+                row("thr-1", "run-1", first, "user", &format!("q{turn}"), None),
+                row(
+                    "thr-1",
+                    "run-1",
+                    first + 1,
+                    "assistant",
+                    &format!("{tall}a{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-1",
+                    "run-1",
+                    first + 2,
+                    "turn_boundary",
+                    "",
+                    Some(first + 2),
+                ),
+            ]
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-f", "thr-1", "run-1", 5)],
+        &[("thr-1", rows)],
+        2,
+    );
+    select(&mut screen, "thr-branch-f");
+    // The point is found by itself, and the view reads on back to row 1 (the page that holds
+    // row 0 is left).
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(ledger.older_reads("thr-1"), 3, "{:?}", ledger.reads);
+    {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-1"].first().unwrap().index.get(),
+            1
+        );
+    }
+    // The next older page, asked for as the view nears its top, is refused.
+    let _ = screen.settle();
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.older_asked("thr-1");
+        shared.cache.older_failed("thr-1");
+    }
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Retry").click();
+    let mut again = Ledger::default();
+    for _ in 0..40 {
+        let mut answered = false;
+        for action in screen.settle() {
+            if let Action::History(thread, None, older) = action {
+                again.reads.push((thread.to_string(), older));
+                core.answer(&screen, &thread, older);
+                answered = true;
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    screen.harness.run_steps(2);
+    assert_eq!(
+        again.reads,
+        [
+            ("thr-1".to_owned(), false),
+            ("thr-1".to_owned(), true),
+            ("thr-1".to_owned(), true),
+            ("thr-1".to_owned(), true),
+        ],
+        "the newest page, the page with the point, and the pages back to row 1"
+    );
+    let shared = screen.shared.lock().unwrap();
+    assert_eq!(
+        shared.cache.history["thr-1"].first().unwrap().index.get(),
+        1
+    );
+    assert!(shared.cache.older["thr-1"].is_some());
+    drop(shared);
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}
