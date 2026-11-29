@@ -59,6 +59,7 @@ fn snapshot_reply(saved: char, document: &str, problem: Option<SettingsProblem>)
             document: document.into(),
             providers: vec![provider("local"), api],
             problem,
+            provider_templates: vec![],
         },
     )))))
 }
@@ -836,6 +837,7 @@ fn renaming_an_existing_subscription_keeps_its_keychain_account() {
                 document: DOCUMENT.into(),
                 providers: vec![claude],
                 problem: None,
+                provider_templates: vec![],
             },
         ))))),
     );

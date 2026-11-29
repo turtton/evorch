@@ -56,6 +56,7 @@ fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> Fea
             document: DOCUMENT.into(),
             providers: vec![provider("local")],
             problem: None,
+            provider_templates: vec![],
         },
     )))))
 }
@@ -716,6 +717,7 @@ fn answer_read_with(
                 document: DOCUMENT.into(),
                 providers: vec![written],
                 problem: None,
+                provider_templates: vec![],
             },
         ))))),
     );

@@ -122,6 +122,7 @@ fn snapshot() -> SettingsSnapshot {
             ),
         ],
         problem: None,
+        provider_templates: vec![],
     }
 }
 

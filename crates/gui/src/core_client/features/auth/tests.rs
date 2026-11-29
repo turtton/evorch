@@ -181,6 +181,7 @@ fn snapshot_reply(providers: Vec<ProviderView>, saved: char) -> FeatureReply {
             document: "version = 3\n".into(),
             providers,
             problem: None,
+            provider_templates: vec![],
         },
     )))))
 }
