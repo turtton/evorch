@@ -515,8 +515,9 @@ pub async fn serve(
                                 let pending = Pending::command(&command, draft);
                                 send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
                             }
-                            Action::Feature(action) => send_feature(&client, &shared, &ctx, &mut uncertain, action, None).await,
-                            Action::PreviewOpen(action, epoch) => send_feature(&client, &shared, &ctx, &mut uncertain, action, Some(epoch)).await,
+                            action @ (Action::Feature(_) | Action::PreviewOpen(..)) => {
+                                send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
+                            }
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
                             Action::History(thread, run, older) => {
                                 let cursor = if older {
@@ -992,24 +993,27 @@ async fn send_feature(
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
-    action: FeatureAction,
-    preview_selection_epoch: Option<u64>,
+    action: Action,
 ) {
-    // Claim a queued Open against navigation, which uses the same lock. Once
-    // dispatched, the command follows the ordinary reply/receipt path.
-    if let Some(epoch) = preview_selection_epoch {
-        let current_epoch = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .conversation_selection_epoch;
-        if epoch != current_epoch {
-            update(shared, ctx, |s| {
-                s.features
-                    .refuse(&action, "The conversation changed before this was sent");
-            });
-            return;
+    let action = match action {
+        Action::Feature(action) => action,
+        Action::PreviewOpen(action, epoch) => {
+            // Claim a queued Open against navigation, which uses the same lock.
+            let current_epoch = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .conversation_selection_epoch;
+            if epoch != current_epoch {
+                update(shared, ctx, |s| {
+                    s.features
+                        .refuse(&action, "The conversation changed before this was sent");
+                });
+                return;
+            }
+            action
         }
-    }
+        _ => unreachable!("only feature actions are dispatched here"),
+    };
 
     let FeatureAction {
         feature,
@@ -1927,13 +1931,9 @@ mod tests {
         tokio::join!(
             async {
                 while let Some(action) = rx.recv().await {
-                    let (action, epoch) = match action {
-                        Action::Feature(action) => (action, None),
-                        Action::PreviewOpen(action, epoch) => (action, Some(epoch)),
-                        Action::History(..) => continue,
-                        _ => panic!("unexpected queued action"),
-                    };
-                    send_feature(&client, &shared, &ctx, &mut uncertain, action, epoch).await;
+                    if !matches!(action, Action::History(..)) {
+                        send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
+                    }
                 }
                 drop(client);
             },
