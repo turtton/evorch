@@ -29,6 +29,9 @@
 #      and core-launcher are the intended way to reach the core and need no
 #      entry. An entry whose dependency is gone is reported as stale
 #      (a warning; a failure when WORKBENCH_BOUNDARY_STALE_ALLOWLIST=fail).
+#      The walk from gui and evorch through crates outside the workspace is
+#      checked too: such a relay must not reach a workspace crate that the
+#      allowlist would refuse as a direct dependency.
 #      Because those four are exempt, core-instance must reach no other workspace
 #      crate and core-launcher only core-instance, workbench-client and
 #      workbench-protocol (checked once the crates exist).
@@ -368,6 +371,51 @@ ratchet_violations() {
     }' "$work/allow.tsv" "$work/edges.tsv"
 }
 ratchet_violations >> "$violations"
+
+# Rule 7, relays. The allowlist above sees only the direct workspace
+# dependencies of gui and evorch. A crate outside the workspace (a path
+# dependency that is not a member, or a third-party crate) that itself depends
+# on a workspace crate would hide that crate from it, so walk from each of the
+# two crates through every non-member crate and report each workspace crate the
+# walk reaches, with the path. Workspace members are not entered: the client
+# crates are checked by their own closure rules and an allowlisted dependency
+# is the ratchet's to remove. Dev edges count only at the root.
+relay_violations() {
+  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " '
+    $1 == "W" { ws[$2] = 1 }
+    $1 == "E" { n++; from[n] = $2; to[n] = $3; kind[n] = $4; note[n] = $5; out[$2] = out[$2] " " n }
+    END {
+      for (root in ws) {
+        if (!index(roots, " " root " ")) continue
+        delete seen; delete via; delete reported
+        queue[1] = root; head = 1; tail = 1; seen[root] = 1
+        while (head <= tail) {
+          node = queue[head++]
+          m = split(out[node], idx, " ")
+          for (k = 1; k <= m; k++) {
+            i = idx[k]
+            if (kind[i] == "dev" && node != root) continue
+            t = to[i]
+            if (t in ws) {
+              if (node == root || index(free, " " t " ") || (t in reported)) continue
+              reported[t] = 1
+              path = " -> " t " [" kind[i] "; " note[i] "]"; cur = node
+              while (cur != root) {
+                j = via[cur]
+                path = " -> " cur " [" kind[j] "; " note[j] "]" path
+                cur = from[j]
+              }
+              print "VIOLATION: " root " reaches workspace crate " t " through a crate outside the workspace (a relay does not hide it from the ratchet): " root path
+              continue
+            }
+            if (t in seen) continue
+            seen[t] = 1; via[t] = i; queue[++tail] = t
+          }
+        }
+      }
+    }' "$work/edges.tsv"
+}
+relay_violations >> "$violations"
 
 closure_violations "$PROTOCOL" "" >> "$violations"
 closure_violations "$CLIENT" "$PROTOCOL $TEST_LEAF" >> "$violations"

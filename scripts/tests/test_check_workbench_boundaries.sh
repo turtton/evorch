@@ -193,6 +193,43 @@ run_case protocol_package_missing fail "workspace member 'workbench-protocol' no
 {"workspace": ["workbench-client","runtime"], $EXT, "deps": [{"from":"workbench-client","to":"tokio"}]}
 SPEC
 
+# Rule 7, relays: a crate outside the workspace that depends on a workspace
+# crate must not hide it from the ratchet. EXT_RELAY adds such crates ("relay",
+# "relay-two") to the third-party names of the passing graph.
+EXT_RELAY='"external": ["relay","relay-two","serde","serde_json","thiserror","tokio","tokio-util","regex","egui","wgpu","axum","http","futures-core","http-body-util","hyper","hyper-util","rustix","uuid"]'
+
+run_case gui_reaches_runtime_through_a_relay_outside_the_workspace fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"runtime"}]}
+SPEC
+
+run_case relay_path_is_reported_hop_by_hop fail "gui -> relay@1.0.0 [normal; resolved] -> relay-two@1.0.0 [normal; resolved] -> runtime [normal; resolved]" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"relay-two"},{"from":"relay-two","to":"runtime"}]}
+SPEC
+
+run_case gui_dev_dependency_relay_is_refused fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay","kind":"dev"},{"from":"relay","to":"runtime"}]}
+SPEC
+
+run_case gui_build_dependency_relay_is_refused fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay","kind":"build"},{"from":"relay","to":"runtime"}]}
+SPEC
+
+run_case gui_target_specific_relay_is_refused fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay","target":"cfg(unix)"},{"from":"relay","to":"runtime","target":"cfg(unix)"}]}
+SPEC
+
+run_case cli_reaches_storage_through_a_relay_outside_the_workspace fail "evorch reaches workspace crate storage through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"evorch","to":"relay"},{"from":"relay","to":"storage"}]}
+SPEC
+
+run_case a_relay_that_only_reaches_the_client_crates_is_allowed ok "boundary check passed" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"workbench-client"},{"from":"relay","to":"core-launcher"}]}
+SPEC
+
+run_case a_relay_is_not_followed_through_an_allowlisted_workspace_crate ok "boundary check passed" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"workbench-client"},{"from":"relay-two","to":"runtime"}]}
+SPEC
+
 # A core crate that was renamed must make the check fail, not silently stop
 # covering it. These cases list the crates the fixture was written against.
 CASE_CORE_CRATES="runtime storage config"
