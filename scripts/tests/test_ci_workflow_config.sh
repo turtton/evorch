@@ -1007,11 +1007,11 @@ ok "ci.yml and the scripts agree on the sccache purposes" check_sccache_purposes
 mutate() { # <name> <sed-script> <file>
   sed "$2" "$3" > "$work/$1"
 }
-mutate ci-fewer-shards.yml '/group: runtime, shard: 7, shards: 7/d' "$ci"
+mutate ci-fewer-shards.yml '/group: runtime, shard: 5, shards: 5/d' "$ci"
 rejects "a missing shard cell" check_matrix "$work/ci-fewer-shards.yml" "$groups"
 mutate ci-shard-count.yml 's/group: support, shard: 1, shards: 1/group: support, shard: 1, shards: 2/' "$ci"
 rejects "a cell with another shard count" check_matrix "$work/ci-shard-count.yml" "$groups"
-mutate ci-dup-shard.yml 's/group: runtime, shard: 6, shards: 7/group: runtime, shard: 2, shards: 7/' "$ci"
+mutate ci-dup-shard.yml 's/group: runtime, shard: 4, shards: 5/group: runtime, shard: 2, shards: 5/' "$ci"
 rejects "a duplicated shard" check_matrix "$work/ci-dup-shard.yml" "$groups"
 mutate ci-cef.yml 's/group: gui, shard: 1, shards: 1, cef: true/group: gui, shard: 1, shards: 1, cef: false/' "$ci"
 rejects "a gui cell without CEF" check_matrix "$work/ci-cef.yml" "$groups"
