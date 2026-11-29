@@ -5,7 +5,6 @@ pub mod client;
 mod compaction;
 pub(crate) mod dedup;
 pub mod error;
-mod hosted_search_stream;
 mod hosted_web_search;
 pub mod http;
 mod image_generation;

@@ -15,7 +15,9 @@ use crate::http::{
 use crate::message::{ChatRequest, ChatResponse};
 use crate::observe::AttemptObserver;
 use crate::stream::DeltaStream;
-use crate::wire::openai::{WireChatRequest, WireChatResponse, from_wire_response, to_wire_request};
+use crate::wire::openai::{
+    WireChatRequest, WireChatResponse, WireUsage, from_wire_response, to_wire_request,
+};
 use futures_util::StreamExt as _;
 
 const CHAT_COMPLETIONS_PROTOCOL: &str = "openai-chat-completions";
@@ -226,13 +228,33 @@ impl ChatCompletionsClient {
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
-        let response = from_wire_response(&wire_response)
+        // A hosted gateway (OpenCode Go, Neuralwatt) may answer without a usage block; that
+        // is a success whose usage is unreported, not a failure and not a measured zero.
+        let mut wire_response = wire_response;
+        let unreported = self.headers != ChatHeaders::Generic && wire_response.usage.is_none();
+        if unreported {
+            wire_response.usage = Some(WireUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: None,
+                prompt_tokens_details: None,
+                cached_tokens: None,
+                completion_tokens_details: None,
+            });
+        }
+        let mut response = from_wire_response(&wire_response)
             .map_err(|error| self.surface(error))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
-        UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
-            .emit_usage(&model, &response.usage);
+        response.usage_reported = !unreported;
+        if response.usage_reported {
+            UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
+                .emit_usage(&model, &response.usage);
+        } else {
+            // Neither a usage event nor a cache observation for a placeholder usage.
+            observer.mark_usage_missing();
+        }
         observer.emit_completed(&response.usage, response.finish_reason.clone());
         Ok(response)
     }

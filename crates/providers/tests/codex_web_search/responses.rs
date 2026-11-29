@@ -54,7 +54,7 @@ async fn final_items_deduplicate_deltas_citations_sources_and_emit_usage_once() 
         assert_eq!(response.citations.len(), 2);
         assert_eq!(response.citations[0].title, "Rust release");
         assert_eq!(response.citations[1].url, "https://docs.rs");
-        assert_eq!(response.usage, usage());
+        assert_eq!(response.usage, Some(usage()));
         assert_eq!(*calls.lock().unwrap(), [usage()]);
         let mut usage_events = 0;
         let mut completed_events = 0;

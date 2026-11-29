@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::api_key_quota::{ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, timestamp};
+use super::api_key_quota::{ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, timestamp, typed};
 use super::codex::quota::QuotaError;
 use crate::ProviderAuth;
 
@@ -57,6 +57,8 @@ impl OpenCodeGoQuotaClient {
     }
 }
 
+const FIELD: &str = "invalid OpenCode Go usage field";
+
 fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     let usage = raw
         .get("usage")
@@ -70,14 +72,15 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             // Not a meter at all: not this API's answer, and not "no meter".
             Some(_) => return Err(QuotaError::Protocol("invalid OpenCode Go usage meter")),
         };
-        let used = meter.get("percent").and_then(Value::as_f64);
+        let used = typed(meter, "percent", Value::is_number, FIELD)?.and_then(Value::as_f64);
+        let resets_at = typed(meter, "resetsAt", Value::is_string, FIELD)?.and_then(timestamp);
         windows.push(ApiKeyQuotaWindow {
             id,
             label,
             remaining_basis_points: used
                 .filter(|used| used.is_finite() && (0.0..=100.0).contains(used))
                 .and_then(|used| basis_points((100.0 - used) / 100.0)),
-            resets_at: meter.get("resetsAt").and_then(timestamp),
+            resets_at,
             duration_seconds,
             usage_label: None,
         });
@@ -155,6 +158,36 @@ mod tests {
         let windows = parse(&json!({"usage": {"rolling": {"percent": 10}, "weekly": null}}))
             .expect("null is no meter");
         assert_eq!(windows.len(), 1);
+    }
+
+    // Given: meter の既知フィールドが型違い（文字列の percent など） / When: 解釈する / Then: protocol エラー。null と欠損は許す
+    #[test]
+    fn a_known_field_of_the_wrong_type_is_a_protocol_error_but_null_and_absent_are_not() {
+        for (field, bad) in [
+            ("percent", json!("30")),
+            ("percent", json!(true)),
+            ("percent", json!([30])),
+            ("resetsAt", json!(1_795_273_200)),
+            ("resetsAt", json!({"at": "x"})),
+        ] {
+            let mut meter = json!({"percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"});
+            meter[field] = bad.clone();
+            assert!(
+                matches!(
+                    parse(&json!({"usage": {"rolling": meter}})),
+                    Err(QuotaError::Protocol(_))
+                ),
+                "{field} = {bad}"
+            );
+        }
+        for meter in [
+            json!({"percent": null, "resetsAt": null}),
+            json!({"status": "ok"}),
+        ] {
+            let windows = parse(&json!({"usage": {"rolling": meter}})).expect("null and absent");
+            assert_eq!(windows[0].remaining_basis_points, None);
+            assert_eq!(windows[0].resets_at, None);
+        }
     }
 
     // Given: 範囲外の percent や欠落 / When: 解釈する / Then: 率を作らず None、meter 自体が無ければ行を作らない

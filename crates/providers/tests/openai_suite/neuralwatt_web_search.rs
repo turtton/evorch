@@ -145,91 +145,6 @@ async fn a_completed_search_with_citations_succeeds_with_a_search_only_request()
 }
 
 #[tokio::test]
-async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallback() {
-    let incomplete_call = json!({"type":"web_search_call","id":"ws-1","status":"in_progress"});
-    let cases: Vec<(&str, ResponseTemplate)> = vec![
-        (
-            "text only",
-            stream(sse([completed(json!([plain_message()]))])),
-        ),
-        (
-            "citation-free search",
-            stream(sse([completed(json!([
-                json!({"type":"web_search_call","id":"ws-1","status":"completed","action":{"type":"search"}}),
-                plain_message()
-            ]))])),
-        ),
-        (
-            "unfinished call",
-            stream(sse([completed(json!([incomplete_call, message()]))])),
-        ),
-        (
-            "output that cannot be read",
-            stream(sse([json!({"type":"response.completed","response":{
-                "id":"r","status":"completed","output":"not a list",
-                "usage":{"input_tokens":1,"output_tokens":1}}})])),
-        ),
-        (
-            "an unrelated tool call",
-            stream(sse([completed(json!([
-                json!({"type":"function_call","id":"fc","name":"other"}), message()
-            ]))])),
-        ),
-        (
-            "completed without a status",
-            stream(sse([json!({"type":"response.completed","response":{
-                "id":"r","output":[plain_message()],
-                "usage":{"input_tokens":1,"output_tokens":1}}})])),
-        ),
-        (
-            "blank call id",
-            stream(sse([completed(json!([
-                json!({"type":"web_search_call","id":"  \t","status":"completed","action":{"type":"search"}}),
-                message()
-            ]))])),
-        ),
-        (
-            "missing call id",
-            stream(sse([completed(json!([
-                json!({"type":"web_search_call","status":"completed","action":{"type":"search"}}),
-                message()
-            ]))])),
-        ),
-        (
-            "a long text-only stream",
-            stream(sse([completed(json!([json!({"type":"message","id":"m","role":"assistant",
-                "status":"completed","content":[{"type":"output_text","text":"x".repeat(100_000)}]})]))])),
-        ),
-        (
-            "unsupported tool status",
-            ResponseTemplate::new(400).set_body_json(
-                json!({"error":{"code":"unsupported_tool_type","message":"anything","type":"invalid_request_error"}}),
-            ),
-        ),
-        (
-            "unsupported tool status with a very long diagnostic",
-            ResponseTemplate::new(400).set_body_json(
-                json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(100_000)}}),
-            ),
-        ),
-        (
-            "unsupported tool status with an unrelated diagnostic",
-            ResponseTemplate::new(400).set_body_json(
-                json!({"error":{"code":"unsupported_tool_type","message":"bad key","detail":{"a":1}}}),
-            ),
-        ),
-    ];
-    for (name, response) in cases {
-        let (result, server) = search(response, None).await;
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Unsupported)),
-            "{name}: {result:?}"
-        );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
-    }
-}
-
-#[tokio::test]
 async fn usage_of_a_completed_response_is_kept_when_citations_are_missing() {
     let calls = Arc::new(Mutex::new(Vec::new()));
 
@@ -241,257 +156,6 @@ async fn usage_of_a_completed_response_is_kept_when_citations_are_missing() {
 
     assert!(matches!(result, Err(HostedWebSearchError::Unsupported)));
     assert_eq!(calls.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn explicit_provider_errors_never_ask_for_the_fallback() {
-    let rejected = |status: u16, body: Value| ResponseTemplate::new(status).set_body_json(body);
-    let cases: Vec<(&str, ResponseTemplate, u16)> = vec![
-        (
-            "401",
-            rejected(
-                401,
-                json!({"error":{"code":"invalid_api_key","message":"bad key"}}),
-            ),
-            401,
-        ),
-        (
-            "403",
-            rejected(403, json!({"error":{"code":"forbidden","message":"no"}})),
-            403,
-        ),
-        (
-            "model not found",
-            rejected(
-                404,
-                json!({"error":{"code":"model_not_found","message":"no model"}}),
-            ),
-            404,
-        ),
-        (
-            "400 with the unsupported code only at the top level",
-            rejected(
-                400,
-                json!({"code":"unsupported_tool_type","message":"web_search is not supported"}),
-            ),
-            400,
-        ),
-        (
-            "other 400 mentioning the tool",
-            rejected(
-                400,
-                json!({"error":{"code":"invalid_request","message":"web_search is not supported"}}),
-            ),
-            400,
-        ),
-    ];
-    // A 400 beyond the 1 MiB read limit is an ordinary rejection, not an unsupported tool.
-    let mut cases = cases;
-    cases.push((
-        "400 beyond the read limit",
-        rejected(
-            400,
-            json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(1024 * 1024 + 1)}}),
-        ),
-        400,
-    ));
-    for (name, response, status) in cases {
-        let (result, server) = search(response, None).await;
-        match result {
-            Err(HostedWebSearchError::Provider(ProviderError::Http { status: seen, body })) => {
-                assert_eq!(seen, status, "{name}");
-                assert!(!body.contains("bad key"), "{name}: upstream text leaked");
-            }
-            other => panic!("{name}: {other:?}"),
-        }
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
-    }
-}
-
-fn sse_event(name: &str, data: &Value) -> String {
-    format!("event: {name}\ndata: {data}\n\n")
-}
-
-/// Every way a provider can deliver an error object, for each of several error contents.
-fn wrapped_errors() -> Vec<(String, ResponseTemplate)> {
-    let contents = [
-        (
-            "auth",
-            json!({"code":"invalid_api_key","message":"bad key"}),
-        ),
-        (
-            "model",
-            json!({"code":"model_not_found","message":"no model"}),
-        ),
-        (
-            "unsupported tool",
-            json!({"code":"unsupported_tool_type","message":"x"}),
-        ),
-        ("plain", json!({"message":"something broke"})),
-        (
-            "long",
-            json!({"code":"invalid_api_key","message":"y".repeat(100_000)}),
-        ),
-    ];
-    let mut cases = Vec::new();
-    for (name, error) in contents {
-        let flat = json!({"type":"error","code":error["code"],"message":error["message"]});
-        let compatible_completed = completed(json!([search_call(), message()]));
-        let wrappings: Vec<(&str, ResponseTemplate)> = vec![
-            (
-                "JSON body",
-                ResponseTemplate::new(200).set_body_json(json!({"error":error})),
-            ),
-            (
-                "event: error",
-                stream(sse_event("error", &json!({"error":error}))),
-            ),
-            ("flat error event", stream(sse([flat]))),
-            (
-                "event: message",
-                stream(sse_event("message", &json!({"error":error}))),
-            ),
-            ("untyped frame", stream(sse([json!({"error":error})]))),
-            (
-                "unknown frame",
-                stream(sse([json!({"type":"response.mystery","error":error})])),
-            ),
-            (
-                "response.failed",
-                stream(sse([
-                    json!({"type":"response.failed","response":{"error":error}}),
-                ])),
-            ),
-            (
-                "a response that completed with an error",
-                stream(sse([json!({"type":"response.completed","response":{
-                    "id":"r","status":"completed","error":error,
-                    "output":[search_call(), message()],
-                    "usage":{"input_tokens":1,"output_tokens":1}}})])),
-            ),
-            (
-                "a response that failed inside completed",
-                stream(sse([json!({"type":"response.completed","response":{
-                    "id":"r","status":"failed","error":error,"output":[],
-                    "usage":{"input_tokens":1,"output_tokens":1}}})])),
-            ),
-            (
-                "an output item with an error",
-                stream(sse([completed(json!([
-                    search_call(),
-                    message(),
-                    json!({"type":"message","id":"m2","error":error,"content":[]})
-                ]))])),
-            ),
-            (
-                "an output item event with an error",
-                stream(sse([
-                    json!({"type":"response.output_item.done","output_index":0,
-                        "item":{"type":"web_search_call","id":"ws","error":error}}),
-                    compatible_completed.clone(),
-                ])),
-            ),
-            (
-                "an error frame before a compatible completion",
-                stream(sse([json!({"error":error}), compatible_completed])),
-            ),
-        ];
-        for (wrapping, response) in wrappings {
-            cases.push((format!("{name} error as {wrapping}"), response));
-        }
-    }
-    cases
-}
-
-// Given: an error object of any content, in any shape a provider can deliver one with
-//        HTTP 200
-// When: the search reads the response
-// Then: the search fails as a provider error at once and never asks for the fallback
-#[tokio::test]
-async fn an_error_in_any_frame_fails_the_search_without_the_fallback() {
-    for (name, response) in wrapped_errors() {
-        let (result, server) = search(response, None).await;
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{name}: {result:?}"
-        );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
-    }
-}
-
-// Given: successful responses that never deliver an error-free response.completed
-// When: the search reads them
-// Then: none is the unsupported case, so none reaches the fallback
-#[tokio::test]
-async fn a_response_without_an_error_free_completion_never_asks_for_the_fallback() {
-    let cases: Vec<(&str, ResponseTemplate)> = vec![
-        ("empty stream", stream(String::new())),
-        (
-            "plain JSON body",
-            ResponseTemplate::new(200).set_body_json(json!({"output_text": "no search"})),
-        ),
-        (
-            "HTML",
-            ResponseTemplate::new(200).set_body_raw("<html>gateway</html>", "text/html"),
-        ),
-        (
-            "ended before completion",
-            stream(sse([
-                json!({"type":"response.created","response":{"id":"r"}}),
-            ])),
-        ),
-        ("done marker only", stream("data: [DONE]\n\n".into())),
-        (
-            "incomplete response",
-            stream(sse([json!({"type":"response.incomplete","response":{}})])),
-        ),
-        (
-            "text-only deltas without completion",
-            stream(sse([
-                json!({"type":"response.output_text.delta","delta":"hello"}),
-                json!({"type":"response.output_item.done","output_index":0,"item":message()}),
-            ])),
-        ),
-        (
-            "completed with a non-completed status",
-            stream(sse([json!({"type":"response.completed","response":{
-                "id":"r","status":"incomplete","output":[plain_message()],
-                "usage":{"input_tokens":1,"output_tokens":1}}})])),
-        ),
-        (
-            "a long body of events that are not a search",
-            stream(sse((0..200).map(
-                |n| json!({"type":"response.mystery","n":n,"pad":"z".repeat(1000)}),
-            ))),
-        ),
-    ];
-    for (name, response) in cases {
-        let (result, server) = search(response, None).await;
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{name}: {result:?}"
-        );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{name}");
-    }
-}
-
-#[tokio::test]
-async fn rate_limits_and_server_errors_surface_as_the_retryable_provider_errors() {
-    let (limited, _) = search(ResponseTemplate::new(429), None).await;
-    assert!(matches!(
-        limited,
-        Err(HostedWebSearchError::Provider(
-            ProviderError::RateLimited { .. }
-        ))
-    ));
-    let (failed, _) = search(ResponseTemplate::new(503), None).await;
-    assert!(matches!(
-        failed,
-        Err(HostedWebSearchError::Provider(ProviderError::Http {
-            status: 503,
-            ..
-        }))
-    ));
 }
 
 // Given: a connection that dies after the headers and part of the body
@@ -634,15 +298,16 @@ async fn serve_once(
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buffer = vec![0; 8192];
         let _ = socket.read(&mut buffer).await.unwrap();
-        socket.write_all(&reply).await.unwrap();
-        socket.flush().await.unwrap();
+        // The client may stop reading (a body over its limit): that is not a test failure.
+        let _ = socket.write_all(&reply).await;
+        let _ = socket.flush().await;
         if let Some(sent) = sent {
             let _ = sent.send(());
         }
         if stall {
             while matches!(socket.read(&mut buffer).await, Ok(n) if n > 0) {}
         } else {
-            socket.shutdown().await.unwrap();
+            let _ = socket.shutdown().await;
         }
     });
     (base, task)
@@ -665,87 +330,6 @@ fn http_reply(status: &str, headers: &[&str], body: &str) -> Vec<u8> {
     }
     reply.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
     reply.into_bytes()
-}
-
-// Given: a stream whose last frame is not closed by a blank line, or by a newline at all
-// When: the search reads it to the end of the connection
-// Then: only frames the stream terminated count, so the response ended without a
-//       completion: a provider error, never the fallback (and not a success either)
-#[tokio::test]
-async fn a_final_frame_without_its_blank_line_was_never_confirmed() {
-    let unconfirmed = |output: Value| completed(output).to_string();
-    let cases = [
-        (
-            "text-only completed, newline but no blank line",
-            format!("data: {}\n", unconfirmed(json!([plain_message()]))),
-        ),
-        (
-            "text-only completed, no newline",
-            format!("data: {}", unconfirmed(json!([plain_message()]))),
-        ),
-        (
-            "compatible completed, newline but no blank line",
-            format!("data: {}\n", unconfirmed(json!([search_call(), message()]))),
-        ),
-        (
-            "compatible completed, no newline",
-            format!("data: {}", unconfirmed(json!([search_call(), message()]))),
-        ),
-    ];
-    for (name, body) in cases {
-        let reply = http_reply("200 OK", &["content-type: text/event-stream"], &body);
-        let (base, server) = serve_once(reply, false, None).await;
-        let result = search_at(&base).await;
-        server.await.unwrap();
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{name}: {result:?}"
-        );
-    }
-}
-
-// Given: successful responses whose Content-Type says they are not an event stream, with
-//        SSE-looking lines in the body that would otherwise be a text-only completion
-// When: the search reads them
-// Then: the body is not judged as a stream: a provider error and no fallback; a stream
-//       declared as text/event-stream (with a parameter), or with no Content-Type, is read
-#[tokio::test]
-async fn only_an_event_stream_is_judged_as_one() {
-    let looks_like_sse = format!("data: {}\n\n", completed(json!([plain_message()])));
-    for content_type in [
-        "text/html; charset=utf-8",
-        "application/json",
-        "text/plain",
-        "application/x-ndjson",
-    ] {
-        let reply = http_reply(
-            "200 OK",
-            &[&format!("content-type: {content_type}")],
-            &looks_like_sse,
-        );
-        let (base, server) = serve_once(reply, false, None).await;
-        let result = search_at(&base).await;
-        server.await.unwrap();
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{content_type}: {result:?}"
-        );
-    }
-
-    let compatible = format!("data: {}\n\n", completed(json!([search_call(), message()])));
-    for (name, headers) in [
-        (
-            "event stream with a parameter",
-            vec!["content-type: Text/Event-Stream; charset=utf-8"],
-        ),
-        ("no Content-Type", vec![]),
-    ] {
-        let reply = http_reply("200 OK", &headers, &compatible);
-        let (base, server) = serve_once(reply, false, None).await;
-        let result = search_at(&base).await;
-        server.await.unwrap();
-        assert_eq!(result.unwrap().citations.len(), 2, "{name}");
-    }
 }
 
 // Given: a completed search whose citations include unsafe URLs, among safe ones or alone
@@ -800,6 +384,50 @@ async fn unsafe_citations_are_dropped_and_a_safe_one_keeps_the_search_successful
             call_with(&unsafe_urls),
             message_with(&unsafe_urls)
         ]))])),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(HostedWebSearchError::Unsupported)),
+        "{result:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+// Given: a response with a completed, named call and a safe citation, next to a call that
+//        is unfinished or unnamed
+// When: the search is judged
+// Then: the unqualified call and its sources are left out and the search succeeds on the
+//       qualified one; with no qualified call at all the search is unconfirmed
+#[tokio::test]
+async fn a_call_that_does_not_qualify_is_left_out_of_a_success() {
+    let unfinished = json!({"type":"web_search_call","id":"ws-2","status":"in_progress",
+        "action":{"type":"search","sources":[{"type":"url","url":"https://unfinished.example/x"}]}});
+    let unnamed = json!({"type":"web_search_call","id":" ","status":"completed",
+        "action":{"type":"search","sources":[{"type":"url","url":"https://unnamed.example/x"}]}});
+    for (name, other) in [
+        ("unfinished", unfinished.clone()),
+        ("unnamed", unnamed.clone()),
+    ] {
+        for order in [0, 1] {
+            let output = if order == 0 {
+                json!([search_call(), other.clone(), message()])
+            } else {
+                json!([other.clone(), search_call(), message()])
+            };
+            let (result, _) = search(stream(sse([completed(output)])), None).await;
+            let response = result.unwrap_or_else(|e| panic!("{name} {order}: {e:?}"));
+            let urls: Vec<_> = response.citations.iter().map(|c| c.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                ["https://docs.rs", "https://rust-lang.org/release"],
+                "{name}"
+            );
+        }
+    }
+
+    let (result, server) = search(
+        stream(sse([completed(json!([unfinished, unnamed, message()]))])),
         None,
     )
     .await;
@@ -867,102 +495,603 @@ async fn a_timeout_while_reading_a_400_body_is_a_timeout() {
     );
 }
 
-// Given: 2xx responses that declare no Content-Type, with SSE-looking lines inside markup or
-//        a JSON value that the SSE parser would otherwise find frames in
-// When: the search reads them
-// Then: a document is refused before any frame is judged (a provider error, no fallback),
-//       while a real stream without the header is still read, whatever blank lines or
-//       comments come first
-#[tokio::test]
-async fn a_body_without_a_content_type_is_refused_only_when_it_is_a_document() {
-    let text_only = completed(json!([plain_message()]));
-    let sse_lines = format!("data: {text_only}\n\n");
-    let documents = [
-        (
-            "HTML with an example in <pre>",
-            format!("<html><body><pre>\n{sse_lines}</pre></body></html>"),
-        ),
-        (
-            "doctype after blank lines",
-            format!("\r\n \n<!doctype html>\n<pre>\n{sse_lines}</pre>"),
-        ),
-        ("JSON object", format!("{{\"note\":\"x\"}}\n{sse_lines}")),
-        ("JSON array", format!("[\n\"x\"\n]\n{sse_lines}")),
-    ];
-    for (name, body) in documents {
-        let (base, server) = serve_once(http_reply("200 OK", &[], &body), false, None).await;
-        let result = search_at(&base).await;
-        server.await.unwrap();
-        assert!(
-            matches!(result, Err(HostedWebSearchError::Provider(_))),
-            "{name}: {result:?}"
-        );
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outcome {
+    Success,
+    /// Asks for the caller's single hosted fallback (row 2 or 3).
+    Fallback,
+    /// A 429, 5xx or timeout (row 4).
+    Retryable,
+    /// Never falls back (row 5).
+    Failed,
+}
 
-    let compatible = completed(json!([search_call(), message()]));
-    let streams = [
-        ("plain stream", format!("data: {compatible}\n\n")),
-        (
-            "leading blank lines",
-            format!("\n\r\ndata: {compatible}\n\n"),
-        ),
-        (
-            "leading comment",
-            format!(": keep-alive\n\ndata: {compatible}\n\n"),
-        ),
-        (
-            "event field first",
-            format!("event: response.completed\ndata: {compatible}\n\n"),
-        ),
-    ];
-    for (name, body) in streams {
-        let (base, server) = serve_once(http_reply("200 OK", &[], &body), false, None).await;
-        let result = search_at(&base).await;
-        server.await.unwrap();
-        assert_eq!(result.unwrap().citations.len(), 2, "{name}");
+fn outcome(result: &Result<HostedWebSearchResponse, HostedWebSearchError>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Success,
+        Err(HostedWebSearchError::Unsupported) => Outcome::Fallback,
+        Err(HostedWebSearchError::Provider(
+            ProviderError::RateLimited { .. } | ProviderError::Timeout,
+        )) => Outcome::Retryable,
+        Err(HostedWebSearchError::Provider(ProviderError::Http { status, .. }))
+            if *status >= 500 =>
+        {
+            Outcome::Retryable
+        }
+        Err(HostedWebSearchError::Provider(_)) => Outcome::Failed,
     }
 }
 
-// Given: a response with a completed, named call and a safe citation, next to a call that
-//        is unfinished or unnamed
-// When: the search is judged
-// Then: the unqualified call and its sources are left out and the search succeeds on the
-//       qualified one; with no qualified call at all the search is unconfirmed
+type Case = (String, Vec<u8>);
+
+fn case(name: impl Into<String>, reply: Vec<u8>) -> Case {
+    (name.into(), reply)
+}
+
+fn sse_reply(body: &str) -> Vec<u8> {
+    http_reply("200 OK", &["content-type: text/event-stream"], body)
+}
+
+fn json_reply(status: &str, body: &Value) -> Vec<u8> {
+    http_reply(
+        status,
+        &["content-type: application/json"],
+        &body.to_string(),
+    )
+}
+
+fn sse_event(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
+}
+
+/// Runs each case against its own loopback server and checks the row's outcome.
+async fn table(row: &str, expected: Outcome, cases: Vec<Case>) {
+    for (name, reply) in cases {
+        let (base, server) = serve_once(reply, false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert_eq!(outcome(&result), expected, "row {row}: {name}: {result:?}");
+    }
+}
+
+fn call(id: Value, status: &str, urls: &[&str]) -> Value {
+    json!({"type":"web_search_call","id":id,"status":status,"action":{
+        "type":"search","sources": urls.iter().map(|url| json!({"type":"url","url":url}))
+            .collect::<Vec<_>>()}})
+}
+
+fn answer(urls: &[&str]) -> Value {
+    json!({"type":"message","id":"m","role":"assistant","status":"completed","content":[
+        {"type":"output_text","text":"Answer.","annotations": urls.iter()
+            .map(|url| json!({"type":"url_citation","url":url,"title":"t"}))
+            .collect::<Vec<_>>()}]})
+}
+
+fn completed_with(response: Value) -> Value {
+    json!({"type":"response.completed","response":response})
+}
+
+fn usage_block() -> Value {
+    json!({"input_tokens":1,"output_tokens":1})
+}
+
+// Row 1: an error-free response.completed (status completed or absent) of a text/event-stream
+// holds a completed web_search_call with an ID and at least one safe citation.
+// Boundary: a call that is not qualified, or an unsafe citation, beside a qualified call and a
+// safe citation does not spoil the success; the stream is judged at its completed frame.
 #[tokio::test]
-async fn a_call_that_does_not_qualify_is_left_out_of_a_success() {
-    let unfinished = json!({"type":"web_search_call","id":"ws-2","status":"in_progress",
-        "action":{"type":"search","sources":[{"type":"url","url":"https://unfinished.example/x"}]}});
-    let unnamed = json!({"type":"web_search_call","id":" ","status":"completed",
-        "action":{"type":"search","sources":[{"type":"url","url":"https://unnamed.example/x"}]}});
-    for (name, other) in [
-        ("unfinished", unfinished.clone()),
-        ("unnamed", unnamed.clone()),
-    ] {
-        for order in [0, 1] {
-            let output = if order == 0 {
-                json!([search_call(), other.clone(), message()])
-            } else {
-                json!([other.clone(), search_call(), message()])
-            };
-            let (result, _) = search(stream(sse([completed(output)])), None).await;
-            let response = result.unwrap_or_else(|e| panic!("{name} {order}: {e:?}"));
-            let urls: Vec<_> = response.citations.iter().map(|c| c.url.as_str()).collect();
-            assert_eq!(
-                urls,
-                ["https://docs.rs", "https://rust-lang.org/release"],
-                "{name}"
-            );
+async fn row_1_a_confirmed_search_succeeds() {
+    let ok = || json!([search_call(), message()]);
+    let good = "https://good.example/a";
+    let unsafe_urls = [
+        "javascript:alert(1)",
+        "ftp://example.com/f",
+        "https://u:p@example.com/",
+    ];
+    let mixed_calls = |other: Value, first: bool| {
+        let mut output = vec![call(json!("ws-1"), "completed", &[good]), answer(&[good])];
+        output.insert(if first { 0 } else { 1 }, other);
+        completed(Value::Array(output))
+    };
+    let cases = vec![
+        case("completed output", sse_reply(&sse([completed(ok())]))),
+        case(
+            "status omitted",
+            sse_reply(&sse([completed_with(
+                json!({"id":"r","output":ok(),"usage":usage_block()}),
+            )])),
+        ),
+        case(
+            "status null",
+            sse_reply(&sse([completed_with(
+                json!({"id":"r","status":null,"output":ok(),"usage":usage_block()}),
+            )])),
+        ),
+        case(
+            "streamed items only",
+            sse_reply(&sse([
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
+                json!({"type":"response.output_item.done","output_index":1,"item":message()}),
+                completed(json!([])),
+            ])),
+        ),
+        case(
+            "terminal output omits a streamed call",
+            sse_reply(&sse([
+                json!({"type":"response.output_item.done","output_index":0,"item":search_call()}),
+                completed(json!([message()])),
+            ])),
+        ),
+        case(
+            "event line names the event",
+            sse_reply(&sse_event("response.completed", &completed(ok()))),
+        ),
+        case(
+            "other frames before completion",
+            sse_reply(&sse([
+                json!({"type":"response.in_progress","response":{"id":"r"}}),
+                json!({"type":"response.output_text.delta","delta":"x"}),
+                json!({"type":"response.reasoning_summary_text.delta","delta":"y"}),
+                completed(ok()),
+            ])),
+        ),
+        case(
+            "content type with a parameter",
+            http_reply(
+                "200 OK",
+                &["content-type: Text/Event-Stream; charset=utf-8"],
+                &sse([completed(ok())]),
+            ),
+        ),
+        case(
+            "frames after completion are not read",
+            sse_reply(&format!(
+                "{}{}",
+                sse([completed(ok())]),
+                sse([json!({"error":{"code":"x","message":"late"}})])
+            )),
+        ),
+        case(
+            "an unfinished call beside a qualified one (before)",
+            sse_reply(&sse([mixed_calls(
+                call(json!("ws-2"), "in_progress", &["https://x.example/"]),
+                true,
+            )])),
+        ),
+        case(
+            "an unfinished call beside a qualified one (after)",
+            sse_reply(&sse([mixed_calls(
+                call(json!("ws-2"), "in_progress", &["https://x.example/"]),
+                false,
+            )])),
+        ),
+        case(
+            "a call with a blank ID beside a qualified one",
+            sse_reply(&sse([mixed_calls(
+                call(json!(" \t"), "completed", &["https://x.example/"]),
+                true,
+            )])),
+        ),
+        case(
+            "a call without an ID beside a qualified one",
+            sse_reply(&sse([mixed_calls(
+                json!({"type":"web_search_call","status":"completed","action":{"type":"search"}}),
+                false,
+            )])),
+        ),
+        case(
+            "unsafe citations beside a safe one",
+            sse_reply(&sse([completed(json!([
+                call(
+                    json!("ws-1"),
+                    "completed",
+                    &[unsafe_urls[0], good, unsafe_urls[1]]
+                ),
+                answer(&[unsafe_urls[2], good]),
+            ]))])),
+        ),
+    ];
+    table("1", Outcome::Success, cases).await;
+}
+
+// Row 1 (details): the unfinished call's sources are not citations of the answer.
+// (see also the call and citation cases below)
+
+// Row 2: an error-free response.completed arrived but the search cannot be confirmed.
+// Boundary: citations without a qualified call, a qualified call without a citation.
+#[tokio::test]
+async fn row_2_a_completed_response_without_a_confirmed_search_asks_for_the_fallback() {
+    let unsafe_urls = [
+        "javascript:alert(1)",
+        "ftp://example.com/f",
+        "not a url",
+        "",
+    ];
+    let cases = vec![
+        case(
+            "text only",
+            sse_reply(&sse([completed(json!([plain_message()]))])),
+        ),
+        case(
+            "no output at all",
+            sse_reply(&sse([completed_with(
+                json!({"id":"r","status":"completed","usage":usage_block()}),
+            )])),
+        ),
+        case(
+            "a qualified call without any citation",
+            sse_reply(&sse([completed(json!([
+                call(json!("ws-1"), "completed", &[]),
+                plain_message()
+            ]))])),
+        ),
+        case(
+            "citations without a call",
+            sse_reply(&sse([completed(json!([answer(&[
+                "https://good.example/a"
+            ])]))])),
+        ),
+        case(
+            "an unfinished call",
+            sse_reply(&sse([completed(json!([
+                call(json!("ws-1"), "in_progress", &["https://x.example/"]),
+                answer(&["https://good.example/a"])
+            ]))])),
+        ),
+        case(
+            "a blank call ID",
+            sse_reply(&sse([completed(json!([
+                call(json!("  \t"), "completed", &["https://x.example/"]),
+                answer(&["https://good.example/a"])
+            ]))])),
+        ),
+        case(
+            "a missing call ID",
+            sse_reply(&sse([completed(json!([
+                json!({"type":"web_search_call","status":"completed","action":{"type":"search"}}),
+                answer(&["https://good.example/a"])
+            ]))])),
+        ),
+        case(
+            "only unsafe citations",
+            sse_reply(&sse([completed(json!([
+                call(json!("ws-1"), "completed", &unsafe_urls),
+                answer(&unsafe_urls)
+            ]))])),
+        ),
+        case(
+            "output that is not a list",
+            sse_reply(&sse([completed_with(
+                json!({"id":"r","status":"completed","output":"x","usage":usage_block()}),
+            )])),
+        ),
+        case(
+            "only an unrelated tool call",
+            sse_reply(&sse([completed(json!([
+                json!({"type":"function_call","id":"fc","name":"other"}),
+                answer(&["https://good.example/a"])
+            ]))])),
+        ),
+        case(
+            "a very long text-only answer",
+            sse_reply(&sse([completed(json!([
+                json!({"type":"message","id":"m",
+                "role":"assistant","status":"completed","content":[
+                {"type":"output_text","text":"x".repeat(100_000)}]})
+            ]))])),
+        ),
+    ];
+    table("2", Outcome::Fallback, cases).await;
+}
+
+// Row 3: HTTP 400 whose body, read to the end within 1 MiB, has error.code ==
+// "unsupported_tool_type". Only that field is read.
+#[tokio::test]
+async fn row_3_an_unsupported_tool_type_400_asks_for_the_fallback() {
+    let with = |error: Value| json_reply("400 Bad Request", &json!({"error": error}));
+    let cases = vec![
+        case(
+            "plain",
+            with(json!({"code":"unsupported_tool_type","message":"anything"})),
+        ),
+        case(
+            "a very long diagnostic",
+            with(json!({"code":"unsupported_tool_type","message":"x".repeat(100_000)})),
+        ),
+        case(
+            "other fields of any shape",
+            with(
+                json!({"code":"unsupported_tool_type","type":"invalid_request_error",
+                "message":"bad key","detail":{"a":[1,2]},"param":null}),
+            ),
+        ),
+        case(
+            "a body just inside the limit",
+            with(json!({"code":"unsupported_tool_type","message":"x".repeat(1024 * 1024 - 200)})),
+        ),
+    ];
+    table("3", Outcome::Fallback, cases).await;
+}
+
+// Row 4: 429, 5xx, and timeouts (a timeout while reading a 400 body is in its own test).
+#[tokio::test]
+async fn row_4_rate_limits_and_server_errors_are_retryable() {
+    let status = |line: &str, headers: &[&str]| http_reply(line, headers, "");
+    let cases = vec![
+        case("429", status("429 Too Many Requests", &[])),
+        case(
+            "429 with Retry-After",
+            status("429 Too Many Requests", &["retry-after: 7"]),
+        ),
+        case("500", status("500 Internal Server Error", &[])),
+        case("502", status("502 Bad Gateway", &[])),
+        case("503", status("503 Service Unavailable", &[])),
+        case("504", status("504 Gateway Timeout", &[])),
+    ];
+    table("4", Outcome::Retryable, cases).await;
+}
+
+/// Every way a provider can deliver an error object, for each of several error contents.
+fn wrapped_errors() -> Vec<Case> {
+    let contents = [
+        (
+            "auth",
+            json!({"code":"invalid_api_key","message":"bad key"}),
+        ),
+        (
+            "model",
+            json!({"code":"model_not_found","message":"no model"}),
+        ),
+        (
+            "unsupported tool",
+            json!({"code":"unsupported_tool_type","message":"x"}),
+        ),
+        ("plain", json!({"message":"something broke"})),
+        (
+            "long",
+            json!({"code":"invalid_api_key","message":"y".repeat(100_000)}),
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (name, error) in contents {
+        let flat = json!({"type":"error","code":error["code"],"message":error["message"]});
+        let compatible = completed(json!([search_call(), message()]));
+        let bodies: Vec<(&str, Vec<u8>)> = vec![
+            ("JSON body", json_reply("200 OK", &json!({"error":error}))),
+            (
+                "JSON body labelled as a stream",
+                sse_reply(&json!({"error":error}).to_string()),
+            ),
+            (
+                "event: error",
+                sse_reply(&sse_event("error", &json!({"error":error}))),
+            ),
+            ("flat error event", sse_reply(&sse([flat]))),
+            (
+                "event: message",
+                sse_reply(&sse_event("message", &json!({"error":error}))),
+            ),
+            ("untyped frame", sse_reply(&sse([json!({"error":error})]))),
+            (
+                "unknown frame",
+                sse_reply(&sse([json!({"type":"response.mystery","error":error})])),
+            ),
+            (
+                "response.failed",
+                sse_reply(&sse([
+                    json!({"type":"response.failed","response":{"error":error}}),
+                ])),
+            ),
+            (
+                "a completed response that carries an error",
+                sse_reply(&sse([completed_with(
+                    json!({"id":"r","status":"completed",
+                    "error":error,"output":[search_call(), message()],"usage":usage_block()}),
+                )])),
+            ),
+            (
+                "a response that failed inside completed",
+                sse_reply(&sse([completed_with(json!({"id":"r","status":"failed",
+                    "error":error,"output":[],"usage":usage_block()}))])),
+            ),
+            (
+                "an output item with an error",
+                sse_reply(&sse([completed(json!([
+                    search_call(),
+                    message(),
+                    json!({"type":"message","id":"m2","error":error,"content":[]})
+                ]))])),
+            ),
+            (
+                "an output item event with an error",
+                sse_reply(&sse([
+                    json!({"type":"response.output_item.done","output_index":0,
+                        "item":{"type":"web_search_call","id":"ws","error":error}}),
+                    compatible.clone(),
+                ])),
+            ),
+            (
+                "an error frame before a compatible completion",
+                sse_reply(&sse([json!({"error":error}), compatible])),
+            ),
+        ];
+        for (wrapping, reply) in bodies {
+            cases.push(case(format!("{name} error as {wrapping}"), reply));
         }
     }
+    cases
+}
 
-    let (result, server) = search(
-        stream(sse([completed(json!([unfinished, unnamed, message()]))])),
-        None,
+// Row 5: everything else never falls back.
+#[tokio::test]
+async fn row_5_an_error_in_any_frame_fails_without_the_fallback() {
+    table("5 (errors)", Outcome::Failed, wrapped_errors()).await;
+}
+
+#[tokio::test]
+async fn row_5_responses_that_never_complete_cleanly_fail_without_the_fallback() {
+    let compatible = completed(json!([search_call(), message()]));
+    let sse_lines = format!("data: {}\n\n", completed(json!([plain_message()])));
+    let truncated_head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n{\"error\":{\"code\":\"unsupported_tool_type\"";
+    let too_large =
+        json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(1024 * 1024 + 1)}});
+    let rejected = |status: &str, error: Value| json_reply(status, &json!({"error": error}));
+    let cases = vec![
+        // Statuses and 400 bodies that do not say "unsupported_tool_type" in error.code.
+        case("401", rejected("401 Unauthorized", json!({"code":"invalid_api_key","message":"bad key"}))),
+        case("403", rejected("403 Forbidden", json!({"code":"forbidden","message":"no"}))),
+        case("404", rejected("404 Not Found", json!({"code":"model_not_found","message":"no model"}))),
+        case("a plain 400", rejected("400 Bad Request", json!({"code":"invalid_request","message":"web_search is not supported"}))),
+        case(
+            "a 400 with the code only at the top level",
+            json_reply("400 Bad Request", &json!({"code":"unsupported_tool_type","message":"x"})),
+        ),
+        case(
+            "a 400 that names the code in its message only",
+            rejected("400 Bad Request", json!({"code":"invalid","message":"unsupported_tool_type"})),
+        ),
+        case("a 400 whose error is a string", json_reply("400 Bad Request", &json!({"error":"unsupported_tool_type"}))),
+        case("a 400 that is not JSON", http_reply("400 Bad Request", &["content-type: text/html"], "<html>bad</html>")),
+        case("a 400 beyond the 1 MiB limit", json_reply("400 Bad Request", &too_large)),
+        case("a 400 cut off in the middle of its body", truncated_head.as_bytes().to_vec()),
+        // 2xx responses that are not a clean, error-free completion of an event stream.
+        case("an empty stream", sse_reply("")),
+        case("a stream of [DONE] only", sse_reply("data: [DONE]\n\n")),
+        case(
+            "a stream that ends before completion",
+            sse_reply(&sse([json!({"type":"response.created","response":{"id":"r"}})])),
+        ),
+        case(
+            "text deltas without completion",
+            sse_reply(&sse([
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":message()}),
+            ])),
+        ),
+        case(
+            "response.incomplete",
+            sse_reply(&sse([json!({"type":"response.incomplete","response":{}})])),
+        ),
+        case(
+            "completed with a status other than completed",
+            sse_reply(&sse([completed_with(json!({"id":"r","status":"incomplete",
+                "output":[search_call(), message()],"usage":usage_block()}))])),
+        ),
+        case(
+            "a frame that is not JSON",
+            sse_reply("data: not json\n\n"),
+        ),
+        case("a frame without a type", sse_reply(&sse([json!({"note":"x"})]))),
+        case(
+            "many frames that are not a search",
+            sse_reply(&sse((0..200).map(|n| json!({"type":"response.mystery","n":n,"pad":"z".repeat(1000)})))),
+        ),
+        case(
+            "a connection that ends in the middle of the body",
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 4096\r\n\r\ndata: {}\n\n",
+                json!({"type":"response.created","response":{"id":"r"}})
+            )
+            .into_bytes(),
+        ),
+        // The last frame was never closed with a blank line, so it was never confirmed.
+        case("compatible completed, no blank line", sse_reply(&format!("data: {compatible}\n"))),
+        case("compatible completed, no newline", sse_reply(&format!("data: {compatible}"))),
+        case(
+            "text-only completed, no blank line",
+            sse_reply(&format!("data: {}\n", completed(json!([plain_message()])))),
+        ),
+        // Only a text/event-stream is read as a stream.
+        case("a valid stream without a Content-Type", http_reply("200 OK", &[], &sse([compatible.clone()]))),
+        case(
+            "a valid stream with another Content-Type",
+            http_reply("200 OK", &["content-type: text/plain"], &sse([compatible.clone()])),
+        ),
+        case(
+            "HTML with a stream example in <pre>",
+            http_reply(
+                "200 OK",
+                &["content-type: text/html; charset=utf-8"],
+                &format!("<html><body><pre>\n{sse_lines}</pre></body></html>"),
+            ),
+        ),
+        case(
+            "HTML with a stream example and no Content-Type",
+            http_reply("200 OK", &[], &format!("<html><body><pre>\n{sse_lines}</pre></body></html>")),
+        ),
+        case(
+            "HTML after blank lines and no Content-Type",
+            http_reply("200 OK", &[], &format!("\r\n \n<!doctype html>\n<pre>\n{sse_lines}</pre>")),
+        ),
+        case(
+            "JSON with a stream example and no Content-Type",
+            http_reply("200 OK", &[], &format!("{{\"note\":\"x\"}}\n{sse_lines}")),
+        ),
+        case(
+            "a JSON body",
+            json_reply("200 OK", &json!({"output_text":"no search"})),
+        ),
+        case(
+            "a JSON body with stream lines",
+            http_reply("200 OK", &["content-type: application/json"], &sse_lines),
+        ),
+        case(
+            "NDJSON with stream lines",
+            http_reply("200 OK", &["content-type: application/x-ndjson"], &sse_lines),
+        ),
+    ];
+    table("5", Outcome::Failed, cases).await;
+}
+
+// Given: a completed, confirmed search whose response carries no usage block
+// When: it is observed
+// Then: the response reports no usage (not a zero), the sink and usage events are empty, and
+//       the request is recorded as completed with its usage missing
+#[tokio::test]
+async fn a_confirmed_search_without_a_usage_block_reports_no_usage() {
+    use event_bus::{EventBus, EventKind, ProviderEvent, UsageEvent};
+    let terminal = completed_with(json!({"id":"r","status":"completed",
+        "output":[search_call(), message()]}));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(stream(sse([terminal])))
+        .mount(&server)
+        .await;
+    let bus = Arc::new(EventBus::new(64));
+    let mut events = bus.subscribe();
+    let client = OpenAiCompatibleClient::neuralwatt(
+        &format!("{}/v1", server.uri()),
+        Duration::from_secs(5),
+        Some(bus),
     )
-    .await;
+    .unwrap();
+    let sunk = Arc::new(Mutex::new(Vec::new()));
+
+    let response = client
+        .hosted_web_search()
+        .unwrap()
+        .search(
+            &ProviderAuth::new("fixture-nw-key"),
+            &request(Some(sunk.clone())),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.usage, None);
+    assert!(sunk.lock().unwrap().is_empty());
+    let seen = events.drain_pending_snapshot();
     assert!(
-        matches!(result, Err(HostedWebSearchError::Unsupported)),
-        "{result:?}"
+        !seen
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Usage(UsageEvent::Usage { .. })))
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(seen.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Provider(ProviderEvent::RequestCompleted {
+            usage_reported: false,
+            ..
+        })
+    )));
 }

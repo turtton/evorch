@@ -4,32 +4,21 @@
 //! instruction and query, never conversation history, other tools or the
 //! chat-only tools opt-out header.
 //!
-//! A response is judged in this order; the first row that applies wins.
-//!
-//! 1. Success: a 2xx stream whose error-free `response.completed` (status `completed` or
-//!    absent) holds a completed `web_search_call` with an ID and at least one safe
-//!    HTTP(S) citation.
-//! 2. [`HostedWebSearchError::Unsupported`] (the caller's single hosted fallback), created in
-//!    exactly two places: the completed frame in `SearchStream::interpret` when the search
-//!    cannot be confirmed, and [`http_error`] for an HTTP 400 whose body (at most
-//!    [`UNSUPPORTED_BODY_LIMIT`]) has `error.code == "unsupported_tool_type"`. Retryable
-//!    statuses (429, 5xx) and timeouts take the existing fallback rule of the caller.
-//! 3. Everything else is a provider error that never falls back: an empty, truncated or
-//!    non-SSE body, a stream without `response.completed`, `response.incomplete`, and any
-//!    frame or output item with a non-null `error`.
-//!
-//! The query is only ever sent to the fallback in the second row, so a final answer
-//! obtained that way is not evidence that Neuralwatt searched.
+//! This module only sends the request and reads the response. What the response means
+//! (a success, the caller's single hosted fallback, or a failure) is decided in one place,
+//! [`classify::classify`], whose table is the specification. The query reaches the
+//! fallback only through the rows that create [`HostedWebSearchError::Unsupported`], so a
+//! final answer obtained that way is not evidence that Neuralwatt searched.
+
+mod classify;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::OpenAiCompatibleClient;
-use crate::hosted_search_stream::{SearchDialect, SearchStream};
 use crate::http::{UsageEmitter, build_http_client_without_redirects, map_request_error};
 use crate::observe::AttemptObserver;
 use crate::sse::SseParser;
@@ -37,46 +26,15 @@ use crate::{
     FinishReason, HostedWebSearch, HostedWebSearchError, HostedWebSearchRequest,
     HostedWebSearchResponse, ProviderAuth, ProviderError,
 };
+use classify::{Body, Judged, Reply, Verdict};
 
 const PROVIDER_LABEL: &str = "neuralwatt";
 const PROTOCOL: &str = "openai-responses";
 
-const DIALECT: SearchDialect = SearchDialect {
-    label: "Neuralwatt",
-    explicit_unsupported: never_inside_a_success,
-    probe_compatibility: true,
-};
-
-/// The only part of an HTTP 400 body that is read. Its other fields (the diagnostic text
-/// among them) are neither kept nor inspected.
-#[derive(Deserialize)]
-struct RejectionBody {
-    error: RejectionError,
-}
-
-#[derive(Deserialize)]
-struct RejectionError {
-    code: Option<String>,
-}
-
-/// How much of an HTTP 400 body is read to find its `error.code`. A longer body is an
-/// ordinary rejection.
-const UNSUPPORTED_BODY_LIMIT: usize = 1024 * 1024;
-
-fn unsupported_400(body: &[u8]) -> bool {
-    serde_json::from_slice::<RejectionBody>(body)
-        .is_ok_and(|body| body.error.code.as_deref() == Some("unsupported_tool_type"))
-}
-
-/// An error delivered inside a response that already succeeded (an `error` or
-/// `response.failed` event) is the provider's answer whatever its code: it never asks for
-/// the fallback.
-fn never_inside_a_success(_error: &Value) -> bool {
-    false
-}
-
 fn invalid(detail: &str) -> ProviderError {
-    DIALECT.invalid(detail)
+    ProviderError::InvalidSse {
+        detail: format!("Neuralwatt web search {detail}"),
+    }
 }
 
 /// Never return a server body, key or endpoint URL to tools or logs.
@@ -106,74 +64,64 @@ fn sanitize(error: ProviderError) -> ProviderError {
     }
 }
 
-/// The body of an error response: `Ok(None)` when it exceeds [`UNSUPPORTED_BODY_LIMIT`] or
-/// a read other than a timeout fails, and `Err(Timeout)` when a read times out, which the
-/// caller's fallback rule treats like any other timeout.
-async fn error_body(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, ProviderError> {
+/// A read error, sorted for [`classify::classify`]: a timeout stays a timeout.
+fn read_failure(error: reqwest::Error) -> Body {
+    if error.is_timeout() {
+        Body::TimedOut
+    } else {
+        Body::Unreadable(sanitize(map_request_error(error)))
+    }
+}
+
+/// The body of an error response up to [`classify::UNSUPPORTED_BODY_LIMIT`].
+async fn read_error_body(mut response: reqwest::Response) -> Body {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > UNSUPPORTED_BODY_LIMIT {
-                    return Ok(None);
+                if body.len().saturating_add(chunk.len()) > classify::UNSUPPORTED_BODY_LIMIT {
+                    return Body::Oversized;
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(None) => return Ok(Some(body)),
-            Err(error) if error.is_timeout() => return Err(ProviderError::Timeout),
-            Err(_) => return Ok(None),
+            Ok(None) => return Body::Bytes(body),
+            Err(error) => return read_failure(error),
         }
     }
 }
 
-async fn http_error(response: reqwest::Response) -> HostedWebSearchError {
-    let status = response.status().as_u16();
-    if status == 429 {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
-        return ProviderError::RateLimited { retry_after }.into();
-    }
-    // Unsupported creation point 2 of 2: only a 400 read to the end within the limit
-    // can say the tool is unsupported; any other 400 is an ordinary rejection.
-    if status == 400 {
-        match error_body(response).await {
-            Ok(Some(body)) if unsupported_400(&body) => {
-                return HostedWebSearchError::Unsupported;
+/// The frames of an event stream up to and including the first terminal one, or to the end
+/// of the stream. A frame the stream never closed with a blank line is not delivered.
+async fn read_frames(response: reqwest::Response) -> Body {
+    let mut stream = response.bytes_stream();
+    let mut parser = SseParser::new();
+    let mut frames = Vec::new();
+    let mut size = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => return read_failure(error),
+        };
+        size = size.saturating_add(chunk.len());
+        if size > classify::STREAM_LIMIT {
+            return Body::Oversized;
+        }
+        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+            match parser.feed(line) {
+                Ok(parsed) => {
+                    for frame in parsed {
+                        let terminal = classify::is_terminal(&frame);
+                        frames.push(frame);
+                        if terminal {
+                            return Body::Frames(frames);
+                        }
+                    }
+                }
+                Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
             }
-            Ok(_) => {}
-            Err(error) => return error.into(),
         }
     }
-    sanitize(ProviderError::Http {
-        status,
-        body: String::new(),
-    })
-    .into()
-}
-
-/// Whether the response is a `text/event-stream` or declares no Content-Type at all.
-fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
-    let Some(value) = headers.get(reqwest::header::CONTENT_TYPE) else {
-        return true;
-    };
-    value.to_str().is_ok_and(|value| {
-        value
-            .split(';')
-            .next()
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
-    })
-}
-
-/// The first non-blank byte of a body with no Content-Type. An event stream starts with a
-/// field name or a comment, never with markup or a JSON value, so a body that does is a
-/// document and is refused before the SSE parser (which skips lines it cannot read) can
-/// find frames inside it.
-fn looks_like_document(first: u8) -> bool {
-    matches!(first, b'<' | b'{' | b'[')
+    Body::Frames(frames)
 }
 
 fn wire_request(request: &HostedWebSearchRequest) -> Value {
@@ -216,8 +164,8 @@ impl HostedWebSearch for OpenAiCompatibleClient {
         .with_purpose(event_bus::RequestPurpose::WebSearch)
         .with_known_secret(&auth.api_key);
         let emitter = UsageEmitter::new(self.event_bus.clone(), PROVIDER_LABEL);
-        let mut completed_usage = None;
-        let result = async {
+        let max_results = request.max_results.unwrap_or(10).min(10) as usize;
+        let judged = async {
             let http = build_http_client_without_redirects(None).map_err(sanitize)?;
             let http_request = http
                 .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
@@ -233,65 +181,63 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                 .await
                 .map_err(map_request_error)
                 .map_err(sanitize)?;
-            if !response.status().is_success() {
-                return Err(http_error(response).await);
-            }
-            // Only an event stream is judged as one: a JSON or HTML body (even one that
-            // contains SSE-looking lines) is not a search response. A response without a
-            // Content-Type is not refused for that, as the endpoint's own streams may omit
-            // it, but its body is looked at before any frame is read (see `looks_like_document`).
-            if !is_event_stream(response.headers()) {
-                return Err(DIALECT.incompatible("response is not an event stream"));
-            }
-            let mut undeclared = response
+            let status = response.status().as_u16();
+            let content_type = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
-                .is_none();
-            let mut stream = response.bytes_stream();
-            let mut parser = SseParser::new();
-            let mut search = SearchStream::new(request.max_results, DIALECT);
-            let mut on_usage = |usage| {
-                // No await between observing usage and recording it: cancellation
-                // or invalid final content cannot discard a completed call's cost.
-                if let Some(sink) = &request.usage_sink {
-                    sink(usage);
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            // Only the bodies the classifier can use are read: an event stream, and the
+            // body of a 400. Whether it is a success is decided by `classify` alone.
+            let body = if (200..300).contains(&status) {
+                if classify::is_event_stream(content_type.as_deref()) {
+                    read_frames(response).await
+                } else {
+                    Body::NotRead
                 }
-                emitter.emit_usage(&request.model, &usage);
-                // Cost is counted here, once. Whether the search succeeded is recorded
-                // separately below, once the content has been judged.
-                completed_usage = Some(usage);
+            } else if status == 400 {
+                read_error_body(response).await
+            } else {
+                Body::NotRead
             };
-            // A transport failure, like any stream that ends without a completed
-            // response, is a provider error and never a request for the fallback.
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(map_request_error).map_err(sanitize)?;
-                if undeclared && let Some(first) = chunk.iter().find(|b| !b.is_ascii_whitespace()) {
-                    if looks_like_document(*first) {
-                        return Err(DIALECT.incompatible("response is not an event stream"));
-                    }
-                    undeclared = false;
-                }
-                // Dispatch complete frames before looking at later bytes so a corrupt
-                // trailing frame in the same chunk cannot hide completed usage.
-                for line in chunk.split_inclusive(|byte| *byte == b'\n') {
-                    for frame in parser
-                        .feed(line)
-                        .map_err(|_| DIALECT.incompatible("SSE is invalid"))?
-                    {
-                        if let Some(result) = search.interpret(frame, &mut on_usage)? {
-                            return Ok(result);
-                        }
-                    }
-                }
-            }
-            // A frame the stream never terminated with a blank line was not confirmed: it
-            // is not read (`SseParser::finish` would deliver it), so a response that ends
-            // right after `response.completed` is an ended response.
-            Err(DIALECT.incompatible("ended without completion"))
+            Ok::<_, ProviderError>(classify::classify(Reply {
+                status,
+                content_type: content_type.as_deref(),
+                retry_after,
+                body,
+                max_results,
+            }))
         }
         .await;
+        let Judged { verdict, usage } = match judged {
+            Ok(judged) => judged,
+            Err(error) => Judged {
+                verdict: Verdict::Failed(error),
+                usage: None,
+            },
+        };
+        // The cost of a completed response is recorded here, once, whatever the verdict.
+        // There is no await between classifying and recording it, so cancellation cannot
+        // discard it. Whether the search succeeded is recorded separately below.
+        if let Some(usage) = usage {
+            if let Some(sink) = &request.usage_sink {
+                sink(usage);
+            }
+            emitter.emit_usage(&request.model, &usage);
+        }
+        let result = match verdict {
+            Verdict::Success(response) => Ok(response),
+            Verdict::Unsupported => Err(HostedWebSearchError::Unsupported),
+            Verdict::Retryable(error) | Verdict::Failed(error) => Err(error.into()),
+        };
         match &result {
-            Ok(_) => match completed_usage {
+            Ok(_) => match usage {
                 Some(usage) => observer.emit_completed(&usage, FinishReason::Stop),
                 None => {
                     observer.mark_usage_missing();

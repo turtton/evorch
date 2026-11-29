@@ -112,6 +112,22 @@ pub(super) fn basis_points(fraction: f64) -> Option<u16> {
         .then(|| (fraction * 10_000.0).round() as u16)
 }
 
+/// A known field of a quota object: absent or `null` is `None`; a value of another JSON
+/// type than the one `is_type` accepts is not this API's answer, so it is a protocol error
+/// rather than a silently missing value.
+pub(super) fn typed<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    is_type: fn(&Value) -> bool,
+    error: &'static str,
+) -> Result<Option<&'a Value>, QuotaError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if is_type(value) => Ok(Some(value)),
+        Some(_) => Err(QuotaError::Protocol(error)),
+    }
+}
+
 pub(super) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()

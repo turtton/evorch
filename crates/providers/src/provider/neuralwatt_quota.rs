@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::api_key_quota::{ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, timestamp};
+use super::api_key_quota::{ApiKeyQuotaHttp, ApiKeyQuotaWindow, basis_points, timestamp, typed};
 use super::codex::quota::QuotaError;
 use crate::ProviderAuth;
 
@@ -48,6 +48,8 @@ impl NeuralwattQuotaClient {
     }
 }
 
+const FIELD: &str = "invalid Neuralwatt quota field";
+
 fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     let root = raw
         .as_object()
@@ -62,7 +64,7 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     // this API's answer, and must not read as "no allowance" over the last good value.
     let window = |key: &str| match root.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(Value::Object(window)) => Ok(Some(window)),
         Some(_) => Err(QuotaError::Protocol("invalid Neuralwatt quota window")),
     };
     let (subscription, daily, balance) = (
@@ -73,8 +75,14 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     let mut windows = Vec::new();
     if let Some(subscription) = subscription {
         let (start, end) = (
-            subscription.get("current_period_start").and_then(timestamp),
-            subscription.get("current_period_end").and_then(timestamp),
+            typed(
+                subscription,
+                "current_period_start",
+                Value::is_string,
+                FIELD,
+            )?
+            .and_then(timestamp),
+            typed(subscription, "current_period_end", Value::is_string, FIELD)?.and_then(timestamp),
         );
         let duration = match (start, end) {
             (Some(start), Some(end)) if end > start => u64::try_from((end - start).num_seconds())
@@ -82,7 +90,9 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
                 .filter(|s| *s > 0),
             _ => None,
         };
-        let overage = subscription.get("in_overage").and_then(Value::as_bool) == Some(true);
+        let overage = typed(subscription, "in_overage", Value::is_boolean, FIELD)?
+            .and_then(Value::as_bool)
+            == Some(true);
         windows.push(energy_window(
             "subscription",
             "Subscription",
@@ -90,20 +100,23 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             end,
             duration,
             overage,
-        ));
+        )?);
     }
     if let Some(daily) = daily {
         windows.push(energy_window(
             "daily_free_energy",
             "Daily free",
             daily,
-            daily.get("reset_at").and_then(timestamp),
+            typed(daily, "reset_at", Value::is_string, FIELD)?.and_then(timestamp),
             Some(DAY_SECONDS),
             false,
-        ));
+        )?);
     }
-    if let Some(remaining) = balance
-        .and_then(|balance| balance.get("credits_remaining_usd"))
+    let credits = match balance {
+        Some(balance) => typed(balance, "credits_remaining_usd", Value::is_number, FIELD)?,
+        None => None,
+    };
+    if let Some(remaining) = credits
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite())
     {
@@ -123,21 +136,22 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
 fn energy_window(
     id: &'static str,
     label: &'static str,
-    allowance: &Value,
+    allowance: &serde_json::Map<String, Value>,
     resets_at: Option<chrono::DateTime<chrono::Utc>>,
     duration_seconds: Option<u64>,
     overage: bool,
-) -> ApiKeyQuotaWindow {
+) -> Result<ApiKeyQuotaWindow, QuotaError> {
     let number = |key: &str| {
-        allowance
-            .get(key)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        Ok::<_, QuotaError>(
+            typed(allowance, key, Value::is_number, FIELD)?
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value >= 0.0),
+        )
     };
     let (included, remaining, used) = (
-        number("kwh_included"),
-        number("kwh_remaining"),
-        number("kwh_used"),
+        number("kwh_included")?,
+        number("kwh_remaining")?,
+        number("kwh_used")?,
     );
     // An explicit overage leaves nothing usable; a remaining amount above the
     // allowance is inconsistent and gives no ratio.
@@ -169,14 +183,14 @@ fn energy_window(
             _ => None,
         }
     };
-    ApiKeyQuotaWindow {
+    Ok(ApiKeyQuotaWindow {
         id,
         label,
         remaining_basis_points,
         resets_at,
         duration_seconds,
         usage_label,
-    }
+    })
 }
 
 /// Up to four decimals without trailing zeros: `20`, `0.15`, `6.0977`.
@@ -323,6 +337,70 @@ mod tests {
             []
         );
         assert_eq!(parse(&json!({"balance": {}})).unwrap(), []);
+        assert_eq!(parse(&json!({"subscription": {}})).unwrap().len(), 1);
+    }
+
+    // Given: 枠の既知フィールドが型違い（文字列の kwh、真偽値でない in_overage など） / When: 解釈する
+    // Then: protocol エラー。null と欠損は従来どおり率なし・行なし
+    #[test]
+    fn a_known_field_of_the_wrong_type_is_a_protocol_error_but_null_and_absent_are_not() {
+        let good = json!({"kwh_included": 20, "kwh_remaining": 5, "kwh_used": 15,
+            "in_overage": false, "current_period_start": "2026-11-01T00:00:00Z",
+            "current_period_end": "2026-12-01T00:00:00Z", "reset_at": "2026-12-01T00:00:00Z"});
+        for key in ["subscription", "daily_free_energy"] {
+            for (field, bad) in [
+                ("kwh_included", json!("20")),
+                ("kwh_remaining", json!("5")),
+                ("kwh_used", json!([15])),
+                ("in_overage", json!("false")),
+                ("current_period_start", json!(1)),
+                ("current_period_end", json!(true)),
+                ("reset_at", json!(1)),
+            ] {
+                let read_by_this_window = match field {
+                    "reset_at" => key == "daily_free_energy",
+                    "current_period_start" | "current_period_end" | "in_overage" => {
+                        key == "subscription"
+                    }
+                    _ => true,
+                };
+                if !read_by_this_window {
+                    continue;
+                }
+                let mut window = good.clone();
+                window[field] = bad.clone();
+                let body = json!({ key: window });
+                assert!(
+                    matches!(parse(&body), Err(QuotaError::Protocol(_))),
+                    "{key}.{field} = {bad}"
+                );
+            }
+        }
+        for bad in [json!("32.68"), json!(true), json!({"usd": 1})] {
+            assert!(
+                matches!(
+                    parse(&json!({"balance": {"credits_remaining_usd": bad}})),
+                    Err(QuotaError::Protocol(_))
+                ),
+                "credits_remaining_usd = {bad}"
+            );
+        }
+        let mut nulled = good.clone();
+        for field in [
+            "kwh_included",
+            "kwh_remaining",
+            "kwh_used",
+            "in_overage",
+            "reset_at",
+        ] {
+            nulled[field] = json!(null);
+        }
+        assert_eq!(
+            parse(&json!({"subscription": nulled, "balance": {"credits_remaining_usd": null}}))
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(parse(&json!({"subscription": {}})).unwrap().len(), 1);
     }
 

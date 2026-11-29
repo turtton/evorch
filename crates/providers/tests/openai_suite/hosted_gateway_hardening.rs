@@ -446,3 +446,75 @@ async fn a_malformed_or_broken_chat_answer_never_carries_its_excerpt_or_url() {
         }
     }
 }
+
+const JSON_NO_USAGE: &str = r#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+const JSON_WITH_USAGE: &str = r#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+
+// Given: a non-streaming chat (as /btw sends) answered without a usage block, and one with it
+// When: each gateway completes it
+// Then: the gateway answer is a success whose usage is unreported (no Usage event, no cache
+//       observation, a diagnostic), a reported usage is counted once, and a generic endpoint
+//       still rejects a response without usage
+#[tokio::test]
+async fn a_gateway_chat_without_usage_succeeds_unreported_and_a_generic_endpoint_still_fails() {
+    for (body, has_usage) in [(JSON_NO_USAGE, false), (JSON_WITH_USAGE, true)] {
+        let server = MockServer::start().await;
+        let bus = Arc::new(EventBus::new(64));
+        let mut events = bus.subscribe();
+        for (_, _, route) in clients(&server, None) {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+        }
+        for (name, client, _) in clients(&server, Some(bus.clone())) {
+            let result = client.send(&ProviderAuth::new(KEY), &request()).await;
+            let seen = events.drain_pending_snapshot();
+            let count = |wanted: fn(&EventKind) -> bool| {
+                seen.iter().filter(|event| wanted(&event.kind)).count()
+            };
+            if name == "generic" && !has_usage {
+                assert!(
+                    matches!(result, Err(ProviderError::InvalidJson { .. })),
+                    "{name}: {result:?}"
+                );
+                continue;
+            }
+            let response = result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(response.usage_reported, has_usage, "{name}");
+            assert_eq!(
+                response.usage.input_tokens,
+                if has_usage { 5 } else { 0 },
+                "{name}"
+            );
+            assert_eq!(
+                count(|kind| matches!(kind, EventKind::Usage(UsageEvent::Usage { .. }))),
+                usize::from(has_usage),
+                "{name}: Usage events"
+            );
+            let completed: Vec<_> = seen
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::Provider(ProviderEvent::RequestCompleted {
+                        usage_reported, ..
+                    }) => Some(*usage_reported),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(completed, [has_usage], "{name}: RequestCompleted");
+            assert_eq!(
+                count(
+                    |kind| matches!(kind, EventKind::Diagnostic(DiagnosticEvent { code, .. })
+                    if code == event_bus::event::diagnostic_codes::PROVIDER_USAGE_MISSING)
+                ),
+                usize::from(!has_usage),
+                "{name}: missing diagnostic"
+            );
+        }
+    }
+}

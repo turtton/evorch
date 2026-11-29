@@ -152,7 +152,7 @@ impl SearchResults {
             response_id,
             text: self.text.join("\n\n"),
             citations,
-            usage: self.usage,
+            usage: Some(self.usage),
         })
     }
 }
