@@ -360,6 +360,7 @@ async fn benchmark_freezes_metadata_or_anthropic_default_across_candidate_select
                 Role::Worker,
                 &[],
                 &[ToolSpec {
+                    description_overridden: false,
                     name: "read".into(),
                     description: String::new(),
                     input_schema: serde_json::json!({}),

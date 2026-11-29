@@ -177,6 +177,29 @@ impl BuiltinCatalog {
             .collect()
     }
 
+    /// The description used by a tool's wire format when no override exists.
+    pub fn default_wire_description(
+        &self,
+        protocol: model::ApiProtocol,
+        name: &str,
+    ) -> Option<String> {
+        if !self.fixed.contains(name) {
+            return None;
+        }
+        if name == "apply_patch"
+            && matches!(
+                protocol,
+                model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
+            )
+        {
+            return Some(apply_patch::tool_contract::FREEFORM_DESCRIPTION.to_owned());
+        }
+        self.specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .map(|spec| spec.description.clone())
+    }
+
     /// Refuse a description-only replay when the chosen model never receives
     /// the tool: its outcome cannot measure the candidate's effect.
     ///

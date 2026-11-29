@@ -113,6 +113,22 @@ fn a_candidate_that_changes_nothing_is_refused() {
 }
 
 #[test]
+fn an_apply_patch_override_equal_to_the_responses_wire_default_is_refused() {
+    use config::EditToolConfig::ApplyPatch;
+    use config::types::provider::ApiProtocolConfig;
+
+    let mut baseline = with_edit_tool(baseline(), ApplyPatch);
+    baseline.providers.get_mut("p").unwrap().api_protocol = ApiProtocolConfig::OpenAiResponses;
+    let wire_default = catalog()
+        .default_wire_description(model::ApiProtocol::OpenAiResponses, "apply_patch")
+        .unwrap();
+    let candidate = with_description(baseline.clone(), "m", "apply_patch", &wire_default);
+
+    let refused = derive(&baseline, &candidate, &catalog()).unwrap_err();
+    assert!(refused.contains("changes nothing"), "{refused}");
+}
+
+#[test]
 fn only_fixed_builtin_tools_can_have_their_description_changed() {
     // Given: descriptions for the run_js tool, a team tool and an unknown name.
     let baseline = baseline();

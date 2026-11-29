@@ -529,7 +529,7 @@ pub(crate) fn may_render(role: Role, config: &crate::RunConfig, is_root: bool) -
 }
 
 pub(crate) fn render_spec(name: &str) -> ToolSpec {
-    ToolSpec {
+    ToolSpec { description_overridden: false,
         name: name.into(),
         description: "Capture an image or HTML mock from your workspace or $TMPDIR so the conversation owner can show it to the user. Supported: .png, .jpg, .gif, .webp (up to 8 MiB) and .html (up to 2 MiB as written). Put the HTML's CSS and scripts in the file itself: <link>, <script src> and srcset are not captured. Images that <img src> or a CSS url() (in <style> or a style attribute) references by relative path are embedded as data URIs when you capture, resolved from the HTML file's directory; each must be a .png, .jpg, .gif or .webp of up to 8 MiB inside your workspace or $TMPDIR, and the HTML with them embedded must stay within 8 MiB. If any such reference cannot be embedded (missing, outside those directories, another format such as a font, or too large), nothing is captured and the error lists them. http:, https: and data: references are kept as written. Reference material and drafts can stay in $TMPDIR. The current content is stored as an immutable copy, so capture again after each revision. This does not show anything to the user: pass the returned artifact_id to present if you own the conversation, otherwise include it in your result for your parent.".into(),
         input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"File inside your workspace or $TMPDIR; relative paths resolve from the workspace root."},"title":{"type":"string","minLength":1,"maxLength":MAX_TITLE},"caption":{"type":"string","maxLength":MAX_CAPTION}},"required":["path","title"],"additionalProperties":false}),
@@ -537,7 +537,7 @@ pub(crate) fn render_spec(name: &str) -> ToolSpec {
 }
 
 pub(crate) fn present_spec(name: &str) -> ToolSpec {
-    ToolSpec {
+    ToolSpec { description_overridden: false,
         name: name.into(),
         description: "Show captured artifacts to the user as cards in this conversation, for example UI mock variants to compare. Accepts artifact_id values from render_artifact, including those your delegated agents returned. All listed artifacts must belong to this conversation; nothing is shown if any is invalid. The user sees images directly and opens HTML mocks in their browser.".into(),
         input_schema: json!({"type":"object","properties":{"artifact_ids":{"type":"array","minItems":1,"maxItems":MAX_PRESENTED,"uniqueItems":true,"items":{"type":"string"}},"title":{"type":"string","minLength":1,"maxLength":MAX_TITLE},"caption":{"type":"string","maxLength":MAX_CAPTION}},"required":["artifact_ids"],"additionalProperties":false}),

@@ -46,7 +46,7 @@ fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
 
 #[test]
 fn apply_patch_description_override_reaches_the_freeform_custom_tool() {
-    use apply_patch::tool_contract::{LARK_GRAMMAR, NAME, json_schema};
+    use apply_patch::tool_contract::{JSON_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema};
     const OVERRIDE: &str = "Use the configured patch instructions.";
     let mut request = minimal_request();
     request.tools = serde_json::from_value(json!([{
@@ -54,20 +54,26 @@ fn apply_patch_description_override_reaches_the_freeform_custom_tool() {
     }]))
     .unwrap();
     for dialect in [ResponsesDialect::Codex, ResponsesDialect::OpenAi] {
-        let serialized =
-            serde_json::to_string(&to_wire_request(&request, &options(dialect, None))).unwrap();
-        assert_eq!(
-            wire(&request, dialect, None)["tools"][0]["description"],
-            OVERRIDE
-        );
-        assert_eq!(
-            serialized_tools(&serialized),
-            expected_custom_tool_bytes(OVERRIDE)
-        );
-        assert_eq!(
-            wire(&request, dialect, None)["tools"][0]["format"],
-            json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
-        );
+        for description in [OVERRIDE, JSON_DESCRIPTION] {
+            let mut overridden = request.clone();
+            overridden.tools[0].description = description.to_owned();
+            overridden.tools[0].description_overridden = true;
+            let serialized =
+                serde_json::to_string(&to_wire_request(&overridden, &options(dialect, None)))
+                    .unwrap();
+            assert_eq!(
+                wire(&overridden, dialect, None)["tools"][0]["description"],
+                description
+            );
+            assert_eq!(
+                serialized_tools(&serialized),
+                expected_custom_tool_bytes(description)
+            );
+            assert_eq!(
+                wire(&overridden, dialect, None)["tools"][0]["format"],
+                json!({"type": "grammar", "syntax": "lark", "definition": LARK_GRAMMAR})
+            );
+        }
     }
 }
 

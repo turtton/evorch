@@ -109,6 +109,7 @@ fn every_runtime_owned_tool_is_free_of_codex_lite_unsupported_keywords() {
         tools::compiled_catalog::optional_tools()
             .into_iter()
             .map(|spec| ToolSpec {
+                description_overridden: false,
                 name: spec.name,
                 description: spec.description,
                 input_schema: spec.input_schema,

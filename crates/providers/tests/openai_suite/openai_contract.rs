@@ -65,6 +65,7 @@ async fn cache_tools_are_byte_stable_when_registration_order_changes() {
     let mut input = request();
     input.tools = ["zeta", "alpha"]
         .map(|name| providers::ToolSpec {
+            description_overridden: false,
             name: name.into(),
             description: name.into(),
             input_schema: json!({"type":"object"}),
@@ -550,6 +551,7 @@ async fn requests_use_the_official_responses_endpoint_and_shape() {
         },
     );
     input.tools = vec![providers::ToolSpec {
+        description_overridden: false,
         name: "get_weather".into(),
         description: "Weather".into(),
         input_schema: json!({"type": "object"}),

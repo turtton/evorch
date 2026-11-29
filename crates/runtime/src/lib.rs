@@ -170,6 +170,7 @@ pub fn compiled_standard_tool_catalog() -> Vec<providers::ToolSpec> {
     tools::compiled_catalog::standard_tools()
         .into_iter()
         .map(|s| providers::ToolSpec {
+            description_overridden: false,
             name: s.name,
             description: s.description,
             input_schema: s.input_schema,

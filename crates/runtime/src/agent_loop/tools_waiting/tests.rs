@@ -270,11 +270,13 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
         messages: messages.to_vec(),
         tools: vec![
             providers::ToolSpec {
+                description_overridden: false,
                 name: "wait".into(),
                 description: "observe existing runs".into(),
                 input_schema: json!({"type":"object"}),
             },
             providers::ToolSpec {
+                description_overridden: false,
                 name: "read".into(),
                 description: "read only".into(),
                 input_schema: json!({"type":"object"}),

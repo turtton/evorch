@@ -64,6 +64,7 @@ impl LoopState {
                 ),
             ] {
                 self.tool_specs.push(ToolSpec {
+                    description_overridden: false,
                     name: name.into(),
                     description: name.into(),
                     input_schema: schema,

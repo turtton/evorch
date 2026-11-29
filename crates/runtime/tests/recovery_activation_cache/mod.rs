@@ -4,6 +4,7 @@ use runtime::quiesce::{RecoveryRecipe, ResumePolicy};
 use runtime::{AgentModel, CurrentRecoveryAuthority};
 use std::collections::BTreeMap;
 
+mod apply_patch_description;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
@@ -26,6 +27,7 @@ enum SchemaCase {
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
+    ApplyPatchDescription,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -237,6 +239,7 @@ async fn recover_case(
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
+    let apply_patch_description = matches!(schema_case, SchemaCase::ApplyPatchDescription);
     let plan_schema = matches!(
         schema_case,
         SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
@@ -247,10 +250,12 @@ async fn recover_case(
         || output_attachments
         || question_listing
         || lane_send
+        || apply_patch_description
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
     // control must run as one too or it would not carry the tool at all.
-    let orchestrator = schema_change || matches!(schema_case, SchemaCase::LaneSendUnchanged);
+    let orchestrator = (schema_change && !apply_patch_description)
+        || matches!(schema_case, SchemaCase::LaneSendUnchanged);
     let mut script = if tools_case {
         vec![
             read_response(0),
@@ -261,6 +266,9 @@ async fn recover_case(
     } else {
         vec![text_response("completed"), text_response("followup")]
     };
+    if apply_patch_description {
+        script.insert(0, apply_patch_description::legacy_call());
+    }
     // Retain all original turns, then read the same path on the successor and
     // check reuse on one more turn after that read.
     script.extend([
@@ -314,12 +322,19 @@ async fn recover_case(
         script,
         1_000_000,
         Arc::new(BulkRead),
-        Vec::new(),
+        if apply_patch_description {
+            vec![Arc::new(tools::ApplyPatch::new())]
+        } else {
+            Vec::new()
+        },
         None,
         0.9,
         |_| {},
     );
     let mut current = settings(&h);
+    if apply_patch_description {
+        apply_patch_description::configure(&mut current);
+    }
     let config = storage::StorageConfig {
         db_path: h._directory.path().join("activation.db"),
         ..Default::default()
@@ -332,15 +347,22 @@ async fn recover_case(
             question_listing,
             lane_send,
             wait_liveness,
+            apply_patch_description,
             ..Default::default()
         })
     });
-    let (old, old_model, mut events) = process_with_catalog(
+    let extra_tools = if apply_patch_description {
+        vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
+    } else {
+        Vec::new()
+    };
+    let (old, old_model, mut events) = process_with_tools_and_catalog(
         &h,
         &current,
         &storage,
         &config,
         Arc::new(BulkRead),
+        extra_tools.clone(),
         predecessor.clone(),
     );
     let attachment = CacheAttachment::new(&old, "wire-recovery-thread");
@@ -491,7 +513,7 @@ async fn recover_case(
     if changed_settings {
         current.agents.worker.base.generation.temperature = Some(0.75);
     }
-    let (mut restarted, model, mut events) = process_with_read(
+    let (mut restarted, model, mut events) = process_with_tools_and_catalog(
         &h,
         &current,
         &storage,
@@ -500,6 +522,8 @@ async fn recover_case(
             path: attachment.path.clone(),
             changed: changed_tool,
         }),
+        extra_tools,
+        None,
     );
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
@@ -531,11 +555,12 @@ async fn recover_case(
                 .unwrap()
                 .input_schema = changed_schema();
         }
+        let new_catalog = restarted.restart_builtin_tool_catalog(&candidate.request.tools);
         let comparison = restarted.prepare_restart_tool_evidence(
             run,
             incarnation,
             &candidate,
-            &candidate.request.tools,
+            &new_catalog,
             "fixture-permissions",
         );
         if (changed_tool || schema_change) && !different_build {
@@ -558,6 +583,12 @@ async fn recover_case(
         }
         if plan_schema && schema_change {
             plan_schema::assert_evidence(&evidence);
+        }
+        if apply_patch_description {
+            assert_ne!(
+                evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
+                "effective fingerprint must reflect the custom Responses tool text"
+            );
         }
         if changed_tool || schema_change {
             assert!(
@@ -596,7 +627,11 @@ async fn recover_case(
             assert!(boundary.is_none());
             candidate.clone()
         };
-        expected_wire_tools = wait_schema::wire_tools(h.wire, &permitted.request.tools);
+        expected_wire_tools = if apply_patch_description {
+            apply_patch_description::wire_tools(h.wire, &permitted.request.tools)
+        } else {
+            wait_schema::wire_tools(h.wire, &permitted.request.tools)
+        };
         if schema_change {
             let (saved, consumed) = fixture_db
                 .restart_tools_evidence("routed-wire", &run.to_string(), incarnation)
@@ -621,7 +656,7 @@ async fn recover_case(
                     run,
                     incarnation,
                     &changed_permissions,
-                    &candidate.request.tools,
+                    &new_catalog,
                     "fixture-permissions"
                 )
                 .is_err()
@@ -632,7 +667,7 @@ async fn recover_case(
                     run,
                     incarnation,
                     &candidate,
-                    &candidate.request.tools,
+                    &new_catalog,
                     "changed-permissions"
                 )
                 .is_err()
@@ -928,6 +963,9 @@ async fn recover_case(
                 .unwrap(),
             true,
         );
+    }
+    if apply_patch_description {
+        apply_patch_description::assert_transition(&requests, after_index);
     }
     for key in [
         "model",

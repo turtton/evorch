@@ -181,6 +181,7 @@ mod tests {
             }],
         )];
         let tools = [providers::ToolSpec {
+            description_overridden: false,
             name: "big".into(),
             description: "d".repeat(20_000),
             input_schema: json!({"type": "object"}),
@@ -200,6 +201,7 @@ mod tests {
             }],
         )];
         let tools = [providers::ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read a file with bounded output".into(),
             input_schema: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),

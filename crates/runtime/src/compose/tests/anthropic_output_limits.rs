@@ -178,6 +178,7 @@ async fn normal_compaction_structured_and_benchmark_keep_the_same_effective_limi
                 Role::Worker,
                 &[],
                 &[ToolSpec {
+                    description_overridden: false,
                     name: "read".into(),
                     description: String::new(),
                     input_schema: json!({}),

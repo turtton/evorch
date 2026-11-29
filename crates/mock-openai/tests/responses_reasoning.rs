@@ -194,6 +194,7 @@ fn request(messages: Vec<Message>, replay: Option<ResponsesReplayContext>) -> Ch
         model: "m".into(),
         messages,
         tools: vec![providers::ToolSpec {
+            description_overridden: false,
             name: "read".into(),
             description: "Read".into(),
             input_schema: json!({"type": "object"}),

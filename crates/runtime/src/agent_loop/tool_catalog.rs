@@ -22,6 +22,7 @@ pub(crate) fn compose(
         for spec in &mut specs {
             if let Some(description) = descriptions.get(&spec.name) {
                 spec.description.clone_from(description);
+                spec.description_overridden = true;
             }
         }
     }

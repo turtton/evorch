@@ -1870,6 +1870,7 @@ pub(crate) fn standard_tool_specs(executor: &tools::ToolExecutor) -> Vec<ToolSpe
         .tool_specs()
         .into_iter()
         .map(|spec| ToolSpec {
+            description_overridden: false,
             name: spec.name,
             description: spec.description,
             input_schema: spec.input_schema,

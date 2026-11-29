@@ -215,6 +215,7 @@ pub(super) fn spec(name: &str) -> providers::ToolSpec {
         _ => unreachable!(),
     };
     providers::ToolSpec {
+        description_overridden: false,
         name: name.into(),
         description: description.into(),
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
