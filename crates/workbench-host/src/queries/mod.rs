@@ -56,6 +56,10 @@ pub(crate) fn revision<T: Serialize>(value: &T) -> Revision {
     let hash = Sha256::digest(serde_json::to_vec(value).expect("serializable view"));
     Revision(u64::from_be_bytes(hash[..8].try_into().unwrap()))
 }
+/// Masks secret-shaped text. This is a leak-prevention guard for output that is
+/// not the owner's own client display (diagnostics, evaluation logs), never a
+/// display filter: replies, snapshots and events to the owner's clients carry
+/// the original text (ADR 0045 §5), so they go through [`text`] instead.
 pub(crate) fn masked(value: &str) -> String {
     static REDACTOR: std::sync::OnceLock<secret_guard::SecretRedactor> = std::sync::OnceLock::new();
     REDACTOR
@@ -63,13 +67,14 @@ pub(crate) fn masked(value: &str) -> String {
         .redact(value)
         .text
 }
+/// `value` cut to what one client view may carry, as written: no masking
+/// (ADR 0045 §5, the client is the owner's own).
 pub(crate) fn text(value: &str, max: usize) -> String {
-    let masked = masked(value);
     // Agent-authored question text permits control characters. Count their
     // JSON escapes too so one valid view cannot consume the whole frame.
     let mut encoded = 2usize;
     let mut end = 0;
-    for (offset, ch) in masked.char_indices() {
+    for (offset, ch) in value.char_indices() {
         let cost = match ch {
             '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
             c if c < ' ' => 6,
@@ -81,7 +86,7 @@ pub(crate) fn text(value: &str, max: usize) -> String {
         encoded += cost;
         end = offset + ch.len_utf8();
     }
-    masked[..end].to_owned()
+    value[..end].to_owned()
 }
 
 fn serialized_len<T: Serialize>(item: &T) -> usize {

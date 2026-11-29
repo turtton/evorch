@@ -132,7 +132,7 @@ pub enum HistoryDirection {
     Backward,
 }
 
-/// Read the complete, secret-masked JSON input while this approval is pending.
+/// Read the complete JSON input, as written, while this approval is pending.
 /// Each chunk revalidates the registry identity; it is not a durable body ref.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,7 +153,7 @@ pub struct ApprovalInputChunk {
     pub approval_revision: Revision,
     pub offset: ByteOffset,
     pub text: String,
-    /// Size of the complete secret-masked input (before wire JSON escaping).
+    /// Size of the complete input (before wire JSON escaping).
     pub total_bytes: ByteOffset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<ByteOffset>,

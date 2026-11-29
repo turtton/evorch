@@ -163,7 +163,6 @@ struct ModelRefresh {
 /// Transport-independent host read service. All adapters may share this instance.
 pub struct Projection {
     activity_now: Arc<dyn Fn() -> std::time::Duration + Send + Sync>,
-    activity_redactor: secret_guard::SecretRedactor,
     #[cfg(test)]
     activity_formats: std::sync::atomic::AtomicUsize,
     runtime: AgentRuntime,
@@ -306,7 +305,6 @@ impl Projection {
         let epoch_tx = Arc::new(tokio::sync::watch::Sender::new(epoch));
         let this = Arc::new(Self {
             activity_now,
-            activity_redactor: secret_guard::SecretRedactor::from_env(),
             #[cfg(test)]
             activity_formats: std::sync::atomic::AtomicUsize::new(0),
             _commit_observer: observer,

@@ -1046,6 +1046,16 @@ fn control_rich_question_preview_fits_the_wire_budget_without_breaking_utf8() {
     assert_eq!(queries::text("日本語\nformat?", 1024), "日本語\nformat?");
 }
 
+#[test]
+fn client_view_text_keeps_secret_shaped_words_but_is_still_cut() {
+    // Synthetic test value assembled at run time; no credential is loaded.
+    let secret = format!("sk-{}", "a".repeat(32));
+    let shown = queries::text(&format!("run {secret} now"), 1024);
+    assert_eq!(shown, format!("run {secret} now"));
+    let cut = queries::text(&format!("run {secret} now"), 8);
+    assert_eq!(cut, "run sk-a");
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_age_and_epoch_expiry_require_resync_without_wall_clock_waits() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());
@@ -1327,8 +1337,8 @@ fn activity_bus_order_scopes_reconnect_and_duration_use_the_event_clocks() {
     ));
 }
 #[test]
-fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
-    let (_rt, dir, store, p, _now, _bus) = activity_fixture();
+fn activity_shows_the_original_input_through_the_e2_formatter_and_bodies() {
+    let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
     // Synthetic test value; no credential is loaded from the environment.
     let secret = format!("sk-{}", "a".repeat(32));
     for (call, name, input) in [
@@ -1348,15 +1358,12 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
             serde_json::json!({"code":format!("// {secret}\n{}", "x".repeat(20 * 1024))}),
         ),
     ] {
+        let raw = input.clone();
         let start = activity_start(call, name, input);
-        store.handle().append_event(None, &start).unwrap();
         p.observe_activity(start);
-        let db = storage::Database::open(&storage::StorageConfig {
-            db_path: dir.path().join("host.db"),
-            ..Default::default()
-        })
-        .unwrap();
-        let input = db.tool_start_input(db.last_event_id().unwrap()).unwrap();
+        // A stored row is redacted on its way to the database; the live view is
+        // not, so the expected rendering is the E2 formatter over the original input.
+        let input = Some(storage::history::rows::tool_input(name, &raw, false));
         let expected = p
             .bodies
             .tool(
@@ -1408,12 +1415,11 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
         };
         let shown = read(&actual.input).unwrap();
         assert_eq!(Some(shown.clone()), read(&expected.input));
-        assert!(!shown.contains(&secret));
-        assert!(shown.contains("[REDACTED:openai-style-key]"));
+        assert!(shown.contains(&secret));
+        assert!(!shown.contains("[REDACTED"));
         if name == "run_js" {
             assert!(!shown.contains("ignored"));
         }
-        assert!(!serde_json::to_string(actual).unwrap().contains(&secret));
     }
     assert_eq!(p.activity_formats.load(Ordering::Relaxed), 3);
     assert!(p.retained_bodies() >= 1);
@@ -1726,7 +1732,7 @@ fn shell_output_event(offset: u64, chunk: &str, status: &str) -> Event {
     })
 }
 #[test]
-fn shell_snapshot_query_scope_masking_and_lag_share_the_publication_boundary() {
+fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
     use workbench_protocol::namespaces::execution::shell::*;
     let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
     let now = tokio::time::Instant::now();
@@ -1761,14 +1767,9 @@ fn shell_snapshot_query_scope_masking_and_lag_share_the_publication_boundary() {
         })
         .collect();
     assert_eq!(jobs.len(), 1);
-    assert!(!jobs[0].command.as_ref().unwrap().contains(&secret));
-    assert!(
-        jobs[0]
-            .command
-            .as_ref()
-            .unwrap()
-            .contains("[REDACTED:openai-style-key]")
-    );
+    // The owner's own client gets the command as the agent wrote it (ADR 0045 §5).
+    assert!(jobs[0].command.as_ref().unwrap().contains(&secret));
+    assert!(!jobs[0].command.as_ref().unwrap().contains("[REDACTED"));
     assert!(!serde_json::to_string(&cut).unwrap().contains("a tail"));
     let scoped = p
         .subscribe_with_snapshot(&Subscribe {

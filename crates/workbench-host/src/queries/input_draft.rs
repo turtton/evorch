@@ -4,7 +4,7 @@
 //! Lists read only previews of the inputs a person can still act on. The words are read for
 //! one input at a time, through a storage read of that single id; the receipt projection
 //! (`collect`) never selects them.
-use super::{error, masked, storage_error, text};
+use super::{error, storage_error, text};
 use crate::commands::ChatInput;
 use runtime::AgentRuntime;
 use workbench_protocol::{
@@ -48,12 +48,12 @@ pub(crate) fn is_queued(status: storage::HostInputStatus) -> bool {
     )
 }
 
-/// The wire preview of stored data. The words are masked again here: a secret that
-/// became known after they were stored must not reach a client.
+/// The wire preview of stored data. The words are the owner's own, shown to the
+/// owner's client as stored (ADR 0045 §5).
 pub(crate) fn preview_view(stored: &storage::HostInputPreview) -> InputPreview {
     let shown = text(&stored.preview, MAX_INPUT_PREVIEW_BYTES);
     InputPreview {
-        truncated: stored.preview_truncated || shown.len() < masked(&stored.preview).len(),
+        truncated: stored.preview_truncated || shown.len() < stored.preview.len(),
         text: shown,
         image_count: stored.image_count,
         attachment_count: stored.attachment_count,
@@ -108,7 +108,6 @@ pub(crate) fn read(
             "the input is too large to edit",
         ));
     };
-    let words = masked(&words);
     if words.len() > MAX_INPUT_DRAFT_BYTES {
         return Err(error(
             ErrorCode::LimitExceeded,

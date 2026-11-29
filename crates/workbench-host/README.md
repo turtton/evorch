@@ -52,7 +52,7 @@ Receipt or retention changes to the frozen prefix revoke the cursor with Conflic
 Small committed content is inline; large inline bodies and stored blob tokens are
 represented by host-local opaque BodyIds. Body references are bounded to 4096
 entries and 8 MiB retained inline text. ReadBody loads only the requested source,
-checks tombstones, masks secrets before slicing and returns UTF-8-safe chunks of
+checks tombstones, returns the text as written (no masking, ADR 0045 §5) in UTF-8-safe chunks of
 4..65536 bytes. Expired handles return NotFound; restart the history query. No
 storage path or content hash becomes a public body identifier.
 
@@ -149,7 +149,8 @@ metadata, remains a follow-up; run/delegation phase metadata still uses RunChang
 ## HTTP-friendly query additions
 
 - `GetApprovalInput` / `QueryReply::ApprovalInput`: read complete canonical JSON
-  (or the empty string for no input), secret-masked **before** UTF-8 slicing.
+  (or the empty string for no input), as written: the owner's own clients get no
+  display masking (ADR 0045 §5).
   Every request binds `approval_id + core_epoch + approval_revision` and checks
   the singleton registry again, using the same tombstone/ownership gate as the
   desktop helper. Inputs are at most 1 MiB and chunks 4..=65,536 bytes; offset 0
@@ -159,10 +160,8 @@ metadata, remains a follow-up; run/delegation phase metadata still uses RunChang
   capability survives resolution. As with other host queries, the transport is
   responsible for authenticating its human reader before calling handle_query.
   `ApprovalView.summary_truncated` describes registry/projection bounding;
-  `input_bytes` counts original serialized input bytes before redaction,
-  whereas the chunk's `total_bytes` describes the secret-masked representation.
-  If masking expands that representation past 1 MiB, return LimitExceeded
-  rather than silently truncating the complete input.
+  `input_bytes` and the chunk's `total_bytes` both count the serialized input
+  bytes.
 - `ReadSnapshot` / `QueryReply::Snapshot`: `snapshot_id + page` addresses
   the frozen cut after a subscription/connection closes. Every reply returns the
   same ID and original `high_water`, not the current live cursor. Continue with

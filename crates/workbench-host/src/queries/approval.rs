@@ -29,9 +29,8 @@ pub(crate) fn chunk(
     request: &GetApprovalInput,
     input: Option<std::sync::Arc<serde_json::Value>>,
 ) -> Result<ApprovalInputChunk, WorkbenchError> {
-    // Preserve the registry's empty-input convention. Redact the entire value
-    // before slicing so secrets spanning chunk boundaries cannot leak.
+    // Preserve the registry's empty-input convention. The owner decides on the
+    // input as the agent wrote it, so it is not masked (ADR 0045 §5).
     let input = input.map(|v| v.to_string()).unwrap_or_default();
-    let masked = super::masked(&input);
-    Ok(ApprovalInputChunk::slice(request, &masked)?)
+    Ok(ApprovalInputChunk::slice(request, &input)?)
 }

@@ -394,8 +394,7 @@ fn question_view(
 pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
     use sandbox::approval::{ApprovalActor, ApprovalSurface};
     let summary = text(&a.summary, 1024);
-    let summary_truncated =
-        a.summary.len() < a.input_bytes || summary.len() < super::masked(&a.summary).len();
+    let summary_truncated = a.summary.len() < a.input_bytes || summary.len() < a.summary.len();
     Some(ApprovalView {
         id: ApprovalId::new(&a.id.value).ok()?,
         core_epoch: InstanceEpoch(a.id.core_epoch),
