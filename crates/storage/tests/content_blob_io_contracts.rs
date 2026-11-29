@@ -164,7 +164,12 @@ const C_GC: u64 = 24;
 // both sizes (v81 alone: 12/18), so 9 more fixed frames are reserved. No existing row is read.
 // v84 adds a second history-trigger replacement. The isolated v81–v84 probe
 // requires at most 8 more frames than v81–v83 and reads no unrelated thread history.
-const MIGRATION_FRAMES: u64 = 8
+// v85 adds close columns, a partial index and a trigger. The v81–v85 probe
+// writes 41/48 frames at 10/100,000 unrelated rows, with 40,351 steps at both
+// sizes. Reserve only the additional 11 frames over the v84 budget of 37.
+const V85_SCHEMA_FRAMES: u64 = 11;
+const MIGRATION_FRAMES: u64 = V85_SCHEMA_FRAMES
+    + 8
     + 9
     + 18
     + 70
@@ -531,13 +536,13 @@ fn content_blob_collection_is_bounded() {
     normal_step_stays_inside_its_frame_budget();
     oversized_blob_is_registered_not_deleted();
     tick_work_ignores_the_size_of_the_reference_table();
-    owner_free_schema_has_fixed_cost_for_unrelated_thread_history();
+    recent_schema_has_fixed_cost_for_unrelated_thread_history();
     migration_does_not_scale_with_existing_rows();
 }
 
-/// Isolate the owner-removal DDL from the existing migration chain. The only
-/// grown relation is unrelated thread history; recovery and delivery rows stay empty.
-fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
+/// Isolate v81 onward. Only unrelated thread history grows; recovery and
+/// delivery rows stay empty.
+fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
     fn cost(rows: i64) -> (u64, u64) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owner-free.db");
@@ -577,11 +582,12 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
     }
     let small = cost(10);
     let large = cost(100_000);
-    println!("v81 through v84: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
-    // v84 replaces three history triggers and changes the control row, but
-    // must still not scan any unrelated thread history (the step check below).
-    assert!(small.0 > 0 && large.0 <= 29 + 8, "bounded empty-schema DDL");
-    assert!(small.1 > 0, "profiler must observe owner-free DDL");
+    println!("v81 through v85: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
+    assert!(
+        small.0 > 0 && large.0 <= 29 + 8 + V85_SCHEMA_FRAMES,
+        "bounded empty-schema DDL"
+    );
+    assert!(small.1 > 0, "profiler must observe DDL");
     assert_eq!(
         small.1, large.1,
         "unrelated thread history must not be scanned"
