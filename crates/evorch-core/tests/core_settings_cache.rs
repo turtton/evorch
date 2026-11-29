@@ -698,3 +698,286 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
     core.runtime.wait(run).await.unwrap();
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversation_alone() {
+    use workbench_protocol::namespaces::settings::{
+        BindingSettingsView, BindingValue, ChainEntry, RouteCandidate, SaveRoleBinding, SaveRoute,
+    };
+
+    let project = cache::Project::new();
+    let provider = cache::Provider::new(false).await;
+    let config = cache::configuration(&provider);
+    let root = project.root().canonicalize().unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "version = {}\n# kept\n[providers.local]\ntype = 'openai-compatible'\nbase_url = 'https://llm.example.invalid/v1'\napi_key_env = 'EVORCH_TEST_ABSENT_KEY'\nmodels = ['m']\ndefault_model = 'm'\n\n[routing.routes]\nfast = [{{ profile = 'local' }}]\n\n[agents.explorer]\nmodels = [{{ route = 'fast' }}]\n",
+            config::CURRENT_VERSION
+        ),
+    )
+    .unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
+        .unwrap();
+    document.sidebar.threads.push(ThreadRecord::new(
+        StateThread::new("t1"),
+        StateProject::new("p"),
+        "first",
+    ));
+    document.sidebar.refresh_derived();
+    {
+        let lock = store.lock().unwrap();
+        store.write(&lock, &document).unwrap();
+    }
+    project
+        .secrets
+        .set(
+            "claude",
+            &sandbox::Secret::from(
+                serde_json::json!({
+                    "access_token": "fixture-mcp-token",
+                    "refresh_token": "fixture-refresh",
+                    "expires_at": 4_102_444_800u64
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &config,
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let mut core = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: user.clone(),
+            project_root: root.clone(),
+            ownership_root: project.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model,
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    let mut h = cache::Harness {
+        runtime: core.runtime.clone(),
+        receiver: core.runtime.event_bus().subscribe(),
+    };
+    let mut settings_events = core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+
+    provider.enqueue(vec![cache::answer()]);
+    let run: runtime::RunId = {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("t1").unwrap(),
+            submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000009").unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(provider.requests().len(), 1);
+
+    let query = |core: &BootstrappedHost, query: SettingsQuery| -> SettingsReply {
+        match core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(
+                &SessionId::new("bindings-cache").unwrap(),
+                &Query::Settings(query),
+                &local_desktop(),
+            )
+            .unwrap()
+        {
+            QueryReply::Settings(reply) => reply,
+            other => panic!("{other:?}"),
+        }
+    };
+    let bindings = |core: &BootstrappedHost| -> BindingSettingsView {
+        match query(core, SettingsQuery::GetBindingSettings { profile: None }) {
+            SettingsReply::BindingSettings(view) => *view,
+            other => panic!("{other:?}"),
+        }
+    };
+    let snapshot =
+        |core: &BootstrappedHost| match query(core, SettingsQuery::GetSettingsSnapshot {}) {
+            SettingsReply::Settings(snapshot) => *snapshot,
+            other => panic!("{other:?}"),
+        };
+    let before = bindings(&core);
+    let applied = snapshot(&core).applied_revision;
+    assert!(applied.is_some());
+
+    // Save a route and then a role through the typed commands, while the run is alive.
+    let route = OperationId::new("save-route").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &route,
+            SettingsCommand::SaveRoute(SaveRoute {
+                operation_id: route.clone(),
+                expected_revision: before.revision.clone(),
+                profile: "default".into(),
+                original_name: Some("fast".into()),
+                name: "faster".into(),
+                candidates: vec![RouteCandidate {
+                    provider_profile: "local".into(),
+                    model: Some("m".into()),
+                    auto: false,
+                }],
+            }),
+        )
+        .await,
+        OperationState::Ready
+    );
+    let renamed = bindings(&core);
+    assert_ne!(renamed.revision, before.revision);
+    assert!(renamed.routes.iter().any(|route| route.name == "faster"));
+    let role = OperationId::new("save-role").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &role,
+            SettingsCommand::SaveRoleBinding(Box::new(SaveRoleBinding {
+                operation_id: role.clone(),
+                expected_revision: renamed.revision.clone(),
+                profile: "default".into(),
+                role: "explorer".into(),
+                binding: BindingValue {
+                    models: vec![ChainEntry {
+                        route: "faster".into(),
+                        reasoning_effort: None,
+                    }],
+                    ..BindingValue::default()
+                },
+                categories: vec![],
+            })),
+        )
+        .await,
+        OperationState::Ready
+    );
+    // Saved, not applied: the running core still holds what it applied before the saves.
+    let after = snapshot(&core);
+    assert_eq!(after.applied_revision, applied);
+    assert!(
+        after.pending_apply(),
+        "the saves wait for an explicit reload"
+    );
+
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(
+            run,
+            "Continue after the route and the role were saved".into(),
+        )
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(run, "Continue once more".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    // An explicit reload applies the saves; the conversation keeps its model, so the turn after
+    // it still extends what was sent.
+    let reload = OperationId::new("reload-after-typed-saves").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &reload,
+            SettingsCommand::ReloadModels(ReloadModels {
+                operation_id: reload.clone(),
+            }),
+        )
+        .await,
+        OperationState::Ready
+    );
+    assert!(!snapshot(&core).pending_apply());
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(run, "Continue after the reload".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    // History, tool definitions and their order, and the affinity key are those of the first
+    // request, and each request extends the one before.
+    for request in &requests[1..] {
+        assert_eq!(
+            request["tools"], requests[0]["tools"],
+            "the tool definitions a started run sent did not move after the save"
+        );
+    }
+    cache::assert_frozen(&provider, &requests);
+    let mut completions = Vec::new();
+    while completions.len() < 4 {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
+    }
+    cache::assert_usage_reuse(&completions, 4);
+    provider.assert_drained();
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    core.shutdown().await.unwrap();
+}
