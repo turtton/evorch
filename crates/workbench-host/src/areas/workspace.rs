@@ -71,8 +71,6 @@ struct Service {
     /// Threads the core already registered (or found) in the sidebar, so that
     /// a follow-up message does not take the file lock again.
     registered: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    /// Threads whose title the quick model was asked for by this core (see `title`).
-    title_asked: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Where the title request runs; none for a service without a host.
     tasks: Option<super::AreaTasks>,
     /// Reproject all saved state at startup too: a failed mirror may have been
@@ -96,9 +94,8 @@ pub struct NewThread<'a> {
     pub thread: &'a WireThread,
     /// The first line of what the user said; empty keeps a placeholder title.
     pub title_hint: &'a str,
-    /// The title is provisional: when the applied model defines the `quick`
-    /// category, it replaces the first line after a message is accepted, unless
-    /// the user renames the thread first.
+    /// The title is provisional: the quick model may replace it after the message
+    /// that begins the conversation, and a rename by the user ends that.
     pub title_by_model: bool,
     /// The root directory the project directory knows, for a project that the
     /// sidebar does not list yet.
@@ -252,7 +249,6 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
-                title_asked: Default::default(),
                 tasks: Some(handles.tasks.clone()),
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: Some({
@@ -294,7 +290,6 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
-                title_asked: Default::default(),
                 tasks: None,
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: None,
@@ -669,13 +664,8 @@ impl Service {
             .map_or_else(now_seconds, |lane| lane.created_at);
         if let Some(record) = document.sidebar.threads.iter_mut().find(|t| t.id == id) {
             record.model_preference = parent_preference;
-            record.title_is_placeholder = lane.is_none()
-                && (title.is_empty()
-                    || (new.title_by_model
-                        && new
-                            .project_root
-                            .as_deref()
-                            .is_some_and(|root| self.quick_model(root).is_some())));
+            record.title_is_placeholder =
+                lane.is_none() && (new.title_by_model || title.is_empty());
             record.created_at = now;
             record.chat_role = Some(if lane.is_some() || new.orchestrator {
                 ThreadChatRole::Orchestrator

@@ -371,7 +371,7 @@ async fn what_a_user_granted_is_declared_again_after_the_core_restarts() {
 /// when a test holds it back, after saying it `entered`.
 struct Titler {
     answer: &'static str,
-    configured: bool,
+    configured: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: Option<tokio::sync::Notify>,
     titles: std::sync::Mutex<Vec<(Option<String>, bool, String)>>,
@@ -382,7 +382,7 @@ impl Titler {
     fn new(answer: &'static str, configured: bool, held: bool) -> Arc<Self> {
         Arc::new(Self {
             answer,
-            configured,
+            configured: configured.into(),
             entered: Default::default(),
             release: held.then(Default::default),
             titles: Default::default(),
@@ -435,7 +435,9 @@ impl AgentModel for Titler {
         "core-workspace-titler".into()
     }
     fn category_configured(&self, role: Role, category: &str) -> bool {
-        self.configured && matches!(role, Role::Worker) && category == "quick"
+        self.configured.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(role, Role::Worker)
+            && category == "quick"
     }
 }
 
@@ -454,7 +456,7 @@ fn thread_record(w: &World, thread: &str) -> ThreadRecord {
 //       replaces the first line; the conversation never carried the request
 #[tokio::test(flavor = "multi_thread")]
 async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
-    let titler = Titler::new("Release planning", true, false);
+    let titler = Titler::new("Release planning", true, true);
     let mut w = world_with(&[], titler.clone()).await;
     let mut events = w
         .core
@@ -469,7 +471,9 @@ async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
         .unwrap();
 
     w.start_conversation("p", "fresh", "Plan the release\nwith details");
+    titler.entered.notified().await;
     assert!(thread_record(&w, "fresh").title_is_placeholder);
+    titler.release.as_ref().unwrap().notify_one();
     loop {
         let envelope = events.recv().await.expect("the subscription is open");
         if matches!(
@@ -551,7 +555,7 @@ async fn a_saved_placeholder_is_titled_by_the_next_accepted_message() {
 
 // Given: an applied model without the `quick` category
 // When: a conversation starts
-// Then: it is no placeholder and no model is ever asked for a title
+// Then: no model is ever asked for a title and the first line stays
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_quick_category_the_first_line_stays_the_title() {
     let titler = Titler::new("Never used", false, false);
@@ -559,11 +563,70 @@ async fn without_a_quick_category_the_first_line_stays_the_title() {
 
     w.start_conversation("p", "fresh", "Plan the release");
 
-    let record = thread_record(&w, "fresh");
-    assert_eq!(
-        (record.title.as_str(), record.title_is_placeholder),
-        ("Plan the release", false)
-    );
+    assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
     assert!(titler.titles.lock().unwrap().is_empty());
     w.core.shutdown().await.unwrap();
+}
+
+// Given: a thread reserved while the applied model had no `quick`, its first
+//        message refused, and `quick` defined by the time a message is accepted
+// When: that message is accepted
+// Then: it is the first, and titles the thread
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_accepted_after_quick_appears_titles_a_reserved_thread() {
+    let titler = Titler::new("Release planning", false, true);
+    let mut w = world_placeholders(&["fresh"], titler.clone()).await;
+    let work = w.core.area_work_notify();
+    titler
+        .configured
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    titler.entered.notified().await;
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    assert_eq!(thread_record(&w, "fresh").title, "Release planning");
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a conversation whose first message was accepted while its title was
+//        still being generated, and a core that stopped then
+// When: the core restarts and the conversation continues
+// Then: the follow-up begins nothing: no title is asked for, the first line stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_after_a_restart_does_not_title_the_conversation() {
+    let first = Titler::new("Release planning", true, true);
+    let w = world_with(&[], first.clone()).await;
+    let mut runs = w.core.runtime.event_bus().subscribe();
+    w.start_conversation("p", "fresh", "Plan the release");
+    first.entered.notified().await;
+    loop {
+        let event = runs.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Waiting,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    let World {
+        dir,
+        root,
+        mut core,
+    } = w;
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let second = Titler::new("From the follow-up", true, false);
+    let core = open_with(&root, dir.sockets(), second.clone()).await;
+    let mut w = World { dir, root, core };
+    w.start_conversation("p", "fresh", "and more");
+    w.core.shutdown().await.unwrap();
+
+    assert!(second.titles.lock().unwrap().is_empty());
+    assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
 }

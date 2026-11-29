@@ -1194,6 +1194,18 @@ impl CommandHost {
         let command = HostCommand::SendChat(self.chat_input(send)?);
         self.reserve_chat_after_gate(send)?;
         let root = self.project_root(&send.project)?;
+        // The message that creates the conversation's root begins it: a bound root, or a
+        // saved one that is found, means the conversation is older. An unreadable record
+        // is taken as older.
+        let begins_conversation = self
+            .service
+            .bindings
+            .root_of(send.thread.as_str())
+            .is_none()
+            && matches!(
+                self.service.runtime().latest_chat_run(send.thread.as_str()),
+                Ok(None)
+            );
         match self.execute(command, provenance, None, true) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
@@ -1203,9 +1215,11 @@ impl CommandHost {
             }),
             Executed::Events(events) => {
                 let reply = reply_from_events(events, Some(send.submission_id.clone()))?;
-                self.areas
-                    .workspace
-                    .title_by_model(send.thread.as_str(), &send.text, &root);
+                if begins_conversation {
+                    self.areas
+                        .workspace
+                        .title_by_model(send.thread.as_str(), &send.text, &root);
+                }
                 Ok(reply)
             }
         }

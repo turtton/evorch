@@ -1,12 +1,14 @@
 //! The title the quick model gives a conversation after its first message.
 //!
 //! A conversation the core creates from a chat message is listed under the
-//! first line of that message, marked `title_is_placeholder` when the applied
-//! model defines the `quick` category of the Worker role. Once a message of the
-//! thread is accepted, that category is asked for a concise title; the answer
-//! replaces the first line only while the thread is still marked, so a rename
-//! by the user is never overwritten. The request is a separate call with its own
-//! run identity: it never enters the thread's provider input.
+//! first line of that message, marked `title_is_placeholder` so that nothing but
+//! the title it was given may be replaced. When a message is accepted that begins
+//! the conversation (it creates the conversation's root) and the applied model
+//! defines the `quick` category of the Worker role, that category is asked for a
+//! concise title from that message alone; the answer replaces the first line only
+//! while the thread is still marked, so a rename by the user is never
+//! overwritten. The request is a separate call with its own run identity: it
+//! never enters the thread's provider input.
 use super::{Arc, Path, Service, WorkspaceArea};
 use runtime::{AgentInvocationContext, AgentModel, Role};
 use std::time::Duration;
@@ -99,8 +101,14 @@ impl Service {
         })
     }
 
-    /// Replaces the title of `thread` while it is still a placeholder.
-    fn retitle(&self, thread: &str, title: &str) -> Result<Saved, String> {
+    /// Replaces the title of `thread` while it is still a placeholder. Nothing is
+    /// written once `stopped` says so, checked right before the write.
+    fn retitle(
+        &self,
+        thread: &str,
+        title: &str,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Saved, String> {
         let id = ThreadId::new(thread);
         let deleted = (self.tombstones)()?;
         let lock = match self.store.lock() {
@@ -121,6 +129,9 @@ impl Service {
         record.title = title.to_owned();
         record.title_is_placeholder = false;
         let snapshot = self.repair_membership(&mut document.sidebar)?;
+        if stopped() {
+            return Ok(Saved::Left);
+        }
         self.store
             .write(&lock, &document)
             .map_err(|e| e.to_string())?;
@@ -139,9 +150,10 @@ impl Service {
 }
 
 impl WorkspaceArea {
-    /// Asks the quick model for the title of a conversation of which a message
-    /// was just accepted, when the saved thread still awaits one. Asks once per
-    /// thread for each run of this core, and never waits.
+    /// Asks the quick model for the title of a conversation that the message
+    /// `text`, just accepted, began (the caller decides that). The model applied
+    /// when the message was accepted decides whether it is asked at all; `text`
+    /// is all it is given. Never waits; a task stopped or failed is not retried.
     pub(crate) fn title_by_model(&self, thread: &str, text: &str, project_root: &Path) {
         let Some(service) = self.inner.as_ref() else {
             return;
@@ -149,23 +161,14 @@ impl WorkspaceArea {
         let (Some(tasks), Some(runtime)) = (service.tasks.clone(), service.runtime.clone()) else {
             return;
         };
-        if service.title_asked.lock().unwrap().contains(thread) {
+        if text.trim().is_empty() {
             return;
         }
         let Some(model) = service.quick_model(project_root) else {
             return;
         };
-        if !service
-            .title_asked
-            .lock()
-            .unwrap()
-            .insert(thread.to_owned())
-        {
-            return;
-        }
         let service = Arc::clone(service);
         let (thread, text) = (thread.to_owned(), text.to_owned());
-        let asked = (service.clone(), thread.clone());
         let started = tasks.spawn_counted("thread-title", move |mut stop| async move {
             let waiting = {
                 let (service, thread) = (service.clone(), thread.clone());
@@ -183,9 +186,6 @@ impl WorkspaceArea {
             };
             let title = generated_title(answer, &text);
             for attempt in 0..SAVE_ATTEMPTS {
-                if stop.is_stopped() {
-                    return Ok(());
-                }
                 if attempt > 0 {
                     tokio::select! {
                         biased;
@@ -202,10 +202,7 @@ impl WorkspaceArea {
                 );
                 let saved = tokio::task::spawn_blocking(move || {
                     let _admission = runtime.retention_workspace_admission();
-                    if halt.is_stopped() {
-                        return Ok(Saved::Left);
-                    }
-                    saving.retitle(&name, &title)
+                    saving.retitle(&name, &title, || halt.is_stopped())
                 })
                 .await;
                 match saved {
@@ -213,7 +210,6 @@ impl WorkspaceArea {
                     Ok(Ok(_)) => return Ok(()),
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "the generated thread title was not saved");
-                        service.title_asked.lock().unwrap().remove(&thread);
                         return Ok(());
                     }
                     Err(error) => {
@@ -223,12 +219,10 @@ impl WorkspaceArea {
                 }
             }
             tracing::warn!("the sidebar stayed locked; the generated thread title was not saved");
-            service.title_asked.lock().unwrap().remove(&thread);
             Ok(())
         });
         if let Err(error) = started {
             tracing::warn!(%error, "the thread title was not requested");
-            asked.0.title_asked.lock().unwrap().remove(&asked.1);
         }
     }
 }
@@ -286,8 +280,14 @@ mod tests {
 
         assert!(service.awaits_title("auto"));
         assert!(!service.awaits_title("renamed"));
-        assert_eq!(service.retitle("auto", "Release plan"), Ok(Saved::Titled));
-        assert_eq!(service.retitle("renamed", "Release plan"), Ok(Saved::Left));
+        assert_eq!(
+            service.retitle("auto", "Release plan", || false),
+            Ok(Saved::Titled)
+        );
+        assert_eq!(
+            service.retitle("renamed", "Release plan", || false),
+            Ok(Saved::Left)
+        );
 
         assert_eq!(saved(&area, "auto"), ("Release plan".to_owned(), false));
         assert_eq!(saved(&area, "renamed"), ("first line".to_owned(), false));
@@ -302,11 +302,33 @@ mod tests {
         let service = area.inner.as_ref().unwrap();
 
         let held = service.store.lock().unwrap();
-        assert_eq!(service.retitle("auto", "Release plan"), Ok(Saved::Busy));
+        assert_eq!(
+            service.retitle("auto", "Release plan", || false),
+            Ok(Saved::Busy)
+        );
         drop(held);
 
         assert_eq!(saved(&area, "auto"), ("first line".to_owned(), true));
-        assert_eq!(service.retitle("auto", "Release plan"), Ok(Saved::Titled));
+        assert_eq!(
+            service.retitle("auto", "Release plan", || false),
+            Ok(Saved::Titled)
+        );
+    }
+
+    // Given: a stop that arrives after the save was prepared
+    // When: the generated title is applied
+    // Then: nothing is written and the thread keeps awaiting its title
+    #[test]
+    fn a_stop_before_the_write_saves_nothing() {
+        let (_temp, area) = area_with(&[("auto", true)]);
+        let service = area.inner.as_ref().unwrap();
+
+        assert_eq!(
+            service.retitle("auto", "Release plan", || true),
+            Ok(Saved::Left)
+        );
+
+        assert_eq!(saved(&area, "auto"), ("first line".to_owned(), true));
     }
 
     // Given: answers that are not a single short line, or a failed call
