@@ -250,16 +250,63 @@ fn team_and_compaction_reach_the_core() {
     );
 }
 
-// Given: thr-1, with the composer switched to the Orchestrator role
+// Given: thr-1, which the core has and whose root run is a Worker
+// When: the role button is clicked
+// Then: the button is disabled and the role stays the root run's
+#[test]
+fn the_role_of_a_started_thread_cannot_be_switched() {
+    let mut screen = composer();
+    screen.harness.run_steps(2);
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(2);
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(button.accesskit_node().is_disabled());
+    assert!(
+        screen
+            .harness
+            .query_by_label("Role: Orchestrator")
+            .is_none()
+    );
+}
+
+// Given: a new conversation the core does not have yet
+// When: the role button is clicked twice
+// Then: it is enabled, and switches to the Orchestrator and back
+#[test]
+fn the_role_of_a_new_conversation_can_be_switched() {
+    let mut screen = composer();
+    screen.harness.get_by_label("New thread in evorch").click();
+    screen.settle();
+    screen.harness.run_steps(2);
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Role: Orchestrator").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Role: Worker");
+}
+
+// Given: thr-1, whose root run is an Orchestrator
 // When: "/continue now" is sent, then "/continue", then "/continue" in a new
 //       conversation the core does not have yet
 // Then: the arguments get the usage and keep the draft; the bare command
-//       continues thr-1 as the composer's role; the new conversation has no
+//       continues thr-1 as the thread's role; the new conversation has no
 //       thread to continue
 #[test]
-fn continue_resumes_the_thread_as_the_composers_role() {
+fn continue_resumes_the_thread_as_its_role() {
     let mut screen = composer();
-    screen.harness.get_by_label("Role: Worker").click();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut("run-1")
+        .unwrap()
+        .role = workbench_protocol::views::RunRole::Orchestrator;
     screen.harness.run_steps(2);
     screen.type_message("/continue now");
     screen.press(Key::Enter);
