@@ -3117,7 +3117,6 @@ dependencies = [
  "uuid",
  "wayland-client",
  "workbench-client",
- "workbench-host",
  "workbench-protocol",
 ]
 
