@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use workbench_protocol::namespaces::settings::{
     BindingModel, BindingProvider, BindingSettingsView, BindingValue, CategoryBinding, ChainEntry,
     CreateRoleProfile, DeleteRoleProfile, DeleteRoute, GenerationOverrides, MAX_DOCUMENT_BYTES,
-    ModelKind, RoleBinding, RouteCandidate, RouteCandidateView, RouteView, SaveRoleBinding,
-    SaveRoute, SettingsProblem,
+    MAX_MODELS, ModelKind, RoleBinding, RouteCandidate, RouteCandidateView, RouteView,
+    SaveRoleBinding, SaveRoute, SettingsProblem,
 };
 
 /// The most the serialized view may weigh, so it fits a frame with room to spare.
@@ -184,6 +184,45 @@ fn route_efforts(config: &Config, candidates: &[RouteCandidateConfig]) -> Vec<St
         }
     }
     choices
+}
+
+/// The levels each model of a Claude subscription profile accepts, for the chat model picker:
+/// what the transport supports for the model, bounded by the levels the profile writes for it.
+/// Models are taken in the order the default model, the listed models, the models the profile
+/// writes levels for, and only as many as a reply may list. A model that accepts none is left
+/// out, as a model with nothing written is.
+pub(crate) fn claude_subscription_effort_levels(
+    models: &[String],
+    default_model: Option<&str>,
+    configured: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut resolved = BTreeMap::new();
+    let candidates = default_model
+        .into_iter()
+        .map(str::to_owned)
+        .chain(models.iter().cloned())
+        .chain(configured.keys().cloned());
+    for model in candidates {
+        if resolved.len() >= MAX_MODELS {
+            break;
+        }
+        if resolved.contains_key(&model) {
+            continue;
+        }
+        let supported = providers::provider::claude::effort_levels(&model);
+        let levels: Vec<String> = match configured.get(&model) {
+            None => supported.iter().map(|level| (*level).to_owned()).collect(),
+            Some(written) => written
+                .iter()
+                .filter(|level| supported.contains(&level.as_str()))
+                .cloned()
+                .collect(),
+        };
+        if !levels.is_empty() {
+            resolved.insert(model, levels);
+        }
+    }
+    resolved
 }
 
 fn generation_view(generation: &GenerationOverridesConfig) -> GenerationOverrides {
@@ -744,4 +783,67 @@ pub(super) fn delete_profile_text(
         &target.text,
         &delete.name,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    // Given: Claude subscription models, one with levels written, one with none, one unknown
+    // When: the levels the chat picker offers are resolved
+    // Then: a model with nothing written gets what the transport supports, written levels can
+    // only narrow that, and a model the transport knows nothing of is left out
+    #[test]
+    fn claude_levels_are_the_transports_bounded_by_what_is_written() {
+        let supported = providers::provider::claude::effort_levels("claude-opus-4-6");
+        assert!(!supported.is_empty());
+        let configured: BTreeMap<String, Vec<String>> = [
+            (
+                "claude-sonnet-4-6".to_owned(),
+                strings(&["low", "not-a-level"]),
+            ),
+            ("claude-haiku-4-5".to_owned(), vec![]),
+        ]
+        .into();
+        let resolved = claude_subscription_effort_levels(
+            &strings(&[
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-haiku-4-5",
+                "mystery",
+            ]),
+            Some("claude-opus-4-6"),
+            &configured,
+        );
+        assert_eq!(
+            resolved["claude-opus-4-6"],
+            supported
+                .iter()
+                .map(|level| (*level).to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(resolved["claude-sonnet-4-6"], strings(&["low"]));
+        assert!(
+            !resolved.contains_key("claude-haiku-4-5"),
+            "an explicit empty list offers none"
+        );
+        assert!(!resolved.contains_key("mystery"));
+    }
+
+    // Given: more models than a reply may list / When: they are resolved / Then: the default
+    // model is kept first and the reply stays within its bound
+    #[test]
+    fn the_resolved_levels_stay_within_what_a_reply_may_list() {
+        let models: Vec<String> = (0..=MAX_MODELS)
+            .map(|n| format!("claude-opus-4-6-{n}"))
+            .collect();
+        let resolved =
+            claude_subscription_effort_levels(&models, Some("claude-opus-4-6"), &BTreeMap::new());
+        assert!(resolved.len() <= MAX_MODELS);
+        assert!(resolved.contains_key("claude-opus-4-6"));
+    }
 }

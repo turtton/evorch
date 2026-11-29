@@ -906,3 +906,98 @@ async fn an_edit_that_makes_the_file_too_large_is_refused() {
     assert!(message.contains("too large"), "{message}");
     assert_eq!(f.state(), before);
 }
+
+const EFFORT_FILE: &str = r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:1/v1"
+api_key_env = "KEY"
+models = [{ id = "m", enabled = true, effort_levels = ["low", "high"] }, "n"]
+default_model = "m"
+
+[providers.api]
+type = "anthropic"
+api_key_env = "KEY2"
+models = ["claude-opus-4-6"]
+default_model = "claude-opus-4-6"
+
+[providers.claude]
+type = "anthropic-subscription"
+credential = { type = "keyring", service = "evorch", account = "claude" }
+models = ["claude-opus-4-6", { id = "claude-sonnet-4-6", enabled = true, effort_levels = ["low", "not-a-level"] }]
+default_model = "claude-opus-4-6"
+
+[routing.routes]
+written = [{ profile = "local" }]
+common = [{ profile = "local", model = "n" }]
+union = [{ profile = "local" }, { profile = "local", model = "n" }]
+api = [{ profile = "api" }]
+claude = [{ profile = "claude" }, { profile = "claude", model = "claude-sonnet-4-6" }]
+"#;
+
+// Given: routes over profiles of different kinds
+// When: the view lists the effort levels each route accepts
+// Then: levels written for the model win, the common set stands in for the rest, a union keeps the
+// candidates' order without repeats, the Claude API adds nothing and a Claude subscription is the
+// transport's levels narrowed by what is written
+#[tokio::test(flavor = "multi_thread")]
+async fn route_efforts_follow_the_models_of_their_candidates() {
+    let f = Fixture::new(EFFORT_FILE);
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.problem, None);
+    let efforts = |name: &str| {
+        view.routes
+            .iter()
+            .find(|route| route.name == name)
+            .unwrap()
+            .efforts
+            .clone()
+    };
+    let common = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    assert_eq!(efforts("written"), ["low", "high"]);
+    assert_eq!(efforts("common"), common);
+    assert_eq!(
+        efforts("union"),
+        ["low", "high", "none", "minimal", "medium", "xhigh", "max"]
+    );
+    assert!(efforts("api").is_empty());
+    let transport: Vec<String> = providers::provider::claude::effort_levels("claude-opus-4-6")
+        .iter()
+        .map(|level| (*level).to_owned())
+        .collect();
+    let mut expected = transport.clone();
+    if !expected.contains(&"low".to_owned()) {
+        expected.push("low".to_owned());
+    }
+    assert_eq!(efforts("claude"), expected);
+}
+
+// Given: a snapshot / When: it is read / Then: it carries the template of each kind the screens can
+// add, from the configuration crate's defaults and without any credential
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
+    let f = Fixture::new(TWO_ROUTES);
+    let templates = f.snapshot().provider_templates;
+    let kinds: Vec<_> = templates.iter().map(|template| template.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProviderKind::OpenaiCompatible,
+            ProviderKind::OpenaiCodex,
+            ProviderKind::AnthropicSubscription,
+            ProviderKind::Cursor,
+            ProviderKind::KimiSubscription,
+        ]
+    );
+    let kimi = templates.last().unwrap();
+    assert_eq!(kimi.name_prefix, "kimi");
+    assert_eq!(
+        kimi.base_url,
+        config::types::provider::KIMI_DEFAULT_BASE_URL
+    );
+    assert_eq!(
+        kimi.default_model,
+        config::types::provider::KIMI_DEFAULT_MODEL
+    );
+    assert!(templates[0].base_url.is_empty() && templates[0].models.is_empty());
+}

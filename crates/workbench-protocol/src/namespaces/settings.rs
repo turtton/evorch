@@ -250,6 +250,22 @@ pub struct ProviderView {
     pub quota_supported: bool,
 }
 
+/// Most provider templates a snapshot lists.
+pub const MAX_PROVIDER_TEMPLATES: usize = 16;
+
+/// What a new provider of one kind starts as: credential-free values the core owns, so a screen
+/// shows them without keeping a copy of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTemplate {
+    pub kind: ProviderKind,
+    /// The start of the name a new provider gets.
+    pub name_prefix: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub default_model: String,
+}
+
 /// Why a snapshot carries no usable document or providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +299,8 @@ pub struct SettingsSnapshot {
     /// The text of `config.toml`. Empty when the file does not exist.
     pub document: String,
     pub providers: Vec<ProviderView>,
+    /// What a new provider of each kind the screens offer starts as.
+    pub provider_templates: Vec<ProviderTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,
 }
@@ -772,7 +790,37 @@ impl SettingsReply {
             }
             Self::Settings(snapshot) => {
                 check_text("document", &snapshot.document, MAX_DOCUMENT_BYTES, true)?;
-                check_count("providers", snapshot.providers.len(), MAX_PROVIDERS)
+                check_count("providers", snapshot.providers.len(), MAX_PROVIDERS)?;
+                check_count(
+                    "provider_templates",
+                    snapshot.provider_templates.len(),
+                    MAX_PROVIDER_TEMPLATES,
+                )?;
+                for template in &snapshot.provider_templates {
+                    check_line(
+                        "template.name_prefix",
+                        &template.name_prefix,
+                        MAX_NAME_BYTES,
+                        false,
+                    )?;
+                    check_line(
+                        "template.base_url",
+                        &template.base_url,
+                        MAX_VALUE_BYTES,
+                        true,
+                    )?;
+                    check_line(
+                        "template.default_model",
+                        &template.default_model,
+                        MAX_NAME_BYTES,
+                        true,
+                    )?;
+                    check_count("template.models", template.models.len(), MAX_MODELS)?;
+                    for model in &template.models {
+                        check_line("template.model", model, MAX_NAME_BYTES, false)?;
+                    }
+                }
+                Ok(())
             }
             Self::FeatureSettings(view) => check_count(
                 "restart_pending",
@@ -880,6 +928,7 @@ mod tests {
             apply_failure: Some("a project did not load".into()),
             document: String::new(),
             providers: vec![],
+            provider_templates: vec![],
             problem: None,
         };
         let wire = serde_json::to_value(&unknown).unwrap();

@@ -509,6 +509,17 @@
       "payload": {
         "applied_revision": "1111111111111111111111111111111111111111111111111111111111111111",
         "document": "version = 3\n[core]\nidle_grace_secs = 30\n",
+        "provider_templates": [
+          {
+            "base_url": "https://kimi.example.test/v1",
+            "default_model": "kimi-a",
+            "kind": "kimi_subscription",
+            "models": [
+              "kimi-a"
+            ],
+            "name_prefix": "kimi"
+          }
+        ],
         "providers": [
           {
             "base_url": "https://api.example.test/v1",

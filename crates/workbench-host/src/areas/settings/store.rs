@@ -14,9 +14,58 @@ use std::{
 };
 use workbench_protocol::namespaces::settings::{
     CredentialRef, MAX_DOCUMENT_BYTES, ModelInput, ModelKind, ModelView, OpenaiCompatibleKind,
-    ProviderInput, ProviderKind, ProviderView, SettingsProblem, SettingsRevision, SettingsSnapshot,
-    SubscriptionKind,
+    ProviderInput, ProviderKind, ProviderTemplate, ProviderView, SettingsProblem, SettingsRevision,
+    SettingsSnapshot, SubscriptionKind,
 };
+
+const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+/// What a new provider of each kind the screens offer starts as: credential-free, and from the
+/// configuration crate's own defaults so a screen keeps no copy of them.
+pub(super) fn provider_templates() -> Vec<ProviderTemplate> {
+    use config::types::provider as defaults;
+    let template =
+        |kind, name_prefix: &str, base_url: &str, models: &[&str], default_model: &str| {
+            ProviderTemplate {
+                kind,
+                name_prefix: name_prefix.to_owned(),
+                base_url: base_url.to_owned(),
+                models: models.iter().map(|id| (*id).to_owned()).collect(),
+                default_model: default_model.to_owned(),
+            }
+        };
+    vec![
+        template(ProviderKind::OpenaiCompatible, "openai-compat", "", &[], ""),
+        template(
+            ProviderKind::OpenaiCodex,
+            "codex",
+            CODEX_DEFAULT_BASE_URL,
+            defaults::CODEX_DEFAULT_MODELS,
+            defaults::CODEX_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::AnthropicSubscription,
+            "claude",
+            defaults::CLAUDE_DEFAULT_BASE_URL,
+            defaults::CLAUDE_DEFAULT_MODELS,
+            defaults::CLAUDE_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::Cursor,
+            "cursor",
+            defaults::CURSOR_DEFAULT_BASE_URL,
+            defaults::CURSOR_DEFAULT_MODELS,
+            defaults::CURSOR_DEFAULT_MODEL,
+        ),
+        template(
+            ProviderKind::KimiSubscription,
+            "kimi",
+            defaults::KIMI_DEFAULT_BASE_URL,
+            defaults::KIMI_DEFAULT_MODELS,
+            defaults::KIMI_DEFAULT_MODEL,
+        ),
+    ]
+}
 
 pub(super) const CONFIG_FILE: &str = "config.toml";
 
@@ -160,6 +209,7 @@ impl ConfigStore {
             apply_failure: None,
             document,
             providers,
+            provider_templates: provider_templates(),
             problem,
         }
     }

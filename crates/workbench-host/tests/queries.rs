@@ -43,7 +43,7 @@ impl runtime::AgentModel for MetadataModel {
     fn available_profiles(&self) -> Vec<runtime::compose::ProfileSummary> {
         vec![runtime::compose::ProfileSummary {
             name: self.0.into(),
-            provider_type: model::ProviderType::AnthropicSubscription,
+            provider_type: model::ProviderType::OpenAiCodex,
             default_model: Some("chat".into()),
             models: vec!["chat".into()],
             effort_levels: std::collections::BTreeMap::from([(
@@ -100,10 +100,7 @@ fn model_choices_come_from_the_applied_project_model_and_are_credential_free() {
         };
         assert_eq!(catalog.project, project);
         assert_eq!(catalog.profiles[0].name, expected);
-        assert_eq!(
-            catalog.profiles[0].provider_type,
-            ProviderKind::AnthropicSubscription
-        );
+        assert_eq!(catalog.profiles[0].provider_type, ProviderKind::OpenaiCodex);
         assert_eq!(catalog.profiles[0].effort_levels["chat"], ["low", "custom"]);
         assert_eq!(catalog.worker.model, format!("{expected}/Worker"));
         assert_eq!(

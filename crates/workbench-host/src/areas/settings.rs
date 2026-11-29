@@ -16,6 +16,7 @@
 //! command was accepted with until the outcome is settled: a save is bounded
 //! I/O, it never waits for a person.
 mod bindings;
+pub(crate) use bindings::claude_subscription_effort_levels;
 pub mod feature_options;
 pub(in crate::areas) mod operations;
 pub mod provider_models;

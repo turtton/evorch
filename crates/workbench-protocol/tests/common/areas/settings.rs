@@ -73,6 +73,13 @@ pub fn snapshot() -> SettingsSnapshot {
             show_quota: false,
             quota_supported: true,
         }],
+        provider_templates: vec![ProviderTemplate {
+            kind: ProviderKind::KimiSubscription,
+            name_prefix: "kimi".into(),
+            base_url: "https://kimi.example.test/v1".into(),
+            models: vec!["kimi-a".into()],
+            default_model: "kimi-a".into(),
+        }],
         problem: None,
     }
 }
