@@ -171,6 +171,30 @@ fn streaming_redaction_never_shows_a_credential_at_any_fragment_boundary() {
 }
 
 #[test]
+fn every_prefix_hides_the_body_of_an_unterminated_pem_or_long_jwt() {
+    let begin = ["-----", "BEGIN ", "TEST PRIVATE", " KEY", "-----"].concat();
+    let body = "Z".repeat(MAX_CREDENTIAL_BYTES + 32);
+    let known = ["partial", "fixture", "value"].concat();
+    let jwt_opening = ["e", "y", "J", "ZZZZZZZZZZ"].concat();
+    let pem = format!("前置き\n{begin}\n{body}");
+    let jwt = format!(
+        "前置き label_{jwt_opening}.{known}{body}.{}",
+        "Z".repeat(24)
+    );
+    let redactor = SecretRedactor::with_known_values([known]);
+
+    for (name, text) in [("PEM", pem), ("JWT", jwt)] {
+        for (end, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            let shown = redactor.redact_streaming(&text[..end]).text;
+            assert!(
+                !shown.contains('Z'),
+                "{name} body visible in redaction at a prefix of {end} bytes"
+            );
+        }
+    }
+}
+
+#[test]
 fn streaming_redaction_masks_credentials_cut_by_a_window_only_past_the_guard() {
     // Given: a credential whose opening was cut off by a bounded window.
     let redactor = SecretRedactor::with_known_values([]);

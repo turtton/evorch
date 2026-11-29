@@ -4,12 +4,13 @@ use event_bus::{
     AgentRunPhase, LifecycleEvent as BusLifecycle, MessageEvent, ProviderEvent, RequestPurpose,
     RunActivity,
 };
-use secret_guard::{PrivateKeyWindow, SecretRedactor};
+use secret_guard::SecretRedactor;
 use std::time::Duration;
 use tokio::time::Instant;
 use workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES;
 
 const MAX_BODY_RUNS: usize = 4;
+pub(super) const MAX_PREFIX_BYTES: usize = 256 * 1024;
 
 enum Change<'a> {
     Open,
@@ -66,46 +67,42 @@ pub(super) struct Composing {
 
 #[derive(Default)]
 struct Draft {
-    raw: String,
-    private_keys: PrivateKeyWindow,
-    head_cut: bool,
+    raw: RawPrefix,
     pending: bool,
     shown: Option<String>,
+}
+
+#[derive(Default)]
+struct RawPrefix {
+    text: String,
+    frozen: bool,
 }
 
 fn tail(text: &str, bytes: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(bytes))..]
 }
 
-impl Draft {
-    fn append(&mut self, delta: &str, limit: usize) {
-        if self.raw.capacity() == 0 {
-            self.raw = String::with_capacity(limit);
+impl RawPrefix {
+    fn append(&mut self, delta: &str) -> bool {
+        if self.frozen || delta.is_empty() {
+            return false;
         }
-        let retained = tail(delta, limit);
-        let keep = limit.saturating_sub(delta.len());
-        let drop = self
-            .raw
-            .ceil_char_boundary(self.raw.len().saturating_sub(keep));
-        let discarded = drop + (delta.len() - retained.len());
-        if discarded > 0 {
-            self.private_keys
-                .discard_prefix(&self.raw, delta, discarded);
-            self.raw.drain(..drop);
-            self.head_cut = true;
+        if self.text.is_empty() {
+            self.text = String::with_capacity(MAX_PREFIX_BYTES);
         }
-        self.raw.push_str(retained);
+        let room = MAX_PREFIX_BYTES - self.text.len();
+        let end = delta.floor_char_boundary(room.min(delta.len()));
+        self.text.push_str(&delta[..end]);
+        // If the next character did not fit, accepting a later delta would
+        // turn this into a non-contiguous stream rather than a true prefix.
+        self.frozen = end < delta.len() || end == room;
+        end != 0
     }
+}
 
+impl Draft {
     fn replacement(&mut self, redactor: &SecretRedactor) -> Option<String> {
-        let skip = if self.head_cut {
-            redactor
-                .max_credential_len()
-                .max(self.private_keys.visible_from(&self.raw))
-        } else {
-            0
-        };
-        let safe = redactor.redact_streaming_after(&self.raw, skip);
+        let safe = redactor.redact_streaming(&self.raw.text);
         let text = tail(&safe.text, MAX_INLINE_MESSAGE_BYTES);
         self.pending = false;
         if (text.is_empty() && self.shown.is_none()) || self.shown.as_deref() == Some(text) {
@@ -134,7 +131,7 @@ impl Composing {
     }
 
     /// Returns whether this boundary needs to clear a previously displayed preview.
-    fn observe(&mut self, run: &str, change: Change<'_>, at: Duration, context: usize) -> bool {
+    fn observe(&mut self, run: &str, change: Change<'_>, at: Duration) -> bool {
         if self.invalidated_at.is_some_and(|cut| at <= cut) {
             return false;
         }
@@ -151,16 +148,22 @@ impl Composing {
                 if delta.is_empty() || !self.open.contains_key(run) {
                     return false;
                 }
-                if self.open[run].raw.is_empty()
-                    && self.open.values().filter(|d| !d.raw.is_empty()).count() >= MAX_BODY_RUNS
+                if self.open[run].raw.text.is_empty()
+                    && self
+                        .open
+                        .values()
+                        .filter(|d| !d.raw.text.is_empty())
+                        .count()
+                        >= MAX_BODY_RUNS
                 {
                     // Not even a later delta after another run closes can reopen this call.
                     self.open.remove(run);
                     return false;
                 }
                 let draft = self.open.get_mut(run).unwrap();
-                draft.append(delta, MAX_INLINE_MESSAGE_BYTES + context);
-                draft.pending |= self.committed_at.get(run).is_none_or(|cut| at > *cut);
+                let changed = draft.raw.append(delta);
+                draft.pending |= (changed || draft.shown.is_none())
+                    && self.committed_at.get(run).is_none_or(|cut| at > *cut);
                 false
             }
         }
@@ -173,12 +176,8 @@ impl Projection {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        if state.composing.observe(
-            run,
-            change,
-            event.meta.monotonic,
-            self.activity_redactor.max_credential_len(),
-        ) && let Some(summary) = state.models.runs.get(run)
+        if state.composing.observe(run, change, event.meta.monotonic)
+            && let Some(summary) = state.models.runs.get(run)
         {
             let clear = ConversationEvent::ComposingChanged {
                 thread: summary.thread.clone(),
@@ -239,14 +238,14 @@ mod tests {
     use event_bus::ProviderFailureKind;
 
     fn append(state: &mut Composing, run: &str, text: &str) {
-        state.observe(run, Change::Append(text), Duration::from_secs(1), 0);
+        state.observe(run, Change::Append(text), Duration::from_secs(1));
     }
 
     #[test]
     fn only_nonempty_body_deltas_take_a_slot_and_denied_calls_do_not_reopen() {
         let mut state = Composing::default();
         let open = |state: &mut Composing, id| {
-            state.observe(id, Change::Open, Duration::ZERO, 0);
+            state.observe(id, Change::Open, Duration::ZERO);
         };
         for id in ["a", "b", "c", "d", "e", "f"] {
             open(&mut state, id);
@@ -254,70 +253,77 @@ mod tests {
         append(&mut state, "a", "");
         append(&mut state, "unknown", "no boundary");
         append(&mut state, "e", "first visible");
-        assert_eq!(state.open["e"].raw, "first visible");
+        assert_eq!(state.open["e"].raw.text, "first visible");
         for id in ["a", "b", "c"] {
             append(&mut state, id, id);
         }
         append(&mut state, "f", "no slot");
         for id in ["a", "b", "c", "e"] {
-            assert!(!state.open[id].raw.is_empty());
+            assert!(!state.open[id].raw.text.is_empty());
         }
-        state.observe("a", Change::Close, Duration::from_secs(2), 0);
+        state.observe("a", Change::Close, Duration::from_secs(2));
         append(&mut state, "f", "still ignored");
         assert!(!state.open.contains_key("f"));
         assert!(!state.open.contains_key("unknown"));
         open(&mut state, "f");
         append(&mut state, "f", "next call");
-        assert_eq!(state.open["f"].raw, "next call");
+        assert_eq!(state.open["f"].raw.text, "next call");
     }
 
     #[test]
-    fn text_is_masked_across_fragments_and_across_the_raw_tail_cut() {
-        let secret = format!("sk-{}", "Z".repeat(40));
-        let redactor = SecretRedactor::with_known_values([secret.clone()]);
-        let limit = MAX_INLINE_MESSAGE_BYTES + redactor.max_credential_len();
+    fn shows_only_the_redacted_tail_of_a_contiguous_utf8_prefix() {
+        let redactor = SecretRedactor::with_known_values([]);
         let mut draft = Draft::default();
-        let (first, last) = secret.split_at(20);
-        draft.append("answer ", limit);
-        draft.append(first, limit);
-        let partial = draft.replacement(&redactor).unwrap();
-        assert!(partial.starts_with("answer ") && !partial.contains(first));
-        draft.append(last, limit);
-        draft.append(" done", limit);
-        let masked = draft.replacement(&redactor).unwrap();
-        assert!(!masked.contains(first) && !masked.contains(last));
-        assert!(masked.starts_with("answer ") && masked.ends_with(" done"));
-
-        // Cut the opening off a credential. Even its unrecognisable suffix must
-        // stay out of the published window. The delta is much larger than the cap.
-        let after = " ".repeat(limit - 12) + "🙂";
-        let huge = format!("{} {secret}{after}", "x".repeat(10 * limit));
-        draft.append(&huge, limit);
-        assert!(draft.raw.starts_with(&"Z".repeat(8)));
-        assert_eq!(draft.raw.len(), limit);
-        assert_eq!(draft.raw.capacity(), limit);
+        let prefix = "a".repeat(MAX_PREFIX_BYTES - 3) + "é";
+        let delta = format!("{prefix}🙂{}", " never admitted".repeat(1024));
+        assert!(draft.raw.append(&delta));
+        assert!(
+            draft.raw.text == prefix,
+            "stored text must be a true prefix"
+        );
+        assert_eq!(draft.raw.text.capacity(), MAX_PREFIX_BYTES);
+        assert!(
+            !draft.raw.append("b"),
+            "do not skip the emoji and fill the last byte"
+        );
         let shown = draft.replacement(&redactor).unwrap();
-        assert_eq!(shown.trim_start(), "🙂");
-        assert!(shown.len() <= MAX_INLINE_MESSAGE_BYTES);
-        draft.append(" νέο", limit);
-        assert_eq!(draft.replacement(&redactor).unwrap().trim_start(), "🙂 νέο");
+        assert_eq!(shown.len(), MAX_INLINE_MESSAGE_BYTES);
+        assert!(shown.ends_with('é'));
+    }
+
+    #[test]
+    fn a_frozen_prefix_is_republished_only_on_a_post_commit_delta() {
+        let mut state = Composing::default();
+        let redactor = SecretRedactor::with_known_values([]);
+        state.observe("r", Change::Open, Duration::ZERO);
+        append(&mut state, "r", &"a".repeat(MAX_PREFIX_BYTES));
+        let mark_shown = |draft: &mut Draft| {
+            let preview = draft.replacement(&redactor).unwrap();
+            draft.shown = Some(preview);
+        };
+        mark_shown(state.open.get_mut("r").unwrap());
+        state.observe("r", Change::Append("not retained"), Duration::from_secs(2));
+        assert!(!state.open["r"].pending);
+        state.committed("r", Duration::from_secs(3));
+        state.observe("r", Change::Append("older"), Duration::from_secs(2));
+        assert!(!state.open["r"].pending);
+        state.observe("r", Change::Append("newer"), Duration::from_secs(4));
+        let draft = state.open.get_mut("r").unwrap();
+        assert!(draft.pending);
+        mark_shown(draft);
+        assert!(draft.shown == Some("a".repeat(MAX_INLINE_MESSAGE_BYTES)));
     }
 
     #[test]
     fn only_correlated_body_fragments_opened_since_invalidation_are_eligible() {
         let mut state = Composing::default();
-        state.observe("r", Change::Open, Duration::ZERO, 0);
+        state.observe("r", Change::Open, Duration::ZERO);
         append(&mut state, "r", "was live");
         state.invalidate(Duration::from_secs(2));
-        state.observe("r", Change::Open, Duration::from_secs(1), 0);
-        state.observe(
-            "r",
-            Change::Append("missing open"),
-            Duration::from_secs(3),
-            0,
-        );
+        state.observe("r", Change::Open, Duration::from_secs(1));
+        state.observe("r", Change::Append("missing open"), Duration::from_secs(3));
         assert!(state.open.is_empty());
-        state.observe("r", Change::Open, Duration::from_secs(3), 0);
+        state.observe("r", Change::Open, Duration::from_secs(3));
         for event in [
             MessageEvent::MessageDelta {
                 run_id: None,
@@ -337,8 +343,8 @@ mod tests {
         ] {
             assert!(classify(&event.into()).is_none());
         }
-        state.observe("r", Change::Append("new"), Duration::from_secs(4), 0);
-        assert_eq!(state.open["r"].raw, "new");
+        state.observe("r", Change::Append("new"), Duration::from_secs(4));
+        assert_eq!(state.open["r"].raw.text, "new");
     }
 
     #[test]
@@ -405,13 +411,13 @@ mod tests {
         for ending in &endings {
             for shown in [None, Some("previous".into())] {
                 let mut state = Composing::default();
-                state.observe("r", Change::Open, Duration::ZERO, 0);
+                state.observe("r", Change::Open, Duration::ZERO);
                 append(&mut state, "r", "pending");
                 let needs_clear = shown.is_some();
                 state.open.get_mut("r").unwrap().shown = shown;
                 let (run, change) = classify(ending).unwrap();
                 assert_eq!(
-                    state.observe(run, change, Duration::from_secs(2), 0),
+                    state.observe(run, change, Duration::from_secs(2)),
                     needs_clear
                 );
                 append(&mut state, "r", "ignored retry remainder");

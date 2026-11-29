@@ -30,7 +30,8 @@ from committed event rows and Delivered human receipts (assistant completions/fi
 user task prompts/followups and tool output; message parts assemble in order).
 Raw deltas are not published. The projection separately publishes coalesced,
 redacted `ComposingChanged` previews, which never enter committed history or a
-snapshot.
+snapshot. Each preview shows the tail of a bounded prefix of the response and
+stops growing once that prefix is full.
 Other read models are compared with their last published DTOs. Host bus **and**
 approval notification lag invalidate the epoch and terminate all old streams;
 there is no silent lag recovery. Deletion or question routing scope removal also

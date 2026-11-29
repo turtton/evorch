@@ -54,12 +54,9 @@ const CREDENTIAL_ENV_NAMES: &[&str] = &[
 const MIN_KNOWN_VALUE_LEN: usize = 8;
 
 /// Longest credential, in bytes, that the shape rules and the known-value list
-/// are designed to cover. A caller that keeps only a bounded window of
-/// streaming text must discard more than this from the window's start before
-/// showing anything: a credential cut by the window start loses its recognisable
-/// opening, so only text at least this far from the start is certain to be
-/// whole. Private-key blocks can be longer and also require tracking the
-/// discarded opening with [`PrivateKeyWindow`].
+/// are designed to cover for bounded credentials. This is not a maximum for
+/// unbounded shapes such as private-key blocks or JWTs, whose opening must not
+/// be dropped before redaction. See [`SecretRedactor::max_credential_len`].
 pub const MAX_CREDENTIAL_BYTES: usize = 8 * 1024;
 
 /// An owned, sanitized copy of text and the number of removed spans.
@@ -115,7 +112,7 @@ impl SecretRedactor {
     /// Redacts an owned copy. The caller's live text is never modified.
     #[must_use]
     pub fn redact(&self, text: &str) -> RedactedText {
-        let merged = self.merged_spans(text);
+        let merged = self.merged_spans(text, None);
         render(text, &merged, 0).0
     }
 
@@ -124,7 +121,7 @@ impl SecretRedactor {
     #[must_use]
     pub fn redaction_counts(&self, text: &str) -> Vec<(SecretRule, usize)> {
         let mut counts: Vec<(SecretRule, usize)> = Vec::new();
-        for (_, _, rule) in self.merged_spans(text) {
+        for (_, _, rule) in self.merged_spans(text, None) {
             if let Some((_, count)) = counts.iter_mut().find(|(found, _)| *found == rule) {
                 *count += 1;
             } else {
@@ -135,7 +132,11 @@ impl SecretRedactor {
     }
 
     /// The disjoint, ordered byte ranges of `text` that hold a credential.
-    fn merged_spans(&self, text: &str) -> Vec<(usize, usize, SecretRule)> {
+    fn merged_spans(
+        &self,
+        text: &str,
+        unfinished_jwt: Option<usize>,
+    ) -> Vec<(usize, usize, SecretRule)> {
         let mut spans = Vec::new();
         for known in &self.known_values {
             for (start, _) in text.match_indices(known) {
@@ -158,15 +159,32 @@ impl SecretRedactor {
         );
         collect_spans(text, detect_jwt, SecretRule::ApiKeyShape("jwt"), &mut spans);
         let mut offset = 0;
-        while let Some((start, header)) = private_key_header(&text[offset..]) {
-            let start = offset + start;
-            let end_marker = private_key_end_marker(header);
-            let body = start + header.len();
-            let end = text[body..]
+        while let Some(header) = detect_private_key_block(&text[offset..]) {
+            let start = offset + text[offset..].find(header).expect("matched header exists");
+            let label = header
+                .strip_prefix("-----BEGIN ")
+                .unwrap()
+                .strip_suffix("-----")
+                .unwrap();
+            let end_marker = format!("-----END {label}-----");
+            let end = text[start + header.len()..]
                 .find(&end_marker)
-                .map_or(text.len(), |at| body + at + end_marker.len());
+                .map_or(text.len(), |index| {
+                    start + header.len() + index + end_marker.len()
+                });
             spans.push((start, end, SecretRule::ApiKeyShape("private-key-block")));
             offset = end;
+        }
+        if let Some(start) = unfinished_jwt
+            && !spans
+                .iter()
+                .any(|&(from, to, _)| from <= start && to == text.len())
+        {
+            spans.push((
+                start,
+                text.len(),
+                SecretRule::ApiKeyShape("partial-credential"),
+            ));
         }
         // Merge overlapping matches (e.g. a configured key inside a PEM block).
         // Every matcher scans forward, avoiding quadratic rescans for secret-heavy logs.
@@ -199,20 +217,20 @@ impl SecretRedactor {
     /// The whole text is redacted first, so a credential that begins before the
     /// boundary and ends after it is masked whole and never leaves a visible
     /// remainder; the shown part then starts after such a credential. For a
-    /// window whose start was cut from a longer stream, a `skip` of
-    /// [`Self::max_credential_len`] covers credentials within that bound even
-    /// if redaction shortens the text. A caller that can cut a private-key block
-    /// must also include the offset from [`PrivateKeyWindow::visible_from`].
+    /// window whose start was cut from a longer stream, `skip` only protects
+    /// against cut-off openings of credentials whose length is bounded by that
+    /// overlap. Redact from the true start to protect unbounded shapes.
     #[must_use]
     pub fn redact_streaming_after(&self, text: &str, skip: usize) -> RedactedText {
-        let merged = self.merged_spans(text);
+        // Match the JWT opening on original bytes, before other redactions
+        // can split the trailing token or change its preceding boundary.
+        let token_start = trailing_token_start(text);
+        let unfinished_jwt = jwt_openings(&text[token_start..])
+            .next()
+            .map(|index| token_start + index);
+        let merged = self.merged_spans(text, unfinished_jwt);
         let (mut redacted, mut shown_from) = render(text, &merged, skip);
-        let token_start = redacted
-            .text
-            .char_indices()
-            .rev()
-            .find(|(_, character)| !is_token_character(*character))
-            .map_or(0, |(index, character)| index + character.len_utf8());
+        let token_start = trailing_token_start(&redacted.text);
         let token = &redacted.text[token_start..];
         let mut cut = STREAMING_PREFIXES
             .iter()
@@ -424,6 +442,13 @@ fn is_token_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
 }
 
+fn trailing_token_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|(_, character)| !is_token_character(*character))
+        .map_or(0, |(index, character)| index + character.len_utf8())
+}
+
 const PREFIX_RULES: &[Rule] = &[
     ("sk-", "openai-style-key", 20, base64url),
     ("ghp_", "github-token", 30, |byte| {
@@ -457,7 +482,7 @@ fn detect_key_shape(text: &str) -> Option<(SecretRule, &str)> {
     if let Some(matched) = detect_slack_token(text) {
         return Some((SecretRule::ApiKeyShape("slack-token"), matched));
     }
-    if let Some((_, matched)) = private_key_header(text) {
+    if let Some(matched) = detect_private_key_block(text) {
         return Some((SecretRule::ApiKeyShape("private-key-block"), matched));
     }
     if let Some(matched) = detect_jwt(text) {
@@ -491,15 +516,13 @@ fn detect_slack_token(text: &str) -> Option<&str> {
     None
 }
 
-const PRIVATE_KEY_HEADER_BYTES: usize = 80;
-
 /// PEM 等の private key block ヘッダを検出します。過剰拒否を避けるため PEM
 /// label 形状（`-----BEGIN ` の後は英大文字・数字・空白のみ）を要求し、
 /// 一致部分は鍵本体ではなくヘッダのみとします。
-fn private_key_header(text: &str) -> Option<(usize, &str)> {
+fn detect_private_key_block(text: &str) -> Option<&str> {
     for (index, _) in text.match_indices("-----BEGIN ") {
         let rest = &text[index..];
-        let window = &rest[..rest.floor_char_boundary(rest.len().min(PRIVATE_KEY_HEADER_BYTES))];
+        let window = &rest[..rest.floor_char_boundary(rest.len().min(80))];
         let label_and_key = &window["-----BEGIN ".len()..];
         let Some(key_at) = label_and_key.find("PRIVATE KEY") else {
             continue;
@@ -519,137 +542,14 @@ fn private_key_header(text: &str) -> Option<(usize, &str)> {
         } else {
             continue;
         };
-        return Some((index, &rest[.."-----BEGIN ".len() + end]));
+        return Some(&rest[.."-----BEGIN ".len() + end]);
     }
     None
 }
 
-fn private_key_end_marker(header: &str) -> String {
-    let label = header
-        .strip_prefix("-----BEGIN ")
-        .unwrap()
-        .strip_suffix("-----")
-        .unwrap();
-    format!("-----END {label}-----")
-}
-
-/// Tracks a private-key block cut by the start of a bounded UTF-8 window.
-/// Stores only the expected end marker and the width of a marker cut in two,
-/// not any key material. Use alongside the ordinary streaming redactor.
-#[derive(Default)]
-pub struct PrivateKeyWindow {
-    end_marker: Option<String>,
-    // Bytes of an already-classified delimiter still inside the window.
-    marker_suffix: usize,
-}
-
-struct Marker {
-    start: usize,
-    end: usize,
-    closes_with: Option<String>,
-}
-
-impl PrivateKeyWindow {
-    /// Before dropping `discarded` bytes from `window` + `delta`, follow any
-    /// markers that start in the discarded prefix. The retained window must
-    /// be at least 80 bytes to provide lookahead for a marker crossing the cut.
-    /// `discarded` must lie on a UTF-8 boundary. Neither input is copied,
-    /// except for a bounded bridge across their seam.
-    pub fn discard_prefix(&mut self, window: &str, delta: &str, discarded: usize) {
-        if discarded == 0 {
-            return;
-        }
-        let len = window.len() + delta.len();
-        assert!(discarded <= len && len - discarded >= PRIVATE_KEY_HEADER_BYTES);
-        assert!(if discarded <= window.len() {
-            window.is_char_boundary(discarded)
-        } else {
-            delta.is_char_boundary(discarded - window.len())
-        });
-        let lookahead = discarded + PRIVATE_KEY_HEADER_BYTES;
-        let a = &window[..window.floor_char_boundary(lookahead.min(window.len()))];
-        let b = &delta[..delta.floor_char_boundary(lookahead.saturating_sub(window.len()))];
-        let mut scanned = self.marker_suffix;
-        while scanned < discarded {
-            let from_a = scanned.min(a.len());
-            let from_b = scanned - from_a;
-            let Some(marker) = self.next_marker(&a[from_a..], &b[from_b..]) else {
-                break;
-            };
-            if scanned + marker.start >= discarded {
-                break;
-            }
-            scanned += marker.end;
-            self.end_marker = marker.closes_with;
-        }
-        self.marker_suffix = scanned.saturating_sub(discarded);
-    }
-
-    /// The first byte not covered by a marker or private-key block that began
-    /// before this window. If its end is not present, skips the whole window.
-    #[must_use]
-    pub fn visible_from(&self, window: &str) -> usize {
-        let offset = self.marker_suffix;
-        self.end_marker.as_ref().map_or(offset, |marker| {
-            window[offset..]
-                .find(marker)
-                .map_or(window.len(), |at| offset + at + marker.len())
-        })
-    }
-
-    fn next_marker(&self, a: &str, b: &str) -> Option<Marker> {
-        let in_a = self.marker(a);
-        if !a.is_empty() && !b.is_empty() {
-            let tail = a.ceil_char_boundary(a.len().saturating_sub(PRIVATE_KEY_HEADER_BYTES - 1));
-            if in_a.as_ref().is_none_or(|marker| marker.start >= tail) {
-                let prefix = b.floor_char_boundary(b.len().min(PRIVATE_KEY_HEADER_BYTES - 1));
-                let mut bridge = a[tail..].to_owned();
-                bridge.push_str(&b[..prefix]);
-                if let Some(mut seam) = self.marker(&bridge)
-                    && seam.start < a.len() - tail
-                    && in_a
-                        .as_ref()
-                        .is_none_or(|marker| tail + seam.start < marker.start)
-                {
-                    seam.start += tail;
-                    seam.end += tail;
-                    return Some(seam);
-                }
-            }
-        }
-        in_a.or_else(|| {
-            let mut marker = self.marker(b)?;
-            marker.start += a.len();
-            marker.end += a.len();
-            Some(marker)
-        })
-    }
-
-    fn marker(&self, text: &str) -> Option<Marker> {
-        if let Some(marker) = &self.end_marker {
-            let start = text.find(marker)?;
-            Some(Marker {
-                start,
-                end: start + marker.len(),
-                closes_with: None,
-            })
-        } else {
-            let (start, header) = private_key_header(text)?;
-            Some(Marker {
-                start,
-                end: start + header.len(),
-                closes_with: Some(private_key_end_marker(header)),
-            })
-        }
-    }
-}
-
 /// JWT 形状（`eyJ` 始まりの三区分 base64url）を検出します。
 fn detect_jwt(text: &str) -> Option<&str> {
-    for (index, _) in text.match_indices("eyJ") {
-        if index > 0 && text.as_bytes()[index - 1].is_ascii_alphanumeric() {
-            continue;
-        }
+    for index in jwt_openings(text) {
         let bytes = &text.as_bytes()[index..];
         let take = |from: usize| -> usize {
             bytes[from..]
@@ -674,39 +574,15 @@ fn detect_jwt(text: &str) -> Option<&str> {
     None
 }
 
+fn jwt_openings(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices("eyJ").filter_map(|(index, _)| {
+        (index == 0 || !text.as_bytes()[index - 1].is_ascii_alphanumeric()).then_some(index)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn private_key_window_tracks_markers_across_eviction_and_delta_boundaries() {
-        let begin = ["-----", "BEGIN ", "TEST PRIVATE", " KEY", "-----"].concat();
-        let end = private_key_end_marker(&begin);
-        let before = "前\n";
-        let body = "\nfixture payload\n".repeat(8);
-        let after = "after the block\n".repeat(8);
-        let text = format!("{before}{begin}{body}{end}{after}");
-        let block_end = before.len() + begin.len() + body.len() + end.len();
-
-        // Both markers can straddle the two input slices, even as the next
-        // retained window starts inside either marker. Exercise every such cut.
-        for seam in (0..=block_end).filter(|&i| text.is_char_boundary(i)) {
-            let mut window = PrivateKeyWindow::default();
-            let mut start = 0;
-            for cut in (before.len()..=block_end + 1).filter(|&i| text.is_char_boundary(i)) {
-                let (a, b) = text[start..].split_at(seam.saturating_sub(start));
-                window.discard_prefix(a, b, cut - start);
-                start = cut;
-                let expected = if cut == before.len() {
-                    0
-                } else {
-                    block_end.saturating_sub(cut)
-                };
-                assert_eq!(window.visible_from(&text[cut..]), expected);
-            }
-        }
-    }
-
     const JWT_SHAPED: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c";
     const KNOWN_VALUE: &str = "evorch-known-credential-fixture-value-0123456789";
 

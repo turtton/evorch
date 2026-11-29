@@ -275,7 +275,8 @@ pub enum ConversationEvent {
     MessageCommitted {
         message: CommittedMessage,
     },
-    /// Replace the run's entire displayed preview (the tail for long text).
+    /// Replace the run's entire displayed preview (the tail of its bounded
+    /// initial text). The preview stops growing once the input limit is reached.
     /// `None` clears it; `Some("")` is an empty replacement, not a clear.
     /// An assistant `MessageCommitted` for the same run also clears it,
     /// without a separate `None` event from the host.
