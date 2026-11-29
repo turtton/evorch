@@ -827,12 +827,13 @@ impl WorkspaceFeature {
                 if detail.thread.as_str() != thread {
                     return;
                 }
-                self.model.details.insert(thread.clone(), *detail);
                 if generation == self.detail_generation {
+                    self.model.details.insert(thread.clone(), *detail);
                     self.refetch_details.remove(&thread);
                 } else {
-                    // A concurrent change may not be reflected in this read. Show the result,
-                    // but keep it out of command decisions and fetch again.
+                    // Fill an empty row, but never replace a known detail with a late one:
+                    // another thread's Archive guard uses the cached family membership.
+                    self.model.details.entry(thread.clone()).or_insert(*detail);
                     self.refetch_details.insert(thread.clone());
                 }
                 if self.intents.contains_key(&thread) {
@@ -2200,14 +2201,14 @@ mod tests {
             .collect()
     }
 
-    fn take_t1_detail_read(feature: &mut WorkspaceFeature) -> u64 {
+    fn take_detail_read(feature: &mut WorkspaceFeature, id: &str) -> u64 {
         let outbox = feature.take_outbox();
         let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(target)))] =
             outbox.as_slice()
         else {
             panic!("expected only a detail read, got {outbox:?}");
         };
-        assert_eq!(target.thread, thread("t1"));
+        assert_eq!(target.thread, thread(id));
         *tag
     }
 
@@ -2216,7 +2217,7 @@ mod tests {
         let mut feature = WorkspaceFeature::default();
         for pass in 1..=3 {
             feature.want_detail("t1");
-            let tag = take_t1_detail_read(&mut feature);
+            let tag = take_detail_read(&mut feature, "t1");
             for revision in [2 * pass - 1, 2 * pass] {
                 feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
                     revision: Revision(revision),
@@ -2227,14 +2228,14 @@ mod tests {
             feature.reply(tag, detail_reply(detail("t1", revision, "t1")));
             assert_eq!(
                 feature.model().details.get("t1").map(|d| d.revision),
-                Some(Revision(revision)),
-                "the sidebar should receive each successful detail, even on a busy workspace"
+                Some(Revision(41)),
+                "a busy workspace must not hide the first detail or replace it with later stale reads"
             );
             assert!(feature.take_outbox().is_empty(), "refetch waits its turn");
         }
 
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.reply(tag, detail_reply(detail("t1", 44, "t1")));
         assert_eq!(feature.model().details["t1"].revision, Revision(44));
         feature.want_detail("t1");
@@ -2245,12 +2246,12 @@ mod tests {
     fn a_detail_invalidated_while_reading_does_not_send_a_waiting_command() {
         let mut feature = WorkspaceFeature::default();
         feature.ask("t1", Intent::Rename("new".into()));
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
-        let fresh = take_t1_detail_read(&mut feature);
+        let fresh = take_detail_read(&mut feature, "t1");
         feature.reply(fresh, detail_reply(detail("t1", 17, "t1")));
         let (_, command) = only_command(feature.take_outbox());
         assert!(
@@ -2262,14 +2263,14 @@ mod tests {
     fn a_not_found_reply_cannot_hide_a_change_during_the_read() {
         let mut feature = WorkspaceFeature::default();
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, not_found());
 
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
         assert!(feature.model().details.contains_key("t1"));
     }
@@ -2287,7 +2288,7 @@ mod tests {
                     .threads
                     .insert("t1".into(), summary("t1", ThreadState::Idle));
                 screen.feature.want_detail("t1");
-                let tag = take_t1_detail_read(&mut screen.feature);
+                let tag = take_detail_read(&mut screen.feature, "t1");
                 let shown = detail("t1", 42, "t1");
                 let changed = UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
                     revision: Revision(1),
@@ -2304,7 +2305,7 @@ mod tests {
 
                 if ask_first {
                     screen.feature.ask("t1", Intent::Rename("new".into()));
-                    take_t1_detail_read(&mut screen.feature);
+                    take_detail_read(&mut screen.feature, "t1");
                 } else {
                     harness.run();
                     let reads = detail_asks(harness.state_mut());
@@ -2383,12 +2384,12 @@ mod tests {
                 ],
             );
             feature.ask("t1", intent);
-            let old = take_t1_detail_read(&mut feature);
+            let old = take_detail_read(&mut feature, "t1");
             feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
                 revision: Revision(1),
             }));
             feature.reply(old, detail_reply(detail("t1", 42, "old")));
-            let current = take_t1_detail_read(&mut feature);
+            let current = take_detail_read(&mut feature, "t1");
             let reply = detail_reply(detail("t1", 17, "current"));
             feature.reply(current, reply.clone());
             let (_, command) = only_command(feature.take_outbox());
@@ -2396,6 +2397,40 @@ mod tests {
             feature.reply(current, reply);
             assert!(feature.take_outbox().is_empty(), "the intent already ran");
         }
+    }
+
+    #[test]
+    fn a_late_lane_detail_does_not_let_a_working_family_be_archived() {
+        let mut feature = WorkspaceFeature::default();
+        list_families(&mut feature, vec![family("root", 5, 7)]);
+        let cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+        pass(&mut feature, &cache, &showing(None), false);
+
+        feature.want_detail("lane");
+        let tag = take_detail_read(&mut feature, "lane");
+        feature.reply(tag, detail_reply(detail("lane", 1, "root")));
+
+        // The read made while the lane was detached arrives after it has rejoined.
+        feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+            revision: Revision(1),
+        }));
+        feature.want_detail("lane");
+        let detached = take_detail_read(&mut feature, "lane");
+        feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+            revision: Revision(2),
+        }));
+        feature.reply(detached, detail_reply(detail("lane", 2, "lane")));
+
+        feature.ask("root", Intent::Archive(true));
+        let root = take_detail_read(&mut feature, "root");
+        feature.reply(root, detail_reply(detail("root", 3, "root")));
+        let outbox = feature.take_outbox();
+        assert!(
+            outbox.is_empty(),
+            "the working lane still blocks archive, got {outbox:?}"
+        );
+        feature.want_detail("lane");
+        take_detail_read(&mut feature, "lane");
     }
 
     // Given: a pinned thread whose detail was read
