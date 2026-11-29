@@ -220,10 +220,28 @@ async fn unarchive(client: &WorkbenchClient) {
         "{result:?}"
     );
 }
-async fn waiting(
+fn snapshot_has_phase(
+    subscription: &workbench_client::Subscription,
+    run: &str,
+    phase: RunPhase,
+) -> bool {
+    subscription
+        .started()
+        .initial_page
+        .as_ref()
+        .is_some_and(|page| {
+            page.items.iter().any(|item| {
+                matches!(item, SnapshotItem::Run(summary)
+                    if summary.id.as_str() == run && summary.phase == phase)
+            })
+        })
+}
+
+async fn wait_for_phase(
     client: &WorkbenchClient,
     subscription: &mut workbench_client::Subscription,
     run: &str,
+    phase: RunPhase,
 ) {
     let mut resyncs = 0;
     while let Some(event) = subscription.next().await {
@@ -243,18 +261,7 @@ async fn waiting(
                 })
                 .await
                 .unwrap();
-            if subscription
-                .started()
-                .initial_page
-                .as_ref()
-                .is_some_and(|page| {
-                    page.items.iter().any(|item| {
-                        matches!(item, SnapshotItem::Run(summary)
-                        if summary.id.as_str() == run
-                            && summary.phase == RunPhase::WaitingForUser)
-                    })
-                })
-            {
+            if snapshot_has_phase(subscription, run, phase) {
                 return;
             }
             continue;
@@ -262,19 +269,30 @@ async fn waiting(
         if let UiEvent::Execution(ExecutionEvent::RunChanged { run: summary }) = event.event
             && summary.id.as_str() == run
         {
-            match summary.phase {
-                RunPhase::WaitingForUser => return,
-                RunPhase::Failed | RunPhase::Cancelled | RunPhase::Done => {
-                    panic!("successor run ended: {summary:?}")
-                }
-                _ => (),
+            if summary.phase == phase {
+                return;
             }
+            assert!(
+                !matches!(
+                    summary.phase,
+                    RunPhase::Failed | RunPhase::Cancelled | RunPhase::Done
+                ),
+                "successor run ended: {summary:?}"
+            );
         }
     }
     panic!(
-        "subscription ended before successor turn completed: {:?}",
+        "subscription ended before successor reached {phase:?}: {:?}",
         subscription.end()
     );
+}
+
+async fn waiting(
+    client: &WorkbenchClient,
+    subscription: &mut workbench_client::Subscription,
+    run: &str,
+) {
+    wait_for_phase(client, subscription, run, RunPhase::WaitingForUser).await;
 }
 
 struct ReplyGate {
@@ -290,8 +308,8 @@ impl ReplyGate {
 
     async fn complete_turn(&self, client: &WorkbenchClient, run: &str) {
         self.arrived.recv().expect("successor request");
-        // A Waiting -> Running -> Waiting turn can otherwise be coalesced to
-        // no RunChanged event. Establish the Running baseline before answering.
+        // Wait for the projection's Running baseline before answering. The
+        // wire request can arrive before that transition is published.
         let mut sub = client
             .subscribe(Subscribe {
                 scope: SubscriptionScope::All,
@@ -299,11 +317,9 @@ impl ReplyGate {
             })
             .await
             .unwrap();
-        let page = sub.started().initial_page.as_ref().unwrap();
-        assert!(page.items.iter().any(|item| {
-            matches!(item, SnapshotItem::Run(summary)
-                if summary.id.as_str() == run && summary.phase == RunPhase::Running)
-        }));
+        if !snapshot_has_phase(&sub, run, RunPhase::Running) {
+            wait_for_phase(client, &mut sub, run, RunPhase::Running).await;
+        }
         self.gate.release();
         waiting(client, &mut sub, run).await;
         sub.unsubscribe().await.unwrap();
