@@ -21,8 +21,8 @@ use workbench_protocol::{
 mod force;
 mod mcp;
 pub(super) mod natural_graph;
-mod skipped_handoff;
 mod retained;
+mod skipped_handoff;
 use retained::{
     connect_local, continue_chat, fixture_database, provider_requests, request_successor, stop_chat,
 };
@@ -136,7 +136,11 @@ fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
     );
     destination.to_path_buf()
 }
-fn send(submission: &str, worker: bool) -> Command {
+fn send(submission: &str) -> Command {
+    send_as(submission, false)
+}
+
+fn send_as(submission: &str, worker: bool) -> Command {
     Command::Conversation(ConversationCommand::SendChat(SendChat {
         project: ProjectId::new("p").unwrap(),
         thread: ThreadId::new("cache-thread").unwrap(),
@@ -624,7 +628,7 @@ pub(super) async fn check(scenario: Scenario) {
         } = scenario
         {
             let command = if send_first {
-                send("explicit-boundary", true)
+                send_as("explicit-boundary", true)
             } else {
                 continue_chat()
             };
@@ -702,7 +706,7 @@ pub(super) async fn check(scenario: Scenario) {
         })
     {
         let reply = client
-            .command(send(submission, archived_child))
+            .command(send_as(submission, archived_child))
             .await
             .unwrap();
         assert_eq!(
