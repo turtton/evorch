@@ -1734,3 +1734,92 @@ fn archive_removal_failure_is_retryable_and_restore_never_erases_active_attachme
     assert_eq!(std::fs::read(path).unwrap(), b"new");
     runtime.remove_thread_attachments("root").unwrap();
 }
+
+/// A runtime lane (`open_lane`) exists in the ledger only. Leave it out of the saved file.
+fn unlisted_lane_fixture() -> (Fixture, storage::Storage) {
+    let (f, storage, _) = attached_lane_fixture();
+    let mut document = f.on_disk();
+    document
+        .sidebar
+        .threads
+        .retain(|t| t.id != ThreadId::new("lane-thread"));
+    document.sidebar.refresh_derived();
+    let lock = f.store.lock().unwrap();
+    f.store.write(&lock, &document).unwrap();
+    drop(lock);
+    (f, storage)
+}
+
+fn detail_query(
+    f: &Fixture,
+    id: &str,
+) -> Result<WorkspaceReply, workbench_protocol::errors::WorkbenchError> {
+    f.area.query(&WorkspaceQuery::GetThreadDetail(ThreadTarget {
+        thread: wire_thread(id),
+    }))
+}
+
+#[test]
+fn a_lane_thread_only_the_ledger_holds_is_listed_with_its_lead_and_not_rewritten() {
+    let (f, storage) = unlisted_lane_fixture();
+    assert!(
+        f.on_disk()
+            .sidebar
+            .threads
+            .iter()
+            .all(|t| t.id != ThreadId::new("lane-thread")),
+        "the lane starts out unlisted"
+    );
+
+    let detail = f.detail("lane-thread");
+    assert_eq!(detail.title, "lane");
+    assert_eq!(detail.chat_role.as_deref(), Some("orchestrator"));
+    assert_eq!(
+        detail.family,
+        Some(wire_thread("lead")),
+        "the lane joins its lead's family"
+    );
+    let listed = std::fs::read(f.config.join("sidebar.json")).unwrap();
+    assert!(
+        f.on_disk()
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.id == ThreadId::new("lane-thread"))
+    );
+
+    // Listed already: reading again changes nothing on disk.
+    assert_eq!(f.detail("lane-thread"), detail);
+    assert_eq!(
+        std::fs::read(f.config.join("sidebar.json")).unwrap(),
+        listed
+    );
+    storage.close();
+}
+
+#[test]
+fn a_deleted_lane_thread_is_not_listed_again() {
+    let (mut f, storage) = unlisted_lane_fixture();
+    f.area = WorkspaceArea::with_store(
+        SidebarStore::new(f.config.join("sidebar.json")),
+        None,
+        vec![f.config.clone()],
+        None,
+        |id| id == "lane-thread",
+    )
+    .with_mirror(storage.handle());
+    let before = std::fs::read(f.config.join("sidebar.json")).unwrap();
+    assert!(detail_query(&f, "lane-thread").is_err());
+    assert!(
+        f.on_disk()
+            .sidebar
+            .threads
+            .iter()
+            .all(|t| t.id != ThreadId::new("lane-thread"))
+    );
+    assert_eq!(
+        std::fs::read(f.config.join("sidebar.json")).unwrap(),
+        before
+    );
+    storage.close();
+}

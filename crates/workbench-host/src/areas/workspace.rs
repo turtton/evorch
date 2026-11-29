@@ -86,6 +86,32 @@ struct LaneMaterial {
     title: String,
     /// Seconds since the epoch.
     created_at: i64,
+    /// The `threads` row's project, to find the sidebar project that lists the lane.
+    project_id: Option<String>,
+    project_root: Option<String>,
+}
+
+impl LaneMaterial {
+    fn of(lane: &storage::lanes::LaneRecord, row: Option<&storage::threads::ThreadRow>) -> Self {
+        let title = row
+            .and_then(|row| row.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or_else(
+                || runtime::thread_title::fallback_title(&lane.brief.objective),
+                str::to_owned,
+            );
+        let created_ns = row
+            .map(|row| row.created_at_ns)
+            .filter(|at| *at > 0)
+            .unwrap_or(lane.created_at_ns);
+        Self {
+            title,
+            created_at: created_ns.max(0) / 1_000_000_000,
+            project_id: row.and_then(|row| row.project_id.clone()),
+            project_root: row.and_then(|row| row.project_root.clone()),
+        }
+    }
 }
 
 /// A conversation the core created, to be listed in the sidebar.
@@ -555,28 +581,66 @@ impl Service {
                 let Some(lane) = db.lane_by_thread(thread)? else {
                     return Ok(None);
                 };
-                let row = db.thread(thread)?;
-                let title = row
-                    .as_ref()
-                    .and_then(|row| row.title.as_deref())
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map_or_else(
-                        || runtime::thread_title::fallback_title(&lane.brief.objective),
-                        str::to_owned,
-                    );
-                let created_ns = row
-                    .as_ref()
-                    .map(|row| row.created_at_ns)
-                    .filter(|at| *at > 0)
-                    .unwrap_or(lane.created_at_ns);
-                Ok(Some(LaneMaterial {
-                    title,
-                    created_at: created_ns.max(0) / 1_000_000_000,
-                }))
+                Ok(Some(LaneMaterial::of(&lane, db.thread(thread)?.as_ref())))
             })
             .map(Option::flatten)
             .map_err(|error| format!("the lane ledger could not be read: {error}"))
+    }
+
+    /// Lists the lane threads the ledger holds and the sidebar lacks. A runtime lane
+    /// (`open_lane`) creates its thread in the ledger only; without an entry here its detail
+    /// is unknown and it stays out of its lead's family. Listed as `register_thread` lists an
+    /// existing lane, under the sidebar project that holds its project root. A lane whose
+    /// project the sidebar does not hold is left out (no project is invented); deleted
+    /// threads are never listed. Nothing changes once every lane thread is listed.
+    fn adopt_lane_threads(
+        &self,
+        sidebar: &mut workspace_state::SidebarState,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let Some(mirror) = &self.mirror else {
+            return Ok(());
+        };
+        let unlisted = mirror
+            .unlisted_lane_threads(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
+            .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
+        for (record, row) in unlisted {
+            let thread = record.thread_id.clone();
+            if deleted(&thread) {
+                continue;
+            }
+            let lane = LaneMaterial::of(&record, row.as_ref());
+            let by_id = lane
+                .project_id
+                .as_deref()
+                .filter(|id| sidebar.projects.iter().any(|p| p.id.to_string() == *id));
+            let project = by_id.map(workspace_state::ProjectId::new).or_else(|| {
+                let root = canonical(Path::new(lane.project_root.as_deref()?));
+                sidebar
+                    .projects
+                    .iter()
+                    .find(|p| canonical(&p.repo_root) == root)
+                    .map(|p| p.id.clone())
+            });
+            let Some(project) = project else {
+                continue;
+            };
+            let id = ThreadId::new(&thread);
+            let title = if lane.title.is_empty() {
+                "New conversation"
+            } else {
+                &lane.title
+            };
+            sidebar
+                .create_thread(id.clone(), project, title)
+                .map_err(|e| e.to_string())?;
+            if let Some(record) = sidebar.threads.iter_mut().find(|t| t.id == id) {
+                record.title_is_placeholder = false;
+                record.created_at = lane.created_at;
+                record.chat_role = Some(ThreadChatRole::Orchestrator);
+            }
+        }
+        Ok(())
     }
 
     fn register_thread(&self, new: &NewThread<'_>) -> Result<(), String> {
@@ -728,6 +792,8 @@ impl Service {
         let before = document.clone();
         let deleted = (self.tombstones)().map_err(|e| internal(&e))?;
         document.prune_threads(&*deleted);
+        self.adopt_lane_threads(&mut document.sidebar, &*deleted)
+            .map_err(|e| internal(&e))?;
         let snapshot = self
             .repair_membership(&mut document.sidebar)
             .map_err(|e| internal(&e))?;
@@ -874,6 +940,8 @@ impl Service {
         let mut document = self.store.read(&lock).map_err(store_rejection)?;
         document.prune_threads(&*deleted);
         let before = document.sidebar.clone();
+        self.adopt_lane_threads(&mut document.sidebar, &*deleted)
+            .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;
         let snapshot = self
             .repair_membership(&mut document.sidebar)
             .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;
