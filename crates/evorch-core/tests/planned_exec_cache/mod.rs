@@ -252,6 +252,39 @@ async fn waiting(
         subscription.end()
     );
 }
+
+struct ReplyGate {
+    gate: mock_openai::ResponseGate,
+    arrived: std::sync::mpsc::Receiver<()>,
+}
+
+impl ReplyGate {
+    fn new() -> Self {
+        let (gate, arrived) = mock_openai::ResponseGate::new();
+        Self { gate, arrived }
+    }
+
+    async fn complete_turn(&self, client: &WorkbenchClient, run: &str) {
+        self.arrived.recv().expect("successor request");
+        // A Waiting -> Running -> Waiting turn can otherwise be coalesced to
+        // no RunChanged event. Establish the Running baseline before answering.
+        let mut sub = client
+            .subscribe(Subscribe {
+                scope: SubscriptionScope::All,
+                after: None,
+            })
+            .await
+            .unwrap();
+        let page = sub.started().initial_page.as_ref().unwrap();
+        assert!(page.items.iter().any(|item| {
+            matches!(item, SnapshotItem::Run(summary)
+                if summary.id.as_str() == run && summary.phase == RunPhase::Running)
+        }));
+        self.gate.release();
+        waiting(client, &mut sub, run).await;
+        sub.unsubscribe().await.unwrap();
+    }
+}
 pub(super) enum Scenario {
     SameCatalog,
     ChangedCatalog,
@@ -288,17 +321,14 @@ pub(super) async fn check(scenario: Scenario) {
     );
     let (parent_gate, parent_arrived) = mock_openai::ResponseGate::new();
     let (child_gate, child_arrived) = mock_openai::ResponseGate::new();
-    let (wake_gate, wake_arrived) = mock_openai::ResponseGate::new();
-    let first = ScriptedResponse::text_stream("boundary", model, ["first successor turn"]);
+    let (first_reply, next_reply) = (ReplyGate::new(), ReplyGate::new());
     let successor = [
-        if archived_child {
-            first.with_gate(wake_gate.clone())
-        } else {
-            first
-        },
-        ScriptedResponse::text_stream("reuse", model, ["reused new prefix"]),
+        ScriptedResponse::text_stream("boundary", model, ["first successor turn"])
+            .with_gate(first_reply.gate.clone()),
+        ScriptedResponse::text_stream("reuse", model, ["reused new prefix"])
+            .with_gate(next_reply.gate.clone()),
     ];
-    struct ReleaseGates<'a>([&'a mock_openai::ResponseGate; 3]);
+    struct ReleaseGates<'a>([&'a mock_openai::ResponseGate; 4]);
     impl Drop for ReleaseGates<'_> {
         fn drop(&mut self) {
             for gate in self.0 {
@@ -325,7 +355,12 @@ pub(super) async fn check(scenario: Scenario) {
         scripts,
         vec!["mock-model".into(), "conversation-model".into()],
     );
-    let _gates = ReleaseGates([&parent_gate, &child_gate, &wake_gate]);
+    let _gates = ReleaseGates([
+        &parent_gate,
+        &child_gate,
+        &first_reply.gate,
+        &next_reply.gate,
+    ]);
     fixture(root.path(), &mock);
     let product = stripped_copy(
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
@@ -481,13 +516,6 @@ pub(super) async fn check(scenario: Scenario) {
     )
     .await
     .unwrap();
-    let mut subscription = client
-        .subscribe(Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .await
-        .unwrap();
     let run = before["run"].as_str().unwrap();
     if archived {
         assert_eq!(
@@ -500,19 +528,7 @@ pub(super) async fn check(scenario: Scenario) {
         );
         unarchive(&client).await;
         if archived_child {
-            wake_arrived.recv().unwrap();
-            subscription.unsubscribe().await.unwrap();
-            // Skip the transient Waiting event for the recovered tool: the
-            // first successor request is now in flight, with its reply held.
-            subscription = client
-                .subscribe(Subscribe {
-                    scope: SubscriptionScope::All,
-                    after: None,
-                })
-                .await
-                .unwrap();
-            wake_gate.release();
-            waiting(&client, &mut subscription, run).await;
+            first_reply.complete_turn(&client, run).await;
         } else {
             assert_eq!(
                 mock.recorded_requests()
@@ -524,7 +540,10 @@ pub(super) async fn check(scenario: Scenario) {
             );
         }
     }
-    for submission in &["boundary", "reuse"][usize::from(archived_child)..] {
+    for (submission, gate) in [("boundary", &first_reply), ("reuse", &next_reply)]
+        .into_iter()
+        .skip(usize::from(archived_child))
+    {
         let reply = client
             .command(send(submission, archived_child))
             .await
@@ -534,9 +553,8 @@ pub(super) async fn check(scenario: Scenario) {
             run,
             "resume the captured run, not a cold conversation"
         );
-        waiting(&client, &mut subscription, run).await;
+        gate.complete_turn(&client, run).await;
     }
-    subscription.unsubscribe().await.unwrap();
     drop(client);
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(process.0.id() as i32).unwrap(),
