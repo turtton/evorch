@@ -113,7 +113,8 @@ fn a_link_with_another_scheme_is_text_and_never_handed_to_the_desktop() {
     let mut harness = harness(
         "[web](https://example.com)\n\n[mail](mailto:me@example.com)\n\n\
          [remote](file://otherhost/etc/hosts)\n\n[custom](evil-scheme://run)\n\n\
-         | Link |\n| --- |\n| [cell](vscode://open) |\n",
+         [anchor](#heading)\n\n\
+         | Link |\n| --- |\n| [cell](vscode://open) |\n| [cell anchor](#heading) |\n",
         &root,
     );
 
@@ -125,7 +126,7 @@ fn a_link_with_another_scheme_is_text_and_never_handed_to_the_desktop() {
         harness.output().platform_output.cursor_icon == egui::CursorIcon::PointingHand
     };
     assert!(pointing(&mut harness, "web"));
-    for label in ["mail", "remote", "custom", "cell"] {
+    for label in ["mail", "remote", "custom", "anchor", "cell", "cell anchor"] {
         assert!(!pointing(&mut harness, label), "{label} is still a link");
         // When: it is clicked, or its menu is asked for.
         harness.get_by_label(label).click();

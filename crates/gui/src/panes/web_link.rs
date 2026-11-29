@@ -30,9 +30,9 @@ fn is_local_link(url: &str) -> bool {
 }
 
 /// Whether a markdown link to `destination` is drawn as a link. Anything else, a
-/// `mailto:` or a custom scheme, is plain text.
+/// `mailto:`, a custom scheme or a bare `#fragment`, is plain text.
 pub fn is_clickable_link(destination: &str) -> bool {
-    destination.starts_with('#') || is_web_url(destination) || is_local_link(destination)
+    is_web_url(destination) || is_local_link(destination)
 }
 
 /// Asks the desktop to open `open`, unless it is not a web address. Returns whether
@@ -100,14 +100,15 @@ mod tests {
         }
     }
 
-    // Given: web, fragment, local and foreign-scheme destinations
+    // Given: web, local, bare fragment and foreign-scheme destinations
     // When: each is asked whether it is drawn as a link
-    // Then: web, fragment and local ones are, the others are plain text
+    // Then: web and local ones (a path with a line or an anchor included) are, the
+    //       others are plain text
     #[test]
-    fn only_web_fragment_and_local_destinations_are_clickable() {
+    fn only_web_and_local_destinations_are_clickable() {
         for url in [
             "https://example.com",
-            "#heading",
+            "src/main.rs#L3",
             "src/main.rs:3",
             "/etc/hosts",
             "file:///etc/hosts",
@@ -115,6 +116,7 @@ mod tests {
             assert!(is_clickable_link(url), "{url}");
         }
         for url in [
+            "#heading",
             "mailto:me@example.com",
             "file://otherhost/etc/hosts",
             "evil-scheme://run",
