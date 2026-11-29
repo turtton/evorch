@@ -209,6 +209,7 @@ impl SettingsFeature {
         height: f32,
     ) -> Option<ProviderAction> {
         self.ensure_selection(snapshot);
+        let busy = busy || self.waiting_for_saved_write();
         let locked = busy || self.form_dirty();
         let mut action = None;
         let total = ui.available_width();
@@ -484,7 +485,7 @@ impl SettingsFeature {
             login: form.kind.login(),
             saved: saved.is_some(),
             savable: form.to_input().is_ok(),
-            saving: self.provider_saving.is_some(),
+            saving: self.provider_saving.is_some() || self.waiting_for_saved_write(),
         };
         if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
             action = Some(ProviderAction::SaveAndSignIn);
@@ -608,6 +609,7 @@ impl SettingsFeature {
     /// Save and Discard of the selected provider, drawn right to left in the footer. They stand for
     /// this provider only; nothing else of the modal is saved or dropped with them.
     pub(super) fn provider_buttons(&self, ui: &mut egui::Ui, busy: bool) -> Option<ProviderAction> {
+        let busy = busy || self.waiting_for_saved_write();
         let form = self.form.as_ref()?;
         let dirty = form.original.is_none() || self.form_dirty();
         let mut action = None;
@@ -748,7 +750,7 @@ impl SettingsFeature {
         snapshot: &SettingsSnapshot,
         then_sign_in: bool,
     ) {
-        if self.provider_saving.is_some() {
+        if self.provider_saving.is_some() || self.waiting_for_saved_write() {
             return;
         }
         let Some(form) = &mut self.form else {

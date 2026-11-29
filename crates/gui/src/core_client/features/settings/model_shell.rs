@@ -55,9 +55,7 @@ impl SettingsFeature {
         let Some(tab) = self.modal_tab() else {
             return;
         };
-        // A saved provider is read-only until the snapshot that holds the write is in.
-        let busy =
-            self.running() || (tab == SettingsTab::Providers && self.waiting_for_saved_write());
+        let busy = self.running();
         let snapshot = self.snapshot.clone();
         let mut provider_action = None;
         let mut save: Option<ModalSave> = None;

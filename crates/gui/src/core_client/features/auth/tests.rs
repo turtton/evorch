@@ -1302,6 +1302,27 @@ fn a_saved_provider_holds_the_account_actions_until_the_core_read_it() {
     assert!(!is_disabled(&screen, "Remove key"));
 }
 
+// Given: a new provider saved with Save & sign in, whose settings are not read again yet (that
+//        read has not been answered) while the credential status already is
+// When: Save & sign in is looked at and pressed
+// Then: it is disabled and sends nothing: the saved form is not written a second time
+#[test]
+fn a_saved_provider_cannot_be_saved_again_before_the_core_read_it() {
+    let (mut screen, id, _name) = save_and_sign_in();
+    screen
+        .state_mut()
+        .feature
+        .event(&settings_ended(&id, OperationState::Ready));
+    screen.run_steps(4);
+    let queries = asked(&mut screen);
+    answer_credential_reads(&mut screen, &queries);
+    settle(&mut screen, &status_reply());
+    assert!(is_disabled(&screen, "Save & sign in"));
+    screen.get_by_label("Save & sign in").click();
+    screen.run_steps(4);
+    assert!(sent_commands(&mut screen).is_empty(), "no second save");
+}
+
 // Given: a provider with unsaved edits
 // When: the form is shown
 // Then: Duplicate is not offered over them (it would drop the edits), and is back once they

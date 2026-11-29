@@ -809,6 +809,10 @@ fn a_saved_provider_is_read_only_until_the_new_snapshot_is_in() {
     ));
     assert!(disabled(&screen, Role::Button, "Save"));
     assert!(disabled(&screen, Role::Button, "Discard"));
+    assert!(
+        !screen.get_by_label("Close").accesskit_node().is_disabled(),
+        "only the form waits, not the modal"
+    );
 
     answer_with_written_snapshot(&mut screen);
     screen.run_steps(4);
@@ -904,15 +908,18 @@ fn reopening_the_modal_before_the_new_snapshot_does_not_open_the_provider_from_t
     save_edited_provider(&mut screen);
     let read = settings_asked(&mut screen);
     assert_eq!(read.len(), 1, "the snapshot is read again once");
-    // The modal's close button is disabled while the screen waits; closing by another path must
-    // not leave the old snapshot to open the provider from.
-    screen
-        .state_mut()
-        .feature
-        .as_settings_mut()
-        .expect("the settings feature")
-        .close_modal();
+    screen.get_by_label("Close").click();
     screen.run();
+    assert!(
+        screen
+            .state_mut()
+            .feature
+            .as_settings_mut()
+            .expect("the settings feature")
+            .modal_tab()
+            .is_none(),
+        "waiting for the snapshot does not keep the modal open, nor ask to discard"
+    );
     open_modal(&mut screen, "Providers");
     assert!(
         screen
