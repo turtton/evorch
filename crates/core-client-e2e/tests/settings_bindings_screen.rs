@@ -147,6 +147,36 @@ async fn settled(window: &mut Window) {
     .await;
 }
 
+/// The configuration the core wrote, as the core loads it.
+fn written(root: &std::path::Path) -> config::Config {
+    config::Config::load_standalone_text(&file(root)).unwrap()
+}
+
+/// Opens the combo box named `combo` and picks `option` in the list it drops down: the entry of
+/// the list is the node *labelled* so; a route or role row only repeats the name as text.
+fn choose(window: &mut Window, combo: &str, option: &str) {
+    window.get_by_label(combo).scroll_to_me();
+    window.run_steps(6);
+    window.get_by_label(combo).click();
+    window.run_steps(4);
+    window
+        .query_all_by_label(option)
+        .find(|node| node.accesskit_node().label().as_deref() == Some(option))
+        .unwrap_or_else(|| panic!("the option {option} of {combo}"))
+        .click();
+    window.run_steps(2);
+}
+
+/// Waits until nothing is running and the profile control, held while a view is awaited, is back.
+async fn quiet(window: &mut Window) {
+    until(window, |w| {
+        !shows(w, "Working")
+            && w.query_by_label("Profile menu")
+                .is_some_and(|menu| !menu.accesskit_node().is_disabled())
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     let dir = test_socket_dir::SplitDir::new();
@@ -282,10 +312,43 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     }
     click(&mut window, "Delete route quick");
     click(&mut window, "Delete route");
-    until(&mut window, |w| shows(w, "could not be saved")).await;
+    until(&mut window, |w| shows(w, "unknown route `quick`")).await;
     settled(&mut window).await;
     assert_eq!(file(&root), deleted, "a refused deletion reached the file");
     assert!(shows(&window, "Route quick"));
+    assert!(
+        shows(&window, "unknown route `quick`"),
+        "the core's reason stays on the screen"
+    );
+
+    // A new route: named, given a second candidate that is moved first, and saved as typed.
+    click(&mut window, "Add route");
+    window
+        .get_by_role_and_label(Role::TextInput, "Logical model name")
+        .focus();
+    window.run_steps(2);
+    window
+        .get_by_role_and_label(Role::TextInput, "Logical model name")
+        .type_text("steady");
+    window.run_steps(2);
+    click(&mut window, "Accept name");
+    click(&mut window, "Add candidate");
+    choose(&mut window, "steady candidate 2 model override", "n");
+    click(&mut window, "Move candidate 2 up");
+    click(&mut window, "Save routing");
+    until(&mut window, |w| shows(w, "Route 'steady' saved")).await;
+    settled(&mut window).await;
+    let config = written(&root);
+    let steady: Vec<_> = config.routing.routes["steady"]
+        .iter()
+        .map(|candidate| (candidate.profile.as_str(), candidate.model.as_deref()))
+        .collect();
+    assert_eq!(
+        steady,
+        [("local", Some("n")), ("local", None)],
+        "the candidates are saved in the order they were arranged: {}",
+        file(&root)
+    );
 
     // Agent roles: the Planner lost its route; the Explorer's temperature is saved by itself.
     click(&mut window, "Agent Roles");
@@ -317,6 +380,52 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     assert!(role.contains("quick"), "{role}");
     assert!(role.contains("# keep this note"), "{role}");
 
+    // Two roles are edited, and one is saved: the other stays a draft, and is saved on its own.
+    choose(&mut window, "Role route", "steady");
+    window.get_by_role_and_label(Role::Button, "Worker").click();
+    window.run_steps(2);
+    click(&mut window, "Edit category deep");
+    choose(&mut window, "deep route", "steady");
+    click(&mut window, "Save role");
+    until(&mut window, |w| shows(w, "Worker saved")).await;
+    // The save and its view are in: the Worker is no longer a draft, the Explorer still is.
+    until(&mut window, |w| shows(w, "1 other role unsaved")).await;
+    let config = written(&root);
+    assert_eq!(
+        config.agents.worker.categories["deep"].models[0].route,
+        "steady"
+    );
+    assert_eq!(
+        config.agents.explorer.models[0].route, "quick",
+        "the draft of the other role was not written"
+    );
+    window
+        .get_by_role_and_label(Role::Button, "Explorer")
+        .click();
+    window.run_steps(2);
+    click(&mut window, "Save role");
+    until(&mut window, |w| shows(w, "Explorer saved")).await;
+    settled(&mut window).await;
+    let config = written(&root);
+    assert_eq!(config.agents.explorer.models[0].route, "steady");
+    assert_eq!(
+        config.agents.worker.categories["deep"].models[0].route, "steady",
+        "saving the Explorer kept the Worker's saved category"
+    );
+
+    // The refused deletion is tried again once nothing names the route.
+    click(&mut window, "Routing");
+    until(&mut window, |w| shows(w, "Route quick")).await;
+    if window.query_by_label("Delete route quick").is_none() {
+        click(&mut window, "Route quick");
+    }
+    click(&mut window, "Delete route quick");
+    click(&mut window, "Delete route");
+    until(&mut window, |w| shows(w, "Route 'quick' deleted")).await;
+    settled(&mut window).await;
+    assert!(!written(&root).routing.routes.contains_key("quick"));
+    assert!(written(&root).routing.routes.contains_key("steady"));
+
     // A profile is copied from the saved one, shown once its view is in, and deleted again;
     // the profile it was copied from does not change.
     let before = file(&root);
@@ -338,6 +447,44 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
         created.starts_with(before.trim_end_matches('\n')),
         "the profile it was copied from is unchanged: {created}"
     );
+    // The created profile is shown; a route saved in it is not the default profile's, and the
+    // profile control switches between the two.
+    click(&mut window, "Add route");
+    window
+        .get_by_role_and_label(Role::TextInput, "Logical model name")
+        .focus();
+    window.run_steps(2);
+    window
+        .get_by_role_and_label(Role::TextInput, "Logical model name")
+        .type_text("nightly");
+    window.run_steps(2);
+    click(&mut window, "Accept name");
+    click(&mut window, "Save routing");
+    until(&mut window, |w| shows(w, "Route 'nightly' saved")).await;
+    settled(&mut window).await;
+    assert!(
+        !written(&root).routing.routes.contains_key("nightly"),
+        "the route went to the profile, not to the default routes"
+    );
+    choose(&mut window, "Role profile", "default");
+    until(&mut window, |w| {
+        !shows(w, "Route nightly")
+            && w.query_by_label("Profile menu")
+                .is_some_and(|menu| !menu.accesskit_node().is_disabled())
+    })
+    .await;
+    choose(&mut window, "Role profile", "night");
+    until(&mut window, |w| shows(w, "Route nightly")).await;
+    quiet(&mut window).await;
+    // An edit of the profile switched to: its route is deleted again.
+    if window.query_by_label("Delete route nightly").is_none() {
+        click(&mut window, "Route nightly");
+    }
+    click(&mut window, "Delete route nightly");
+    click(&mut window, "Delete route");
+    until(&mut window, |w| shows(w, "Route 'nightly' deleted")).await;
+    settled(&mut window).await;
+    assert!(!file(&root).contains("nightly"), "{}", file(&root));
     click(&mut window, "Profile menu");
     click(&mut window, "Delete profile");
     until(&mut window, |w| shows(w, "Role profile 'night' deleted")).await;
