@@ -249,6 +249,14 @@ pub struct WorkspaceFeature {
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
+    /// Threads the core answered NotFound for since its last change. They are not asked
+    /// for again until the core reports a change or the snapshot is replaced, so they cannot
+    /// keep the detail queries at their cap every pass.
+    absent_details: BTreeSet<String>,
+    /// The thread the sidebar last asked a detail for. Each pass goes on from the one after
+    /// it, wrapping round, and a change does not reset it: whatever needs a detail, unread,
+    /// out of date or NotFound before, takes its turn in the same round.
+    detail_cursor: Option<String>,
     refetch_access: BTreeSet<String>,
     /// What the lanes feature can offer in a lane thread's menu; `None` while it cannot.
     lane_menu: Option<super::lanes::LaneMenu>,
@@ -499,8 +507,9 @@ impl WorkspaceFeature {
         }
     }
 
-    /// Asks for the details of `thread` while fewer than `cap` detail queries wait.
-    fn ask_detail(&mut self, thread: &str, cap: usize) {
+    /// Asks for the details of `thread` while fewer than `cap` detail queries wait, and
+    /// says whether it asked.
+    fn ask_detail(&mut self, thread: &str, cap: usize) -> bool {
         let waiting = self
             .inflight
             .values()
@@ -510,11 +519,15 @@ impl WorkspaceFeature {
             .inflight
             .values()
             .any(|f| matches!(f, Inflight::Detail(t) if t == thread));
-        if known || waiting >= cap || self.current_detail(thread) {
-            return;
+        if known
+            || waiting >= cap
+            || self.absent_details.contains(thread)
+            || self.current_detail(thread)
+        {
+            return false;
         }
         let Ok(id) = ThreadId::new(thread) else {
-            return;
+            return false;
         };
         let tag = self.tag(Inflight::Detail(thread.to_owned()));
         self.outbox.push(Outgoing::Query(
@@ -523,6 +536,7 @@ impl WorkspaceFeature {
                 workbench_protocol::commands::ThreadTarget { thread: id },
             )),
         ));
+        true
     }
 
     fn send_intent(&mut self, thread: &str) {
@@ -680,7 +694,7 @@ impl WorkspaceFeature {
                 .is_some_and(|generation| generation != self.detail_generation)
         {
             if let Inflight::Detail(thread) = &what
-                && (self.intents.contains_key(thread) || self.refetch_details.contains(thread))
+                && self.intents.contains_key(thread)
             {
                 self.want_detail(thread);
             }
@@ -729,9 +743,6 @@ impl WorkspaceFeature {
                 // shown until the fresh read replaces it, so the tree keeps its shape
                 // and a pinned or running family never looks archivable meanwhile.
                 self.refetch_details = self.model.details.keys().cloned().collect();
-                for thread in self.refetch_details.clone() {
-                    self.want_detail(&thread);
-                }
                 self.refetch_access = self.model.access.keys().cloned().collect();
                 for project in self.refetch_access.clone() {
                     self.want_access(&project);
@@ -864,6 +875,11 @@ impl WorkspaceFeature {
     }
 
     fn failed(&mut self, what: &Inflight, error: &FeatureError) {
+        if let Inflight::Detail(thread) = what
+            && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
+        {
+            self.absent_details.insert(thread.clone());
+        }
         if matches!(what, Inflight::Families) {
             self.family_pages.clear();
             self.refreshing = false;
@@ -938,6 +954,7 @@ impl Feature for WorkspaceFeature {
     fn reset(&mut self) {
         self.model = SidebarModel::default();
         self.detail_generation += 1;
+        self.absent_details.clear();
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
         self.forget_skills();
@@ -964,6 +981,7 @@ impl Feature for WorkspaceFeature {
             UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
         ) {
             self.detail_generation += 1;
+            self.absent_details.clear();
             self.refetch_details
                 .extend(self.model.details.keys().cloned());
             self.stale = true;
@@ -1001,8 +1019,14 @@ impl Feature for WorkspaceFeature {
         self.refresh_if_stale();
         self.want_selection(ctx.selection(), ctx.cache());
         let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
-        for thread in &threads {
-            self.want_detail(thread);
+        let start = self
+            .detail_cursor
+            .as_ref()
+            .map_or(0, |last| threads.partition_point(|thread| thread <= last));
+        for thread in threads[start..].iter().chain(&threads[..start]) {
+            if self.ask_detail(thread, DETAILS_IN_FLIGHT) {
+                self.detail_cursor = Some(thread.clone());
+            }
         }
         let projects: Vec<String> = self
             .model
@@ -1932,6 +1956,218 @@ mod tests {
         assert_eq!(details(&asked(harness.state())), [ids[19].clone()]);
     }
 
+    fn detail_asks(screen: &mut Screen) -> Vec<(u64, String)> {
+        let asks = screen
+            .frame
+            .actions
+            .iter()
+            .filter_map(|action| match &action.request {
+                super::super::FeatureRequest::Query(Query::Workspace(
+                    WorkspaceQuery::GetThreadDetail(target),
+                )) => Some((action.tag, target.thread.as_str().to_owned())),
+                _ => None,
+            })
+            .collect();
+        screen.frame.actions.clear();
+        asks
+    }
+
+    fn not_found() -> FeatureReply {
+        FeatureReply::Query(Err(FeatureError {
+            code: Some(workbench_protocol::errors::ErrorCode::NotFound),
+            ..FeatureError::new("unknown thread")
+        }))
+    }
+
+    // Given: twenty threads the core does not know (more than the detail cap), sorting
+    //        before one the core knows
+    // When: the sidebar is drawn, each pass answering what it asked
+    // Then: the known thread's detail is read, so its row can offer Archive
+    #[test]
+    fn threads_the_core_does_not_know_do_not_starve_the_detail_of_a_later_one() {
+        let mut harness = screen(true);
+        let unknown: Vec<String> = (0..20).map(|n| format!("a{n:02}")).collect();
+        for id in unknown.iter().map(String::as_str).chain(["z"]) {
+            harness
+                .state_mut()
+                .cache
+                .threads
+                .insert(id.into(), summary(id, ThreadState::Idle));
+        }
+        for _ in 0..6 {
+            harness.run();
+            for (tag, id) in detail_asks(harness.state_mut()) {
+                let reply = if id == "z" {
+                    detail_reply(detail("z", 1, "z"))
+                } else {
+                    not_found()
+                };
+                harness.state_mut().feature.reply(tag, reply);
+            }
+        }
+        assert!(harness.state().feature.model().details.contains_key("z"));
+    }
+
+    // Given: a thread the core answered NotFound for
+    // When: the sidebar is drawn again and again, then the core reports a change
+    // Then: it is not asked for again until the change
+    #[test]
+    fn a_thread_the_core_does_not_know_is_not_asked_for_every_pass() {
+        let mut harness = screen(true);
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.run();
+        let asked = detail_asks(harness.state_mut());
+        let [(tag, id)] = asked.as_slice() else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(id, "gone");
+        harness.state_mut().feature.reply(*tag, not_found());
+
+        for _ in 0..3 {
+            harness.run();
+            assert_eq!(detail_asks(harness.state_mut()), []);
+        }
+
+        harness
+            .state_mut()
+            .feature
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+        harness.run();
+        assert_eq!(
+            detail_asks(harness.state_mut())
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
+            ["gone"]
+        );
+    }
+
+    // Given: unknown threads sorting first, sixteen threads whose details a change always
+    //        makes out of date, one thread the core registers only after a few passes, and
+    //        one it knows, with the core reporting a change after every pass
+    // When: the sidebar is drawn, each pass answering what it asked
+    // Then: the details of the later-registered thread and of the known one are both read,
+    //       as every thread that needs a detail takes its turn in the same round
+    #[test]
+    fn a_run_of_changes_does_not_keep_any_thread_from_its_turn() {
+        let mut harness = screen(true);
+        let ids: Vec<String> = (0..20)
+            .map(|n| format!("a{n:02}"))
+            .chain((0..16).map(|n| format!("k{n:02}")))
+            .chain(["m".into(), "z".into()])
+            .collect();
+        for id in &ids {
+            harness
+                .state_mut()
+                .cache
+                .threads
+                .insert(id.clone(), summary(id, ThreadState::Idle));
+            if id.starts_with('k') {
+                harness
+                    .state_mut()
+                    .feature
+                    .model
+                    .details
+                    .insert(id.clone(), detail(id, 1, id));
+            }
+        }
+        for pass in 2..30 {
+            harness.run();
+            for (tag, id) in detail_asks(harness.state_mut()) {
+                let registered = id.starts_with('k') || id == "z" || (id == "m" && pass > 4);
+                let reply = if registered {
+                    detail_reply(detail(&id, 1, &id))
+                } else {
+                    not_found()
+                };
+                harness.state_mut().feature.reply(tag, reply);
+            }
+            harness.state_mut().feature.event(&UiEvent::Workspace(
+                WorkspaceEvent::WorkspaceChanged {
+                    revision: Revision(pass),
+                },
+            ));
+        }
+        let details = &harness.state().feature.model().details;
+        assert!(details.contains_key("m") && details.contains_key("z"));
+    }
+
+    // Given: unknown threads sorting first, sixteen threads whose details a change always
+    //        makes out of date, one thread the core registers only after a few passes, and
+    //        one it knows, with the core reporting a change in the middle of each pass's
+    //        answers (the answers after it are for an older change and are dropped)
+    // When: the sidebar is drawn, the families are listed again, and the answers are given
+    // Then: the details of the later-registered thread and of the known one are both read,
+    //       as no refetch takes a slot without waiting its turn in the round
+    #[test]
+    fn a_change_between_answers_does_not_keep_any_thread_from_its_turn() {
+        let mut harness = screen(true);
+        let ids: Vec<String> = (0..20)
+            .map(|n| format!("a{n:02}"))
+            .chain((0..16).map(|n| format!("k{n:02}")))
+            .chain(["m".into(), "z".into()])
+            .collect();
+        for id in &ids {
+            harness
+                .state_mut()
+                .cache
+                .threads
+                .insert(id.clone(), summary(id, ThreadState::Idle));
+            if id.starts_with('k') {
+                harness
+                    .state_mut()
+                    .feature
+                    .model
+                    .details
+                    .insert(id.clone(), detail(id, 1, id));
+            }
+        }
+        for pass in 2..80u64 {
+            harness.run();
+            let listings: Vec<u64> = harness
+                .state()
+                .frame
+                .actions
+                .iter()
+                .filter_map(|action| match &action.request {
+                    super::super::FeatureRequest::Query(Query::Workspace(
+                        WorkspaceQuery::ListFamilies(_),
+                    )) => Some(action.tag),
+                    _ => None,
+                })
+                .collect();
+            let asks = detail_asks(harness.state_mut());
+            let before_change = (pass % 3) as usize;
+            for (n, (tag, id)) in asks.into_iter().enumerate() {
+                if n == before_change {
+                    harness.state_mut().feature.event(&UiEvent::Workspace(
+                        WorkspaceEvent::WorkspaceChanged {
+                            revision: Revision(pass),
+                        },
+                    ));
+                }
+                let registered = id.starts_with('k') || id == "z" || (id == "m" && pass > 8);
+                let reply = if registered {
+                    detail_reply(detail(&id, 1, &id))
+                } else {
+                    not_found()
+                };
+                harness.state_mut().feature.reply(tag, reply);
+            }
+            for tag in listings {
+                harness.state_mut().feature.reply(tag, families(Vec::new()));
+            }
+        }
+        let details = &harness.state().feature.model().details;
+        assert!(details.contains_key("m") && details.contains_key("z"));
+    }
+
     /// Lists the families once and answers with `items`, leaving the project listing
     /// unanswered.
     fn list_families(feature: &mut WorkspaceFeature, items: Vec<FamilyView>) {
@@ -1964,9 +2200,10 @@ mod tests {
 
     // Given: a pinned thread whose detail was read
     // When: the core reports a change, the families are listed again, and the user asks
-    //       to archive the thread before and after its detail is read again
-    // Then: the old detail stays shown while the fresh one is read, nothing is decided
-    //       on the old one, and the pinned family is not archived
+    //       to archive the thread before its detail is read again
+    // Then: the old detail stays shown, the fresh one is read for the ask (the sidebar's
+    //       own pass reads it in turn), nothing is decided on the old one, and the pinned
+    //       family is not archived
     #[test]
     fn a_family_refresh_keeps_details_shown_and_never_archives_a_pinned_family() {
         let mut feature = WorkspaceFeature::default();
@@ -1979,17 +2216,17 @@ mod tests {
         );
         list_families(&mut feature, vec![family("t1", 5, 7)]);
         assert!(feature.model.pinned("t1"), "the pin stays shown meanwhile");
+        assert!(
+            detail_queries(&feature.take_outbox()).is_empty(),
+            "a refetch waits for the sidebar's round"
+        );
+
+        feature.ask("t1", Intent::Archive(true));
         let reads = detail_queries(&feature.take_outbox());
         let [(tag, id)] = reads.as_slice() else {
             panic!("{reads:?}")
         };
         assert_eq!(id, "t1");
-
-        feature.ask("t1", Intent::Archive(true));
-        assert!(
-            feature.take_outbox().is_empty(),
-            "nothing is decided on an out-of-date detail"
-        );
         feature.reply(
             *tag,
             detail_reply(ThreadDetail {

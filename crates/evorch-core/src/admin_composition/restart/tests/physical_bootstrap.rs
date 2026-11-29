@@ -151,7 +151,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
         successor_build: build,
         target_identity: "current".into(),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-        snapshot_version: 1,
+        snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: schema,
         old_builtin_tool_names: BTreeSet::new(),
         old_compiled_catalog_fingerprint: None,

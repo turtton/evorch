@@ -450,13 +450,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: runtime, shard: 1, shards: 7, cef: false }
-          - { group: runtime, shard: 2, shards: 7, cef: false }
-          - { group: runtime, shard: 3, shards: 7, cef: false }
-          - { group: runtime, shard: 4, shards: 7, cef: false }
-          - { group: runtime, shard: 5, shards: 7, cef: false }
-          - { group: runtime, shard: 6, shards: 7, cef: false }
-          - { group: runtime, shard: 7, shards: 7, cef: false }
+          - { group: runtime, shard: 1, shards: 5, cef: false }
+          - { group: runtime, shard: 2, shards: 5, cef: false }
+          - { group: runtime, shard: 3, shards: 5, cef: false }
+          - { group: runtime, shard: 4, shards: 5, cef: false }
+          - { group: runtime, shard: 5, shards: 5, cef: false }
           - { group: gui, shard: 1, shards: 1, cef: true }
           - { group: storage-tools, shard: 1, shards: 2, cef: false }
           - { group: storage-tools, shard: 2, shards: 2, cef: false }

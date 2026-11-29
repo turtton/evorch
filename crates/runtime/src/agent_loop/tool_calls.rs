@@ -22,6 +22,7 @@ use crate::network::{NetworkAccessDecision, judge_web_network_access};
 use crate::{ExecutionPolicy, InterruptKind, META_OPS, is_meta_op, meta, rules};
 
 mod ledger_events;
+mod lifecycle;
 mod mcp_scope;
 
 #[cfg(test)]
@@ -651,6 +652,7 @@ enum ReadyCall {
     Tool(PreparedToolCall),
     Local,
     Rejected(ToolResult),
+    LifecycleSkipped(crate::quiesce::LifecycleInterrupt),
     Executed(ToolResult),
     /// The executor returned a typed error; kept typed so diagnostics can classify it
     /// without reading the error text, which may echo invalid input values.
@@ -757,6 +759,16 @@ impl LoopState {
         let mut shell_cwds = Vec::new();
         let mut remaining = tool_uses.into_iter().peekable();
         while remaining.peek().is_some() {
+            if self.interrupted().is_none()
+                && let Some(reason) = self
+                    .active_lifecycle_interrupt()
+                    .map(|request| request.reason)
+            {
+                for (id, name, _) in remaining.by_ref() {
+                    self.record_skipped_lifecycle_call(id, &name, reason);
+                }
+                break;
+            }
             match self.publish_budget() {
                 crate::budget_tracker::BudgetDecision::Continue => {}
                 crate::budget_tracker::BudgetDecision::Exhausted(_) => return false,
@@ -848,6 +860,15 @@ impl LoopState {
                     self.finish_interrupted(kind);
                     return false;
                 }
+                if let Some(request) = self.active_lifecycle_interrupt() {
+                    calls.push_back(BatchCall {
+                        id,
+                        name,
+                        input,
+                        ready: ReadyCall::LifecycleSkipped(request.reason),
+                    });
+                    continue;
+                }
                 let ready = match permission {
                     Err(error) => ReadyCall::Rejected(ToolResult::error(error)),
                     Ok(()) => match validation {
@@ -899,6 +920,16 @@ impl LoopState {
                 });
             }
             while let Some(first) = calls.pop_front() {
+                if self.interrupted().is_none()
+                    && let Some(reason) = self
+                        .active_lifecycle_interrupt()
+                        .map(|request| request.reason)
+                {
+                    for call in std::iter::once(first).chain(calls.drain(..)) {
+                        self.record_skipped_lifecycle_call(call.id, &call.name, reason);
+                    }
+                    break;
+                }
                 if let Some(runtime) = self.runtime() {
                     runtime.goal_tool_activity(self.task.run_id, &first.name);
                 }
@@ -927,7 +958,9 @@ impl LoopState {
                     let mut ids = Vec::with_capacity(wave.len());
                     let mut children = Vec::with_capacity(wave.len());
                     let mut spawned = Vec::with_capacity(wave.len());
-                    for call in wave {
+                    let mut skipped = Vec::new();
+                    let mut wave = wave.into_iter();
+                    while let Some(call) = wave.next() {
                         if let Err(error) = self.validate_execution_mutation().await {
                             meta::cleanup_delegates(&runtime, spawned).await;
                             self.finish_error(error.to_string());
@@ -939,6 +972,19 @@ impl LoopState {
                             }
                             self.finish_interrupted(kind);
                             return false;
+                        }
+                        if let Some(reason) = self
+                            .active_lifecycle_interrupt()
+                            .map(|request| request.reason)
+                        {
+                            // These trailing results must not precede results for
+                            // already dispatched delegates, even while their wait parks.
+                            skipped.extend(
+                                std::iter::once(call)
+                                    .chain(wave)
+                                    .map(|call| (call.id, reason)),
+                            );
+                            break;
                         }
                         // Each awaited delegate is its own call in the transcript, so it
                         // reports its lifecycle like any other runtime-owned operation.
@@ -976,20 +1022,8 @@ impl LoopState {
                                 })
                         })
                         .collect();
-                    for (id, dispatch) in ids
-                        .into_iter()
-                        .zip(meta::wait_delegates(self, &runtime, children).await)
-                    {
-                        self.ledger_tool_completed("delegate", &id, &dispatch.result);
-                        self.record_tool_outcome("delegate", &dispatch.result, None);
-                        // A live wait may have projected recovery state while parked.
-                        // Retire only this completed call, not other restored waits.
-                        self.recovery_waits.retain(|wait| wait.tool_call_id != id);
-                        self.context.push_tool_result(id, dispatch.result);
-                        dispatch.observations.presented(self);
-                        self.publish_message_count();
-                    }
-                    self.delegate_wait_calls.clear();
+                    let dispatched = meta::wait_delegates(self, &runtime, children).await;
+                    self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
                     if let Some(kind) = self.interrupted() {
                         self.finish_interrupted(kind);
                         return false;
@@ -1079,12 +1113,25 @@ impl LoopState {
                     crate::budget_tracker::BudgetDecision::Continue => {}
                     crate::budget_tracker::BudgetDecision::Exhausted(_) => return false,
                 }
+                let mut lifecycle = lifecycle::WaveInterrupts::new(self);
                 for (index, id, name, input, call) in prepared_wave {
-                    let metadata = (index, id.clone(), name.clone(), input.clone());
+                    let args = call.normalized_args();
+                    let metadata = lifecycle::PendingCall {
+                        index,
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        shell_poll: (name == "shell"
+                            && args.get("action").and_then(Value::as_str) == Some("poll"))
+                        .then(|| args.clone()),
+                    };
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
                     let run_id = ctx.run_id.clone();
                     let parent_call_id = ctx.parent_call_id.clone();
+                    let runtime = self.runtime();
+                    let owner = self.task.run_id;
+                    let incarnation = self.task.publication.incarnation();
                     let handle = tasks.spawn(async move {
                             let ready = tokio::select! {
                                 biased;
@@ -1100,24 +1147,51 @@ impl LoopState {
                                     }));
                                     ReadyCall::Executed(ToolResult::error(reason))
                                 },
-                                result = call.execute() => match result {
+                                result = async {
+                                    if let Some(request) = runtime.as_ref().and_then(|runtime| runtime.lifecycle_interrupt_for(owner, &incarnation)) {
+                                        return ReadyCall::LifecycleSkipped(request.reason);
+                                    }
+                                    match call.execute().await {
                                     Ok(result) => ReadyCall::Executed(result),
                                     Err(error) => ReadyCall::Failed(error),
-                                },
+                                    }
+                                } => result,
                             };
                             (index, id, name, input, ready)
                         });
                     pending.insert(handle.id(), metadata);
                 }
-                while let Some(result) = tasks.join_next_with_id().await {
+                while !tasks.is_empty() {
+                    lifecycle.observe(self, &ctx, pending.values());
+                    // Always drain real task results through the original join.
+                    let result = tokio::select! {
+                        biased;
+                        result = tasks.join_next_with_id() => result,
+                        () = lifecycle.changed() => {
+                            lifecycle.observe(self, &ctx, pending.values());
+                            continue;
+                        }
+                    };
+                    let Some(result) = result else {
+                        break;
+                    };
                     match result {
                         Ok((task_id, result)) => {
                             pending.remove(&task_id);
                             completed.push(result);
                         }
                         Err(error) => {
-                            if let Some((index, id, name, input)) = pending.remove(&error.id()) {
-                                let result = ToolResult::error(error.to_string());
+                            if let Some(lifecycle::PendingCall {
+                                index,
+                                id,
+                                name,
+                                input,
+                                ..
+                            }) = pending.remove(&error.id())
+                            {
+                                tracing::warn!(%error, %id, "tool task failed to return a result");
+                                // No normal result or teardown proof was returned by this task.
+                                let result = ToolResult::error("cancelled");
                                 self.shared.bus.emit(Event::new(
                                     event_bus::ToolEvent::ToolCompleted {
                                         tool_name: name.clone(),
@@ -1162,6 +1236,19 @@ impl LoopState {
                 // wave's results are recorded.
                 let mut stalled = None;
                 for (_, id, name, input, ready) in completed {
+                    if let ReadyCall::LifecycleSkipped(reason) = ready {
+                        self.record_skipped_lifecycle_call(id, &name, reason);
+                        continue;
+                    }
+                    if matches!(ready, ReadyCall::Local)
+                        && self.interrupted().is_none()
+                        && let Some(reason) = self
+                            .active_lifecycle_interrupt()
+                            .map(|request| request.reason)
+                    {
+                        self.record_skipped_lifecycle_call(id, &name, reason);
+                        continue;
+                    }
                     let reports_progress = self.reports_progress(&name, &input);
                     if !reports_progress {
                         self.identical_calls.end_stalled();

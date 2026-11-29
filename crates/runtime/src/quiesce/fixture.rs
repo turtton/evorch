@@ -112,6 +112,8 @@ pub(super) struct GateRead {
     pub(super) entered: mpsc::UnboundedSender<usize>,
     pub(super) completed: mpsc::UnboundedSender<usize>,
     pub(super) release: Vec<Arc<Semaphore>>,
+    execution_mode: ToolExecutionMode,
+    delivery: Option<Arc<Semaphore>>,
 }
 #[async_trait::async_trait]
 impl Tool for GateRead {
@@ -125,14 +127,18 @@ impl Tool for GateRead {
         Permissions::read_only()
     }
     fn execution_mode(&self) -> ToolExecutionMode {
-        ToolExecutionMode::Shared
+        self.execution_mode
     }
     async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
         let index = input["index"].as_u64().unwrap() as usize;
         self.entered.send(index).unwrap();
         self.release[index].acquire().await.unwrap().forget();
+        let result = ToolResult::success(format!("result-{index}"));
         self.completed.send(index).unwrap();
-        Ok(ToolResult::success(format!("result-{index}")))
+        if let Some(delivery) = &self.delivery {
+            delivery.acquire().await.unwrap().forget();
+        }
+        Ok(result)
     }
 }
 pub(super) struct Fixture {
@@ -158,6 +164,23 @@ impl Fixture {
         Self::with_approval(count, admission, false)
     }
     pub(super) fn with_approval(count: usize, admission: bool, approval: bool) -> Self {
+        Self::with_execution_mode(count, admission, approval, ToolExecutionMode::Shared)
+    }
+    pub(super) fn with_execution_mode(
+        count: usize,
+        admission: bool,
+        approval: bool,
+        execution_mode: ToolExecutionMode,
+    ) -> Self {
+        Self::with_outcome_delivery(count, admission, approval, execution_mode, None)
+    }
+    pub(super) fn with_outcome_delivery(
+        count: usize,
+        admission: bool,
+        approval: bool,
+        execution_mode: ToolExecutionMode,
+        delivery: Option<Arc<Semaphore>>,
+    ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
             db_path: dir.path().join("runs.db"),
@@ -198,6 +221,8 @@ impl Fixture {
                 entered: entered_tx,
                 completed: completed_tx,
                 release: release.clone(),
+                execution_mode,
+                delivery,
             }))
             .unwrap();
         let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone())

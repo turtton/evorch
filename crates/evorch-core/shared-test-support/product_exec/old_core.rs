@@ -158,7 +158,7 @@ pub fn run_worker() {
             &current,
             core_launcher::handoff::targets::TargetRequirements {
                 handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-                snapshot: 1,
+                snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
                 storage_schema: schema,
                 protocol: description.protocol,
                 platform: &description.platform,
@@ -195,7 +195,7 @@ pub fn run_worker() {
             successor_build: build,
             target_identity: "target".into(),
             handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-            snapshot_version: 1,
+            snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_version: schema,
             old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
             old_compiled_catalog_fingerprint: None,

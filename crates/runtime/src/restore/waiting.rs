@@ -204,9 +204,12 @@ impl RestoredState {
             super::validate_recovery_waits(&bundle.record, waits)?;
         }
         let mut restored = Self::from_record_inner(&bundle.record, !waits.is_empty())?;
-        restored.provenance = super::provenance::ConversationProvenance::from_bundle(bundle);
-        restored.snapshot_revision =
-            super::revision::SnapshotRevision::known(bundle.snapshot_revision);
+        super::lifecycle::ensure_verified_on_recovery(
+            &restored.messages,
+            &restored.provenance.lifecycle_receipts,
+            &bundle.record.run_id,
+        )?;
+        restored.attach_bundle(bundle);
         Ok(restored)
     }
 }

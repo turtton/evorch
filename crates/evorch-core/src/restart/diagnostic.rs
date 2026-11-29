@@ -15,6 +15,7 @@ pub enum PreparationStage {
     RecipeObservation,
     ProducerDrain,
     SafePoints,
+    ForcedSafePoints,
     HostDrain,
     DispatchTailDrain,
     StorageSeal,
@@ -26,6 +27,7 @@ pub enum PreparationStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparationFailure {
     Deadline,
+    InterruptDeadline,
     ObservationExhausted,
     RecipeUnavailable,
     MemberChanged,
@@ -43,6 +45,7 @@ pub struct PreparationCause {
     pub run: RunId,
     pub thread: Option<String>,
     pub blocker: Option<RestartBlockerKind>,
+    pub uninterruptible_tool: Option<runtime::quiesce::UninterruptibleTool>,
     pub reason: Option<PreparationCauseReason>,
 }
 
@@ -107,6 +110,7 @@ impl PreparationCause {
                 bounded
             }),
             blocker: None,
+            uninterruptible_tool: None,
             reason,
         }
     }
@@ -142,6 +146,14 @@ impl PreparationDiagnostic {
                     cause.run.to_string(),
                     cause.thread.as_deref(),
                     cause.blocker,
+                    cause.uninterruptible_tool.as_ref().map(|tool| {
+                        (
+                            tool.tool_name.as_str(),
+                            tool.call_id.as_str(),
+                            tool.job_id.as_deref(),
+                            tool.reason(),
+                        )
+                    }),
                     cause.reason,
                     cause.reason.map(PreparationCauseReason::remediation),
                 )
@@ -186,10 +198,16 @@ impl RestartCoordinator {
             .cloned()
     }
 
+    pub fn current_preparation_stage(&self) -> PreparationStage {
+        self.0.state.lock().unwrap().preparation_stage
+    }
+
     pub(super) fn preparation_stage(&self, id: RestartId, stage: PreparationStage) {
         let mut state = self.0.state.lock().unwrap();
-        if state.id == Some(id) && !state.capture_started {
+        if state.id == Some(id) && !state.capture_started && state.preparation_stage != stage {
             state.preparation_stage = stage;
+            let phase = state.phase;
+            self.publish(&mut state, phase);
         }
     }
 
@@ -222,6 +240,7 @@ impl RestartCoordinator {
                 .thread_of_live_run(run)
                 .filter(|t| t.len() <= MAX_THREAD_BYTES),
             blocker,
+            uninterruptible_tool: None,
             reason: None,
         };
         let (total, causes) = if let Some(approvals) = &pending {
@@ -248,7 +267,10 @@ impl RestartCoordinator {
                 blockers
                     .iter()
                     .take(MAX_CAUSES)
-                    .map(|b| cause(b.run, Some(b.kind)))
+                    .map(|b| PreparationCause {
+                        uninterruptible_tool: b.uninterruptible_tool.clone(),
+                        ..cause(b.run, Some(b.kind))
+                    })
                     .collect(),
             )
         };

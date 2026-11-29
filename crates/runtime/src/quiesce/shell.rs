@@ -54,6 +54,20 @@ impl RestartShellJob {
 }
 
 impl AgentRuntime {
+    pub(super) fn running_restart_shell_job(&self, run: RunId) -> Option<tools::ShellJobSnapshot> {
+        let executor = self
+            .shared
+            .restart_shell_executors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&run)
+            .and_then(Weak::upgrade)?;
+        executor
+            .shell_job_snapshots(&run.to_string())
+            .into_iter()
+            .find(|job| job.state == tools::ShellJobState::Running)
+    }
+
     pub(crate) fn register_restart_shell_executor(
         &self,
         run: RunId,

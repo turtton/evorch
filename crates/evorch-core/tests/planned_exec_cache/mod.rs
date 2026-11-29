@@ -18,7 +18,10 @@ use workbench_protocol::{
     namespaces::{ConversationCommand, ExecutionEvent, ProjectionEvent},
     views::RunPhase,
 };
+mod force;
 mod mcp;
+pub(super) mod natural_graph;
+mod skipped_handoff;
 pub(super) mod worker;
 
 struct Process(Child);
