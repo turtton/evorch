@@ -62,6 +62,11 @@ async fn legacy_chat_continues_saves_restarts_and_continues_with_thread_binding(
                     Arc::new(CompletingModel),
                 )
                 .with_run_store(crate::RunStore::open(&config, fixture.storage.handle()).unwrap());
+                assert!(
+                    runtime
+                        .has_saved_chat_for_role("thread:consult", Role::Advisor)
+                        .unwrap()
+                );
                 runtime
                     .continue_goal(run, format!("followup {pass}"), RunConfig::default())
                     .unwrap();

@@ -1,5 +1,5 @@
 //! Independent lane roots and their durable creation intents (ADR 0044).
-use crate::{AgentRuntime, RunConfig, RunId};
+use crate::{AgentRuntime, RunConfig, RunId, RuntimeError};
 mod recovery;
 mod stops;
 #[cfg(test)]
@@ -52,6 +52,15 @@ impl From<storage::StorageError> for LaneError {
         Self::new(code, error)
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LaneActivityError {
+    #[error("lane_unavailable: {0}")]
+    Validation(#[from] RuntimeError),
+    #[error(transparent)]
+    Record(#[from] LaneError),
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct StartSeed {
     pub(super) run_id: RunId,
@@ -171,26 +180,29 @@ impl AgentRuntime {
     }
 
     /// A real root model turn is activity; observing its ledger is not.
-    pub(crate) fn record_lane_activity(&self, run_id: RunId) -> Result<(), LaneError> {
-        self.validate_run_mutation(run_id)
-            .map_err(|e| LaneError::new("lane_unavailable", e))?;
+    pub(crate) fn record_lane_activity(&self, run_id: RunId) -> Result<(), LaneActivityError> {
+        self.validate_run_mutation(run_id)?;
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());
         };
         let Some(thread) = self.goal_thread(run_id) else {
             return Ok(());
         };
-        let Some(lane) = store.handle.lane_by_thread(&thread)? else {
+        let Some(lane) = store
+            .handle
+            .lane_by_thread(&thread)
+            .map_err(LaneError::from)?
+        else {
             return Ok(());
         };
         if lane.root_run_id.as_deref() != Some(&run_id.to_string()) {
-            return Err(LaneError::new(
-                "lane_unavailable",
-                "not the current lane root",
-            ));
+            return Err(LaneError::new("lane_unavailable", "not the current lane root").into());
         }
         let at_ns = self.lane_activity_time();
-        store.handle.touch_lane_activity(&lane.lane_id, at_ns)?;
+        store
+            .handle
+            .touch_lane_activity(&lane.lane_id, at_ns)
+            .map_err(LaneError::from)?;
         Ok(())
     }
 

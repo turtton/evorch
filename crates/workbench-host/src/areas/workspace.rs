@@ -113,7 +113,9 @@ pub struct WorkspaceArea {
 }
 
 mod archive_read;
+mod branch;
 pub use archive_read::{SidebarArchiveReader, SidebarThreadArchive};
+pub(crate) use branch::read_recorded_fork;
 
 fn unwired() -> WorkbenchError {
     WorkbenchError::new(
@@ -1669,11 +1671,18 @@ impl Service {
                             .map(|p| path_text(&p))
                     })
                     .clone();
+                let origin = branch::fork_origin(t);
                 Some(storage::threads::ThreadUpsert {
                     thread_id: t.id.to_string(),
                     project_id: Some(t.project_id.to_string()),
                     project_root: root,
                     title: Some(t.title.clone()),
+                    parent_thread_id: origin.as_ref().map(|o| o.parent_thread.to_string()),
+                    lineage_kind: origin
+                        .as_ref()
+                        .map(|_| storage::threads::ThreadLineageKind::Fork),
+                    fork_point_run_id: origin.as_ref().map(|o| o.point.source_run_id.to_string()),
+                    fork_point_context_len: origin.as_ref().map(|o| o.point.context_len.get()),
                     archived: Some(state.archived),
                     archived_at_ns: state.archived_at.map(|at| at.saturating_mul(1_000_000_000)),
                     pinned: Some(state.pinned),

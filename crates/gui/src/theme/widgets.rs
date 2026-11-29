@@ -421,8 +421,8 @@ pub fn paint_spinner(ui: &Ui, rect: egui::Rect, color: Option<Color32>) {
 }
 
 /// egui paints a selected button's label and selected text in `selection.stroke`; where
-/// that equals the selection fill (Graphite: accent on accent) the label vanishes, so it
-/// takes the accent's foreground instead.
+/// that equals the selection fill, the label vanishes, so it takes the accent's foreground.
+/// Graphite avoids that case by setting its selection stroke to the accent foreground.
 pub fn selected_text_color(visuals: &egui::Visuals, on_accent: Color32) -> Color32 {
     if visuals.selection.stroke.color == visuals.selection.bg_fill {
         on_accent
@@ -444,7 +444,7 @@ mod tests {
     use crate::theme::tokens::Palette;
 
     // Given: each preset's visuals / When: a selected label's colour is chosen
-    // Then: only Graphite, whose stroke is its fill, switches to the accent's foreground
+    // Then: Graphite provides the accent foreground directly, while other presets keep their stroke.
     #[test]
     fn selected_labels_stay_readable_in_every_preset() {
         let on_accent = Palette::graphite().ACCENT_FG;

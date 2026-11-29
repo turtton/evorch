@@ -36,6 +36,20 @@
     },
     "type": "conversation"
   },
+  "conversation/branch_thread": {
+    "payload": {
+      "payload": {
+        "fork_seed": {
+          "context_len": "2",
+          "source_run_id": "run-1"
+        },
+        "project": "proj-1",
+        "thread": "thr-fork"
+      },
+      "type": "branch_thread"
+    },
+    "type": "conversation"
+  },
   "conversation/compact_chat": {
     "payload": {
       "payload": {

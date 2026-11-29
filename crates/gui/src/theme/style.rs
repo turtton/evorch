@@ -45,7 +45,13 @@ pub fn visuals_for(preset: ThemePreset) -> Visuals {
         ThemePreset::HighContrast => p.WARNING_FG,
         ThemePreset::TokyoNight => p.SELECTED_ROW,
     };
-    visuals.selection.stroke = Stroke::new(1.0, p.ACCENT);
+    visuals.selection.stroke = Stroke::new(
+        1.0,
+        match preset {
+            ThemePreset::Graphite => p.ACCENT_FG,
+            ThemePreset::HighContrast | ThemePreset::TokyoNight => p.ACCENT,
+        },
+    );
     visuals.hyperlink_color = p.ACCENT;
     visuals.error_fg_color = p.ERROR_FG;
     visuals.warn_fg_color = p.WARNING_FG;
@@ -161,6 +167,45 @@ pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphite_selection_text_contrasts_with_its_background() {
+        let p = Palette::graphite();
+        let visuals = visuals_for(ThemePreset::Graphite);
+        let foreground = visuals.selection.stroke.color;
+        let background = visuals.selection.bg_fill;
+
+        assert_eq!(foreground, p.ACCENT_FG);
+        assert!(contrast_ratio(foreground, background) >= 4.5);
+        assert_eq!(
+            visuals_for(ThemePreset::HighContrast)
+                .selection
+                .stroke
+                .color,
+            p.ACCENT
+        );
+    }
+
+    fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
+        fn luminance(color: Color32) -> f32 {
+            fn linearize(channel: u8) -> f32 {
+                let channel = f32::from(channel) / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            }
+
+            0.2126 * linearize(color.r())
+                + 0.7152 * linearize(color.g())
+                + 0.0722 * linearize(color.b())
+        }
+
+        let foreground = luminance(foreground);
+        let background = luminance(background);
+        (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
+    }
 
     #[test]
     fn visuals_for_tokyo_night_sets_all_roles() {

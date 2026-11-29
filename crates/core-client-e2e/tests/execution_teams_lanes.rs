@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use event_bus::{AgentRunPhase, EventKind, EventReceiver, LifecycleEvent};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -280,10 +281,39 @@ async fn cached(shared: &Arc<Mutex<Shared>>, runs: &[runtime::RunId]) {
 
 /// Waits until `run` has finished its turn and waits for input, which is when its context is saved.
 async fn waiting(runtime: &runtime::AgentRuntime, run: runtime::RunId) {
-    while runtime.inspect_agent(run).map(|agent| agent.phase).ok()
-        != Some(event_bus::AgentRunPhase::Waiting)
-    {
-        tokio::task::yield_now().await;
+    // Subscribe before reading the current phase so an in-flight transition cannot be missed.
+    let mut events = runtime.event_bus().subscribe();
+    if let Ok(agent) = runtime.inspect_agent(run) {
+        if agent.phase == AgentRunPhase::Waiting {
+            return;
+        }
+        assert_live_phase(run, agent.phase, AgentRunPhase::Waiting);
+    }
+    phase_changed(&mut events, run, AgentRunPhase::Waiting).await;
+}
+
+fn assert_live_phase(run: runtime::RunId, phase: AgentRunPhase, expected: AgentRunPhase) {
+    assert!(
+        !matches!(
+            phase,
+            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+        ),
+        "{run} reached {phase:?} while waiting for {expected:?}"
+    );
+}
+
+async fn phase_changed(events: &mut EventReceiver, run: runtime::RunId, phase: AgentRunPhase) {
+    let id = run.to_string();
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == id
+        {
+            if to == phase {
+                return;
+            }
+            assert_live_phase(run, to, phase);
+        }
     }
 }
 
@@ -1165,18 +1195,6 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     let mut desktop = world.desktop();
     desktop.select(LEAD);
     desktop.until(|d| d.shows(OBJECTIVE)).await;
-    let phase = |world: &World| {
-        (
-            world
-                .boot
-                .runtime
-                .inspect_agent(lane.root_run_id)
-                .unwrap()
-                .phase,
-            world.boot.runtime.inspect_agent(world.lead).unwrap().phase,
-        )
-    };
-    let phases = phase(&world);
 
     // Another client's reading of what the dialog is about to show.
     let seen = world.web_close_preview("web-preview", &lane.lane_id).await;
@@ -1199,6 +1217,15 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
         .until_close_dialog_read("Close lane (unverified)")
         .await;
     desktop.type_reason("checked by hand").await;
+    // The close is a ledger operation, but its notice asynchronously wakes the lead.
+    // Keep that turn in flight while checking the clients' views of the close.
+    let runtime = &world.boot.runtime;
+    assert_eq!(
+        runtime.inspect_agent(world.lead).unwrap().phase,
+        AgentRunPhase::Waiting
+    );
+    let mut events = runtime.event_bus().subscribe();
+    world.model.1.send_replace(false);
     desktop.click("Close lane").await;
     desktop
         .until(|d| d.shows_part("Lane ended: ") && d.shows("Lane close: closed (unverified)"))
@@ -1214,8 +1241,14 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     assert_eq!(standing.kind, LaneCloseRecordKind::HumanClosed);
     let after = world.web_close_preview("web-after", &lane.lane_id).await;
     assert_eq!(after.current_close, Some(standing.clone()));
-    // Nothing else moved: the lane's run and the lead keep their phases.
-    assert_eq!(phase(&world), phases);
+    // The same lead run takes the notice; the close does not stop or wake the lane.
+    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
+    assert_eq!(
+        runtime.inspect_agent(lane.root_run_id).unwrap().phase,
+        AgentRunPhase::Waiting
+    );
+    world.model.1.send_replace(true);
+    phase_changed(&mut events, world.lead, AgentRunPhase::Waiting).await;
 
     // The same request sent again by another client is answered with the record that
     // stands; no record and no notice is added.

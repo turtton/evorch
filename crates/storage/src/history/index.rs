@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) const FORMAT_VERSION: i64 = 1;
-pub(crate) const REDUCER_VERSION: i64 = 5;
+pub(crate) const REDUCER_VERSION: i64 = 6;
 pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 8 * 1024 * 1024;
 
 fn invalid() -> StorageError {
@@ -352,6 +352,8 @@ struct EncodedMessage<'a> {
     tool: &'a Option<super::ToolRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presentation: &'a Option<super::PresentationRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_len: Option<u64>,
 }
 fn encoded_len(run: &str, message: &super::Message) -> Result<usize, StorageError> {
     let role = message.role.as_str();
@@ -376,6 +378,7 @@ fn encoded_len(run: &str, message: &super::Message) -> Result<usize, StorageErro
             input: None,
             tool: &message.tool,
             presentation: &message.presentation,
+            context_len: message.context_len,
         },
     )
     .map_err(|e| StorageError::Serialization(e.to_string()))?;

@@ -208,6 +208,7 @@ impl Bodies {
             index: Sequence(raw.index),
             role: raw.role,
             content,
+            context_len: raw.context_len.map(MessageCount),
             tool,
             presentation,
         }))
@@ -489,6 +490,7 @@ fn message_role(role: storage::history::Role) -> MessageRole {
         Role::Notice => MessageRole::Notice,
         Role::Error => MessageRole::Error,
         Role::Artifacts => MessageRole::Artifacts,
+        Role::TurnBoundary => MessageRole::TurnBoundary,
     }
 }
 
@@ -502,6 +504,7 @@ fn storage_role(role: MessageRole) -> storage::history::Role {
         MessageRole::Notice => Role::Notice,
         MessageRole::Error => Role::Error,
         MessageRole::Artifacts => Role::Artifacts,
+        MessageRole::TurnBoundary => Role::TurnBoundary,
     }
 }
 
@@ -558,6 +561,8 @@ struct RawMessage {
     tool: Option<storage::history::ToolRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presentation: Option<storage::history::PresentationRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_len: Option<u64>,
 }
 impl RawMessage {
     /// What the row may weigh once it is a view: a presentation expands past the tokens it
@@ -591,6 +596,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
             }),
             tool: value.tool,
             presentation: value.presentation,
+            context_len: value.context_len,
         }
     }
 }
@@ -716,6 +722,7 @@ impl RunFold {
             input: None,
             tool: message.tool,
             presentation: message.presentation,
+            context_len: message.context_len,
         }
     }
     fn observe(
@@ -776,6 +783,7 @@ impl RunFold {
             }),
             tool: None,
             presentation: None,
+            context_len: None,
         };
         self.reducer.next += 1;
         Some(raw)

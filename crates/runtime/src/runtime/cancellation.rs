@@ -451,6 +451,8 @@ pub(crate) enum HookPoint {
     AdmissionReady,
     AdmissionRegistered,
     LaneAdmissionValidated,
+    BeforeLaneActivity,
+    LaneActivityFailed,
     AdmissionFailed,
     RootGoalUpdated,
     RootRestoreValidated,
