@@ -385,30 +385,58 @@ fn esc_hides_the_completions_before_it_stops_the_run() {
     );
 }
 
-// Given: thr-1, whose run waits on the person (so Esc would stop it), with the composer
-//        focused and its model picker open
-// When: Esc is pressed
-// Then: the picker closes and no stop reaches the core
+// Given: thr-1, whose run waits on the person (so Esc would stop it), and a picker whose
+//        model offers effort levels
+// When: Esc is pressed in the model list, and in the effort step
+// Then: the list closes; the effort step goes back to the list and a second Esc closes it;
+//       no stop reaches the core meanwhile, and once the picker is closed Esc stops the run
 #[test]
 fn esc_while_the_model_picker_is_open_never_stops_a_running_turn() {
+    use crate::panes::model_picker::{EFFORT_HEADING, SEARCH_LABEL};
     let mut screen = screen(egui::vec2(1440.0, 900.0));
-    offer_models("fixture/default");
+    offer_models_with_efforts("fixture/default");
     screen.settle();
     screen.type_message("draft");
-    screen.harness.get_by_label("fixture/default").click();
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Select model");
-
-    screen.press(Key::Escape);
-    screen.harness.run_steps(2);
-    assert!(screen.harness.query_by_label("Select model").is_none());
-    let commands = screen.commands();
-    assert!(
-        !commands
+    let stopped = |screen: &mut Screen| {
+        screen
+            .commands()
             .iter()
-            .any(|command| matches!(command, Command::Execution(ExecutionCommand::StopChat(_)))),
-        "{commands:?}"
-    );
+            .any(|command| matches!(command, Command::Execution(ExecutionCommand::StopChat(_))))
+    };
+    let open = |screen: &mut Screen| {
+        screen.harness.get_by_label("fixture/default").click();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(SEARCH_LABEL);
+    };
+    let escape = |screen: &mut Screen| {
+        screen.press(Key::Escape);
+        screen.harness.run_steps(2);
+    };
+
+    // The list closes on Esc.
+    open(&mut screen);
+    escape(&mut screen);
+    assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+    assert!(!stopped(&mut screen));
+
+    // The effort step goes back to the list, and the list then closes.
+    open(&mut screen);
+    screen.harness.get_by_label_contains("m1").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label(EFFORT_HEADING);
+    escape(&mut screen);
+    screen.harness.get_by_label(SEARCH_LABEL);
+    assert!(screen.harness.query_by_label(EFFORT_HEADING).is_none());
+    assert!(!stopped(&mut screen));
+    escape(&mut screen);
+    assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+    assert!(!stopped(&mut screen));
+
+    // With the picker closed, Esc stops the run again.
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(2);
+    escape(&mut screen);
+    assert!(stopped(&mut screen));
 }
 
 // Given: "/" typed in thr-1 and its completions hidden with Esc
@@ -843,6 +871,15 @@ fn offer_models(default: &str) {
                 effort_levels: Default::default(),
             }],
         );
+    });
+}
+
+/// Like [`offer_models`], and `m1` offers the effort levels `low` and `high`.
+fn offer_models_with_efforts(default: &str) {
+    offer_models(default);
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].effort_levels =
+            [("m1".to_owned(), vec!["low".to_owned(), "high".to_owned()])].into();
     });
 }
 
