@@ -31,6 +31,8 @@ mod command;
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};
+#[cfg(target_os = "linux")]
+pub use process_guard::LaunchCleanupUnconfirmed;
 pub use pty::OwnedPtyCommand;
 #[cfg(not(target_os = "linux"))]
 mod pty_unix;
@@ -141,6 +143,61 @@ impl OwnedChild {
             Self::spawn_in(&admission, kind, label.as_deref(), &mut command)
         })
         .await
+    }
+
+    /// Unlike `spawn_blocking`, cancel/deadline can veto Commit and interrupt
+    /// the wait for ExecOk. Await the result to keep ownership through reap.
+    #[cfg(target_os = "linux")]
+    pub async fn spawn_blocking_until(
+        ledger: SpawnLedger,
+        kind: ChildKind,
+        mut command: OwnedCommand,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
+        use std::{net::Shutdown, os::unix::net::UnixStream};
+        let (notify, abort) = UnixStream::pair()?;
+        let check = cancel.clone();
+        let launch = offload(move || {
+            let gate = |commit: &mut dyn FnMut() -> io::Result<()>| {
+                // Use the same watch latch as Stop/SIGTERM, held only across
+                // a nonblocking Commit write. Cancellation cannot precede it
+                // after we sampled the latch but before we authorize the fork.
+                let cancelled = check.borrow();
+                if *cancelled {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let result = commit();
+                drop(cancelled);
+                result
+            };
+            gate(&mut || Ok(()))?;
+            let admit = SpawnLedger::admit_optional(Some(&ledger)).map_err(io::Error::from)?;
+            gate(&mut || Ok(()))?;
+            Self::spawn_in_controlled(
+                &admit,
+                kind,
+                &mut command,
+                process_guard::LaunchControl {
+                    abort: &abort,
+                    commit: &gate,
+                },
+            )
+        });
+        tokio::pin!(launch);
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stop| *stop) => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+            child = &mut launch => return child,
+        }
+        // The blocking worker may already own the guard. Interrupt its poll,
+        // but do not drop its join handle or return before its cleanup receipt.
+        let _ = notify.shutdown(Shutdown::Write);
+        launch.await
     }
 }
 

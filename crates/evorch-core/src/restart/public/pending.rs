@@ -7,15 +7,25 @@ use tokio::{sync::watch, time::Instant};
 
 const POST_RESOLVE_OBSERVATION_BUDGET: Duration = Duration::from_secs(10);
 const POST_RESOLVE_OBSERVATIONS: usize = 5;
-type ResolutionResult = Option<Result<RestartId, AdminOutcome>>;
+#[derive(Clone, Copy, Default)]
+pub(super) struct ResolutionUpdate {
+    id: Option<RestartId>,
+    finished: Option<ResolutionCompletion>,
+}
+
+#[derive(Clone, Copy)]
+enum ResolutionCompletion {
+    Complete(AdminOutcome),
+    AwaitRecovery,
+}
 
 pub(super) struct PendingResolution {
     binding: RestartBinding,
-    result: watch::Receiver<ResolutionResult>,
+    result: watch::Receiver<ResolutionUpdate>,
 }
 impl PendingResolution {
-    pub(super) fn new(binding: RestartBinding) -> (Self, watch::Sender<ResolutionResult>) {
-        let (send, result) = watch::channel(None);
+    pub(super) fn new(binding: RestartBinding) -> (Self, watch::Sender<ResolutionUpdate>) {
+        let (send, result) = watch::channel(ResolutionUpdate::default());
         (Self { binding, result }, send)
     }
     pub(super) fn join(
@@ -25,17 +35,29 @@ impl PendingResolution {
     ) -> AdminContinuation {
         let mut result = self.result.clone();
         Box::pin(async move {
-            let resolved = *result
-                .wait_for(Option::is_some)
+            let update = *result
+                .wait_for(|u| u.id.is_some() || u.finished.is_some())
                 .await
                 .map_err(|_| failed())?;
-            match resolved.expect("waited for result") {
-                Ok(id) => {
-                    audit.bind(&public_id(id)?).await?;
-                    drop(mapping);
+            if let Some(id) = update.id {
+                audit.bind(&public_id(id)?).await?;
+            }
+            // Sealing must not wait for a joiner that is itself waiting on
+            // sealing/capture. Only the durable mapping needs this permit.
+            drop(mapping);
+            let finished = result
+                .wait_for(|u| u.finished.is_some())
+                .await
+                .map_err(|_| failed())?
+                .finished
+                .expect("waited for completion");
+            match finished {
+                ResolutionCompletion::AwaitRecovery => {
                     Ok(AdminExecutionOutcome::AwaitRestartRecovery)
                 }
-                Err(outcome) => Ok(AdminExecutionOutcome::Complete(outcome)),
+                ResolutionCompletion::Complete(outcome) => {
+                    Ok(AdminExecutionOutcome::Complete(outcome))
+                }
             }
         })
     }
@@ -85,11 +107,12 @@ impl PublicRestartCoordinator {
         &self,
         state: &'a PublicState,
         binding: &RestartBinding,
+        active: Option<RestartId>,
     ) -> Result<Option<&'a PendingResolution>, AdminFailure> {
         let Some(pending) = state
             .resolving
             .as_ref()
-            .filter(|p| p.result.has_changed().is_ok())
+            .filter(|p| active.is_some() || p.result.has_changed().is_ok())
         else {
             return Ok(None);
         };
@@ -105,7 +128,7 @@ impl PublicRestartCoordinator {
         &self,
         mut start: ResolutionStart,
         audit: RestartAuditBinding,
-        result: watch::Sender<ResolutionResult>,
+        result: watch::Sender<ResolutionUpdate>,
     ) -> Result<AdminExecutionOutcome, AdminFailure> {
         let decision = self.prepare_resolved(&mut start).await;
         let ResolutionStart { binding, lease, .. } = start;
@@ -117,19 +140,31 @@ impl PublicRestartCoordinator {
                     operation = %binding.operation_id.as_str(), target_id = %binding.target_id.as_str(),
                     reason = failure.reason(), "restart resolver did not reach preparation");
                 let outcome = failure.outcome();
-                result.send_replace(Some(Err(outcome)));
+                result.send_modify(|update| {
+                    update.finished = Some(ResolutionCompletion::Complete(outcome))
+                });
                 drop(result);
                 drop(lease);
                 return Ok(AdminExecutionOutcome::Complete(outcome));
             }
         };
         drop(lease);
-        if let Err(error) = self.bind_audit(id, audit, mapping).await {
-            result.send_replace(Some(Err(AdminOutcome::Unknown)));
-            return Err(error);
-        }
-        result.send_replace(Some(Ok(id)));
-        self.finish_restart(id, target, Some(binding)).await
+        let outcome = match self.bind_audit(id, audit, mapping).await {
+            Ok(()) => {
+                result.send_modify(|update| update.id = Some(id));
+                self.finish_restart(id, target, Some(binding)).await
+            }
+            Err(error) => Err(error),
+        };
+        let finished = match &outcome {
+            Ok(AdminExecutionOutcome::AwaitRestartRecovery) => ResolutionCompletion::AwaitRecovery,
+            Ok(AdminExecutionOutcome::Complete(outcome)) => {
+                ResolutionCompletion::Complete(*outcome)
+            }
+            Err(_) => ResolutionCompletion::Complete(AdminOutcome::Unknown),
+        };
+        result.send_modify(|update| update.finished = Some(finished));
+        outcome
     }
 
     async fn prepare_resolved(

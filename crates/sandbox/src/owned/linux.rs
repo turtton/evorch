@@ -337,6 +337,16 @@ impl OwnedChild {
         owner.register(admission, kind, label);
         Self::from_owner(owner)
     }
+    pub(super) fn spawn_in_controlled(
+        admission: &Admission<'_>,
+        kind: ChildKind,
+        command: &mut OwnedCommand,
+        control: process_guard::LaunchControl<'_>,
+    ) -> io::Result<Self> {
+        let mut owner = Owner::from_guard(command.launch_with(Some(control))?);
+        owner.register(admission, kind, None);
+        Self::from_owner(owner)
+    }
     pub fn id(&self) -> Option<u32> {
         self.owner.group.id()
     }

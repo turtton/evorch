@@ -270,6 +270,41 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
 }
 
 #[tokio::test]
+async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_another_spawn() {
+    let mut f = Fixture::new().await;
+    let mut build = Build::valid(&f);
+    let hold = f.host.restart_producers()[1].try_enter().unwrap();
+    let request = f.request("resolve-owner").await;
+    result(&f, request.clone()).await.unwrap();
+    build.started().await;
+    let mut early_join = request.clone();
+    early_join.binding.operation_id = id("resolve-early");
+    result(&f, early_join.clone()).await.unwrap();
+    build.finish().await;
+    f.event(3, "resolve-owner").await;
+    let mut late_join = request.clone();
+    late_join.binding.operation_id = id("resolve-late");
+    result(&f, late_join.clone()).await.unwrap();
+    f.event(3, "resolve-late").await;
+    let path = f.root().join("target.sh");
+    std::fs::remove_file(&path).unwrap();
+    drop(hold);
+    for request in [request, early_join, late_join] {
+        f.service
+            .wait_operation_inactive(request.binding.operation_id.as_str())
+            .await;
+        assert_eq!(
+            result(&f, request).await.unwrap().into_receipt().outcome,
+            AdminOutcome::Failed,
+        );
+    }
+    assert_eq!(build.count(), 1);
+    assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
     if std::env::var_os("EVORCH_MASKED_TEST_CHILD").is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
@@ -322,13 +357,13 @@ async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
     );
     result.unwrap();
     assert!(f.core.snapshot().resolving_target.is_none());
-    for death in deaths {
-        assert!(death.readable().await.unwrap().ready().is_readable());
-    }
     let after = ledger.child_stats();
     assert_eq!(after.registered - before.registered, 1);
     assert_eq!(after.reaped - before.reaped, 1);
     assert_eq!(after.unconfirmed, before.unconfirmed);
+    for death in deaths {
+        assert!(death.readable().await.unwrap().ready().is_readable());
+    }
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
     f.shutdown().await;
 }

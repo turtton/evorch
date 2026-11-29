@@ -251,7 +251,8 @@ impl PublicRestartCoordinator {
         self.check_request(binding)?;
         let join = {
             let state = self.state.lock().unwrap();
-            self.canonical(&state, binding)?.is_some() || self.resolving(&state, binding)?.is_some()
+            let active = self.canonical(&state, binding)?;
+            self.resolving(&state, binding, active)?.is_some() || active.is_some()
         };
         if join {
             return Ok(AdminInspection::Restart(binding.clone()));
@@ -290,19 +291,20 @@ impl PublicRestartCoordinator {
     ) -> Result<AdminAccepted, AdminFailure> {
         self.check_request(&binding)?;
         let mut state = self.state.lock().unwrap();
-        if let Some(id) = self.canonical(&state, &binding)? {
+        let active = self.canonical(&state, &binding)?;
+        if let Some(pending) = self.resolving(&state, &binding, active)? {
+            // Keep a joining audit mapping visible to the host drain. Joining
+            // never owns the effect or completes before the canonical outcome.
+            let mapping = self.mapping_admission()?;
+            let audit = admission.restart_audit();
+            return Ok(admission.register(pending.join(audit, mapping)));
+        }
+        if let Some(id) = active {
             let audit = admission.restart_audit();
             return Ok(admission.register(Box::pin(async move {
                 audit.bind(&public_id(id)?).await?;
                 Ok(AdminExecutionOutcome::AwaitRestartRecovery)
             })));
-        }
-        if let Some(pending) = self.resolving(&state, &binding)? {
-            // Keep a joining audit mapping visible to the host drain, just
-            // as for the resolver's owner. Joining never owns the effect.
-            let mapping = self.mapping_admission()?;
-            let audit = admission.restart_audit();
-            return Ok(admission.register(pending.join(audit, mapping)));
         }
         let position = state
             .prepared
@@ -368,6 +370,7 @@ impl PublicRestartCoordinator {
             }
             other => other?,
         };
+        state.resolving = None;
         Self::set_active(&mut state, binding, id);
         let owner = self.clone();
         Ok(admission.register(Box::pin(async move {
@@ -382,7 +385,6 @@ impl PublicRestartCoordinator {
     }
     fn set_active(state: &mut PublicState, binding: RestartBinding, id: RestartId) {
         state.active = Some(Active { binding, id });
-        state.resolving = None;
         state.cancelled = None;
     }
     fn admit_proof(

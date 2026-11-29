@@ -121,7 +121,7 @@ impl PublicRestartCoordinator {
         let mut prepared = {
             let mut state = self.state.lock().unwrap();
             if self.canonical(&state, binding)?.is_some()
-                || self.resolving(&state, binding)?.is_some()
+                || self.resolving(&state, binding, None)?.is_some()
             {
                 return Ok(());
             }

@@ -2,7 +2,7 @@
 use sandbox::{
     SpawnLedger,
     ledger::ChildKind,
-    owned::{OwnedChild, OwnedCommand},
+    owned::{LaunchCleanupUnconfirmed, OwnedChild, OwnedCommand},
 };
 use std::{
     path::{Path, PathBuf},
@@ -79,16 +79,28 @@ pub(super) async fn resolve(
         return Err(ResolveError::Cancelled);
     }
     let deadline = Instant::now() + budget;
-    // Await the guard handshake even on cancellation. Dropping spawn_blocking
-    // would let launch/reap outlive the coordinator's reservation and shutdown.
-    let child = OwnedChild::spawn_blocking(
-        Some(ledger),
+    let child = OwnedChild::spawn_blocking_until(
+        ledger,
         ChildKind::RestartResolver,
-        None,
         command(argv),
+        cancel.clone(),
+        deadline,
     )
     .await
-    .map_err(|_| ResolveError::Spawn)?;
+    .map_err(|error| {
+        if error
+            .get_ref()
+            .is_some_and(|source| source.is::<LaunchCleanupUnconfirmed>())
+        {
+            ResolveError::Reap
+        } else if *cancel.borrow() {
+            ResolveError::Cancelled
+        } else if Instant::now() >= deadline {
+            ResolveError::TimedOut
+        } else {
+            ResolveError::Spawn
+        }
+    })?;
     collect(child, deadline, cancel).await
 }
 
@@ -156,6 +168,63 @@ mod tests {
 
     fn args(shell: &str) -> Vec<String> {
         ["/bin/sh", "-c", shell].map(str::to_owned).to_vec()
+    }
+
+    #[test]
+    fn queued_resolver_does_not_launch_after_stop_or_virtual_deadline() {
+        use std::{future::Future, task::Poll};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for stop in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let marker = directory.path().join("launched");
+                let argv = [
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf started > \"$1\"".to_owned(),
+                    "resolver".to_owned(),
+                    marker.to_str().unwrap().to_owned(),
+                ];
+                let (ready, wait_ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let occupied = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                wait_ready.await.unwrap();
+                let ledger = SpawnLedger::new();
+                let (cancel, rx) = watch::channel(false);
+                let resolver = resolve(&argv, Duration::from_secs(1), ledger.clone(), rx);
+                tokio::pin!(resolver);
+                std::future::poll_fn(|cx| {
+                    assert!(resolver.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if stop {
+                    cancel.send(true).unwrap();
+                } else {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                }
+                release.send(()).unwrap();
+                occupied.await.unwrap();
+                assert_eq!(
+                    resolver.await,
+                    Err(if stop {
+                        ResolveError::Cancelled
+                    } else {
+                        ResolveError::TimedOut
+                    })
+                );
+                assert!(!marker.exists());
+                assert_eq!(ledger.child_stats().registered, 0);
+            }
+        });
     }
 
     #[test]

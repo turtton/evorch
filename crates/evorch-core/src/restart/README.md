@@ -357,8 +357,10 @@ work already delegated to a Nix daemon). The existing public Cancel is only
 available after preparation starts; PR5 will consider a public representation
 of the resolving stage.
 
-The resolver budget is `1..=3600` seconds and does not run the safe-point
-clock. `argv` has at most 64 elements and 16 KiB of UTF-8 text in total.
+The resolver budget is `1..=3600` seconds, including guard startup, and does
+not run the safe-point clock. Cancel or expiry before guard Commit prevents
+the target from starting; after Commit it interrupts the guard and waits for
+reap. `argv` has at most 64 elements and 16 KiB of UTF-8 text in total.
 Exit 0 and a single absolute UTF-8 directory on stdout (at most 4096
 bytes plus an optional final LF) are required. Stderr over 256 KiB fails the
 resolver; none of its bytes are retained. The appended relative suffix must
