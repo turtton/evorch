@@ -7,15 +7,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use config::mcp::expand::{is_valid_env_name, parse_template, render_template};
-use config::mcp::validate::{
-    validate_header_name, validate_keychain_name, validate_server, validate_server_id, validate_url,
+use workbench_protocol::namespaces::mcp::{
+    MAX_TIMEOUT_MS, McpServerDefinition, McpServerView, McpTemplate, McpTemplatePart, McpTransport,
+    McpValueSource,
 };
-use config::mcp::{
-    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_STARTUP_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_ROLE_KEYS,
-    MIN_TIMEOUT_MS, McpConfigError, McpServerDefinition, McpServerEntry, McpTransportDefinition,
-    Template, TemplatePart, ValueSource,
+
+use super::syntax::{
+    SyntaxError, is_valid_env_name, parse_template, render_template, validate_header_name,
+    validate_keychain_name, validate_server_id, validate_url, with_placeholder,
 };
+
+const MIN_TIMEOUT_MS: u64 = 1;
+const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+/// The roles a server can be published to, in the order the form lists them.
+pub const MCP_ROLE_KEYS: &[&str] = &[
+    "orchestrator",
+    "explorer",
+    "worker",
+    "reviewer",
+    "web_researcher",
+    "planner",
+    "advisor",
+    "multimodal_looker",
+    "evaluator",
+];
 
 /// Roles a new server is published to.
 pub const DEFAULT_ROLES: &[&str] = &["worker"];
@@ -65,10 +82,10 @@ impl DraftValue {
         }
     }
 
-    fn from_source(source: &ValueSource) -> Self {
+    fn from_source(source: &McpValueSource) -> Self {
         match source {
-            ValueSource::Template { template } => Self::text(render(template)),
-            ValueSource::Keychain { name } => Self::keychain(name.clone()),
+            McpValueSource::Template { template } => Self::text(render(template)),
+            McpValueSource::Keychain { name } => Self::keychain(name.clone()),
         }
     }
 }
@@ -309,14 +326,14 @@ impl McpServerDraft {
         }
     }
 
-    /// Edits `entry`; an entry without a usable definition (invalid or a
-    /// tombstone) starts from an empty server with the same ID.
-    pub fn from_entry(id: &str, entry: &McpServerEntry) -> Self {
+    /// Edits the server `view` shows; a server without a usable definition
+    /// (invalid or a tombstone) starts from an empty server with the same ID.
+    pub fn from_view(view: &McpServerView) -> Self {
         let mut draft = Self::new_server();
-        draft.existing_id = Some(id.to_owned());
-        id.clone_into(&mut draft.id);
-        draft.imported = entry.imported_exists;
-        let Some(definition) = &entry.definition else {
+        draft.existing_id = Some(view.server_id.clone());
+        draft.id.clone_from(&view.server_id);
+        draft.imported = view.imported_exists;
+        let Some(definition) = &view.definition else {
             return draft;
         };
         draft.enabled = definition.enabled;
@@ -324,7 +341,7 @@ impl McpServerDraft {
         draft.startup_timeout_ms = definition.startup_timeout_ms.to_string();
         draft.request_timeout_ms = definition.request_timeout_ms.to_string();
         match &definition.transport {
-            McpTransportDefinition::Stdio {
+            McpTransport::Stdio {
                 command,
                 args,
                 cwd,
@@ -336,7 +353,7 @@ impl McpServerDraft {
                 draft.cwd = cwd.as_ref().map(render).unwrap_or_default();
                 draft.env = pairs(env);
             }
-            McpTransportDefinition::Http {
+            McpTransport::Http {
                 url,
                 headers,
                 token,
@@ -408,18 +425,20 @@ impl McpServerDraft {
             startup_timeout_ms: startup,
             request_timeout_ms: request,
         };
-        // The shared validator is the authority; field checks only localize errors.
-        if let Err(code) = validate_server(&id, &definition) {
-            check
-                .errors
-                .insert(DraftField::Server, config_error_text(code));
+        // Field checks only localize errors; the host validates the whole
+        // definition again when it saves, and that is the authority.
+        if let Err(error) = definition.validate() {
+            check.errors.insert(
+                DraftField::Server,
+                format!("This server definition is invalid: {error}."),
+            );
             return check;
         }
         check.definition = Some((id, definition));
         check
     }
 
-    fn check_stdio(&self, check: &mut DraftCheck) -> Option<McpTransportDefinition> {
+    fn check_stdio(&self, check: &mut DraftCheck) -> Option<McpTransport> {
         let command = if self.command.trim().is_empty() {
             check
                 .errors
@@ -428,7 +447,7 @@ impl McpServerDraft {
         } else {
             template(check, DraftField::Command, &self.command)
         };
-        let args: Vec<Option<Template>> = self
+        let args: Vec<Option<McpTemplate>> = self
             .args
             .iter()
             .enumerate()
@@ -440,7 +459,7 @@ impl McpServerDraft {
             template(check, DraftField::Cwd, &self.cwd).map(Some)
         };
         let env = check_pairs(check, &self.env, PairKind::Env, false);
-        Some(McpTransportDefinition::Stdio {
+        Some(McpTransport::Stdio {
             command: command?,
             args: args.into_iter().collect::<Option<_>>()?,
             cwd: cwd?,
@@ -448,7 +467,7 @@ impl McpServerDraft {
         })
     }
 
-    fn check_http(&self, check: &mut DraftCheck) -> Option<McpTransportDefinition> {
+    fn check_http(&self, check: &mut DraftCheck) -> Option<McpTransport> {
         let url = if self.url.trim().is_empty() {
             check
                 .errors
@@ -461,7 +480,7 @@ impl McpServerDraft {
             None => Some(None),
             Some(value) => {
                 let source = value_source(check, DraftField::Token, value, true);
-                if let Some(ValueSource::Template { template }) = &source
+                if let Some(McpValueSource::Template { template }) = &source
                     && has_literal(template)
                 {
                     check
@@ -472,7 +491,7 @@ impl McpServerDraft {
             }
         };
         let headers = check_pairs(check, &self.headers, PairKind::Header, self.token.is_some());
-        Some(McpTransportDefinition::Http {
+        Some(McpTransport::Http {
             url: url?,
             headers: headers?,
             token: token?,
@@ -480,20 +499,13 @@ impl McpServerDraft {
     }
 }
 
-fn check_url(check: &mut DraftCheck, text: &str) -> Option<Template> {
+fn check_url(check: &mut DraftCheck, text: &str) -> Option<McpTemplate> {
     let parsed = template(check, DraftField::Url, text)?;
     // A leading reference may supply the scheme; it is re-checked after expansion.
-    if matches!(parsed.0.first(), Some(TemplatePart::Env { .. })) {
+    if matches!(parsed.0.first(), Some(McpTemplatePart::Env { .. })) {
         return Some(parsed);
     }
-    let sample: String = parsed
-        .0
-        .iter()
-        .map(|part| match part {
-            TemplatePart::Literal { value } => value.as_str(),
-            TemplatePart::Env { .. } => "1",
-        })
-        .collect();
+    let sample = with_placeholder(&parsed, "1");
     if validate_url(&sample).is_err() {
         check.errors.insert(
             DraftField::Url,
@@ -557,7 +569,7 @@ fn check_pairs(
     pairs: &[DraftPair],
     kind: PairKind,
     has_token: bool,
-) -> Option<BTreeMap<String, ValueSource>> {
+) -> Option<BTreeMap<String, McpValueSource>> {
     let mut out = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut valid = true;
@@ -578,7 +590,7 @@ fn check_pairs(
         let header = kind == PairKind::Header;
         match value_source(check, kind.value_field(index), &pair.value, header) {
             Some(source) => {
-                if let ValueSource::Template { template } = &source
+                if let McpValueSource::Template { template } = &source
                     && has_literal(template)
                     && looks_secret(name)
                 {
@@ -594,15 +606,15 @@ fn check_pairs(
     valid.then_some(out)
 }
 
-fn render(template: &Template) -> String {
+fn render(template: &McpTemplate) -> String {
     // Loaded definitions always have a source spelling; fall back to the plain parts.
     render_template(template).unwrap_or_else(|_| {
         template
             .0
             .iter()
             .map(|part| match part {
-                TemplatePart::Literal { value } => value.clone(),
-                TemplatePart::Env { name, default } => match default {
+                McpTemplatePart::Literal { value } => value.clone(),
+                McpTemplatePart::Env { name, default } => match default {
                     Some(default) => format!("${{{name}:-{default}}}"),
                     None => format!("${{{name}}}"),
                 },
@@ -611,7 +623,7 @@ fn render(template: &Template) -> String {
     })
 }
 
-fn pairs(map: &BTreeMap<String, ValueSource>) -> Vec<DraftPair> {
+fn pairs(map: &BTreeMap<String, McpValueSource>) -> Vec<DraftPair> {
     map.iter()
         .map(|(name, source)| DraftPair {
             name: name.clone(),
@@ -620,7 +632,7 @@ fn pairs(map: &BTreeMap<String, ValueSource>) -> Vec<DraftPair> {
         .collect()
 }
 
-fn template(check: &mut DraftCheck, field: DraftField, text: &str) -> Option<Template> {
+fn template(check: &mut DraftCheck, field: DraftField, text: &str) -> Option<McpTemplate> {
     if text.contains('\0') {
         check
             .errors
@@ -629,8 +641,8 @@ fn template(check: &mut DraftCheck, field: DraftField, text: &str) -> Option<Tem
     }
     match parse_template(text) {
         Ok(template) => Some(template),
-        Err(code) => {
-            check.errors.insert(field, config_error_text(code));
+        Err(error) => {
+            check.errors.insert(field, syntax_error_text(error));
             None
         }
     }
@@ -641,7 +653,7 @@ fn value_source(
     field: DraftField,
     value: &DraftValue,
     header: bool,
-) -> Option<ValueSource> {
+) -> Option<McpValueSource> {
     match value.kind {
         DraftValueKind::Keychain => {
             let name = value.text.trim();
@@ -652,7 +664,7 @@ fn value_source(
                 );
                 return None;
             }
-            Some(ValueSource::Keychain {
+            Some(McpValueSource::Keychain {
                 name: name.to_owned(),
             })
         }
@@ -663,7 +675,8 @@ fn value_source(
                     .insert(field, "Header values cannot contain line breaks.".into());
                 return None;
             }
-            template(check, field, &value.text).map(|template| ValueSource::Template { template })
+            template(check, field, &value.text)
+                .map(|template| McpValueSource::Template { template })
         }
     }
 }
@@ -681,11 +694,11 @@ fn timeout(check: &mut DraftCheck, field: DraftField, text: &str) -> Option<u64>
     }
 }
 
-fn has_literal(template: &Template) -> bool {
+fn has_literal(template: &McpTemplate) -> bool {
     template
         .0
         .iter()
-        .any(|part| matches!(part, TemplatePart::Literal { value } if !value.trim().is_empty()))
+        .any(|part| matches!(part, McpTemplatePart::Literal { value } if !value.trim().is_empty()))
 }
 
 /// Names that usually carry credentials. Drives the plain-text warning and
@@ -707,18 +720,12 @@ pub(super) fn looks_secret(name: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// User-facing text for a classified configuration error.
-pub fn config_error_text(code: McpConfigError) -> String {
-    match code {
-        McpConfigError::Unavailable => "MCP configuration is unavailable.",
-        McpConfigError::Io => "The MCP configuration file could not be read or written.",
-        McpConfigError::Syntax => "The MCP configuration file has a syntax error.",
-        McpConfigError::Invalid => "This server definition is invalid.",
-        McpConfigError::InvalidTemplate => "Invalid ${VAR} reference. Write $${ for a literal ${.",
-        McpConfigError::MissingEnvironment => "A referenced environment variable is not set.",
-        McpConfigError::LimitExceeded => "A size or count limit is exceeded.",
-        McpConfigError::Conflict => "The configuration changed on disk.",
-        McpConfigError::Symlink => "The configuration file is a symlink, which is refused.",
+/// User-facing text for a template that could not be parsed.
+fn syntax_error_text(error: SyntaxError) -> String {
+    match error {
+        SyntaxError::Template => "Invalid ${VAR} reference. Write $${ for a literal ${.",
+        SyntaxError::TooLong => "A size or count limit is exceeded.",
+        SyntaxError::Invalid => "This value is invalid.",
     }
     .to_owned()
 }
