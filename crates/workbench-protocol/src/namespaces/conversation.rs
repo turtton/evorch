@@ -7,9 +7,10 @@
 use crate::{
     commands::{AttachmentRef, ContinueChat, SendChat, SubmitGoal, ThreadTarget, WithdrawFollowUp},
     handshake::{Capability, WireLimits},
-    ids::{AttachmentId, ProjectId, ThreadId},
+    ids::{AttachmentId, ProjectId, RunId, ThreadId},
+    limits::MAX_INLINE_MESSAGE_BYTES,
     queries::{ReadCommittedHistory, ThreadQuery},
-    validation::{ValidationError, check_line, check_text},
+    validation::{ValidationError, check_bytes, check_line, check_text},
     views::{CommittedMessage, InputReceipt, Page},
 };
 use serde::{Deserialize, Serialize};
@@ -45,7 +46,11 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "read_committed_history",
 ];
 /// Wire names of the namespace's events.
-pub const EVENT_TYPES: &[&str] = &["input_receipt_changed", "message_committed"];
+pub const EVENT_TYPES: &[&str] = &[
+    "input_receipt_changed",
+    "message_committed",
+    "composing_changed",
+];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
 
@@ -264,8 +269,21 @@ impl ConversationReply {
     deny_unknown_fields
 )]
 pub enum ConversationEvent {
-    InputReceiptChanged { receipt: InputReceipt },
-    MessageCommitted { message: CommittedMessage },
+    InputReceiptChanged {
+        receipt: InputReceipt,
+    },
+    MessageCommitted {
+        message: CommittedMessage,
+    },
+    /// Replace the run's entire displayed preview (the tail for long text).
+    /// `None` clears it; `Some("")` is an empty replacement, not a clear.
+    /// An assistant `MessageCommitted` for the same run also clears it,
+    /// without a separate `None` event from the host.
+    ComposingChanged {
+        thread: ThreadId,
+        run: RunId,
+        text: Option<String>,
+    },
 }
 
 impl ConversationEvent {
@@ -273,6 +291,10 @@ impl ConversationEvent {
         match self {
             Self::InputReceiptChanged { receipt } => receipt.validate(),
             Self::MessageCommitted { message } => message.validate(),
+            Self::ComposingChanged { text, .. } => match text {
+                Some(text) => check_bytes("text", text, MAX_INLINE_MESSAGE_BYTES, true),
+                None => Ok(()),
+            },
         }
     }
 }

@@ -38,7 +38,7 @@ use workbench_protocol::commands::{
 };
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::handshake::BuildInfo;
-use workbench_protocol::ids::{ClientId, OperationId, ProjectId, SubmissionId, ThreadId};
+use workbench_protocol::ids::{ClientId, OperationId, ProjectId, RunId, SubmissionId, ThreadId};
 use workbench_protocol::namespaces::execution::{AskBtw, GetBtw};
 use workbench_protocol::namespaces::{
     ConversationCommand, ExecutionCommand, ExecutionEvent, ExecutionQuery, ExecutionReply,
@@ -46,6 +46,7 @@ use workbench_protocol::namespaces::{
 };
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::views::{MessageContent, MessageRole};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -101,6 +102,7 @@ async fn connected(shared: &Arc<Mutex<Shared>>) {
 /// A core over a real runtime and the offline mock, listening on a Unix socket.
 struct Core {
     mock: StreamingMockOpenAi,
+    bus: Arc<EventBus>,
     turns: event_bus::EventReceiver,
     identity: core_instance::ConfigIdentity,
     instance: Instance,
@@ -231,6 +233,7 @@ impl Core {
 
         Self {
             mock,
+            bus,
             turns,
             identity,
             instance,
@@ -259,9 +262,11 @@ impl Core {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
+    const PREVIEW: &str = "preview_only_marker_384";
+    let (gate, arrived) = mock_openai::ResponseGate::new();
     let mut core = Core::start(
         vec![
-            ScriptedResponse::text_stream("first", "mock-model", ["hello"]),
+            ScriptedResponse::text_stream("first", "mock-model", ["hello"]).with_gate(gate.clone()),
             ScriptedResponse::text_stream("second", "mock-model", ["continued"]),
             ScriptedResponse::text_stream("third", "mock-model", ["again"]),
             ScriptedResponse::text_stream("fourth", "mock-model", ["from a new window"]),
@@ -269,6 +274,8 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         &[],
     )
     .await;
+    let release = ReleaseOnDrop(gate);
+    let mut events = core.bus.subscribe();
     let launcher = core.new_launcher();
     let (actions, rx) = tokio::sync::mpsc::channel(64);
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -291,7 +298,50 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         })
         .await
         .unwrap();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    let run = loop {
+        if let EventKind::Lifecycle(event_bus::LifecycleEvent::RunProgress {
+            run_id,
+            activity: event_bus::RunActivity::Model,
+            ..
+        }) = events.recv().await.unwrap().kind
+        {
+            break RunId::new(run_id).unwrap();
+        }
+    };
+    let thread = ThreadId::new("thread").unwrap();
+    core.bus.emit(event_bus::Event::new(
+        event_bus::MessageEvent::MessageDelta {
+            run_id: Some(run.to_string()),
+            delta: PREVIEW.into(),
+        },
+    ));
+    await_state(&shared, |s| {
+        s.cache.composing_text(&thread, &run) == Some(PREVIEW)
+    })
+    .await;
+    assert_eq!(
+        core.mock
+            .recorded_requests()
+            .iter()
+            .filter(|r| r.path.contains("completions"))
+            .count(),
+        1,
+        "the draft is visible while the first and only request is still gated"
+    );
+    release.0.release();
     turn_completed(&mut core.turns).await;
+    await_state(&shared, |s| {
+        s.cache.composing_text(&thread, &run).is_none()
+            && s.cache.history.get(thread.as_str()).is_some_and(|rows| {
+                rows.iter().any(|message| {
+                    message.run == run && message.role == MessageRole::Assistant
+                        && matches!(&message.content, MessageContent::Inline { text } if text == "hello")
+                })
+            })
+    }).await;
     actions
         .send(Action::Command {
             command: Command::Conversation(ConversationCommand::SendChat(chat(
@@ -353,6 +403,35 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         .unwrap();
     turn_completed(&mut core.turns).await;
 
+    let client = protocol_client(&core, "verify-composing-history").await;
+    let QueryReply::Conversation(
+        workbench_protocol::namespaces::ConversationReply::CommittedHistory(history),
+    ) = client
+        .query(Query::Conversation(
+            workbench_protocol::namespaces::ConversationQuery::ReadCommittedHistory(
+                workbench_protocol::queries::ReadCommittedHistory {
+                    thread,
+                    run: Some(run),
+                    page: Default::default(),
+                    direction: Default::default(),
+                },
+            ),
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected committed history");
+    };
+    assert!(!serde_json::to_string(&history).unwrap().contains(PREVIEW));
+    assert_eq!(
+        history
+            .items
+            .iter()
+            .filter(|m| matches!(&m.content, MessageContent::Inline { text } if text == "hello"))
+            .count(),
+        1
+    );
+
     let requests: Vec<_> = core
         .mock
         .recorded_requests()
@@ -360,6 +439,12 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         .filter(|r| r.path.contains("completions"))
         .collect();
     assert_eq!(requests.len(), 4, "one provider request per turn");
+    assert!(
+        requests
+            .iter()
+            .skip(1)
+            .all(|r| !r.body.to_string().contains(PREVIEW))
+    );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
         // Each request is longer than the one before: the check above is about a prefix,
@@ -991,20 +1076,22 @@ async fn window(
 
 /// Waits for the client's state to satisfy `ready`; the wait is for its change notices.
 async fn until(shared: &Arc<Mutex<Shared>>, what: &str, ready: impl Fn(&Shared) -> bool) {
+    tokio::time::timeout(WAIT, await_state(shared, ready))
+        .await
+        .unwrap_or_else(|_| panic!("the client's state never showed {what}"));
+}
+
+async fn await_state(shared: &Arc<Mutex<Shared>>, ready: impl Fn(&Shared) -> bool) {
     let changed = shared.lock().unwrap().changed.clone();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let notification = changed.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
-            if ready(&shared.lock().unwrap()) {
-                return;
-            }
-            notification.await;
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if ready(&shared.lock().unwrap()) {
+            return;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the client's state never showed {what}"));
+        notification.await;
+    }
 }
 
 fn receipt_in(

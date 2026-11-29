@@ -24,6 +24,17 @@
     },
     "type": "approvals"
   },
+  "conversation/composing_changed": {
+    "payload": {
+      "payload": {
+        "run": "run-1",
+        "text": "Working on it…",
+        "thread": "thr-1"
+      },
+      "type": "composing_changed"
+    },
+    "type": "conversation"
+  },
   "conversation/input_receipt_changed": {
     "payload": {
       "payload": {

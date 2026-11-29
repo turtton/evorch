@@ -76,6 +76,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         id: "settings-models",
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
+    ScenarioSpec {
+        id: "conversation-composing",
+        required: &["Composing…", COMPOSING_TEXT],
+    },
 ];
 
 pub fn size() -> (u32, u32) {
@@ -779,6 +783,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "tool-calls" {
         built.show_tool_calls();
     }
+    if id == "conversation-composing" {
+        set_composing_fixture(&mut built.shared.lock().unwrap());
+    }
     built.settle()?;
     if id == "settings-models" {
         built.open_model_settings()?;
@@ -788,4 +795,14 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.harness.run_steps(2);
     built.check_ready(spec, forbidden)?;
     Ok(built)
+}
+
+const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
+
+fn set_composing_fixture(shared: &mut Shared) {
+    shared.cache.replace_composing(
+        ThreadId::new("thr-1").expect("a fixture id"),
+        RunId::new("run-1").expect("a fixture id"),
+        Some(COMPOSING_TEXT.into()),
+    );
 }
