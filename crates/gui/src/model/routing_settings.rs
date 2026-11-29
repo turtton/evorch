@@ -631,4 +631,17 @@ mod tests {
         assert!(model.route_name_edits.is_empty());
         assert!(!model.route_is_dirty("worker"));
     }
+
+    // Given: a model with no edits / When: a route is "renamed" to its own name / Then: nothing is
+    // a draft and no route is dirty (an identity rename is not a rename; #888)
+    #[test]
+    fn an_identity_rename_and_no_edits_leave_no_route_dirty() {
+        let mut model = RoutingSettingsModel::seed_from_view(&two_routes());
+        assert!(model.route_name_edits.is_empty());
+        assert!(model.dirty_routes().is_empty());
+        model.set_route_name("worker", "worker").expect("identity");
+        assert!(model.route_name_edits.is_empty());
+        assert!(!model.route_is_dirty("worker"));
+        assert!(model.dirty_routes().is_empty());
+    }
 }

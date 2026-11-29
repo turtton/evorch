@@ -1001,3 +1001,71 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
     );
     assert!(templates[0].base_url.is_empty() && templates[0].models.is_empty());
 }
+
+const WITH_IMAGE_MODEL: &str = r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "http://localhost:1/v1"
+api_key_env = "KEY"
+models = ["m", { id = "img", enabled = true, kind = "image_generation" }]
+default_model = "m"
+
+[routing.routes]
+chat = [{ profile = "local", model = "m" }]
+art = [{ profile = "local", model = "img" }]
+
+[agents.explorer]
+models = [{ route = "chat" }]
+"#;
+
+// Given: a provider with a chat model and an image-generation model
+// When: a route mixing the two kinds, a chat role on the image route, and the image generator on a
+// chat route are saved through the typed commands
+// Then: each is refused with the file and revision unchanged, while the image generator accepts none of those on this provider
+// (the checks the forms did in the screen now belong to the core, #888 routing/role settings)
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_routes_and_chains_of_the_wrong_kind_are_refused_by_the_core() {
+    let mut f = Fixture::new(WITH_IMAGE_MODEL);
+    let before = f.state();
+    let (state, message) = f
+        .save_route(
+            "mixed",
+            "default",
+            None,
+            "both",
+            vec![
+                candidate("local", Some("m")),
+                candidate("local", Some("img")),
+            ],
+        )
+        .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{message}");
+    assert_eq!(f.state(), before);
+    let (state, message) = f
+        .save_role("image-on-chat-role", "explorer", chain(&["art"]), vec![])
+        .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{message}");
+    assert_eq!(f.state(), before);
+    let (state, message) = f
+        .save_role(
+            "chat-on-image-role",
+            "roles.image_generator",
+            chain(&["chat"]),
+            vec![],
+        )
+        .await;
+    assert!(matches!(state, OperationState::Failed { .. }), "{message}");
+    assert_eq!(f.state(), before);
+    let (state, message) = f
+        .save_role(
+            "image-on-image-role",
+            "roles.image_generator",
+            chain(&["art"]),
+            vec![],
+        )
+        .await;
+    // An openai-compatible profile cannot generate images, whatever the model's kind says.
+    assert!(matches!(state, OperationState::Failed { .. }), "{message}");
+    assert!(message.contains("cannot generate images"), "{message}");
+    assert_eq!(f.state(), before);
+}
