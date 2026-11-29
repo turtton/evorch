@@ -966,7 +966,10 @@ fn auto_fix_toggle(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice
 }
 
 fn summary_row(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    // One row tall. `with_layout` alone fills all the height left, which a panel keeps from
+    // the last frame, so a bar that was expanded would stay as tall after collapsing.
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = SP_2;
         refresh_and_unlink(ui, view, asked, ControlOrder::RightToLeft);
         send_and_reset(ui, view, asked, ControlOrder::RightToLeft);
