@@ -35,7 +35,8 @@ provider-input cache boundary.
 Restart format 4 separates `PlannedExec` (reserved target and successor,
 inherited lifetime lock and single-use ticket) from `CleanStop` (no target,
 ticket or reserved successor). Snapshot format 5 binds typed shutdown
-evidence to the completed tool wave; it does not persist approval tokens or
+evidence to the completed tool wave and a separately recorded dispatch/join
+observation; it does not persist approval tokens or
 approval authority. Planned handoff probes require both exact format versions
 before capture. Old records can be diagnosed and quarantined by their
 relational headers without interpreting an old execution recipe.
@@ -49,7 +50,10 @@ The storage writer can persist and consume a clean seal in fixtures. A capture
 commit is not a seal: the same writer must acknowledge its Barrier before
 committing the seal, and consuming it is a separate CAS against a unique
 candidate and the boot identity. Partial captures and planned Armed rows
-cannot use this path. **No signal, shutdown or startup path emits or consumes
+cannot use this path. A corrupt seal cannot count as an ambiguous candidate.
+The capture digest binds the exact ordered predecessor tools evidence; a seal
+requires this evidence for members that have provider input.
+**No signal, shutdown or startup path emits or consumes
 a clean seal in this change.** Cold startup still quarantines captured
 work, including a complete clean seal, and does not invoke the provider.
 

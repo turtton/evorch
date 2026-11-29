@@ -1,6 +1,6 @@
 use super::*;
 use crate::recovery::restart::clean_stop::{
-    ColdBoot, ColdBootIdentity, ExcludedMember, Inventory, SealCommit,
+    ColdBoot, ColdBootIdentity, ExcludedMember, Inventory, SealCommit, verify_seal,
 };
 use std::time::{Duration, Instant};
 
@@ -203,36 +203,103 @@ fn clean_seal_ack_loss_and_once_only_epoch_consumption() {
 }
 
 #[test]
-fn clean_seal_deadline_is_checked_at_dequeue_and_after_sql_before_commit() {
+fn clean_seal_writer_arbitrates_deadline_abandon_and_lost_ack() {
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     };
-    let db = Database::open_in_memory().unwrap();
-    let tx = committed(&db, "deadline", 1);
-    let clock = Instant::now();
-    let deadline = clock + Duration::from_secs(75);
-    for (expire_at, checks) in [(0, 1), (1, 2)] {
-        let seen = Arc::new(AtomicUsize::new(0));
+    for outcome in ["queued", "precommit", "post_cas", "abandoned", "lost_ack"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig {
+            db_path: dir.path().join("test.db"),
+            ..Default::default()
+        };
+        let db = Database::open(&config).unwrap();
+        let tx = committed(&db, "deadline", 1);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(75);
+        let expired = Arc::new(AtomicBool::new(false));
+        let samples = AtomicUsize::new(0);
         let mut permit = SealCommit::new(deadline);
         permit.clock = Some(Arc::new({
-            let seen = seen.clone();
+            let expired = expired.clone();
             move || {
-                if seen.fetch_add(1, Ordering::Relaxed) >= expire_at {
+                let before = samples.fetch_add(1, Ordering::Relaxed);
+                if expired.load(Ordering::Acquire) || (outcome == "post_cas" && before == 2) {
                     deadline
                 } else {
-                    clock
+                    now
                 }
             }
         }));
-        assert!(seal_with(&db, &tx, permit, true).is_err());
-        assert_eq!(seen.load(Ordering::Relaxed), checks);
-        let after = header(&db, "deadline");
-        assert_eq!(
-            (after.phase, after.revision),
-            (RestartPhase::Committed, tx.revision)
+        let writer = crate::Storage::open(config).unwrap();
+        let handle = writer.handle();
+        let (queued, in_queue) = mpsc::channel();
+        let (run, release_queue) = mpsc::channel();
+        let (stage, stage_reached) = mpsc::channel();
+        let (release_stage, proceed) = mpsc::channel();
+        if outcome != "queued" {
+            handle.pause_next_graph_write(stage, proceed).unwrap();
+        }
+        if outcome == "lost_ack" {
+            handle.inject_restart_write_fault(true).unwrap();
+        }
+        handle.pause_writer_for_test(queued, release_queue).unwrap();
+        in_queue.recv().unwrap();
+        let (barrier, final_ack) = handle.enqueue_clean_seal_test(
+            "deadline".into(),
+            tx.revision,
+            tx.manifest_digest.clone().unwrap(),
+            permit.clone(),
         );
-        assert!(after.authority.unwrap().seal_digest.is_none());
+        if outcome == "queued" {
+            expired.store(true, Ordering::Release);
+        }
+        run.send(()).unwrap();
+        barrier.recv().unwrap().unwrap();
+        if outcome != "queued" {
+            assert!(!stage_reached.recv().unwrap(), "at pre-commit");
+            if outcome == "precommit" {
+                expired.store(true, Ordering::Release);
+            } else if outcome == "abandoned" {
+                assert!(permit.abandon());
+            }
+            release_stage.send(()).unwrap();
+        }
+        if outcome == "lost_ack" {
+            assert!(
+                stage_reached.recv().unwrap(),
+                "after FULL commit, before ACK"
+            );
+            expired.store(true, Ordering::Release);
+            assert!(!permit.abandon());
+            release_stage.send(()).unwrap();
+        }
+        assert!(final_ack.recv().unwrap().is_err(), "{outcome}");
+        let after = header(&db, "deadline");
+        let readback = db.restart_transaction("deadline").unwrap().unwrap();
+        assert_eq!(readback.manifest_digest, tx.manifest_digest);
+        let authority = after.authority.unwrap();
+        if outcome == "lost_ack" {
+            assert!(permit.committed());
+            assert_eq!(
+                (after.phase, after.revision),
+                (RestartPhase::Sealed, tx.revision + 1)
+            );
+            assert_eq!(authority.seal_revision, Some(after.revision));
+            assert_eq!(
+                authority.seal_digest.unwrap(),
+                verify_seal(&db.conn, "deadline", after.revision, &authority.db_identity).unwrap()
+            );
+        } else {
+            assert!(!permit.committed());
+            assert_eq!(
+                (after.phase, after.revision),
+                (RestartPhase::Committed, tx.revision)
+            );
+            assert!(authority.seal_digest.is_none());
+        }
     }
 }
 
@@ -387,6 +454,143 @@ fn ambiguous_clean_seals_are_quarantined_together() {
             .iter()
             .all(|h| h.phase == RestartPhase::Invalidated)
     );
+}
+
+#[test]
+fn corrupted_seal_does_not_count_as_an_ambiguous_candidate() {
+    let db = Database::open_in_memory().unwrap();
+    let good = committed(&db, "good", 1);
+    let good = seal_with(&db, &good, authority(), true).unwrap();
+    let bad = committed(&db, "bad", 1);
+    let bad = seal_with(&db, &bad, authority(), true).unwrap();
+    db.conn
+        .execute(
+            "UPDATE restart_transactions SET seal_digest='corrupt' WHERE restart_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        crate::recovery::write(
+            &db.conn,
+            Write::AmbiguousCleanStopQuarantine {
+                boot: boot(&db, "config", 2),
+                candidates: vec![("bad".into(), bad.revision), ("good".into(), good.revision)],
+            }
+        )
+        .is_err()
+    );
+    let adopt = apply(
+        &db,
+        &good,
+        RestartMutation::AdoptCleanStop {
+            seal_digest: header(&db, "good").authority.unwrap().seal_digest.unwrap(),
+            boot: boot(&db, "config", 2),
+        },
+    );
+    assert_eq!(adopt.phase, RestartPhase::Adopted);
+    assert_eq!(header(&db, "bad").phase, RestartPhase::Sealed);
+}
+
+#[test]
+fn clean_seal_requires_and_binds_old_provider_tools() {
+    for damage in ["missing", "before_seal", "after_seal"] {
+        let db = Database::open_in_memory().unwrap();
+        seed(&db, "provider-run");
+        db.conn.execute(
+            "UPDATE resume_intents SET payload=json_set(payload,'$.provider_input',json('{}')) WHERE run_id='provider-run'",
+            [],
+        ).unwrap();
+        let intent_revision = db
+            .conn
+            .query_row(
+                "SELECT revision FROM resume_intents WHERE run_id='provider-run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tx = create_clean(&db, "capture-with-tools", 1);
+        let tx = apply(
+            &db,
+            &tx,
+            RestartMutation::BeginCleanCapture {
+                expected: vec![RestartExpectedMember {
+                    intent_revision,
+                    ..expected("provider-run")
+                }],
+                inventory: Inventory {
+                    members: vec!["provider-run".into()],
+                    ..inventory()
+                },
+            },
+        );
+        let mut manifest = component("provider-run");
+        manifest.members[0].intent_revision = intent_revision;
+        let tx = apply(&db, &tx, RestartMutation::SaveComponent(manifest));
+        let tx = if damage != "missing" {
+            apply(
+                &db,
+                &tx,
+                RestartMutation::CaptureTools {
+                    run_id: "provider-run".into(),
+                    incarnation: "old".into(),
+                    snapshot: tools::ToolSnapshot {
+                        effective: vec![json!({"name":"fixture-tool"})],
+                        builtins: metadata("capture-with-tools")
+                            .old_builtin_tool_names
+                            .iter()
+                            .map(|name| json!({"name":name}))
+                            .collect(),
+                        stable_context: "source context".into(),
+                    },
+                },
+            )
+        } else {
+            tx
+        };
+        let change_tools = || {
+            db.conn.execute(
+                "UPDATE restart_run_tools SET old_snapshot_json=json_set(old_snapshot_json,'$.stable_context','changed')",
+                [],
+            ).unwrap();
+        };
+        let tx = apply(&db, &tx, RestartMutation::Commit);
+        if damage == "before_seal" {
+            change_tools();
+        }
+        let sealed = seal_with(&db, &tx, authority(), true);
+        if damage != "after_seal" {
+            assert!(sealed.is_err());
+            assert_eq!(
+                header(&db, "capture-with-tools").phase,
+                RestartPhase::Committed
+            );
+            continue;
+        }
+        let sealed = sealed.unwrap();
+        let seal_digest = header(&db, "capture-with-tools")
+            .authority
+            .unwrap()
+            .seal_digest
+            .unwrap();
+        change_tools();
+        assert!(
+            write(
+                &db,
+                "capture-with-tools",
+                Some(sealed.revision),
+                RestartMutation::AdoptCleanStop {
+                    seal_digest,
+                    boot: boot(&db, "config", 2),
+                },
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            header(&db, "capture-with-tools").phase,
+            RestartPhase::Sealed
+        );
+    }
 }
 
 #[test]

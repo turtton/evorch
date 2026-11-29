@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 const ENV: &str = "EVORCH_TEST_CACHE_NATURAL_GRAPH";
 const FOLLOW_UP: &str = "EVORCH_TEST_CACHE_NATURAL_GRAPH_FOLLOW_UP";
+const REASONING_ID: &str = "rs-follows-exec";
+const REASONING_CIPHERTEXT: &str = "opaque+/=follow-up-fixture";
 const DELEGATE: &str = "original-delegate";
 const PENDING: [(&str, &str); 3] = [
     (
@@ -111,7 +113,7 @@ pub(super) async fn prepare(
         .unwrap();
     force::shell_entered(root).await;
     let mut usage = Vec::new();
-    while usage.len() < if follow_ups { 1 } else { 2 } {
+    while usage.len() < 2 {
         if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
             input_tokens,
             cache_read_tokens,
@@ -395,6 +397,19 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
         let (shell, held, release) = force::scripts(root.path());
         (
             vec![
+                ScriptedResponse::tool_call(
+                    "before-shell",
+                    "conversation-model",
+                    1,
+                    "original-read",
+                    "read",
+                    [json!({"path":root.path().join("read.txt")}).to_string()],
+                )
+                .with_reasoning(mock_openai::ReasoningItem::new(
+                    0,
+                    REASONING_ID,
+                    REASONING_CIPHERTEXT,
+                )),
                 shell,
                 held,
                 ScriptedResponse::text_stream("follow-ups", "mock-model", ["received both inputs"]),
@@ -412,7 +427,15 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
         ["reused new prefix"],
     ));
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(scripts);
-    fixture(root.path(), &mock);
+    fixture(
+        root.path(),
+        &mock,
+        if follow_ups {
+            "openai"
+        } else {
+            "openai-compatible"
+        },
+    );
     let product = stripped_copy(
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
         &root.path().join("product"),
@@ -551,32 +574,67 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
     let requests = mock
         .recorded_requests()
         .into_iter()
-        .filter(|request| request.path == "/v1/chat/completions")
+        .filter(|request| {
+            request.path
+                == if follow_ups {
+                    "/v1/responses"
+                } else {
+                    "/v1/chat/completions"
+                }
+        })
         .map(|request| request.body)
         .collect::<Vec<_>>();
     assert_eq!(mock.remaining_scripts(), 0);
     if skip_call {
         skipped_handoff::assert_preserved(&requests, &before, root.path());
     } else if follow_ups {
-        let [old, first, delivered, reuse] = &requests[..] else {
-            panic!("expected one source request and three successor requests");
+        let [initial, old, first, delivered, reuse] = &requests[..] else {
+            panic!("expected two source requests and three successor requests");
         };
-        for (previous, next) in [(old, first), (first, delivered), (delivered, reuse)] {
-            assert_append_only(CacheProtocol::OpenAi, previous, next).unwrap();
+        for (previous, next) in [
+            (initial, old),
+            (old, first),
+            (first, delivered),
+            (delivered, reuse),
+        ] {
+            assert_append_only(CacheProtocol::Codex, previous, next).unwrap();
         }
-        assert!(results(old, force::CALL).is_empty());
-        let result = results(first, force::CALL);
+        let shell_results = |request: &Value| {
+            request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == force::CALL
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(shell_results(old).is_empty());
+        let result = shell_results(first);
         assert_eq!(result.len(), 1);
-        assert_eq!(results(delivered, force::CALL), result);
-        assert_eq!(results(reuse, force::CALL), result);
+        assert_eq!(shell_results(delivered), result);
+        assert_eq!(shell_results(reuse), result);
+        let expected_reasoning = json!({"id": REASONING_ID, "type": "reasoning", "summary": [], "encrypted_content": REASONING_CIPHERTEXT});
+        for request in [old, first, delivered, reuse] {
+            assert_eq!(request["prompt_cache_key"], run);
+            assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+            let reasoning = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .collect::<Vec<_>>();
+            assert_eq!(reasoning, vec![&expected_reasoning]);
+        }
         force::assert_effect_once(root.path());
         let usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();
         let after = usage_after(root.path(), &before, run);
         assert_eq!(after.len(), 3);
-        assert!(usage[0].0 > 0);
+        assert!(usage[1].0 > 0);
         assert_eq!(
             [after[0].1, after[1].1, after[2].1],
-            [usage[0].0, after[0].0, after[1].0]
+            [usage[1].0, after[0].0, after[1].0]
         );
         assert_eq!(member.pending_follow_up_ids, PENDING.map(|(id, _)| id));
         let ids = PENDING.map(|(id, _)| id.to_owned());
@@ -594,7 +652,7 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
             };
             assert_eq!(receipt.status, expected);
             let count = |request: &Value| {
-                request["messages"]
+                request["input"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -604,7 +662,7 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
             assert_eq!([count(old), count(first)], [0, 0]);
             assert_eq!([count(delivered), count(reuse)], [usize::from(i != 0); 2]);
         }
-        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let messages = reuse["input"].as_array().unwrap();
         let find = |i: usize| {
             messages
                 .iter()

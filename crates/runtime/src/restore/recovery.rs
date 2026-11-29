@@ -79,8 +79,10 @@ impl RestoredState {
 
     pub(super) fn attach_bundle(&mut self, bundle: &SnapshotBundle) {
         let lifecycle_receipts = std::mem::take(&mut self.provenance.lifecycle_receipts);
+        let joins = std::mem::take(&mut self.provenance.shutdown_dispatch_joins);
         self.provenance = super::provenance::ConversationProvenance::from_bundle(bundle);
         self.provenance.lifecycle_receipts = lifecycle_receipts;
+        self.provenance.shutdown_dispatch_joins = joins;
         self.snapshot_revision = super::revision::SnapshotRevision::known(bundle.snapshot_revision);
     }
 

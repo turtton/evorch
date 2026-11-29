@@ -195,8 +195,7 @@ pub(super) fn validate_inventory(
     let partition = inventory.partition(&tx.expected)?;
     let mut assigned = BTreeSet::new();
     for component in &tx.components {
-        let mut manifest = super::super::load(conn, &component.manifest_id)
-            .map_err(|_| invalid("invalid clean stop manifest"))?;
+        let mut manifest = super::super::load_for_restart(conn, &component.manifest_id)?;
         let first = manifest
             .members
             .first()
@@ -272,15 +271,16 @@ impl SealCommit {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
-    pub(crate) fn check(&self) -> Result<(), StorageError> {
+    fn now(&self) -> Instant {
         #[cfg(test)]
-        let now = self
-            .clock
-            .as_ref()
-            .map_or_else(Instant::now, |clock| clock());
-        #[cfg(not(test))]
-        let now = Instant::now();
-        if now >= self.deadline {
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.now() >= self.deadline {
             self.abandon();
         }
         if self.state.load(Ordering::Acquire) != PENDING {
@@ -295,8 +295,15 @@ impl SealCommit {
         self.check()?;
         self.state
             .compare_exchange(PENDING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| invalid("clean stop seal commit authority unavailable"))
+            .map_err(|_| invalid("clean stop seal commit authority unavailable"))?;
+        // The previous clock sample may precede an arbitrarily delayed CAS.
+        if self.now() >= self.deadline {
+            self.state.store(ABANDONED, Ordering::Release);
+            return Err(invalid(
+                "clean stop commit authority was not confirmed before deadline",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_committed(&self) {
@@ -354,7 +361,6 @@ fn complete_capture(
     tx: &RestartTransaction,
     capture_digest: &str,
 ) -> Result<String, StorageError> {
-    validate_capture(conn, tx)?;
     if Some(capture_digest) != tx.manifest_digest.as_deref()
         || manifest_digest(conn, tx)? != capture_digest
     {
@@ -387,6 +393,8 @@ pub(super) fn seal(
 ) -> Result<(), StorageError> {
     require_clean(tx)?;
     phase(tx.phase, RestartPhase::Committed)?;
+    validate_capture(conn, tx)?;
+    tools::require_provider_snapshots(conn, tx)?;
     let inventory = complete_capture(conn, tx, capture_digest)?;
     let revision = tx
         .revision
@@ -431,7 +439,7 @@ fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, 
          AND adopted_epoch IS NULL AND adopted_build IS NULL AND ticket_nonce_hash IS NULL
          ORDER BY restart_id",
     )?;
-    Ok(query
+    let headers: Vec<(String, u64)> = query
         .query_map(
             params![
                 RESTART_FORMAT_VERSION,
@@ -443,7 +451,49 @@ fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<(String, u64)>, 
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
-        .collect::<Result<_, _>>()?)
+        .collect::<Result<_, _>>()?;
+    let mut valid = Vec::new();
+    for (id, revision) in headers {
+        match verify_seal(conn, &id, revision, &b.db_identity) {
+            Ok(_) => valid.push((id, revision)),
+            // Reject damaged evidence, but don't claim uniqueness when an I/O
+            // or SQLite execution failure kept us from examining a candidate.
+            Err(StorageError::Serialization(_))
+            | Err(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+            | Err(StorageError::Sqlite(rusqlite::Error::InvalidColumnType(..))) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(valid)
+}
+
+pub(super) fn verify_seal(
+    conn: &Connection,
+    id: &str,
+    revision: u64,
+    db_identity: &str,
+) -> Result<String, StorageError> {
+    let tx = load(conn, id)?.ok_or_else(|| invalid("clean stop candidate missing"))?;
+    require_clean(&tx)?;
+    phase(tx.phase, RestartPhase::Sealed)?;
+    validate_capture_members(conn, &tx, false)?;
+    let capture = tx
+        .manifest_digest
+        .as_deref()
+        .ok_or_else(|| invalid("clean stop capture missing"))?;
+    let inventory = complete_capture(conn, &tx, capture)?;
+    let digest = seal_digest(&tx, db_identity, &inventory, revision)?;
+    let header = format::restart_header(conn, id)?
+        .and_then(|h| h.authority)
+        .ok_or_else(|| invalid("clean stop header missing"))?;
+    if header.db_identity != db_identity
+        || tx.revision != revision
+        || header.seal_revision != Some(revision)
+        || header.seal_digest.as_deref() != Some(&digest)
+    {
+        return Err(invalid("clean stop seal changed"));
+    }
+    Ok(digest)
 }
 
 pub(super) fn adopt(
@@ -460,17 +510,9 @@ pub(super) fn adopt(
     if b.epoch == tx.metadata.old_epoch || candidates(conn, boot)? != [(id.clone(), tx.revision)] {
         return Err(invalid("clean stop lacks a unique seal for this boot"));
     }
-    let header = format::restart_header(conn, id)?
-        .and_then(|h| h.authority)
-        .ok_or_else(|| invalid("clean stop header missing"))?;
-    let capture = tx
-        .manifest_digest
-        .as_deref()
-        .ok_or_else(|| invalid("clean stop capture missing"))?;
-    let inventory = complete_capture(conn, tx, capture)?;
-    if header.seal_digest.as_deref() != Some(digest)
-        || seal_digest(tx, &b.db_identity, &inventory, tx.revision)? != digest
-    {
+    validate_capture(conn, tx)?;
+    tools::require_provider_snapshots(conn, tx)?;
+    if verify_seal(conn, id, tx.revision, &b.db_identity)? != digest {
         return Err(invalid("clean stop seal changed"));
     }
     conn.execute(

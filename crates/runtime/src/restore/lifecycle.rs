@@ -47,21 +47,28 @@ mod tests {
                 ],
             },
         ];
-        assert!(uncertain_calls(&wave, std::slice::from_ref(&receipt)).is_empty());
-        assert!(ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), "run").is_ok());
+        assert!(uncertain_calls(&wave, std::slice::from_ref(&receipt), &[]).is_empty());
+        assert!(
+            ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), &[], "run").is_ok()
+        );
         // Identical bytes from an unjoined task, a crash or a forged tool aren't evidence.
         let mut unsafe_dispatch = wave.clone();
         unsafe_dispatch[1].content[0] = result("shell", reason.result(true));
         assert_eq!(
-            uncertain_calls(&unsafe_dispatch, std::slice::from_ref(&receipt))[0].call_id,
+            uncertain_calls(&unsafe_dispatch, std::slice::from_ref(&receipt), &[])[0].call_id,
             "shell"
         );
         assert!(
-            ensure_verified_on_recovery(&unsafe_dispatch, std::slice::from_ref(&receipt), "run")
-                .is_err()
+            ensure_verified_on_recovery(
+                &unsafe_dispatch,
+                std::slice::from_ref(&receipt),
+                &[],
+                "run"
+            )
+            .is_err()
         );
-        assert_eq!(uncertain_calls(&wave, &[])[0].call_id, "shell");
-        assert!(ensure_verified_on_recovery(&wave, &[], "run").is_err());
+        assert_eq!(uncertain_calls(&wave, &[], &[])[0].call_id, "shell");
+        assert!(ensure_verified_on_recovery(&wave, &[], &[], "run").is_err());
         for duplicate in [false, true] {
             let mut malformed = wave.clone();
             let sibling = malformed[1].content.pop().unwrap();
@@ -69,11 +76,11 @@ mod tests {
                 malformed[1].content.extend([sibling.clone(), sibling]);
             }
             assert_eq!(
-                uncertain_calls(&malformed, std::slice::from_ref(&receipt)).len(),
+                uncertain_calls(&malformed, std::slice::from_ref(&receipt), &[]).len(),
                 1
             );
             assert!(
-                ensure_verified_on_recovery(&malformed, std::slice::from_ref(&receipt), "run")
+                ensure_verified_on_recovery(&malformed, std::slice::from_ref(&receipt), &[], "run")
                     .is_err()
             );
         }
@@ -81,10 +88,23 @@ mod tests {
             let mut ordinary = wave.clone();
             ordinary[1].content[0] = result("shell", general);
             assert_eq!(
-                uncertain_calls(&ordinary, std::slice::from_ref(&receipt))[0].call_id,
+                uncertain_calls(&ordinary, std::slice::from_ref(&receipt), &[])[0].call_id,
                 "shell"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_multiline_error_is_not_a_pre_dispatch_shutdown_receipt() {
+        let text = format!(
+            "Log excerpt follows:\n{}",
+            LifecycleInterrupt::Shutdown.result(false)
+        );
+        let messages = [Message {
+            role: Role::User,
+            content: vec![result("shell", &text)],
+        }];
+        assert!(ensure_verified_on_recovery(&messages, &[], &[], "run").is_ok());
     }
 
     #[test]
@@ -119,14 +139,42 @@ mod tests {
                 content: vec![result, self::result("other", "real result")],
             },
         ];
+        let observation = ShutdownDispatchJoin {
+            call_id: "eval".into(),
+            run_id,
+            incarnation: "old".into(),
+            execution_attempt: 1,
+            wave: 2,
+            task_id: "dispatch/2/eval".into(),
+            outcome: JoinedShutdownOutcome::InterruptedBeforeEffect {
+                operation: ShutdownOperation::EvalApplyConfig,
+            },
+            normalized_result_digest: storage::recovery::restart::restart_digest(
+                &wave[1].content[0],
+            )
+            .unwrap(),
+        };
+        let joins = std::slice::from_ref(&observation);
         let id = run_id.to_string();
         let verify = |messages: &[Message], receipt: &LifecycleReceipt| {
-            ensure_verified_on_recovery(messages, std::slice::from_ref(receipt), &id)
+            ensure_verified_on_recovery(messages, std::slice::from_ref(receipt), joins, &id)
         };
         assert!(verify(&wave, &receipt).is_ok());
-        assert!(ensure_verified_on_recovery(&wave, &[], &id).is_err());
         assert!(
-            ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), "other-run")
+            ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), &[], &id).is_err()
+        );
+        assert!(
+            ensure_verified_on_recovery(
+                &wave,
+                std::slice::from_ref(&receipt),
+                &[observation.clone(), observation.clone()],
+                &id
+            )
+            .is_err()
+        );
+        assert!(ensure_verified_on_recovery(&wave, &[], joins, &id).is_err());
+        assert!(
+            ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), joins, "other-run")
                 .is_err()
         );
         let mut incomplete = wave.clone();
@@ -135,6 +183,20 @@ mod tests {
         let mut modified = wave.clone();
         modified[1].content[0] = self::result("eval", &format!("{BEFORE_EFFECT}\nchanged"));
         assert!(verify(&modified, &receipt).is_err());
+        let mut rewritten = evidence.clone();
+        rewritten.result_digest = rewritten
+            .digest(&modified[0].content[0], &modified[1].content[0])
+            .unwrap();
+        assert!(
+            verify(
+                &modified,
+                &LifecycleReceipt {
+                    after_dispatch: Some(Box::new(rewritten)),
+                    ..receipt.clone()
+                }
+            )
+            .is_err()
+        );
         for wrong in [
             JoinedShutdownCall {
                 execution_attempt: 2,
@@ -145,7 +207,15 @@ mod tests {
                 ..evidence.clone()
             },
             JoinedShutdownCall {
-                joined_task: String::new(),
+                incarnation: "different-owner".into(),
+                ..evidence.clone()
+            },
+            JoinedShutdownCall {
+                joined_task: "different-task".into(),
+                ..evidence.clone()
+            },
+            JoinedShutdownCall {
+                joined_task: "  ".into(),
                 ..evidence.clone()
             },
             JoinedShutdownCall {
@@ -156,12 +226,9 @@ mod tests {
             },
         ] {
             let mut wrong = wrong;
-            // The result still cannot serve as evidence for a different operation.
-            if wrong.outcome != evidence.outcome {
-                wrong.result_digest = wrong
-                    .digest(&wave[0].content[0], &wave[1].content[0])
-                    .unwrap();
-            }
+            wrong.result_digest = wrong
+                .digest(&wave[0].content[0], &wave[1].content[0])
+                .unwrap();
             assert!(
                 verify(
                     &wave,
@@ -220,6 +287,21 @@ pub struct JoinedShutdownCall {
     result_digest: String,
 }
 
+/// A completed join of the task issued by the dispatch owner. This is recorded
+/// separately from the approval outcome and is not reconstructed from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShutdownDispatchJoin {
+    call_id: String,
+    run_id: crate::RunId,
+    incarnation: String,
+    execution_attempt: u64,
+    wave: u64,
+    task_id: String,
+    outcome: JoinedShutdownOutcome,
+    normalized_result_digest: String,
+}
+
 impl JoinedShutdownCall {
     fn digest(&self, call: &ContentBlock, result: &ContentBlock) -> Option<String> {
         storage::recovery::restart::restart_digest(&(
@@ -241,6 +323,7 @@ impl JoinedShutdownCall {
         call: &ContentBlock,
         result: &ContentBlock,
         parts: &[ToolResultContent],
+        observed: &ShutdownDispatchJoin,
     ) -> bool {
         let ContentBlock::ToolUse { name, input, .. } = call else {
             return false;
@@ -271,10 +354,20 @@ impl JoinedShutdownCall {
             JoinedShutdownOutcome::FirstAttemptCompletedRetryInterrupted => (true, BEFORE_RETRY),
         };
         operation_ok
-            && !self.incarnation.is_empty()
+            && !self.incarnation.trim().is_empty()
             && self.execution_attempt != 0
             && self.wave != 0
-            && !self.joined_task.is_empty()
+            && !self.joined_task.trim().is_empty()
+            && observed.run_id == self.run_id
+            && observed.incarnation == self.incarnation
+            && observed.execution_attempt == self.execution_attempt
+            && observed.wave == self.wave
+            && observed.task_id == self.joined_task
+            && observed.outcome == self.outcome
+            && storage::recovery::restart::restart_digest(result)
+                .as_ref()
+                .ok()
+                == Some(&observed.normalized_result_digest)
             && contains_marker(parts, |line| line == marker)
             && self.digest(call, result).as_deref() == Some(&self.result_digest)
     }
@@ -290,12 +383,23 @@ fn contains_marker(parts: &[ToolResultContent], matches: impl Fn(&str) -> bool) 
 impl super::RestoredState {
     /// Positional provenance may be replaced independently of execution
     /// evidence. Keep only receipts still backed by an entire copied batch.
-    pub(crate) fn take_lifecycle_receipts(&mut self) -> Vec<LifecycleReceipt> {
-        std::mem::take(&mut self.provenance.lifecycle_receipts)
+    pub(crate) fn take_lifecycle_receipts(
+        &mut self,
+    ) -> (Vec<LifecycleReceipt>, Vec<ShutdownDispatchJoin>) {
+        (
+            std::mem::take(&mut self.provenance.lifecycle_receipts),
+            std::mem::take(&mut self.provenance.shutdown_dispatch_joins),
+        )
     }
 
-    pub(crate) fn retain_lifecycle_receipts(&mut self, receipts: Vec<LifecycleReceipt>) {
-        self.provenance.lifecycle_receipts = recoverable_receipts(&self.messages, &receipts);
+    pub(crate) fn retain_lifecycle_receipts(
+        &mut self,
+        (receipts, joins): (Vec<LifecycleReceipt>, Vec<ShutdownDispatchJoin>),
+    ) {
+        (
+            self.provenance.lifecycle_receipts,
+            self.provenance.shutdown_dispatch_joins,
+        ) = recoverable_receipts(&self.messages, &receipts, &joins);
     }
 }
 
@@ -303,7 +407,12 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = &ContentBlock> {
     messages.iter().flat_map(|m| &m.content)
 }
 
-fn matches_receipt(call: &ContentBlock, result: &ContentBlock, receipt: &LifecycleReceipt) -> bool {
+fn matches_receipt(
+    call: &ContentBlock,
+    result: &ContentBlock,
+    receipt: &LifecycleReceipt,
+    joins: &[ShutdownDispatchJoin],
+) -> bool {
     let ContentBlock::ToolResult {
         tool_call_id,
         content,
@@ -315,15 +424,26 @@ fn matches_receipt(call: &ContentBlock, result: &ContentBlock, receipt: &Lifecyc
     tool_call_id == &receipt.call_id
         && match &receipt.after_dispatch {
             Some(evidence) => {
+                let mut observations = joins.iter().filter(|j| j.call_id == receipt.call_id);
                 receipt.reason == LifecycleInterrupt::Shutdown
-                    && evidence.matches(call, result, content)
+                    && observations
+                        .next()
+                        .is_some_and(|join| evidence.matches(call, result, content, join))
+                    && observations.next().is_none()
             }
-            None => matches!(content.first(), Some(ToolResultContent::Text { text })
-            if text.lines().next() == Some(receipt.reason.result(false))),
+            None => {
+                !joins.iter().any(|join| join.call_id == receipt.call_id)
+                    && matches!(content.first(), Some(ToolResultContent::Text { text })
+                    if text.lines().next() == Some(receipt.reason.result(false)))
+            }
         }
 }
 
-fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTreeSet<&'a str> {
+fn verified<'a>(
+    messages: &[Message],
+    receipts: &'a [LifecycleReceipt],
+    joins: &[ShutdownDispatchJoin],
+) -> BTreeSet<&'a str> {
     if receipts.is_empty() {
         return BTreeSet::new();
     }
@@ -379,7 +499,7 @@ fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTree
             let Some(Some(receipt)) = candidates.get(id) else {
                 continue;
             };
-            if matches_receipt(batch[id], answers[id], receipt) {
+            if matches_receipt(batch[id], answers[id], receipt, joins) {
                 verified.insert(receipt.call_id.as_str());
             }
         }
@@ -399,13 +519,21 @@ fn blocks_until_next_turn(messages: &[Message]) -> impl Iterator<Item = &Content
 pub(super) fn recoverable_receipts(
     messages: &[Message],
     receipts: &[LifecycleReceipt],
-) -> Vec<LifecycleReceipt> {
-    let verified = verified(messages, receipts);
-    receipts
-        .iter()
-        .filter(|r| verified.contains(r.call_id.as_str()))
-        .cloned()
-        .collect()
+    joins: &[ShutdownDispatchJoin],
+) -> (Vec<LifecycleReceipt>, Vec<ShutdownDispatchJoin>) {
+    let verified = verified(messages, receipts, joins);
+    (
+        receipts
+            .iter()
+            .filter(|r| verified.contains(r.call_id.as_str()))
+            .cloned()
+            .collect(),
+        joins
+            .iter()
+            .filter(|j| verified.contains(j.call_id.as_str()))
+            .cloned()
+            .collect(),
+    )
 }
 
 pub(super) fn ensure_latest_batch_visible(
@@ -436,7 +564,11 @@ pub(super) fn ensure_latest_batch_visible(
         .any(|receipt| ids.contains(receipt.call_id.as_str()))
     {
         let visible = context.visible_messages();
-        let checked = verified(&visible, receipts);
+        let checked = verified(
+            &visible,
+            receipts,
+            &context.provenance.shutdown_dispatch_joins,
+        );
         if receipts.iter().any(|receipt| {
             ids.contains(receipt.call_id.as_str()) && !checked.contains(receipt.call_id.as_str())
         }) {
@@ -451,20 +583,31 @@ pub(super) fn ensure_latest_batch_visible(
 pub(super) fn ensure_verified_on_recovery(
     messages: &[Message],
     receipts: &[LifecycleReceipt],
+    joins: &[ShutdownDispatchJoin],
     run_id: &str,
 ) -> Result<(), crate::RuntimeError> {
-    let validated = verified(messages, receipts);
-    let unconfirmed = blocks(messages).any(|block| matches!(block,
-        ContentBlock::ToolResult { tool_call_id, content, is_error: true }
-            if !validated.contains(tool_call_id.as_str()) && contains_marker(content, |line|
-                LifecycleInterrupt::matches_result(line) || matches!(line, BEFORE_EFFECT | BEFORE_RETRY))));
+    let validated = verified(messages, receipts, joins);
+    let unconfirmed = blocks(messages).any(|block| {
+        let ContentBlock::ToolResult { tool_call_id, content, is_error: true } = block else {
+            return false;
+        };
+        let pre_dispatch = matches!(
+            content.first(),
+            Some(ToolResultContent::Text { text }) if text.lines().next().is_some_and(LifecycleInterrupt::matches_result)
+        );
+        !validated.contains(tool_call_id.as_str())
+            && (pre_dispatch || contains_marker(content, |line| matches!(line, BEFORE_EFFECT | BEFORE_RETRY)))
+    });
     let wrong_run = receipts.iter().any(|receipt| {
         receipt
             .after_dispatch
             .as_ref()
             .is_some_and(|e| e.run_id.to_string() != run_id)
     });
-    if unconfirmed || wrong_run || validated.len() != receipts.len() {
+    let unmatched_join = joins
+        .iter()
+        .any(|join| !validated.contains(join.call_id.as_str()));
+    if unconfirmed || wrong_run || unmatched_join || validated.len() != receipts.len() {
         return Err(crate::RuntimeError::RunRestoreFailed {
             run_id: run_id.into(),
             reason: crate::RunRestoreFailure::UnsupportedConfig(
@@ -478,8 +621,9 @@ pub(super) fn ensure_verified_on_recovery(
 pub(super) fn uncertain_calls(
     messages: &[Message],
     receipts: &[LifecycleReceipt],
+    joins: &[ShutdownDispatchJoin],
 ) -> Vec<InterruptedToolCall> {
-    let verified = verified(messages, receipts);
+    let verified = verified(messages, receipts, joins);
     cancelled_tool_calls(messages)
         .into_iter()
         .filter(|call| !verified.contains(call.call_id.as_str()))

@@ -1570,6 +1570,31 @@ fn add_clean_seal(config: &storage::StorageConfig, root: &str) {
             manifest_id: manifest.manifest_id.clone(),
         },
     );
+    let mut tx = tx;
+    for member in &manifest.members {
+        let intent: runtime::quiesce::ResumeIntent =
+            serde_json::from_str(&db.resume_intent(&member.run_id).unwrap().unwrap().payload)
+                .unwrap();
+        if let Some(input) = intent.provider_input {
+            tx = write(
+                Some(tx.revision),
+                RestartMutation::CaptureTools {
+                    run_id: member.run_id.clone(),
+                    incarnation: member.incarnation.clone(),
+                    snapshot: storage::recovery::restart::tools::ToolSnapshot {
+                        effective: input
+                            .request
+                            .tools
+                            .iter()
+                            .map(|tool| serde_json::to_value(tool).unwrap())
+                            .collect(),
+                        builtins: vec![],
+                        stable_context: "startup cold isolation fixture".into(),
+                    },
+                },
+            );
+        }
+    }
     let tx = write(Some(tx.revision), RestartMutation::Commit);
     let commit = SealCommit::new(Instant::now() + Duration::from_secs(75));
     handle.barrier_for_clean_stop(&commit).unwrap();

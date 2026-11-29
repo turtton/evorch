@@ -71,6 +71,7 @@ pub(crate) fn persist_escalation_seed(
         renewable_team: None,
         interrupted_tool_calls: vec![],
         lifecycle_receipts: vec![],
+        shutdown_dispatch_joins: vec![],
         outcome_notices_persisted: false,
         durable_task_id: None,
         selected_model: None,

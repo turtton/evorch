@@ -55,7 +55,7 @@ fn checkpoint(output: &mut impl BufRead, marker: Option<&str>) -> Value {
         }
     }
 }
-fn fixture(root: &Path, mock: &StreamingMockOpenAi) {
+fn fixture(root: &Path, mock: &StreamingMockOpenAi, provider_type: &str) {
     let config = root.join("config");
     std::fs::create_dir(&config).unwrap();
     std::fs::write(
@@ -68,7 +68,7 @@ fn fixture(root: &Path, mock: &StreamingMockOpenAi) {
         format!(
             r#"
 [providers.local]
-type = "openai-compatible"
+type = "{provider_type}"
 base_url = "{}"
 api_key_env = "EVORCH_EXEC_CACHE_KEY"
 models = ["mock-model", "conversation-model"]
@@ -429,7 +429,7 @@ pub(super) async fn check(scenario: Scenario) {
         &next_reply.gate,
         &side_reply.gate,
     ]);
-    fixture(root.path(), &mock);
+    fixture(root.path(), &mock, "openai-compatible");
     let product = stripped_copy(
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
         &root.path().join("product"),

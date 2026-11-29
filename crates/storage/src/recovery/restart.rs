@@ -806,9 +806,9 @@ fn manifest_digest(conn: &Connection, tx: &RestartTransaction) -> Result<String,
     let records = tx
         .components
         .iter()
-        .map(|c| super::load(conn, &c.manifest_id).map_err(|_| invalid("corrupt restart manifest")))
+        .map(|c| super::load_for_restart(conn, &c.manifest_id))
         .collect::<Result<Vec<_>, _>>()?;
-    restart_digest(
+    let manifests = restart_digest(
         &records
             .iter()
             .map(|m| {
@@ -832,16 +832,28 @@ fn manifest_digest(conn: &Connection, tx: &RestartTransaction) -> Result<String,
                 )
             })
             .collect::<Vec<_>>(),
-    )
+    )?;
+    if tx.metadata.purpose == RestartPurpose::CleanStop {
+        restart_digest(&(manifests, tools::predecessor_digest(conn, tx)?))
+    } else {
+        Ok(manifests)
+    }
 }
 fn validate_capture(conn: &Connection, tx: &RestartTransaction) -> Result<(), StorageError> {
+    validate_capture_members(conn, tx, true)
+}
+
+fn validate_capture_members(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    check_live_intent: bool,
+) -> Result<(), StorageError> {
     if tx.expected_digest.as_ref() != Some(&restart_digest(&tx.expected)?) {
         return Err(invalid("restart expected digest changed"));
     }
     let mut actual = BTreeSet::new();
     for c in &tx.components {
-        let m =
-            super::load(conn, &c.manifest_id).map_err(|_| invalid("corrupt restart manifest"))?;
+        let m = super::load_for_restart(conn, &c.manifest_id)?;
         if !m.committed || m.superseded {
             return Err(invalid("restart manifest not committed"));
         }
@@ -858,8 +870,10 @@ fn validate_capture(conn: &Connection, tx: &RestartTransaction) -> Result<(), St
             {
                 return Err(invalid("captured member differs from expected"));
             }
-            super::evidence(conn, member, member.intent_revision)?;
-            validate_follow_up_cut(conn, expected)?;
+            if check_live_intent {
+                super::evidence(conn, member, member.intent_revision)?;
+                validate_follow_up_cut(conn, expected)?;
+            }
         }
     }
     if actual != tx.expected.iter().map(|m| m.run_id.clone()).collect() {

@@ -270,22 +270,39 @@ fn load_all(conn: &Connection) -> Result<Vec<RecoveryLoad>, StorageError> {
     Ok(result)
 }
 fn load(conn: &Connection, id: &str) -> Result<RecoveryManifestRecord, RecoveryProblem> {
+    load_manifest(conn, id).map_err(|(problem, _)| problem)
+}
+
+fn load_for_restart(conn: &Connection, id: &str) -> Result<RecoveryManifestRecord, StorageError> {
+    load_manifest(conn, id).map_err(|(problem, sqlite)| {
+        sqlite.map_or_else(
+            || StorageError::Serialization(format!("invalid restart manifest: {problem:?}")),
+            Into::into,
+        )
+    })
+}
+
+fn load_manifest(
+    conn: &Connection,
+    id: &str,
+) -> Result<RecoveryManifestRecord, (RecoveryProblem, Option<rusqlite::Error>)> {
     use RecoveryProblem::*;
     let (schema_version,committed,superseded,count,edge_count,edges):(u32,bool,bool,usize,usize,String)=conn.query_row(
         "SELECT schema_version,committed,superseded,member_count,edge_count,edges_json FROM recovery_manifests WHERE manifest_id=?1",[id],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|_|CorruptManifest)?;
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|(CorruptManifest,Some(e)))?;
     if schema_version != RECOVERY_SCHEMA_VERSION {
-        return Err(UnsupportedFormat);
+        return Err((UnsupportedFormat, None));
     }
-    let restart_format: Option<u32> = conn.query_row("SELECT t.format_version FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE c.manifest_id=?1", [id], |r| r.get(0)).optional().map_err(|_| CorruptManifest)?;
+    let restart_format: Option<u32> = conn.query_row("SELECT t.format_version FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE c.manifest_id=?1", [id], |r| r.get(0)).optional().map_err(|e| (CorruptManifest, Some(e)))?;
     if restart_format.is_some_and(|v| v != restart::RESTART_FORMAT_VERSION) {
-        return Err(UnsupportedFormat);
+        return Err((UnsupportedFormat, None));
     }
-    let edges: Vec<RecoveryEdge> = serde_json::from_str(&edges).map_err(|_| CorruptManifest)?;
+    let edges: Vec<RecoveryEdge> =
+        serde_json::from_str(&edges).map_err(|_| (CorruptManifest, None))?;
     if edges.len() != edge_count {
-        return Err(MissingEdge);
+        return Err((MissingEdge, None));
     }
-    let mut q=conn.prepare("SELECT run_id,incarnation,intent_revision,snapshot_json,resume,record_json FROM recovery_members WHERE manifest_id=?1 ORDER BY run_id").map_err(|_|CorruptManifest)?;
+    let mut q=conn.prepare("SELECT run_id,incarnation,intent_revision,snapshot_json,resume,record_json FROM recovery_members WHERE manifest_id=?1 ORDER BY run_id").map_err(|e|(CorruptManifest,Some(e)))?;
     let members = q
         .query_map([id], |r| {
             let snapshot: Option<String> = r.get(3)?;
@@ -298,16 +315,16 @@ fn load(conn: &Connection, id: &str) -> Result<RecoveryManifestRecord, RecoveryP
                 r.get::<_, String>(5)?,
             ))
         })
-        .map_err(|_| CorruptManifest)?
+        .map_err(|e| (CorruptManifest, Some(e)))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| CorruptMember)?
+        .map_err(|e| (CorruptMember, Some(e)))?
         .into_iter()
         .map(
             |(run_id, incarnation, intent_revision, snapshot, resume, record_json)| {
                 let snapshot = snapshot
                     .map(|s| serde_json::from_str(&s))
                     .transpose()
-                    .map_err(|_| CorruptMember)?;
+                    .map_err(|_| (CorruptMember, None))?;
                 Ok(RecoveryMemberRecord {
                     run_id,
                     incarnation,
@@ -318,16 +335,16 @@ fn load(conn: &Connection, id: &str) -> Result<RecoveryManifestRecord, RecoveryP
                 })
             },
         )
-        .collect::<Result<Vec<_>, RecoveryProblem>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     if members.len() != count || count == 0 {
-        return Err(MissingMember);
+        return Err((MissingMember, None));
     }
     let ids: BTreeSet<_> = members.iter().map(|m| m.run_id.as_str()).collect();
     if edges
         .iter()
         .any(|e| !ids.contains(e.from.as_str()) || !ids.contains(e.to.as_str()))
     {
-        return Err(MissingEdge);
+        return Err((MissingEdge, None));
     }
     Ok(RecoveryManifestRecord {
         manifest_id: id.into(),
