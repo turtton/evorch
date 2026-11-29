@@ -214,6 +214,7 @@ pub struct WorkspaceFeature {
     skills_generation: u64,
     detail_generation: u64,
     detail_generations: BTreeMap<u64, u64>,
+    detail_reset_tag: u64,
     next_tag: u64,
     /// Which request each tag stands for. Kept across a reset: a reply to a
     /// request sent before it is still delivered.
@@ -954,6 +955,7 @@ impl Feature for WorkspaceFeature {
     fn reset(&mut self) {
         self.model = SidebarModel::default();
         self.detail_generation += 1;
+        self.detail_reset_tag = self.next_tag;
         self.absent_details.clear();
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
@@ -973,6 +975,16 @@ impl Feature for WorkspaceFeature {
         // request and starts again from the first page if the modal still holds it.
         self.search.reset();
         self.stale = true;
+    }
+
+    fn query_sending(&mut self, tag: u64) {
+        // A read sees changes from before dispatch, not just before queueing.
+        // A reset still invalidates requests queued for the previous snapshot.
+        if tag > self.detail_reset_tag
+            && let Some(generation) = self.detail_generations.get_mut(&tag)
+        {
+            *generation = self.detail_generation;
+        }
     }
 
     fn event(&mut self, event: &UiEvent) {

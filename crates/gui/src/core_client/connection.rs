@@ -2,6 +2,8 @@
 //! schedules a stop. Only explicit human actions can issue state-changing wire
 //! commands, and a command with a lost reply is reconciled, never replayed.
 mod data;
+#[cfg(test)]
+mod detail_dispatch_tests;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -1033,6 +1035,11 @@ async fn send_feature(
             .await;
         }
         FeatureRequest::Query(query) => {
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .features
+                .query_sending(feature, tag);
             let result = client.query(query).await.map_err(|e| feature_error(&e));
             update(shared, ctx, |s| {
                 s.features.reply(feature, tag, FeatureReply::Query(result));
