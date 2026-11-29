@@ -708,6 +708,7 @@ pub fn tool_activity() -> workbench_protocol::namespaces::execution::ToolActivit
         input: Some(MessageContent::Inline {
             text: "command: cargo test".into(),
         }),
+        shell_poll_handle: Some("job-7".into()),
         elapsed_ms: 1200,
     }
 }

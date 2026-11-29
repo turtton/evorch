@@ -3,6 +3,7 @@ use super::*;
 use event_bus::{AgentRunPhase, LifecycleEvent as BusLifecycle, ToolEvent};
 use std::time::Duration;
 use storage::history::rows::{duration_ms, wall_clock_ns};
+use workbench_protocol::limits::MAX_NAME_BYTES;
 use workbench_protocol::namespaces::execution::{ToolActivityStatus, ToolActivityView};
 
 /// Below 2 MiB even with maximally escaped 16 KiB inline inputs and summaries.
@@ -20,6 +21,23 @@ impl LiveTool {
             .unwrap_or(u64::MAX);
         tool
     }
+}
+/// The `job-<n>` handle of a `shell {action:"poll", job_id}` call, read from the structured input.
+/// Anything else (other actions, other tools, malformed or oversized ids) yields `None`.
+fn shell_poll_handle(tool_name: &str, input: Option<&serde_json::Value>) -> Option<String> {
+    if tool_name != "shell" {
+        return None;
+    }
+    let input = input?;
+    if input.get("action")?.as_str()? != "poll" {
+        return None;
+    }
+    let handle = input.get("job_id")?.as_str()?;
+    let number = handle.strip_prefix("job-")?;
+    let valid = handle.len() <= MAX_NAME_BYTES
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit());
+    valid.then(|| handle.to_owned())
 }
 pub(super) fn relevant(kind: &EventKind) -> bool {
     matches!(
@@ -63,6 +81,7 @@ impl Projection {
                 #[cfg(test)]
                 self.activity_formats
                     .fetch_add(usize::from(input.is_some()), Ordering::Relaxed);
+                let shell_poll_handle = shell_poll_handle(&tool_name, input.as_ref());
                 let input = input
                     .as_ref()
                     .map(|v| storage::history::rows::tool_input(&tool_name, v, false));
@@ -90,6 +109,7 @@ impl Projection {
                         tool_name: formatted.tool_name,
                         input_summary: formatted.input_summary,
                         input: formatted.input,
+                        shell_poll_handle,
                         elapsed_ms: 0,
                     },
                     started_ns: wall_clock_ns(event.meta.wall_clock),
