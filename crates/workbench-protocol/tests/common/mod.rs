@@ -220,6 +220,11 @@ pub fn commands() -> Vec<Command> {
             root: "/work/project".into(),
         }),
         Command::Conversation(ConversationCommand::CreateExecution(send_chat())),
+        Command::Conversation(ConversationCommand::BranchThread {
+            project: project(),
+            thread: ThreadId::new("thr-fork").unwrap(),
+            fork_seed: fork_point(),
+        }),
         Command::Conversation(ConversationCommand::CreateGoal(SubmitGoal {
             project: project(),
             thread: thread(),
@@ -368,8 +373,28 @@ pub fn thread_summary() -> ThreadSummary {
         title: "Fix login".into(),
         state: ThreadState::WaitingForUser,
         lead_thread: Some(ThreadId::new("thr-lead").unwrap()),
+        branch_origin: None,
         revision: Revision(12),
         updated_at: UnixMillis(1_793_799_134_000),
+    }
+}
+
+pub fn fork_point() -> ForkSeed {
+    ForkSeed {
+        source_run_id: run(),
+        context_len: MessageCount(2),
+    }
+}
+
+pub fn branched_thread() -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId::new("thr-fork").unwrap(),
+        lead_thread: None,
+        branch_origin: Some(BranchOrigin {
+            parent_thread: thread(),
+            point: fork_point(),
+        }),
+        ..thread_summary()
     }
 }
 
@@ -444,6 +469,7 @@ pub fn message(content: MessageContent) -> CommittedMessage {
         role: MessageRole::Assistant,
         content,
         tool: None,
+        context_len: None,
         presentation: None,
     }
 }
@@ -477,6 +503,17 @@ pub fn artifacts_message() -> CommittedMessage {
                 },
             ],
         })),
+        ..message(MessageContent::Inline {
+            text: String::new(),
+        })
+    }
+}
+
+pub fn boundary_message() -> CommittedMessage {
+    CommittedMessage {
+        role: MessageRole::TurnBoundary,
+        index: Sequence(18),
+        context_len: Some(MessageCount(2)),
         ..message(MessageContent::Inline {
             text: String::new(),
         })
@@ -582,14 +619,14 @@ pub fn query_replies() -> Vec<QueryReply> {
             revision: Revision(1),
         }]))),
         QueryReply::Workspace(WorkspaceReply::Threads(page(vec![thread_summary()]))),
-        QueryReply::Workspace(WorkspaceReply::Thread(ThreadView {
+        QueryReply::Workspace(WorkspaceReply::Thread(Box::new(ThreadView {
             summary: thread_summary(),
             root_run: Some(run()),
             active_run: None,
             pending_questions: 1,
             pending_approvals: 0,
             queued_follow_ups: 2,
-        })),
+        }))),
         QueryReply::Execution(ExecutionReply::Runs(page(vec![run_summary()]))),
         QueryReply::Execution(ExecutionReply::ShellOutput(
             workbench_protocol::namespaces::execution::shell::ShellOutput {
@@ -616,6 +653,7 @@ pub fn query_replies() -> Vec<QueryReply> {
         QueryReply::Conversation(ConversationReply::CommittedHistory(page(vec![
             message(MessageContent::Inline { text: "hi".into() }),
             message(MessageContent::Body(body_ref())),
+            boundary_message(),
         ]))),
         QueryReply::Projection(ProjectionReply::Body(BodyChunk {
             body_id: BodyId::new("body-1").unwrap(),

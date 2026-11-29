@@ -205,6 +205,17 @@ pub(crate) fn get(conn: &Connection, lane_id: &str) -> Result<Option<LaneRecord>
         .optional()?)
 }
 
+/// The thread of every live lane, in lane ID order.
+pub(crate) fn live_thread_ids(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT thread_id FROM lanes WHERE {LIVE} ORDER BY lane_id"
+    ))?;
+    statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 /// Every live lane that a lead manages now, as `(lane_id, lead_thread_id)` in lane ID order.
 pub(crate) fn managed_lane_leads(conn: &Connection) -> Result<Vec<(String, String)>, StorageError> {
     let mut statement = conn.prepare(&format!(

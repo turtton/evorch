@@ -40,4 +40,3 @@ evorch test-support     dev     unassigned
 evorch tools            normal  19b
 gui    config           normal  19b
 gui    providers        normal  19b
-gui    workbench-host   normal  19b

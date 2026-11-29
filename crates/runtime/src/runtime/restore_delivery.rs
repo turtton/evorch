@@ -336,7 +336,8 @@ impl AgentRuntime {
 }
 
 pub(super) fn is_live(entry: &RunEntry) -> bool {
-    !entry.mailbox.is_closed()
+    entry.archived_waiting.is_none()
+        && !entry.mailbox.is_closed()
         && matches!(
             *entry.phase_rx.borrow(),
             AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting

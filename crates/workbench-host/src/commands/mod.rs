@@ -18,7 +18,8 @@ pub(crate) use invocation::InvocationRun;
 mod lanes;
 mod question;
 mod recovery;
-pub use recovery::RootRecoveryGuard;
+pub use recovery::{RootRecoveryActivity, RootRecoveryGuard};
+mod root;
 mod stop;
 mod types;
 
@@ -36,6 +37,19 @@ pub use types::{
     ChatInput, ComposerRole, ContinueInput, GoalInput, HostCommand, HostEvent, NoticeOutcome,
     PacketReference, ReferenceKind, RejectKind,
 };
+
+/// The sidebar's fallback for a wire send that may have to start a root.
+/// This is not part of the submitted input or its deduplication fingerprint.
+pub(crate) struct ReservedFork {
+    pub seed: runtime::ChatForkSeed,
+    pub role: Option<ComposerRole>,
+}
+
+impl ReservedFork {
+    fn role_differs(&self, role: ComposerRole) -> bool {
+        self.role.is_some_and(|saved| saved != role)
+    }
+}
 
 /// Per-thread state shared by the commands.
 ///
@@ -82,7 +96,7 @@ pub struct CommandService {
     team_writer: Option<storage::StorageHandle>,
     memory_config: Option<storage::StorageConfig>,
     sidebar_path: Option<PathBuf>,
-    recovering_roots: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    recovering_roots: recovery::PendingRoots,
     runtime: AgentRuntime,
     shell_cwd: Option<PathBuf>,
     handle: tokio::runtime::Handle,
@@ -326,10 +340,14 @@ impl CommandService {
         )
     }
 
+    fn stop_restart_requested(&self, thread: &str) -> bool {
+        self.bindings.stop_marked.contains(thread) || self.bindings.stopped_by_us.contains(thread)
+    }
+
     /// Whether a stop this host issued left a chat whose saved context is gone, so the
     /// next message may start it over instead of failing.
     pub fn can_restart_stopped(&self, thread: &str, error: &runtime::RuntimeError) -> bool {
-        (self.bindings.stop_marked.contains(thread) || self.bindings.stopped_by_us.contains(thread))
+        self.stop_restart_requested(thread)
             && matches!(
                 error,
                 runtime::RuntimeError::RunRestoreFailed {
@@ -447,15 +465,26 @@ impl CommandService {
 
     /// Run a command after host admission and submission deduplication.
     pub(crate) fn submit_authorized(&mut self, command: HostCommand) -> Vec<HostEvent> {
-        self.submit_authorized_tracked(command, None)
+        self.submit_authorized_tracked(command, None, None)
+    }
+
+    /// Drive the in-process Continue adapter without exposing it to wire input.
+    #[cfg(feature = "test-support")]
+    pub fn submit_automatic_continue_for_test(
+        &mut self,
+        mut input: ContinueInput,
+    ) -> Vec<HostEvent> {
+        input.automatic = true;
+        self.submit_authorized(HostCommand::ContinueChat(input))
     }
 
     pub(crate) fn submit_authorized_tracked(
         &mut self,
         command: HostCommand,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
-        let events = self.dispatch_authorized(command, restart);
+        let events = self.dispatch_authorized(command, restart, reserved_fork);
         self.publish_lane_bindings();
         events
     }
@@ -464,6 +493,7 @@ impl CommandService {
         &mut self,
         command: HostCommand,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
         if let Some(thread) = command.thread()
             && let Some(guard) = self.runtime.tombstone_guard()
@@ -531,7 +561,9 @@ impl CommandService {
             } => self.goal_control(|runtime| {
                 runtime.set_goal_checks_paused(&thread_id, &goal_id, paused)
             }),
-            HostCommand::SendChat(submission) => self.submit_chat(submission, false),
+            HostCommand::SendChat(submission) => {
+                self.submit_chat_config(submission, false, RunConfig::default(), reserved_fork)
+            }
             HostCommand::ContinueChat(continuation) => {
                 self.automatic_resume = continuation.automatic;
                 let events = self.submit_chat(

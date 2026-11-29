@@ -262,7 +262,7 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
                 "notification mode cannot use lane cursor/filter; after must be <=256 bytes",
             ));
         }
-        return match store.handle.lane_inbox(thread.clone(), after) {
+        return match store.handle.lane_lead_inbox(thread.clone(), after) {
             Ok(notices) => {
                 let next = notices.last().map(|n| n.notification_id.clone());
                 observed_result(

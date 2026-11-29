@@ -92,6 +92,7 @@ mod tests {
     #[test]
     fn compaction_summaries_outside_raw_messages_are_reserved_too() {
         let restored = crate::restore::RestoredState {
+            archive_cache_diagnostic: None,
             input_selection_transition: None,
             recovery_waits: Vec::new(),
             tool_descriptions: None,

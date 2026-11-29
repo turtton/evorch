@@ -5,12 +5,71 @@ use runtime::{Role, RunConfig, RunId};
 
 use crate::lane::TeamSource;
 
-use super::{ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind};
+use super::{
+    ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind, ReservedFork,
+};
 
 #[cfg(test)]
 mod tests;
 
 impl CommandService {
+    /// Reject a known first-send role mismatch before committing attachments
+    /// or saving the model choice. A bare binding is not a saved chat.
+    pub(crate) fn preflight_fork_role(
+        &self,
+        submission: &ChatInput,
+        fork: &ReservedFork,
+    ) -> Result<(), (RejectKind, String)> {
+        if !fork.role_differs(submission.composer_role) {
+            return Ok(());
+        }
+        let thread = &submission.thread_id;
+        if self.root_recovery_pending(thread) {
+            return Err((
+                RejectKind::Busy,
+                "restart_busy: restoring conversation; retry the same request".into(),
+            ));
+        }
+        let unavailable =
+            |error: &dyn std::fmt::Display| (RejectKind::Unavailable, error.to_string());
+        let existing = if let Some(run) = self.bindings.root_of(thread) {
+            use event_bus::AgentRunPhase::{Pending, Running, Waiting};
+            let live = self
+                .runtime
+                .inspect_agent(run)
+                .is_ok_and(|r| matches!(r.phase, Pending | Running | Waiting));
+            let may_restart = self.stop_restart_requested(thread);
+            if live && !may_restart {
+                true
+            } else {
+                let saved = self
+                    .runtime
+                    .with_storage_reader(|db| db.run_context_meta(&run.to_string()))
+                    .map_err(|error| unavailable(&error))?
+                    .flatten()
+                    .is_some();
+                // With Stop already requested, a live, unsaved root can still
+                // settle into the no-context restart path during preparation.
+                if live && !saved {
+                    return Err((
+                        RejectKind::Busy,
+                        "the previous branch run is stopping; retry after it settles".into(),
+                    ));
+                }
+                saved
+            }
+        } else {
+            self.runtime
+                .latest_chat_run(thread)
+                .map_err(|error| unavailable(&error))?
+                .is_some()
+        };
+        if !existing {
+            return Err((RejectKind::Invalid, FORK_ROLE_MISMATCH.into()));
+        }
+        Ok(())
+    }
+
     /// A user `/continue` renews the automatic-wake budget; a runtime-requested
     /// resume only delivers the reports/questions held for the root.
     pub(super) fn resume_chat(
@@ -54,7 +113,7 @@ impl CommandService {
         submission: ChatInput,
         resume_only: bool,
     ) -> Vec<HostEvent> {
-        self.submit_chat_config(submission, resume_only, RunConfig::default())
+        self.submit_chat_config(submission, resume_only, RunConfig::default(), None)
     }
 
     pub(super) fn submit_chat_config(
@@ -62,12 +121,33 @@ impl CommandService {
         submission: ChatInput,
         resume_only: bool,
         mut initial: RunConfig,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
         if self.root_recovery_pending(&submission.thread_id) {
             return vec![HostEvent::chat_rejected(
                 &submission.thread_id,
                 RejectKind::Busy,
                 "restart_busy: restoring conversation; retry the same request",
+            )];
+        }
+        if self
+            .runtime
+            .retained_chat_root(&submission.thread_id)
+            .is_some()
+        {
+            // Only explicit wire ingress owns the sidebar proof and the split
+            // required to deliver without holding CommandHost.
+            if resume_only && self.automatic_resume {
+                return vec![HostEvent::ChatNotice {
+                    outcome: NoticeOutcome::NotApplied,
+                    thread_id: submission.thread_id,
+                    text: "Automatic continuation was not applied to a retained wait".into(),
+                }];
+            }
+            return vec![HostEvent::chat_rejected(
+                &submission.thread_id,
+                RejectKind::Busy,
+                "retained conversation requires explicit host delivery; retry the same request",
             )];
         }
         if !resume_only {
@@ -420,9 +500,23 @@ impl CommandService {
                 text: "No conversation to continue; send a message first".into(),
             }];
         }
+        // Existing live and recoverable roots returned above. A stopped root
+        // that never saved context may fall through here even with a binding.
+        let seed = match (submission.fork_seed, reserved_fork) {
+            (None, Some(fork)) => {
+                if fork.role_differs(submission.composer_role) {
+                    return vec![HostEvent::chat_rejected(
+                        &thread_id,
+                        RejectKind::Invalid,
+                        FORK_ROLE_MISMATCH,
+                    )];
+                }
+                Some(fork.seed)
+            }
+            (seed, _) => seed,
+        };
         let worker = submission.composer_role == ComposerRole::Worker;
-        let _guard = self.handle.enter();
-        let run_id = self.runtime.delegate_chat_seeded(
+        let run_id = self.start_chat_root(
             &thread_id,
             match submission.composer_role {
                 ComposerRole::Worker => Role::Worker,
@@ -437,15 +531,15 @@ impl CommandService {
                 model_preference: submission.model_preference.selection().flatten(),
                 ..initial
             },
-            submission.fork_seed,
+            seed,
         );
         let run_id = match run_id {
             Ok(run_id) => run_id,
-            Err(error) => {
+            Err((kind, reason)) => {
                 return vec![HostEvent::ChatRejected {
-                    kind: RejectKind::Failed,
+                    kind,
                     thread_id,
-                    reason: error.to_string(),
+                    reason,
                 }];
             }
         };
@@ -463,3 +557,5 @@ impl CommandService {
         }]
     }
 }
+
+const FORK_ROLE_MISMATCH: &str = "chat role differs from the reserved branch role";

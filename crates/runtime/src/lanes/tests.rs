@@ -823,6 +823,68 @@ async fn real_turn_without_report_reorders_lanes_but_list_reads_do_not_touch_act
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_activity_write_failure_is_not_masked_by_stop() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    f.activity_time(100);
+    let run = f
+        .runtime
+        .open_lane(lead, "activity", brief())
+        .unwrap()
+        .root_run_id;
+    f.phase(run, AgentRunPhase::Waiting).await;
+
+    rusqlite::Connection::open(f._dir.path().join("lanes.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_lane_activity BEFORE UPDATE OF last_activity_at_ns ON lanes
+             WHEN NEW.latest_report_seq = OLD.latest_report_seq
+             BEGIN SELECT RAISE(FAIL, 'injected lane activity failure'); END;",
+        )
+        .unwrap();
+    let execution = f.runtime.execution_snapshot(run).unwrap();
+    let (failed, reached) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    f.runtime.on_execution(
+        crate::runtime::HookPoint::LaneActivityFailed,
+        &execution,
+        move || {
+            failed.send(()).unwrap();
+            tokio::task::block_in_place(|| {
+                let _ = resume.recv();
+            });
+        },
+    );
+    f.activity_time(200);
+    f.runtime.send_message(run, "another turn".into()).unwrap();
+    reached.await.unwrap();
+    // Stop is delivered after SQLite rejected the write, not before validation.
+    f.runtime.stop(run, crate::StopScope::SelfOnly).unwrap();
+    drop(release);
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = f.events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+            && matches!(
+                to,
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+            )
+        {
+            assert_eq!(to, AgentRunPhase::Error, "{reason:?}");
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|message| message.contains("injected lane activity failure")),
+                "{reason:?}"
+            );
+            break;
+        }
+    }
+    f.cancel(lead).await;
+}
+
 #[tokio::test]
 async fn lane_child_message_restore_preserves_scope_and_rejects_nested_open() {
     let mut f = Fixture::new();

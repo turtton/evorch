@@ -953,12 +953,12 @@ impl Projection {
                         &q.page,
                     )?,
                 ),
-                WorkspaceQuery::GetThread(q) => WorkspaceReply::Thread(
+                WorkspaceQuery::GetThread(q) => WorkspaceReply::Thread(Box::new(
                     m.threads
                         .get(q.thread.as_str())
                         .cloned()
                         .ok_or_else(|| queries::error(ErrorCode::NotFound, "unknown thread"))?,
-                ),
+                )),
                 _ => return Err(area_owned()),
             })
         })

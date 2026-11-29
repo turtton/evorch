@@ -604,6 +604,119 @@ fn durations_match_in_indexed_live_and_legacy_history_for_all_tool_names() {
     assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
 }
 
+#[test]
+fn completed_turns_are_stable_rows_across_live_indexed_and_legacy_history() {
+    use workbench_protocol::wire::MessageCount;
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    let boundary = |context_len| {
+        save(
+            &f,
+            LifecycleEvent::TurnCompleted {
+                run_id: "run-1".into(),
+                context_len,
+            },
+        )
+    };
+    append(&f, "first reply");
+    boundary(2);
+    boundary(2);
+    append(&f, "second reply");
+    boundary(4);
+    boundary(2);
+    append(&f, "later reply");
+    let indexed = read_all(&f, HistoryDirection::Forward, true);
+    assert_eq!(
+        indexed
+            .iter()
+            .map(|m| (m.index, m.role, m.context_len))
+            .collect::<Vec<_>>(),
+        [
+            (Sequence(0), MessageRole::Assistant, None),
+            (
+                Sequence(1),
+                MessageRole::TurnBoundary,
+                Some(MessageCount(2))
+            ),
+            (Sequence(2), MessageRole::Assistant, None),
+            (
+                Sequence(3),
+                MessageRole::TurnBoundary,
+                Some(MessageCount(4))
+            ),
+            (Sequence(4), MessageRole::Assistant, None),
+        ]
+    );
+    for message in indexed
+        .iter()
+        .filter(|m| m.role == MessageRole::TurnBoundary)
+    {
+        message.validate().unwrap();
+    }
+    let live: Vec<_> = (0..indexed.len())
+        .map(|_| next_message(&f, &mut sub))
+        .collect();
+    assert_eq!(live, indexed);
+    assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
+    dirty(&f);
+    assert_eq!(read_all(&f, HistoryDirection::Forward, false), indexed);
+    rebuild(&f);
+    assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
+}
+
+#[test]
+fn delivered_follow_up_keeps_its_acceptance_position_before_an_older_turn_boundary() {
+    let f = current_thread_fixture();
+    append(&f, "first reply");
+    save(
+        &f,
+        LifecycleEvent::TurnCompleted {
+            run_id: "run-1".into(),
+            context_len: 2,
+        },
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("host.db")).unwrap();
+    db.execute_batch("
+        UPDATE events SET wall_clock_ns=id+2 WHERE run_id='run-1';
+        INSERT INTO host_input_receipts(prompt_id,run_id,root_run_id,text,status,accepted_at_ns,status_at_ns,acceptance_seq)
+        VALUES ('s1','run-1','run-1','initial input','delivered',1,1,1),
+               ('s2','run-1','run-1','accepted during generation','accepted',2,2,2);
+    ").unwrap();
+    rebuild(&f);
+    let no_delivery = read_all(&f, HistoryDirection::Backward, true);
+    assert_eq!(
+        no_delivery.iter().map(|m| m.role).collect::<Vec<_>>(),
+        [
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::TurnBoundary
+        ]
+    );
+
+    // The checkpoint ends before S2's delivery. Once delivered, the transcript
+    // still sorts S2 by its earlier acceptance time, not by the checkpoint cut.
+    db.execute("UPDATE host_input_receipts SET status='delivered', status_at_ns=(SELECT MAX(wall_clock_ns)+1 FROM events WHERE run_id='run-1') WHERE prompt_id='s2'", []).unwrap();
+    let indexed = read_all(&f, HistoryDirection::Backward, true);
+    assert_eq!(
+        indexed.iter().map(|m| m.role).collect::<Vec<_>>(),
+        [
+            MessageRole::User,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::TurnBoundary
+        ]
+    );
+    assert_eq!(
+        indexed[1].content,
+        MessageContent::Inline {
+            text: "accepted during generation".into()
+        }
+    );
+    assert_eq!(indexed[3].context_len, no_delivery[2].context_len);
+    dirty(&f);
+    assert_eq!(read_all(&f, HistoryDirection::Forward, false), indexed);
+}
+
 fn thread_history(thread: &str, limit: u32) -> Query {
     let Query::Conversation(ConversationQuery::ReadCommittedHistory(mut q)) =
         history(PageRequest {

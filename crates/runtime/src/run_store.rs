@@ -6,7 +6,7 @@ use storage::{
     Database, RunContextRecord, RunLedgerEntry, StorageConfig, StorageError, StorageHandle,
 };
 
-use crate::RunId;
+use crate::{Role, RunId};
 
 pub struct RunStore {
     pub(crate) db_path: std::path::PathBuf,
@@ -17,6 +17,19 @@ pub struct RunStore {
     /// Reserved before any send, even if a component is activated much later.
     pub(crate) next_recovery_message_id: u64,
     pub(crate) restore_gate: Mutex<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl crate::AgentRuntime {
+    /// Report the state of the connection shared by title and body search,
+    /// without being affected by readers on other connections.
+    pub fn has_run_store_transaction_for_test(&self) -> Result<bool, StorageError> {
+        self.shared
+            .run_store
+            .get()
+            .ok_or_else(|| StorageError::Io("run store unavailable".into()))?
+            .with_database(storage::test_support::has_active_transaction)
+    }
 }
 
 impl RunStore {
@@ -251,6 +264,28 @@ impl RunStore {
             .lock()
             .map_err(|error| StorageError::Io(error.to_string()))?
             .latest_terminal_run_context(name)
+    }
+
+    pub(crate) fn latest_terminal_chat_for_role(
+        &self,
+        thread_id: &str,
+        role: Role,
+    ) -> Result<Option<RunContextRecord>, StorageError> {
+        self.with_database(|db| {
+            let record =
+                db.latest_terminal_run_context(&format!("chat:{}:{thread_id}", role.name()))?;
+            if record.is_some() || role != Role::Advisor {
+                return Ok(record);
+            }
+            for legacy in ["Oracle", "oracle"] {
+                if let Some(record) =
+                    db.latest_terminal_run_context(&format!("chat:{legacy}:{thread_id}"))?
+                {
+                    return Ok(Some(record));
+                }
+            }
+            Ok(None)
+        })
     }
 
     pub(crate) fn bound_root_terminal(

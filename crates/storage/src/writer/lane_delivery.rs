@@ -83,6 +83,17 @@ impl StorageHandle {
             crate::repo::lane_delivery::inbox(conn, &destination, &after)
         })
     }
+    /// The lead's notification listing: [`Self::lane_inbox`] minus acknowledged notices
+    /// of closed lanes. Unread notices are never hidden.
+    pub fn lane_lead_inbox(
+        &self,
+        destination: String,
+        after: String,
+    ) -> Result<Vec<LaneNotification>, StorageError> {
+        self.lane_job(false, move |conn| {
+            crate::repo::lane_delivery::lead_inbox(conn, &destination, &after)
+        })
+    }
     /// Reads the durable epoch/Stop/owner without creating a binding. Use its epoch
     /// for rebind/claim after restart, including when the previous bind reply was lost.
     pub fn lane_delivery_destination(

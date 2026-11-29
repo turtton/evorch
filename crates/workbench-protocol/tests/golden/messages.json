@@ -99,5 +99,18 @@
       "status": "failed",
       "tool_name": "shell"
     }
+  },
+  "turn_boundary": {
+    "content": {
+      "payload": {
+        "text": ""
+      },
+      "type": "inline"
+    },
+    "context_len": "2",
+    "index": "18",
+    "role": "turn_boundary",
+    "run": "run-1",
+    "thread": "thr-1"
   }
 }

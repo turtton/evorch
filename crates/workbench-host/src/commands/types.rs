@@ -161,6 +161,8 @@ pub enum RejectKind {
     Invalid,
     /// Storage could not be read; the same request may succeed later.
     Unavailable,
+    /// Persisted conversation history cannot safely be restored.
+    RestoreBlocked,
     /// The runtime or storage failed.
     Failed,
 }

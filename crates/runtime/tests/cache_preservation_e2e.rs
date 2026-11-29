@@ -2432,6 +2432,7 @@ async fn forks_inherit_expanded_text_unchanged_and_each_branch_keeps_its_own_wir
             text_response("source two"),
             text_response("fork one"),
             text_response("fork one more"),
+            text_response("source three"),
             text_response("plain fork one"),
             text_response("plain fork more"),
         ],
@@ -2511,6 +2512,11 @@ async fn forks_inherit_expanded_text_unchanged_and_each_branch_keeps_its_own_wir
         through_phase(&mut harness.receiver, fork, AgentRunPhase::Waiting).await,
     ]
     .concat();
+    harness
+        .runtime
+        .send_message(source, "third source turn".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, source, AgentRunPhase::Waiting).await);
     let plain = harness
         .runtime
         .delegate_chat_seeded(
@@ -2538,10 +2544,37 @@ async fn forks_inherit_expanded_text_unchanged_and_each_branch_keeps_its_own_wir
     }
 
     let requests = chat_requests(&harness);
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     let expanded_start = skill.expanded(start);
     // Source branch: its own prefix is stable.
     assert_append_only(CacheProtocol::OpenAi, &requests[0], &requests[1]).unwrap();
+    assert_append_only(CacheProtocol::OpenAi, &requests[1], &requests[4]).unwrap();
+    let source_completed = completed_requests(&events, source);
+    let fork_completed = completed_requests(&fork_events, fork);
+    assert_eq!(source_completed.len(), 3);
+    assert_eq!(fork_completed.len(), 2);
+    eprintln!("source (input, cached)={source_completed:?}; fork={fork_completed:?}");
+    assert_append_only(CacheProtocol::OpenAi, &requests[0], &requests[2]).unwrap();
+    // The second source request is the first to cache the first assistant reply.
+    let mut through_boundary = requests[1].clone();
+    let messages = through_boundary["messages"].as_array_mut().unwrap();
+    let next = messages.pop().unwrap();
+    assert_eq!(next["role"], "user");
+    assert!(next.to_string().contains("second source turn"));
+    assert_eq!(messages.last().unwrap()["role"], "assistant");
+    assert!(messages.last().unwrap().to_string().contains("source one"));
+    assert_append_only(CacheProtocol::OpenAi, &through_boundary, &requests[2]).unwrap();
+    assert!(fork_completed[0].1 > source_completed[0].0 && source_completed[0].0 > 0);
+    assert!(source_completed[1].1 >= source_completed[0].0);
+    assert!(source_completed[2].1 >= source_completed[1].0);
+    assert_eq!(
+        user_contents(&requests[4]),
+        [
+            expanded_start.clone(),
+            "second source turn".into(),
+            "third source turn".into()
+        ]
+    );
     // The fork starts from the inherited bytes and adds only the new input, expanded once.
     assert_eq!(
         user_contents(&requests[2]),
@@ -2559,17 +2592,15 @@ async fn forks_inherit_expanded_text_unchanged_and_each_branch_keeps_its_own_wir
         .expect("a branch keeps its own prefix");
     // A rewind with plain words adds no block: the inherited one is not expanded again.
     assert_eq!(
-        user_contents(&requests[4]),
+        user_contents(&requests[5]),
         [expanded_start.clone(), "Rewind words".to_owned()]
     );
-    assert_eq!(requests[4].to_string().matches("<skill name=").count(), 1);
-    assert_append_only(CacheProtocol::OpenAi, &requests[4], &requests[5])
+    assert_eq!(requests[5].to_string().matches("<skill name=").count(), 1);
+    assert_append_only(CacheProtocol::OpenAi, &requests[5], &requests[6])
         .expect("a rewound branch keeps its own prefix");
     // The inherited message is byte-identical in the source and in both branches.
     assert_eq!(user_contents(&requests[0])[0], expanded_start);
     // Later requests of a branch reuse its cached input (the mock's cache follows the input).
-    let fork_completed = completed_requests(&fork_events, fork);
-    assert_eq!(fork_completed.len(), 2);
     assert!(fork_completed[1].1 >= fork_completed[0].0);
     let plain_completed = completed_requests(&plain_events, plain);
     assert_eq!(plain_completed.len(), 2);

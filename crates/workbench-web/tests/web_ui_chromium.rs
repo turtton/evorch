@@ -866,11 +866,6 @@ impl UiBackend {
 }
 
 impl WorkbenchBackend for UiBackend {
-    /// No secrets in this fake world; the output passes unchanged.
-    fn protect_output(&self, output: Value) -> Value {
-        output
-    }
-
     async fn handle_request(
         &self,
         _session: &WebSession,
@@ -2156,6 +2151,87 @@ async fn web_workbench_main_flows_in_chromium() {
         json!([]),
         "CSP violations or script errors"
     );
+    browser.close().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+fn boundary_row(index: usize, count: u64) -> Value {
+    json!({
+        "thread": "thr-1", "run": "run-root", "index": index.to_string(),
+        "role": "turn_boundary", "context_len": count.to_string(),
+        "content": { "type": "inline", "payload": { "text": "" } },
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chrome or Chromium; run with --run-ignored only (CI browser-e2e job)"]
+async fn completed_turns_do_not_create_history_or_live_message_elements() {
+    let backend = Arc::new(UiBackend::new());
+    {
+        let mut world = backend.world.lock().unwrap();
+        world.history[224] = boundary_row(224, 2);
+        world.expire_snapshot_once = false;
+    }
+    let server = WebServer::start(
+        WebServerConfig {
+            enabled: true,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        },
+        Arc::clone(&backend),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let mut browser = launch_browser(profile.path()).await;
+    let ui = Driver {
+        page: browser
+            .new_page(format!("http://{}/#/t/thr-1", server.local_addr()))
+            .await
+            .unwrap(),
+        screenshots: None,
+    };
+    ui.wait(
+        r##"() => document.querySelector('#conn[data-state="live"]')
+        && document.querySelector('.msg[data-key="run-root#223"]')
+        && document.querySelector('.msg[data-key="run-root#225"]')"##,
+    )
+    .await;
+    assert_eq!(
+        ui.eval(
+            r##"document.querySelector('.msg[data-key="run-root#224"]') === null
+            && document.querySelectorAll(".messages .msg").length === 49"##
+        )
+        .await,
+        true
+    );
+
+    backend.commit_reply("before the live boundary");
+    let before_count = ui.wait(
+        r##"() => document.querySelector(".messages .msg:last-child")?.textContent.includes("before the live boundary")
+            && document.querySelectorAll(".messages .msg").length"##,
+    ).await.as_u64().unwrap();
+    let reads = backend.world.lock().unwrap().history_reads;
+    {
+        let mut world = backend.world.lock().unwrap();
+        let message = boundary_row(world.history.len(), 4);
+        world.history.push(message.clone());
+        world.publish(json!({"type": "message_committed", "payload": {"message": message}}));
+    }
+    backend.commit_reply("after the live boundary");
+    let rows = ui
+        .wait(
+            r##"() => {
+        const rows = [...document.querySelectorAll(".messages .msg")];
+        return rows.at(-1)?.textContent.includes("after the live boundary") &&
+            [rows.length, rows.at(-2).textContent.includes("before the live boundary"),
+                !document.querySelector('.msg[data-key="run-root#231"]')];
+    }"##,
+        )
+        .await;
+    assert_eq!(rows, json!([before_count + 1, true, true]));
+    assert_eq!(backend.world.lock().unwrap().history_reads, reads);
     browser.close().await.unwrap();
     server.shutdown().await.unwrap();
 }

@@ -81,6 +81,10 @@ pub enum LedgerVerification {
 /// Runtime preflight remains authoritative; this port cannot grant execution authority.
 pub trait RecipeSource: Send + Sync + 'static {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes>;
+    /// Only a new inspection may repair a missing retained binding.
+    fn collect_for_admission(&self) -> AdminIo<'_, ObservedRecipes> {
+        self.collect()
+    }
     fn collect_for_preparation<'a>(
         &'a self,
         _cause: &'a mut Option<crate::restart::PreparationCause>,

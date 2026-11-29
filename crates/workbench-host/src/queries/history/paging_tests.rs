@@ -55,6 +55,7 @@ fn storage_descriptor_encoding_is_the_legacy_raw_byte_cap_measure() {
                     }),
                     tool: (role == Role::Tool).then(|| tool.clone()),
                     presentation: (role == Role::Artifacts).then(|| presentation.clone()),
+                    context_len: None,
                 };
                 let raw = RawMessage::from(descriptor.clone());
                 assert_eq!(
@@ -147,6 +148,7 @@ fn the_budget_of_a_card_covers_the_view_it_expands_to() {
         input: None,
         tool: None,
         presentation: Some(row),
+        context_len: None,
     };
     let mut never = |_: &[storage::BodyRef]| -> Result<Vec<_>, storage::StorageError> {
         panic!("no body is stored")

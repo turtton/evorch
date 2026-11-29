@@ -415,6 +415,17 @@ impl AgentRuntime {
         }
         Ok(())
     }
+
+    pub(super) fn check_automatic_archive_reservation(
+        &self,
+        reservation: &AutomaticActivationReservation,
+        id: &str,
+    ) -> Result<(), RuntimeError> {
+        if reservation.0.manifest != id {
+            return Err(error("foreign archive reservation"));
+        }
+        self.check_automatic_activation(reservation)
+    }
     /// Memory-only admission. The continuation persists the marker at this
     /// expected revision; the activation writer independently checks it.
     pub fn reserve_manual_activation(

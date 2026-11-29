@@ -3,8 +3,8 @@ use runtime::quiesce::LifecycleInterrupt;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Version 3 allows verified lifecycle interruption receipts in the snapshot.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+/// Version 4 includes lifecycle interruption receipts and retained archive Waiting endpoints.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(30);
 

@@ -117,6 +117,15 @@ pub fn chat(submission: &str, text: &str) -> Command {
 
 /// Waits for the run's own event; resyncs are answered by a fresh snapshot.
 pub async fn until_waiting(client: &WorkbenchClient, subscription: &mut Subscription, run: &str) {
+    until_phase(client, subscription, run, RunPhase::WaitingForUser).await;
+}
+
+async fn until_phase(
+    client: &WorkbenchClient,
+    subscription: &mut Subscription,
+    run: &str,
+    phase: RunPhase,
+) {
     while let Some(event) = subscription.next().await {
         if let UiEvent::Projection(
             workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { .. },
@@ -129,7 +138,7 @@ pub async fn until_waiting(client: &WorkbenchClient, subscription: &mut Subscrip
                 })
                 .await
                 .unwrap();
-            if waiting_in_snapshot(subscription, run) {
+            if phase_in_snapshot(subscription, run, phase) {
                 return;
             }
             continue;
@@ -138,7 +147,7 @@ pub async fn until_waiting(client: &WorkbenchClient, subscription: &mut Subscrip
             && summary.id.as_str() == run
         {
             match summary.phase {
-                RunPhase::WaitingForUser => return,
+                current if current == phase => return,
                 RunPhase::Failed | RunPhase::Cancelled | RunPhase::Done => {
                     panic!("run ended: {:?}", summary.phase)
                 }
@@ -150,6 +159,10 @@ pub async fn until_waiting(client: &WorkbenchClient, subscription: &mut Subscrip
 }
 
 pub fn waiting_in_snapshot(subscription: &Subscription, run: &str) -> bool {
+    phase_in_snapshot(subscription, run, RunPhase::WaitingForUser)
+}
+
+fn phase_in_snapshot(subscription: &Subscription, run: &str, phase: RunPhase) -> bool {
     subscription
         .started()
         .initial_page
@@ -157,7 +170,7 @@ pub fn waiting_in_snapshot(subscription: &Subscription, run: &str) -> bool {
         .is_some_and(|page| {
             page.items.iter().any(|item| {
                 matches!(item, SnapshotItem::Run(summary)
-                    if summary.id.as_str() == run && summary.phase == RunPhase::WaitingForUser)
+                    if summary.id.as_str() == run && summary.phase == phase)
             })
         })
 }
@@ -187,28 +200,49 @@ pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
     drive(artifact, true, true, false)
 }
 
+async fn finish_turn(
+    client: &WorkbenchClient,
+    run: &str,
+    gate: &ResponseGate,
+    arrivals: &std::sync::mpsc::Receiver<()>,
+) {
+    arrivals.recv().expect("the provider received the request");
+    // A short Running -> Waiting turn can leave no RunChanged if its
+    // subscription still projects the previous Waiting state. Observe the
+    // in-flight baseline before releasing the real provider response.
+    let mut events = client
+        .subscribe(Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .await
+        .unwrap();
+    if !phase_in_snapshot(&events, run, RunPhase::Running) {
+        until_phase(client, &mut events, run, RunPhase::Running).await;
+    }
+    gate.release();
+    until_waiting(client, &mut events, run).await;
+    events.unsubscribe().await.unwrap();
+}
+
 fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bool) -> Evidence {
     let env = IsolatedEnv::new();
     let (gate, arrivals) = ResponseGate::new();
-    let first = ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]);
-    let first_turn = if in_flight {
-        first.with_gate(gate.clone())
-    } else {
-        first
-    };
-    let mut scripts = vec![first_turn];
-    scripts.push(ScriptedResponse::text_stream(
-        "turn-2",
-        "mock-model",
-        ["second"],
-    ));
-    scripts.push(ScriptedResponse::text_stream(
-        "turn-3",
-        "mock-model",
-        ["third"],
-    ));
+    let (second_gate, second_arrivals) = ResponseGate::new();
+    let (third_gate, third_arrivals) = ResponseGate::new();
+    let scripts = vec![
+        ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]).with_gate(gate.clone()),
+        ScriptedResponse::text_stream("turn-2", "mock-model", ["second"])
+            .with_gate(second_gate.clone()),
+        ScriptedResponse::text_stream("turn-3", "mock-model", ["third"])
+            .with_gate(third_gate.clone()),
+    ];
     let provider = MockProvider::scripted(scripts);
-    let _release = ReleaseOnDrop(gate.clone());
+    let _release = [
+        ReleaseOnDrop(gate.clone()),
+        ReleaseOnDrop(second_gate.clone()),
+        ReleaseOnDrop(third_gate.clone()),
+    ];
     env.write_product_config(&provider.base_url(), KEY_ENV);
     let resolver_marker = env.config_dir().join("resolver-count");
     let selector = if resolved {
@@ -270,7 +304,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
                 .recv()
                 .expect("the provider received the first request");
         } else {
-            until_waiting(&desktop, &mut events, &run).await;
+            finish_turn(&desktop, &run, &gate, &arrivals).await;
         }
         eprintln!("public restart: first turn observed (in_flight={in_flight})");
         if queued {
@@ -423,7 +457,10 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
             until_waiting(&desktop, &mut events, &run).await;
         }
         eprintln!("public restart: restored run is waiting");
-        for (submission, text) in [("second", "continue"), ("third", "continue again")] {
+        for (submission, text, gate, arrivals) in [
+            ("second", "continue", &second_gate, &second_arrivals),
+            ("third", "continue again", &third_gate, &third_arrivals),
+        ] {
             let reply = desktop
                 .command(chat(submission, text))
                 .await
@@ -433,7 +470,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
                 run,
                 "the follow-up continues the captured run, not a cold conversation"
             );
-            until_waiting(&desktop, &mut events, &run).await;
+            finish_turn(&desktop, &run, gate, arrivals).await;
             eprintln!("public restart: observed follow-up {submission}");
         }
         (epoch_after, None)

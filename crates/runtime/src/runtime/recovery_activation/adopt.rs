@@ -260,11 +260,9 @@ impl AgentRuntime {
             if !member.resume && intent.active && intent.stop_reason.is_none() {
                 return Err(error("prepared terminal endpoint is active"));
             }
-            if !matches!(
-                record.recipe.policy,
-                crate::quiesce::ResumePolicy::CoreOwned
-            ) || record.recipe.settings_reference
-                != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE
+            if !record.recipe.policy.core_owned()
+                || record.recipe.settings_reference
+                    != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE
             {
                 return Err(error("prepared member requires current core authority"));
             }
@@ -311,34 +309,42 @@ impl AgentRuntime {
                 snapshot: member.snapshot.clone(),
             });
         }
-        let records = sources.iter().map(|s| s.record.clone()).collect::<Vec<_>>();
-        if super::super::recovery_graph::edges(&records) != proof.manifest().edges {
-            return Err(error("prepared graph edges changed"));
-        }
-        for source in &sources {
-            let mut cursor = source.record.run_id;
-            let mut seen = BTreeSet::new();
-            loop {
-                if !seen.insert(cursor) {
-                    return Err(error("cyclic prepared graph"));
-                }
-                let parent = records
-                    .iter()
-                    .find(|r| r.run_id == cursor)
-                    .ok_or_else(|| error("incomplete prepared graph"))?;
-                if parent.recipe.policy != source.record.recipe.policy {
-                    return Err(error("prepared graph policy mismatch"));
-                }
-                if let Some(id) = parent.parent {
-                    cursor = id;
-                } else {
-                    break;
-                }
-            }
-            if cursor != source.record.root {
-                return Err(error("prepared root mismatch"));
-            }
-        }
+        validate_graph_sources(&sources, &proof.manifest().edges)?;
         Ok(sources)
     }
+}
+
+pub(super) fn validate_graph_sources(
+    sources: &[RecoverySource],
+    edges: &[storage::recovery::RecoveryEdge],
+) -> Result<(), RuntimeError> {
+    let records = sources.iter().map(|s| s.record.clone()).collect::<Vec<_>>();
+    if super::super::recovery_graph::edges(&records) != edges {
+        return Err(error("prepared graph edges changed"));
+    }
+    for source in sources {
+        let mut cursor = source.record.run_id;
+        let mut seen = BTreeSet::new();
+        loop {
+            if !seen.insert(cursor) {
+                return Err(error("cyclic prepared graph"));
+            }
+            let parent = records
+                .iter()
+                .find(|r| r.run_id == cursor)
+                .ok_or_else(|| error("incomplete prepared graph"))?;
+            if parent.recipe.policy != source.record.recipe.policy {
+                return Err(error("prepared graph policy mismatch"));
+            }
+            if let Some(id) = parent.parent {
+                cursor = id;
+            } else {
+                break;
+            }
+        }
+        if cursor != source.record.root {
+            return Err(error("prepared root mismatch"));
+        }
+    }
+    Ok(())
 }

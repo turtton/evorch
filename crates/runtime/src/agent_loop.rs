@@ -433,7 +433,10 @@ pub(crate) async fn run_agent(
         || shared
             .upgrade()
             .is_some_and(|runtime| runtime.benchmark_recording.get().is_some());
-    let restored = task.restored.take();
+    let mut restored = task.restored.take();
+    let archive_cache_diagnostic = restored
+        .as_mut()
+        .and_then(|state| state.archive_cache_diagnostic.take());
     let input_selection_transition = restored
         .as_ref()
         .and_then(|s| s.input_selection_transition.clone());
@@ -482,6 +485,12 @@ pub(crate) async fn run_agent(
         .map(|restored| restored.project_rule_injections.clone())
         .unwrap_or_default();
     let history_only = task.start == RunStart::Resume;
+    let prompt_after_recovery_waits = !history_only
+        && !recovery_waits.is_empty()
+        && task.initial_prompt_id.is_some()
+        && restored
+            .as_ref()
+            .is_some_and(|state| state.trigger.is_none());
     let boundary_pending = restored
         .as_ref()
         .is_some_and(|state| state.boundary_pending)
@@ -525,7 +534,7 @@ pub(crate) async fn run_agent(
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
                     Some(trigger) => context.push_user(&messages::format_agent_message(&trigger)),
-                    None if !history_only => {
+                    None if !history_only && !prompt_after_recovery_waits => {
                         context.push_user(&task.prompt);
                         restored_prompt_index = Some(context.messages.len() - 1);
                     }
@@ -599,7 +608,9 @@ pub(crate) async fn run_agent(
         let known = state.host_inputs().contains(&prompt_id);
         match restored_prompt_index {
             Some(index) => state.host_inputs().append(prompt_id, index),
-            None if !known && !is_restored && !benchmark_replay && !history_only => {
+            None if prompt_after_recovery_waits
+                || (!known && !is_restored && !benchmark_replay && !history_only) =>
+            {
                 state.initial_prompt_pending = Some(prompt_id);
             }
             None => {}
@@ -1070,7 +1081,9 @@ pub(crate) async fn run_agent(
                 return;
             }
         }
-        state.execute().await;
+        state
+            .execute(archive_cache_diagnostic, prompt_after_recovery_waits)
+            .await;
     }
     .await;
     state.finalize().await;
@@ -1198,12 +1211,20 @@ impl LoopState {
         }));
     }
 
-    async fn execute(&mut self) {
+    async fn execute(
+        &mut self,
+        mut archive_cache_diagnostic: Option<crate::quiesce::ArchiveCacheDiagnostic>,
+        prompt_after_recovery_waits: bool,
+    ) {
         if let Some(runtime) = self.runtime() {
             let _ = runtime.user_answers(self.task.run_id);
         }
         if !self.resume_recovery_waits().await {
             return;
+        }
+        if prompt_after_recovery_waits {
+            let prompt = self.task.prompt.clone();
+            self.append_user_message(&prompt, self.initial_prompt_pending.clone());
         }
         loop {
             if !self
@@ -1448,10 +1469,37 @@ impl LoopState {
             if self.task.parent.is_none()
                 && self.task.config.lane_scope.is_some()
                 && let Some(runtime) = self.runtime()
-                && let Err(error) = runtime.record_lane_activity(self.task.run_id)
             {
-                self.finish_error(format!("Cannot persist lane activity: {error}"));
-                return;
+                #[cfg(test)]
+                let execution = runtime.execution_snapshot(self.task.run_id).ok();
+                #[cfg(test)]
+                if let Some(execution) = &execution {
+                    runtime
+                        .execution_hook(crate::runtime::HookPoint::BeforeLaneActivity, execution);
+                }
+                if let Err(error) = runtime.record_lane_activity(self.task.run_id) {
+                    #[cfg(test)]
+                    if let Some(execution) = &execution {
+                        runtime.execution_hook(
+                            crate::runtime::HookPoint::LaneActivityFailed,
+                            execution,
+                        );
+                    }
+                    // Stop/Cancel can fence this write after the earlier
+                    // interrupt checks, but must not mask a ledger failure.
+                    if matches!(
+                        error,
+                        crate::lanes::LaneActivityError::Validation(
+                            crate::RuntimeError::RunTerminated { .. }
+                        )
+                    ) && let Some(kind) = self.interrupted()
+                    {
+                        self.finish_interrupted(kind);
+                    } else {
+                        self.finish_error(format!("Cannot persist lane activity: {error}"));
+                    }
+                    return;
+                }
             }
             self.publish_context(&visible_messages, estimated, window);
             if let Some(runtime) = self.runtime() {
@@ -1510,6 +1558,11 @@ impl LoopState {
             if let Some(input) =
                 invocation_model.checkpoint_provider_input(&self.task.run_id.to_string())
             {
+                if let Some(diagnostic) = archive_cache_diagnostic.take()
+                    && let Some(previous) = &self.last_provider_input
+                {
+                    diagnostic.observe(self.task.run_id, previous, &input);
+                }
                 if self.last_provider_input.as_ref() != Some(&input) {
                     self.input_selection_transition = None;
                 }

@@ -3,6 +3,7 @@
 //! Text in views may be shown to remote clients, so the core must pass it
 //! through secret masking before building a view; this crate only bounds it.
 
+use crate::commands::ForkSeed;
 use crate::envelope::Provenance;
 use crate::ids::{
     ApprovalId, BodyId, PageCursor, ProjectId, QuestionId, RunId, SubmissionId, ThreadId,
@@ -13,7 +14,7 @@ use crate::limits::{
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::validation::{ValidationError, check_bytes, check_count, check_text};
-use crate::wire::{ByteOffset, InstanceEpoch, Revision, Sequence, UnixMillis};
+use crate::wire::{ByteOffset, InstanceEpoch, MessageCount, Revision, Sequence, UnixMillis};
 use serde::{Deserialize, Serialize};
 
 /// One page of a listing.
@@ -66,6 +67,13 @@ pub enum ThreadState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BranchOrigin {
+    pub parent_thread: ThreadId,
+    pub point: ForkSeed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadSummary {
     pub id: ThreadId,
     pub project: ProjectId,
@@ -74,6 +82,9 @@ pub struct ThreadSummary {
     /// The lead thread when this is a lane (ADR 0044).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_thread: Option<ThreadId>,
+    /// The owning thread and completed turn this fork was created from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_origin: Option<BranchOrigin>,
     pub revision: Revision,
     pub updated_at: UnixMillis,
 }
@@ -333,6 +344,8 @@ pub enum MessageRole {
     /// Artifacts the conversation owner presented; the row carries an
     /// [`ArtifactPresentationView`] and no content.
     Artifacts,
+    /// Metadata marking a completed, persisted turn; not a message body.
+    TurnBoundary,
 }
 
 /// A body stored apart from its message because it is large.
@@ -420,6 +433,9 @@ pub struct CommittedMessage {
     pub index: Sequence,
     pub role: MessageRole,
     pub content: MessageContent,
+    /// Non-system messages through this turn; present exactly on `TurnBoundary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_len: Option<MessageCount>,
     /// Present exactly on `Tool` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolCallView>,
@@ -431,6 +447,29 @@ pub struct CommittedMessage {
 impl CommittedMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.content.validate("content")?;
+        match (self.role, self.context_len) {
+            (MessageRole::TurnBoundary, Some(count)) if count.get() > 0 => {
+                if !matches!(&self.content, MessageContent::Inline { text } if text.is_empty()) {
+                    return Err(ValidationError::Inconsistent {
+                        field: "content",
+                        reason: "a turn boundary has no content",
+                    });
+                }
+            }
+            (MessageRole::TurnBoundary, _) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "context_len",
+                    reason: "a turn boundary requires a positive context length",
+                });
+            }
+            (_, Some(_)) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "context_len",
+                    reason: "only a turn boundary carries a context length",
+                });
+            }
+            (_, None) => {}
+        }
         match (&self.role, &self.presentation) {
             (MessageRole::Artifacts, Some(presentation)) => {
                 if self.tool.is_some() {
@@ -603,7 +642,11 @@ impl ProjectSummary {
 
 impl ThreadSummary {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        check_bytes("title", &self.title, MAX_TITLE_BYTES, true)
+        check_bytes("title", &self.title, MAX_TITLE_BYTES, true)?;
+        if let Some(origin) = &self.branch_origin {
+            origin.point.validate()?;
+        }
+        Ok(())
     }
 }
 

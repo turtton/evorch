@@ -4,7 +4,7 @@
 use crate::panes::sidebar_widgets::ProjectSort;
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::tree::{self, ThreadRow};
@@ -37,7 +37,6 @@ fn sort_choices() -> &'static [(ProjectSort, &'static str)] {
 struct Scope<'a> {
     cache: &'a Cache,
     model: &'a SidebarModel,
-    detail_title_previews: &'a BTreeMap<String, String>,
     selection: &'a Selection,
     project: &'a ProjectId,
     lanes: Option<&'a LaneMenu>,
@@ -58,7 +57,6 @@ impl WorkspaceFeature {
     ) {
         let Self {
             model,
-            detail_title_previews,
             view,
             renaming,
             focus_rename,
@@ -149,7 +147,6 @@ impl WorkspaceFeature {
                         let scope = Scope {
                             cache,
                             model,
-                            detail_title_previews,
                             selection,
                             project: &project.id,
                             lanes: lane_menu.as_ref(),
@@ -425,10 +422,6 @@ fn draw_tree(
                             scope.pull_requests.filter(|_| !archived),
                         ),
                         &row,
-                        scope
-                            .detail_title_previews
-                            .get(row.id())
-                            .map(String::as_str),
                         (note, colors.map(|(fg, _)| fg)),
                         rename,
                         requests,
@@ -536,7 +529,6 @@ fn title(
     ui: &mut Ui,
     (project, lanes, pull_requests): (&ProjectId, Option<&LaneMenu>, Option<&PullRequestMenu>),
     row: &ThreadRow<'_>,
-    preview_title: Option<&str>,
     (note, color): (Option<&str>, Option<egui::Color32>),
     rename: &mut Rename<'_>,
     requests: &mut Requests,
@@ -564,14 +556,7 @@ fn title(
         Some(note) => format!("{note}\nthread ID: {id}"),
         None => format!("thread ID: {id}"),
     };
-    let response = title_label(
-        ui,
-        preview_title.unwrap_or(row.title),
-        color,
-        !row.display_root,
-        false,
-        &hover,
-    );
+    let response = title_label(ui, row.title, color, !row.display_root, false, &hover);
     response.context_menu(|ui| {
         if let (Some(lanes), Some(lead)) = (lanes, &row.summary.lead_thread) {
             lane_items(ui, lanes, row, lead, requests);

@@ -650,6 +650,14 @@ impl ManagedProcess {
         self.status
     }
 
+    /// Like `wait_exit`, with hang detection delegated to the test runner.
+    pub fn wait_exit_event(&mut self) -> Option<ExitStatus> {
+        if self.note_exit().is_none() {
+            self.status = self.events.exit.recv().ok();
+        }
+        self.status
+    }
+
     /// The descendants of the leader right now, for observation only. Nothing
     /// is ever signalled because of this list.
     pub fn descendants(&self) -> Vec<observe::ProcInfo> {
