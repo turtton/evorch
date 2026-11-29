@@ -326,6 +326,7 @@ async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
     let f = Fixture::new().await;
     let mut build = Build::valid(&f);
     let ledger = f.host.spawn_ledger.clone();
+    let mut children = ledger.watch_children();
     let before = ledger.child_stats();
     let request = f.request("sigterm").await;
     result(&f, request).await.unwrap();
@@ -340,6 +341,17 @@ async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
         })
         .collect();
     assert_eq!(deaths.len(), 2);
+    loop {
+        children.borrow_and_update();
+        if ledger
+            .children()
+            .iter()
+            .any(|child| child.kind == sandbox::ChildKind::RestartResolver)
+        {
+            break;
+        }
+        children.changed().await.unwrap();
+    }
     let mut driver = evorch_core::lifecycle::LifecycleDriver::new(&f.host);
     let backend = std::sync::Arc::new(evorch_core::backend::HostBackend::new(
         f.host.host.clone(),

@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_resolver_does_not_launch_after_stop_or_virtual_deadline() {
+    fn queued_resolver_finishes_on_stop_or_virtual_deadline_without_waiting_for_a_worker() {
         use std::{future::Future, task::Poll};
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -211,8 +211,6 @@ mod tests {
                 } else {
                     tokio::time::advance(Duration::from_secs(1)).await;
                 }
-                release.send(()).unwrap();
-                occupied.await.unwrap();
                 assert_eq!(
                     resolver.await,
                     Err(if stop {
@@ -221,6 +219,11 @@ mod tests {
                         ResolveError::TimedOut
                     })
                 );
+                release.send(()).unwrap();
+                occupied.await.unwrap();
+                // Another item queued on the one-worker pool waits behind the
+                // cancelled launch; it cannot run until that item is retired.
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
                 assert!(!marker.exists());
                 assert_eq!(ledger.child_stats().registered, 0);
             }

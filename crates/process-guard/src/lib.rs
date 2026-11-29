@@ -81,6 +81,14 @@ mod client {
     }
     impl std::error::Error for LaunchCleanupUnconfirmed {}
 
+    #[derive(Clone, Copy)]
+    enum LaunchProgress {
+        BeforeCommit,
+        MayHaveLaunched,
+        SpawnErrorReported,
+        Reaped,
+    }
+
     static INSTALLED: OnceLock<GuardRuntime> = OnceLock::new();
     static LIBRARY: OnceLock<Result<GuardRuntime, String>> = OnceLock::new();
     impl GuardRuntime {
@@ -160,7 +168,7 @@ mod client {
             // Retain the pinned image through exec, authentication and ExecOk.
             let image = Arc::clone(&self.image);
             let mut helper = HelperProcess::spawn(&image, mode, &name, &nonce, stdio)?;
-            let mut committed = false;
+            let mut progress = LaunchProgress::BeforeCommit;
             let result = (|| {
                 let pidfd = pidfd_open(helper.id() as i32)?;
                 let mut stream = accept_helper_with_abort(
@@ -212,11 +220,11 @@ mod client {
                         if Instant::now() >= deadline {
                             return Err(io::ErrorKind::TimedOut.into());
                         }
-                        committed = true;
+                        progress = LaunchProgress::MayHaveLaunched;
                         wire::try_send(&mut stream, Kind::Commit, &[])
                     })?;
                 } else {
-                    committed = true;
+                    progress = LaunchProgress::MayHaveLaunched;
                     wire::send(&mut stream, Kind::Commit, &[], Some(deadline))?;
                 }
                 let (kind, p) = match wire::receive_with_abort(
@@ -230,13 +238,16 @@ mod client {
                         if error.kind() == io::ErrorKind::Interrupted && control.is_some() =>
                     {
                         abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
+                        progress = LaunchProgress::Reaped;
                         return Err(error);
                     }
                     other => other?,
                 };
                 if kind == Kind::SpawnError {
+                    let errno = wire::integer(&p)?;
                     let _ = stream.shutdown(Shutdown::Write);
-                    return Err(io::Error::from_raw_os_error(wire::integer(&p)?));
+                    progress = LaunchProgress::SpawnErrorReported;
+                    return Err(io::Error::from_raw_os_error(errno));
                 }
                 if kind != Kind::ExecOk {
                     return Err(wire::invalid("guard ExecOk expected"));
@@ -264,11 +275,23 @@ mod client {
                     write_closed: false,
                 }),
                 Err(e) => {
-                    if !committed {
+                    if matches!(progress, LaunchProgress::BeforeCommit) {
                         let _ = helper.kill();
                     }
-                    let _ = helper.wait();
-                    Err(e)
+                    let joined = helper.wait();
+                    // A well-formed SpawnError by itself does not guarantee
+                    // reap: the guard can send it before reaping a failed exec.
+                    let confirmed = match progress {
+                        LaunchProgress::BeforeCommit => true,
+                        LaunchProgress::MayHaveLaunched => false,
+                        LaunchProgress::SpawnErrorReported => matches!(joined, Ok(true)),
+                        LaunchProgress::Reaped => joined.is_ok(),
+                    };
+                    if control.is_some() && !confirmed {
+                        Err(io::Error::other(LaunchCleanupUnconfirmed))
+                    } else {
+                        Err(e)
+                    }
                 }
             }
         }

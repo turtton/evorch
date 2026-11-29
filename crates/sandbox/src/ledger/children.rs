@@ -182,6 +182,18 @@ pub(super) fn register(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn record_unconfirmed_launch(inner: &Inner) {
+    let mut table = locked(&inner.children);
+    let id = ChildId(table.next);
+    table.next += 1;
+    table.unconfirmed.insert(id);
+    table.stats.registered += 1;
+    table.stats.unconfirmed += 1;
+    table.epoch += 1;
+    inner.children_activity.send_replace(table.activity());
+}
+
 fn depart(inner: &Inner, id: ChildId, reaped: bool) {
     let mut table = locked(&inner.children);
     if table.live.remove(&id).is_none() {

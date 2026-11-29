@@ -155,10 +155,24 @@ impl OwnedChild {
         mut cancel: tokio::sync::watch::Receiver<bool>,
         deadline: tokio::time::Instant,
     ) -> io::Result<Self> {
-        use std::{net::Shutdown, os::unix::net::UnixStream};
+        use std::{
+            net::Shutdown,
+            os::unix::net::UnixStream,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
         let (notify, abort) = UnixStream::pair()?;
         let check = cancel.clone();
-        let launch = offload(move || {
+        // Exactly one side claims the queued launch. If cancellation wins, a
+        // blocking worker that is dequeued later may not obtain admission.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let worker_claimed = Arc::clone(&claimed);
+        let mut launch = tokio::task::spawn_blocking(move || {
+            if worker_claimed.swap(true, Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let gate = |commit: &mut dyn FnMut() -> io::Result<()>| {
                 // Use the same watch latch as Stop/SIGTERM, held only across
                 // a nonblocking Commit write. Cancellation cannot precede it
@@ -187,17 +201,20 @@ impl OwnedChild {
                 },
             )
         });
-        tokio::pin!(launch);
-        tokio::select! {
+        let reason = tokio::select! {
             biased;
-            _ = cancel.wait_for(|stop| *stop) => {},
-            _ = tokio::time::sleep_until(deadline) => {},
-            child = &mut launch => return child,
+            _ = cancel.wait_for(|stop| *stop) => io::ErrorKind::Interrupted,
+            _ = tokio::time::sleep_until(deadline) => io::ErrorKind::TimedOut,
+            child = &mut launch => return launch_result(child),
+        };
+        if !claimed.swap(true, Ordering::Relaxed) {
+            launch.abort();
+            return Err(reason.into());
         }
         // The blocking worker may already own the guard. Interrupt its poll,
         // but do not drop its join handle or return before its cleanup receipt.
         let _ = notify.shutdown(Shutdown::Write);
-        launch.await
+        launch_result(launch.await)
     }
 }
 
@@ -206,9 +223,11 @@ impl OwnedChild {
 async fn offload<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| io::Error::other(format!("blocking launch failed: {error}")))?
+    launch_result(tokio::task::spawn_blocking(work).await)
+}
+
+fn launch_result<T>(result: Result<io::Result<T>, tokio::task::JoinError>) -> io::Result<T> {
+    result.map_err(|error| io::Error::other(format!("blocking launch failed: {error}")))?
 }
 
 /// Bind the immutable bundle beside this running application. Call before
