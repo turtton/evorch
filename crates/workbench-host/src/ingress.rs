@@ -32,7 +32,7 @@ use workbench_protocol::queries::{CommandReceipt, Query, QueryReply};
 
 use crate::commands::{
     ChatInput, CommandService, ComposerRole, GoalInput, HostCommand, HostEvent, NoticeOutcome,
-    PacketReference, ReferenceKind, RejectKind,
+    PacketReference, ReferenceKind, RejectKind, ReservedFork,
 };
 use crate::projects::{ProjectDirectory, StaticProjects};
 use crate::receipts::fingerprint::chat_fingerprint;
@@ -110,7 +110,7 @@ enum Executed {
 }
 
 struct WireChat {
-    seed: Option<workbench_protocol::commands::ForkSeed>,
+    reserved_fork: Option<ReservedFork>,
 }
 
 impl CommandHost {
@@ -945,13 +945,9 @@ impl CommandHost {
                 }
             }
         }
-        if let Some(WireChat { seed }) = wire_chat
+        if wire_chat.is_some()
             && let HostCommand::SendChat(chat) = &mut command
         {
-            chat.fork_seed = seed.map(|seed| runtime::ChatForkSeed {
-                source_run_id: seed.source_run_id.to_string(),
-                context_len: seed.context_len.get(),
-            });
             let explicit = match &chat.model_preference {
                 runtime::ModelPreferenceUpdate::Explicit(p) => Some(p.as_ref()),
                 _ => None,
@@ -995,7 +991,11 @@ impl CommandHost {
         if let Some(title) = &title {
             self.service.keep_model_at_acceptance(title.root.to_owned());
         }
-        let events = self.service.submit_authorized_tracked(command, restart);
+        let events = self.service.submit_authorized_tracked(
+            command,
+            restart,
+            wire_chat.and_then(|chat| chat.reserved_fork),
+        );
         // The model kept when the root was created, not one read after the acceptance
         // was published.
         let accepted_model = self.service.take_model_at_acceptance();
@@ -1229,7 +1229,7 @@ impl CommandHost {
         // Validate attachments before creating even a thread; the common
         // host gate has already accepted this command.
         let command = HostCommand::SendChat(self.chat_input(send)?);
-        let seed = self.seed_for_wire_send(send)?;
+        let reserved_fork = self.validate_wire_fork(send)?;
         self.reserve_chat_after_gate(send)?;
         let root = self.project_root(&send.project)?;
         let title = self
@@ -1239,7 +1239,13 @@ impl CommandHost {
                 text: &send.text,
                 root: &root,
             });
-        match self.execute(command, provenance, None, Some(WireChat { seed }), title) {
+        match self.execute(
+            command,
+            provenance,
+            None,
+            Some(WireChat { reserved_fork }),
+            title,
+        ) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
                 submission_id: Some(send.submission_id.clone()),

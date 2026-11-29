@@ -1,5 +1,6 @@
 //! Validate the saved boundary independently of the sidebar reservation.
 use super::*;
+use crate::commands::{ComposerRole as HostRole, ReservedFork};
 use workbench_protocol::commands::{ComposerRole, ForkSeed, SendChat};
 use workbench_protocol::ids::ProjectId;
 use workbench_protocol::views::BranchOrigin;
@@ -47,30 +48,21 @@ impl CommandHost {
         })
     }
 
-    pub(in crate::ingress) fn seed_for_wire_send(
+    pub(in crate::ingress) fn validate_wire_fork(
         &self,
         send: &SendChat,
-    ) -> Result<Option<ForkSeed>, WorkbenchError> {
+    ) -> Result<Option<ReservedFork>, WorkbenchError> {
         let recorded = self.areas.workspace.recorded_fork(&send.thread)?;
-        if let Some((origin, role)) = &recorded {
-            if send
-                .fork_seed
+        if let Some(seed) = &send.fork_seed {
+            if recorded
                 .as_ref()
-                .is_some_and(|seed| *seed != origin.point)
+                .is_some_and(|(origin, _)| origin.point != *seed)
             {
                 return Err(error(
                     ErrorCode::Conflict,
                     "fork seed differs from the reserved branch point",
                 ));
             }
-            if role.is_some_and(|role| role != sidebar_role(send.composer_role)) {
-                return Err(error(
-                    ErrorCode::InvalidRequest,
-                    "chat role differs from the reserved branch role",
-                ));
-            }
-        }
-        if let Some(seed) = &send.fork_seed {
             let (parent, _) =
                 self.validate_fork_source(&send.project, seed, Some(send.composer_role))?;
             if parent == send.thread {
@@ -79,11 +71,20 @@ impl CommandHost {
                     "the source thread cannot be the branch destination",
                 ));
             }
-            return Ok(Some(seed.clone()));
+            return Ok(None);
         }
-        // Supply the saved point even when a former root left a binding. Only
-        // the runtime decides whether that root left a usable saved context.
-        Ok(recorded.map(|(origin, _)| origin.point))
+        // Carry the fallback without applying it. The service tries delivery
+        // and recovery before deciding whether to use it for a new root.
+        Ok(recorded.map(|(origin, role)| ReservedFork {
+            seed: runtime::ChatForkSeed {
+                source_run_id: origin.point.source_run_id.to_string(),
+                context_len: origin.point.context_len.get(),
+            },
+            role: role.map(|role| match role {
+                ThreadChatRole::Worker => HostRole::Worker,
+                ThreadChatRole::Orchestrator => HostRole::Orchestrator,
+            }),
+        }))
     }
 
     fn validate_fork_source(

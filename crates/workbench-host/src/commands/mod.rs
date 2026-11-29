@@ -37,6 +37,13 @@ pub use types::{
     PacketReference, ReferenceKind, RejectKind,
 };
 
+/// The sidebar's fallback for a wire send that may have to start a root.
+/// This is not part of the submitted input or its deduplication fingerprint.
+pub(crate) struct ReservedFork {
+    pub seed: runtime::ChatForkSeed,
+    pub role: Option<ComposerRole>,
+}
+
 /// Per-thread state shared by the commands.
 ///
 /// The fields are public so the in-process adapter and its tests can seed and
@@ -447,15 +454,16 @@ impl CommandService {
 
     /// Run a command after host admission and submission deduplication.
     pub(crate) fn submit_authorized(&mut self, command: HostCommand) -> Vec<HostEvent> {
-        self.submit_authorized_tracked(command, None)
+        self.submit_authorized_tracked(command, None, None)
     }
 
     pub(crate) fn submit_authorized_tracked(
         &mut self,
         command: HostCommand,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
-        let events = self.dispatch_authorized(command, restart);
+        let events = self.dispatch_authorized(command, restart, reserved_fork);
         self.publish_lane_bindings();
         events
     }
@@ -464,6 +472,7 @@ impl CommandService {
         &mut self,
         command: HostCommand,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
         if let Some(thread) = command.thread()
             && let Some(guard) = self.runtime.tombstone_guard()
@@ -531,7 +540,9 @@ impl CommandService {
             } => self.goal_control(|runtime| {
                 runtime.set_goal_checks_paused(&thread_id, &goal_id, paused)
             }),
-            HostCommand::SendChat(submission) => self.submit_chat(submission, false),
+            HostCommand::SendChat(submission) => {
+                self.submit_chat_config(submission, false, RunConfig::default(), reserved_fork)
+            }
             HostCommand::ContinueChat(continuation) => {
                 self.automatic_resume = continuation.automatic;
                 let events = self.submit_chat(

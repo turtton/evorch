@@ -35,6 +35,14 @@ impl BranchWorld {
         document
             .sidebar
             .create_thread(
+                StateThread::new("source"),
+                StateProject::new("p"),
+                "Source conversation",
+            )
+            .unwrap();
+        document
+            .sidebar
+            .create_thread(
                 StateThread::new("taken"),
                 StateProject::new("p"),
                 "ordinary thread",
@@ -51,7 +59,29 @@ impl BranchWorld {
     async fn open(&self, bus: Arc<event_bus::EventBus>) -> BootstrappedHost {
         let root = self.project.root().canonicalize().unwrap();
         let user = root.join("user");
-        let config = cache::configuration(&self.provider);
+        let mut config = cache::configuration(&self.provider);
+        let quick_model = "mock-quick";
+        config
+            .providers
+            .get_mut("fixture")
+            .unwrap()
+            .models
+            .push(config::ModelEntryConfig::enabled(quick_model));
+        config.routing.routes.insert(
+            "quick".into(),
+            vec![config::RouteCandidateConfig {
+                profile: "fixture".into(),
+                model: Some(quick_model.into()),
+                ..Default::default()
+            }],
+        );
+        config.agents.worker.categories.insert(
+            "quick".into(),
+            config::types::agents::CategoryBindingConfig {
+                models: vec![config::types::agents::ChainEntryConfig::route("quick")],
+                ..Default::default()
+            },
+        );
         let model = workbench_host::bootstrap::models::compose_production_model(
             &config,
             &workbench_host::bootstrap::models::ProductionModel {
@@ -314,7 +344,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
                     point: point.clone(),
                 })
             );
-            assert!(thread.title.ends_with(" (fork)"));
+            assert_eq!(thread.title, "Source conversation (fork)");
             break;
         }
     }
@@ -383,8 +413,16 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     assert_eq!(duplicate.run_id, Some(child.clone()));
     assert_eq!(world.provider.requests().len(), 3);
     world.answer("F2 second branch reply");
+    // After the child has its own checkpoint, the composer does not select
+    // a new role or reapply the reserved seed: deliver to the existing root.
     assert_eq!(
-        send(&core, input("child", "f2", "F2 branch-only input")),
+        send(
+            &core,
+            SendChat {
+                composer_role: ComposerRole::Orchestrator,
+                ..input("child", "f2", "F2 branch-only input")
+            },
+        ),
         child
     );
     turns.next(&mut core, "child", &child).await;
@@ -438,8 +476,23 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
         s[1].1 >= s[0].0 && s[2].1 >= s[1].0 && f[1].1 >= f[0].0,
         "source={s:?}; fork={f:?}"
     );
-    world.provider.assert_drained();
     core.shutdown().await.unwrap();
+    // Shutdown joins auxiliary work, including any title task accidentally
+    // spawned by the first child input when a quick model is configured.
+    assert_eq!(world.provider.requests().len(), 5);
+    assert_eq!(
+        SidebarStore::new(world.project.root().join("user/sidebar.json"))
+            .read_unlocked()
+            .unwrap()
+            .sidebar
+            .threads
+            .into_iter()
+            .find(|t| t.id == StateThread::new("child"))
+            .unwrap()
+            .title,
+        "Source conversation (fork)"
+    );
+    world.provider.assert_drained();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

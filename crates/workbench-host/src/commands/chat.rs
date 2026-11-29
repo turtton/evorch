@@ -5,7 +5,9 @@ use runtime::{Role, RunConfig, RunId};
 
 use crate::lane::TeamSource;
 
-use super::{ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind};
+use super::{
+    ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind, ReservedFork,
+};
 
 #[cfg(test)]
 mod tests;
@@ -54,7 +56,7 @@ impl CommandService {
         submission: ChatInput,
         resume_only: bool,
     ) -> Vec<HostEvent> {
-        self.submit_chat_config(submission, resume_only, RunConfig::default())
+        self.submit_chat_config(submission, resume_only, RunConfig::default(), None)
     }
 
     pub(super) fn submit_chat_config(
@@ -62,6 +64,7 @@ impl CommandService {
         submission: ChatInput,
         resume_only: bool,
         mut initial: RunConfig,
+        reserved_fork: Option<ReservedFork>,
     ) -> Vec<HostEvent> {
         if self.root_recovery_pending(&submission.thread_id) {
             return vec![HostEvent::chat_rejected(
@@ -420,9 +423,27 @@ impl CommandService {
                 text: "No conversation to continue; send a message first".into(),
             }];
         }
+        // Existing live and recoverable roots returned above. A stopped root
+        // that never saved context may fall through here even with a binding.
+        let seed = match (submission.fork_seed, reserved_fork) {
+            (None, Some(fork)) => {
+                if fork
+                    .role
+                    .is_some_and(|role| role != submission.composer_role)
+                {
+                    return vec![HostEvent::chat_rejected(
+                        &thread_id,
+                        RejectKind::Invalid,
+                        "chat role differs from the reserved branch role",
+                    )];
+                }
+                Some(fork.seed)
+            }
+            (seed, _) => seed,
+        };
         let worker = submission.composer_role == ComposerRole::Worker;
         let _guard = self.handle.enter();
-        let seeded = submission.fork_seed.is_some();
+        let seeded = seed.is_some();
         let run_id = self.runtime.delegate_chat_seeded(
             &thread_id,
             match submission.composer_role {
@@ -438,7 +459,7 @@ impl CommandService {
                 model_preference: submission.model_preference.selection().flatten(),
                 ..initial
             },
-            submission.fork_seed,
+            seed,
         );
         let run_id = match run_id {
             Ok(run_id) => run_id,
