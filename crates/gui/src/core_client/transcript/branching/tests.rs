@@ -561,8 +561,8 @@ fn versions_are_offered_by_what_can_be_chosen_not_by_who_is_shown() {
 //        above it, and then an older read refused
 // When: the parent is read again from its newest page
 // Then: once the point is found again the pages back to the oldest row held before are asked
-//       for one by one by themselves, and nothing beyond it; a second failure on the way keeps
-//       the old target
+//       for one by one by themselves, then the page whose read failed, and nothing beyond;
+//       a second failure on the way keeps the old target
 #[test]
 fn rows_read_before_a_failure_are_read_back_after_the_newest_page_is_read_again() {
     let (child, parent) = (id("child"), id("parent"));
@@ -602,10 +602,10 @@ fn rows_read_before_a_failure_are_read_back_after_the_newest_page_is_read_again(
     assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
     cache.older_asked("parent");
     cache.history_page("parent", page(rows[1..2].to_vec(), Some("d")), true);
-    assert_eq!(
-        pull(&cache, &child),
-        None,
-        "back to the row held before, and no further"
-    );
+    // The page whose read failed is read once more, and the reading back ends with it.
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+    cache.older_asked("parent");
+    cache.history_page("parent", page(rows[0..1].to_vec(), None), true);
+    assert_eq!(pull(&cache, &child), None);
     assert!(!cache.regains("parent"));
 }

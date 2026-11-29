@@ -1032,8 +1032,8 @@ fn a_lone_fork_of_an_inherited_turn_of_an_old_rewind_can_be_chosen_from_a_later_
 //        scrolling, until an older page of the parent was refused (its cursor went stale)
 // When: Retry is pressed
 // Then: the parent is read again from its newest page, the point is found again, and the pages
-//       in between are read back by themselves to the oldest row that was held before (and
-//       not past it, nothing being scrolled)
+//       in between are read back by themselves to the oldest row that was held before, then the
+//       page whose read failed is read again (nothing being scrolled)
 #[test]
 fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_and_read_back() {
     let tall = "line\n".repeat(120);
@@ -1110,15 +1110,17 @@ fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_a
             ("thr-1".to_owned(), true),
             ("thr-1".to_owned(), true),
             ("thr-1".to_owned(), true),
+            ("thr-1".to_owned(), true),
         ],
-        "the newest page, the page with the point, and the pages back to row 1"
+        "the newest page, the page with the point, the pages back to row 1, and the page that failed"
     );
     let shared = screen.shared.lock().unwrap();
     assert_eq!(
         shared.cache.history["thr-1"].first().unwrap().index.get(),
-        1
+        0,
+        "the page whose read failed (row 0) is read again without any scrolling"
     );
-    assert!(shared.cache.older["thr-1"].is_some());
+    assert!(shared.cache.older["thr-1"].is_none());
     drop(shared);
     assert!(!shows(&screen, "Could not read earlier messages"));
 }
