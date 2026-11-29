@@ -148,6 +148,7 @@ struct Job {
     changed: watch::Sender<u64>,
     registry_changes: watch::Sender<u64>,
     cancel: watch::Sender<bool>,
+    lifecycle_interrupt: watch::Sender<Option<(u64, &'static str)>>,
     input: mpsc::Sender<Input>,
     escalated: Option<EscalatedInput>,
 }
@@ -288,6 +289,7 @@ impl JobRegistry {
                     changed,
                     registry_changes: self.changes.clone(),
                     cancel,
+                    lifecycle_interrupt: watch::channel(None).0,
                     input,
                     escalated,
                 });
@@ -889,7 +891,12 @@ async fn forward_output(job: Arc<Job>, bus: Arc<EventBus>) {
         if changed.changed().await.is_err() {
             return;
         }
-        tokio::time::sleep(OUTPUT_EVENT_INTERVAL).await;
+        // Coalesce live chunks, but let the terminal acknowledgement and the
+        // owned output worker join immediately after the supervisor drains it.
+        tokio::select! {
+            () = job.until_terminal() => {},
+            () = tokio::time::sleep(OUTPUT_EVENT_INTERVAL) => {},
+        }
     }
 }
 
@@ -927,6 +934,8 @@ impl Drop for LaunchGuard {
         }
     }
 }
+
+const LIFECYCLE_INTERRUPTED: &str = "lifecycle_interrupted";
 
 impl Job {
     fn teardown_confirmed(&self) -> bool {
@@ -988,7 +997,7 @@ impl Job {
         state.output.flush(0);
         state.output.flush(1);
         let capture = state.output.take_capture();
-        let result = if self.synchronous {
+        let mut result = if self.synchronous {
             super::shell_result(
                 capture,
                 completion.exit_code.unwrap_or(-1),
@@ -1002,6 +1011,7 @@ impl Job {
         state.artifact_notice =
             crate::output::artifact_reference(&result.content).map(str::to_owned);
         state.artifact = result.detail.clone();
+        self.attach_lifecycle_receipt(&mut result, completion.status, state.teardown_confirmed);
         if self.synchronous && state.final_result.is_none() {
             state.final_result = Some(Ok(result));
         }
@@ -1137,6 +1147,23 @@ impl Job {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.snapshot_locked(&mut state, cursor, prefer_tail, true)
     }
+    fn attach_lifecycle_receipt(
+        &self,
+        result: &mut ToolResult,
+        status: &str,
+        teardown_confirmed: bool,
+    ) {
+        if status == LIFECYCLE_INTERRUPTED
+            && teardown_confirmed
+            && let Some((generation, _)) = *self.lifecycle_interrupt.borrow()
+        {
+            result.is_error = true;
+            result
+                .runtime_only
+                .get_or_insert_with(Default::default)
+                .lifecycle_shell = Some((generation, self.id.clone()));
+        }
+    }
     fn snapshot_locked(
         &self,
         state: &mut State,
@@ -1205,6 +1232,7 @@ impl Job {
             "output_artifact": state.artifact.as_ref().and_then(|value| value.get("output_artifact"))
         }));
         result.is_error = matches!(status, "failed" | "timed_out" | "cancelled");
+        self.attach_lifecycle_receipt(&mut result, status, state.teardown_confirmed);
         let seen = Some((total, status));
         // Paging through retained output also delivers something new.
         let changed = state.last_seen != seen || next_cursor > state.delivered_cursor;

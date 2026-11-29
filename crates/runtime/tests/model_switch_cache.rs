@@ -1,5 +1,7 @@
 //! A chain fallback to a smaller window compacts at an explicit cache boundary, then the
 //! new member's prefix is preserved across later turns (ADR 0030).
+#[path = "model_switch_cache/force.rs"]
+mod force;
 #[path = "model_switch_cache/input_selection.rs"]
 mod input_selection;
 mod support;
@@ -63,35 +65,53 @@ fn chat_requests(mock: &StreamingMockOpenAi) -> Vec<Value> {
         .collect()
 }
 
-async fn switch_preserves_current_note_and_new_prefix(compacts: bool) {
+async fn switch_preserves_current_note_and_new_prefix(
+    compacts: bool,
+    force_at: Option<force::ForceAt>,
+) {
     let review_storage = support::ReviewStorage::new();
     // Given: a worker chain whose primary answers two turns and then fails, and a
     // fallback whose 48K window triggers compaction of the accumulated history.
     // Keep headroom for provider-estimated input (including tool descriptions)
     // after that boundary: this tests prefix reuse, not a near-threshold retrigger.
     let old_reply = "old analysis that can be summarized ".repeat(3_000);
-    let primary = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-        vec![
-            ScriptedResponse::tool_call(
-                "note",
-                PRIMARY_MODEL,
-                0,
-                "note",
-                "working_note_write",
-                [json!({"body":"Switch finding with original evidence references"}).to_string()],
-            ),
-            read(PRIMARY_MODEL, 0),
-            ScriptedResponse::text_stream("reply", PRIMARY_MODEL, [old_reply.as_str()]),
-        ],
-        vec![PRIMARY_MODEL.into()],
-    );
-    let small = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-        vec![
+    let mut held_summary = force_at.map(|_| force::HeldSummary::new());
+    let mut primary_script = vec![
+        ScriptedResponse::tool_call(
+            "note",
+            PRIMARY_MODEL,
+            0,
+            "note",
+            "working_note_write",
+            [json!({"body":"Switch finding with original evidence references"}).to_string()],
+        ),
+        read(PRIMARY_MODEL, 0),
+        ScriptedResponse::text_stream("reply", PRIMARY_MODEL, [old_reply.as_str()]),
+    ];
+    let mut small_script = Vec::new();
+    if force_at == Some(force::ForceAt::ManualCompaction) {
+        primary_script.extend([
+            held_summary.as_ref().unwrap().script(PRIMARY_MODEL),
+            read(PRIMARY_MODEL, 1),
+            ScriptedResponse::text_stream("reply", PRIMARY_MODEL, ["done"]),
+        ]);
+    } else {
+        if let Some(summary) = &held_summary {
+            small_script.push(summary.script(SMALL_MODEL));
+        }
+        small_script.extend([
             read(SMALL_MODEL, 1),
             ScriptedResponse::text_stream("reply", SMALL_MODEL, ["done"]),
-        ],
-        vec![SMALL_MODEL.into()],
+        ]);
+    }
+    let primary = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        primary_script,
+        vec![PRIMARY_MODEL.into()],
     );
+    let small =
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(small_script, vec![SMALL_MODEL.into()]);
+    // Release the gate before the mock server can join its worker during unwinding.
+    let mut held_summary = held_summary.take();
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(directory.path().join(config::PROJECT_CONFIG_DIR)).unwrap();
     std::fs::write(
@@ -126,11 +146,13 @@ context_window_tokens = 1000000
 threshold = 0.5
 keep_recent_tokens = 1
 max_summary_bytes = 256
-summarizer = "structural"
+summarizer = "{summarizer}"
+summary_idle_timeout_secs = 60
 "#,
             primary = primary.base_url(),
             small = small.base_url(),
             target_window = if compacts { 48_000 } else { 1_000_000 },
+            summarizer = if held_summary.is_some() { "model" } else { "structural" },
         ),
     )
     .unwrap();
@@ -217,11 +239,22 @@ summarizer = "structural"
         }
     };
     through(AgentRunPhase::Waiting).await;
+    if force_at.is_some() {
+        runtime
+            .bind_thread_root("force-checkpoint-test", run)
+            .unwrap();
+    }
+    if force_at == Some(force::ForceAt::ManualCompaction) {
+        runtime.compact(run).unwrap();
+    }
     // When: the next turn fails over to the small member.
     review_storage.attach(&runtime);
     runtime
         .send_message(run, "Continue after this boundary".into())
         .unwrap();
+    if let Some(summary) = &mut held_summary {
+        summary.try_force_then_cancel(&runtime, run).await;
+    }
     through(AgentRunPhase::Done).await;
     // Then: one model-switch compaction precedes the first request to the new member.
     let checkpoints = events
@@ -253,6 +286,54 @@ summarizer = "structural"
             _ => None,
         })
         .collect();
+    if force_at == Some(force::ForceAt::ManualCompaction) {
+        assert!(matches!(&checkpoints[..], [(CompactionReason::Manual, _)]));
+        let agent_requests: Vec<_> = chat_requests(&primary)
+            .into_iter()
+            .filter(|request| {
+                request["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+            })
+            .collect();
+        assert_eq!(agent_requests.len(), 5);
+        assert_compaction_transition(
+            CacheProtocol::OpenAi,
+            &agent_requests[2],
+            &agent_requests[3],
+            &checkpoints[0].1,
+        )
+        .unwrap();
+        assert_append_only(
+            CacheProtocol::OpenAi,
+            &agent_requests[3],
+            &agent_requests[4],
+        )
+        .unwrap();
+        let usage = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    input_tokens,
+                    cache_read_tokens,
+                    purpose: Some(event_bus::RequestPurpose::Agent),
+                    ..
+                }) => Some((*input_tokens, *cache_read_tokens)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(usage.len(), 5);
+        assert!(usage[4].1 >= usage[3].0);
+        assert_eq!(primary.remaining_scripts(), 0);
+        return;
+    }
+    let small_agent_requests = || {
+        chat_requests(&small).into_iter().filter(|request| {
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        })
+    };
     assert_eq!(
         checkpoints.len(),
         usize::from(compacts),
@@ -265,7 +346,7 @@ summarizer = "structural"
     }
     for request in chat_requests(&primary)
         .into_iter()
-        .chain(chat_requests(&small))
+        .chain(small_agent_requests())
     {
         let tool = request["tools"]
             .as_array()
@@ -279,7 +360,7 @@ summarizer = "structural"
         );
     }
     let before = chat_requests(&primary);
-    let after = chat_requests(&small);
+    let after: Vec<_> = small_agent_requests().collect();
     assert_eq!(after.len(), 2);
     for request in &before {
         assert_eq!(request["max_tokens"], 32_768);
@@ -363,13 +444,23 @@ summarizer = "structural"
                 profile,
                 input_tokens,
                 cache_read_tokens,
+                purpose: Some(event_bus::RequestPurpose::Agent),
                 ..
             }) if profile.as_deref() == Some("small") => Some((*input_tokens, *cache_read_tokens)),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(usage.len(), 2);
-    assert_eq!(usage[0].1, 0, "the new member starts cold");
+    if force_at.is_none() {
+        assert_eq!(usage[0].1, 0, "the new member starts cold");
+    } else {
+        // The same mock backend has just served the summary request. Its
+        // independently derived common prefix is not an agent history hit.
+        assert!(
+            usage[0].1 < usage[0].0,
+            "unexpected full cache hit: {usage:?}"
+        );
+    }
     assert!(
         usage[1].1 >= usage[0].0,
         "the new prefix is reused: {usage:?}"
@@ -379,10 +470,10 @@ summarizer = "structural"
 
 #[tokio::test]
 async fn fallback_to_a_smaller_window_compacts_once_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(true).await;
+    switch_preserves_current_note_and_new_prefix(true, None).await;
 }
 
 #[tokio::test]
 async fn fallback_without_compaction_presents_current_note_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(false).await;
+    switch_preserves_current_note_and_new_prefix(false, None).await;
 }

@@ -57,6 +57,7 @@ pub struct RuntimeOnly {
     /// What a `run_js` result put on its summary line about commands cut off when the
     /// program ended (see [`CutOffTold`]).
     pub cut_off_told: Option<CutOffTold>,
+    pub(crate) lifecycle_shell: Option<(u64, String)>,
 }
 
 /// The cut-off shell commands a `run_js` result names on its last line, and that line,
@@ -70,6 +71,15 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
+    /// Supervisor evidence, never derived from shell output.
+    pub fn lifecycle_shell_interruption(&self) -> Option<(u64, &str)> {
+        self.runtime_only
+            .as_deref()?
+            .lifecycle_shell
+            .as_ref()
+            .map(|(generation, identity)| (*generation, identity.as_str()))
+    }
+
     /// The whole text a `run_js` program gets of this result, if it is kept.
     pub fn whole_text(&self) -> Option<&str> {
         self.runtime_only.as_deref()?.whole_text.as_deref()

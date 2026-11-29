@@ -12,7 +12,7 @@ pub fn metadata() -> RestartMetadata {
         successor_build: "new".into(),
         target_identity: "target".into(),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-        snapshot_version: 1,
+        snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: 62,
         old_builtin_tool_names: BTreeSet::from(["read".into()]),
         old_compiled_catalog_fingerprint: None,

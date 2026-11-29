@@ -322,6 +322,15 @@ impl Tool for Shell {
     fn interrupt_shell_job(&self, identity: &crate::ShellJobIdentity) -> Result<(), ToolError> {
         self.jobs.interrupt(identity)
     }
+    fn request_shell_lifecycle_interrupt(
+        &self,
+        identity: &crate::ShellJobIdentity,
+        generation: u64,
+        reason: &'static str,
+    ) -> Result<bool, ToolError> {
+        self.jobs
+            .request_lifecycle_interrupt(identity, generation, reason)
+    }
     fn shell_job_result(
         &self,
         identity: &crate::ShellJobIdentity,

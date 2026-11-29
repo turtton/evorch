@@ -20,10 +20,53 @@ pub struct RestartBlocker {
     pub incarnation: String,
     pub generation: u64,
     pub kind: RestartBlockerKind,
+    pub uninterruptible_tool: Option<UninterruptibleTool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninterruptibleTool {
+    pub call_id: String,
+    pub tool_name: String,
+}
+
+impl UninterruptibleTool {
+    pub const REASON: &'static str =
+        "not eligible for forced interruption: teardown cannot be confirmed";
 }
 
 impl Coordinator {
     pub(crate) fn block(&self, run: RunId, incarnation: &str, kind: RestartBlockerKind) {
+        self.block_with(run, incarnation, kind, None);
+    }
+
+    pub(crate) fn block_uninterruptible(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        id: &str,
+        name: &str,
+    ) {
+        fn bounded(text: &str) -> String {
+            text.chars().filter(|c| !c.is_control()).take(96).collect()
+        }
+        self.block_with(
+            run,
+            incarnation,
+            RestartBlockerKind::UnfinishedToolBatch,
+            Some(UninterruptibleTool {
+                call_id: bounded(id),
+                tool_name: bounded(name),
+            }),
+        );
+    }
+
+    fn block_with(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        kind: RestartBlockerKind,
+        uninterruptible_tool: Option<UninterruptibleTool>,
+    ) {
         let mut inner = self.lock();
         if !inner.requested
             || !inner
@@ -38,6 +81,7 @@ impl Coordinator {
             incarnation: incarnation.into(),
             generation: inner.generation,
             kind,
+            uninterruptible_tool,
         };
         if inner.blockers.get(&run) == Some(&blocker) {
             return;
@@ -127,6 +171,7 @@ impl crate::AgentRuntime {
                         run,
                         incarnation: intent.incarnation.clone(),
                         generation: inner.generation,
+                        uninterruptible_tool: None,
                         kind: if intent.wait == ResumeWait::Admission {
                             RestartBlockerKind::InFlightAdmission
                         } else {
@@ -143,6 +188,7 @@ impl crate::AgentRuntime {
                 incarnation: incarnation.clone(),
                 generation: inner.generation,
                 kind: RestartBlockerKind::AcceptedResumePending,
+                uninterruptible_tool: None,
             }))
             .collect()
     }

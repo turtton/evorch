@@ -48,6 +48,9 @@ pub struct ShellJobSnapshot {
     pub identity: ShellJobIdentity,
     pub owner_run: String,
     pub call_id: Option<String>,
+    /// A subprocess of a composite call, e.g. run_js, is not a standalone call.
+    pub nested: bool,
+    pub handle: String,
     pub state: ShellJobState,
     pub exit_code: Option<i32>,
     pub observed: bool,

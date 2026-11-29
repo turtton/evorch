@@ -196,6 +196,15 @@ pub trait Tool: Send + Sync + std::any::Any {
             detail: "shell interrupt is unavailable".into(),
         })
     }
+    /// Lifecycle quiesce: ask the exact supervisor to arbitrate interrupt vs natural exit.
+    fn request_shell_lifecycle_interrupt(
+        &self,
+        _identity: &crate::ShellJobIdentity,
+        _generation: u64,
+        _reason: &'static str,
+    ) -> Result<bool, ToolError> {
+        Ok(false)
+    }
     /// Non-consuming terminal outcome, to append and checkpoint before acknowledging.
     fn shell_job_result(
         &self,

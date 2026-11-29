@@ -45,7 +45,12 @@ async fn wait(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
 }
 pub(crate) fn run() {
     let root = PathBuf::from(std::env::var_os("EVORCH_EXEC_CACHE_ROOT").unwrap());
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = if super::force::selected() || super::natural_graph::selected() {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    builder
         .enable_all()
         .build()
         .unwrap()
@@ -143,11 +148,17 @@ async fn run_async(root: PathBuf) {
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
     let mut events = host.runtime.event_bus().subscribe();
+    let forced = super::force::selected();
+    let role = if forced {
+        runtime::Role::Worker
+    } else {
+        runtime::Role::Orchestrator
+    };
     let run = host
         .runtime
         .delegate_chat(
             "cache-thread",
-            runtime::Role::Orchestrator,
+            role,
             "Preserve this exact prefix and the tool result".into(),
             runtime::RunConfig {
                 project_root: Some(root.clone()),
@@ -163,16 +174,32 @@ async fn run_async(root: PathBuf) {
             },
         )
         .unwrap();
-    wait(&mut events, run).await;
+    let graph = super::natural_graph::selected();
+    let background = super::force::selected_background();
+    if forced || graph {
+        super::force::shell_entered(&root).await;
+    }
+    if !(forced || graph) {
+        wait(&mut events, run).await;
+    }
     let mut usage = Vec::new();
-    while usage.len() < 2 {
-        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-            input_tokens,
-            cache_read_tokens,
-            ..
-        }) = provider_events.recv().await.unwrap().kind
-        {
-            usage.push((input_tokens, cache_read_tokens));
+    loop {
+        use event_bus::{EventKind::Provider, ProviderEvent};
+        match provider_events.recv().await.unwrap().kind {
+            Provider(ProviderEvent::RequestCompleted {
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) => {
+                usage.push((input_tokens, cache_read_tokens));
+                if !background && usage.len() == 2 {
+                    break;
+                }
+            }
+            Provider(ProviderEvent::RequestStarted { .. }) if background && usage.len() == 2 => {
+                break;
+            }
+            _ => (),
         }
     }
     host.composition
@@ -181,33 +208,87 @@ async fn run_async(root: PathBuf) {
             thread_id: "cache-thread".into(),
             project_root: Some(root.to_string_lossy().into_owned()),
             root_run_id: Some(run.to_string()),
-            chat_role: Some(runtime::Role::Orchestrator.name().into()),
+            chat_role: Some(role.name().into()),
             ..Default::default()
         })
         .unwrap();
-    let id = core
-        .request_planned(BTreeMap::from([(
-            run,
-            runtime::quiesce::RecoveryRecipe {
-                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy: runtime::quiesce::ResumePolicy::CoreOwned,
-                goal_id: None,
-                team: None,
-                lane: None,
-                descriptor: None,
-            },
-        )]))
-        .unwrap();
+    let child = graph.then(|| {
+        host.runtime
+            .list_agents()
+            .into_iter()
+            .find(|agent| agent.parent_run_id == Some(run))
+            .unwrap()
+            .run_id
+    });
+    let mut recipes = BTreeMap::from([(
+        run,
+        runtime::quiesce::RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: runtime::quiesce::ResumePolicy::CoreOwned,
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    )]);
+    if let Some(child) = child {
+        recipes.insert(child, recipes[&run].clone());
+        super::natural_graph::let_natural_attempt_expire(&core, child, recipes.clone()).await;
+        super::force::assert_effect_once(&root);
+    }
+    let _manual_clock = forced.then(super::force::pause_for_predecessor);
+    let id = if forced {
+        let id = core
+            .request_planned_with_policy(recipes, super::force::policy())
+            .unwrap();
+        super::force::elapse_natural_wait(&core).await;
+        if background {
+            let mut changes = core.subscribe();
+            while core.current_preparation_stage()
+                != evorch_core::restart::PreparationStage::ForcedSafePoints
+            {
+                changes.changed().await.unwrap();
+            }
+
+            println!("CACHE-BACKGROUND-FORCE {{}} ");
+            std::io::stdout().flush().unwrap();
+        }
+        id
+    } else {
+        core.request_planned(recipes).unwrap()
+    };
+    if let Some(child) = child {
+        super::natural_graph::hold_shell_to_safe_point(&root, &core, child).await;
+    }
     core.wait_sealed(id).await.unwrap();
-    let old_input = host
+    let intent = host
         .runtime
         .resume_intents()
         .unwrap()
         .into_iter()
         .find(|intent| intent.run_id == run)
-        .unwrap()
-        .provider_input
         .unwrap();
+    if forced && !background {
+        super::force::assert_intent(&host, &intent);
+    }
+    if background {
+        assert!(intent.tool_intent.is_empty());
+        loop {
+            if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) = provider_events.recv().await.unwrap().kind
+            {
+                usage.push((input_tokens, cache_read_tokens));
+                break;
+            }
+        }
+    }
+    if let Some(child) = child {
+        super::natural_graph::assert_checkpoints(&host.runtime, &intent, child);
+    }
+    let old_input = intent.provider_input.unwrap();
     assert_eq!(old_input.affinity_key, run.to_string());
     let stored_affinity: String = rusqlite::Connection::open(&host.composition.storage.db_path)
         .unwrap()
@@ -235,7 +316,7 @@ async fn run_async(root: PathBuf) {
         &current,
         core_launcher::handoff::targets::TargetRequirements {
             handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-            snapshot: 1,
+            snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: storage_version,
             protocol: workbench_protocol::ProtocolVersion::CURRENT.0,
             platform: &platform,
@@ -273,7 +354,7 @@ async fn run_async(root: PathBuf) {
         successor_build: core_instance::handoff::elf_identity(&product).unwrap(),
         target_identity: "cache-target".into(),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-        snapshot_version: 1,
+        snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version,
         old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
         old_compiled_catalog_fingerprint: None,
@@ -300,7 +381,7 @@ async fn run_async(root: PathBuf) {
         .unwrap();
     println!(
         "CACHE-BEFORE {}",
-        json!({"pid":std::process::id(), "run":run, "usage":usage, "usage_watermark":usage_watermark})
+        json!({"pid":std::process::id(), "run":run, "child":child, "usage":usage, "usage_watermark":usage_watermark})
     );
     std::io::stdout().flush().unwrap();
     tokio::task::spawn_blocking(|| {

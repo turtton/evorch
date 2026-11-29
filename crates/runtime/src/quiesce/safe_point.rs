@@ -74,6 +74,17 @@ impl LoopState {
                             .block(self.task.run_id, &incarnation, kind);
                         return true;
                     }
+                    if let Some(request) = self.active_lifecycle_interrupt() {
+                        for job in self
+                            .shared
+                            .executor
+                            .shell_job_snapshots(&self.task.run_id.to_string())
+                        {
+                            if job.state == tools::ShellJobState::Running {
+                                self.request_job_interrupt(request, &job);
+                            }
+                        }
+                    }
                     if let Err(error) = self.stage_restart_shell_results() {
                         runtime.shared.quiesce.fail(error);
                     } else if self.acknowledge_restart_shell_results().is_err() {

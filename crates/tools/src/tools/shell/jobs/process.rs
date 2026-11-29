@@ -1,6 +1,6 @@
 //! Process and PTY supervision for shell jobs.
 use super::super::{io_failed, spawn_failed};
-use super::{Completion, Input, Job, JobGroup};
+use super::{Completion, Input, Job, JobGroup, LIFECYCLE_INTERRUPTED};
 use crate::ToolError;
 use sandbox::WrappedCommand;
 use sandbox::ledger::ChildKind;
@@ -17,6 +17,7 @@ pub(super) async fn run_pipe(
     mut cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
 ) -> Result<Completion, ToolError> {
+    use std::os::unix::process::ExitStatusExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if *cancel.borrow() {
         return Ok(Completion {
@@ -25,6 +26,7 @@ pub(super) async fn run_pipe(
             error: None,
         });
     }
+    let mut lifecycle = job.lifecycle_interrupt.subscribe();
     let mut command = wrapped.to_owned_command();
     command
         .stdout(std::process::Stdio::piped())
@@ -75,6 +77,15 @@ pub(super) async fn run_pipe(
                 status = child.wait(), if exit.is_none() => {
                     exit = Some(status.map_err(io_failed)?.code().unwrap_or(-1));
                     stdin = None;
+                }
+                _ = async { let _ = lifecycle.wait_for(Option::is_some).await; }, if exit.is_none() => {
+                    let status = child.kill_and_wait().await.map_err(io_failed)?;
+                    exit = Some(status.code().unwrap_or(-1));
+                    stdin = None;
+                    // If the child had exited before the kill, retain that actual outcome.
+                    if status.signal() == Some(9) && !*cancel.borrow() {
+                        stopped = Some(lifecycle_completion(&lifecycle));
+                    }
                 }
                 request = input.recv() => if let Some(request) = request {
                     let written = match stdin.as_mut() {
@@ -158,12 +169,13 @@ pub(super) async fn run_pty(
         Ok(())
     });
     let mut waiting = tokio::task::spawn_blocking(move || child.wait());
+    let mut lifecycle = job.lifecycle_interrupt.subscribe();
     let mut writing: Option<tokio::task::JoinHandle<()>> = None;
     let timer = deadline(timeout);
     tokio::pin!(timer);
     let mut reaped = false;
     let mut wait_error = None;
-    let completion = loop {
+    let mut completion = loop {
         tokio::select! {
             biased;
             _ = async { let _ = cancel.wait_for(|value| *value).await; } => { break Completion { status: "cancelled", exit_code: None, error: None }; }
@@ -175,6 +187,7 @@ pub(super) async fn run_pty(
                     Err(error) => { wait_error = Some(error); Completion { status: "failed", exit_code: None, error: None } },
                 };
             }
+            _ = async { let _ = lifecycle.wait_for(Option::is_some).await; } => { break lifecycle_completion(&lifecycle); }
             _ = async { if let Some(task) = writing.as_mut() { let _ = task.await; } else { std::future::pending::<()>().await; } } => { writing = None; }
             request = input.recv(), if writing.is_none() => if let Some(request) = request {
                 let writer = Arc::clone(writer.shared());
@@ -200,7 +213,24 @@ pub(super) async fn run_pty(
     // FinalStatus confirms root reap and group KILL submission, not all
     // descendants' exit/reap. Join the waiter before reporting completion.
     if !reaped {
-        waiting.await.map_err(io_failed)?.map_err(io_failed)?;
+        let status = waiting.await.map_err(io_failed)?.map_err(io_failed)?;
+        if completion.status == LIFECYCLE_INTERRUPTED {
+            use std::os::unix::process::ExitStatusExt;
+            if *cancel.borrow() {
+                completion = Completion {
+                    status: "cancelled",
+                    exit_code: None,
+                    error: None,
+                };
+            } else if status.signal() != Some(9) {
+                let code = status.code().unwrap_or(1);
+                completion = Completion {
+                    status: if code == 0 { "completed" } else { "failed" },
+                    exit_code: Some(code),
+                    error: None,
+                };
+            }
+        }
     }
     let read_result = reader_task.await;
     killed.map_err(io_failed)?;
@@ -212,6 +242,14 @@ pub(super) async fn run_pty(
         return Err(error);
     }
     Ok(completion)
+}
+
+fn lifecycle_completion(request: &watch::Receiver<Option<(u64, &'static str)>>) -> Completion {
+    Completion {
+        status: LIFECYCLE_INTERRUPTED,
+        exit_code: None,
+        error: request.borrow().map(|(_, reason)| reason.to_owned()),
+    }
 }
 
 async fn deadline(timeout: Option<Duration>) {

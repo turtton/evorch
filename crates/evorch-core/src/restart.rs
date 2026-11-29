@@ -24,6 +24,9 @@ mod finalization;
 #[cfg(target_os = "linux")]
 pub use finalization::FinalizationEnvironment;
 pub use finalization::FinalizationTarget;
+mod force;
+use force::ForcePhase;
+pub use force::{PreparationPolicy, SNAPSHOT_FORMAT_VERSION};
 mod preparing;
 #[cfg(target_os = "linux")]
 mod resolution;
@@ -114,6 +117,7 @@ struct State {
     #[cfg(target_os = "linux")]
     recipe_source: Option<Arc<public::RecipeSourceProof>>,
     capture_started: bool,
+    force: ForcePhase,
     finalization_id: Option<RestartId>,
     finalization_done: bool,
     completed_stage: Option<workbench_host::bootstrap::planned_exit::ExitStage>,
@@ -226,6 +230,7 @@ impl RestartCoordinator {
                 #[cfg(target_os = "linux")]
                 recipe_source: None,
                 capture_started: false,
+                force: ForcePhase::default(),
                 finalization_id: None,
                 finalization_done: false,
                 completed_stage: None,
@@ -334,7 +339,7 @@ impl RestartCoordinator {
     pub(crate) fn request_with_source(
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
-        preparation_limit: std::time::Duration,
+        policy: impl Into<PreparationPolicy>,
         #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
         #[cfg(not(target_os = "linux"))] recipe_source: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
@@ -432,7 +437,9 @@ impl RestartCoordinator {
         }
         state.learning_pause = Some(self.0.runtime.pause_learning());
         state.evaluation_pause = Some(self.0.preparing.evaluations.producers.pause());
-        state.preparation_deadline = Some(tokio::time::Instant::now() + preparation_limit);
+        let policy = policy.into();
+        state.force = ForcePhase::new(policy);
+        state.preparation_deadline = Some(tokio::time::Instant::now() + policy.natural_wait);
         self.publish(&mut state, RestartPhase::PreparingDrains);
         let worker = self.clone();
         state.worker = Some(
@@ -631,7 +638,7 @@ impl RestartCoordinator {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if !expired => {
                     expired = true;
-                    self.cancel_for_failure(id, PreparationFailure::Deadline, None);
+                    self.natural_deadline_reached(id, &attempt);
                 }
                 pending = approval_raised(&self.0.runtime), if !refused => {
                     refused = true;

@@ -77,8 +77,10 @@ impl RestoredState {
         Ok(restored)
     }
 
-    fn attach_bundle(&mut self, bundle: &SnapshotBundle) {
+    pub(super) fn attach_bundle(&mut self, bundle: &SnapshotBundle) {
+        let lifecycle_receipts = std::mem::take(&mut self.provenance.lifecycle_receipts);
         self.provenance = super::provenance::ConversationProvenance::from_bundle(bundle);
+        self.provenance.lifecycle_receipts = lifecycle_receipts;
         self.snapshot_revision = super::revision::SnapshotRevision::known(bundle.snapshot_revision);
     }
 

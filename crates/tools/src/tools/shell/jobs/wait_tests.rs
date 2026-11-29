@@ -38,6 +38,7 @@ fn fixture() -> (JobRegistry, Arc<Job>, mpsc::Receiver<Input>) {
         changed,
         registry_changes: watch::channel(0).0,
         cancel,
+        lifecycle_interrupt: watch::channel(None).0,
         input,
         escalated: None,
     });

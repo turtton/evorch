@@ -1,0 +1,284 @@
+use super::*;
+use runtime::quiesce::{CORE_RECOVERY_SETTINGS_REFERENCE, RecoveryRecipe, ResumePolicy};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::{Notify, Semaphore};
+
+const NATURAL: Duration = Duration::from_secs(2);
+const FIXED_FORCE: Duration = Duration::from_secs(30);
+
+struct HeldResponse {
+    model: Model,
+    requests: std::sync::atomic::AtomicUsize,
+    entered: Notify,
+    release: Semaphore,
+}
+
+#[async_trait::async_trait]
+impl runtime::AgentModel for HeldResponse {
+    fn requires_admission(&self) -> bool {
+        false
+    }
+
+    fn selected_model(&self, role: runtime::Role, category: Option<&str>) -> String {
+        self.model.selected_model(role, category)
+    }
+    fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
+        self.model.checkpoint_provider_input(run)
+    }
+    async fn complete(
+        &self,
+        invocation: &runtime::AgentInvocationContext,
+        role: runtime::Role,
+        messages: &[providers::Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        if self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.model.complete(invocation, role, messages, tools).await
+    }
+}
+
+async fn pending() -> (
+    tempfile::TempDir,
+    BootstrappedHost,
+    Arc<HeldResponse>,
+    RunId,
+    RestartCoordinator,
+) {
+    let model = Arc::new(HeldResponse {
+        model: Model::default(),
+        requests: 0.into(),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (dir, host) = boot_composition(model.clone(), true).await;
+    let events = host.runtime.event_bus().subscribe();
+    let run = host
+        .runtime
+        .delegate_chat(
+            "thread",
+            runtime::Role::Orchestrator,
+            "hold the provider response".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    waiting(run, events).await;
+    host.runtime
+        .send_message(run, "hold second response".into())
+        .unwrap();
+    model.entered.notified().await;
+    let core = RestartCoordinator::new(&host);
+    (dir, host, model, run, core)
+}
+
+fn recipes(run: RunId) -> BTreeMap<RunId, RecoveryRecipe> {
+    BTreeMap::from([(
+        run,
+        RecoveryRecipe {
+            settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: ResumePolicy::CoreOwned,
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    )])
+}
+
+async fn wait_stage(core: &RestartCoordinator, stage: PreparationStage) {
+    let mut changed = core.subscribe();
+    let mut runtime_changed = core.0.runtime.subscribe_restart_state();
+    loop {
+        if core.0.state.lock().unwrap().preparation_stage == stage {
+            return;
+        }
+        tokio::select! {
+            change = changed.changed() => change.unwrap(),
+            change = runtime_changed.changed() => change.unwrap(),
+        }
+    }
+}
+
+// A held blocking receive disables Tokio's idle auto-advance. Only explicit
+// advance() moves the test clock while this guard is alive.
+struct ManualClock(Option<std::sync::mpsc::Sender<()>>);
+impl ManualClock {
+    async fn pause() -> Self {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            let _ = hold.recv();
+        });
+        observed.await.unwrap();
+        tokio::time::pause();
+        Self(Some(release))
+    }
+}
+impl Drop for ManualClock {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn natural_deadline_and_force_deadline_keep_the_original_inflight_provider() {
+    for interrupt_on_timeout in [false, true] {
+        let (_dir, mut host, model, run, core) = pending().await;
+        let clock = ManualClock::pause().await;
+        let id = core
+            .request_planned_with_policy(
+                recipes(run),
+                PreparationPolicy {
+                    natural_wait: NATURAL,
+                    interrupt_on_timeout,
+                },
+            )
+            .unwrap();
+        wait_stage(&core, PreparationStage::SafePoints).await;
+        tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
+        if interrupt_on_timeout {
+            wait_stage(&core, PreparationStage::ForcedSafePoints).await;
+            assert_eq!(core.snapshot().phase, RestartPhase::WaitingSafePoint);
+            tokio::time::advance(FIXED_FORCE).await;
+        }
+        phase(&core, RestartPhase::Running).await;
+        assert_eq!(core.0.gate.phase(), HostRestartPhase::Open);
+        assert!(host.restart_producers().iter().all(|gate| gate.is_open()));
+        let diagnostic = core.preparation_diagnostic(id).unwrap();
+        assert_eq!(
+            diagnostic.reason,
+            if interrupt_on_timeout {
+                PreparationFailure::InterruptDeadline
+            } else {
+                PreparationFailure::Deadline
+            }
+        );
+        assert!(diagnostic.causes.iter().any(|cause| cause.run == run));
+        assert!(diagnostic.retryable);
+        let events = host.runtime.event_bus().subscribe();
+        model.release.add_permits(1);
+        waiting(run, events).await;
+        assert_eq!(model.model.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(clock);
+        host.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn force_does_not_bypass_approval_or_missing_recipe() {
+    let (_dir, mut host, _, run, core) = pending().await;
+    let policy = PreparationPolicy {
+        natural_wait: NATURAL,
+        interrupt_on_timeout: true,
+    };
+    assert!(matches!(
+        core.request_planned_with_policy(BTreeMap::new(), policy),
+        Err(RuntimeError::RestartRunUnavailable { .. })
+    ));
+    let registry = sandbox::approval::ApprovalRegistry::for_bus(&host.runtime.event_bus());
+    let pending = registry.register(
+        sandbox::approval::ApprovalRequest {
+            run_id: &run.to_string(),
+            thread_id: None,
+            tool_name: "shell",
+            call_id: "unapproved",
+            input: None,
+        },
+        Duration::from_secs(300),
+    );
+    assert_eq!(
+        core.request_planned_with_policy(recipes(run), policy)
+            .unwrap_err(),
+        RuntimeError::RestartRefusedByApprovals { pending: 1 }
+    );
+    assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    drop(pending);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fixed_force_deadline_after_capture_is_failed_closed_and_invalidates_the_same_tx() {
+    use storage::recovery::restart::{RestartMutation, RestartPhase as TxPhase};
+    let (_dir, mut host, model, run, core) = pending().await;
+    let clock = ManualClock::pause().await;
+    let id = core
+        .request_planned_with_policy(
+            recipes(run),
+            PreparationPolicy {
+                natural_wait: NATURAL,
+                interrupt_on_timeout: true,
+            },
+        )
+        .unwrap();
+    wait_stage(&core, PreparationStage::SafePoints).await;
+    tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
+    wait_stage(&core, PreparationStage::ForcedSafePoints).await;
+    model.release.add_permits(1);
+    core.wait_sealed(id).await.unwrap();
+    let mut metadata = super::restart_metadata::metadata();
+    metadata.old_builtin_tool_names = host.runtime.restart_builtin_tool_names();
+    let tx = host
+        .storage_writer()
+        .mutate_restart(
+            "restart".into(),
+            None,
+            RestartMutation::Create(Box::new(metadata)),
+        )
+        .unwrap();
+    // Pause exactly between crossing the irreversible latch and transferring
+    // ownership to the DB worker. Passing the deadline cannot reopen work.
+    let begun = core.capture_boundary(id, &tx).unwrap();
+    assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
+    tokio::time::advance(FIXED_FORCE).await;
+    phase(&core, RestartPhase::FailedClosed).await;
+    let diagnostic = core.preparation_diagnostic(id).unwrap();
+    assert_eq!(diagnostic.reason, PreparationFailure::InterruptDeadline);
+    assert!(!diagnostic.retryable);
+    assert!(core.cancel(id).is_err());
+    core.own_finalizer(id, &mut host, begun, tx, None);
+    assert!(core.wait_finalization(id).await.is_err());
+    let db = storage::Database::open(host.storage_config()).unwrap();
+    assert_eq!(
+        db.restart_transaction("restart").unwrap().unwrap().phase,
+        TxPhase::Invalidated
+    );
+    assert_eq!(core.0.gate.phase(), HostRestartPhase::FailedClosed);
+    drop(clock);
+    core.transition_to_shutdown();
+    let _ = host.shutdown().await;
+}
+
+#[test]
+fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
+    let current = crate::handoff_description::describe().unwrap();
+    assert_eq!(current.snapshot_format, 3);
+    for version in [1, 2] {
+        let mut older = current.clone();
+        older.snapshot_format = version;
+        assert_eq!(
+            older
+                .require(
+                    current.handoff_format,
+                    current.snapshot_format,
+                    current.schema.maximum,
+                    current.protocol,
+                    &current.platform
+                )
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+}

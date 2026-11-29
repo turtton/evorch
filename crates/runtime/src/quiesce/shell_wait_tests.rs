@@ -166,3 +166,76 @@ async fn partially_presented_shell_batch_never_inserts_notifications_or_safety_a
     runtime.cancel(run).unwrap();
     let _ = runtime.wait(run).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn verified_background_interrupt_keeps_the_sent_result_and_stages_one_job_notification() {
+    let (_dir, _storage, runtime, mut state) =
+        super::continuity_tests::stored_fixture_in("background-force.db", false).await;
+    let run = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(run).unwrap().publication();
+    let (_cancel, cancel_rx) = watch::channel(RunInterrupt::None);
+    state.channels.cancel_rx = cancel_rx;
+    let shell = Arc::new(tools::Shell::new(Arc::new(
+        sandbox::DirectSandbox::new_unchecked(),
+    )));
+    let mut executor = tools::ToolExecutor::new(state.shared.bus.clone());
+    executor.register(shell.clone()).unwrap();
+    state.shared.executor = Arc::new(executor);
+    let context = tools::ToolExecutionContext {
+        run_id: run.to_string(),
+        call_id: Some("background".into()),
+        ..Default::default()
+    };
+    // Closing the process would be the only way out without supplying stdin.
+    let command = json!({"command":"read -r value", "yield_ms":0});
+    let result = shell
+        .execute_with_context(&context, command.clone())
+        .await
+        .unwrap();
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "background".into(),
+            name: "shell".into(),
+            input: command,
+        }],
+    });
+    state.context.push_tool_result("background", result);
+    let before = state.context.messages.clone();
+    let job = shell.shell_job_snapshots(&run.to_string()).remove(0);
+    assert_eq!(job.state, tools::ShellJobState::Running);
+    let attempt = runtime.begin_restart_quiesce().unwrap();
+    runtime
+        .begin_lifecycle_interrupt(
+            &attempt,
+            crate::quiesce::LifecycleInterrupt::Restart,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+    {
+        let parked = state.quiesce_safe_point(CheckpointBoundary::ToolsApplied);
+        tokio::pin!(parked);
+        tokio::select! {
+            _ = &mut parked => panic!("run left the safe point before receiving a cancellation"),
+            ready = runtime.wait_quiesced() => ready.unwrap(),
+        }
+        let current = shell.shell_job_snapshots(&run.to_string()).remove(0);
+        assert_eq!(current.identity, job.identity);
+        assert!(current.teardown_confirmed);
+        assert!(current.observed);
+        runtime.cancel_restart_quiesce(&attempt).unwrap();
+        assert!(parked.await);
+    }
+    assert_eq!(&state.context.messages[..before.len()], &before);
+    let [notification] = &state.context.messages[before.len()..] else {
+        panic!("one notification")
+    };
+    assert!(
+        matches!(&notification.content[..], [ContentBlock::Text { text }]
+        if text.contains(job.identity.id()) && text.contains("original call: background")
+            && text.contains("Interrupted by restart"))
+    );
+    runtime.cancel(run).unwrap();
+    let _ = runtime.wait(run).await;
+}

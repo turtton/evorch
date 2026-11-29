@@ -21,6 +21,29 @@ impl JobRegistry {
         self.exact_job(identity)?.cancel_now();
         Ok(())
     }
+    pub(in crate::tools::shell) fn request_lifecycle_interrupt(
+        &self,
+        identity: &ShellJobIdentity,
+        generation: u64,
+        reason: &'static str,
+    ) -> Result<bool, ToolError> {
+        let job = self.exact_job(identity)?;
+        let state = job
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.completion.is_some() || *job.cancel.borrow() {
+            return Ok(false);
+        }
+        job.lifecycle_interrupt.send_if_modified(|request| {
+            if request.is_some() {
+                return false;
+            }
+            *request = Some((generation, reason));
+            true
+        });
+        Ok(*job.lifecycle_interrupt.borrow() == Some((generation, reason)))
+    }
     pub(in crate::tools::shell) fn terminal_result(
         &self,
         identity: &ShellJobIdentity,
@@ -118,6 +141,8 @@ impl Job {
             },
             owner_run: self.owner.clone(),
             call_id: self.call_id.clone(),
+            nested: self.stream_output,
+            handle: self.handle.clone(),
             state: if state.completion.is_some() {
                 ShellJobState::Terminal
             } else {

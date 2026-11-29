@@ -14,6 +14,7 @@ pub(crate) use waiting::validate_recovery_waits;
 mod diagnostics;
 mod escalation;
 mod fork_seed;
+pub(crate) mod lifecycle;
 pub(crate) mod provenance;
 mod recovery;
 pub(crate) mod revision;
@@ -136,7 +137,8 @@ impl RestoredState {
             tool_descriptions: descriptor.tool_descriptions,
             mcp_snapshot: descriptor.mcp_snapshot,
             harness_notice_pending: descriptor.harness_notice_pending,
-            provenance: provenance::ConversationProvenance::unknown(),
+            provenance: provenance::ConversationProvenance::unknown()
+                .with_lifecycle_receipts(descriptor.lifecycle_receipts),
             snapshot_revision: revision::SnapshotRevision::unknown(),
             admission_reservation: None,
             turn: descriptor.turn,
@@ -243,6 +245,8 @@ pub struct RunRestoreDescriptor {
     pub renewable_team: Option<TeamRestoreIdentity>,
     #[serde(default)]
     pub interrupted_tool_calls: Vec<InterruptedToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_receipts: Vec<lifecycle::LifecycleReceipt>,
     /// These calls' recovery notices are already in this snapshot's history.
     /// Fresh execution snapshots reset this: synthetic shell IDs can recur.
     #[serde(default)]
@@ -375,7 +379,12 @@ pub(crate) fn persist_tools_waiting(
     {
         return Err(SnapshotError::UnrecordedShellEffects);
     }
-    if !cancelled_tool_calls(&state.context.messages).is_empty() {
+    if !lifecycle::uncertain_calls(
+        &state.context.messages,
+        &state.context.provenance.lifecycle_receipts,
+    )
+    .is_empty()
+    {
         return Err(SnapshotError::ResumeIntent(
             "unconfirmed completed tool result".into(),
         ));
@@ -550,6 +559,7 @@ fn write_snapshot_with_context(
     if end > context.messages.len() {
         return Err(SnapshotError::Replay("saved end outside history".into()));
     }
+    lifecycle::ensure_latest_batch_visible(context, end)?;
     let Some(runtime) = state.runtime() else {
         return Ok(crate::checkpoint::SnapshotReference::none(
             crate::checkpoint::SnapshotNoneReason::NoRunStore,
@@ -610,7 +620,10 @@ fn write_snapshot_with_context(
         _ => None,
     };
     let mut interrupted_tool_calls = interrupted_tool_calls(&context.messages[end..]);
-    for call in cancelled_tool_calls(&context.messages[..end]) {
+    for call in lifecycle::uncertain_calls(
+        &context.messages[..end],
+        &context.provenance.lifecycle_receipts,
+    ) {
         if !interrupted_tool_calls
             .iter()
             .any(|pending| pending.call_id == call.call_id)
@@ -691,6 +704,10 @@ fn write_snapshot_with_context(
         non_restorable_reason,
         renewable_team,
         interrupted_tool_calls,
+        lifecycle_receipts: lifecycle::recoverable_receipts(
+            &context.messages[..end],
+            &context.provenance.lifecycle_receipts,
+        ),
         outcome_notices_persisted: false,
         durable_task_id: config.task_id.clone(),
         selected_model: Some(crate::compaction::selected_model(state)),
@@ -897,6 +914,7 @@ fn cancelled_tool_calls(messages: &[providers::Message]) -> Vec<InterruptedToolC
                     matches!(part,
                         providers::ToolResultContent::Text { text }
                             if matches!(text.as_str(), "cancelled" | "stopped" | "wait cancelled")
+                                || text.lines().next().is_some_and(crate::quiesce::LifecycleInterrupt::matches_result)
                     )
                 }) =>
                 {

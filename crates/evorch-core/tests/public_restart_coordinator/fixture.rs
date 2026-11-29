@@ -376,7 +376,7 @@ impl Fixture {
             build_identity: core_instance::handoff::elf_identity(&elf).unwrap(),
             elf_path: elf,
             handoff_format: 1,
-            snapshot_format: 1,
+            snapshot_format: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             schema: SchemaRange {
                 minimum: 1,
                 maximum: 999,
@@ -420,7 +420,7 @@ impl Fixture {
             current.clone(),
             Requirements {
                 handoff: 1,
-                snapshot: 1,
+                snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
                 storage_schema: 62,
                 protocol: 1,
                 platform: description.platform.clone(),

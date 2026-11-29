@@ -1,6 +1,8 @@
 use super::*;
 mod approvals;
 pub(crate) mod finalization;
+#[cfg(target_os = "linux")]
+mod force;
 mod learning;
 mod preparing;
 mod shutdown;
@@ -288,6 +290,7 @@ fn dto_bounds_blockers_and_omits_internal_incarnations() {
                 generation: 1,
                 incarnation: "private-authority".into(),
                 kind: runtime::quiesce::RestartBlockerKind::ShellRunning,
+                uninterruptible_tool: None,
             })
             .collect(),
     };
