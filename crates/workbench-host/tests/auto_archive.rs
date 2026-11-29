@@ -434,6 +434,29 @@ fn an_unlisted_open_lane_holds_its_lead_family() {
     assert!(r.holds.contains_key("OpenManagedLane"), "{:?}", r.holds);
     assert!(!w.archived());
 }
+// The ledger keeps the lane row of a deleted thread; the repair must not list it again.
+#[test]
+fn a_tombstoned_lane_thread_is_not_revived_by_the_repair() {
+    let w = World::new(1);
+    live!(w, leases, storage, host, a, c);
+    let sql = w.sql();
+    sql.execute("INSERT INTO threads(thread_id,project_root,created_at_ns,updated_at_ns,source) VALUES('child',?1,0,0,'runtime')",[w.dir.path().to_string_lossy().into_owned()]).unwrap();
+    let brief=serde_json::json!({"objective":"objective","inputs":[],"deliverables":[],"acceptance_criteria":[],"constraints":[],"report_policy":"attached"}).to_string();
+    sql.execute("INSERT INTO lanes(lane_id,thread_id,origin_thread_id,origin_run_id,creation_key,request_hash,scope,lead_thread_id,policy,management_revision,brief_json,brief_revision,start_seed,root_run_id,generation,created_at_ns,updated_at_ns,last_activity_at_ns) VALUES('lane','child','thread','run-1','creation','hash','lane','thread','attached',1,?1,1,'{}','run-2',1,0,0,0)",[brief]).unwrap();
+    sql.execute("INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES('child','child',1)", []).unwrap();
+    let r = w.drive(&mut c, &host, &a, 8 * DAY);
+    assert_eq!(r.published, 1, "{:?}", r.holds);
+    assert!(w.archived());
+    assert!(
+        w.store
+            .read_unlocked()
+            .unwrap()
+            .sidebar
+            .threads
+            .iter()
+            .all(|t| t.id != ThreadId::new("child"))
+    );
+}
 // Online deletion needs every family member the ledger names in the saved sidebar. A lane
 // only the ledger holds must be listed by retention itself, not by a client that reads
 // the sidebar.

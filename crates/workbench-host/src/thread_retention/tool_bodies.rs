@@ -60,16 +60,14 @@ impl AutoArchiveCoordinator {
             report.hold("ToolBodyCanonicalRunBudget");
             return;
         }
-        let snapshot = {
+        let source = {
             let Ok(host) = host.try_lock() else {
                 report.hold("ForegroundPending");
                 return;
             };
-            host.areas
-                .workspace
-                .online_retention_snapshot(None, &self.root, now)
+            host.areas.workspace.online_retention_source()
         };
-        let snapshot = match snapshot {
+        let snapshot = match source.and_then(|source| source.snapshot(None, &self.root, now)) {
             Ok(s) => s,
             Err(e) => {
                 report.failure(e);

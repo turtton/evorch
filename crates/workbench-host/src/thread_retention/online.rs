@@ -26,16 +26,15 @@ impl AutoArchiveCoordinator {
             report.hold("ForegroundPending");
             return None;
         };
+        // Only the shared handle is taken under the host mutex; the sidebar repair may wait
+        // for the database writer and must not hold up a foreground operation.
         let start = Instant::now();
-        let result = host
-            .areas
-            .workspace
-            .online_retention_snapshot(closure, &self.root, now);
+        let source = host.areas.workspace.online_retention_source();
         drop(host);
         report.host_lock_ns = report
             .host_lock_ns
             .max(start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        match result {
+        match source.and_then(|source| source.snapshot(closure, &self.root, now)) {
             Ok(s) => Some(s),
             Err(e) => {
                 report.failure(e);
