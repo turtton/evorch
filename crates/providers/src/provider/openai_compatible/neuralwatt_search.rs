@@ -106,17 +106,24 @@ fn sanitize(error: ProviderError) -> ProviderError {
     }
 }
 
-/// The body of an error response, or `None` when it exceeds [`UNSUPPORTED_BODY_LIMIT`] or
-/// cannot be read to the end.
-async fn error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
+/// The body of an error response: `Ok(None)` when it exceeds [`UNSUPPORTED_BODY_LIMIT`] or
+/// a read other than a timeout fails, and `Err(Timeout)` when a read times out, which the
+/// caller's fallback rule treats like any other timeout.
+async fn error_body(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, ProviderError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len().saturating_add(chunk.len()) > UNSUPPORTED_BODY_LIMIT {
-            return None;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > UNSUPPORTED_BODY_LIMIT {
+                    return Ok(None);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(Some(body)),
+            Err(error) if error.is_timeout() => return Err(ProviderError::Timeout),
+            Err(_) => return Ok(None),
         }
-        body.extend_from_slice(&chunk);
     }
-    Some(body)
 }
 
 async fn http_error(response: reqwest::Response) -> HostedWebSearchError {
@@ -132,17 +139,33 @@ async fn http_error(response: reqwest::Response) -> HostedWebSearchError {
     }
     // Unsupported creation point 2 of 2: only a 400 read to the end within the limit
     // can say the tool is unsupported; any other 400 is an ordinary rejection.
-    if status == 400
-        && let Some(body) = error_body(response).await
-        && unsupported_400(&body)
-    {
-        return HostedWebSearchError::Unsupported;
+    if status == 400 {
+        match error_body(response).await {
+            Ok(Some(body)) if unsupported_400(&body) => {
+                return HostedWebSearchError::Unsupported;
+            }
+            Ok(_) => {}
+            Err(error) => return error.into(),
+        }
     }
     sanitize(ProviderError::Http {
         status,
         body: String::new(),
     })
     .into()
+}
+
+/// Whether the response is a `text/event-stream` or declares no Content-Type at all.
+fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(value) = headers.get(reqwest::header::CONTENT_TYPE) else {
+        return true;
+    };
+    value.to_str().is_ok_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
 }
 
 fn wire_request(request: &HostedWebSearchRequest) -> Value {
@@ -205,6 +228,12 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             if !response.status().is_success() {
                 return Err(http_error(response).await);
             }
+            // Only an event stream is judged as one: a JSON or HTML body (even one that
+            // contains SSE-looking lines) is not a search response. A response without a
+            // Content-Type is read as a stream, as the endpoint's own streams may omit it.
+            if !is_event_stream(response.headers()) {
+                return Err(DIALECT.incompatible("response is not an event stream"));
+            }
             let mut stream = response.bytes_stream();
             let mut parser = SseParser::new();
             let mut search = SearchStream::new(request.max_results, DIALECT);
@@ -236,14 +265,9 @@ impl HostedWebSearch for OpenAiCompatibleClient {
                     }
                 }
             }
-            for frame in parser
-                .finish()
-                .map_err(|_| DIALECT.incompatible("SSE ending is invalid"))?
-            {
-                if let Some(result) = search.interpret(frame, &mut on_usage)? {
-                    return Ok(result);
-                }
-            }
+            // A frame the stream never terminated with a blank line was not confirmed: it
+            // is not read (`SseParser::finish` would deliver it), so a response that ends
+            // right after `response.completed` is an ended response.
             Err(DIALECT.incompatible("ended without completion"))
         }
         .await;

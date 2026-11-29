@@ -28,7 +28,9 @@ pub enum SearchError {
 impl SearchError {
     /// 別 provider への fallback を発火させる error か。
     ///
-    /// 429・5xx・timeout と明示的な hosted-search 未対応だけが対象。
+    /// 429・5xx・timeout と hosted-search 未対応だけが対象。未対応は、provider が tool を
+    /// 明示的に拒否した場合と、Neuralwatt の adapter がエラーのない完了応答で検索を確認できなかった
+    /// 場合に限る。完了しない応答・エラーを含む応答・その他の失敗は対象にしない。
     pub const fn is_fallback_trigger(&self) -> bool {
         matches!(
             self,

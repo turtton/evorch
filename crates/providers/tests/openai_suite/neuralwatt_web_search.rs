@@ -619,3 +619,250 @@ async fn usage_is_counted_once_while_a_rejected_search_is_recorded_as_failed() {
         }));
     }
 }
+
+/// Answers one loopback connection with `reply`, then either holds the connection open
+/// (`stall`) or closes it. `sent` fires once the reply has been written and flushed.
+async fn serve_once(
+    reply: Vec<u8>,
+    stall: bool,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0; 8192];
+        let _ = socket.read(&mut buffer).await.unwrap();
+        socket.write_all(&reply).await.unwrap();
+        socket.flush().await.unwrap();
+        if let Some(sent) = sent {
+            let _ = sent.send(());
+        }
+        if stall {
+            while matches!(socket.read(&mut buffer).await, Ok(n) if n > 0) {}
+        } else {
+            socket.shutdown().await.unwrap();
+        }
+    });
+    (base, task)
+}
+
+async fn search_at(base: &str) -> Result<HostedWebSearchResponse, HostedWebSearchError> {
+    let client = OpenAiCompatibleClient::neuralwatt(base, Duration::from_secs(5), None).unwrap();
+    client
+        .hosted_web_search()
+        .unwrap()
+        .search(&ProviderAuth::new("fixture-nw-key"), &request(None))
+        .await
+}
+
+fn http_reply(status: &str, headers: &[&str], body: &str) -> Vec<u8> {
+    let mut reply = format!("HTTP/1.1 {status}\r\n");
+    for header in headers {
+        reply.push_str(header);
+        reply.push_str("\r\n");
+    }
+    reply.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
+    reply.into_bytes()
+}
+
+// Given: a stream whose last frame is not closed by a blank line, or by a newline at all
+// When: the search reads it to the end of the connection
+// Then: only frames the stream terminated count, so the response ended without a
+//       completion: a provider error, never the fallback (and not a success either)
+#[tokio::test]
+async fn a_final_frame_without_its_blank_line_was_never_confirmed() {
+    let unconfirmed = |output: Value| completed(output).to_string();
+    let cases = [
+        (
+            "text-only completed, newline but no blank line",
+            format!("data: {}\n", unconfirmed(json!([plain_message()]))),
+        ),
+        (
+            "text-only completed, no newline",
+            format!("data: {}", unconfirmed(json!([plain_message()]))),
+        ),
+        (
+            "compatible completed, newline but no blank line",
+            format!("data: {}\n", unconfirmed(json!([search_call(), message()]))),
+        ),
+        (
+            "compatible completed, no newline",
+            format!("data: {}", unconfirmed(json!([search_call(), message()]))),
+        ),
+    ];
+    for (name, body) in cases {
+        let reply = http_reply("200 OK", &["content-type: text/event-stream"], &body);
+        let (base, server) = serve_once(reply, false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(HostedWebSearchError::Provider(_))),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+// Given: successful responses whose Content-Type says they are not an event stream, with
+//        SSE-looking lines in the body that would otherwise be a text-only completion
+// When: the search reads them
+// Then: the body is not judged as a stream: a provider error and no fallback; a stream
+//       declared as text/event-stream (with a parameter), or with no Content-Type, is read
+#[tokio::test]
+async fn only_an_event_stream_is_judged_as_one() {
+    let looks_like_sse = format!("data: {}\n\n", completed(json!([plain_message()])));
+    for content_type in [
+        "text/html; charset=utf-8",
+        "application/json",
+        "text/plain",
+        "application/x-ndjson",
+    ] {
+        let reply = http_reply(
+            "200 OK",
+            &[&format!("content-type: {content_type}")],
+            &looks_like_sse,
+        );
+        let (base, server) = serve_once(reply, false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(HostedWebSearchError::Provider(_))),
+            "{content_type}: {result:?}"
+        );
+    }
+
+    let compatible = format!("data: {}\n\n", completed(json!([search_call(), message()])));
+    for (name, headers) in [
+        (
+            "event stream with a parameter",
+            vec!["content-type: Text/Event-Stream; charset=utf-8"],
+        ),
+        ("no Content-Type", vec![]),
+    ] {
+        let reply = http_reply("200 OK", &headers, &compatible);
+        let (base, server) = serve_once(reply, false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().citations.len(), 2, "{name}");
+    }
+}
+
+// Given: a completed search whose citations include unsafe URLs, among safe ones or alone
+// When: the search is judged
+// Then: unsafe citations are dropped and a safe one keeps the search a success; with no
+//       safe citation left the search is not confirmed (the fallback)
+#[tokio::test]
+async fn unsafe_citations_are_dropped_and_a_safe_one_keeps_the_search_successful() {
+    let call_with = |urls: &[&str]| {
+        json!({"type":"web_search_call","id":"ws-1","status":"completed","action":{
+            "type":"search","sources": urls.iter()
+                .map(|url| json!({"type":"url","url":url})).collect::<Vec<_>>()}})
+    };
+    let message_with = |urls: &[&str]| {
+        json!({"type":"message","id":"m","role":"assistant","status":"completed","content":[
+            {"type":"output_text","text":"Answer.","annotations": urls.iter()
+                .map(|url| json!({"type":"url_citation","url":url,"title":"t"}))
+                .collect::<Vec<_>>()}]})
+    };
+    let unsafe_urls = [
+        "javascript:alert(1)",
+        "ftp://example.com/file",
+        "https://user:secret@example.com/",
+        "not a url",
+        "",
+    ];
+    let mixed: Vec<&str> = unsafe_urls
+        .iter()
+        .copied()
+        .chain(["https://good.example/a"])
+        .collect();
+    let (result, _) = search(
+        stream(sse([completed(json!([
+            call_with(&mixed),
+            message_with(&mixed)
+        ]))])),
+        None,
+    )
+    .await;
+    let response = result.unwrap();
+    assert_eq!(
+        response
+            .citations
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect::<Vec<_>>(),
+        ["https://good.example/a"]
+    );
+
+    let (result, server) = search(
+        stream(sse([completed(json!([
+            call_with(&unsafe_urls),
+            message_with(&unsafe_urls)
+        ]))])),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(HostedWebSearchError::Unsupported)),
+        "{result:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+// Given: HTTP 400 responses whose body read does not finish normally
+// When: the rejection is classified
+// Then: a read that times out keeps the timeout (a retryable error for the caller's single
+//       fallback), while a body that ends early or is cut off is an ordinary 400
+#[tokio::test]
+async fn a_timeout_while_reading_a_400_body_is_a_timeout() {
+    let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 4096\r\n\r\n{\"error\":{";
+
+    let (sent, head_sent) = tokio::sync::oneshot::channel();
+    let (base, server) = serve_once(head.as_bytes().to_vec(), true, Some(sent)).await;
+    let mut pending = Box::pin(search_at(&base));
+    tokio::select! {
+        result = &mut pending => panic!("the body is unfinished: {result:?}"),
+        _ = head_sent => {}
+    }
+    // Let the client take the head and wait on the body before time is moved. Yielding
+    // is not waiting for a duration: the connection is local and already readable.
+    for _ in 0..64 {
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    let mut result = None;
+    for _ in 0..8 {
+        tokio::time::advance(Duration::from_secs(100)).await;
+        if let std::task::Poll::Ready(done) = futures_util::poll!(&mut pending) {
+            result = Some(done);
+            break;
+        }
+    }
+    tokio::time::resume();
+    drop(pending);
+    server.abort();
+    assert!(
+        matches!(
+            result.expect("the search timed out"),
+            Err(HostedWebSearchError::Provider(ProviderError::Timeout))
+        ),
+        "the body read timed out"
+    );
+
+    // A connection closed in the middle of the body is not a timeout.
+    let (base, server) = serve_once(head.as_bytes().to_vec(), false, None).await;
+    let result = search_at(&base).await;
+    server.await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(HostedWebSearchError::Provider(ProviderError::Http {
+                status: 400,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+}

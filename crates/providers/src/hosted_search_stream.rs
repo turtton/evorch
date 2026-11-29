@@ -48,6 +48,19 @@ impl SearchDialect {
         id.is_some_and(|id| !id.is_empty() && !(self.probe_compatibility && id.trim().is_empty()))
     }
 
+    /// An unsafe citation fails the output, except for the probing dialect: its success
+    /// needs at least one safe citation, so an unsafe one is only dropped.
+    fn keep(
+        self,
+        citation: Result<HostedWebSearchCitation, ProviderError>,
+    ) -> Result<Option<HostedWebSearchCitation>, ProviderError> {
+        match citation {
+            Ok(citation) => Ok(Some(citation)),
+            Err(_) if self.probe_compatibility => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// A failure to understand a successful response: a provider error in both dialects.
     pub(crate) fn incompatible(self, detail: &str) -> HostedWebSearchError {
         self.invalid(detail).into()
@@ -232,8 +245,10 @@ fn decode_output(
                         .ok_or_else(|| dialect.invalid("sources are invalid"))?
                     {
                         // Non-URL sources (e.g. provider feeds) cannot be link citations.
-                        if source.get("url").is_some() {
-                            sources.push(citation(source, dialect)?);
+                        if source.get("url").is_some()
+                            && let Some(source) = dialect.keep(citation(source, dialect))?
+                        {
+                            sources.push(source);
                         }
                     }
                 }
@@ -255,8 +270,11 @@ fn decode_output(
                                     .as_array()
                                     .ok_or_else(|| dialect.invalid("annotations are invalid"))?
                                 {
-                                    if annotation["type"] == "url_citation" {
-                                        citations.push(citation(annotation, dialect)?);
+                                    if annotation["type"] == "url_citation"
+                                        && let Some(annotation) =
+                                            dialect.keep(citation(annotation, dialect))?
+                                    {
+                                        citations.push(annotation);
                                     }
                                 }
                             }
