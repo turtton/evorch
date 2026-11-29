@@ -230,7 +230,7 @@ impl Inner {
         }
         let mut start = Vec::new();
         let mut resolve = Vec::new();
-        let forced_threads = {
+        {
             let mut state = self.lock();
             // A key stays while a thread tracks it, a fetch of it is under way, or a child waits
             // for it: the failure state of a pull request is one, whoever asks.
@@ -263,7 +263,7 @@ impl Inner {
                 let next_due = entry.next_due;
                 let interests: Vec<Interest> = targets.into_iter().map(Interest::Thread).collect();
                 if let Some(flight) = state.flights.get(&key) {
-                    flight.join(interests, |thread| state.forced.contains(thread));
+                    flight.join(interests);
                     continue;
                 }
                 match next_due {
@@ -272,6 +272,7 @@ impl Inner {
                     None => {}
                 }
             }
+            state.forced.clear();
             let pending = Duration::from_secs(config.pending_poll_seconds);
             let live_children: HashSet<&String> =
                 plan.children.iter().map(|(child, _)| child).collect();
@@ -302,8 +303,7 @@ impl Inner {
                 state.inheritance_due.insert(child.clone(), now + pending);
                 resolve.push((child, key));
             }
-            std::mem::take(&mut state.forced)
-        };
+        }
         // One fetch per pull request, started with every party that waits for it.
         let mut fetches: HashMap<PullRequestKey, Vec<Interest>> = start.into_iter().collect();
         for (child, key) in &resolve {
@@ -316,13 +316,7 @@ impl Inner {
         }
         let flights: HashMap<PullRequestKey, Arc<Flight>> = fetches
             .into_iter()
-            .map(|(key, interests)| {
-                // Another producer may start a flight between planning and taking the slot.
-                let flight = self.start_or_join(key.clone(), interests, |thread| {
-                    forced_threads.contains(thread)
-                });
-                (key, flight)
-            })
+            .map(|(key, interests)| (key.clone(), self.start_or_join(key, interests)))
             .collect();
         for (child, key) in resolve {
             if let Some(flight) = flights.get(&key) {
