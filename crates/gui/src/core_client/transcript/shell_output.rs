@@ -4,7 +4,7 @@
 //! block of fixed height, while the job is observed. A `shell poll` that targets a job shows
 //! the same output while it runs. Nothing is shown for a call that is merely waiting, since a
 //! wait does not name its job.
-use egui::{Frame, Label, RichText, ScrollArea, Ui};
+use egui::{Align, Frame, Label, Layout, RichText, ScrollArea, Ui};
 use workbench_protocol::{
     namespaces::execution::shell::{ShellJobState, ShellJobView},
     views::CommittedMessage,
@@ -84,17 +84,38 @@ pub(super) fn preview(ui: &mut Ui, env: &mut Env<'_, '_>, job: &ShellJobView) {
     let cache = env.cache;
     let view = cache.shell_tails.view(&key);
     let view_is_missing = view.is_none();
-    let mut title = format!("Shell output · {} · {:?}", job.handle, job.state);
-    if let Some(view) = &view {
-        if view.gap {
-            title.push_str(" · earlier output omitted");
-        }
-        if matches!(view.read, ReadState::Failed(_)) {
-            title.push_str(" · could not be read");
-        }
-    }
+    let title = format!("Shell output · {} · {:?}", job.handle, job.state);
+    let note = view.as_ref().and_then(|view| match view.read {
+        ReadState::Failed(_) => Some("could not be read"),
+        _ if view.gap => Some("earlier output omitted"),
+        _ => None,
+    });
+    let status = match note {
+        Some(note) => format!("{title} · {note}"),
+        None => title.clone(),
+    };
     ui.add_space(SP_1);
-    ui.add(Label::new(muted(title).size(FONT_SMALL)).selectable(false));
+    // One row however narrow: the title and the note truncate, and the tooltip says it all.
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(note) = note {
+                ui.add(
+                    Label::new(muted(note).size(FONT_SMALL))
+                        .truncate()
+                        .selectable(false),
+                )
+                .on_hover_text(&status);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    Label::new(muted(title).size(FONT_SMALL))
+                        .truncate()
+                        .selectable(false),
+                )
+                .on_hover_text(&status);
+            });
+        });
+    });
     let block = Frame::new()
         .fill(palette().SURFACE_RAISED)
         .corner_radius(R_SM)

@@ -8,7 +8,7 @@ use workbench_protocol::{
 };
 
 use super::{Shared, failure_reason, update};
-use crate::core_client::transcript_shell_output::{answer, key_of_output, key_of_request};
+use crate::core_client::transcript_shell_output::{answer, key_of_output, key_of_request, pending};
 
 /// Reads the output on the connection's task and gives the answer to the cache of the
 /// projection that asked. An answer for another projection, or for a job the catalog has
@@ -21,6 +21,16 @@ pub(super) async fn read(
     request: ReadShellOutput,
 ) {
     let key = key_of_request(&request);
+    // A read queued before a resync is not this projection's: it never reaches the wire.
+    let wanted = {
+        let current = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending(&current, projection, &key)
+    };
+    if !wanted {
+        return;
+    }
     let reply = client
         .query(Query::Execution(ExecutionQuery::ReadShellOutput(request)))
         .await;

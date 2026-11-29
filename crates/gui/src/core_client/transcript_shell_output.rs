@@ -95,6 +95,20 @@ fn unique<'a>(
     found
 }
 
+/// Whether the read of `key` that `projection` queued is still the one this projection waits
+/// for. A read queued before a resync, or one whose job left the catalog, is not sent.
+pub fn pending(shared: &super::Shared, projection: u64, key: &TailKey) -> bool {
+    shared.projection == projection && shared.cache.shell_tails.asked(key)
+}
+
+/// The read of `key` that `projection` queued will not be sent (no session, or no room).
+/// What the next projection asks for is its own.
+pub fn refuse(shared: &mut super::Shared, projection: u64, key: &TailKey, reason: &str) {
+    if shared.projection == projection {
+        shared.cache.shell_tails.failed(key, reason.to_owned());
+    }
+}
+
 /// The answer to the read `projection` sent for `key`. Another projection's answer is not
 /// this one's: its cache was replaced, and a card asks again.
 pub fn answer(
@@ -147,6 +161,13 @@ impl ShellTails {
             gap: entry.tail.gap,
             read: &entry.read,
         })
+    }
+
+    /// The read of `key` was sent and has no answer yet.
+    pub fn asked(&self, key: &TailKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.read == ReadState::Asked)
     }
 
     pub fn contains(&self, key: &TailKey) -> bool {

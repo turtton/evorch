@@ -294,3 +294,61 @@ fn a_refused_read_is_shown_as_unavailable_and_is_not_sent_again() {
     enqueue(&tx, &mut shared, action);
     assert!(rx.try_recv().is_err(), "no resend after the refusal");
 }
+
+#[test]
+fn a_read_queued_before_a_resync_or_already_settled_is_not_sent() {
+    let a = key("t", "run", "a");
+    let mut shared = shared_with([job("t", "run", "a", "job-1", Some("c"))], true);
+    let queued = shared.projection;
+    assert!(!pending(&shared, queued, &a), "nothing was asked yet");
+    assert!(shared.cache.shell_output_begin(&a));
+    assert!(pending(&shared, queued, &a));
+    shared.replace_projection(cache_with([job("t", "run", "a", "job-1", Some("c"))]));
+    assert!(
+        shared.cache.shell_output_begin(&a),
+        "the new projection asks again"
+    );
+    assert!(
+        !pending(&shared, queued, &a),
+        "the old read must not answer for the new projection's"
+    );
+    let current = shared.projection;
+    assert!(pending(&shared, current, &a));
+    answer(&mut shared, current, &a, Ok(reply(&a, 0, "x", 0)));
+    assert!(!pending(&shared, current, &a), "answered");
+    let b = key("t", "run", "b");
+    shared
+        .cache
+        .snapshot(SnapshotItem::ShellJob(job("t", "run", "b", "job-2", None)));
+    assert!(shared.cache.shell_output_begin(&b));
+    answer(&mut shared, current, &b, Err("refused".into()));
+    assert!(!pending(&shared, current, &b), "failed");
+}
+
+#[test]
+fn a_read_left_in_the_queue_when_the_session_is_lost_is_refused_and_not_resent() {
+    let a = key("t", "run", "a");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut shared = shared_with([job("t", "run", "a", "job-1", Some("c"))], true);
+    let action = ask(&a, &shared);
+    enqueue(&tx, &mut shared, action);
+    assert_eq!(
+        *shared.cache.shell_tails.view(&a).unwrap().read,
+        ReadState::Asked
+    );
+    let queued = rx.try_recv().expect("the read is queued");
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(shared));
+    crate::core_client::connection::refuse_while_disconnected(
+        &shared,
+        &egui::Context::default(),
+        queued,
+    );
+    let mut shared = shared.lock().unwrap();
+    assert_eq!(
+        *shared.cache.shell_tails.view(&a).unwrap().read,
+        ReadState::Failed("disconnected".into())
+    );
+    let action = ask(&a, &shared);
+    enqueue(&tx, &mut shared, action);
+    assert!(rx.try_recv().is_err(), "no resend in this projection");
+}

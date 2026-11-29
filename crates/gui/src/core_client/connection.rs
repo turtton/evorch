@@ -1282,7 +1282,11 @@ async fn pause_for_reconnect(
 
 /// Nothing is sent while there is no session: the action is refused and the
 /// human input it came from is kept.
-fn refuse_while_disconnected(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Action) {
+pub(super) fn refuse_while_disconnected(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    action: Action,
+) {
     let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
     update(shared, ctx, |s| {
         match action {
@@ -1301,6 +1305,16 @@ fn refuse_while_disconnected(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, a
                 s.attachment_draft(project, thread.as_str(), file).uploading = false;
             }
             Action::History(thread, None, false) => s.cache.history_not_asked(thread.as_str()),
+            // Not asked again in this projection: the card says the output is unavailable.
+            Action::ShellOutput {
+                projection,
+                request,
+            } => super::transcript_shell_output::refuse(
+                s,
+                projection,
+                &super::transcript_shell_output::key_of_request(&request),
+                "disconnected",
+            ),
             Action::Feature(action) => s.features.refuse(&action, "disconnected"),
             Action::Data(action) if s.features.data.current(&action) => {
                 s.features.data_notice(
