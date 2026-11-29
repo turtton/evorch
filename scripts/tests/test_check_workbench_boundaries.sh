@@ -148,7 +148,7 @@ run_case protocol_optional_dependency_declared_only fail "declared, optional" <<
 {$WS, $EXT, "deps": [$GOOD, {"from":"workbench-protocol","to":"runtime","optional":true,"resolved":false}]}
 SPEC
 
-run_case protocol_target_specific_build_dependency fail "[build; declared, target cfg(unix)]" <<SPEC
+run_case protocol_target_specific_build_dependency fail "[build; declared, target \"cfg(unix)\"]" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"workbench-protocol","to":"storage","kind":"build","target":"cfg(unix)","resolved":false}]}
 SPEC
 
@@ -249,7 +249,7 @@ run_case a_local_crate_with_an_unenabled_optional_path_dependency_is_refused fai
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false}]}
 SPEC
 
-run_case a_local_crate_with_a_target_specific_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional, target cfg(windows)]" <<SPEC
+run_case a_local_crate_with_a_target_specific_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional, target \"cfg(windows)\"]" <<SPEC
 {$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false,"target":"cfg(windows)"}]}
 SPEC
 
@@ -267,6 +267,28 @@ SPEC
 
 run_case a_path_with_a_tab_and_a_member_name_after_it_is_refused fail 'at "/fixture/crates/runtime\t/fixture/crates/runtime"' <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/fixture/crates/runtime\t/fixture/crates/runtime"}]}
+SPEC
+
+# Free text of the metadata (a target cfg, a rename, a path) with a tab or a newline in it
+# must neither hide a violation nor shift the columns of another rule.
+run_case a_target_with_a_tab_does_not_hide_a_path_dependency fail 'relay@1.0.0 declares path dependency runtime [normal; declared, optional, target "cfg(a\tb)"] at "/fixture/crates/runtime"' <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false,"target":"cfg(a\tb)"}]}
+SPEC
+
+run_case a_rename_with_a_tab_does_not_hide_a_path_dependency fail 'gui declares path dependency runtime [normal; declared; rename "a\tb"] at "/elsewhere/runtime"' <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/elsewhere/runtime","rename":"a\tb"}]}
+SPEC
+
+run_case a_newline_in_the_target_does_not_hide_a_path_dependency fail 'declared, optional, target "cfg(a\nb)"] at "/fixture/crates/storage"' <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"storage","optional":true,"resolved":false,"target":"cfg(a\nb)"}]}
+SPEC
+
+run_case a_target_with_a_tab_stays_in_its_own_column_of_the_ratchet fail 'gui declares workspace dependency config [normal; declared, target "cfg(a\tb)"]' <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"config","target":"cfg(a\tb)"}]}
+SPEC
+
+run_case a_target_with_a_tab_stays_in_its_own_column_of_the_core_reach_rule fail 'config -> gui [normal; resolved, target "cfg(a\tb)"] -> workbench-client' <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"config","to":"gui","target":"cfg(a\tb)"}]}
 SPEC
 
 run_case a_member_depending_on_a_local_crate_outside_the_workspace_that_has_path_dependencies_is_refused fail "relay@1.0.0 declares path dependency workbench-client" <<SPEC
@@ -326,7 +348,7 @@ run_case host_reaches_an_optional_rendering_crate_declared_by_a_core_crate fail 
 {$WS, $EXT, "deps": [$GOOD, {"from":"runtime","to":"egui","optional":true,"resolved":false}]}
 SPEC
 
-run_case host_reaches_a_target_specific_rendering_crate_two_hops_away fail "declared by test-support [normal; declared, target cfg(unix)]: workbench-host -> test-support" <<SPEC
+run_case host_reaches_a_target_specific_rendering_crate_two_hops_away fail "declared by test-support [normal; declared, target \"cfg(unix)\"]: workbench-host -> test-support" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"workbench-host","to":"test-support"},{"from":"test-support","to":"wgpu","target":"cfg(unix)","resolved":false}]}
 SPEC
 
@@ -424,7 +446,7 @@ run_case ratchet_gui_new_optional_dependency fail "gui declares workspace depend
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"storage","optional":true,"resolved":false}]}
 SPEC
 
-run_case ratchet_gui_new_target_specific_dependency fail "gui declares workspace dependency config [normal; declared, target cfg(unix)]" <<SPEC
+run_case ratchet_gui_new_target_specific_dependency fail "gui declares workspace dependency config [normal; declared, target \"cfg(unix)\"]" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"config","target":"cfg(unix)","resolved":false}]}
 SPEC
 
@@ -436,7 +458,7 @@ run_case ratchet_gui_new_build_dependency fail "gui declares workspace dependenc
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"storage","kind":"build"}]}
 SPEC
 
-run_case ratchet_gui_new_optional_target_specific_dev_dependency fail "gui declares workspace dependency test-support [dev; declared, optional, target cfg(unix)]" <<SPEC
+run_case ratchet_gui_new_optional_target_specific_dev_dependency fail "gui declares workspace dependency test-support [dev; declared, optional, target \"cfg(unix)\"]" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"test-support","kind":"dev","optional":true,"target":"cfg(unix)","resolved":false}]}
 SPEC
 
@@ -452,7 +474,7 @@ run_case ratchet_evorch_new_optional_dependency fail "evorch declares workspace 
 {$WS, $EXT, "deps": [$GOOD, {"from":"evorch","to":"storage","optional":true,"resolved":false}]}
 SPEC
 
-run_case ratchet_evorch_new_target_specific_dependency fail "evorch declares workspace dependency config [normal; declared, target cfg(unix)]" <<SPEC
+run_case ratchet_evorch_new_target_specific_dependency fail "evorch declares workspace dependency config [normal; declared, target \"cfg(unix)\"]" <<SPEC
 {$WS, $EXT, "deps": [$GOOD, {"from":"evorch","to":"config","target":"cfg(unix)","resolved":false}]}
 SPEC
 
@@ -964,7 +986,7 @@ if command -v cargo > /dev/null; then
     $'evorch=[dev-dependencies]\nrt = { workspace = true }'
   REAL_WORKSPACE_EXTRA=
 
-  run_real_case real_gui_optional_target_dependency fail "gui declares workspace dependency runtime [normal; declared, optional, target cfg(unix)]" \
+  run_real_case real_gui_optional_target_dependency fail "gui declares workspace dependency runtime [normal; declared, optional, target \"cfg(unix)\"]" \
     $'gui=[target.\'cfg(unix)\'.dependencies]\nruntime = { path = "../runtime", optional = true }'
 
   run_real_case real_evorch_build_dependency fail "evorch declares workspace dependency runtime [build; declared]" \
@@ -990,7 +1012,7 @@ if command -v cargo > /dev/null; then
     $'gui=core-launcher = { path = "../core-launcher" }' \
     $'core-launcher=runtime = { path = "../runtime" }'
 
-  run_real_case real_launcher_optional_target_dependency fail "core-launcher must not depend on workspace crate runtime: core-launcher -> runtime [normal; declared, optional, target cfg(unix)]" \
+  run_real_case real_launcher_optional_target_dependency fail "core-launcher must not depend on workspace crate runtime: core-launcher -> runtime [normal; declared, optional, target \"cfg(unix)\"]" \
     $'core-launcher=[target.\'cfg(unix)\'.dependencies]\nruntime = { path = "../runtime", optional = true }'
 
   run_real_case real_launcher_depends_on_the_host fail "core-launcher must not depend on workspace crate workbench-host" \

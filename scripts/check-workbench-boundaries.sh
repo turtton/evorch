@@ -146,29 +146,25 @@ fi
 # "resolved" edges come from the resolve graph (package ids); "declared" edges
 # come from each manifest and so also cover optional and target-specific
 # dependencies that the resolved graph may leave out.
-#                    P <from> <dependency> <kind> <note> <path-as-json> <ok>
-#                      one line per path dependency (`source == null`) that any
-#                      package in the metadata declares; ok is 1 when the
-#                      declaring package is a workspace member and the path is a
-#                      member directory (path dependencies go member -> member).
-#                      The verdict is decided in jq, on the path itself; the path in
-#                      the line is JSON-encoded for display only, so a tab or a
-#                      newline in it cannot shift the fields.
+# Every value taken from the metadata that is free text (a target cfg, a path, a
+# rename) is JSON-encoded where it is printed, so a tab or a newline in it cannot
+# shift the columns that the awk rules below read. Names, versions and kinds
+# cannot hold one (cargo refuses them). Verdicts that need such a value are
+# reached in jq itself (path_violations.jq) and print finished lines.
 cat > "$work/edges.jq" <<'JQ'
 . as $m
 | if $m.resolve == null then error("metadata has no resolve graph; run cargo metadata without --no-deps") else . end
 | ($m.packages | map({key: .id, value: .}) | from_entries) as $byid
 | ($m.workspace_members | map({key: ., value: true}) | from_entries) as $wsid
 | ($m.workspace_members | map($byid[.].name)) as $ws
-| ($m.workspace_members | map($byid[.].manifest_path | sub("/Cargo.toml$"; ""))) as $memberdirs
 | def pkg_label($p): if $wsid[$p.id] then $p.name else "\($p.name)@\($p.version)" end;
   def note($optional; $target):
-    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target)" else empty end)] | join(", ");
+    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target | tojson)" else empty end)] | join(", ");
   ($ws[] | "W\t\(.)"),
   ($m.resolve.nodes[] | . as $n | $byid[$n.id] as $from
     | $n.deps[] | . as $d | $byid[$d.pkg] as $to
     | $d.dep_kinds[]
-    | "E\t\(pkg_label($from))\t\(pkg_label($to))\t\(.kind // "normal")\tresolved\(if .target then ", target \(.target)" else "" end)"),
+    | "E\t\(pkg_label($from))\t\(pkg_label($to))\t\(.kind // "normal")\tresolved\(if .target then ", target \(.target | tojson)" else "" end)"),
   ($m.packages[] | select($wsid[.id]) | . as $p | .dependencies[]
     | . as $d
     | ($d.kind // "normal") as $kind
@@ -176,11 +172,7 @@ cat > "$work/edges.jq" <<'JQ'
         "E\t\($p.name)\t\($d.name)\t\($kind)\t\(note($d.optional; $d.target))"
       else
         "D\t\($p.name)\t\($d.name)\t\($kind)\t\(note($d.optional; $d.target))"
-      end),
-  ($m.packages[] | . as $p | .dependencies[] | select(.source == null)
-    | . as $d
-    | (($wsid[$p.id] // false) and ($memberdirs | index($d.path // "")) != null) as $ok
-    | "P\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))\t\($d.path // "" | tojson)\t\(if $ok then 1 else 0 end)")
+      end)
 JQ
 jq -r -f "$work/edges.jq" "$work/metadata.json" > "$work/edges.tsv"
 
@@ -446,11 +438,20 @@ relay_violations >> "$violations"
 # Not covered: the target of an unused [patch] or [replace] (it is not in the
 # metadata and not in any build), and a git or registry copy of an internal
 # crate (a separate package, outside this graph).
+cat > "$work/path_violations.jq" <<'JQ'
+. as $m
+| ($m.packages | map({key: .id, value: .}) | from_entries) as $byid
+| ($m.workspace_members | map({key: ., value: true}) | from_entries) as $wsid
+| ($m.workspace_members | map($byid[.].manifest_path | sub("/Cargo.toml$"; ""))) as $memberdirs
+| def pkg_name($p): if $wsid[$p.id] then $p.name else "\($p.name)@\($p.version)" end;
+  def note($optional; $target):
+    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target | tojson)" else empty end)] | join(", ");
+  $m.packages[] | . as $p | .dependencies[] | select(.source == null) | . as $d
+  | select((($wsid[$p.id] // false) and ($memberdirs | index($d.path // "")) != null) | not)
+  | "VIOLATION: \(pkg_name($p)) declares path dependency \($d.name) [\($d.kind // "normal"); \(note($d.optional; $d.target))\(if $d.rename then "; rename \($d.rename | tojson)" else "" end)] at \($d.path // "" | tojson), which is not a workspace member directory declared by a member (path dependencies go from a member to a member; a local crate outside the workspace could hide an internal crate)"
+JQ
 path_violations() {
-  awk -F'\t' '
-    $1 == "P" && $7 == 0 {
-      print "VIOLATION: " $2 " declares path dependency " $3 " [" $4 "; " $5 "] at " $6 ", which is not a workspace member directory declared by a member (path dependencies go from a member to a member; a local crate outside the workspace could hide an internal crate)"
-    }' "$work/edges.tsv"
+  jq -r -f "$work/path_violations.jq" "$work/metadata.json"
 }
 path_violations >> "$violations"
 
