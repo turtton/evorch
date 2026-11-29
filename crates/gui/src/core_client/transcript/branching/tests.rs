@@ -159,6 +159,68 @@ fn an_old_branch_point_pulls_older_pages_until_it_is_found() {
     assert_eq!(pull(&cache, &child), None);
 }
 
+// Given: the parent's older page was refused because its cursor went stale (the thread's runs
+//        changed), midway through the search for the branch point
+// When: the inheritance is retried
+// Then: the retry reads the parent's newest page again, the search goes on from the new cursor
+//       to the same point, and a parent that no longer holds the point is reported, never
+//       replaced by its latest rows
+#[test]
+fn a_stale_cursor_of_the_parent_is_retried_from_its_newest_page() {
+    let (child, parent) = (id("child"), id("parent"));
+    let mut cache = Cache::default();
+    cache
+        .threads
+        .insert("parent".into(), thread("parent", None, false));
+    cache
+        .runs
+        .insert("run-p".into(), run("run-p", "parent", "worker", None));
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    cache.history_requested("parent");
+    cache.history_page(
+        "parent",
+        page(parent_rows().split_off(3), Some("stale")),
+        false,
+    );
+    cache.older_asked("parent");
+    cache.older_failed("parent");
+    assert_eq!(pull(&cache, &child), None, "nothing is asked for by itself");
+    let retry = match inheritance(&cache, &child) {
+        Inheritance::Unreadable { retry, .. } => retry,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(retry, Some(Pull::First(parent.clone())));
+
+    cache.history_requested("parent");
+    assert_eq!(inheritance(&cache, &child), Inheritance::Reading(None));
+    cache.history_page(
+        "parent",
+        page(parent_rows().split_off(3), Some("fresh")),
+        false,
+    );
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+    cache.older_asked("parent");
+    cache.history_page("parent", page(parent_rows()[..3].to_vec(), None), true);
+    let (rows, _) = ready(inheritance(&cache, &child));
+    assert_eq!(rows.last(), Some(&("run-p".to_string(), 2)));
+
+    // The same search against a parent without the point ends in a report.
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "child", "parent", "run-missing", 2);
+    cache.history_requested("parent");
+    cache.history_page(
+        "parent",
+        page(parent_rows().split_off(3), Some("fresh")),
+        false,
+    );
+    cache.older_asked("parent");
+    cache.history_page("parent", page(parent_rows()[..3].to_vec(), None), true);
+    assert!(matches!(
+        inheritance(&cache, &child),
+        Inheritance::Unreadable { retry: None, .. }
+    ));
+}
+
 // Given: a branch whose own newest page fills the view and has older pages not read, and a
 //        parent whose pages are not read either
 // Then: nothing of the parent is shown above the gap, the gap is named, and the parent's

@@ -123,7 +123,7 @@ impl Branching {
             thread: target.clone(),
             fork_seed: request.point.seed(),
         });
-        self.refused = None;
+        self.forget_refusal(&request.parent, &request.point);
         self.unsettled.remove(&target);
         self.inflight.insert(
             target.clone(),
@@ -138,13 +138,18 @@ impl Branching {
         Some(command)
     }
 
+    /// Drops the refusal shown for `point` of `parent`; the reason of another point stays.
+    fn forget_refusal(&mut self, parent: &ThreadId, point: &Point) {
+        forget(&mut self.refused, parent, point);
+    }
+
     /// The core accepted the branch (newly made, or made by an earlier send of the same
     /// press). It is shown once the projection has the thread ([`Self::settle`]).
     pub fn created(&mut self, target: &ThreadId) {
         let Some(attempt) = self.inflight.remove(target) else {
             return;
         };
-        self.refused = None;
+        self.forget_refusal(&attempt.parent, &attempt.point);
         self.awaiting.insert(target.clone(), attempt);
     }
 
@@ -191,7 +196,7 @@ impl Branching {
                 };
                 self.targets
                     .remove(&(attempt.parent.clone(), attempt.point.clone()));
-                self.refused = None;
+                forget(&mut self.refused, &attempt.parent, &attempt.point);
                 self.created = Some(Created {
                     project: attempt.project,
                     from: attempt.from,
@@ -244,6 +249,15 @@ impl Branching {
     #[cfg(test)]
     pub fn target_of(&self, parent: &ThreadId, point: &Point) -> Option<&ThreadId> {
         self.targets.get(&(parent.clone(), point.clone()))
+    }
+}
+
+fn forget(refused: &mut Option<Refused>, parent: &ThreadId, point: &Point) {
+    if refused
+        .as_ref()
+        .is_some_and(|refused| &refused.parent == parent && &refused.point == point)
+    {
+        *refused = None;
     }
 }
 
@@ -501,5 +515,24 @@ mod tests {
         assert_eq!(branching.take_created().unwrap().target, target);
         assert!(branching.refusal(&parent, &point).is_none());
         assert!(branching.target_of(&parent, &point).is_none());
+    }
+
+    // Given: a refusal shown at one point
+    // Then: a press, an acceptance or a settled thread of another point leaves it shown, and
+    //       those of the same point take it away
+    #[test]
+    fn a_refusal_goes_only_with_the_attempt_at_its_own_point() {
+        let mut branching = Branching::default();
+        let (parent, point) = (request("r", 2).parent, request("r", 2).point);
+        let first = destination(&branching.begin(request("r", 2)).unwrap());
+        branching.failed(&first, "refused");
+        let other = destination(&branching.begin(request("r", 4)).unwrap());
+        assert_eq!(branching.refusal(&parent, &point), Some("refused"));
+        branching.created(&other);
+        branching.settle(&projection_of(&other, &request("r", 4)));
+        assert!(branching.take_created().is_some());
+        assert_eq!(branching.refusal(&parent, &point), Some("refused"));
+        branching.begin(request("r", 2)).unwrap();
+        assert!(branching.refusal(&parent, &point).is_none());
     }
 }

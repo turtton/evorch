@@ -130,9 +130,12 @@ fn older_page(cache: &Cache, thread: &ThreadId) -> Blocked {
     if cache.older_loading(key) {
         Blocked::Reading(None)
     } else if cache.older_read_failed(key) {
+        // The cursor may no longer be valid (the core refuses one whose history changed, as
+        // when the thread gained a lane), so the way back is from the newest page, and the
+        // search for the point starts again from there.
         Blocked::Unreadable(
             "earlier messages could not be read".into(),
-            Some(Pull::Older(thread.clone())),
+            Some(Pull::First(thread.clone())),
         )
     } else {
         Blocked::Reading(Some(Pull::Older(thread.clone())))
@@ -381,7 +384,10 @@ impl<'a> Footers<'a> {
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label(muted("分岐を作成中…"));
             }
-            if versions.len() > 1 {
+            // An old rewind that owns the turn is not a version, yet is shown: its only fork
+            // is still offered, as the one way to leave it.
+            let shown_outside = self.shown == owner && !versions.iter().any(|v| &v.id == owner);
+            if versions.len() > 1 || (shown_outside && !versions.is_empty()) {
                 self.version_controls(ui, owner, &versions, effects);
             }
         });
@@ -412,6 +418,8 @@ impl<'a> Footers<'a> {
 
     /// `‹ 版 2/3 ›` and the list of the versions by title. Which one is current: the thread
     /// shown if it is one of them, else the one that owns the turn (what the rows above are).
+    /// When neither is a version (the thread shown is an old rewind that owns the turn) none
+    /// is current: the arrows reach the last and the first.
     fn version_controls(
         &self,
         ui: &mut Ui,
@@ -422,40 +430,50 @@ impl<'a> Footers<'a> {
         let current = versions
             .iter()
             .position(|version| &version.id == self.shown)
-            .unwrap_or(0);
+            .or_else(|| versions.iter().position(|version| &version.id == owner));
         let select = |version: &ThreadSummary| {
             Effect::Navigate(Navigation::SelectThread {
                 project: version.project.clone(),
                 thread: version.id.clone(),
             })
         };
-        let previous = ui.add_enabled_ui(current > 0, |ui| {
+        let before = match current {
+            Some(current) => current.checked_sub(1),
+            None => versions.len().checked_sub(1),
+        };
+        let after = match current {
+            Some(current) => (current + 1 < versions.len()).then_some(current + 1),
+            None => (!versions.is_empty()).then_some(0),
+        };
+        let previous = ui.add_enabled_ui(before.is_some(), |ui| {
             icon_button(ui, icons::CARET_LEFT, "前の版")
         });
-        if previous.inner.clicked() {
-            effects.push(select(versions[current - 1]));
+        if let Some(before) = before
+            && previous.inner.clicked()
+        {
+            effects.push(select(versions[before]));
         }
-        ui.menu_button(
-            muted(format!("版 {}/{}", current + 1, versions.len())),
-            |ui| {
-                for (at, version) in versions.iter().enumerate() {
-                    let label = if &version.id == owner {
-                        format!("版 {} (元): {}", at + 1, version.title)
-                    } else {
-                        format!("版 {}: {}", at + 1, version.title)
-                    };
-                    if ui.selectable_label(at == current, label).clicked() {
-                        effects.push(select(version));
-                        ui.close();
-                    }
+        let place = current.map_or_else(|| "-".to_owned(), |current| (current + 1).to_string());
+        ui.menu_button(muted(format!("版 {place}/{}", versions.len())), |ui| {
+            for (at, version) in versions.iter().enumerate() {
+                let label = if &version.id == owner {
+                    format!("版 {} (元): {}", at + 1, version.title)
+                } else {
+                    format!("版 {}: {}", at + 1, version.title)
+                };
+                if ui.selectable_label(Some(at) == current, label).clicked() {
+                    effects.push(select(version));
+                    ui.close();
                 }
-            },
-        );
-        let next = ui.add_enabled_ui(current + 1 < versions.len(), |ui| {
+            }
+        });
+        let next = ui.add_enabled_ui(after.is_some(), |ui| {
             icon_button(ui, icons::CARET_RIGHT, "次の版")
         });
-        if next.inner.clicked() {
-            effects.push(select(versions[current + 1]));
+        if let Some(after) = after
+            && next.inner.clicked()
+        {
+            effects.push(select(versions[after]));
         }
     }
 

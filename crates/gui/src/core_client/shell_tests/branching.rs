@@ -913,7 +913,7 @@ fn an_old_rewind_that_owns_the_turn_is_not_listed_among_its_versions() {
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "rewound reply"));
     assert_eq!(footers(&screen), 1);
-    screen.harness.get_by_label("版 1/2").click();
+    screen.harness.get_by_label("版 -/2").click();
     screen.harness.run_steps(2);
     screen
         .harness
@@ -923,4 +923,70 @@ fn an_old_rewind_that_owns_the_turn_is_not_listed_among_its_versions() {
         .get_by_label_contains("版 2: Branch thr-branch-wb");
     assert!(screen.harness.query_by_label_contains("(元)").is_none());
     assert!(screen.harness.query_by_label_contains("版 3").is_none());
+}
+
+// Given: a branch whose point is in an older page of the parent, and the parent's older page
+//        refused (its cursor went stale)
+// When: Retry beside the notice is pressed
+// Then: the parent's newest page is asked for again, the search runs on to the point, and the
+//       inherited rows appear
+#[test]
+fn retrying_an_inheritance_whose_cursor_went_stale_reads_the_parent_again_from_its_newest_page() {
+    let (mut screen, core) = world(&[("thr-branch-f", "thr-1", "run-1", 2)], &[], 3);
+    select(&mut screen, "thr-branch-f");
+    let mut ledger = Ledger::default();
+    for _ in 0..6 {
+        for action in screen.settle() {
+            if let Action::History(thread, None, older) = action {
+                ledger.reads.push((thread.to_string(), older));
+                // The parent's older page is never answered: it fails below.
+                if !(thread.as_str() == "thr-1" && older) {
+                    core.answer(&screen, &thread, older);
+                }
+            }
+        }
+    }
+    assert_eq!(ledger.older_reads("thr-1"), 1, "{:?}", ledger.reads);
+    screen.shared.lock().unwrap().cache.older_failed("thr-1");
+    screen.harness.run_steps(3);
+    assert!(!shows(&screen, "You: one question"));
+    screen.harness.get_by_label("Retry").click();
+    let mut again = Ledger::default();
+    drive(&mut screen, &core, &mut again);
+    assert!(
+        again.reads.contains(&("thr-1".to_owned(), false)),
+        "{:?}",
+        again.reads
+    );
+    assert!(shows(&screen, "You: one question"));
+    assert!(shows(&screen, "one reply"));
+    assert!(!shows(&screen, "two question"));
+}
+
+// Given: an old rewind that owns a turn with one fork, shown on screen
+// Then: the fork is offered as the only version, none is current, and the arrow selects it
+//       (a selection only: no command leaves); from the fork the original is not offered
+#[test]
+fn the_only_fork_of_an_old_rewind_can_be_chosen_from_it() {
+    let own = turn("thr-branch-rw", "run-rw", 0, "rewound", 2);
+    let (mut screen, core) = world(
+        &[("thr-branch-wa", "thr-branch-rw", "run-rw", 2)],
+        &[("thr-branch-rw", own)],
+        100,
+    );
+    add_threads(
+        &screen,
+        &[("thr-branch-rw", None)],
+        &[("run-rw", "thr-branch-rw", "worker")],
+    );
+    select(&mut screen, "thr-branch-rw");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(shows(&screen, "rewound reply"));
+    screen.harness.get_by_label("版 -/1");
+    screen.harness.get_by_label("次の版").click();
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(selected(&screen), "thr-branch-wa");
+    assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
+    assert!(screen.harness.query_by_label_contains("版 ").is_none());
 }
