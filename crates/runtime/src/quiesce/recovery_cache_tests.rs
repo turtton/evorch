@@ -335,10 +335,7 @@ async fn assert_recovery_cache(path: ResumePath) {
             AgentRunPhase::Waiting
         );
         assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
-        assert_eq!(
-            runtime.retained_waiting_family_with_unobserved_children(ARCHIVED)[0].0,
-            root
-        );
+        assert_eq!(runtime.retained_waiting_family(ARCHIVED)[0].0, root);
         assert!(
             runtime
                 .wake_retained_archived_waiting(root, current.clone())
@@ -354,11 +351,7 @@ async fn assert_recovery_cache(path: ResumePath) {
                 .wake_retained_archived_waiting(root, current.clone())
                 .is_err()
         );
-        assert!(
-            runtime
-                .retained_waiting_family_with_unobserved_children(ARCHIVED)
-                .is_empty()
-        );
+        assert!(runtime.retained_waiting_family(ARCHIVED).is_empty());
         runtime.cancel(root).unwrap();
         let _ = runtime.wait(root).await;
         drop(runtime);

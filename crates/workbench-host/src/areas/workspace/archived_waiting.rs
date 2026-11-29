@@ -1,140 +1,145 @@
 use super::*;
 use crate::bootstrap::restart::HostCommandPermit;
 use crate::lane::ThreadBinding;
-use std::sync::{Mutex, Weak};
+use std::sync::Mutex;
 use storage::recovery::restart::ArchivedWaitingReceipt;
 
-impl WorkspaceArea {
-    pub(crate) fn connect_retained_delivery(&mut self, host: Weak<Mutex<crate::CommandHost>>) {
-        self.delivery_host = Some(host);
-    }
+/// Bound to the accepted Workspace operation and retained until publication.
+/// Core ingress runs it after releasing CommandHost and before replying.
+pub struct ArchiveWaitingPublication {
+    _permit: HostCommandPermit,
+    runtime: AgentRuntime,
+    archive: SidebarArchiveReader,
+    sidebar: PathBuf,
+    revision: Revision,
+    retained: Vec<(runtime::RunId, ArchivedWaitingReceipt)>,
+}
 
-    pub(crate) fn deliver_retained_waiting(
+impl WorkspaceArea {
+    pub(crate) fn prepare_retained_waiting(
         &self,
         family: FamilyIdentity,
         revision: Revision,
         permit: HostCommandPermit,
-    ) {
-        let (Some(host), Some(tasks), Some(archive), Some(runtime)) = (
-            self.delivery_host.clone(),
-            self.tasks.as_ref(),
-            self.archive_reader(),
-            self.inner.as_ref().and_then(|s| s.runtime.clone()),
-        ) else {
-            return;
-        };
+    ) -> Option<ArchiveWaitingPublication> {
         if family.membership_epoch != 0 {
-            return;
+            return None;
         }
-        let key = family.key.as_str();
-        let retained = runtime.retained_waiting_family_with_unobserved_children(key);
-        if retained.is_empty() {
-            return;
-        }
-        let sidebar = self.inner.as_ref().unwrap().store.path().to_owned();
-        let scheduled = tasks.spawn_counted_tracked("unarchive-waiting", Some(permit), move |_| {
-            async move {
-                let Some(host) = host.upgrade() else { return Ok(()) };
-                let result = (|| {
-                    let _lease = archive.lock_waiting()?;
-                    let db = runtime.open_storage_reader()
-                        .ok_or("archive storage unavailable")?
-                        .map_err(|e| e.to_string())?;
-                    let states = archive.observe(&db)?;
-                    drop(db);
-                    for (run, receipt) in retained {
-                        let thread = &receipt.thread.thread_id;
-                        if let Err(reason) = deliver_one(
-                            &host, &runtime, &sidebar, &states,
-                            revision, run, &receipt,
-                        ) {
-                            tracing::warn!(%run, %thread, %reason, "unarchive held completion not delivered");
-                        }
-                    }
-                    Ok::<(), String>(())
-                })();
-                if let Err(reason) = result {
-                    tracing::warn!(%reason, "unarchive held completion not delivered");
-                }
-                Ok(())
-            }
-        });
-        if let Err(error) = scheduled {
-            tracing::warn!(?error, "unarchive held completion delivery not scheduled");
-        }
+        let service = self.inner.as_ref()?;
+        let runtime = service.runtime.as_ref()?;
+        let archive = self.archive_reader()?;
+        let retained = runtime.retained_waiting_family(family.key.as_str());
+        (!retained.is_empty()).then(|| ArchiveWaitingPublication {
+            _permit: permit,
+            runtime: runtime.clone(),
+            archive,
+            sidebar: service.store.path().to_owned(),
+            revision,
+            retained,
+        })
     }
 }
 
-fn deliver_one(
-    host: &Mutex<crate::CommandHost>,
-    runtime: &AgentRuntime,
-    sidebar: &Path,
-    states: &BTreeMap<String, SidebarThreadArchive>,
-    revision: Revision,
-    run: runtime::RunId,
-    receipt: &ArchivedWaitingReceipt,
-) -> Result<(), String> {
-    let thread = &receipt.thread.thread_id;
-    let current = runtime
-        .with_storage_reader(|db| db.waiting_thread_identity(thread, &receipt.thread.root_run_id))
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter(|(current, archived)| {
-            !archived
-                && receipt.thread.same_authority_scope(current)
-                && current.archive_revision == revision.0
-                && revision.0 > receipt.thread.archive_revision
-                && states
-                    .get(thread)
-                    .is_some_and(|state| state.matches_waiting_thread(current, false))
-        })
-        .ok_or("unarchive Waiting authority changed")?
-        .0;
-    let project = crate::lane::current_thread_project(
-        runtime,
-        Some(sidebar),
-        thread,
-        Some(Path::new(&current.project_root)),
-    )
-    .map_err(|e| e.message)?
-    .ok_or("unarchive project unavailable")?;
-    let (memory, guard) = {
-        let host = host.lock().map_err(|_| "command host unavailable")?;
-        let service = host.service();
-        let bindings = &service.bindings;
-        if bindings
-            .chat_runs
-            .iter()
-            .any(|(key, id)| key != thread && *id == run)
-            || bindings.goal_runs.values().any(|id| *id == run)
-            || bindings.goal_projects.contains_key(thread)
-        {
-            return Err("unarchive root binding was replaced".into());
+impl ArchiveWaitingPublication {
+    pub fn run(self, host: &Mutex<crate::CommandHost>) {
+        for (run, receipt) in &self.retained {
+            if let Err(reason) = self.publish_one(host, *run, receipt) {
+                let thread = &receipt.thread.thread_id;
+                tracing::warn!(%run, %thread, %reason, "unarchive Waiting binding not published");
+            }
         }
-        let guard = service.begin_root_recovery(vec![(
-            thread.clone(),
-            ThreadBinding {
-                root: run,
-                project_root: Some(project.clone()),
-                goal_project: None,
-            },
-        )])?;
-        (service.memory_config().cloned(), guard)
-    };
-    let authority = runtime::RunConfig {
-        project_root: Some(project.clone()),
-        memory: crate::lane::memory_boundary(runtime, memory.as_ref(), Some(&project)),
-        conversation: true,
-        interactive: true,
-        keep_alive: true,
-        ..Default::default()
-    };
-    runtime
-        .wake_retained_archived_waiting(run, authority)
-        .map_err(|e| e.to_string())?;
-    host.lock()
-        .map_err(|_| "command host unavailable")?
-        .service_mut()
-        .complete_root_recovery(guard);
-    Ok(())
+    }
+
+    fn publish_one(
+        &self,
+        host: &Mutex<crate::CommandHost>,
+        run: runtime::RunId,
+        receipt: &ArchivedWaitingReceipt,
+    ) -> Result<(), String> {
+        let runtime = &self.runtime;
+        let thread = &receipt.thread.thread_id;
+        let project = PathBuf::from(&receipt.thread.project_root);
+        let (memory, guard) = {
+            let host = host.lock().map_err(|_| "command host unavailable")?;
+            let service = host.service();
+            let bindings = &service.bindings;
+            if bindings
+                .chat_runs
+                .iter()
+                .any(|(key, id)| key != thread && *id == run)
+                || bindings.goal_runs.values().any(|id| *id == run)
+                || bindings.goal_projects.contains_key(thread)
+                || bindings.stopped_by_us.contains(thread)
+            {
+                return Err("unarchive root stopped or binding was replaced".into());
+            }
+            let guard = service.begin_root_recovery(vec![(
+                thread.clone(),
+                ThreadBinding {
+                    root: run,
+                    project_root: Some(project.clone()),
+                    goal_project: None,
+                },
+            )])?;
+            (service.memory_config().cloned(), guard)
+        };
+        let ledger = {
+            // Never acquire CommandHost while holding the sidebar lease:
+            // workspace writes take those locks in the opposite order.
+            let _lease = self.archive.lock_waiting()?;
+            let ledger = runtime
+                .observe_archived_waiting_ledger()
+                .ok_or("archive ledger is not settled")?;
+            let db = runtime
+                .open_storage_reader()
+                .ok_or("archive storage unavailable")?
+                .map_err(|e| e.to_string())?;
+            let states = self.archive.observe(&db)?;
+            let (current, _) = db
+                .waiting_thread_identity(thread, &receipt.thread.root_run_id)
+                .map_err(|e| e.to_string())?
+                .filter(|(current, archived)| {
+                    !archived
+                        && receipt.thread.same_authority_scope(current)
+                        && current.archive_revision == self.revision.0
+                        && self.revision.0 > receipt.thread.archive_revision
+                        && states
+                            .get(thread)
+                            .is_some_and(|state| state.matches_waiting_thread(current, false))
+                })
+                .ok_or("unarchive Waiting authority changed")?;
+            drop(db);
+            let current_project = crate::lane::current_thread_project(
+                runtime,
+                Some(&self.sidebar),
+                thread,
+                Some(Path::new(&current.project_root)),
+            )
+            .map_err(|e| e.message)?;
+            if current_project.as_ref() != Some(&project) || !ledger.is_current() {
+                return Err("unarchive project or archive ledger changed".into());
+            }
+            let authority = runtime::RunConfig {
+                memory: crate::lane::memory_boundary(runtime, memory.as_ref(), Some(&project)),
+                project_root: Some(project),
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            };
+            runtime
+                .wake_retained_archived_waiting(run, authority)
+                .map_err(|e| e.to_string())?;
+            ledger
+        };
+        let mut host = host.lock().map_err(|_| "command host unavailable")?;
+        if !ledger.is_current()
+            || !runtime.archived_waiting_publication_ready(run)
+            || host.service().bindings.stopped_by_us.contains(thread)
+        {
+            return Err("unarchive Waiting authority changed before publication".into());
+        }
+        host.service_mut().complete_root_recovery(guard);
+        Ok(())
+    }
 }

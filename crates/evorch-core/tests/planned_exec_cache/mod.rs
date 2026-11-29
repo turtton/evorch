@@ -67,12 +67,20 @@ fn fixture(root: &Path, mock: &StreamingMockOpenAi) {
 type = "openai-compatible"
 base_url = "{}"
 api_key_env = "EVORCH_EXEC_CACHE_KEY"
-models = ["mock-model"]
+models = ["mock-model", "conversation-model"]
 default_model = "mock-model"
 [[routing.routes.orchestrator]]
 profile = "local"
 [[routing.routes.worker]]
 profile = "local"
+[[routing.routes.conversation]]
+profile = "local"
+model = "conversation-model"
+[agents.worker.categories.conversation]
+models = [{{ route = "conversation" }}]
+[agents.worker.categories.conversation.generation]
+temperature = 0.17
+max_tokens = 234
 [agents.orchestrator.generation]
 temperature = 0.25
 max_tokens = 321
@@ -124,12 +132,16 @@ fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
     );
     destination.to_path_buf()
 }
-fn send(submission: &str) -> Command {
+fn send(submission: &str, worker: bool) -> Command {
     Command::Conversation(ConversationCommand::SendChat(SendChat {
         project: ProjectId::new("p").unwrap(),
         thread: ThreadId::new("cache-thread").unwrap(),
         submission_id: SubmissionId::new(submission).unwrap(),
-        composer_role: ComposerRole::Orchestrator,
+        composer_role: if worker {
+            ComposerRole::Worker
+        } else {
+            ComposerRole::Orchestrator
+        },
         text: format!("Continue {submission}"),
         skills: vec![],
         attachments: vec![],
@@ -240,22 +252,80 @@ async fn waiting(
         subscription.end()
     );
 }
-pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archived: bool) {
+pub(super) enum Scenario {
+    SameCatalog,
+    ChangedCatalog,
+    DisconnectedMcp,
+    ArchivedCatalog,
+    ArchivedChild,
+}
+
+pub(super) async fn check(scenario: Scenario) {
+    let changed_catalog = matches!(
+        scenario,
+        Scenario::ChangedCatalog | Scenario::DisconnectedMcp | Scenario::ArchivedCatalog
+    );
+    let disconnected_mcp = matches!(scenario, Scenario::DisconnectedMcp);
+    let archived = matches!(
+        scenario,
+        Scenario::ArchivedCatalog | Scenario::ArchivedChild
+    );
+    let archived_child = matches!(scenario, Scenario::ArchivedChild);
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
-    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
-        ScriptedResponse::tool_call(
-            "read-request",
-            "mock-model",
-            0,
-            "original-read",
-            "read",
-            [json!({"path":root.path().join("read.txt")}).to_string()],
-        ),
-        ScriptedResponse::text_stream("before", "mock-model", ["parked"]),
-        ScriptedResponse::text_stream("boundary", "mock-model", ["first successor turn"]),
-        ScriptedResponse::text_stream("reuse", "mock-model", ["reused new prefix"]),
-    ]);
+    let model = if archived_child {
+        "conversation-model"
+    } else {
+        "mock-model"
+    };
+    let read = ScriptedResponse::tool_call(
+        "read-request",
+        model,
+        0,
+        "original-read",
+        "read",
+        [json!({"path":root.path().join("read.txt")}).to_string()],
+    );
+    let (parent_gate, parent_arrived) = mock_openai::ResponseGate::new();
+    let (child_gate, child_arrived) = mock_openai::ResponseGate::new();
+    let (wake_gate, wake_arrived) = mock_openai::ResponseGate::new();
+    let first = ScriptedResponse::text_stream("boundary", model, ["first successor turn"]);
+    let successor = [
+        if archived_child {
+            first.with_gate(wake_gate.clone())
+        } else {
+            first
+        },
+        ScriptedResponse::text_stream("reuse", model, ["reused new prefix"]),
+    ];
+    struct ReleaseGates<'a>([&'a mock_openai::ResponseGate; 3]);
+    impl Drop for ReleaseGates<'_> {
+        fn drop(&mut self) {
+            for gate in self.0 {
+                gate.release();
+            }
+        }
+    }
+    let scripts = if archived_child {
+        vec![
+            read.with_gate(parent_gate.clone()),
+            ScriptedResponse::text_stream("child", "mock-model", ["child"])
+                .with_gate(child_gate.clone()),
+        ]
+    } else {
+        let [first, next] = successor.clone();
+        vec![
+            read,
+            ScriptedResponse::text_stream("before", "mock-model", ["parked"]),
+            first,
+            next,
+        ]
+    };
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        scripts,
+        vec!["mock-model".into(), "conversation-model".into()],
+    );
+    let _gates = ReleaseGates([&parent_gate, &child_gate, &wake_gate]);
     fixture(root.path(), &mock);
     let product = stripped_copy(
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
@@ -283,6 +353,10 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
                 u8::from(disconnected_mcp).to_string(),
             )
             .env("EVORCH_EXEC_CACHE_ARCHIVED", u8::from(archived).to_string())
+            .env(
+                "EVORCH_EXEC_CACHE_ARCHIVED_CHILD",
+                u8::from(archived_child).to_string(),
+            )
             .env("XDG_RUNTIME_DIR", sockets.path())
             .env("XDG_STATE_HOME", sockets.path().join("state"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
@@ -294,6 +368,26 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
     );
     let mut input = process.0.stdin.take().unwrap();
     let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let archived_child_id = if archived_child {
+        parent_arrived.recv().unwrap();
+        input.write_all(b"child\n").unwrap();
+        input.flush().unwrap();
+        let child = checkpoint(&mut output, Some("CACHE-CHILD "));
+        child_arrived.recv().unwrap();
+        let wait = ScriptedResponse::tool_call(
+            "wait-request",
+            model,
+            0,
+            "original-wait",
+            "wait",
+            [json!({"run_ids": [child["run"]], "mode":"all"}).to_string()],
+        );
+        mock.enqueue([wait].into_iter().chain(successor));
+        parent_gate.release();
+        Some(child["run"].as_str().unwrap().to_owned())
+    } else {
+        None
+    };
     let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
     let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
     let successor = core_instance::handoff::elf_identity(&product).unwrap();
@@ -304,7 +398,7 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
             .iter()
             .filter(|r| r.path == "/v1/chat/completions")
             .count(),
-        2
+        if archived_child { 3 } else { 2 }
     );
     if disconnected_mcp {
         let sent = mock
@@ -315,14 +409,63 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
             .collect::<Vec<_>>();
         mcp::assert_frozen_wire(&sent);
     }
-    input.write_all(b"exec\n").unwrap();
-    input.flush().unwrap();
+    if archived_child {
+        assert!(process.0.wait().unwrap().success());
+        process = Process(
+            OsCommand::new(&predecessor_path)
+                .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
+                .current_dir(root.path())
+                .env("EVORCH_MASKED_TEST_CHILD", "1")
+                .env("EVORCH_EXEC_CACHE_ARCHIVED_CHILD_RESTORE", "1")
+                .env(
+                    "EVORCH_EXEC_CACHE_RESTORED_RUN",
+                    before["run"].as_str().unwrap(),
+                )
+                .env("EVORCH_EXEC_CACHE_ROOT", root.path())
+                .env("EVORCH_EXEC_CACHE_MCP", "0")
+                .env("EVORCH_EXEC_CACHE_OLD_CATALOG", "0")
+                .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
+                .env("XDG_RUNTIME_DIR", sockets.path())
+                .env("XDG_STATE_HOME", sockets.path().join("state"))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        output = BufReader::new(process.0.stdout.take().unwrap());
+    } else {
+        input.write_all(b"exec\n").unwrap();
+        input.flush().unwrap();
+    }
     let ready = checkpoint(&mut output, None);
-    assert_eq!(
-        std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
-        std::fs::canonicalize(&product).unwrap(),
-        "same PID actually exec'd the unmodified production product"
-    );
+    child_gate.release();
+    if archived_child && let Some(run) = before["run"].as_str() {
+        let cfg = storage::StorageConfig {
+            db_path: root.path().join("config/evorch-events.db"),
+            ..Default::default()
+        };
+        let db = storage::Database::open(&cfg).unwrap();
+        let headers = db.restart_headers().unwrap();
+        let current = db
+            .restart_transaction(&headers.last().unwrap().restart_id)
+            .unwrap()
+            .unwrap();
+        assert!(current.expected.iter().any(|member| member.run_id == run));
+        assert_eq!(
+            current.components[0].disposition,
+            storage::recovery::restart::RestartDisposition::ArchivedWaiting,
+            "{current:?}"
+        );
+    }
+    if !archived_child {
+        assert_eq!(
+            std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+            std::fs::canonicalize(&product).unwrap(),
+            "same PID actually exec'd the unmodified production product"
+        );
+    }
     let client = WorkbenchClient::connect(
         UnixTransport::connect(Path::new(ready["socket"].as_str().unwrap()))
             .await
@@ -347,18 +490,45 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         .unwrap();
     let run = before["run"].as_str().unwrap();
     if archived {
-        unarchive(&client).await;
         assert_eq!(
             mock.recorded_requests()
                 .iter()
                 .filter(|r| r.path == "/v1/chat/completions")
                 .count(),
-            2,
-            "idle archived root cannot use the new catalog before a new input"
+            if archived_child { 3 } else { 2 },
+            "archived root cannot make a provider request before Workspace unarchive"
         );
+        unarchive(&client).await;
+        if archived_child {
+            wake_arrived.recv().unwrap();
+            subscription.unsubscribe().await.unwrap();
+            // Skip the transient Waiting event for the recovered tool: the
+            // first successor request is now in flight, with its reply held.
+            subscription = client
+                .subscribe(Subscribe {
+                    scope: SubscriptionScope::All,
+                    after: None,
+                })
+                .await
+                .unwrap();
+            wake_gate.release();
+            waiting(&client, &mut subscription, run).await;
+        } else {
+            assert_eq!(
+                mock.recorded_requests()
+                    .iter()
+                    .filter(|r| r.path == "/v1/chat/completions")
+                    .count(),
+                2,
+                "idle archived root cannot use the new catalog before a new input"
+            );
+        }
     }
-    for submission in ["boundary", "reuse"] {
-        let reply = client.command(send(submission)).await.unwrap();
+    for submission in &["boundary", "reuse"][usize::from(archived_child)..] {
+        let reply = client
+            .command(send(submission, archived_child))
+            .await
+            .unwrap();
         assert_eq!(
             reply.run_id.unwrap().as_str(),
             run,
@@ -373,6 +543,7 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         rustix::process::Signal::TERM,
     )
     .unwrap();
+    let fixture_usage = archived_child.then(|| checkpoint(&mut output, Some("CACHE-AFTER ")));
     assert!(process.0.wait().unwrap().success());
     assert!(
         !Path::new(&format!("/proc/{}", process.0.id())).exists(),
@@ -383,56 +554,72 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         ..Default::default()
     };
     let db = storage::Database::open(&config).unwrap();
-    let tx = db.restart_transaction("exec-cache").unwrap().unwrap();
-    assert!(matches!(
-        tx.phase,
-        RestartPhase::Adopted | RestartPhase::Completed
-    ));
-    assert!(tx.ready_at_ms.is_some());
-    assert_eq!(tx.metadata.old_build, predecessor);
-    assert_eq!(tx.metadata.successor_build, successor);
-    db.validate_restart_capture_digest("exec-cache").unwrap();
-    let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
-    let evidence = db
-        .restart_tools_evidence("exec-cache", run, &member.incarnation)
-        .unwrap();
-    if archived {
-        use storage::recovery::restart::RestartDisposition;
-        assert!(
-            evidence.is_none(),
-            "no activation capability for archived root"
-        );
-        assert_eq!(
-            tx.components[0].disposition,
-            RestartDisposition::ArchivedWaiting
-        );
-        assert!(tx.components[0].claim_id.is_none());
-        assert!(!db.has_pending_adopted_restart().unwrap());
-    } else {
-        let (evidence, consumed) = evidence.expect("production must record the comparison");
-        assert_eq!(evidence.boundary, changed_catalog);
-        assert_eq!(
-            consumed, changed_catalog,
-            "exactly one tools-only capability"
-        );
-        assert_eq!(evidence.old_build, predecessor);
-        assert_eq!(evidence.new_build, successor);
-        assert_eq!(evidence.old.stable_context, evidence.new.stable_context);
-        assert_eq!(
-            evidence.old_effective_fingerprint != evidence.new_effective_fingerprint,
-            changed_catalog
-        );
-        assert_eq!(
-            evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
-            changed_catalog
-        );
+    if !archived_child {
+        let tx = db.restart_transaction("exec-cache").unwrap().unwrap();
+        assert!(matches!(
+            tx.phase,
+            RestartPhase::Adopted | RestartPhase::Completed
+        ));
+        assert!(tx.ready_at_ms.is_some());
+        assert_eq!(tx.metadata.old_build, predecessor);
+        assert_eq!(tx.metadata.successor_build, successor);
+        db.validate_restart_capture_digest("exec-cache").unwrap();
+        let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
+        let evidence = db
+            .restart_tools_evidence("exec-cache", run, &member.incarnation)
+            .unwrap();
+        if archived {
+            use storage::recovery::restart::RestartDisposition;
+            assert!(
+                evidence.is_none(),
+                "no activation capability for archived root"
+            );
+            assert_eq!(
+                tx.components[0].disposition,
+                RestartDisposition::ArchivedWaiting
+            );
+            assert!(tx.components[0].claim_id.is_none());
+            assert!(!db.has_pending_adopted_restart().unwrap());
+        } else {
+            let (evidence, consumed) = evidence.expect("production must record the comparison");
+            assert_eq!(evidence.boundary, changed_catalog);
+            assert_eq!(
+                consumed, changed_catalog,
+                "exactly one tools-only capability"
+            );
+            assert_eq!(evidence.old_build, predecessor);
+            assert_eq!(evidence.new_build, successor);
+            assert_eq!(evidence.old.stable_context, evidence.new.stable_context);
+            assert_eq!(
+                evidence.old_effective_fingerprint != evidence.new_effective_fingerprint,
+                changed_catalog
+            );
+            assert_eq!(
+                evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
+                changed_catalog
+            );
+        }
     }
-    let requests = mock
+    let mut requests = mock
         .recorded_requests()
         .into_iter()
         .filter(|r| r.path == "/v1/chat/completions")
         .map(|r| r.body)
         .collect::<Vec<_>>();
+    if archived_child {
+        assert_eq!(
+            requests.len(),
+            5,
+            "exactly one child request; no child re-execution"
+        );
+        let child = requests.remove(1);
+        assert_eq!(child["model"], "mock-model");
+        for request in &requests {
+            assert_eq!(request["model"], "conversation-model");
+            assert_eq!(request["temperature"], json!(0.17));
+            assert_eq!(request["max_tokens"], 234);
+        }
+    }
     assert_eq!(requests.len(), 4);
     if disconnected_mcp {
         mcp::assert_frozen_wire(&requests);
@@ -456,7 +643,19 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         1,
         "a real sent ToolResult is present"
     );
-    assert_eq!(tool_results(original), tool_results(first));
+    if archived_child {
+        let delivered = tool_results(first);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(&delivered[..1], tool_results(original));
+        assert_eq!(delivered[1]["tool_call_id"], "original-wait");
+        let delivery = delivered[1]["content"].as_str().unwrap();
+        assert!(
+            delivery.contains(archived_child_id.as_deref().unwrap()),
+            "{delivery}"
+        );
+    } else {
+        assert_eq!(tool_results(original), tool_results(first));
+    }
     assert_eq!(tool_results(first), tool_results(next));
     assert!(
         tool_results(original)[0]["content"]
@@ -531,7 +730,10 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         )
         .unwrap();
     assert_eq!(current_affinity, run);
-    let successor_usage = conn
+    let successor_usage = if let Some(fixture_usage) = fixture_usage {
+        serde_json::from_value(fixture_usage).unwrap()
+    } else {
+        conn
         .prepare(
             "SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 AND rowid>?2 ORDER BY at_ns, rowid",
         )
@@ -539,7 +741,8 @@ pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool, archive
         .query_map(rusqlite::params![run, before["usage_watermark"].as_i64().unwrap()], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+    };
     assert_eq!(successor_usage.len(), 2);
     let mut usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();
     usage.extend(successor_usage);

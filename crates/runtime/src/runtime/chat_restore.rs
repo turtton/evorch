@@ -398,9 +398,6 @@ impl AgentRuntime {
         } else {
             self.validate_history_restore(&record, &descriptor, &authority)?;
         }
-        if archive_wake && !self.retained_child_completion(run_id, &descriptor.recovery_waits) {
-            return Ok(run_id);
-        }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
             .map(|prompt| {
@@ -472,6 +469,23 @@ impl AgentRuntime {
         let archived = recovery_continue
             .as_ref()
             .is_some_and(|r| r.fence.archived_waiting.is_some());
+        if archive_wake && !self.retained_child_completion(run_id, &descriptor.recovery_waits) {
+            // The retained endpoint has passed the current-authority, durable
+            // intent and Stop checks above. Its host binding can be renewed
+            // without consuming the receipt or starting a provider request.
+            return Ok(run_id);
+        }
+        if archived {
+            if let Some(category) = descriptor.category.as_deref()
+                && config::agent_categories::CategoryId::parse(category)
+                    .is_none_or(|id| id.role() != role.config_key())
+            {
+                return Err(fail(RunRestoreFailure::CorruptContext(
+                    "invalid saved archive category".into(),
+                )));
+            }
+            authority.category.clone_from(&descriptor.category);
+        }
         let abort_waits = !archived && operator_resume && !descriptor.recovery_waits.is_empty();
         let mut restored = if archived {
             RestoredState::from_recovery_bundle(&bundle, &descriptor.recovery_waits)?
@@ -840,9 +854,6 @@ impl AgentRuntime {
     /// Resolve a thread's latest saved chat root without starting a new run.
     /// The caller must still renew current authority through `resume_chat` or `continue_goal`.
     pub fn latest_chat_run(&self, thread_id: &str) -> Result<Option<RunId>, RuntimeError> {
-        if let Some(run) = self.retained_chat_root(thread_id) {
-            return Ok(Some(run));
-        }
         let Some(store) = self.shared.run_store.get() else {
             return Ok(None);
         };

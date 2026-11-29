@@ -25,6 +25,23 @@ impl runtime::SandboxFactory for Direct {
         Ok(Arc::new(sandbox::DirectSandbox::new_unchecked()))
     }
 }
+
+struct RestoreArchivedFixture;
+impl workbench_host::bootstrap::core_startup::CoreStartupHook for RestoreArchivedFixture {
+    fn start<'a>(
+        &'a self,
+        mut inputs: workbench_host::bootstrap::core_startup::CoreStartupInputs,
+        services: &'a mut workbench_host::bootstrap::services::BackgroundServices,
+    ) -> workbench_host::bootstrap::core_startup::CoreStartupFuture<'a> {
+        inputs.runtime.install_planned_recovery_fixture().unwrap();
+        inputs.mode = workbench_host::bootstrap::core_startup::CoreBootMode::PlannedHandoff;
+        workbench_host::bootstrap::core_startup::CoreStartupHook::start(
+            &evorch_core::recovery_service::CoreGraphRecovery,
+            inputs,
+            services,
+        )
+    }
+}
 async fn wait(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
     loop {
         if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
@@ -94,7 +111,20 @@ async fn run_async(root: PathBuf) {
         sandbox: Arc::new(Direct),
     };
     let disconnected_mcp = std::env::var("EVORCH_EXEC_CACHE_MCP").unwrap() == "1";
-    let (host, mcp_prepared) = if disconnected_mcp {
+    let restore_archived =
+        std::env::var("EVORCH_EXEC_CACHE_ARCHIVED_CHILD_RESTORE").as_deref() == Ok("1");
+    let (mut host, mcp_prepared) = if restore_archived {
+        (
+            BootstrappedHost::open_for_core_with_test_seams(
+                bootstrap,
+                seams,
+                &RestoreArchivedFixture,
+            )
+            .await
+            .unwrap(),
+            None,
+        )
+    } else if disconnected_mcp {
         let (mcp, prepared) = super::mcp::services(&config_dir);
         // Only this cold, empty predecessor uses embedded bootstrap to inject
         // MCP. It has no graph to recover, so omitting its Core startup scan
@@ -132,7 +162,7 @@ async fn run_async(root: PathBuf) {
     let launch = LaunchGuard::acquire(&identity).unwrap();
     let instance = Arc::new(Instance::acquire_default(&launch).unwrap());
     drop(launch);
-    let driver = LifecycleDriver::new(&host);
+    let mut driver = LifecycleDriver::new(&host);
     let core = driver.restart.clone();
     let backend = Arc::new(HostBackend::new(
         host.host.clone(),
@@ -142,6 +172,24 @@ async fn run_async(root: PathBuf) {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
+    if restore_archived {
+        println!(
+            "{}",
+            json!({"status":"ready", "socket": listener.local_addr()
+            .unwrap().as_pathname().unwrap()})
+        );
+        std::io::stdout().flush().unwrap();
+        driver
+            .run(&host, backend, listener, false, signals)
+            .await
+            .unwrap();
+        let run = std::env::var("EVORCH_EXEC_CACHE_RESTORED_RUN").unwrap();
+        let usage = cache_usage(&mut provider_events, &run).await;
+        println!("CACHE-AFTER {}", json!(usage));
+        std::io::stdout().flush().unwrap();
+        host.shutdown().await.unwrap();
+        return;
+    }
     let frozen_clock = super::skipped_handoff::selected().then(super::force::pause_for_predecessor);
     let (run, usage, id) = if frozen_clock.is_some() {
         super::skipped_handoff::prepare(&root, &host, &core, provider_events).await
@@ -181,11 +229,17 @@ async fn prepare_standard(
     evorch_core::restart::RestartId,
 ) {
     let mut events = host.runtime.event_bus().subscribe();
+    let archived_child = std::env::var("EVORCH_EXEC_CACHE_ARCHIVED_CHILD").unwrap() == "1";
+    let role = if archived_child {
+        runtime::Role::Worker
+    } else {
+        runtime::Role::Orchestrator
+    };
     let run = host
         .runtime
         .delegate_chat(
             "cache-thread",
-            runtime::Role::Orchestrator,
+            role,
             "Preserve this exact prefix and the tool result".into(),
             runtime::RunConfig {
                 project_root: Some(root.to_path_buf()),
@@ -197,29 +251,57 @@ async fn prepare_standard(
                 interactive: true,
                 conversation: true,
                 keep_alive: true,
+                category: archived_child.then(|| "conversation".into()),
                 ..Default::default()
             },
         )
         .unwrap();
+    let child = if archived_child {
+        read_command("child\n").await;
+        let child = host
+            .runtime
+            .delegate_background_as_child(
+                run,
+                runtime::Role::Worker,
+                "pending child before archive",
+                runtime::RunConfig::default(),
+            )
+            .unwrap();
+        println!("CACHE-CHILD {}", json!({"run": child}));
+        std::io::stdout().flush().unwrap();
+        Some(child)
+    } else {
+        None
+    };
     wait(&mut events, run).await;
-    let mut usage = Vec::new();
-    while usage.len() < 2 {
-        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-            input_tokens,
-            cache_read_tokens,
-            ..
-        }) = provider_events.recv().await.unwrap().kind
-        {
-            usage.push((input_tokens, cache_read_tokens));
+    if let Some(child) = child {
+        let mut changed = host.runtime.subscribe_restart_state();
+        host.runtime.request_quiesce();
+        loop {
+            if host.runtime.resume_intents().unwrap().iter().any(|intent| {
+                intent.run_id == run
+                    && intent.checkpoint.as_ref().is_some_and(|checkpoint| {
+                        checkpoint.boundary == runtime::checkpoint::CheckpointBoundary::ToolsWaiting
+                    })
+            }) {
+                break;
+            }
+            changed.changed().await.unwrap();
         }
+        host.runtime.cancel(child).unwrap();
+        assert_eq!(
+            host.runtime.wait(child).await.unwrap(),
+            event_bus::AgentRunPhase::Error
+        );
     }
+    let usage = cache_usage(provider_events, &run.to_string()).await;
     host.composition
         .storage_writer
         .upsert_thread_runtime(&storage::threads::ThreadUpsert {
             thread_id: "cache-thread".into(),
             project_root: Some(root.to_string_lossy().into_owned()),
             root_run_id: Some(run.to_string()),
-            chat_role: Some(runtime::Role::Orchestrator.name().into()),
+            chat_role: Some(role.name().into()),
             ..Default::default()
         })
         .unwrap();
@@ -228,7 +310,7 @@ async fn prepare_standard(
         // Give the real successor both sources of archive authority: the
         // workspace family and its writer-ACKed current root projection.
         let thread = workspace_state::ThreadId::new("cache-thread");
-        let sidebar = workspace_state::SidebarStore::new(config_dir.join("sidebar.json"));
+        let sidebar = workspace_state::SidebarStore::new(root.join("config/sidebar.json"));
         let lock = sidebar.lock().unwrap();
         let mut document = sidebar.read_unlocked().unwrap();
         document
@@ -267,19 +349,41 @@ async fn prepare_standard(
     } else {
         runtime::quiesce::ResumePolicy::CoreOwned
     };
-    let id = core
-        .request_planned(BTreeMap::from([(
-            run,
-            runtime::quiesce::RecoveryRecipe {
-                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy,
-                goal_id: None,
-                team: None,
-                lane: None,
-                descriptor: None,
-            },
-        )]))
-        .unwrap();
+    let recipes = BTreeMap::from([(
+        run,
+        runtime::quiesce::RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy,
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    )]);
+    if archived_child {
+        // The fixture pins the parent's durable wait before making the child
+        // terminal, rather than racing a natural wake against capture.
+        host.runtime.wait_quiesced().await.unwrap();
+        let fence = host.runtime.fence_dispatch_restart().await.unwrap();
+        host.runtime.drain_dispatch_tails(&fence).await.unwrap();
+        let records = host
+            .runtime
+            .capture_recovery_records(&fence, &recipes)
+            .unwrap();
+        let captured = records.iter().find(|record| record.run_id == run).unwrap();
+        assert!(
+            captured.waits.iter().any(|wait| {
+                wait.tool_call_id == "original-wait" && wait.targets.as_slice() == [child.unwrap()]
+            }),
+            "{captured:?}"
+        );
+        host.runtime
+            .save_recovery_graph("exec-cache-worker", &records)
+            .unwrap();
+        emit_before(host, run, usage);
+        std::process::exit(0);
+    }
+    let id = core.request_planned(recipes).unwrap();
     core.wait_sealed(id).await.unwrap();
     (run, usage, id)
 }
@@ -404,6 +508,34 @@ async fn exec(
             RestartMutation::Create(Box::new(metadata)),
         )
         .unwrap();
+    emit_before(&host, run, usage);
+    read_command("exec\n").await;
+    core.start_finalization(id, &mut host, tx, target).unwrap();
+    tokio::select! {
+        result=driver.run(&host, backend, listener, false, signals) => panic!("lifecycle returned before exec: {result:?}"),
+        result=core.wait_finalization(id) => panic!("M2 returned before exec: {result:?}"),
+    }
+}
+
+async fn cache_usage(events: &mut event_bus::EventReceiver, root_run: &str) -> Vec<(u64, u64)> {
+    let mut usage = Vec::new();
+    while usage.len() < 2 {
+        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            run_id: Some(run),
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run == root_run
+        {
+            usage.push((input_tokens, cache_read_tokens));
+        }
+    }
+    usage
+}
+
+fn emit_before(host: &BootstrappedHost, run: runtime::RunId, usage: Vec<(u64, u64)>) {
+    host.composition.storage_writer.flush_usage_now().unwrap();
     let usage_watermark: i64 = rusqlite::Connection::open(&host.composition.storage.db_path)
         .unwrap()
         .query_row(
@@ -417,16 +549,14 @@ async fn exec(
         json!({"pid":std::process::id(), "run":run, "usage":usage, "usage_watermark":usage_watermark})
     );
     std::io::stdout().flush().unwrap();
-    tokio::task::spawn_blocking(|| {
+}
+
+async fn read_command(expected: &'static str) {
+    tokio::task::spawn_blocking(move || {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line).unwrap();
-        assert_eq!(line, "exec\n");
+        assert_eq!(line, expected);
     })
     .await
     .unwrap();
-    core.start_finalization(id, &mut host, tx, target).unwrap();
-    tokio::select! {
-        result=driver.run(&host, backend, listener, false, signals) => panic!("lifecycle returned before exec: {result:?}"),
-        result=core.wait_finalization(id) => panic!("M2 returned before exec: {result:?}"),
-    }
 }

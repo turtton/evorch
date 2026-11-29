@@ -520,6 +520,15 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        self.handle_command_preparing_archive(command, provenance, &mut None)
+    }
+
+    fn handle_command_preparing_archive(
+        &mut self,
+        command: Command,
+        provenance: Provenance,
+        archive_waiting: &mut Option<crate::areas::workspace::ArchiveWaitingPublication>,
+    ) -> Result<CommandReply, WorkbenchError> {
         let _retention_admission = self.service.runtime().retention_workspace_admission();
         if matches!(&command, Command::Lifecycle(_)) {
             return Err(crate::queries::error(
@@ -530,7 +539,7 @@ impl CommandHost {
         provenance.validate()?;
         command.validate()?;
         let permit = self.restart_command_permit(&command)?;
-        self.dispatch_command(command, &provenance, permit.clone())
+        self.dispatch_command(command, &provenance, permit, archive_waiting)
     }
 
     /// Run a command through host admission, the submission ledger and the command
@@ -562,11 +571,30 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        self.handle_request_preparing_archive(session, request, command, provenance)
+            .0
+    }
+
+    /// The core must run the returned operation outside CommandHost and
+    /// before acknowledging the Workspace command on the wire.
+    pub fn handle_request_preparing_archive(
+        &mut self,
+        session: &SessionId,
+        request: &RequestId,
+        command: Command,
+        provenance: Provenance,
+    ) -> (
+        Result<CommandReply, WorkbenchError>,
+        Option<crate::areas::workspace::ArchiveWaitingPublication>,
+    ) {
         if matches!(&command, Command::Lifecycle(_)) {
-            return Err(crate::queries::error(
-                workbench_protocol::errors::ErrorCode::PermissionDenied,
-                "management command requires verified async ingress",
-            ));
+            return (
+                Err(crate::queries::error(
+                    workbench_protocol::errors::ErrorCode::PermissionDenied,
+                    "management command requires verified async ingress",
+                )),
+                None,
+            );
         }
         let subject = match &command {
             Command::Questions(QuestionsCommand::AnswerUserQuestion(q)) => self
@@ -589,8 +617,9 @@ impl CommandHost {
                 }),
             _ => None,
         };
+        let mut archive_waiting = None;
         let result = self
-            .handle_command(command, provenance.clone())
+            .handle_command_preparing_archive(command, provenance.clone(), &mut archive_waiting)
             .map_err(|error| error.for_request(request.clone()));
         let recorded = self
             .receipts
@@ -599,7 +628,7 @@ impl CommandHost {
             self.receipts
                 .associate_request(session, request, run, thread);
         }
-        result
+        (result, archive_waiting)
     }
 
     /// Shared transport-independent read and subscription service.

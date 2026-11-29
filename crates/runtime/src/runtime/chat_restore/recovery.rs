@@ -55,31 +55,12 @@ impl AgentRuntime {
         Ok(())
     }
 
-    pub fn retained_waiting_family_with_unobserved_children(
-        &self,
-        family: &str,
-    ) -> Vec<(RunId, ArchivedWaitingReceipt)> {
-        // The retained graph has no running descendants. An idle root with
-        // no pending child completion doesn't need a delivery task (or the
-        // sidebar lease it takes). Its first Send can renew current authority.
+    pub fn retained_waiting_family(&self, family: &str) -> Vec<(RunId, ArchivedWaitingReceipt)> {
         let runs = lock_runs(&self.shared.runs);
-        let recipients = runs
-            .values()
-            .filter_map(|child| {
-                (!child.completion_notice.observed()
-                    && matches!(
-                        *child.phase_rx.borrow(),
-                        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
-                    ))
-                .then_some(child.parent)
-                .flatten()
-            })
-            .collect::<std::collections::HashSet<_>>();
         runs.iter()
             .filter_map(|(run, entry)| {
                 let receipt = entry.archived_waiting.as_ref()?;
-                (recipients.contains(run)
-                    && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                (*entry.phase_rx.borrow() == AgentRunPhase::Waiting
                     && receipt
                         .thread
                         .lineage
@@ -88,6 +69,22 @@ impl AgentRuntime {
                 .then(|| (*run, receipt.clone()))
             })
             .collect()
+    }
+
+    pub fn observe_archived_waiting_ledger(&self) -> Option<storage::ThreadLedgerObservation> {
+        self.shared.run_store.get()?.handle.observe_thread_ledger()
+    }
+
+    /// Memory-only recheck at host binding publication, after the durable
+    /// archive/intent validation ran outside the command mutex.
+    pub fn archived_waiting_publication_ready(&self, run: RunId) -> bool {
+        !self.operator_stopped(run)
+            && lock_runs(&self.shared.runs).get(&run).is_some_and(|entry| {
+                matches!(
+                    *entry.phase_rx.borrow(),
+                    AgentRunPhase::Waiting | AgentRunPhase::Pending | AgentRunPhase::Running
+                ) && *entry.execution.cancel_tx.borrow() == RunInterrupt::None
+            })
     }
 
     pub fn retained_chat_root(&self, thread: &str) -> Option<RunId> {

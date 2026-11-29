@@ -133,11 +133,6 @@ fn start_recovery<'a>(
                 if !inputs.runtime.has_planned_restart_handoff() {
                     return Err("planned bootstrap requires inherited proof".into());
                 }
-                inputs
-                    .host
-                    .lock()
-                    .unwrap()
-                    .connect_retained_archive_delivery(Arc::downgrade(&inputs.host));
             }
         }
         let config = config::Config::load_strict(&config::LoadOptions {

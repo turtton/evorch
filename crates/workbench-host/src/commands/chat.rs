@@ -130,6 +130,15 @@ impl CommandService {
                 "restart_busy: restoring conversation; retry the same request",
             )];
         }
+        if let Some(retained) = self.runtime.retained_chat_root(&submission.thread_id)
+            && self.bindings.chat_runs.get(&submission.thread_id) != Some(&retained)
+        {
+            return vec![HostEvent::chat_rejected(
+                &submission.thread_id,
+                RejectKind::Fenced,
+                "retained conversation is not a current chat target; unarchive it first",
+            )];
+        }
         if !resume_only {
             // Host-generated goal/answer chats have no GUI submission row; give
             // them their own ID rather than storing the empty string.

@@ -218,6 +218,12 @@ impl ProductProcess<'_> {
         (self.process.join(), footprint)
     }
 
+    pub fn stop_on_exit_event(mut self) -> (Report, Footprint) {
+        assert!(self.process.signal(rustix::process::Signal::TERM));
+        assert!(self.process.wait_exit_event().is_some());
+        self.finish()
+    }
+
     /// The product exited by itself (or failed to start).
     pub fn finish(self) -> (Report, Footprint) {
         let footprint = self.env.footprint();

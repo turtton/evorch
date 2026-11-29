@@ -18,14 +18,14 @@ use workbench_client::{
         session::RestartAdmin,
     },
 };
-use workbench_protocol::commands::ThreadTarget;
+use workbench_protocol::commands::{ContinueChat, ThreadTarget};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     events::{Subscribe, SubscriptionScope},
     handshake::LocalSurface,
-    ids::ThreadId,
+    ids::{ProjectId, ThreadId},
     namespaces::{
-        ExecutionCommand, WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
+        ConversationCommand, ExecutionCommand, WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
         lifecycle::AdminId,
         workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceResult},
     },
@@ -163,6 +163,21 @@ pub fn drive(artifact: &ProductArtifact) {
         let client = common::connect(&first.socket, "first-successor", LocalSurface::Desktop).await;
         assert!(client.server_hello().instance_epoch > first_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
+        for command in [
+            common::chat("refused-archived-send", "Do not start archived work."),
+            Command::Conversation(ConversationCommand::ContinueChat(ContinueChat {
+                project: ProjectId::new("p").unwrap(),
+                thread: ThreadId::new("restart-thread").unwrap(),
+                composer_role: Default::default(),
+                model_preference: None,
+            })),
+        ] {
+            let refused = client.command(command).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("not a current chat target"),
+                "{refused:?}"
+            );
+        }
         // No intervening Send, Continue, release or unarchive may make this pass.
         let cli = restart(&first.socket, "archive-second-restart").await;
         (client, cli)
@@ -178,13 +193,28 @@ pub fn drive(artifact: &ProductArtifact) {
         product.pid(),
         "both successors exec in the original process"
     );
-    rt.block_on(async {
+    let third_clients = rt.block_on(async {
         let client =
             common::connect(&second.socket, "second-successor", LocalSurface::Desktop).await;
-        let mut events = events(&client).await;
         assert!(client.server_hello().instance_epoch > second_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
         archive(&client, false).await;
+        // Binding-only unarchive must make the passive root a valid recipe
+        // before the command replies, without an explicit Send or Continue.
+        let cli = restart(&second.socket, "unarchived-idle-restart").await;
+        assert_eq!(provider.chat_requests().len(), 1);
+        (client, cli)
+    });
+    let third = product
+        .wait_ready_event()
+        .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+    let third_epoch = third_clients.0.server_hello().instance_epoch;
+    drop(third_clients);
+    rt.block_on(async {
+        let client = common::connect(&third.socket, "third-successor", LocalSurface::Desktop).await;
+        let mut events = events(&client).await;
+        assert!(client.server_hello().instance_epoch > third_epoch);
+        assert_eq!(provider.chat_requests().len(), 1);
         for (id, input) in [
             ("after", "Continue this same conversation."),
             ("again", "Confirm the same history."),
@@ -194,7 +224,7 @@ pub fn drive(artifact: &ProductArtifact) {
             common::until_waiting(&client, &mut events, run.as_str()).await;
         }
     });
-    let (report, footprint) = product.stop();
+    let (report, footprint) = product.stop_on_exit_event();
     assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
     let requests = provider.chat_requests();
     assert_eq!(requests.len(), 3);
@@ -270,9 +300,7 @@ pub fn stop_retained(artifact: &ProductArtifact, explicit: bool) {
             assert_retired(&env, run.as_str());
         });
     }
-    // The existing process supervisor waits on the exit notification. A
-    // passive endpoint that never published Stopped would hang the drain.
-    let (report, _) = product.stop();
+    let (report, _) = product.stop_on_exit_event();
     assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
     assert_retired(&env, run.as_str());
     assert_eq!(provider.chat_requests().len(), 1, "no wake after Stop");

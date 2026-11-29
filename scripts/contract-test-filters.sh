@@ -25,6 +25,8 @@
 # an existing binary and no leaf renames them.
 # The public_restart_cache binary also registers the command-resolved product handoff.
 # It also covers the archived Waiting root through consecutive execs and a subsequent turn.
+# planned_exec_cache also covers Workspace unarchive of a categorized Worker
+# with a pending child delivery, using the planned recovery fixture for that case.
 # Q2 recovery_disposal is an independent registration-only runtime/core leaf target.
 # Existing quiesce recovery_cache_tests and startup_recovery stay the input-derived
 # wire-prefix proof until the leaf adds its own scenarios.

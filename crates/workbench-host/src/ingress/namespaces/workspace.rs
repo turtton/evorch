@@ -7,6 +7,7 @@ use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::namespaces::{WorkspaceCommand, WorkspaceQuery};
 use workbench_protocol::queries::{Query, QueryReply};
 
+use crate::areas::workspace::ArchiveWaitingPublication;
 use crate::ingress::CommandHost;
 
 mod skills;
@@ -14,38 +15,48 @@ mod thread_search;
 pub use thread_search::ThreadSearchJob;
 
 impl CommandHost {
-    pub fn connect_retained_archive_delivery(
-        &mut self,
-        host: std::sync::Weak<std::sync::Mutex<Self>>,
-    ) {
-        self.areas.workspace.connect_retained_delivery(host);
-    }
-
     pub(in crate::ingress) fn workspace_command(
         &mut self,
         command: WorkspaceCommand,
         provenance: &Provenance,
         restart: crate::bootstrap::restart::HostCommandPermit,
+        archive_waiting: &mut Option<ArchiveWaitingPublication>,
     ) -> Result<CommandReply, WorkbenchError> {
         let changes_projects = matches!(
             command,
             WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::RenameProject(_)
         );
-        let unarchive = match &command {
-            WorkspaceCommand::SetFamilyArchived(request) if !request.archived => {
-                Some(request.expected_family.clone())
+        let archive = match &command {
+            WorkspaceCommand::SetFamilyArchived(request) => {
+                Some((request.archived, request.expected_family.clone()))
             }
             _ => None,
         };
         let reply = self.areas.workspace.command(command, provenance)?;
-        if let Some(family) = unarchive
+        if let Some((archived, family)) = archive
             && let Some(workbench_protocol::commands::CommandResult::Workspace(
                 workbench_protocol::namespaces::workspace::WorkspaceResult::Applied(applied),
             )) = reply.result.as_deref()
         {
-            self.areas
-                .workspace
-                .deliver_retained_waiting(family, applied.revision, restart);
+            if archived {
+                let roots = self
+                    .service()
+                    .runtime()
+                    .retained_waiting_family(family.key.as_str());
+                let service = self.service_mut();
+                for (run, receipt) in roots {
+                    if service.bindings.chat_runs.get(&receipt.thread.thread_id) == Some(&run) {
+                        service.bindings.chat_runs.remove(&receipt.thread.thread_id);
+                    }
+                }
+                service.publish_lane_bindings();
+            } else {
+                *archive_waiting = self.areas.workspace.prepare_retained_waiting(
+                    family,
+                    applied.revision,
+                    restart,
+                );
+            }
         }
         if changes_projects {
             // The sidebar is saved. The directory the commands resolve project

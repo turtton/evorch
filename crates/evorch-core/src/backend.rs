@@ -329,8 +329,17 @@ impl HostBackend {
                 RequestBody::Command(command) => {
                     // Reserving a NEW thread is not a claim. Existing owner rows,
                     // including released rows, remain fenced; no automatic takeover.
-                    host.handle_request(&request.session_id, &id, command, provenance)
-                        .map(ReplyPayload::Command)
+                    let (reply, archive_waiting) = host.handle_request_preparing_archive(
+                        &request.session_id,
+                        &id,
+                        command,
+                        provenance,
+                    );
+                    drop(host);
+                    if let Some(publication) = archive_waiting {
+                        publication.run(&self.host);
+                    }
+                    reply.map(ReplyPayload::Command)
                 }
                 RequestBody::Query(query) => {
                     // A thread search reads storage: prepare it under the lock,
