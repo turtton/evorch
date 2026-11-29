@@ -5,4 +5,4 @@
 //! JSON around it. The input is the newest part of the raw argument text, so
 //! parsing is deliberately loose: it finds the last `"field":"` opening, reads
 //! up to the closing quote or the end of what has arrived, and decodes the JSON
-//! escapes it recognises. Nothing here redacts; callers redact the result.
+//! escapes it recognises. The text is shown as received.

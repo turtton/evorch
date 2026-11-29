@@ -1,6 +1,7 @@
-//! One output boundary for Unix and Web. Every reply, snapshot and event is
-//! redacted here, after host processing, never by rewriting runtime/model input.
-use serde::{Serialize, de::DeserializeOwned};
+//! One output boundary for Unix and Web. Both are the owner's own clients, so
+//! replies, snapshots and events reach them as the host produced them: no
+//! display-only masking is applied here. Masking belongs to adapters that a
+//! third party can see.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -23,7 +24,6 @@ pub struct HostBackend {
     status_reader: Arc<StatusReader>,
     connections: Arc<workbench_host::connections::ConnectionHooks>,
     hello: ServerHello,
-    redactor: Arc<secret_guard::SecretRedactor>,
     closing: AtomicBool,
     unix_clients: AtomicU32,
     web_enabled: AtomicBool,
@@ -59,36 +59,6 @@ pub fn error(code: ErrorCode, message: &str) -> WorkbenchError {
     WorkbenchError::new(code, message, RetryAdvice::Never)
 }
 
-fn protect_value(
-    redactor: &secret_guard::SecretRedactor,
-    mut value: serde_json::Value,
-) -> serde_json::Value {
-    fn walk(v: &mut serde_json::Value, redactor: &secret_guard::SecretRedactor) {
-        match v {
-            serde_json::Value::String(s) => *s = redactor.redact(s).text,
-            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| walk(v, redactor)),
-            serde_json::Value::Object(m) => {
-                for (key, mut value) in std::mem::take(m) {
-                    walk(&mut value, redactor);
-                    m.insert(redactor.redact(&key).text, value);
-                }
-            }
-            _ => (),
-        }
-    }
-    walk(&mut value, redactor);
-    value
-}
-
-fn protect<T: Serialize + DeserializeOwned>(
-    redactor: &secret_guard::SecretRedactor,
-    value: T,
-) -> Result<T, WorkbenchError> {
-    let internal = |_| error(ErrorCode::Internal, "output protection failed");
-    let value = serde_json::to_value(value).map_err(internal)?;
-    serde_json::from_value(protect_value(redactor, value)).map_err(internal)
-}
-
 impl HostBackend {
     pub(crate) fn web_delivery_activity(&self) -> workbench_web::ActivityObserver {
         self.web_deliveries.activity()
@@ -116,7 +86,6 @@ impl HostBackend {
             status,
             status_reader,
             connections,
-            redactor: Arc::new(secret_guard::SecretRedactor::from_env()),
             closing: AtomicBool::new(false),
             unix_clients: AtomicU32::new(0),
             web_enabled: AtomicBool::new(false),
@@ -275,20 +244,13 @@ impl HostBackend {
         );
         hello
     }
-    pub fn mask<T: Serialize + DeserializeOwned>(&self, value: T) -> Result<T, WorkbenchError> {
-        protect(&self.redactor, value)
-    }
     /// Synchronous entry for Web and embedded callers, not Unix dispatch.
     pub fn request(
         &self,
         request: RequestEnvelope,
         provenance: impl Into<IngressContext>,
     ) -> ReplyEnvelope {
-        self.mask(self.raw_request(request, provenance.into()))
-            .unwrap_or_else(|error| ReplyEnvelope {
-                request_id: RequestId::new("redacted").unwrap(),
-                result: ReplyResult::Error(error),
-            })
+        self.raw_request(request, provenance.into())
     }
     /// Unix owns and awaits this job before dispatching the next request.
     /// Ping has no synchronous waits and stays on the connection task.
@@ -416,10 +378,6 @@ impl WorkbenchBackend for HostBackend {
             .await
             .map_err(|_| error(ErrorCode::Internal, "web delivery drain unconfirmed"))
     }
-    fn protect_output(&self, output: serde_json::Value) -> serde_json::Value {
-        protect_value(&self.redactor, output)
-    }
-
     async fn handle_request(
         &self,
         _: &WebSession,
@@ -465,9 +423,8 @@ impl WorkbenchBackend for HostBackend {
         context: IngressContext,
     ) -> Result<BackendSubscription, WorkbenchError> {
         let mut subscription = self.subscription(&subscribe, &context)?;
-        let started = self.mask(subscription.started.clone())?;
+        let started = subscription.started.clone();
         let (tx, events) = tokio::sync::mpsc::channel(1);
-        let redactor = self.redactor.clone();
         // Reserve capacity BEFORE reading: host queue retains a bounded terminal
         // slot and delivers ResyncRequired if this downstream is slow.
         self.web_deliveries.spawn(async move {
@@ -478,9 +435,6 @@ impl WorkbenchBackend for HostBackend {
                 let next =
                     tokio::select! { _ = tx.closed() => break, next = subscription.recv() => next };
                 let Some(event) = next else {
-                    break;
-                };
-                let Ok(event) = protect(&redactor, event) else {
                     break;
                 };
                 let terminal = event.event.ends_subscription();
@@ -647,20 +601,5 @@ mod tests {
                 .contains(&RetentionReason::PendingReindex)
         );
         boot.shutdown().await.unwrap();
-    }
-    #[test]
-    fn output_guard_covers_identifiers_and_object_keys_without_changing_numbers() {
-        let canary = format!("sk-proj-{}", "B".repeat(64));
-        let output = protect_value(
-            &secret_guard::SecretRedactor::from_env(),
-            serde_json::json!({
-                canary.clone(): {"request_id":canary, "correlation_id":canary},
-                "nonce":"7", "count":3, "ordinary_id":"req-1"
-            }),
-        );
-        assert!(!output.to_string().contains("sk-proj-"), "{output}");
-        assert_eq!(output["nonce"], "7");
-        assert_eq!(output["count"], 3);
-        assert_eq!(output["ordinary_id"], "req-1");
     }
 }
