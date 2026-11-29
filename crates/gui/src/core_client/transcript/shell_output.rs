@@ -85,12 +85,17 @@ pub(super) fn preview(ui: &mut Ui, env: &mut Env<'_, '_>, job: &ShellJobView) {
     let view = cache.shell_tails.view(&key);
     let view_is_missing = view.is_none();
     let title = format!("Shell output · {} · {:?}", job.handle, job.state);
-    let note = view.as_ref().and_then(|view| match view.read {
-        ReadState::Failed(_) => Some("could not be read"),
-        _ if view.gap => Some("earlier output omitted"),
-        _ => None,
-    });
-    let status = match note {
+    let mut notes = Vec::new();
+    if let Some(view) = &view {
+        if matches!(view.read, ReadState::Failed(_)) {
+            notes.push("could not be read");
+        }
+        if view.gap {
+            notes.push("earlier output omitted");
+        }
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" · "));
+    let status = match &note {
         Some(note) => format!("{title} · {note}"),
         None => title.clone(),
     };

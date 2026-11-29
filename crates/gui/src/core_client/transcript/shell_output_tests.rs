@@ -134,6 +134,15 @@ fn stream(harness: &mut Harness<'static, State>, uid: &str, offset: u64, text: &
     );
 }
 
+fn stream_in(harness: &mut Harness<'static, State>, run: &str, uid: &str, offset: u64, text: &str) {
+    let key = key_of(&job_in(run, uid, "", None, ShellJobState::Running));
+    harness
+        .state_mut()
+        .cache
+        .shell_tails
+        .append(&key, offset, text);
+}
+
 fn previews(harness: &Harness<'static, State>) -> usize {
     harness.query_all_by_label_contains("Shell output").count()
 }
@@ -439,7 +448,7 @@ fn the_output_block_keeps_its_height_in_every_state_and_at_any_width() {
         harness.run_steps(3);
         assert_eq!(below(&harness), waiting, "refused at {width}");
         if width > 600.0 {
-            harness.get_by_label("could not be read");
+            harness.get_by_label("could not be read · earlier output omitted");
         }
     }
 }
@@ -573,29 +582,48 @@ fn run_tabs_share_one_tail_per_job_and_never_show_another_runs_output() {
     }
     harness.run_steps(3);
     assert_eq!(sent, 2, "one read per job, not per view");
+    // The columns are the thread view, the tab of s and the tab of t, each a third of the width.
+    let columns_of = |harness: &Harness<'static, State>, text: &str| -> Vec<usize> {
+        let mut at: Vec<usize> = harness
+            .query_all_by_label_contains(text)
+            .map(|node| (node.rect().center().x / 500.0) as usize)
+            .collect();
+        at.sort_unstable();
+        at
+    };
+    assert_eq!(columns_of(&harness, "Shell output"), [0, 1, 2]);
     assert_eq!(
-        previews(&harness),
-        3,
-        "the thread view, the tab of s and the tab of t"
+        columns_of(&harness, "S-OUT"),
+        [0, 1],
+        "the thread view and the tab of s show the output of s, the tab of t does not"
     );
     assert_eq!(
-        harness.query_all_by_label_contains("S-OUT").count(),
-        2,
-        "the thread view and the tab of s show the output of s"
-    );
-    assert_eq!(
-        harness.query_all_by_label_contains("T-OUT").count(),
-        1,
+        columns_of(&harness, "T-OUT"),
+        [2],
         "only the tab of t shows the output of t"
     );
     stream(&mut harness, "uid", 5, "+more");
     harness.run_steps(3);
     assert_eq!(
-        harness.query_all_by_label_contains("S-OUT+more").count(),
-        2,
-        "the shared tail follows the stream in both views"
+        columns_of(&harness, "S-OUT+more"),
+        [0, 1],
+        "the stream of s reaches the views of s"
     );
-    assert_eq!(harness.query_all_by_label_contains("T-OUT+more").count(), 0);
+    assert_eq!(columns_of(&harness, "T-OUT+more"), [] as [usize; 0]);
+    assert_eq!(
+        columns_of(&harness, "T-OUT"),
+        [2],
+        "and leaves the tab of t as it was"
+    );
+    stream_in(&mut harness, "t", "ut", 5, "+t");
+    harness.run_steps(3);
+    assert_eq!(
+        columns_of(&harness, "T-OUT+t"),
+        [2],
+        "the stream of t reaches the tab of t only"
+    );
+    assert_eq!(columns_of(&harness, "S-OUT+more+t"), [] as [usize; 0]);
+    assert_eq!(columns_of(&harness, "S-OUT+more"), [0, 1]);
 }
 
 // Given: a call that started a job while it still runs, then is committed and followed by
