@@ -119,12 +119,12 @@ mod tests {
             .add_project(project.clone(), "p", dir.path())
             .unwrap();
         let family = ThreadId::new("family");
-        let mut orphan = ThreadRecord::new(ThreadId::new("unresolved"), project.clone(), "orphan");
-        orphan.parent_thread_id = Some(ThreadId::new("no-parent"));
+        let mut looped = ThreadRecord::new(ThreadId::new("unresolved"), project.clone(), "loop");
+        looped.parent_thread_id = Some(ThreadId::new("unresolved"));
         document.sidebar.threads = vec![
             ThreadRecord::new(family.clone(), project.clone(), "family"),
             ThreadRecord::new(ThreadId::new("deleted"), project, "deleted"),
-            orphan,
+            looped,
         ];
         document
             .sidebar
@@ -157,7 +157,6 @@ mod tests {
         assert!(stamp.is_current());
         assert!(!db.thread("family").unwrap().unwrap().archived);
         assert!(!observed.contains_key("deleted"));
-        assert!(!observed.contains_key("no-parent"));
         assert_eq!(observed["unresolved"], SidebarThreadArchive::Unresolved);
         let saved = area.inner.as_ref().unwrap().read().unwrap();
         let normal = &saved.sidebar.resolve_states()[&family];
