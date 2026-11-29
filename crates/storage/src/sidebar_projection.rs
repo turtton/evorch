@@ -37,6 +37,29 @@ impl crate::StorageHandle {
         })
     }
 
+    /// The live lanes whose thread is not in `listed`, with the thread row the lane's
+    /// thread has (a runtime lane is created in the ledger only, so the sidebar file never
+    /// listed it). One short read; no state is ACKed.
+    pub fn unlisted_lane_threads(
+        &self,
+        listed: Vec<String>,
+    ) -> Result<Vec<(LaneRecord, Option<crate::threads::ThreadRow>)>, StorageError> {
+        self.lane_job(false, move |conn| {
+            let listed: std::collections::BTreeSet<_> = listed.into_iter().collect();
+            let mut unlisted = Vec::new();
+            for id in crate::repo::lanes::live_thread_ids(conn)? {
+                if listed.contains(&id) {
+                    continue;
+                }
+                if let Some(lane) = crate::repo::lanes::get_by_thread(conn, &id)? {
+                    let row = crate::repo::threads::get(conn, &id)?;
+                    unlisted.push((lane, row));
+                }
+            }
+            Ok(unlisted)
+        })
+    }
+
     /// Mirror only a file checked against this exact membership, then ACK the
     /// revisions it durably contains. Checks, mirror and ACK share one transaction.
     pub fn project_sidebar_threads(
