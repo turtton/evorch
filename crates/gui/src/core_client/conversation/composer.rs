@@ -219,8 +219,11 @@ pub(super) fn composer(
                 let can_choose = !pane.model_saving
                     && !io.sending.contains(thread.as_str())
                     && io.connected;
-                if let Some(choice) = selectors(ui, pane, can_choose) {
-                    if io.cache.threads.contains_key(thread.as_str()) {
+                // The role is the root run's from the conversation's start and the core
+                // takes no switch after it, so the button waits for a new conversation.
+                let started = io.cache.threads.contains_key(thread.as_str());
+                if let Some(choice) = selectors(ui, pane, can_choose, !started) {
+                    if started {
                         pane.model_saving = true;
                         effects.push(Effect::ModelChoice(thread.clone(), choice));
                     } else {
@@ -419,18 +422,28 @@ fn completions(
 
 /// The role, the model and the team objective in one wrapping row, in that order;
 /// returns the model chosen in this frame.
-fn selectors(ui: &mut Ui, pane: &mut ConversationPane, can_choose: bool) -> Option<ModelChoice> {
+fn selectors(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    can_choose: bool,
+    can_switch_role: bool,
+) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
         let (icon, label) = match pane.composer_role {
             ComposerRole::Worker => (icons::ROBOT, "Worker"),
             ComposerRole::Orchestrator => (icons::TREE_STRUCTURE, "Orchestrator"),
         };
         let response = ui
-            .button(icons::with_icon(icon, label))
-            .on_hover_text("Switch the role that receives your message");
+            .add_enabled(
+                can_switch_role,
+                egui::Button::new(icons::with_icon(icon, label)),
+            )
+            .on_hover_text("Switch the role that receives your message")
+            .on_disabled_hover_text("Locked for this thread");
         let accessible = format!("Role: {label}");
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, can_switch_role, &accessible)
+        });
         if response.clicked() {
             pane.composer_role = match pane.composer_role {
                 ComposerRole::Worker => ComposerRole::Orchestrator,

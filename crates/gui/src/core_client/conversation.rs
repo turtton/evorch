@@ -269,6 +269,18 @@ pub fn show(
             return;
         }
         let activity = activity(io.cache, &thread, root);
+        // A started conversation keeps the role of its root run, whichever one the
+        // composer showed for the thread before.
+        if io.cache.threads.contains_key(thread.as_str())
+            && let Some(role) =
+                current_root(io.cache, &thread, root).and_then(|run| match run.role {
+                    RunRole::Worker => Some(ComposerRole::Worker),
+                    RunRole::Orchestrator => Some(ComposerRole::Orchestrator),
+                    _ => None,
+                })
+        {
+            pane.composer_role = role;
+        }
         pane.btw_asking = btw.as_ref().is_some_and(BtwCardView::asking);
         ui.add_enabled_ui(io.connected, |ui| {
             header(

@@ -290,13 +290,13 @@ fn populated() -> Shared {
         }));
         cache.threads.insert(fixture.id.into(), thread);
     }
-    for (id, thread, phase) in [
-        ("run-1", "thr-1", "waiting_for_approval"),
-        ("run-6", "thr-6", "running"),
-        ("run-7", "thr-7", "failed"),
+    for (id, thread, role, phase) in [
+        ("run-1", "thr-1", "worker", "waiting_for_approval"),
+        ("run-6", "thr-6", "orchestrator", "running"),
+        ("run-7", "thr-7", "orchestrator", "failed"),
     ] {
         let run: RunSummary = view(json!({
-            "id": id, "thread": thread, "role": "orchestrator",
+            "id": id, "thread": thread, "role": role,
             "phase": phase, "revision": "4",
         }));
         cache.runs.insert(id.into(), run);
