@@ -219,11 +219,12 @@ pub(super) fn composer(
                 let can_choose = !pane.model_saving
                     && !io.sending.contains(thread.as_str())
                     && io.connected;
-                // The role is the root run's from the conversation's start and the core
-                // takes no switch after it, so the button waits for a new conversation.
-                let started = io.cache.threads.contains_key(thread.as_str());
-                if let Some(choice) = selectors(ui, pane, can_choose, !started) {
-                    if started {
+                // The core takes the role when the root run starts and no switch after
+                // it, so the button shows that run's role and waits for a new one.
+                let role = activity.role(pane.composer_role);
+                let can_switch_role = activity.root_role.is_none();
+                if let Some(choice) = selectors(ui, pane, (role, can_switch_role), can_choose) {
+                    if io.cache.threads.contains_key(thread.as_str()) {
                         pane.model_saving = true;
                         effects.push(Effect::ModelChoice(thread.clone(), choice));
                     } else {
@@ -360,7 +361,7 @@ pub(super) fn composer(
                             }
                             input.request_focus();
                         } else if (send || enter) && can_send {
-                            submit(pane, io, project, thread, effects);
+                            submit(pane, io, project, thread, role, effects);
                             input.request_focus();
                         }
                     });
@@ -425,11 +426,11 @@ fn completions(
 fn selectors(
     ui: &mut Ui,
     pane: &mut ConversationPane,
+    (role, can_switch_role): (ComposerRole, bool),
     can_choose: bool,
-    can_switch_role: bool,
 ) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
-        let (icon, label) = match pane.composer_role {
+        let (icon, label) = match role {
             ComposerRole::Worker => (icons::ROBOT, "Worker"),
             ComposerRole::Orchestrator => (icons::TREE_STRUCTURE, "Orchestrator"),
         };
@@ -445,7 +446,7 @@ fn selectors(
             egui::WidgetInfo::labeled(egui::WidgetType::Button, can_switch_role, &accessible)
         });
         if response.clicked() {
-            pane.composer_role = match pane.composer_role {
+            pane.composer_role = match role {
                 ComposerRole::Worker => ComposerRole::Orchestrator,
                 ComposerRole::Orchestrator => ComposerRole::Worker,
             };
@@ -454,7 +455,7 @@ fn selectors(
             ui,
             pane.model_catalog.as_ref(),
             &pane.model_choice,
-            pane.composer_role == ComposerRole::Orchestrator,
+            role == ComposerRole::Orchestrator,
             can_choose,
         );
         ui.toggle_value(
@@ -564,6 +565,7 @@ fn submit(
     io: &mut ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
+    role: ComposerRole,
     effects: &mut Vec<Effect>,
 ) {
     if pane.model_saving {
@@ -577,7 +579,7 @@ fn submit(
         project,
         thread,
         exists,
-        role: pane.composer_role,
+        role,
     };
     let clear = crate::core_client::Draft::clear;
     match slash::dispatch(&draft.text, &ctx) {
@@ -711,7 +713,7 @@ fn submit(
             project: project.clone(),
             thread: thread.clone(),
             submission_id: SubmissionId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-            composer_role: pane.composer_role,
+            composer_role: role,
             text: draft.text.clone(),
             skills,
             attachments,

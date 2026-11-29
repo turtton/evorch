@@ -269,31 +269,12 @@ pub fn show(
             return;
         }
         let activity = activity(io.cache, &thread, root);
-        // A started conversation keeps the role of its root run, whichever one the
-        // composer showed for the thread before.
-        if io.cache.threads.contains_key(thread.as_str())
-            && let Some(role) =
-                current_root(io.cache, &thread, root).and_then(|run| match run.role {
-                    RunRole::Worker => Some(ComposerRole::Worker),
-                    RunRole::Orchestrator => Some(ComposerRole::Orchestrator),
-                    _ => None,
-                })
-        {
-            pane.composer_role = role;
-        }
+        let role = activity.role(pane.composer_role);
         pane.btw_asking = btw.as_ref().is_some_and(BtwCardView::asking);
         ui.add_enabled_ui(io.connected, |ui| {
-            header(
-                ui,
-                io,
-                &project,
-                &thread,
-                activity,
-                pane.composer_role,
-                effects,
-            );
+            header(ui, io, &project, &thread, activity, role, effects);
             if let Some((_, card)) = lane.filter(|(lane_thread, _)| *lane_thread == &thread) {
-                lane_card(ui, io.cache, &card, pane.composer_role, effects);
+                lane_card(ui, io.cache, &card, role, effects);
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
@@ -412,6 +393,21 @@ pub(super) struct Activity {
     /// stops them.
     pub stopped: bool,
     pub running_children: usize,
+    /// The role of the current root run, which the core took when it started the
+    /// conversation; none while the thread has no root run and the role is still
+    /// the composer's to choose.
+    pub root_role: Option<RunRole>,
+}
+
+impl Activity {
+    /// The role messages of the thread go to: the root run's, else `chosen`.
+    pub(super) fn role(self, chosen: ComposerRole) -> ComposerRole {
+        match self.root_role {
+            Some(RunRole::Worker) => ComposerRole::Worker,
+            Some(RunRole::Orchestrator) => ComposerRole::Orchestrator,
+            _ => chosen,
+        }
+    }
 }
 
 fn is_active(phase: RunPhase) -> bool {
@@ -445,6 +441,7 @@ pub(super) fn activity(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -
             && running_children > 0
             && current.is_some_and(|run| run.phase == RunPhase::Cancelled),
         running_children,
+        root_role: current.map(|run| run.role),
     }
 }
 
@@ -1047,7 +1044,8 @@ mod tests {
             Activity {
                 root_active: false,
                 stopped: true,
-                running_children: 1
+                running_children: 1,
+                root_role: Some(RunRole::Worker),
             }
         );
     }

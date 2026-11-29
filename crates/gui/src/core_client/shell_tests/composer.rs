@@ -271,28 +271,6 @@ fn the_role_of_a_started_thread_cannot_be_switched() {
     );
 }
 
-// Given: thr-1, whose root run is an Orchestrator, after the composer showed a
-//        Worker for the thread
-// When: the composer is drawn
-// Then: it shows the Orchestrator, which is the role of the thread
-#[test]
-fn a_started_thread_shows_the_role_of_its_root_run() {
-    let mut screen = composer();
-    screen.harness.get_by_label("Role: Worker");
-    screen
-        .shared
-        .lock()
-        .unwrap()
-        .cache
-        .runs
-        .get_mut("run-1")
-        .unwrap()
-        .role = workbench_protocol::views::RunRole::Orchestrator;
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Role: Orchestrator");
-    assert!(screen.harness.query_by_label("Role: Worker").is_none());
-}
-
 // Given: a new conversation the core does not have yet
 // When: the role button is clicked twice
 // Then: it is enabled, and switches to the Orchestrator and back

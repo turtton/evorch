@@ -2,8 +2,8 @@
 //! anything, one unsent draft per project that comes back, and the thread made only by its
 //! first message.
 use egui::Key;
-use egui_kittest::kittest::Queryable;
-use workbench_protocol::commands::Command;
+use egui_kittest::kittest::{NodeT, Queryable};
+use workbench_protocol::commands::{Command, ComposerRole};
 use workbench_protocol::namespaces::ConversationCommand;
 
 use super::*;
@@ -298,4 +298,81 @@ fn the_first_message_names_the_listed_skills_it_mentions() {
     };
     assert_eq!(chat.skills, ["review"]);
     assert_eq!(chat.text, "start with @review, not @nothing");
+}
+
+// Given: a new conversation left on its Worker role, and thr-1, whose root run is an
+//        Orchestrator
+// When: thr-1 is opened and the person comes back to the new conversation
+// Then: thr-1 shows its own role without a choice, the new conversation still shows its
+//       Worker, and its first message goes to the Worker
+#[test]
+fn looking_at_a_started_thread_leaves_the_role_of_the_new_conversation_alone() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut("run-1")
+        .unwrap()
+        .role = workbench_protocol::views::RunRole::Orchestrator;
+    screen.open_new_conversation("evorch");
+    screen.harness.get_by_label("Role: Worker");
+
+    screen.select_thread("Fix login redirect");
+    let started = screen.harness.get_by_label("Role: Orchestrator");
+    assert!(started.accesskit_node().is_disabled());
+
+    screen.open_new_conversation("evorch");
+    screen.harness.get_by_label(HEADING);
+    let fresh = screen.harness.get_by_label("Role: Worker");
+    assert!(!fresh.accesskit_node().is_disabled());
+    screen.type_in_composer("hello");
+    screen.harness.key_press(Key::Enter);
+    let sent = commands_of(screen.settle());
+    let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()
+    else {
+        panic!("one creation expected, got {sent:?}");
+    };
+    assert_eq!(chat.composer_role, ComposerRole::Worker);
+}
+
+// Given: a thread the core registered whose first message was refused, so it has no root
+//        run, in the new conversation's screen and as a selected thread
+// When: the role button is clicked
+// Then: it is enabled and switches, as the conversation has not started
+#[test]
+fn the_role_stays_switchable_while_the_thread_has_no_root_run() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.open_new_conversation("evorch");
+    let thread = screen.new_thread_of("proj-1");
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        let mut summary = shared.cache.threads["thr-2"].clone();
+        summary.id = ThreadId::new(thread.as_str()).unwrap();
+        summary.title = "Hello thread".into();
+        shared.cache.threads.insert(thread.clone(), summary);
+    }
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label(HEADING);
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Role: Orchestrator");
+
+    // The fixture core cannot answer for the registered thread, so no settling here.
+    screen
+        .harness
+        .get_by_label("Refactor storage writer")
+        .click();
+    screen.harness.run_steps(3);
+    let button = screen.harness.get_by_label("Role: Orchestrator");
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Role: Worker");
 }
