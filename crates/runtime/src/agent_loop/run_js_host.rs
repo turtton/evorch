@@ -485,7 +485,7 @@ fn child_outcome(
         .is_error
         .then(|| first_line(&normalized.text).unwrap_or_else(|| "failed".into()));
     let mut value = normalized.into_value();
-    let (changed, _) =
+    let (replacements, omitted) =
         tools::result::redact_agent_json(&secret_guard::SecretRedactor::from_env(), &mut value);
     (
         ChildOutcome {
@@ -496,7 +496,7 @@ fn child_outcome(
             failure,
             warning,
         },
-        result.has_agent_redactions() || changed,
+        result.has_agent_redactions() || replacements > 0 || omitted,
     )
 }
 

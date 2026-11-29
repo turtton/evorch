@@ -179,18 +179,33 @@ async fn suppression_partial_collection_restore_and_release_preserve_wire_prefix
     // New report sequence/summary alone cannot collect the old cohort.
     let fixture = ["gh", "p_", &"a".repeat(36)].concat();
     let report = ready(&store, "B", i64::MAX - 2, "artifact from B".into());
-    // Normal storage ingress rejects this; model results still have to handle
-    // a legacy row. Only mutate the test-owned database, in one autocommit.
-    assert_eq!(
-        rusqlite::Connection::open(&config.db_path)
-            .unwrap()
-            .execute(
+    // Emulate a legacy row in this test database without changing the current
+    // validation or leaving the normal immutability trigger disabled.
+    {
+        let mut conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let trigger: String = tx
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='lane_reports_immutable'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute_batch("DROP TRIGGER lane_reports_immutable")
+            .unwrap();
+        assert_eq!(
+            tx.execute(
                 "UPDATE lane_reports SET summary=?1 WHERE lane_id='B' AND report_seq=?2",
                 rusqlite::params![format!("artifact from B {fixture}"), report],
             )
             .unwrap(),
-        1
-    );
+            1
+        );
+        tx.execute_batch(&trigger).unwrap();
+        tx.commit().unwrap();
+    }
     let partial = lead_call(
         &mut h,
         lead,

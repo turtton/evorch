@@ -64,6 +64,13 @@ impl Capture {
         }
     }
     pub(crate) fn finish(self) -> ToolResult {
+        self.finish_with_agent_capture(None).0
+    }
+
+    fn finish_with_agent_capture(
+        self,
+        source: Option<&ToolResult>,
+    ) -> (ToolResult, Option<ToolResult>) {
         let text = String::from_utf8_lossy(&self.prefix);
         let truncated = self.bytes > self.prefix.len() as u64;
         let large = truncated || text.len() > PREVIEW_BYTES || text.lines().count() > PREVIEW_LINES;
@@ -72,16 +79,40 @@ impl Capture {
         if !large {
             let mut result = ToolResult::success(safe.text);
             result.note_agent_redactions(safe.count > 0);
-            return result;
+            return (result, None);
         }
-        let full = (!truncated && safe.text.len() <= FULL_CONTENT_BYTES).then(|| safe.text.clone());
-        let mut result =
-            artifact_result(&safe.text, &safe.text, self.bytes, !truncated, safe.count);
-        if let Some(full) = full {
-            result.set_whole_text(full);
-        }
-        result.note_agent_redactions(safe.count > 0);
-        result
+        let save = |text: &str, complete: bool, redactions| {
+            let mut result = artifact_result(text, text, self.bytes, complete, redactions);
+            if complete && text.len() <= FULL_CONTENT_BYTES {
+                result.set_whole_text(text.to_owned());
+            }
+            result.note_agent_redactions(redactions > 0);
+            result
+        };
+        let live = save(&safe.text, !truncated, safe.count);
+        let agent = source.and_then(|source| {
+            let structured = source.redacted_structured_text(&redactor);
+            let (input, earlier, omitted) = match &structured {
+                Some((text, count, omitted)) => (text.as_str(), *count, *omitted),
+                None if safe.count > 0 => (safe.text.as_str(), safe.count, false),
+                None => return None,
+            };
+            let end = input.floor_char_boundary(input.len().min(CAPTURE_BYTES));
+            let checked = crate::result::redact_agent_text(&redactor, &input[..end]);
+            let omitted = checked.omitted || omitted;
+            if checked.text == safe.text && !omitted {
+                return None;
+            }
+            let mut capture = save(
+                &checked.text,
+                !truncated && end == input.len() && !omitted,
+                earlier + checked.replacements,
+            );
+            capture.note_agent_redactions(true);
+            capture.note_agent_omission(omitted);
+            Some(capture)
+        });
+        (live, agent)
     }
 }
 
@@ -100,6 +131,44 @@ fn artifact_only_replacement_still_marks_the_returned_capture() {
     std::fs::remove_file(path).unwrap();
     assert!(!saved.contains(&fixture));
     assert!(saved.starts_with("[REDACTED:github-token]\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text() {
+    let first = ["gh", "p_", &"a".repeat(36)].concat();
+    let second = ["gh", "o_", &"b".repeat(36)].concat();
+    let plain = ToolResult::success(format!("{first},{second}\n{}", "data\n".repeat(600)));
+    let mut structured = ToolResult::success(
+        serde_json::json!({"answer":format!("\n{second}"),"padding":"data".repeat(6000)})
+            .to_string(),
+    );
+    structured.mark_structured_tail();
+    for source in [plain, structured] {
+        let artifact_path = |result: &ToolResult| {
+            result.detail.as_ref().unwrap()["output_artifact"]["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mut limited = limit_result(source);
+        let live_path = artifact_path(&limited);
+        assert!(
+            std::fs::read_to_string(&live_path)
+                .unwrap()
+                .contains(&second)
+        );
+        assert!(limited.use_agent_capture());
+        let agent_path = artifact_path(&limited);
+        assert_ne!(agent_path, live_path);
+        let saved = std::fs::read_to_string(&agent_path).unwrap();
+        std::fs::remove_file(live_path).unwrap();
+        std::fs::remove_file(agent_path).unwrap();
+        assert!(!saved.contains(&first) && !saved.contains(&second));
+        assert!(saved.contains("[REDACTED:github-token]"));
+        assert!(limited.whole_text().is_some_and(|whole| whole == saved));
+        assert!(limited.has_agent_redactions());
+    }
 }
 
 /// Apply the same ceiling before any event, GUI, or model receives a tool result.
@@ -163,13 +232,14 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
         } else {
             let mut capture = Capture::default();
             capture.push(result.content.as_bytes());
-            let limited = capture.finish();
+            let (limited, agent_capture) = capture.finish_with_agent_capture(Some(&result));
             result.note_agent_redactions(limited.has_agent_redactions());
             if let Some(whole) = limited.whole_text() {
                 result.set_whole_text(whole.to_owned());
             }
             result.content = limited.content;
             result.detail = limited.detail;
+            result.set_agent_capture(agent_capture);
             replaced = true;
         }
         result.clear_structured_tail();

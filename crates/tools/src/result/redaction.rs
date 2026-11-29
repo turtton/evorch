@@ -48,13 +48,14 @@ pub fn redact_agent_text(redactor: &SecretRedactor, text: &str) -> AgentText {
 /// Redact decoded keys and strings, not their escapes. Omit the entire value
 /// if a fixed point cannot be reached or the serialized representation still
 /// matches a rule (for example a known value spanning JSON syntax).
-pub fn redact_agent_json(redactor: &SecretRedactor, value: &mut Value) -> (bool, bool) {
-    let mut changed = false;
+pub fn redact_agent_json(redactor: &SecretRedactor, value: &mut Value) -> (usize, bool) {
+    let mut replacements = 0;
     for pass in 0..=MAX_PASSES {
         let mut next = value.clone();
-        if redactor.redact_json(&mut next) == 0 {
+        let count = redactor.redact_json(&mut next);
+        if count == 0 {
             if redactor.redaction_counts(&value.to_string()).is_empty() {
-                return (changed, false);
+                return (replacements, false);
             }
             break;
         }
@@ -62,10 +63,10 @@ pub fn redact_agent_json(redactor: &SecretRedactor, value: &mut Value) -> (bool,
             break;
         }
         *value = next;
-        changed = true;
+        replacements += count;
     }
     *value = Value::Null;
-    (true, true)
+    (replacements, true)
 }
 
 #[cfg(test)]

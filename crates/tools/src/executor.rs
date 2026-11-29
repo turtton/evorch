@@ -1165,29 +1165,17 @@ impl ToolExecutor {
                     self.emit_completed(ctx, tool_name, call_id, Err(&error));
                     return Err(error);
                 }
-                let content = escape_control_markers(&result.content);
-                let detail = result.detail.map(escape_control_markers_in_value);
-                // Only a call a run_js program made keeps the whole text; it is as
-                // trustworthy as `content`, so it gets the same marker escaping.
-                let runtime_only = result.runtime_only.and_then(|only| {
-                    let only = crate::result::RuntimeOnly {
-                        whole_text: only
-                            .whole_text
-                            .filter(|_| ctx.parent_call_id.is_some())
-                            .map(|text| escape_control_markers(&text)),
-                        // Escaped like `content`, which it must still end with.
-                        cut_off_told: only.cut_off_told.map(|told| crate::result::CutOffTold {
-                            seqs: told.seqs,
-                            summary_line: escape_control_markers(&told.summary_line),
-                        }),
-                    };
-                    (only.whole_text.is_some() || only.cut_off_told.is_some())
-                        .then(|| Box::new(only))
-                });
-                result.content = content;
-                result.detail = detail;
-                result.runtime_only = runtime_only;
+                escape_completed(&mut result, ctx.parent_call_id.is_some());
                 self.emit_completed(ctx, tool_name, call_id, Ok(&result));
+                if result.use_agent_capture() {
+                    if self.isolate_output_artifact(&mut result).is_err() {
+                        result.content = "[Tool output omitted]".into();
+                        result.detail = None;
+                        result.runtime_only = None;
+                        result.note_agent_omission(true);
+                    }
+                    escape_completed(&mut result, ctx.parent_call_id.is_some());
+                }
                 result.redact_for_agent();
                 Ok(result)
             }
@@ -1255,6 +1243,26 @@ impl ToolExecutor {
                 call_id: call_id.to_owned(),
                 reason: reason.clone(),
             }));
+        }
+    }
+}
+
+fn escape_completed(result: &mut ToolResult, keep_whole: bool) {
+    result.content = escape_control_markers(&result.content);
+    result.detail = result.detail.take().map(escape_control_markers_in_value);
+    // Only a call a run_js program made keeps the whole text; escape it
+    // exactly like the body and the trusted cutoff line we match against it.
+    if let Some(only) = &mut result.runtime_only {
+        only.whole_text = only
+            .whole_text
+            .take()
+            .filter(|_| keep_whole)
+            .map(|text| escape_control_markers(&text));
+        if let Some(told) = &mut only.cut_off_told {
+            told.summary_line = escape_control_markers(&told.summary_line);
+        }
+        if only.whole_text.is_none() && only.cut_off_told.is_none() {
+            result.runtime_only = None;
         }
     }
 }
