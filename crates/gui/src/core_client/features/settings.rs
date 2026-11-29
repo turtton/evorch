@@ -405,12 +405,20 @@ impl SettingsFeature {
         };
         if state.is_final() && self.provider_saving.as_ref() == Some(&id) {
             self.provider_saving = None;
-            // A saved provider closes the form; a refused one keeps what was typed.
+            // A refused save keeps what was typed. So does a saved one: the snapshot may still
+            // be the one from before the save, and a form opened from it would look edited
+            // against the newer snapshot and never follow it. The saved form stays as it is, is
+            // not counted as edited, and is opened again from the snapshot that holds the write.
             let saved_form = self.saving_form.take();
             let saved_name = self.saving_name.take();
             let worked = matches!(state, OperationState::Ready);
-            if worked && self.form.as_ref().map(|form| form.serial) == saved_form {
-                self.form = None;
+            if worked
+                && let Some(form) = &mut self.form
+                && Some(form.serial) == saved_form
+            {
+                form.saved = true;
+                form.original.clone_from(&saved_name);
+                form.based_on.clone_from(&revision);
                 self.selected = saved_name;
             }
             self.provider_save_ended(&id, worked);

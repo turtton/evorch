@@ -645,6 +645,7 @@ fn an_edited_provider_is_saved_with_its_revision_and_the_outcome_is_shown() {
         query_of(a),
         Query::Settings(SettingsQuery::GetSettingsSnapshot {})
     )));
+    answer(&mut screen, again[0].tag, snapshot('a', 'a'));
     screen.get_by_label("Save").click();
     let sent = asked(&mut screen);
     let save = provider_save(&sent[0]);
@@ -657,16 +658,99 @@ fn an_edited_provider_is_saved_with_its_revision_and_the_outcome_is_shown() {
             OperationState::Pending,
         )),
     );
-    screen.state_mut().feature.event(&completed(view(
-        &save.operation_id,
-        SettingsOperationKind::SaveProvider,
-        OperationState::Ready,
-    )));
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(2);
+    answer_with_written_snapshot(&mut screen);
     screen.run_steps(4);
     screen.get_by_label("Provider settings updated. Reload models to apply them.");
     assert!(
         screen.get_by_label("Save").accesskit_node().is_disabled(),
         "the saved provider is open again as saved, with nothing to save"
+    );
+}
+
+/// The end of a provider save, which wrote revision `b`.
+fn saved_provider_view(save: &SaveProvider) -> SettingsOperationView {
+    let mut ready = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveProvider,
+        OperationState::Ready,
+    );
+    ready.revision = Some(revision('b'));
+    ready
+}
+
+/// Answers the one read of the snapshot with revision `b`, in which `local` excludes `x` (what
+/// `edit_provider` typed).
+fn answer_with_written_snapshot(screen: &mut Harness<'static, Screen>) {
+    let read = settings_asked(screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    assert!(matches!(
+        query_of(&read[0]),
+        Query::Settings(SettingsQuery::GetSettingsSnapshot {})
+    ));
+    let mut written = provider("local");
+    written.excluded_models = vec!["x".into()];
+    answer(
+        screen,
+        read[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+            SettingsSnapshot {
+                revision: revision('b'),
+                applied_revision: Some(revision('a')),
+                apply_failure: None,
+                document: DOCUMENT.into(),
+                providers: vec![written],
+                problem: None,
+            },
+        ))))),
+    );
+}
+
+fn excluded_models_shown(screen: &Harness<'static, Screen>) -> Option<String> {
+    screen
+        .get_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+        .value()
+}
+
+// Given: a provider edited and saved, whose end reaches the screen before the snapshot that
+//        holds the write (the snapshot it still has is the one from before the save)
+// When: the new snapshot arrives
+// Then: the form shows what was saved, not what the old snapshot had, and has nothing to save
+#[test]
+fn a_saved_provider_keeps_what_was_saved_until_and_after_the_new_snapshot() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    let save = provider_save(&sent[0]);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+    // Until the new snapshot is read the form still shows what was saved.
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+
+    answer_with_written_snapshot(&mut screen);
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(
+        screen.get_by_label("Save").accesskit_node().is_disabled(),
+        "what is shown is what the core has"
     );
 }
 
@@ -792,12 +876,10 @@ fn a_finished_save_does_not_close_a_form_it_was_not_made_from() {
             .accesskit_node()
             .is_disabled()
     );
-    let ready = completed(view(
-        &save.operation_id,
-        SettingsOperationKind::SaveProvider,
-        OperationState::Ready,
-    ));
+    let ready = completed(saved_provider_view(&save));
     screen.state_mut().feature.event(&ready);
+    screen.run_steps(2);
+    answer_with_written_snapshot(&mut screen);
     screen.run_steps(2);
     add_provider(&mut screen, "OpenAI-compatible");
     assert!(screen.query_all_by_label("openai-compat").next().is_some());

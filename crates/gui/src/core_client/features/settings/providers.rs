@@ -45,6 +45,9 @@ impl LoginAfterSave {
 /// Whether the form differs from what its source would open as: the provider as the snapshot
 /// has it, or the defaults of a new one.
 pub(super) fn form_edited(snapshot: &SettingsSnapshot, form: &ProviderForm) -> bool {
+    if form.saved {
+        return false;
+    }
     let source = match &form.original {
         Some(name) => snapshot
             .providers
@@ -182,7 +185,13 @@ impl SettingsFeature {
             None => true,
             Some(form) => {
                 form.original.as_deref() != Some(name.as_str())
-                    || (form.based_on.as_ref() != Some(&snapshot.revision)
+                    || (form.saved
+                        && form
+                            .based_on
+                            .as_ref()
+                            .is_none_or(|written| written == &snapshot.revision))
+                    || (!form.saved
+                        && form.based_on.as_ref() != Some(&snapshot.revision)
                         && !form_edited(snapshot, form))
             }
         };
@@ -458,10 +467,11 @@ impl SettingsFeature {
             (busy, duplicable),
             &mut action,
         );
-        if form
-            .based_on
-            .as_ref()
-            .is_some_and(|based| based != &snapshot.revision)
+        if !form.saved
+            && form
+                .based_on
+                .as_ref()
+                .is_some_and(|based| based != &snapshot.revision)
         {
             ui.colored_label(
                 palette().WARNING_FG,
