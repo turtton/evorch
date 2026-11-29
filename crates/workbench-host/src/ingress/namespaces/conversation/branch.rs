@@ -53,10 +53,19 @@ impl CommandHost {
         send: &SendChat,
     ) -> Result<Option<ReservedFork>, WorkbenchError> {
         let recorded = self.areas.workspace.recorded_fork(&send.thread)?;
+        // The sidebar commits the reservation even if its SQLite row is still missing.
+        if recorded.as_ref().is_some_and(|fork| {
+            fork.project_id != workspace_state::ProjectId::new(send.project.as_str())
+        }) {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                "the reserved branch belongs to another project",
+            ));
+        }
         if let Some(seed) = &send.fork_seed {
             if recorded
                 .as_ref()
-                .is_some_and(|(origin, _)| origin.point != *seed)
+                .is_some_and(|fork| fork.origin.point != *seed)
             {
                 return Err(error(
                     ErrorCode::Conflict,
@@ -75,7 +84,7 @@ impl CommandHost {
         }
         // Carry the fallback without applying it. The service tries delivery
         // and recovery before deciding whether to use it for a new root.
-        Ok(recorded.map(reserved))
+        Ok(recorded.map(|fork| reserved(fork.origin, fork.role)))
     }
 
     fn validate_fork_source(
@@ -202,7 +211,7 @@ fn sidebar_role(role: ComposerRole) -> ThreadChatRole {
     }
 }
 
-fn reserved((origin, role): (BranchOrigin, Option<ThreadChatRole>)) -> ReservedFork {
+fn reserved(origin: BranchOrigin, role: Option<ThreadChatRole>) -> ReservedFork {
     ReservedFork {
         seed: runtime::ChatForkSeed {
             source_run_id: origin.point.source_run_id.to_string(),

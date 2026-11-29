@@ -805,6 +805,73 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unopened_fork_is_project_bound_before_its_sidebar_record_is_mirrored() {
+    let world = BranchWorld::new().await;
+    let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
+    let mut turns = CompletedTurns::observe(&core);
+    world.answer("saved project-specific reply");
+    let source = send(
+        &core,
+        input("source", "seed", "saved project-specific input"),
+    );
+    let row = turns.next(&mut core, "source", &source).await;
+    let point = ForkSeed {
+        source_run_id: row.run,
+        context_len: row.context_len.unwrap(),
+    };
+    // Fail the sidebar upsert, not the durable reservation. Keep it blocked
+    // across any projection retry, while allowing the runtime's root binding.
+    rusqlite::Connection::open(&core.storage_config().db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER defer_fork_mirror BEFORE INSERT ON threads
+             WHEN NEW.thread_id = 'child' AND NEW.lineage_kind = 'fork'
+             BEGIN SELECT RAISE(ABORT, 'test: sidebar mirror unavailable'); END;",
+        )
+        .unwrap();
+    let before = db_counts(&core);
+    assert_eq!(
+        command(&core, branch_into("p", "child", &point)).unwrap(),
+        CommandReply::accepted()
+    );
+    assert_eq!(db_counts(&core), before, "the child has no SQLite row");
+    let live_runs = core.runtime.list_agents().len();
+    let child_input = input("child", "first", "child's first input");
+    let wrong_project = SendChat {
+        project: ProjectId::new("other").unwrap(),
+        ..child_input.clone()
+    };
+    for request in [
+        ConversationCommand::SendChat(wrong_project.clone()),
+        ConversationCommand::CreateExecution(wrong_project),
+    ] {
+        let refusal = command(&core, request).unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::PermissionDenied, "{refusal:?}");
+        assert!(refusal.message.contains("another project"), "{refusal:?}");
+        assert_eq!(db_counts(&core), before);
+        assert_eq!(core.runtime.list_agents().len(), live_runs);
+        assert_eq!(world.provider.requests().len(), 1);
+    }
+
+    world.answer("child reply");
+    let child = send(&core, child_input);
+    turns.next(&mut core, "child", &child).await;
+    let requests = world.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].to_string();
+    assert!(
+        messages.contains("saved project-specific input"),
+        "{messages}"
+    );
+    assert!(
+        messages.contains("saved project-specific reply"),
+        "{messages}"
+    );
+    assert!(messages.contains("child's first input"), "{messages}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
     let world = BranchWorld::new().await;
     let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;

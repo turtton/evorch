@@ -1235,10 +1235,9 @@ impl CommandHost {
                 "submission was already used for a different message",
             ));
         }
-        // Validate attachments before creating even a thread; the common
-        // host gate has already accepted this command.
-        let command = HostCommand::SendChat(self.chat_input(send)?);
         let reserved_fork = self.validate_wire_fork(send)?;
+        // Invalid attachments must not leave a new thread reserved.
+        let command = HostCommand::SendChat(self.chat_input(send)?);
         self.reserve_chat_after_gate(send)?;
         let root = self.project_root(&send.project)?;
         let title = self

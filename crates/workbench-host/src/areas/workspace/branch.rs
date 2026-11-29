@@ -24,10 +24,16 @@ pub(super) fn fork_origin(record: &ThreadRecord) -> Option<BranchOrigin> {
     })
 }
 
+pub(crate) struct RecordedFork {
+    pub(crate) project_id: workspace_state::ProjectId,
+    pub(crate) origin: BranchOrigin,
+    pub(crate) role: Option<ThreadChatRole>,
+}
+
 pub(crate) fn read_recorded_fork(
     store: &SidebarStore,
     thread: &str,
-) -> Result<Option<(BranchOrigin, Option<ThreadChatRole>)>, StoreError> {
+) -> Result<Option<RecordedFork>, StoreError> {
     // The sidebar is atomically replaced. No repair/write on this lookup:
     // sending may read a branch whose mirror has not been installed yet.
     let document = store.read_unlocked()?;
@@ -37,14 +43,20 @@ pub(crate) fn read_recorded_fork(
         .threads
         .iter()
         .find(|t| t.id == id)
-        .and_then(|t| Some((fork_origin(t)?, t.chat_role))))
+        .and_then(|t| {
+            Some(RecordedFork {
+                project_id: t.project_id.clone(),
+                origin: fork_origin(t)?,
+                role: t.chat_role,
+            })
+        }))
 }
 
 impl WorkspaceArea {
     pub(crate) fn recorded_fork(
         &self,
         thread: &WireThread,
-    ) -> Result<Option<(BranchOrigin, Option<ThreadChatRole>)>, WorkbenchError> {
+    ) -> Result<Option<RecordedFork>, WorkbenchError> {
         let Some(service) = &self.inner else {
             return Ok(None);
         };
