@@ -164,7 +164,11 @@ const C_GC: u64 = 24;
 // both sizes (v81 alone: 12/18), so 9 more fixed frames are reserved. No existing row is read.
 // v84 adds a second history-trigger replacement. The isolated v81–v84 probe
 // requires at most 8 more frames than v81–v83 and reads no unrelated thread history.
-const MIGRATION_FRAMES: u64 = 8
+// v85's isolated restart-header upgrade, including the first DB identity row,
+// writes 11/12 frames at 10/100,000 unrelated rows with identical VM steps.
+const V85_FRAMES: u64 = 12;
+const MIGRATION_FRAMES: u64 = V85_FRAMES
+    + 8
     + 9
     + 18
     + 70
@@ -531,14 +535,14 @@ fn content_blob_collection_is_bounded() {
     normal_step_stays_inside_its_frame_budget();
     oversized_blob_is_registered_not_deleted();
     tick_work_ignores_the_size_of_the_reference_table();
-    owner_free_schema_has_fixed_cost_for_unrelated_thread_history();
+    recent_schema_changes_have_fixed_cost_for_unrelated_thread_history();
     migration_does_not_scale_with_existing_rows();
 }
 
-/// Isolate the owner-removal DDL from the existing migration chain. The only
+/// Isolate the owner-removal and restart header DDL. The only
 /// grown relation is unrelated thread history; recovery and delivery rows stay empty.
-fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
-    fn cost(rows: i64) -> (u64, u64) {
+fn recent_schema_changes_have_fixed_cost_for_unrelated_thread_history() {
+    fn cost(rows: i64) -> [(u64, u64); 2] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owner-free.db");
         drop(Database::open(&config(&path)).unwrap());
@@ -555,12 +559,24 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
         observer
             .execute_batch(&format!(
                 "PRAGMA user_version=80;
+             DELETE FROM retention_identity;
              WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1)
              INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth)
              SELECT printf('r-%07d',x),'t','r-0000000',0 FROM n;
              PRAGMA wal_checkpoint(TRUNCATE);"
             ))
             .unwrap();
+        let migrations =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src/migrations");
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "foreign_keys", true).unwrap();
+        let apply = |version| {
+            let sql = std::fs::read_to_string(migrations.join(format!("v{version}.sql"))).unwrap();
+            let tx = writer.unchecked_transaction().unwrap();
+            tx.execute_batch(&sql).unwrap();
+            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.commit().unwrap();
+        };
         observer.execute_batch("BEGIN").unwrap();
         observer
             .query_row("SELECT COUNT(*) FROM thread_runs", [], |row| {
@@ -569,14 +585,22 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
             .unwrap();
         let before = wal_bytes(&path);
         VM_STEPS.store(0, Ordering::Relaxed);
-        drop(Database::open_unchecked(&config(&path)).unwrap());
-        let frames = (wal_bytes(&path) - before) / (page_size(&observer) + PAGE_OVERHEAD);
+        // Keep the v81–84 budget independent of v85 and future migrations.
+        for version in 81..=84 {
+            apply(version);
+        }
+        let frame_size = page_size(&observer) + PAGE_OVERHEAD;
+        let at_v84 = wal_bytes(&path);
+        let frames = (at_v84 - before) / frame_size;
         let steps = VM_STEPS.load(Ordering::Relaxed);
+        apply(85);
+        let restart_frames = (wal_bytes(&path) - at_v84) / frame_size;
+        let restart_steps = VM_STEPS.load(Ordering::Relaxed) - steps;
         observer.execute_batch("COMMIT").unwrap();
-        (frames, steps)
+        [(frames, steps), (restart_frames, restart_steps)]
     }
-    let small = cost(10);
-    let large = cost(100_000);
+    let [small, v85_small] = cost(10);
+    let [large, v85_large] = cost(100_000);
     println!("v81 through v84: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
     // v84 replaces three history triggers and changes the control row, but
     // must still not scan any unrelated thread history (the step check below).
@@ -586,4 +610,9 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
         small.1, large.1,
         "unrelated thread history must not be scanned"
     );
+    println!("v85 only: 10 rows {v85_small:?}, 100,000 rows {v85_large:?} (frames, VM steps)");
+    assert!((1..=V85_FRAMES).contains(&v85_small.0));
+    assert!((1..=V85_FRAMES).contains(&v85_large.0));
+    assert!(v85_small.1 > 0);
+    assert_eq!(v85_small.1, v85_large.1);
 }

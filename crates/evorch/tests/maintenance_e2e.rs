@@ -293,10 +293,7 @@ fn convert_bodies_cli_leaves_a_converted_database_alone_and_refuses_a_non_empty_
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
     writer
-        .execute(
-            "INSERT INTO retention_identity(id, db_id) VALUES (1, 'x')",
-            [],
-        )
+        .execute_batch("CREATE TABLE wal_refusal_fixture(id INTEGER PRIMARY KEY)")
         .unwrap();
 
     // When/Then: both modes fail with the refusal and say that the database is unchanged.
