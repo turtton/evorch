@@ -68,10 +68,7 @@ impl LoopState {
                         } else {
                             RestartBlockerKind::UnfinishedToolBatch
                         };
-                        runtime
-                            .shared
-                            .quiesce
-                            .block(self.task.run_id, &incarnation, kind);
+                        self.record_restart_safety_blocker(&runtime, &incarnation, kind);
                         return true;
                     }
                     if let Err(error) = self.stage_restart_shell_results() {
@@ -81,16 +78,13 @@ impl LoopState {
                         // not a storage-health failure. Keep the identity and
                         // retry on a shell/coordinator change without re-inserting
                         // the body. Identical blockers do not notify/spin.
-                        runtime.shared.quiesce.block(
-                            self.task.run_id,
+                        self.record_restart_safety_blocker(
+                            &runtime,
                             &incarnation,
                             RestartBlockerKind::ShellResultUnobserved,
                         );
                     } else if let Some(kind) = self.restart_safety_blocker() {
-                        runtime
-                            .shared
-                            .quiesce
-                            .block(self.task.run_id, &incarnation, kind);
+                        self.record_restart_safety_blocker(&runtime, &incarnation, kind);
                     } else {
                         runtime
                             .shared
@@ -226,6 +220,39 @@ impl LoopState {
         // to save a context that disagrees with external-effect observation.
         jobs.iter()
             .any(|job| !job.teardown_confirmed || !job.observed)
+    }
+
+    fn record_restart_safety_blocker(
+        &self,
+        runtime: &crate::AgentRuntime,
+        incarnation: &str,
+        kind: RestartBlockerKind,
+    ) {
+        let coordinator = &runtime.shared.quiesce;
+        if matches!(
+            kind,
+            RestartBlockerKind::ShellRunning | RestartBlockerKind::ShellResultUnobserved
+        ) && let Some(job) = self
+            .shared
+            .executor
+            .shell_job_snapshots(&self.task.run_id.to_string())
+            .into_iter()
+            .find(|job| match kind {
+                RestartBlockerKind::ShellRunning => job.state == tools::ShellJobState::Running,
+                _ => !job.teardown_confirmed || !job.observed,
+            })
+        {
+            coordinator.block_uninterruptible(
+                self.task.run_id,
+                incarnation,
+                kind,
+                job.call_id.as_deref(),
+                "shell",
+                Some(job.identity.id()),
+            );
+        } else {
+            coordinator.block(self.task.run_id, incarnation, kind);
+        }
     }
 
     fn restart_safety_blocker(&self) -> Option<RestartBlockerKind> {

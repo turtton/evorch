@@ -24,7 +24,7 @@ pub async fn checked_target(dir: &Path) -> (Arc<CurrentElf>, CaptureCheckedTarge
         build_identity: core_instance::handoff::elf_identity(&elf).unwrap(),
         elf_path: elf,
         handoff_format: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-        snapshot_format: 1,
+        snapshot_format: crate::restart::SNAPSHOT_FORMAT_VERSION,
         schema: SchemaRange {
             minimum: 1,
             maximum: 1000,
@@ -55,7 +55,7 @@ pub async fn checked_target(dir: &Path) -> (Arc<CurrentElf>, CaptureCheckedTarge
         &current,
         TargetRequirements {
             handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-            snapshot: 1,
+            snapshot: crate::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: 62,
             protocol: 1,
             platform: &d.platform,

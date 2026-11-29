@@ -337,6 +337,14 @@ impl Tool for Shell {
     fn shell_job_snapshots(&self, run_id: &str) -> Vec<crate::ShellJobSnapshot> {
         self.jobs.snapshots(run_id)
     }
+    fn running_shell_poll_handle(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        let args = jobs::ControlArgs::deserialize(args).ok()?;
+        self.jobs.running_poll_handle(ctx, &args)
+    }
     fn subscribe_shell_job_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         Some(self.jobs.subscribe())
     }

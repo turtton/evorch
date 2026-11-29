@@ -340,7 +340,8 @@ impl RestartCoordinator {
         raw: impl FnOnce() -> T,
     ) -> Option<T> {
         let state = self.0.state.lock().unwrap();
-        if state.id != Some(id) || state.phase != RestartPhase::Finalizing {
+        if state.id != Some(id) || state.phase != RestartPhase::Finalizing || state.force.expired()
+        {
             return None;
         }
         let attempt = state.attempt.as_ref()?;

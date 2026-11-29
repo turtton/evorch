@@ -6,8 +6,11 @@ use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
 mod blockers;
-pub use blockers::{RestartBlocker, RestartBlockerKind};
+pub use blockers::{RestartBlocker, RestartBlockerKind, UninterruptibleTool};
 mod deferred;
+mod force;
+pub(crate) use force::ForceRequest;
+pub use force::LifecycleInterrupt;
 #[cfg(test)]
 mod fixture;
 mod host_restart;
@@ -67,6 +70,7 @@ struct Inner {
     requested: bool,
     planned: bool,
     shell_scope: Option<(u64, String, String)>,
+    force: Option<ForceRequest>,
     generation: u64,
     resumed_through: u64,
     cancellation_finished_through: u64,

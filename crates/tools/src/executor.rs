@@ -591,6 +591,15 @@ impl ToolExecutor {
             .get("shell")
             .map_or_else(Vec::new, |shell| shell.tool.shell_job_snapshots(run_id))
     }
+    /// Resolve a pending shell poll for diagnostics without consuming output or
+    /// granting job control.
+    pub fn running_shell_poll_handle(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        self.shell_tool().ok()?.running_shell_poll_handle(ctx, args)
+    }
     pub fn subscribe_shell_job_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.tools
             .get("shell")

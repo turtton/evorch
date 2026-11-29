@@ -127,7 +127,7 @@ impl RestartCoordinator {
     }
     fn capture_checkpoint(&self, id: RestartId) -> Result<(), RuntimeError> {
         let state = self.0.state.lock().unwrap();
-        if state.id != Some(id) || state.phase != RestartPhase::Capturing {
+        if state.id != Some(id) || state.phase != RestartPhase::Capturing || state.force.expired() {
             return Err(RuntimeError::RestartBusy);
         }
         Ok(())
@@ -142,6 +142,7 @@ impl RestartCoordinator {
         // ShuttingDown or authorize another stage after it.
         state.completed_stage = completed;
         if state.id != Some(id)
+            || state.force.expired()
             || !matches!(
                 state.phase,
                 RestartPhase::Capturing | RestartPhase::Finalizing
@@ -236,6 +237,13 @@ impl RestartCoordinator {
             .unwrap_or_else(|| "raw exec returned without replacement".into());
         {
             let mut state = self.0.state.lock().unwrap();
+            if state.force.expired() && state.phase != RestartPhase::ShuttingDown {
+                self.record_preparation_failure(
+                    &mut state,
+                    PreparationFailure::InterruptDeadline,
+                    None,
+                );
+            }
             if let Some(attempt) = &state.attempt {
                 let _ = self.0.runtime.fail_restart_attempt(attempt, &reason);
             }

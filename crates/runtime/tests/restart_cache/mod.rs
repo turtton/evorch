@@ -1,6 +1,8 @@
 //! Prepare/cancel is not a provider history replacement boundary.
 use super::*;
 mod delegation;
+#[cfg(target_os = "linux")]
+mod force;
 mod queued;
 #[cfg(unix)]
 mod shell;

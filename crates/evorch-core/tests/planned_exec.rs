@@ -301,14 +301,14 @@ fn m2_product_worker() {
         } else { product.clone() };
         let current = Arc::new(core_launcher::handoff::CurrentElf::record().unwrap());
         let checked = core_launcher::handoff::targets::RestartTarget::preflight(core_launcher::handoff::targets::TargetSelection { id: "target", configured_path: Some(&target_path), timeout: std::time::Duration::from_secs(300) }, &current,
-            core_launcher::handoff::targets::TargetRequirements { handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot: 1, storage_schema: schema, protocol: description.protocol, platform: &description.platform }, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap()
+            core_launcher::handoff::targets::TargetRequirements { handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_schema: schema, protocol: description.protocol, platform: &description.platform }, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap()
             .before_capture(&current, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap();
         let target = FinalizationTarget::new(current, checked).with_environment(FinalizationEnvironment::new(instance.clone(), signal_entry::mask().clone(), signals.clone(), driver.control_drain(), vec!["--config-dir".into(), config_dir.into_os_string()]));
         let metadata_mismatch = std::env::var("EVORCH_D3B_METADATA_MISMATCH").unwrap() == "1";
         let old_build = core_instance::handoff::running_elf_identity().unwrap();
         let successor_build = if metadata_mismatch { assert_ne!(old_build, build); old_build.clone() } else { build };
         let metadata = RestartMetadata { restart_id: "d3b".into(), capture_id: "d3b-capture".into(), config_identity: instance.identity.clone(), old_epoch: backend.hello().instance_epoch.0,
-            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(), old_build, successor_build, target_identity: "target".into(), handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot_version: 1, storage_version: schema,
+            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(), old_build, successor_build, target_identity: "target".into(), handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_version: schema,
             old_builtin_tool_names: host.runtime.restart_builtin_tool_names(), old_compiled_catalog_fingerprint: None, new_compiled_catalog_fingerprint: None, old_effective_tools_fingerprint: None, new_effective_tools_fingerprint: None };
         let tx = host.composition.storage_writer.mutate_restart("d3b".into(), None, RestartMutation::Create(Box::new(metadata))).unwrap();
         println!("D3B-BEFORE {}", serde_json::json!({"pid":std::process::id(), "runs":runs.iter().map(ToString::to_string).collect::<Vec<_>>()})); std::io::stdout().flush().unwrap();

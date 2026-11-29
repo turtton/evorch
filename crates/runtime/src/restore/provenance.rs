@@ -9,6 +9,7 @@ use storage::thread_index::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConversationProvenance {
     status: ProvenanceStatus,
+    pub(crate) lifecycle_receipts: Vec<super::lifecycle::LifecycleReceipt>,
     messages: Vec<MessageProvenance>,
 }
 
@@ -19,11 +20,20 @@ impl Default for ConversationProvenance {
                 evidence: ProvenanceEvidence::CompletePositionMap,
             },
             messages: Vec::new(),
+            lifecycle_receipts: Vec::new(),
         }
     }
 }
 
 impl ConversationProvenance {
+    pub(super) fn with_lifecycle_receipts(
+        mut self,
+        receipts: Vec<super::lifecycle::LifecycleReceipt>,
+    ) -> Self {
+        self.lifecycle_receipts = receipts;
+        self
+    }
+
     pub(crate) fn unknown() -> Self {
         Self::unknown_reason(ProvenanceUnknownReason::LegacyUnproven)
     }
@@ -32,6 +42,7 @@ impl ConversationProvenance {
         Self {
             status: ProvenanceStatus::Unknown { reason },
             messages: Vec::new(),
+            lifecycle_receipts: Vec::new(),
         }
     }
 
@@ -53,6 +64,7 @@ impl ConversationProvenance {
         Self {
             status: sidecar.status.clone(),
             messages: sidecar.map.messages.clone(),
+            lifecycle_receipts: Vec::new(),
         }
     }
 

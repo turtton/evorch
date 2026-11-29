@@ -6,7 +6,7 @@ use std::sync::Arc;
 /// Process-local authority. Dropping a waiter or this token is not cancellation.
 #[derive(Clone)]
 pub struct RestartAttempt {
-    owner: Arc<dispatch::DispatchTails>,
+    pub(super) owner: Arc<dispatch::DispatchTails>,
     generation: u64,
 }
 

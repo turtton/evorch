@@ -177,6 +177,15 @@ pub trait Tool: Send + Sync + std::any::Any {
     fn shell_job_snapshots(&self, _run_id: &str) -> Vec<crate::ShellJobSnapshot> {
         Vec::new()
     }
+    /// The user-facing handle of the running job targeted by this poll, after
+    /// the same run/thread ownership check as shell control. Diagnostic only.
+    fn running_shell_poll_handle(
+        &self,
+        _ctx: &ToolExecutionContext,
+        _args: &serde_json::Value,
+    ) -> Option<String> {
+        None
+    }
     fn subscribe_shell_job_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         None
     }

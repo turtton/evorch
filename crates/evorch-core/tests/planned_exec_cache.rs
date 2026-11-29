@@ -22,6 +22,16 @@ async fn raw_exec_different_build_changed_catalog_has_one_tools_only_boundary() 
 async fn raw_exec_changed_builtin_catalog_preserves_disconnected_mcp_prefix() {
     planned_exec_cache::check(true, true).await;
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_exec_after_natural_shell_safe_point_resumes_the_same_child_and_parent_wait() {
+    planned_exec_cache::natural_graph::check().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_exec_after_forced_non_dispatch_preserves_results_and_cache() {
+    planned_exec_cache::natural_graph::check_skipped().await;
+}
+
 #[test]
 #[ignore = "private predecessor process; entry constructor masks signals before libtest"]
 fn cache_predecessor() {

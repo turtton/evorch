@@ -20,10 +20,66 @@ pub struct RestartBlocker {
     pub incarnation: String,
     pub generation: u64,
     pub kind: RestartBlockerKind,
+    pub uninterruptible_tool: Option<UninterruptibleTool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninterruptibleTool {
+    pub call_id: String,
+    pub job_id: Option<Box<str>>,
+    pub tool_name: String,
+}
+
+impl UninterruptibleTool {
+    fn new(id: Option<&str>, name: &str, job_id: Option<&str>) -> Self {
+        fn bounded(text: &str) -> String {
+            text.chars().filter(|c| !c.is_control()).take(96).collect()
+        }
+        Self {
+            call_id: bounded(id.or(job_id).unwrap_or_default()),
+            job_id: job_id.map(|id| bounded(id).into_boxed_str()),
+            tool_name: bounded(name),
+        }
+    }
+
+    pub fn reason(&self) -> &'static str {
+        if self.tool_name == "shell" {
+            "not eligible for forced interruption: teardown of all shell descendants cannot be confirmed"
+        } else {
+            "not eligible for forced interruption: teardown cannot be confirmed"
+        }
+    }
 }
 
 impl Coordinator {
     pub(crate) fn block(&self, run: RunId, incarnation: &str, kind: RestartBlockerKind) {
+        self.block_with(run, incarnation, kind, None);
+    }
+
+    pub(crate) fn block_uninterruptible(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        kind: RestartBlockerKind,
+        id: Option<&str>,
+        name: &str,
+        job_id: Option<&str>,
+    ) {
+        self.block_with(
+            run,
+            incarnation,
+            kind,
+            Some(UninterruptibleTool::new(id, name, job_id)),
+        );
+    }
+
+    fn block_with(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        kind: RestartBlockerKind,
+        uninterruptible_tool: Option<UninterruptibleTool>,
+    ) {
         let mut inner = self.lock();
         if !inner.requested
             || !inner
@@ -38,6 +94,7 @@ impl Coordinator {
             incarnation: incarnation.into(),
             generation: inner.generation,
             kind,
+            uninterruptible_tool,
         };
         if inner.blockers.get(&run) == Some(&blocker) {
             return;
@@ -92,7 +149,7 @@ impl crate::AgentRuntime {
         if !inner.requested {
             return Vec::new();
         }
-        inner
+        let mut blockers: Vec<_> = inner
             .intents
             .values()
             .filter_map(|intent| {
@@ -127,6 +184,7 @@ impl crate::AgentRuntime {
                         run,
                         incarnation: intent.incarnation.clone(),
                         generation: inner.generation,
+                        uninterruptible_tool: None,
                         kind: if intent.wait == ResumeWait::Admission {
                             RestartBlockerKind::InFlightAdmission
                         } else {
@@ -143,7 +201,26 @@ impl crate::AgentRuntime {
                 incarnation: incarnation.clone(),
                 generation: inner.generation,
                 kind: RestartBlockerKind::AcceptedResumePending,
+                uninterruptible_tool: None,
             }))
-            .collect()
+            .collect();
+        drop(inner);
+        // A job can outlive the tool request that returned its handle while
+        // the run is in a provider stream. Observe it before the next safe
+        // point, without ACKing a result or binding it to interrupt authority.
+        for blocker in &mut blockers {
+            if blocker.kind != RestartBlockerKind::AwaitingSafePoint {
+                continue;
+            }
+            if let Some(job) = self.running_restart_shell_job(blocker.run) {
+                blocker.kind = RestartBlockerKind::ShellRunning;
+                blocker.uninterruptible_tool = Some(UninterruptibleTool::new(
+                    job.call_id.as_deref(),
+                    "shell",
+                    Some(job.identity.id()),
+                ));
+            }
+        }
+        blockers
     }
 }

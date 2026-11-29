@@ -45,7 +45,7 @@ async fn wait(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
 }
 pub(crate) fn run() {
     let root = PathBuf::from(std::env::var_os("EVORCH_EXEC_CACHE_ROOT").unwrap());
-    tokio::runtime::Builder::new_multi_thread()
+    super::natural_graph::predecessor_runtime()
         .enable_all()
         .build()
         .unwrap()
@@ -94,7 +94,7 @@ async fn run_async(root: PathBuf) {
         sandbox: Arc::new(Direct),
     };
     let disconnected_mcp = std::env::var("EVORCH_EXEC_CACHE_MCP").unwrap() == "1";
-    let (mut host, mcp_prepared) = if disconnected_mcp {
+    let (host, mcp_prepared) = if disconnected_mcp {
         let (mcp, prepared) = super::mcp::services(&config_dir);
         // Only this cold, empty predecessor uses embedded bootstrap to inject
         // MCP. It has no graph to recover, so omitting its Core startup scan
@@ -132,7 +132,7 @@ async fn run_async(root: PathBuf) {
     let launch = LaunchGuard::acquire(&identity).unwrap();
     let instance = Arc::new(Instance::acquire_default(&launch).unwrap());
     drop(launch);
-    let mut driver = LifecycleDriver::new(&host);
+    let driver = LifecycleDriver::new(&host);
     let core = driver.restart.clone();
     let backend = Arc::new(HostBackend::new(
         host.host.clone(),
@@ -142,6 +142,44 @@ async fn run_async(root: PathBuf) {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
+    let frozen_clock = super::skipped_handoff::selected().then(super::force::pause_for_predecessor);
+    let (run, usage, id) = if frozen_clock.is_some() {
+        super::skipped_handoff::prepare(&root, &host, &core, provider_events).await
+    } else if super::natural_graph::selected() {
+        super::natural_graph::prepare(&root, &host, &core, provider_events).await
+    } else {
+        prepare_standard(&root, &host, &core, &mut provider_events).await
+    };
+    exec(
+        ExecSetup {
+            host,
+            driver,
+            core,
+            backend,
+            listener,
+            signals,
+            instance,
+            config_dir,
+            mcp_prepared,
+        },
+        run,
+        usage,
+        id,
+    )
+    .await;
+    drop(frozen_clock);
+}
+
+async fn prepare_standard(
+    root: &Path,
+    host: &workbench_host::bootstrap::BootstrappedHost,
+    core: &evorch_core::restart::RestartCoordinator,
+    provider_events: &mut event_bus::EventReceiver,
+) -> (
+    runtime::RunId,
+    Vec<(u64, u64)>,
+    evorch_core::restart::RestartId,
+) {
     let mut events = host.runtime.event_bus().subscribe();
     let run = host
         .runtime
@@ -150,11 +188,11 @@ async fn run_async(root: PathBuf) {
             runtime::Role::Orchestrator,
             "Preserve this exact prefix and the tool result".into(),
             runtime::RunConfig {
-                project_root: Some(root.clone()),
+                project_root: Some(root.to_path_buf()),
                 memory: workbench_host::lane::memory_boundary(
                     &host.runtime,
                     Some(&host.composition.storage),
-                    Some(&root),
+                    Some(root),
                 ),
                 interactive: true,
                 conversation: true,
@@ -199,6 +237,38 @@ async fn run_async(root: PathBuf) {
         )]))
         .unwrap();
     core.wait_sealed(id).await.unwrap();
+    (run, usage, id)
+}
+
+struct ExecSetup {
+    host: BootstrappedHost,
+    driver: LifecycleDriver,
+    core: evorch_core::restart::RestartCoordinator,
+    backend: Arc<HostBackend>,
+    listener: tokio::net::UnixListener,
+    signals: OperatorSignals,
+    instance: Arc<Instance>,
+    config_dir: PathBuf,
+    mcp_prepared: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+async fn exec(
+    setup: ExecSetup,
+    run: runtime::RunId,
+    usage: Vec<(u64, u64)>,
+    id: evorch_core::restart::RestartId,
+) {
+    let ExecSetup {
+        mut host,
+        mut driver,
+        core,
+        backend,
+        listener,
+        signals,
+        instance,
+        config_dir,
+        mcp_prepared,
+    } = setup;
     let old_input = host
         .runtime
         .resume_intents()
@@ -235,7 +305,7 @@ async fn run_async(root: PathBuf) {
         &current,
         core_launcher::handoff::targets::TargetRequirements {
             handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-            snapshot: 1,
+            snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: storage_version,
             protocol: workbench_protocol::ProtocolVersion::CURRENT.0,
             platform: &platform,
@@ -273,7 +343,7 @@ async fn run_async(root: PathBuf) {
         successor_build: core_instance::handoff::elf_identity(&product).unwrap(),
         target_identity: "cache-target".into(),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
-        snapshot_version: 1,
+        snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version,
         old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
         old_compiled_catalog_fingerprint: None,

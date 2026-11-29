@@ -175,6 +175,12 @@ impl ValidatedToolCall {
 }
 
 impl PreparedToolCall {
+    /// The schema-validated arguments with aliases and optional nulls already
+    /// normalized by this call's executor.
+    pub fn normalized_args(&self) -> &serde_json::Value {
+        &self.0.args
+    }
+
     /// Bind a run-local search capability without replacing registered tool policy,
     /// schema, origin, events, or output limiting.
     #[must_use]
