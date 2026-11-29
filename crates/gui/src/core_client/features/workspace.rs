@@ -251,12 +251,12 @@ pub struct WorkspaceFeature {
     refetch_details: BTreeSet<String>,
     /// Threads the core answered NotFound for since its last change. They are not asked
     /// for again until the core reports a change or the snapshot is replaced, so they cannot
-    /// keep the detail queries at their cap every pass and hold back the threads after them.
+    /// keep the detail queries at their cap every pass.
     absent_details: BTreeSet<String>,
-    /// Threads that were NotFound before the last change. They may exist now, so they are
-    /// asked for again, but only after every other thread: a run of changes must not let
-    /// them take the slots back from the threads not read yet.
-    recheck_details: BTreeSet<String>,
+    /// The thread the sidebar last asked a detail for. Each pass goes on from the one after
+    /// it, wrapping round, and a change does not reset it: whatever needs a detail, unread,
+    /// out of date or NotFound before, takes its turn in the same round.
+    detail_cursor: Option<String>,
     refetch_access: BTreeSet<String>,
     /// What the lanes feature can offer in a lane thread's menu; `None` while it cannot.
     lane_menu: Option<super::lanes::LaneMenu>,
@@ -416,10 +416,6 @@ impl WorkspaceFeature {
     /// the core reports, never with one guessed here.
     pub fn ask(&mut self, thread: &str, intent: Intent) {
         self.notice = None;
-        if self.absent_details.contains(thread) && !self.current_detail(thread) {
-            self.notice = Some(rejection_text(&WorkspaceRejection::NotFound));
-            return;
-        }
         self.intents.insert(thread.to_owned(), intent);
         if self.current_detail(thread) {
             self.send_intent(thread);
@@ -511,8 +507,9 @@ impl WorkspaceFeature {
         }
     }
 
-    /// Asks for the details of `thread` while fewer than `cap` detail queries wait.
-    fn ask_detail(&mut self, thread: &str, cap: usize) {
+    /// Asks for the details of `thread` while fewer than `cap` detail queries wait, and
+    /// says whether it asked.
+    fn ask_detail(&mut self, thread: &str, cap: usize) -> bool {
         let waiting = self
             .inflight
             .values()
@@ -527,10 +524,10 @@ impl WorkspaceFeature {
             || self.absent_details.contains(thread)
             || self.current_detail(thread)
         {
-            return;
+            return false;
         }
         let Ok(id) = ThreadId::new(thread) else {
-            return;
+            return false;
         };
         let tag = self.tag(Inflight::Detail(thread.to_owned()));
         self.outbox.push(Outgoing::Query(
@@ -539,6 +536,7 @@ impl WorkspaceFeature {
                 workbench_protocol::commands::ThreadTarget { thread: id },
             )),
         ));
+        true
     }
 
     fn send_intent(&mut self, thread: &str) {
@@ -695,17 +693,10 @@ impl WorkspaceFeature {
                 .remove(&tag)
                 .is_some_and(|generation| generation != self.detail_generation)
         {
-            if let Inflight::Detail(thread) = &what {
-                if matches!(&reply, FeatureReply::Query(Err(e))
-                    if e.code == Some(workbench_protocol::errors::ErrorCode::NotFound))
-                {
-                    // Not read for the current change, but not asked before the threads
-                    // that are not read yet either.
-                    self.recheck_details.insert(thread.clone());
-                }
-                if self.intents.contains_key(thread) || self.refetch_details.contains(thread) {
-                    self.want_detail(thread);
-                }
+            if let Inflight::Detail(thread) = &what
+                && (self.intents.contains_key(thread) || self.refetch_details.contains(thread))
+            {
+                self.want_detail(thread);
             }
             return;
         }
@@ -856,7 +847,6 @@ impl WorkspaceFeature {
                     return;
                 }
                 self.refetch_details.remove(&thread);
-                self.recheck_details.remove(&thread);
                 self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
                     self.send_intent(&thread);
@@ -891,7 +881,6 @@ impl WorkspaceFeature {
         if let Inflight::Detail(thread) = what
             && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
         {
-            self.recheck_details.remove(thread);
             self.absent_details.insert(thread.clone());
         }
         if matches!(what, Inflight::Families) {
@@ -969,7 +958,6 @@ impl Feature for WorkspaceFeature {
         self.model = SidebarModel::default();
         self.detail_generation += 1;
         self.absent_details.clear();
-        self.recheck_details.clear();
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
         self.forget_skills();
@@ -996,7 +984,7 @@ impl Feature for WorkspaceFeature {
             UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
         ) {
             self.detail_generation += 1;
-            self.recheck_details.append(&mut self.absent_details);
+            self.absent_details.clear();
             self.refetch_details
                 .extend(self.model.details.keys().cloned());
             self.stale = true;
@@ -1033,14 +1021,15 @@ impl Feature for WorkspaceFeature {
     fn render_selector(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) -> bool {
         self.refresh_if_stale();
         self.want_selection(ctx.selection(), ctx.cache());
-        let (rechecks, threads): (Vec<String>, Vec<String>) = ctx
-            .cache()
-            .threads
-            .keys()
-            .cloned()
-            .partition(|thread| self.recheck_details.contains(thread));
-        for thread in threads.iter().chain(&rechecks) {
-            self.want_detail(thread);
+        let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
+        let start = self
+            .detail_cursor
+            .as_ref()
+            .map_or(0, |last| threads.partition_point(|thread| thread <= last));
+        for thread in threads[start..].iter().chain(&threads[..start]) {
+            if self.ask_detail(thread, DETAILS_IN_FLIGHT) {
+                self.detail_cursor = Some(thread.clone());
+            }
         }
         let projects: Vec<String> = self
             .model
@@ -2062,26 +2051,41 @@ mod tests {
         );
     }
 
-    // Given: twenty threads the core does not know, sorting before one it knows, and the
-    //        core reporting a change between every answer and the next pass
+    // Given: unknown threads sorting first, sixteen threads whose details a change always
+    //        makes out of date, one thread the core registers only after a few passes, and
+    //        one it knows, with the core reporting a change after every pass
     // When: the sidebar is drawn, each pass answering what it asked
-    // Then: the known thread's detail is still read, as the threads that were NotFound are
-    //       asked for again only after the ones not read yet
+    // Then: the details of the later-registered thread and of the known one are both read,
+    //       as every thread that needs a detail takes its turn in the same round
     #[test]
-    fn a_run_of_changes_does_not_let_unknown_threads_take_the_slots_back() {
+    fn a_run_of_changes_does_not_keep_any_thread_from_its_turn() {
         let mut harness = screen(true);
-        for id in (0..20).map(|n| format!("a{n:02}")).chain(["z".into()]) {
+        let ids: Vec<String> = (0..20)
+            .map(|n| format!("a{n:02}"))
+            .chain((0..16).map(|n| format!("k{n:02}")))
+            .chain(["m".into(), "z".into()])
+            .collect();
+        for id in &ids {
             harness
                 .state_mut()
                 .cache
                 .threads
-                .insert(id.clone(), summary(&id, ThreadState::Idle));
+                .insert(id.clone(), summary(id, ThreadState::Idle));
+            if id.starts_with('k') {
+                harness
+                    .state_mut()
+                    .feature
+                    .model
+                    .details
+                    .insert(id.clone(), detail(id, 1, id));
+            }
         }
-        for revision in 2..8 {
+        for pass in 2..30 {
             harness.run();
             for (tag, id) in detail_asks(harness.state_mut()) {
-                let reply = if id == "z" {
-                    detail_reply(detail("z", 1, "z"))
+                let registered = id.starts_with('k') || id == "z" || (id == "m" && pass > 4);
+                let reply = if registered {
+                    detail_reply(detail(&id, 1, &id))
                 } else {
                     not_found()
                 };
@@ -2089,30 +2093,12 @@ mod tests {
             }
             harness.state_mut().feature.event(&UiEvent::Workspace(
                 WorkspaceEvent::WorkspaceChanged {
-                    revision: Revision(revision),
+                    revision: Revision(pass),
                 },
             ));
         }
-        assert!(harness.state().feature.model().details.contains_key("z"));
-    }
-
-    // Given: a thread the core answered NotFound for
-    // When: the user renames it
-    // Then: the notice says it no longer exists, and nothing is queued
-    #[test]
-    fn asking_for_a_thread_the_core_does_not_know_says_so() {
-        let mut feature = WorkspaceFeature::default();
-        feature.want_detail("gone");
-        let outbox = feature.take_outbox();
-        let [Outgoing::Query(tag, _)] = outbox.as_slice() else {
-            panic!("{outbox:?}")
-        };
-        feature.reply(*tag, not_found());
-
-        feature.ask("gone", Intent::Rename("new".into()));
-
-        assert_eq!(feature.notice(), Some("no longer exists"));
-        assert!(feature.take_outbox().is_empty());
+        let details = &harness.state().feature.model().details;
+        assert!(details.contains_key("m") && details.contains_key("z"));
     }
 
     /// Lists the families once and answers with `items`, leaving the project listing
