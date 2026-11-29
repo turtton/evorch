@@ -46,6 +46,13 @@ impl LanePolicy {
     }
 }
 
+/// An explicit, still-current lane close as projected from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCloseArchive {
+    pub close_id: String,
+    pub at_ns: i64,
+}
+
 /// What the sidebar keeps of a lane's ledger record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneLink {
@@ -62,6 +69,8 @@ pub struct LaneLink {
     /// period began, or None while managed. Never infer it from pin/archive edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_since_management_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_archive: Option<LaneCloseArchive>,
 }
 
 impl LaneLink {

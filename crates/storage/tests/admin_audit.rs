@@ -737,6 +737,7 @@ fn opening_a_v69_database_adds_the_audit_tables_without_touching_other_data() {
     fixture.storage.close();
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../undo/undo_v85.sql"),
         include_str!("../undo/undo_v84.sql"),
         include_str!("../undo/undo_v83.sql"),
         include_str!("../undo/undo_v82.sql"),

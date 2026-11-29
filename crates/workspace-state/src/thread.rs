@@ -132,6 +132,9 @@ pub struct ThreadRecord {
     /// Read from an older file only, for its conversion into family states.
     #[serde(default, skip_serializing)]
     pub archive_revision: u64,
+    /// Independent revision floor once a close has affected this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_archive: Option<crate::family::EffectiveArchive>,
     /// Read from an older file only, for its conversion into family states.
     #[serde(default, skip_serializing)]
     pub pin_revision: u64,
@@ -221,6 +224,7 @@ impl ThreadRecord {
             archived: false,
             archived_at: None,
             archive_revision: 0,
+            effective_archive: None,
             pin_revision: 0,
             created_at: unix_seconds(at),
             updated_at: 0,

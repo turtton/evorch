@@ -265,6 +265,107 @@ fn a_retry_returns_the_standing_close_and_never_reopens_a_cleared_one() {
 }
 
 #[test]
+fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_mirror() {
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    let writer = f.h();
+    let db = f.db();
+    let pending = || db.pending_close_projection_after(None).unwrap();
+    let reason = || db.close_projection("lane-1").unwrap().unwrap();
+    let snapshot = || {
+        writer
+            .sidebar_projection_snapshot(vec!["thread-1".into()])
+            .unwrap()
+    };
+    assert_eq!(pending(), None);
+    let first = writer.close_lane(close_now(&f)).unwrap();
+    assert_eq!(reason().archive_at_ns, Some(first.at_ns));
+    assert_eq!(pending().as_deref(), Some("lane-1"));
+    let original = snapshot().fence;
+    writer
+        .project_sidebar_threads(vec![], original.clone(), true)
+        .unwrap();
+    assert_eq!(pending().as_deref(), Some("lane-1"));
+
+    writer
+        .append_lane_report("lane-1", 1, report(LaneStatus::Working), 4)
+        .unwrap();
+    assert_eq!(reason().archive_at_ns, None);
+    writer
+        .append_lane_report("lane-1", 1, second_ready(), 5)
+        .unwrap();
+    let second = writer.close_lane(close_now(&f)).unwrap();
+    assert_ne!(first.close_id, second.close_id);
+    assert!(
+        writer
+            .project_sidebar_close(vec![], original, "lane-1".into())
+            .is_err()
+    );
+    assert_eq!(pending().as_deref(), Some("lane-1"));
+    writer
+        .project_sidebar_close(
+            vec![storage::threads::ThreadUpsert {
+                thread_id: "thread-1".into(),
+                archived: Some(true),
+                archive_revision: 1,
+                ..Default::default()
+            }],
+            snapshot().fence,
+            "lane-1".into(),
+        )
+        .unwrap();
+    assert_eq!(pending(), None);
+    let mut retry = close_now(&f);
+    retry.at_ns += 1;
+    assert_eq!(
+        writer.close_lane(retry).unwrap().outcome,
+        LaneCloseOutcome::AlreadyClosed
+    );
+    assert_eq!(reason().archive_at_ns, Some(second.at_ns));
+    assert_eq!(pending(), None);
+    revise_brief(&f, 7);
+    assert_eq!(reason().archive_at_ns, None);
+    assert_eq!(pending().as_deref(), Some("lane-1"));
+    assert_eq!(closed_notices(&f), 2);
+}
+
+#[test]
+fn opening_a_v84_close_never_turns_it_into_an_archive_even_on_retry() {
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    let request = close_now(&f);
+    let first = f.h().close_lane(request.clone()).unwrap();
+    let Fixture {
+        _dir,
+        config,
+        storage,
+    } = f;
+    storage.close();
+    {
+        let conn = Connection::open(&config.db_path).unwrap();
+        conn.execute_batch(include_str!("../../undo/undo_v85.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 84).unwrap();
+    }
+    let storage = Storage::open(config.clone()).unwrap();
+    let f = Fixture {
+        _dir,
+        config,
+        storage,
+    };
+    let observed = f.db().close_projection("lane-1").unwrap().unwrap();
+    assert_eq!(observed.current_close_id, Some(first.close_id.clone()));
+    assert_eq!(observed.archive_at_ns, None);
+    let replay = f.h().close_lane(request).unwrap();
+    assert_eq!(replay.close_id, first.close_id);
+    assert_eq!(replay.outcome, LaneCloseOutcome::AlreadyClosed);
+    assert_eq!(f.db().pending_close_projection_after(None).unwrap(), None);
+    assert_eq!(closed_notices(&f), 1);
+}
+
+#[test]
 fn stale_management_and_request_revisions_are_rejected() {
     let f = Fixture::new();
     started(&f);

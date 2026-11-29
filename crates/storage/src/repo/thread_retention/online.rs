@@ -263,7 +263,7 @@ fn check(
     let mut meter = Meter::new(conn, budget);
     let pending_projection: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM lanes INDEXED BY lane_management_projection_pending WHERE management_revision>1 AND management_projection_revision<management_revision)", [], |r| r.get(0))?;
-    if pending_projection {
+    if pending_projection || super::candidates::close_projection_pending(conn, &actual.threads)? {
         return held("MembershipProjectionPending");
     }
     for id in &actual.threads {

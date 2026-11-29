@@ -545,7 +545,69 @@ impl Drop for RunScratch {
         }
     }
 }
+/// An idle observation for an attachment bucket. Runs on any scratch key may
+/// mount ancestor attachments, so keys other than the target also matter.
+pub struct CloseAttachmentUsage {
+    scratch: Arc<ThreadScratch>,
+    epochs: HashMap<ScratchKey, u64>,
+}
+
+impl CloseAttachmentUsage {
+    /// The caller holds the thread attachment lock and has since checked the
+    /// close reason. This is the same gate used by run and shell registration.
+    pub fn remove(self, thread: &str) -> io::Result<bool> {
+        let state = self.scratch.lock();
+        if state.usage.len() != self.epochs.len()
+            || state.usage.iter().any(|(key, usage)| {
+                !usage.users.is_empty() || self.epochs.get(key) != Some(&usage.epoch)
+            })
+        {
+            return Ok(false);
+        }
+        self.scratch.attachments.remove_thread(thread)?;
+        Ok(true)
+    }
+}
+
 impl AgentRuntime {
+    /// Called before checking a saved close under the attachment lock. No
+    /// filesystem or DB wait is moved under the usage gate.
+    pub fn observe_close_attachment_usage(&self) -> io::Result<Option<CloseAttachmentUsage>> {
+        let Some(context) = self.shared.disposal_context.get() else {
+            return Ok(None);
+        };
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(None);
+        };
+        if !context.validate(&store.db_path)? {
+            return Ok(None);
+        }
+        let Some(scratch) = self
+            .shared
+            .thread_scratch
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+        else {
+            return Ok(None);
+        };
+        let state = scratch.lock();
+        if state
+            .usage
+            .values()
+            .any(|usage| usage.epoch == u64::MAX || !usage.users.is_empty())
+        {
+            return Ok(None);
+        }
+        let epochs = state
+            .usage
+            .iter()
+            .map(|(key, value)| (key.clone(), value.epoch))
+            .collect();
+        drop(state);
+        Ok(Some(CloseAttachmentUsage { scratch, epochs }))
+    }
+
     /// Resolve keys before taking registration/index locks: scratch_key reads
     /// goals and runs. The hook itself must never perform those lookups.
     pub(crate) fn scratch_publication_keys(

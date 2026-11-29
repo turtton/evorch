@@ -474,15 +474,50 @@ async fn adopted_explicit_choice_is_accepted_by_host_recipe_source_and_restored(
 
 async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     let mut f = Fixture::new().await;
-    let lead = f.chat().await;
+    let lead = if is_lane {
+        f.registered_chat().await
+    } else {
+        f.chat().await
+    };
     let (root, thread) = if is_lane {
         let lane = f.lane(lead, event_bus::LanePolicy::Attached).await;
+        let writer = f.boot.storage_writer();
+        let context = writer.lane_close_context(lane.lane_id.clone()).unwrap();
+        let closed = f
+            .boot
+            .host
+            .lock()
+            .unwrap()
+            .close_lane_human(
+                runtime::lane_close::HumanLaneCloseRequest {
+                    lane_id: lane.lane_id.clone(),
+                    ready_seq: None,
+                    discard: true,
+                    expected_management_revision: context.management_revision,
+                    expected_request_revision: context.request_revision,
+                    note: "end the management episode".into(),
+                    surface: "cli".into(),
+                    client_id: None,
+                },
+                &Provenance::human(Surface::Cli, ClientId::new("human").unwrap()),
+            )
+            .unwrap();
+        f.boot.enable_retention_producers_for_test().unwrap();
+        let report = f.boot.tick_retention_for_test(closed.at_ns).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        let db = storage::Database::open(f.boot.storage_config()).unwrap();
+        assert!(db.thread(&lane.thread_id).unwrap().unwrap().archived);
         // The lane is an independent root, not a descendant of its lead.
         f.boot
             .runtime
             .stop(lead, runtime::StopScope::Subtree)
             .unwrap();
         f.boot.runtime.wait(lead).await.unwrap();
+        let waiting = f.source.collect().await.unwrap();
+        assert_eq!(
+            waiting.recipes[&lane.root_run_id].policy,
+            ResumePolicy::CoreOwned
+        );
         (lane.root_run_id, lane.thread_id)
     } else {
         (lead, "plain".into())
@@ -653,8 +688,12 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         &workbench_protocol::ids::ProjectId::new("recipe-project").unwrap(),
         f._dir.path().canonicalize().unwrap(),
     );
-    let bindings =
-        workbench_host::bootstrap::recovery::bindings::load(&recovery_config, &projects).unwrap();
+    let bindings = workbench_host::bootstrap::recovery::bindings::load_with_sidebar(
+        &recovery_config,
+        &projects,
+        Some(&f._dir.path().join("sidebar.json")),
+    )
+    .unwrap();
     let authority = workbench_host::bootstrap::recovery::authority::CurrentAuthorityProvider {
         runtime: &restarted,
         bindings: &bindings,
@@ -753,6 +792,47 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             .block_parent
             .store(false, std::sync::atomic::Ordering::SeqCst);
         f.model.parent_release.add_permits(1);
+        while !matches!(
+            activation_events.recv().await.unwrap().kind,
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id, to: AgentRunPhase::Waiting, ..
+            }) if run_id == root.to_string()
+        ) {}
+        let recovered = storage::Database::open(&recovery_config).unwrap();
+        assert!(
+            recovered
+                .close_projection(&recovered.lane_by_thread(&thread).unwrap().unwrap().lane_id)
+                .unwrap()
+                .unwrap()
+                .archive_at_ns
+                .is_some()
+        );
+        let prompt = "new user input after recovery of a closed lane";
+        assert_eq!(
+            restarted
+                .continue_goal(root, prompt.into(), RunConfig::default())
+                .unwrap(),
+            root
+        );
+        while !matches!(
+            activation_events.recv().await.unwrap().kind,
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id, to: AgentRunPhase::Waiting, ..
+            }) if run_id == root.to_string()
+        ) {}
+        let lane = recovered.lane_by_thread(&thread).unwrap().unwrap();
+        assert!(
+            recovered
+                .close_projection(&lane.lane_id)
+                .unwrap()
+                .unwrap()
+                .archive_at_ns
+                .is_none()
+        );
+        assert!(
+            recovered.thread(&thread).unwrap().unwrap().archived,
+            "provider activation must not wait for the mirror"
+        );
     }
     restarted.stop(root, runtime::StopScope::Subtree).unwrap();
     restarted.wait(root).await.unwrap();

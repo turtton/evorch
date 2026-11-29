@@ -50,7 +50,7 @@ pub struct AttachmentAuthorizer {
     pub(crate) sidebar: Option<PathBuf>,
 }
 impl AttachmentAuthorizer {
-    pub fn check(&self, thread: &str) -> Result<(), WorkbenchError> {
+    pub(crate) fn check_not_deleted(&self, thread: &str) -> Result<(), WorkbenchError> {
         let deleted = self
             .runtime
             .with_storage_reader(|db| Ok(db.tombstones()?.contains_thread(thread)))
@@ -64,6 +64,13 @@ impl AttachmentAuthorizer {
         if deleted {
             return Err(error(ErrorCode::Conflict, "attachment thread was deleted"));
         }
+        Ok(())
+    }
+
+    fn manual_archive_check(&self, thread: &str) -> Result<Vec<String>, WorkbenchError> {
+        self.check_not_deleted(thread)?;
+        let id = workspace_state::ThreadId::new(thread);
+        let mut ancestor_lanes = Vec::new();
         if let Some(path) = &self.sidebar {
             let store = workspace_state::SidebarStore::new(path.clone());
             let lock = store
@@ -78,7 +85,7 @@ impl AttachmentAuthorizer {
             if document
                 .sidebar
                 .resolve_states()
-                .get(&workspace_state::ThreadId::new(thread))
+                .get(&id)
                 .is_some_and(|state| state.archived)
             {
                 return Err(error(
@@ -86,6 +93,47 @@ impl AttachmentAuthorizer {
                     "thread is archived; restore it before attaching files",
                 ));
             }
+            if let Some(lanes) = document.sidebar.resolved_lane_path(&id) {
+                ancestor_lanes.extend(lanes.into_iter().map(|(_, lane)| lane.lane_id.clone()));
+            }
+        }
+        Ok(ancestor_lanes)
+    }
+
+    pub(crate) fn check_uploaded_send(&self, thread: &str) -> Result<(), WorkbenchError> {
+        self.manual_archive_check(thread).map(|_| ())
+    }
+
+    pub fn check(&self, thread: &str) -> Result<(), WorkbenchError> {
+        let mut ancestor_lanes = self.manual_archive_check(thread)?;
+        let closed = self
+            .runtime
+            .with_storage_reader(|db| {
+                if let Some(lane) = db.lane_by_thread(thread)? {
+                    ancestor_lanes.push(lane.lane_id);
+                }
+                for lane in ancestor_lanes {
+                    if db
+                        .close_projection(&lane)?
+                        .is_some_and(|close| close.archive_at_ns.is_some())
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .map_err(|_| {
+                error(
+                    ErrorCode::StorageUnavailable,
+                    "cannot check attachment lane",
+                )
+            })?
+            .unwrap_or(false);
+        if closed {
+            return Err(error(
+                ErrorCode::Conflict,
+                "thread is archived; restore it before attaching files",
+            ));
         }
         Ok(())
     }

@@ -108,6 +108,21 @@ fn count(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
+pub(crate) fn projection_lanes(
+    conn: &Connection,
+    ids: &str,
+) -> Result<(Vec<LaneRecord>, bool), StorageError> {
+    let mut query = conn.prepare_cached(&format!("SELECT {COLUMNS},(management_projection_revision<management_revision) FROM lanes WHERE thread_id IN (SELECT value FROM json_each(?1)) AND {LIVE}"))?;
+    let mut lanes = Vec::new();
+    let mut pending = false;
+    for row in query.query_map([ids], |row| Ok((from_row(row)?, row.get::<_, bool>(20)?)))? {
+        let (lane, waiting) = row?;
+        lanes.push(lane);
+        pending |= waiting;
+    }
+    Ok((lanes, pending))
+}
+
 fn from_row(row: &Row<'_>) -> rusqlite::Result<LaneRecord> {
     record_at(row, 0)
 }

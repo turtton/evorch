@@ -141,6 +141,7 @@ pub struct WorkspaceArea {
 mod archive_read;
 mod archived_waiting;
 mod branch;
+pub(crate) mod close_archive;
 pub use archive_read::{SidebarArchiveLease, SidebarArchiveReader, SidebarThreadArchive};
 pub(crate) use archived_waiting::RetainedBinding;
 pub use archived_waiting::{
@@ -261,7 +262,13 @@ impl WorkspaceArea {
             .threads
             .iter()
             .find(|r| r.id.to_string() == thread)
-            .and_then(|r| document.sidebar.resolve_states().get(&r.id).cloned())
+            .and_then(|r| {
+                document
+                    .sidebar
+                    .resolve_effective_states()
+                    .get(&r.id)
+                    .cloned()
+            })
             .is_some_and(|state| state.archived))
     }
 
@@ -437,20 +444,12 @@ impl WorkspaceArea {
                 .ok_or_else(|| not_found("thread is not registered"))?;
             let changed = record.model_preference.as_ref() != Some(&selection);
             record.model_preference = Some(selection.clone());
-            let revision = thread_revision(record);
             if changed {
                 service
                     .store
                     .write(lock, &document)
                     .map_err(|e| internal(&e.to_string()))?;
-                service.publish(&Done {
-                    applied: Applied {
-                        revision,
-                        changed: true,
-                        project: None,
-                    },
-                    access: false,
-                });
+                service.publish();
             }
             Some(selection)
         } else {
@@ -554,7 +553,7 @@ impl WorkspaceArea {
         let service = self.inner.as_ref().ok_or_else(unwired)?;
         let result = match service.run(&command, provenance, saved) {
             Ok(done) => {
-                service.publish(&done);
+                service.publish();
                 WorkspaceResult::Applied(done.applied)
             }
             Err(rejection) => WorkspaceResult::Rejected(rejection),
@@ -651,42 +650,52 @@ impl Service {
         }
         let deleted = (self.tombstones)()?;
         for (record, row) in unlisted {
-            let thread = record.thread_id.clone();
-            if deleted(&thread) {
-                continue;
-            }
-            let lane = LaneMaterial::of(&record, row.as_ref());
-            let by_id = lane
-                .project_id
-                .as_deref()
-                .filter(|id| sidebar.projects.iter().any(|p| p.id.to_string() == *id));
-            let project = by_id.map(workspace_state::ProjectId::new).or_else(|| {
-                let root = canonical(Path::new(lane.project_root.as_deref()?));
-                sidebar
-                    .projects
-                    .iter()
-                    .find(|p| canonical(&p.repo_root) == root)
-                    .map(|p| p.id.clone())
-            });
-            let Some(project) = project else {
-                continue;
-            };
-            let id = ThreadId::new(&thread);
-            let title = if lane.title.is_empty() {
-                "New conversation"
-            } else {
-                &lane.title
-            };
-            sidebar
-                .create_thread(id.clone(), project, title)
-                .map_err(|e| e.to_string())?;
-            if let Some(record) = sidebar.threads.iter_mut().find(|t| t.id == id) {
-                record.title_is_placeholder = false;
-                record.created_at = lane.created_at;
-                record.chat_role = Some(ThreadChatRole::Orchestrator);
-            }
+            Self::materialize_lane(sidebar, &record, row.as_ref(), &*deleted)?;
         }
         Ok(())
+    }
+
+    fn materialize_lane(
+        sidebar: &mut workspace_state::SidebarState,
+        record: &storage::lanes::LaneRecord,
+        row: Option<&storage::threads::ThreadRow>,
+        deleted: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, String> {
+        let thread = &record.thread_id;
+        if deleted(thread) {
+            return Ok(false);
+        }
+        let lane = LaneMaterial::of(record, row);
+        let by_id = lane
+            .project_id
+            .as_deref()
+            .filter(|id| sidebar.projects.iter().any(|p| p.id.to_string() == *id));
+        let project = by_id.map(workspace_state::ProjectId::new).or_else(|| {
+            let root = canonical(Path::new(lane.project_root.as_deref()?));
+            sidebar
+                .projects
+                .iter()
+                .find(|p| canonical(&p.repo_root) == root)
+                .map(|p| p.id.clone())
+        });
+        let Some(project) = project else {
+            return Ok(false);
+        };
+        let id = ThreadId::new(thread);
+        let title = if lane.title.is_empty() {
+            "New conversation"
+        } else {
+            &lane.title
+        };
+        sidebar
+            .create_thread(id.clone(), project, title)
+            .map_err(|e| e.to_string())?;
+        if let Some(record) = sidebar.threads.iter_mut().find(|t| t.id == id) {
+            record.title_is_placeholder = false;
+            record.created_at = lane.created_at;
+            record.chat_role = Some(ThreadChatRole::Orchestrator);
+        }
+        Ok(true)
     }
 
     fn register_thread(&self, new: &NewThread<'_>) -> Result<(), String> {
@@ -807,14 +816,7 @@ impl Service {
             .lock()
             .unwrap()
             .insert(new.thread.as_str().to_owned());
-        self.publish(&Done {
-            applied: Applied {
-                revision: Revision(0),
-                changed: true,
-                project: None,
-            },
-            access: false,
-        });
+        self.publish();
         Ok(())
     }
 
@@ -876,30 +878,72 @@ impl Service {
         Ok(Some(snapshot))
     }
 
+    fn apply_lane_links(
+        sidebar: &mut workspace_state::SidebarState,
+        snapshot: &storage::sidebar_projection::SidebarProjectionSnapshot,
+    ) -> Result<(), String> {
+        let closes: BTreeMap<_, _> = snapshot
+            .fence
+            .closes
+            .iter()
+            .map(|c| (c.lane_id.as_str(), c))
+            .collect();
+        for lane in &snapshot.lanes {
+            let mut link = lane_link(lane);
+            link.close_archive = closes.get(lane.lane_id.as_str()).and_then(|c| {
+                Some(workspace_state::LaneCloseArchive {
+                    close_id: c.current_close_id.clone()?,
+                    at_ns: c.archive_at_ns?,
+                })
+            });
+            sidebar
+                .set_lane_link(&ThreadId::new(&lane.thread_id), link)
+                .map_err(|error| format!("the lane ledger could not be applied: {error}"))?;
+        }
+        Ok(())
+    }
+
     fn apply_membership(
         sidebar: &mut workspace_state::SidebarState,
         snapshot: &storage::sidebar_projection::SidebarProjectionSnapshot,
     ) -> Result<(), String> {
-        for lane in &snapshot.lanes {
-            sidebar
-                .set_lane_link(&ThreadId::new(&lane.thread_id), lane_link(lane))
-                .map_err(|error| format!("the lane ledger could not be applied: {error}"))?;
-        }
+        Self::apply_lane_links(sidebar, snapshot)?;
         // Obsolete membership states go first: an old epoch may carry much
         // higher revisions, but must not mask the reset of a new one.
         sidebar.refresh_derived();
+        Self::settle_effective(sidebar, Some(snapshot))?;
+        let independent: std::collections::BTreeSet<_> = sidebar
+            .threads
+            .iter()
+            .filter(|thread| thread.effective_archive.is_some())
+            .map(|thread| thread.id.clone())
+            .collect();
         sidebar.raise_family_revisions(
             &|id| {
-                snapshot
+                let (archive, pin) = snapshot
                     .revision_floors
                     .get(&id.to_string())
                     .copied()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (if independent.contains(id) { 0 } else { archive }, pin)
             },
             false,
         );
         sidebar.refresh_derived();
         Ok(())
+    }
+
+    fn settle_effective(
+        sidebar: &mut workspace_state::SidebarState,
+        snapshot: Option<&storage::sidebar_projection::SidebarProjectionSnapshot>,
+    ) -> Result<(), String> {
+        sidebar
+            .settle_effective_archive(&|id| {
+                snapshot
+                    .and_then(|s| s.revision_floors.get(&id.to_string()))
+                    .map_or(0, |r| r.0)
+            })
+            .map_err(str::to_owned)
     }
 
     fn check_family(
@@ -998,10 +1042,10 @@ impl Service {
         if let WorkspaceCommand::SetFamilyArchived(c) = command
             && attachment_guard.is_some()
         {
-            let key = document
-                .sidebar
-                .family_key(&ThreadId::new(c.thread.as_str()))
-                .map_err(thread_rejection)?;
+            let id = Self::family_member(&document, &c.thread, &*deleted)?;
+            let current = Self::check_family(&document.sidebar, &id, &c.expected_family)?;
+            check_expected(c.expected_revision, Revision(current.archive_revision))?;
+            let key = current.key;
             let mut members = document
                 .sidebar
                 .family_members(&key)
@@ -1031,6 +1075,8 @@ impl Service {
                 })?;
         }
         let done = self.apply(command, &mut document, &*deleted)?;
+        Self::settle_effective(&mut document.sidebar, snapshot.as_ref())
+            .map_err(|reason| WorkspaceRejection::StorageFailed { reason })?;
         if document.sidebar != before {
             self.store
                 .write(&lock, &document)
@@ -1398,7 +1444,7 @@ impl Service {
         }
     }
 
-    fn publish(&self, _done: &Done) {
+    fn publish(&self) {
         let Some(source) = &self.source else {
             return;
         };
@@ -1483,7 +1529,7 @@ impl Service {
             .iter()
             .find(|t| t.id == id)
             .ok_or_else(|| not_found("unknown thread"))?;
-        let states = document.sidebar.resolve_states();
+        let states = document.sidebar.resolve_effective_states();
         let state = states.get(&id);
         let wire_thread = |id: &ThreadId| WireThread::new(id.to_string()).ok();
         Ok(ThreadDetail {
@@ -1553,6 +1599,7 @@ fn lane_link(record: &storage::lanes::LaneRecord) -> workspace_state::LaneLink {
         },
         management_revision: record.management_revision,
         detached_since_management_revision: record.detached_since_management_revision,
+        close_archive: None,
     }
 }
 
@@ -1577,7 +1624,7 @@ pub struct RetentionSource {
 /// and pin state their family resolves to. A thread whose family cannot be
 /// found is told as not archived: nothing is guessed about it.
 pub fn sidebar_threads(sidebar: &workspace_state::SidebarState) -> Vec<SidebarThread> {
-    let states = sidebar.resolve_states();
+    let states = sidebar.resolve_effective_states();
     sidebar
         .threads
         .iter()
@@ -1774,12 +1821,20 @@ impl Service {
     }
 
     fn upserts(document: &SidebarDocument) -> Vec<storage::threads::ThreadUpsert> {
-        let states = document.sidebar.resolve_states();
+        Self::upserts_matching(document, |_| true)
+    }
+
+    fn upserts_matching(
+        document: &SidebarDocument,
+        include: impl Fn(&ThreadId) -> bool,
+    ) -> Vec<storage::threads::ThreadUpsert> {
+        let states = document.sidebar.resolve_effective_states();
         let mut project_roots: BTreeMap<_, Option<String>> = BTreeMap::new();
         document
             .sidebar
             .threads
             .iter()
+            .filter(|thread| include(&thread.id))
             .filter_map(|t| {
                 let state = states.get(&t.id).filter(|s| s.is_resolved())?;
                 let root = project_roots
@@ -1807,7 +1862,10 @@ impl Service {
                     fork_point_run_id: origin.as_ref().map(|o| o.point.source_run_id.to_string()),
                     fork_point_context_len: origin.as_ref().map(|o| o.point.context_len.get()),
                     archived: Some(state.archived),
-                    archived_at_ns: state.archived_at.map(|at| at.saturating_mul(1_000_000_000)),
+                    archived_at_ns: match &t.effective_archive {
+                        Some(archive) if archive.archived == state.archived => archive.at_ns,
+                        _ => state.archived_at.map(|at| at.saturating_mul(1_000_000_000)),
+                    },
                     pinned: Some(state.pinned),
                     archive_revision: state.archive_revision,
                     pin_revision: state.pin_revision,

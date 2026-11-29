@@ -14,6 +14,7 @@ fn id(name: &str) -> ThreadId {
 
 fn link(lead: Option<&str>, policy: LanePolicy, revision: u64) -> LaneLink {
     LaneLink {
+        close_archive: None,
         detached_since_management_revision: (policy == LanePolicy::Detached).then_some(revision),
         lane_id: "lane-1".into(),
         origin_thread_id: id("lead"),
@@ -44,6 +45,107 @@ fn lane_of<'a>(sidebar: &'a SidebarState, name: &str) -> &'a ThreadRecord {
         .iter()
         .find(|thread| thread.id == id(name))
         .expect("thread must exist")
+}
+
+#[test]
+fn close_overlay_composes_with_manual_archive_and_persists_its_independent_revision() {
+    for manual_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sidebar = sidebar(&dir);
+        let managed = link(Some("lead"), LanePolicy::Attached, 1);
+        sidebar
+            .apply_lane_link(&id("lane"), managed.clone())
+            .unwrap();
+        sidebar
+            .apply_lane_link(
+                &id("other"),
+                LaneLink {
+                    lane_id: "sibling".into(),
+                    ..managed.clone()
+                },
+            )
+            .unwrap();
+        for (child, parent) in [("child", "lane"), ("grandchild", "child")] {
+            sidebar
+                .create_thread(id(child), ProjectId::new("project"), child)
+                .unwrap();
+            sidebar
+                .threads
+                .iter_mut()
+                .find(|t| t.id == id(child))
+                .unwrap()
+                .parent_thread_id = Some(id(parent));
+        }
+        sidebar.set_family_pinned(&id("lead"), true).unwrap();
+        if manual_first {
+            sidebar.set_family_archived(&id("lead"), true, 7).unwrap();
+        }
+        let family = sidebar.resolve_states();
+        let reason = workspace_state::LaneCloseArchive {
+            close_id: "close".into(),
+            at_ns: 11_000_000_456,
+        };
+        sidebar
+            .apply_lane_link(
+                &id("lane"),
+                LaneLink {
+                    close_archive: Some(reason),
+                    ..managed.clone()
+                },
+            )
+            .unwrap();
+        sidebar
+            .settle_effective_archive(&|id| u64::from(id == &ThreadId::new("grandchild")) * 12)
+            .unwrap();
+        assert_eq!(sidebar.resolve_states(), family);
+        let effective = sidebar.resolve_effective_states();
+        for name in ["lane", "child", "grandchild"] {
+            let state = &effective[&id(name)];
+            assert!(state.archived && state.pinned);
+            assert_eq!(state.archived_at, Some(if manual_first { 7 } else { 11 }));
+        }
+        assert_eq!(effective[&id("lead")], family[&id("lead")]);
+        assert_eq!(effective[&id("other")], family[&id("other")]);
+        assert!(effective[&id("grandchild")].archive_revision >= 12);
+        let before = lane_of(&sidebar, "lane").effective_archive.clone().unwrap();
+
+        // Store format v2 retains the precise timestamp and independent floor.
+        sidebar.validate().unwrap();
+        let mut sidebar: SidebarState =
+            serde_json::from_slice(&serde_json::to_vec(&sidebar).unwrap()).unwrap();
+        sidebar.settle_loaded();
+        sidebar.settle_effective_archive(&|_| 0).unwrap();
+        assert_eq!(
+            lane_of(&sidebar, "lane").effective_archive.as_ref(),
+            Some(&before)
+        );
+        if manual_first {
+            sidebar.apply_lane_link(&id("lane"), managed).unwrap();
+            sidebar.settle_effective_archive(&|_| 0).unwrap();
+            assert_eq!(
+                lane_of(&sidebar, "lane").effective_archive.as_ref(),
+                Some(&before)
+            );
+            sidebar.set_family_archived(&id("lead"), false, 12).unwrap();
+        } else {
+            sidebar.set_family_archived(&id("lead"), true, 12).unwrap();
+            sidebar.settle_effective_archive(&|_| 0).unwrap();
+            sidebar.set_family_archived(&id("lead"), false, 13).unwrap();
+            sidebar.settle_effective_archive(&|_| 0).unwrap();
+            assert_eq!(
+                lane_of(&sidebar, "lane").effective_archive.as_ref(),
+                Some(&before)
+            );
+            sidebar.apply_lane_link(&id("lane"), managed).unwrap();
+        }
+        sidebar.settle_effective_archive(&|_| 20).unwrap();
+        for name in ["lane", "child", "grandchild"] {
+            let restored = lane_of(&sidebar, name).effective_archive.as_ref().unwrap();
+            assert!(!restored.archived && restored.at_ns.is_none());
+            assert!(restored.revision > 20);
+        }
+        assert_eq!(sidebar.resolve_states()[&id("lead")].archive_revision, 2);
+    }
 }
 
 #[test]

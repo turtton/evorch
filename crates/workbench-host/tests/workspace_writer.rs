@@ -1285,6 +1285,7 @@ fn attached_lane_fixture() -> (Fixture, storage::Storage, storage::lanes::LaneRe
                     policy: workspace_state::LanePolicy::Attached,
                     management_revision: lane.management_revision,
                     detached_since_management_revision: None,
+                    close_archive: None,
                 },
             )
             .unwrap();
