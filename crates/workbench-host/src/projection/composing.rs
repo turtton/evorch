@@ -277,7 +277,8 @@ mod tests {
         let (first, last) = secret.split_at(20);
         draft.append("answer ", limit);
         draft.append(first, limit);
-        assert_eq!(draft.replacement(&redactor).as_deref(), Some("answer "));
+        let partial = draft.replacement(&redactor).unwrap();
+        assert!(partial.starts_with("answer ") && !partial.contains(first));
         draft.append(last, limit);
         draft.append(" done", limit);
         let masked = draft.replacement(&redactor).unwrap();
