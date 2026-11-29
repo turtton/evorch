@@ -27,6 +27,7 @@ impl WaveInterrupts {
     pub(super) fn observe<'a>(
         &self,
         state: &LoopState,
+        ctx: &tools::executor::ToolExecutionContext,
         pending: impl Iterator<Item = &'a CallIdentity>,
     ) {
         let Some(runtime) = state.runtime() else {
@@ -38,28 +39,32 @@ impl WaveInterrupts {
         let forcing = state.active_lifecycle_interrupt().is_some();
         // Prefer a pending shell for the retained cause, otherwise pick the
         // first original call position rather than HashMap iteration order.
-        if let Some((_, id, name, _)) = pending
+        if let Some((_, id, name, input)) = pending
             .filter(|(_, _, name, _)| forcing || name == "shell")
             .min_by_key(|(position, _, name, _)| (name != "shell", *position))
         {
-            let job = (name == "shell")
-                .then(|| {
-                    state
-                        .shared
-                        .executor
-                        .shell_job_snapshots(&state.task.run_id.to_string())
-                })
-                .and_then(|jobs| {
-                    jobs.into_iter()
-                        .find(|job| job.call_id.as_ref() == Some(id))
-                });
+            let job_id = if name != "shell" {
+                None
+            } else if input.get("action").and_then(Value::as_str) == Some("poll") {
+                // Poll has its own call ID. Do not substitute a launch call
+                // or another job if this handle is stale or not owned.
+                state.shared.executor.running_shell_poll_handle(ctx, input)
+            } else {
+                state
+                    .shared
+                    .executor
+                    .shell_job_snapshots(&ctx.run_id)
+                    .into_iter()
+                    .find(|job| job.call_id.as_ref() == Some(id))
+                    .map(|job| job.identity.id().to_owned())
+            };
             runtime.shared.quiesce.block_uninterruptible(
                 state.task.run_id,
                 &state.task.publication.incarnation(),
                 crate::quiesce::RestartBlockerKind::UnfinishedToolBatch,
                 Some(id),
                 name,
-                job.as_ref().map(|job| job.identity.id()),
+                job_id.as_deref(),
             );
         }
     }

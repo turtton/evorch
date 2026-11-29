@@ -62,6 +62,15 @@ pub(super) struct ControlArgs {
     pub cwd: Option<String>,
 }
 
+impl ControlArgs {
+    fn validate_poll(&self) -> Result<(), ToolError> {
+        if self.input.is_some() || self.close_stdin {
+            return Err(invalid("poll does not accept input or close_stdin"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ReturnOn {
@@ -429,15 +438,9 @@ impl JobRegistry {
             return Err(invalid("return_on is only supported for poll"));
         }
         let _ = args.cwd; // Existing jobs retain their original wrapped command.
-        let job = self.by_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&args.job_id)
-            .filter(|job| job.owner == ctx.run_id && job.thread == ctx.thread_id).cloned()
-            .ok_or_else(|| invalid("shell job is unavailable for this run (expired, restarted, or a different owner); commands are never automatically replayed"))?;
+        let job = self.owned_job(ctx, &args.job_id)?;
         match args.action.as_str() {
-            "poll" => {
-                if args.input.is_some() || args.close_stdin {
-                    return Err(invalid("poll does not accept input or close_stdin"));
-                }
-            }
+            "poll" => args.validate_poll()?,
             "stop" => {
                 if args.input.is_some() || args.close_stdin {
                     return Err(invalid("stop does not accept input or close_stdin"));
@@ -538,9 +541,7 @@ impl JobRegistry {
         ctx: &ToolExecutionContext,
         job_id: &str,
     ) -> Result<(), ToolError> {
-        let job = self.by_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(job_id)
-            .filter(|job| job.owner == ctx.run_id && job.thread == ctx.thread_id).cloned()
-            .ok_or_else(|| invalid("shell job is unavailable for this run (expired, restarted, or a different owner); commands are never automatically replayed"))?;
+        let job = self.owned_job(ctx, job_id)?;
         // Subscribe before checking completion so finishing during registration
         // cannot be missed. An already completed job returns immediately.
         let mut changed = job.changed.subscribe();
@@ -550,6 +551,25 @@ impl JobRegistry {
             })?;
         }
         Ok(())
+    }
+
+    fn owned_job(&self, ctx: &ToolExecutionContext, handle: &str) -> Result<Arc<Job>, ToolError> {
+        self.by_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(handle)
+            .filter(|job| job.owner == ctx.run_id && job.thread == ctx.thread_id).cloned()
+            .ok_or_else(|| invalid("shell job is unavailable for this run (expired, restarted, or a different owner); commands are never automatically replayed"))
+    }
+
+    pub(super) fn running_poll_handle(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: &ControlArgs,
+    ) -> Option<String> {
+        if args.action != "poll" {
+            return None;
+        }
+        args.validate_poll().ok()?;
+        let job = self.owned_job(ctx, &args.job_id).ok()?;
+        job.running().then(|| job.handle.clone())
     }
 
     pub(super) fn cancel(&self, run_id: &str) {

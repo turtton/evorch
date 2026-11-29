@@ -1153,13 +1153,13 @@ impl LoopState {
                     pending.insert(handle.id(), metadata);
                 }
                 while !tasks.is_empty() {
-                    lifecycle.observe(self, pending.values());
+                    lifecycle.observe(self, &ctx, pending.values());
                     // Always drain real task results through the original join.
                     let result = tokio::select! {
                         biased;
                         result = tasks.join_next_with_id() => result,
                         () = lifecycle.changed() => {
-                            lifecycle.observe(self, pending.values());
+                            lifecycle.observe(self, &ctx, pending.values());
                             continue;
                         }
                     };

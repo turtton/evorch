@@ -63,6 +63,43 @@ fn number(handle: &str) -> u64 {
 }
 
 #[tokio::test]
+async fn poll_diagnostics_resolve_only_the_exact_live_handle_for_its_run_and_thread() {
+    let shell = Shell::new(Arc::new(DirectSandbox::new_unchecked()));
+    let ctx = owner();
+    let other = start(&shell, &ctx, "read value").await;
+    let target = start(&shell, &ctx, "read value").await;
+    let call = json!({"action":"poll", "job_id":target});
+    assert_eq!(
+        shell.running_shell_poll_handle(&ctx, &call).as_deref(),
+        Some(target.as_str())
+    );
+    let mut foreign_run = ctx.clone();
+    foreign_run.run_id = "other-run".into();
+    let mut foreign_thread = ctx.clone();
+    foreign_thread.thread_id = Some("other-thread".into());
+    for foreign in [&foreign_run, &foreign_thread] {
+        assert_eq!(shell.running_shell_poll_handle(foreign, &call), None);
+        assert_unavailable(&shell, foreign, &target).await;
+    }
+    let missing = format!("job-{}", u64::MAX);
+    assert_eq!(
+        shell.running_shell_poll_handle(&ctx, &json!({"action":"poll", "job_id":missing})),
+        None
+    );
+    let mut invalid = call.clone();
+    invalid["input"] = json!("not valid for poll");
+    assert_eq!(shell.running_shell_poll_handle(&ctx, &invalid), None);
+    for handle in [&target, &other] {
+        let job = shell.jobs.by_handle.lock().unwrap()[handle].clone();
+        assert!(job.running());
+        assert!(!*job.cancel.borrow());
+        control(&shell, &ctx, handle, "stop").await.unwrap();
+        observe(&shell, &ctx, handle).await;
+        assert_eq!(shell.running_shell_poll_handle(&ctx, &call), None);
+    }
+}
+
+#[tokio::test]
 async fn rebuilt_shell_for_the_same_run_rejects_every_stale_control() {
     let ctx = owner();
     let old = Shell::new(Arc::new(DirectSandbox::new_unchecked()));

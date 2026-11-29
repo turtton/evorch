@@ -298,6 +298,7 @@ fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
 #[derive(Default)]
 struct HeldShell {
     model: Model,
+    poll: bool,
     second_entered: Notify,
     second_release: Notify,
     third_entered: Notify,
@@ -351,7 +352,7 @@ impl runtime::AgentModel for HeldShell {
                 input: serde_json::json!({"command":"printf 'launch\n' >> launches; printf 'entered\n' > entered; read value < held", "yield_ms":0}),
             }];
             response.finish_reason = providers::FinishReason::ToolUse;
-        } else if turn == 3 {
+        } else if (self.poll && turn == 2) || turn == 3 {
             let job_id = messages
                 .iter()
                 .flat_map(|m| &m.content)
@@ -373,11 +374,35 @@ impl runtime::AgentModel for HeldShell {
                         .find_map(|line| line.strip_prefix("shell job: "))
                         .map(str::to_owned)
                 })
-                .expect("the original shell result provides the manual stop handle");
+                .expect("the original shell result provides the handle");
+            let (id, input) = if turn == 2 {
+                (
+                    "held-poll",
+                    serde_json::json!({"action":"poll", "job_id": job_id}),
+                )
+            } else {
+                if self.poll {
+                    let requested_stop = format!("Stop shell {job_id}");
+                    assert!(
+                        messages.iter().any(|message| {
+                            message.role == providers::Role::User
+                                && message.content.iter().any(|block| {
+                                    matches!(block, providers::ContentBlock::Text { text }
+                                        if text == &requested_stop)
+                                })
+                        }),
+                        "the user names the diagnosed handle when requesting the stop"
+                    );
+                }
+                (
+                    "manual-stop",
+                    serde_json::json!({"action":"stop", "job_id": job_id, "yield_ms":60000}),
+                )
+            };
             response.message.content = vec![providers::ContentBlock::ToolUse {
-                id: "manual-stop".into(),
+                id: id.into(),
                 name: "shell".into(),
-                input: serde_json::json!({"action":"stop", "job_id": job_id, "yield_ms":60000}),
+                input,
             }];
             response.finish_reason = providers::FinishReason::ToolUse;
         }
@@ -387,17 +412,31 @@ impl runtime::AgentModel for HeldShell {
 
 #[tokio::test]
 async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(true).await;
+    expired_shell_then_retry(true, false).await;
 }
 
 #[tokio::test]
 async fn natural_shell_timeout_retains_the_blocker_and_manual_stop_allows_retry() {
-    expired_shell_then_retry(false).await;
+    expired_shell_then_retry(false, false).await;
 }
 
-async fn expired_shell_then_retry(force: bool) {
+#[tokio::test]
+async fn expired_shell_poll_reports_the_control_handle_and_manual_stop_allows_retry() {
+    expired_shell_then_retry(true, true).await;
+}
+
+#[tokio::test]
+async fn natural_shell_poll_timeout_reports_the_control_handle_and_manual_stop_allows_retry() {
+    expired_shell_then_retry(false, true).await;
+}
+
+async fn expired_shell_then_retry(force: bool, poll: bool) {
     use std::io::Read;
-    let model = Arc::new(HeldShell::default());
+    let model = Arc::new(HeldShell {
+        poll,
+        ..Default::default()
+    });
+    let blocker_call = if poll { "held-poll" } else { "held-shell" };
     let (dir, mut host) = boot_composition(model.clone(), true).await;
     let root = dir.path().canonicalize().unwrap();
     for file in ["entered", "held"] {
@@ -456,8 +495,16 @@ async fn expired_shell_then_retry(force: bool) {
         .unwrap();
     wait_stage(&core, PreparationStage::SafePoints).await;
     let mut changed = host.runtime.subscribe_restart_state();
-    if force {
+    if force || poll {
         model.second_release.notify_one();
+    }
+    if poll {
+        loop {
+            if matches!(events.recv().await.unwrap().kind, event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id, .. }) if call_id == blocker_call)
+            {
+                break;
+            }
+        }
     }
     loop {
         if host.runtime.restart_blockers().iter().any(|blocker| {
@@ -465,7 +512,7 @@ async fn expired_shell_then_retry(force: bool) {
                 && blocker
                     .uninterruptible_tool
                     .as_ref()
-                    .is_some_and(|tool| tool.call_id == "held-shell")
+                    .is_some_and(|tool| tool.call_id == blocker_call)
         }) {
             break;
         }
@@ -492,18 +539,24 @@ async fn expired_shell_then_retry(force: bool) {
         .find(|cause| cause.run == run)
         .unwrap();
     let tool = cause.uninterruptible_tool.as_ref().unwrap();
-    assert_eq!((&*tool.call_id, &*tool.tool_name), ("held-shell", "shell"));
+    assert_eq!((&*tool.call_id, &*tool.tool_name), (blocker_call, "shell"));
     assert!(tool.reason().contains("all shell descendants"));
+    let handle = tool.job_id.as_deref().filter(|id| !id.is_empty()).unwrap();
 
     drop(clock);
-    if !force {
+    if !force && !poll {
         // At expiry the job was still running in the background while this
         // response was in flight, with no chance for a safe-point callback.
         model.second_release.notify_one();
     }
+    if poll {
+        assert!(handle.starts_with("job-"));
+        host.runtime
+            .send_user_input(run, format!("Stop shell {handle}"), None)
+            .unwrap();
+    }
     // The reopened loop resumed normally, not by replaying the shell call.
     model.third_entered.notified().await;
-    assert!(tool.job_id.as_ref().is_some_and(|job| !job.is_empty()));
     model.third_release.notify_one();
     model.fourth_entered.notified().await;
     let retry = core.request_planned(recipes(run)).unwrap();
@@ -540,6 +593,27 @@ async fn expired_shell_then_retry(force: bool) {
             .text_or_image_note()
             .contains("Interrupted by restart")
     );
+    if poll {
+        let poll_results: Vec<_> = context
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                providers::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == "held-poll" => Some(content[0].text_or_image_note()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(poll_results.len(), 1);
+        assert!(
+            poll_results[0]
+                .contains("New input arrived; control returned while the command continues.")
+        );
+        assert_eq!(core.preparation_diagnostic(id).unwrap(), diagnostic);
+    }
     assert_eq!(
         std::fs::read_to_string(root.join("launches")).unwrap(),
         "launch\n"
