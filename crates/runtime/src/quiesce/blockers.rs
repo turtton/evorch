@@ -26,7 +26,7 @@ pub struct RestartBlocker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UninterruptibleTool {
     pub call_id: String,
-    pub job_id: Option<String>,
+    pub job_id: Option<Box<str>>,
     pub tool_name: String,
 }
 
@@ -37,7 +37,7 @@ impl UninterruptibleTool {
         }
         Self {
             call_id: bounded(id.or(job_id).unwrap_or_default()),
-            job_id: job_id.map(bounded),
+            job_id: job_id.map(|id| bounded(id).into_boxed_str()),
             tool_name: bounded(name),
         }
     }
