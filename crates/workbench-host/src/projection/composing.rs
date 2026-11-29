@@ -10,6 +10,8 @@ use tokio::time::Instant;
 use workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES;
 
 const MAX_BODY_RUNS: usize = 4;
+/// Retained text per run: the displayed tail plus room for the next delta.
+const WINDOW_BYTES: usize = 2 * MAX_INLINE_MESSAGE_BYTES;
 
 enum Change<'a> {
     Open,
@@ -78,15 +80,20 @@ fn tail(text: &str, bytes: usize) -> &str {
 
 impl Draft {
     /// Keeps a bounded recent window; older text is never needed for display.
+    /// Nothing proportional to the delta's size is copied or allocated.
     fn append(&mut self, delta: &str) -> bool {
         if delta.is_empty() {
             return false;
         }
-        self.text.push_str(delta);
-        if self.text.len() > 2 * MAX_INLINE_MESSAGE_BYTES {
+        let delta = tail(delta, MAX_INLINE_MESSAGE_BYTES);
+        if self.text.capacity() == 0 {
+            self.text = String::with_capacity(WINDOW_BYTES);
+        }
+        if self.text.len() + delta.len() > WINDOW_BYTES {
             let keep = self.text.len() - tail(&self.text, MAX_INLINE_MESSAGE_BYTES).len();
             self.text.drain(..keep);
         }
+        self.text.push_str(delta);
         true
     }
 
@@ -258,7 +265,8 @@ mod tests {
         let mut draft = Draft::default();
         for _ in 0..(8 * MAX_INLINE_MESSAGE_BYTES / 3) {
             assert!(draft.append("é🙂"));
-            assert!(draft.text.len() <= 2 * MAX_INLINE_MESSAGE_BYTES + 6);
+            assert!(draft.text.len() <= WINDOW_BYTES);
+            assert_eq!(draft.text.capacity(), WINDOW_BYTES);
         }
         assert!(draft.append("tail"));
         let shown = draft.replacement().unwrap();
@@ -271,6 +279,23 @@ mod tests {
             draft.replacement().is_none(),
             "an unchanged window is not republished"
         );
+    }
+
+    #[test]
+    fn one_huge_delta_keeps_only_its_tail_and_never_grows_the_retained_capacity() {
+        let mut draft = Draft::default();
+        assert!(draft.append("before "));
+        let huge = format!("{}end🙂", "é".repeat(8 * 1024 * 1024));
+        assert!(draft.append(&huge));
+        assert_eq!(draft.text.capacity(), WINDOW_BYTES);
+        let shown = draft.replacement().unwrap();
+        assert!(shown.len() <= MAX_INLINE_MESSAGE_BYTES);
+        assert!(shown.len() > MAX_INLINE_MESSAGE_BYTES - 4);
+        assert!(shown.ends_with("éend🙂") && !shown.contains("before"));
+        draft.shown = Some(shown);
+        assert!(draft.append(" more"));
+        assert_eq!(draft.text.capacity(), WINDOW_BYTES);
+        assert!(draft.replacement().unwrap().ends_with("end🙂 more"));
     }
 
     #[test]
