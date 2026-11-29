@@ -464,6 +464,13 @@ impl ScratchRoot {
                 // is older than the markers: nothing proves whose they are, so it is
                 // neither claimed nor marked, and is refused rather than used.
                 if self.managed.is_some() && self.has_visible_entries()? {
+                    // A concurrent first user writes its marker before any entry, so
+                    // the entries may be its own: read the marker once more first.
+                    match read_marker(&marker) {
+                        Ok(found) => return matches(&found),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(with_path(error, &marker)),
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(

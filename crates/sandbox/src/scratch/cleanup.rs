@@ -260,6 +260,9 @@ struct Pace<'a> {
     foreign_inode: Option<Identity>,
     #[cfg(test)]
     throttle: Option<&'a std::sync::mpsc::Sender<TestEvent>>,
+    /// Called at the start of every guarded destructive step.
+    #[cfg(test)]
+    guard_step: Option<&'a (dyn Fn(Level, Op) + Send + Sync)>,
 }
 impl Pace<'_> {
     fn next(&mut self, dir: &mut Dir) -> Option<Result<rustix::fs::DirEntry, Errno>> {
@@ -326,6 +329,70 @@ fn same_entry(parent: impl AsFd, name: &CStr, expected: Identity) -> io::Result<
         Err(changed())
     }
 }
+/// How much of a managed root's collection conditions is re-proven before a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// Everything: root, marker, owner identity and owner absence. Directly under the root.
+    Full,
+    /// Root and marker as they were, and the owner still absent; for the steps after
+    /// `.owner` is gone, when the owner identity can no longer be read.
+    Sealed,
+    /// The owner is still absent; for entries deeper in the tree and the root's last step.
+    Cheap,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Unlink,
+    Rmdir,
+}
+/// What a walk of one managed root has to prove before it destroys anything.
+struct Guard<'a> {
+    managed: Option<&'a super::managed::Candidate>,
+    parent: &'a OwnedFd,
+    root: &'a CStr,
+}
+impl Guard<'_> {
+    fn check(&self, level: Level) -> io::Result<()> {
+        let Some(managed) = self.managed else {
+            return Ok(());
+        };
+        match level {
+            Level::Full => managed.validate(self.parent, self.root)?,
+            Level::Sealed => managed.intact(self.parent, self.root).map(drop)?,
+            Level::Cheap => {}
+        }
+        managed.owner_gone()
+    }
+    /// The only place in this file that unlinks an entry or removes a directory: the
+    /// conditions are proven again immediately before each step, and a failure leaves
+    /// everything not yet removed in place.
+    fn destroy(
+        &self,
+        pace: &Pace<'_>,
+        level: Level,
+        op: Op,
+        dir: impl AsFd,
+        name: impl rustix::path::Arg,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(step) = pace.guard_step {
+            step(level, op);
+        }
+        let _ = pace;
+        self.check(level)?;
+        let flags = match op {
+            Op::Unlink => AtFlags::empty(),
+            Op::Rmdir => AtFlags::REMOVEDIR,
+        };
+        unlinkat(dir, name, flags).map_err(io::Error::from)
+    }
+}
+fn gone(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
 fn remove_tree(
     parent: &OwnedFd,
     name: &CStr,
@@ -344,7 +411,11 @@ fn remove_tree_managed(
     if pace.stopped() {
         return Ok(Outcome::Stopped);
     }
-    let root_name = name;
+    let guard = Guard {
+        managed,
+        parent,
+        root: name,
+    };
     let root = match openat(parent, name, FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Outcome::Complete),
@@ -353,7 +424,7 @@ fn remove_tree_managed(
             if FileType::from_raw_mode(s.st_mode) == FileType::Directory {
                 return Err(error.into());
             }
-            unlinkat(parent, name, AtFlags::empty())?;
+            guard.destroy(pace, Level::Full, Op::Unlink, parent, name)?;
             return Ok(if pace.entry() {
                 Outcome::Stopped
             } else {
@@ -362,9 +433,7 @@ fn remove_tree_managed(
         }
         Err(error) => return Err(error.into()),
     };
-    if let Some(managed) = managed {
-        managed.validate(parent, name)?;
-    }
+    guard.check(Level::Full)?;
     let original = identity(&fstat(&root)?);
     if expected.is_some_and(|expected| expected != original) {
         return Err(changed());
@@ -383,24 +452,19 @@ fn remove_tree_managed(
                 if name == c"." || name == c".." {
                     continue;
                 }
-                if let Some(managed) = managed {
-                    if top_level
-                        && (name.to_bytes() == super::managed::MARKER.as_bytes()
-                            || name.to_bytes() == IDENTITY_MARKER.as_bytes())
-                    {
-                        continue;
-                    }
-                    // An owner that came back during a long walk stops it before the next
-                    // unlink or descent, with everything not yet removed left in place.
-                    managed.owner_gone()?;
+                if managed.is_some()
+                    && top_level
+                    && (name.to_bytes() == super::managed::MARKER.as_bytes()
+                        || name.to_bytes() == IDENTITY_MARKER.as_bytes())
+                {
+                    continue;
                 }
                 let fd = entries.fd()?;
                 match openat(fd, name, FLAGS, Mode::empty()) {
                     Ok(child) => {
-                        if let Some(managed) = managed {
+                        if managed.is_some() {
                             pace.check_owner(&fstat(&child)?)?;
-                            // The full check once per directory, the cheap one per entry.
-                            managed.validate(parent, root_name)?;
+                            guard.check(Level::Full)?;
                         }
                         let id = writable(&child)?;
                         stack.push((name.to_owned(), id, Dir::new(child)?));
@@ -418,10 +482,8 @@ fn remove_tree_managed(
                         if FileType::from_raw_mode(s.st_mode) == FileType::Directory {
                             return Err(error.into());
                         }
-                        match unlinkat(fd, name, AtFlags::empty()) {
-                            Ok(()) | Err(Errno::NOENT) => {}
-                            Err(error) => return Err(error.into()),
-                        }
+                        let level = if top_level { Level::Full } else { Level::Cheap };
+                        gone(guard.destroy(pace, level, Op::Unlink, fd, name))?;
                         if pace.entry() {
                             return Ok(Outcome::Stopped);
                         }
@@ -436,32 +498,42 @@ fn remove_tree_managed(
                     Some((_, _, dir)) => dir.fd()?,
                     None => parent.as_fd(),
                 };
-                if let Some(managed) = managed {
-                    managed.owner_gone()?;
-                }
+                // Directly under the root the full proof is repeated; the root's own
+                // directory entry is removed last, after the marker that carries it.
+                let level = if stack.len() == 1 {
+                    Level::Full
+                } else {
+                    Level::Cheap
+                };
                 if stack.is_empty()
                     && let Some(managed) = managed
                 {
                     // Keep the marker discoverable through interruptions and child failures.
-                    managed.validate(parent, &name)?;
+                    guard.check(Level::Full)?;
                     if pace.stopped() {
                         return Ok(Outcome::Stopped);
                     }
+                    let mut sealed = false;
                     match statat(&managed.fd, IDENTITY_MARKER, AtFlags::SYMLINK_NOFOLLOW) {
                         Ok(s) if s.st_uid == euid() => {
-                            unlinkat(&managed.fd, IDENTITY_MARKER, AtFlags::empty())?
+                            guard.destroy(
+                                pace,
+                                Level::Full,
+                                Op::Unlink,
+                                &managed.fd,
+                                IDENTITY_MARKER,
+                            )?;
+                            sealed = true;
                         }
                         Ok(_) => return Err(changed()),
                         Err(Errno::NOENT) => {}
                         Err(error) => return Err(error.into()),
                     }
-                    unlinkat(&managed.fd, super::managed::MARKER, AtFlags::empty())?;
+                    let level = if sealed { Level::Sealed } else { Level::Full };
+                    guard.destroy(pace, level, Op::Unlink, &managed.fd, super::managed::MARKER)?;
                 }
                 match same_entry(parent_fd, &name, id) {
-                    Ok(()) => match unlinkat(parent_fd, &name, AtFlags::REMOVEDIR) {
-                        Ok(()) | Err(Errno::NOENT) => {}
-                        Err(error) => return Err(error.into()),
-                    },
+                    Ok(()) => gone(guard.destroy(pace, level, Op::Rmdir, parent_fd, &name))?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
@@ -602,6 +674,8 @@ fn worker(
             foreign_inode: None,
             #[cfg(test)]
             throttle: events.as_ref(),
+            #[cfg(test)]
+            guard_step: None,
         };
         if let Some((base, now)) = orphan_base
             && let Err(error) = scan_orphans(&base, now, &mut pace, &mut failures)
@@ -696,6 +770,7 @@ pub(super) fn remove_for_test(path: &Path) -> io::Result<()> {
         #[cfg(test)]
         foreign_inode: None,
         throttle: None,
+        guard_step: None,
     };
     let parent = open(path.parent().unwrap(), FLAGS, Mode::empty())?;
     let name = CString::new(path.file_name().unwrap().as_encoded_bytes())?;

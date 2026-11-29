@@ -65,6 +65,7 @@ fn pace(shared: &Shared) -> Pace<'_> {
         enumeration_error: None,
         foreign_inode: None,
         throttle: None,
+        guard_step: None,
     }
 }
 fn collect(base: &Path, at: SystemTime) {
@@ -752,6 +753,82 @@ fn orphan_scratch_owner_returning_mid_walk_stops_the_deletion() {
     assert!(path.join(MARKER).exists());
 }
 
+// Given: an owner that comes back at any single destructive step of a collection / When: the
+// walk reaches that step / Then: the step and every later one are not taken, whichever kind
+// of step it is (a file, a directory, the marker, the root itself)
+#[test]
+fn orphan_scratch_owner_returning_before_any_single_step_stops_every_later_deletion() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    fn tree(path: &Path, out: &mut Vec<PathBuf>) {
+        out.push(path.to_owned());
+        if path.is_dir() {
+            let mut children: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            for child in children {
+                tree(&child, out);
+            }
+        }
+    }
+    let mut steps = 0;
+    for kind in [Kind::Attachments, Kind::Fixed] {
+        let mut revive_at = 1;
+        loop {
+            let temp = tempfile::tempdir().unwrap();
+            let owner = temp.path().join("owner");
+            let path = fixture(temp.path(), kind, Some(&owner));
+            let thread = path.join("t.a");
+            fs::create_dir_all(thread.join("sub")).unwrap();
+            for file in ["f1", "sub/f2"] {
+                fs::write(thread.join(file), "attachment").unwrap();
+            }
+            fs::write(path.join("top-level-file"), "x").unwrap();
+            let parent = open(temp.path(), FLAGS, Mode::empty()).unwrap();
+            let name = CString::new(path.file_name().unwrap().as_bytes()).unwrap();
+            let candidate = Candidate::open(&parent, &name, now()).unwrap().unwrap();
+            let shared = Shared::default();
+            let calls = AtomicUsize::new(0);
+            let frozen: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+            let hook = |_: Level, _: Op| {
+                if calls.fetch_add(1, Ordering::SeqCst) + 1 == revive_at {
+                    fs::create_dir(&owner).unwrap();
+                    let mut now = Vec::new();
+                    tree(&path, &mut now);
+                    *frozen.lock().unwrap() = Some(now);
+                }
+            };
+            let mut paced = pace(&shared);
+            paced.guard_step = Some(&hook);
+            let result = remove_tree_managed(
+                &parent,
+                &name,
+                Some(candidate.inode()),
+                &mut paced,
+                Some(&candidate),
+            );
+            let Some(before) = frozen.lock().unwrap().take() else {
+                assert_eq!(result.unwrap(), Outcome::Complete);
+                steps = steps.max(revive_at - 1);
+                break;
+            };
+            assert!(result.is_err(), "step {revive_at} must stop the walk");
+            let mut after = Vec::new();
+            tree(&path, &mut after);
+            assert_eq!(
+                before, after,
+                "nothing is removed once the owner is back (step {revive_at})"
+            );
+            revive_at += 1;
+        }
+    }
+    assert!(steps >= 8, "every kind of step was exercised: {steps}");
+}
+
 // Given: attachments roots that are unsafe or not what their name claims / When: preparing
 // or collecting / Then: nothing is marked through a link or loosened, and nothing is deleted
 #[test]
@@ -886,6 +963,15 @@ fn orphan_scratch_roots_of_another_uid_are_neither_marked_nor_collected() {
             ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
         let parent = root.parent().to_owned();
         private(&parent);
+        assert!(
+            root.prepare("thread").is_err(),
+            "an existing empty root of another uid is refused"
+        );
+        assert_eq!(
+            fs::read_dir(&parent).unwrap().count(),
+            0,
+            "and nothing is written into it"
+        );
         fs::write(parent.join(IDENTITY_MARKER), &digest).unwrap();
         fs::set_permissions(
             parent.join(IDENTITY_MARKER),
@@ -903,6 +989,12 @@ fn orphan_scratch_roots_of_another_uid_are_neither_marked_nor_collected() {
             .write(open(&parent, FLAGS, Mode::empty()).unwrap())
             .unwrap();
         modified(&parent.join(MARKER), old());
+        let base = open(temp.path(), FLAGS, Mode::empty()).unwrap();
+        let name = CString::new(parent.file_name().unwrap().as_bytes()).unwrap();
+        assert!(
+            Candidate::open(&base, &name, now()).unwrap().is_none(),
+            "the root's own uid check refuses it before its marker is considered"
+        );
         collect(temp.path(), now());
         assert!(
             parent.join("thread").exists(),
@@ -926,6 +1018,12 @@ fn orphan_scratch_roots_of_another_uid_are_neither_marked_nor_collected() {
         let path = fixture(temp.path(), Kind::Attachments, Some(owner));
         private(&path.join("t.a"));
         modified(&path.join(MARKER), old());
+        let base = open(temp.path(), FLAGS, Mode::empty()).unwrap();
+        let name = CString::new(path.file_name().unwrap().as_bytes()).unwrap();
+        assert!(
+            Candidate::open(&base, &name, now()).unwrap().is_none(),
+            "the root's own uid check refuses it before its marker is considered"
+        );
         collect(temp.path(), now());
         assert!(path.join("t.a").exists(), "a foreign root is not collected");
     });

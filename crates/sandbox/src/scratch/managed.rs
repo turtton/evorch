@@ -307,7 +307,8 @@ impl Candidate {
     pub(super) fn inode(&self) -> cleanup::Identity {
         cleanup::identity(&self.root)
     }
-    pub(super) fn validate(&self, parent: &OwnedFd, name: &std::ffi::CStr) -> io::Result<()> {
+    /// The root and its marker are still the ones inspected. Says nothing about the owner.
+    pub(super) fn intact(&self, parent: &OwnedFd, name: &std::ffi::CStr) -> io::Result<Format> {
         let current = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let (marker, bytes, format, _) = read(&self.fd)?;
         if !same(&current, &self.root)
@@ -316,8 +317,14 @@ impl Candidate {
             || bytes != self.bytes
             || marker.st_mtime != self.marker.st_mtime
             || marker.st_mtime_nsec != self.marker.st_mtime_nsec
-            || !owner_absent(&format, name.to_bytes(), &self.fd)?
         {
+            return Err(invalid());
+        }
+        Ok(format)
+    }
+    pub(super) fn validate(&self, parent: &OwnedFd, name: &std::ffi::CStr) -> io::Result<()> {
+        let format = self.intact(parent, name)?;
+        if !owner_absent(&format, name.to_bytes(), &self.fd)? {
             return Err(invalid());
         }
         Ok(())
