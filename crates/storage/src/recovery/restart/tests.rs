@@ -2,6 +2,7 @@
 use super::*;
 use serde_json::json;
 mod handoff;
+mod waiting;
 fn metadata(id: &str) -> RestartMetadata {
     RestartMetadata {
         restart_id: id.into(),

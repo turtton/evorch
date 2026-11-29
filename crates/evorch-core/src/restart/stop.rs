@@ -14,9 +14,10 @@ impl RestartCoordinator {
     fn stop_at_boundary(&self, delivery: StopDelivery<'_>) -> Result<(), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.phase == RestartPhase::ShuttingDown {
-            // Host shutdown also uses Stop. Commit terminal-only admission before
-            // delivery, without cancelling/replaying the retained restart attempt.
-            return delivery.deliver_for_shutdown();
+            // Shutdown drain uses its own delivery; an operator arriving here
+            // still must not wait on an in-flight retained wake.
+            drop(state);
+            return delivery.deliver_during_shutdown();
         }
         // The irreversible boundary is published under this very mutex.
         // FailedClosed still admits terminal-only Stop, never cancel/replay.

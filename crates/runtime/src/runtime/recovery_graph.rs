@@ -703,7 +703,8 @@ impl AgentRuntime {
                         return Err(RecoveryReason::CorruptComponent);
                     }
                     match &root.recipe.policy {
-                        ResumePolicy::CoreOwned => {}
+                        ResumePolicy::CoreOwned | ResumePolicy::CoreOwnedArchivedWaiting { .. } => {
+                        }
                         ResumePolicy::CliInvocation { .. } => {
                             required.push(RequiredRecoveryAuthority::CliContinuity);
                             return Err(RecoveryReason::CliContinuityRequired);

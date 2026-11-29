@@ -356,6 +356,16 @@ pub(super) fn run_writer_with_index(
                     }
                     snapshot_transaction(&state, |conn| {
                         use crate::thread_index::SnapshotTransaction as _;
+                        if let Some(fence) = &recovery_fence
+                            && let Some(archive) = &fence.archived_waiting
+                        {
+                            archive.check(
+                                conn,
+                                &fence.record.run_id,
+                                &fence.expected_incarnation,
+                                fence.expected_revision,
+                            )?;
+                        }
                         crate::repo::assistant_reference::consume(conn, reference_id.as_deref())?;
                         let receipt = crate::repo::thread_index::StagedSnapshot(conn)
                             .stage_snapshot_bundle(&write)?;

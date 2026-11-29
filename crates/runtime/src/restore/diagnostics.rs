@@ -51,7 +51,14 @@ impl AgentRuntime {
         history_descriptor.interrupted_tool_calls.clear();
         history_record.config_json =
             serde_json::to_string(&history_descriptor).map_err(|error| fail(error.to_string()))?;
-        let history = RestoredState::from_record(&history_record)?;
+        // A retired Waiting root still has a ToolsWaiting checkpoint. Its
+        // paired calls are not yet in the history; validate the wait records
+        // before reporting the role used to renew current chat authority.
+        let waits = &descriptor.recovery_waits;
+        if !waits.is_empty() {
+            super::validate_recovery_waits(&history_record, waits)?;
+        }
+        let history = RestoredState::from_record_inner(&history_record, !waits.is_empty())?;
         let disk_restorable =
             record.restorable && descriptor.restorable && !descriptor.has_uncertain_effects();
         let renewable = descriptor.conversation_descriptor();

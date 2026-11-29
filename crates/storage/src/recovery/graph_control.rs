@@ -226,7 +226,7 @@ fn graph_membership(
     }
     Ok(members)
 }
-fn check_cas(conn: &Connection, expected: &GraphControlCas) -> Result<(), StorageError> {
+pub(super) fn check_cas(conn: &Connection, expected: &GraphControlCas) -> Result<(), StorageError> {
     let tx = restart::load(conn, &expected.restart_id)?
         .ok_or_else(|| invalid("missing graph transaction"))?;
     let manifest_id = &expected.manifest.manifest_id;
@@ -295,6 +295,9 @@ pub(super) fn write(
         other => other,
     })?;
     let e = &request.expected;
+    if e.component.disposition == RestartDisposition::ArchivedWaiting {
+        return Err(invalid("archived waiting is not a disposable graph"));
+    }
     let prior_control = control(conn, &e.manifest.manifest_id)?;
     let residual = prior_control
         .as_ref()
