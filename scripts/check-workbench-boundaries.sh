@@ -139,7 +139,10 @@ fi
 #                    D <from> <crate> <kind> <note>  (declared third-party deps of workspace crates)
 # "resolved" edges come from the resolve graph (package ids); "declared" edges
 # come from each manifest and so also cover optional and target-specific
-# dependencies that the resolved graph may leave out.
+# dependencies that the resolved graph may leave out. A package outside the
+# workspace also gets its declared dependencies on workspace crates (an
+# optional one that no enabled feature turns on included), so a relay that
+# declares an internal crate is seen whether or not its feature is on.
 cat > "$work/edges.jq" <<'JQ'
 . as $m
 | if $m.resolve == null then error("metadata has no resolve graph; run cargo metadata without --no-deps") else . end
@@ -161,7 +164,11 @@ cat > "$work/edges.jq" <<'JQ'
         "E\t\($p.name)\t\($d.name)\t\($kind)\t\(note($d.optional; $d.target))"
       else
         "D\t\($p.name)\t\($d.name)\t\($kind)\t\(note($d.optional; $d.target))"
-      end)
+      end),
+  ($m.packages[] | select($wsid[.id] | not) | . as $p | .dependencies[]
+    | . as $d
+    | select($d.source == null and ($ws | index($d.name)))
+    | "E\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))")
 JQ
 jq -r -f "$work/edges.jq" "$work/metadata.json" > "$work/edges.tsv"
 

@@ -222,6 +222,14 @@ run_case cli_reaches_storage_through_a_relay_outside_the_workspace fail "evorch 
 {$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"evorch","to":"relay"},{"from":"relay","to":"storage"}]}
 SPEC
 
+run_case gui_reaches_runtime_through_a_relay_optional_dependency_that_is_not_enabled fail "gui -> relay@1.0.0 [normal; resolved] -> runtime [normal; declared, optional]" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"runtime","optional":true,"resolved":false}]}
+SPEC
+
+run_case gui_reaches_runtime_through_a_relay_target_specific_optional_dependency fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"runtime","optional":true,"resolved":false,"target":"cfg(windows)"}]}
+SPEC
+
 run_case a_relay_that_only_reaches_the_client_crates_is_allowed ok "boundary check passed" <<SPEC
 {$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"workbench-client"},{"from":"relay","to":"core-launcher"}]}
 SPEC
