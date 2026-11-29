@@ -1,7 +1,10 @@
 //! Read models. Stable DTOs, not runtime or storage types.
 //!
-//! Text in views may be shown to remote clients, so the core must pass it
-//! through secret masking before building a view; this crate only bounds it.
+//! Views go to the owner's own clients (ADR 0045 §5), so the core does not mask
+//! text that is only displayed. A string that also leaves the owner's display (a
+//! browser title, a CLI diagnostic, a link target, an answer sent back to an
+//! agent) is masked by the core before it is put in a view; this crate only
+//! bounds text.
 
 use crate::commands::ForkSeed;
 use crate::envelope::Provenance;

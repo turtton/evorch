@@ -57,7 +57,7 @@ impl Projection {
                 call_id,
                 parent_call_id,
                 tool_name,
-                mut input,
+                input,
             }) => {
                 let key = (run.clone(), call_id.clone());
                 let (thread, epoch) = {
@@ -73,11 +73,9 @@ impl Projection {
                     (run.thread.clone(), state.epoch)
                 };
                 let Ok(run) = RunId::new(run) else { return };
-                // Raw bus arguments are unsafe for display. Mask and format exactly once,
-                // outside State's lock, using the same formatter as durable E2 rows.
-                if let Some(input) = input.as_mut() {
-                    self.activity_redactor.redact_json(input);
-                }
+                // The activity goes to the owner's own clients as the agent wrote it
+                // (ADR 0045 §5). Format exactly once, outside State's lock, using the
+                // same formatter as durable E2 rows.
                 #[cfg(test)]
                 self.activity_formats
                     .fetch_add(usize::from(input.is_some()), Ordering::Relaxed);
@@ -97,6 +95,7 @@ impl Projection {
                         detail: None,
                         duration_ms: None,
                     },
+                    false,
                 ) else {
                     return;
                 };

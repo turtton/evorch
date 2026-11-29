@@ -336,14 +336,16 @@ fn cut_masked(masked: String) -> workbench_protocol::namespaces::diagnostics::Bo
     }
 }
 
-/// The first non-blank line of `text`, masked and cut to `max` bytes.
+/// The first non-blank line of `text`, masked and cut to `max` bytes. Masked
+/// here, not by [`crate::queries::text`], because its callers show diagnostics,
+/// memory, improvement and evaluation data, which keep their masking.
 pub fn first_line(text: &str, max: usize) -> String {
     let line = text
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default();
     crate::queries::text(
-        &line.chars().filter(|c| !c.is_control()).collect::<String>(),
+        &crate::queries::masked(&line.chars().filter(|c| !c.is_control()).collect::<String>()),
         max,
     )
 }
@@ -653,5 +655,7 @@ mod tests {
 
         assert_eq!(first_line("\n  \nsecond line\nthird", 64), "second line");
         assert_eq!(first_line("", 64), "");
+        // Diagnostics keep masking what the one-line summaries show.
+        assert!(!first_line(&format!("token {secret}"), 128).contains(&secret));
     }
 }

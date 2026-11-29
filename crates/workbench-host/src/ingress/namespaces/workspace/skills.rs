@@ -33,13 +33,13 @@ impl CommandHost {
     }
 }
 
-/// One line without anything that looks like a credential, cut at the bound.
+/// One line as written (the picker is the owner's own display, ADR 0045 §5), cut
+/// at the bound.
 fn description(text: &str) -> String {
     let line = text.replace(char::is_control, " ");
-    let redacted = secret_guard::SecretRedactor::from_env().redact(&line).text;
-    let mut end = redacted.len().min(MAX_SKILL_DESCRIPTION_BYTES);
-    while !redacted.is_char_boundary(end) {
+    let mut end = line.len().min(MAX_SKILL_DESCRIPTION_BYTES);
+    while !line.is_char_boundary(end) {
         end -= 1;
     }
-    redacted[..end].to_owned()
+    line[..end].to_owned()
 }

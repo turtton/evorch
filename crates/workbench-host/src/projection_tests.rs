@@ -1051,6 +1051,75 @@ fn control_rich_question_preview_fits_the_wire_budget_without_breaking_utf8() {
     assert_eq!(queries::text("日本語\nformat?", 1024), "日本語\nformat?");
 }
 
+#[test]
+fn client_view_text_keeps_secret_shaped_words_but_is_still_cut() {
+    // Synthetic test value assembled at run time; no credential is loaded.
+    let secret = format!("sk-{}", "a".repeat(32));
+    let shown = queries::text(&format!("run {secret} now"), 1024);
+    assert_eq!(shown, format!("run {secret} now"));
+    let cut = queries::text(&format!("run {secret} now"), 8);
+    assert_eq!(cut, "run sk-a");
+}
+
+// The display-only text carries the original, while the strings that leave the
+// owner's display (browser title, CLI stderr, a link target, an answer sent back)
+// are masked by the same cut.
+#[test]
+fn protected_text_masks_what_display_text_keeps() {
+    let secret = format!("sk-{}", "a".repeat(32));
+    let word = format!("run {secret} now");
+    assert!(queries::text(&word, 1024).contains(&secret));
+    let protected = queries::protected_text(&word, 1024);
+    assert!(!protected.contains(&secret));
+    assert!(protected.contains("[REDACTED:openai-style-key]"));
+    assert!(queries::protected_text("日本語", 4).len() <= 4);
+}
+
+// Committed history is masked, live tool activity is shown as written; both go
+// through the same body registry.
+#[test]
+fn committed_history_bodies_are_masked_and_live_activity_bodies_are_not() {
+    let bodies = queries::Bodies::default();
+    let thread = ThreadId::new("thread").unwrap();
+    let run = RunId::new("run").unwrap();
+    let secret = format!("sk-{}", "a".repeat(32));
+    let word = format!("see [link](https://x.test/?k={secret})");
+    for (protect, expected) in [(true, false), (false, true)] {
+        let MessageContent::Inline { text } = bodies.content(&thread, &run, &word, false, protect)
+        else {
+            panic!("a short body stays inline")
+        };
+        assert_eq!(text.contains(&secret), expected, "{text}");
+    }
+}
+
+#[test]
+fn an_approval_view_masks_its_summary_and_tool_name_for_the_cli_diagnostics() {
+    let (_rt, _dir, _store, p, _now, bus) = activity_fixture();
+    let _ = &p;
+    let secret = format!("sk-{}", "a".repeat(32));
+    let registry = sandbox::approval::ApprovalRegistry::for_bus(&bus);
+    let pending = registry.register(
+        sandbox::approval::ApprovalRequest {
+            run_id: "run",
+            thread_id: Some("thread"),
+            tool_name: &format!("mcp__{secret}"),
+            call_id: "call",
+            input: Some(serde_json::json!({"credential": secret})),
+        },
+        std::time::Duration::from_secs(3600),
+    );
+    let snapshot = registry.get(pending.id()).unwrap();
+    assert!(
+        snapshot.summary.contains(&secret),
+        "the registry holds the original"
+    );
+    let view = queries::approval_view(&snapshot).unwrap();
+    assert!(!view.summary.contains(&secret));
+    assert!(!view.tool_name.contains(&secret));
+    assert!(view.summary.contains("[REDACTED"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_age_and_epoch_expiry_require_resync_without_wall_clock_waits() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());
@@ -1345,8 +1414,8 @@ fn activity_bus_order_scopes_reconnect_and_duration_use_the_event_clocks() {
     ));
 }
 #[test]
-fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
-    let (_rt, dir, store, p, _now, _bus) = activity_fixture();
+fn activity_shows_the_original_input_through_the_e2_formatter_and_bodies() {
+    let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
     // Synthetic test value; no credential is loaded from the environment.
     let secret = format!("sk-{}", "a".repeat(32));
     for (call, name, input) in [
@@ -1366,15 +1435,12 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
             serde_json::json!({"code":format!("// {secret}\n{}", "x".repeat(20 * 1024))}),
         ),
     ] {
+        let raw = input.clone();
         let start = activity_start(call, name, input);
-        store.handle().append_event(None, &start).unwrap();
         p.observe_activity(start);
-        let db = storage::Database::open(&storage::StorageConfig {
-            db_path: dir.path().join("host.db"),
-            ..Default::default()
-        })
-        .unwrap();
-        let input = db.tool_start_input(db.last_event_id().unwrap()).unwrap();
+        // A stored row is redacted on its way to the database; the live view is
+        // not, so the expected rendering is the E2 formatter over the original input.
+        let input = Some(storage::history::rows::tool_input(name, &raw, false));
         let expected = p
             .bodies
             .tool(
@@ -1389,6 +1455,7 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
                     detail: None,
                     duration_ms: None,
                 },
+                false,
             )
             .unwrap();
         let tools = activity_snapshot(&p);
@@ -1426,12 +1493,11 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
         };
         let shown = read(&actual.input).unwrap();
         assert_eq!(Some(shown.clone()), read(&expected.input));
-        assert!(!shown.contains(&secret));
-        assert!(shown.contains("[REDACTED:openai-style-key]"));
+        assert!(shown.contains(&secret));
+        assert!(!shown.contains("[REDACTED"));
         if name == "run_js" {
             assert!(!shown.contains("ignored"));
         }
-        assert!(!serde_json::to_string(actual).unwrap().contains(&secret));
     }
     assert_eq!(p.activity_formats.load(Ordering::Relaxed), 3);
     assert!(p.retained_bodies() >= 1);
@@ -1744,7 +1810,7 @@ fn shell_output_event(offset: u64, chunk: &str, status: &str) -> Event {
     })
 }
 #[test]
-fn shell_snapshot_query_scope_masking_and_lag_share_the_publication_boundary() {
+fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
     use workbench_protocol::namespaces::execution::shell::*;
     let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
     let now = tokio::time::Instant::now();
@@ -1779,14 +1845,9 @@ fn shell_snapshot_query_scope_masking_and_lag_share_the_publication_boundary() {
         })
         .collect();
     assert_eq!(jobs.len(), 1);
-    assert!(!jobs[0].command.as_ref().unwrap().contains(&secret));
-    assert!(
-        jobs[0]
-            .command
-            .as_ref()
-            .unwrap()
-            .contains("[REDACTED:openai-style-key]")
-    );
+    // The owner's own client gets the command as the agent wrote it (ADR 0045 §5).
+    assert!(jobs[0].command.as_ref().unwrap().contains(&secret));
+    assert!(!jobs[0].command.as_ref().unwrap().contains("[REDACTED"));
     assert!(!serde_json::to_string(&cut).unwrap().contains("a tail"));
     let scoped = p
         .subscribe_with_snapshot(&Subscribe {

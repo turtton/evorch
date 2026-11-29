@@ -1,4 +1,4 @@
-use super::{Pager, error, storage_error, text};
+use super::{Pager, error, protected_text, storage_error, text};
 use event_bus::{EventKind, MessageEvent};
 use presentation::Resolve;
 use runtime::AgentRuntime;
@@ -15,9 +15,15 @@ use workbench_protocol::{
 #[derive(Clone)]
 enum Source {
     Stored(storage::BodyRef),
-    HostInput { id: String, run: String, bytes: u64 },
+    HostInput {
+        id: String,
+        run: String,
+        bytes: u64,
+    },
     Inline(String),
-    Parts(Vec<Source>),
+    /// The parts, and whether the joined body is masked (history) or shown as the
+    /// agent wrote it (live tool activity).
+    Parts(Vec<Source>, bool),
 }
 #[derive(Clone)]
 struct Entry {
@@ -72,17 +78,29 @@ impl Bodies {
             total_bytes: ByteOffset(bytes),
         })
     }
+    /// `value` cut for a view. Committed history is masked: its text is rendered as
+    /// Markdown whose link targets leave the display, and is read back after a
+    /// credential became known. Live tool activity (`protect` false) is shown as
+    /// the agent wrote it (ADR 0045 §5).
+    fn shown(value: &str, max: usize, protect: bool) -> String {
+        if protect {
+            protected_text(value, max)
+        } else {
+            text(value, max)
+        }
+    }
     pub fn content(
         &self,
         thread: &ThreadId,
         run: &RunId,
         value: &str,
         tokenized: bool,
+        protect: bool,
     ) -> MessageContent {
         if tokenized && let Some(reference) = storage::BodyRef::from_token(value) {
             return self.register(thread, run, Source::Stored(reference), reference.byte_len);
         }
-        let value = text(value, usize::MAX);
+        let value = Self::shown(value, usize::MAX, protect);
         if value.len() <= 16 * 1024 {
             MessageContent::Inline { text: value }
         } else {
@@ -95,12 +113,13 @@ impl Bodies {
         thread: &ThreadId,
         run: &RunId,
         parts: &[(String, bool)],
+        protect: bool,
     ) -> MessageContent {
         match parts {
             [] => MessageContent::Inline {
                 text: String::new(),
             },
-            [(value, tokenized)] => self.content(thread, run, value, *tokenized),
+            [(value, tokenized)] => self.content(thread, run, value, *tokenized, protect),
             _ => {
                 let parts: Vec<_> = parts
                     .iter()
@@ -108,11 +127,11 @@ impl Bodies {
                         if *tokenized && let Some(reference) = storage::BodyRef::from_token(value) {
                             return Source::Stored(reference);
                         }
-                        Source::Inline(text(value, usize::MAX))
+                        Source::Inline(Self::shown(value, usize::MAX, protect))
                     })
                     .collect();
                 let bytes = parts.iter().map(Source::body_bytes).sum();
-                self.register(thread, run, Source::Parts(parts), bytes)
+                self.register(thread, run, Source::Parts(parts, protect), bytes)
             }
         }
     }
@@ -121,6 +140,7 @@ impl Bodies {
         thread: &ThreadId,
         run: &RunId,
         tool: storage::history::ToolRow,
+        protect: bool,
     ) -> Result<ToolCallView, WorkbenchError> {
         // An id joins a call to its parent and to other records, so it is never shortened.
         let id = |value: &str| {
@@ -132,7 +152,7 @@ impl Bodies {
             }
             Ok(value.to_owned())
         };
-        let name = |value: &str| text(value, MAX_NAME_BYTES);
+        let name = |value: &str| Self::shown(value, MAX_NAME_BYTES, protect);
         Ok(ToolCallView {
             tool_name: Some(name(&tool.tool_name))
                 .filter(|name| !name.is_empty())
@@ -143,12 +163,12 @@ impl Bodies {
                 .input
                 .as_ref()
                 .and_then(|input| input.summary.as_deref())
-                .map(|summary| text(summary, MAX_TITLE_BYTES))
+                .map(|summary| Self::shown(summary, MAX_TITLE_BYTES, protect))
                 .filter(|summary| !summary.is_empty()),
             input: tool
                 .input
                 .as_ref()
-                .map(|input| self.parts_content(thread, run, &input.parts)),
+                .map(|input| self.parts_content(thread, run, &input.parts, protect)),
             duration_ms: tool.duration_ms,
             status: if tool.is_error {
                 ToolCallStatus::Failed
@@ -158,7 +178,7 @@ impl Bodies {
             detail: tool
                 .detail
                 .as_ref()
-                .map(|detail| self.parts_content(thread, run, detail)),
+                .map(|detail| self.parts_content(thread, run, detail, protect)),
         })
     }
     /// `None` for a message of a run the protocol cannot name; an error for a tool call
@@ -196,11 +216,11 @@ impl Bodies {
                 input.bytes,
             )
         } else {
-            self.parts_content(thread, &run, &raw.parts)
+            self.parts_content(thread, &run, &raw.parts, true)
         };
         let tool = raw
             .tool
-            .map(|tool| self.tool(thread, &run, tool))
+            .map(|tool| self.tool(thread, &run, tool, true))
             .transpose()?;
         Ok(Some(CommittedMessage {
             thread: thread.clone(),
@@ -513,7 +533,7 @@ impl Source {
         match self {
             Self::Stored(_) | Self::HostInput { .. } => 0,
             Self::Inline(s) => s.len(),
-            Self::Parts(parts) => parts.iter().map(Self::retained_bytes).sum(),
+            Self::Parts(parts, _) => parts.iter().map(Self::retained_bytes).sum(),
         }
     }
     fn body_bytes(&self) -> u64 {
@@ -521,7 +541,7 @@ impl Source {
             Self::Stored(r) => r.byte_len,
             Self::HostInput { bytes, .. } => *bytes,
             Self::Inline(s) => s.len() as u64,
-            Self::Parts(parts) => parts.iter().map(Self::body_bytes).sum(),
+            Self::Parts(parts, _) => parts.iter().map(Self::body_bytes).sum(),
         }
     }
     fn resolve(&self, db: &storage::Database) -> Result<Option<String>, storage::StorageError> {
@@ -531,13 +551,13 @@ impl Source {
                 .host_input_receipts(std::slice::from_ref(id))?
                 .into_iter()
                 .find(|r| r.run_id == *run && r.status == storage::HostInputStatus::Delivered)
-                .map(|r| text(&r.text, usize::MAX))),
+                .map(|r| protected_text(&r.text, usize::MAX))),
             Self::Stored(r) => Ok(db
                 .resolve_bodies(&[*r])?
                 .pop()
                 .and_then(Result::ok)
-                .map(|s| text(&s, usize::MAX))),
-            Self::Parts(parts) => {
+                .map(|s| protected_text(&s, usize::MAX))),
+            Self::Parts(parts, protect) => {
                 let mut body = String::new();
                 for part in parts {
                     match part.resolve(db)? {
@@ -545,7 +565,7 @@ impl Source {
                         None => return Ok(None),
                     }
                 }
-                Ok(Some(text(&body, usize::MAX)))
+                Ok(Some(Bodies::shown(&body, usize::MAX, *protect)))
             }
         }
     }

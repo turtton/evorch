@@ -20,7 +20,7 @@ use workbench_protocol::wire::Revision;
 
 use super::{AreaHandles, ProjectionSource};
 use crate::bootstrap::BootstrapError;
-use crate::queries::{Pager, error, revision, storage_error, text};
+use crate::queries::{Pager, error, protected_text, revision, storage_error, text};
 
 /// The `teams` service, reached from `ingress/namespaces/teams.rs` as
 /// `self.areas.teams`.
@@ -244,7 +244,8 @@ fn task_views(board: &Board) -> Vec<TeamTaskView> {
                 ClaimState::Complete => (TeamTaskState::Complete, None, 0),
             };
             let mut view = TeamTaskView {
-                task_id: text(&task.spec.id, 256),
+                // Masked: the id is sent back to read the task (GetTask).
+                task_id: protected_text(&task.spec.id, 256),
                 state,
                 paths: task
                     .spec
