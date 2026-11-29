@@ -1,11 +1,11 @@
 //! The Projects tab: the toolbar, the projects and their thread trees, drawn with the
 //! embedded workbench's sidebar pieces. Clicks become navigation, intents sent with
 //! the revision the core reported, or changes of this window's view.
+use crate::panes::sidebar_widgets::ProjectSort;
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
 use std::collections::{BTreeSet, HashSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
-use workspace_ui::ProjectSort;
 
 use super::tree::{self, ThreadRow};
 use super::{Dialog, Intent, Requests, SidebarModel, WorkspaceFeature};

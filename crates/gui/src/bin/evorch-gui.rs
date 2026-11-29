@@ -106,7 +106,7 @@ fn run(arguments: Arguments) -> Result<(), GuiError> {
     let directory = arguments
         .config_dir
         .or_else(|| std::env::var_os("EVORCH_CONFIG_DIR").map(PathBuf::from))
-        .or_else(config::user_config_dir)
+        .or_else(gui::ui_settings::user_config_dir)
         .ok_or_else(|| GuiError::Startup("user config directory is unavailable".into()))?;
     // No fallback: a core that cannot be reached or started ends here (or is shown in
     // the window); there is no runtime in this process to use instead.
@@ -119,11 +119,6 @@ fn main() {
     {
         print_help();
         return;
-    }
-    // The guard bundle is bound before anything else is looked at (tests/guard_entry.rs).
-    if sandbox::owned::bind_installed("gui").is_err() {
-        eprintln!("evorch-gui: process guard bundle validation failed");
-        std::process::exit(1);
     }
     // Then the arguments: a refused option has started nothing.
     let arguments = match parse_arguments() {

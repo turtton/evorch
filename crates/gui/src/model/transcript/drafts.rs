@@ -15,7 +15,9 @@ pub(super) const RAW_WINDOW_BYTES: usize = 64 * 1024;
 /// Redacted tail stored in the entry and handed to the renderer, once for the
 /// argument JSON and once for the decoded text.
 pub(super) const PREVIEW_BYTES: usize = 16 * 1024;
+/// The longest credential the core redacts (the core's designed `MAX_CREDENTIAL_BYTES`).
+const LONGEST_CREDENTIAL_BYTES: usize = 8 * 1024;
 /// A window whose start was cut shows nothing within the longest credential
-/// length of that start (see `shown_tail`). That distance, at least the
-/// designed `MAX_CREDENTIAL_BYTES`, must leave room for a whole preview.
-const _: () = assert!(RAW_WINDOW_BYTES - PREVIEW_BYTES >= secret_guard::MAX_CREDENTIAL_BYTES);
+/// length of that start (see `shown_tail`). That distance, at least
+/// [`LONGEST_CREDENTIAL_BYTES`], must leave room for a whole preview.
+const _: () = assert!(RAW_WINDOW_BYTES - PREVIEW_BYTES >= LONGEST_CREDENTIAL_BYTES);

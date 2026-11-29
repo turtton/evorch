@@ -2,11 +2,11 @@
 //! projection since it opened. It is client-local and session-only.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::theme::tokens::ThreadRunPhase;
 use egui::{Color32, Ui};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::views::{ApprovalState, QuestionTarget, RunPhase};
 use workbench_protocol::wire::InstanceEpoch;
-use workspace_ui::ThreadRunPhase;
 
 use super::cache::Cache;
 use crate::panes::notification_widgets::{NotificationRowView, notification_row};

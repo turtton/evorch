@@ -2591,7 +2591,7 @@ mod run_tabs {
         use super::attention::flagged;
         use crate::panes::tab_attention::PaneAttention;
         use crate::theme::icons::{self, with_icon};
-        use workspace_ui::ThreadRunPhase;
+        use crate::theme::tokens::ThreadRunPhase;
         let mut screen = with_subagent();
         screen.open_subagent();
         let [tab] = screen.run_tabs()[..] else {

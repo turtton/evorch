@@ -1,8 +1,7 @@
 //! GUI-independent sidebar state: projects, threads, conversation families and their
 //! persistence.
 //!
-//! The desktop (`workspace-ui` re-exports everything here) and the core's workspace
-//! service (`workbench-host`) share this crate, so there is one definition of what a
+//! The core's workspace service (`workbench-host`) and its tests share this crate, so there is one definition of what a
 //! family or a lineage means. Nothing here draws, spawns or holds a handle
 //! to a runtime, a database or a window.
 

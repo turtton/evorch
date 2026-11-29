@@ -20,7 +20,6 @@
         "gui",
         "browser-cef",
         "evorch-renderer",
-        "workspace-ui",
         "workspace-state",
         "core-client-e2e"
       ],
