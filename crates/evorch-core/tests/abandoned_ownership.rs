@@ -417,7 +417,12 @@ async fn killed_lane(saved: &str) {
                 )),
         "durable receiver receipt"
     );
-    // Shutdown drains producer operations; read durable ACK after the writer closes.
+    // Receiving the supplement proves the receipt committed, not the outbox ACK.
+    // Shutdown stops the receiver and invalidates its delivery lease, so let
+    // the already admitted outbox operation finish before stopping any runs.
+    let producers = host.runtime.producer_gate();
+    producers.close();
+    producers.drained().await;
     host.shutdown().await.unwrap();
     let conn = rusqlite::Connection::open(storage_path).unwrap();
     let (state, receipt): (String, String) = conn.query_row(
