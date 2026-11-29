@@ -9,6 +9,7 @@
 //! - a thread whose detail is not read yet is a root titled by its summary.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::panes::sidebar_widgets::ProjectSort;
 use workbench_protocol::{
     namespaces::workspace::LineageType,
     views::{
@@ -16,7 +17,6 @@ use workbench_protocol::{
         ThreadSummary,
     },
 };
-use workspace_ui::ProjectSort;
 
 use super::SidebarModel;
 use crate::core_client::cache::Cache;

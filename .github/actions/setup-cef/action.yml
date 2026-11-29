@@ -1,6 +1,6 @@
 name: setup-cef
 description: >-
-  Install the pinned CEF distribution for `gui`'s default `cef` feature and put
+  Install the pinned CEF distribution that `evorch-renderer` (`browser-cef`'s `cef` feature) links and put
   libcef.so on the loader path (scripts/setup-cef.sh).
 inputs:
   runtime-path:

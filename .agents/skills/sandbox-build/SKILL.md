@@ -63,10 +63,10 @@ store のパスは flake が決めるので、固定ハッシュを書かない�
 ## ビルド対象の絞り方
 
 - libclang が要るのは `btls-sys` (bindgen)。`providers` → `wreq` 経由なので、`providers` に依存するほぼ全クレートが対象。
-  `workspace-ui` のような葉クレートは libclang も CEF も要らない。
-- CEF が要るのは `gui` (`browser-cef`, default feature `cef`) と、`gui` を dev-dependency に持つ
-  `core-client-e2e`。`CEF_PATH` は wrapper が設定する。`cef-dll-sys` の C++ ラッパーを初回に
-  ビルドするので `cargo check -p gui` は約 4 分かかる。GUI を触らない変更は `-p <crate>` で対象を絞り、
+  `workspace-state` のような葉クレートは libclang も CEF も要らない。
+- CEF が要るのは `browser-cef` (`cef` feature) と `evorch-renderer`、およびそれらに依存する
+  `core-client-e2e` など。`gui` 自体は CEF を要しない。`CEF_PATH` は wrapper が設定する。
+  `cef-dll-sys` の C++ ラッパーを初回にビルドするので CEF を含むビルドは約 4 分かかる。対象を `-p <crate>` で絞り、
   `--workspace` や `--all-targets` を避ける。
 - テストバイナリは `LD_LIBRARY_PATH` に `libcef.so` を要求する。wrapper 経由なら設定済み。
   CEF を実際に起動するテスト (`cef-e2e`) は対象外。docs/browser.md 参照。
@@ -75,7 +75,7 @@ store のパスは flake が決めるので、固定ハッシュを書かない�
 
 - sandbox 内の `cargo` はネットワークに出られない。`--offline` を付ける。
 - 主チェックアウト (`.git` が `bare = true` + `extensions.worktreeConfig`) では、cargo fork が
-  `did not expect repo at .../.git to be bare` で一部クレート (例: `workspace-ui`) のビルドに失敗する。
+  `did not expect repo at .../.git to be bare` で一部クレート (例: `workspace-state`) のビルドに失敗する。
   `git worktree` で作った作業ツリーでは起きない。Worker は worktree で作業する。
 - dev shell の `RUSTC_WRAPPER` は空 (sccache なし)。fork が依存ビルドを `~/.cargo/targets` で共有する。
   `CARGO_TARGET_DIR` は設定しない (fork は無視する)。

@@ -184,11 +184,10 @@ fn installed_fixture() {
     );
 }
 #[test]
-fn three_actual_elf_layouts_ignore_environment_override() {
+fn two_actual_elf_layouts_ignore_environment_override() {
     for (role, relative) in [
         ("cli", "bin/.evorch-wrapped"),
         ("core", "bin/.evorch-core-wrapped"),
-        ("gui", "libexec/evorch-gui-cef/evorch-gui"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let exe = temp.path().join(relative);
@@ -211,21 +210,10 @@ fn three_actual_elf_layouts_ignore_environment_override() {
                     vec!["evorch-core", "process-guard"],
                     vec!["evorch-core", "evorch-process-guard"],
                 ),
-                _ => (
-                    vec!["gui", "browser-cef", "evorch-renderer", "process-guard"],
-                    vec![
-                        "evorch-gui",
-                        "evorch-cef-helper",
-                        "evorch-renderer",
-                        "evorch-process-guard",
-                    ],
-                ),
+                role => unreachable!("{role}"),
             };
             for package in packages {
                 args.extend(["-p", package]);
-            }
-            if role == "gui" {
-                args.extend(["--features", "gui/cef,browser-cef/cef"]);
             }
             for bin in bins {
                 args.extend(["--bin", bin]);

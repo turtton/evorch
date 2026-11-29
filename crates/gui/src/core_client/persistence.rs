@@ -24,13 +24,29 @@ use egui_dock::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workbench_protocol::ids::{ProjectId, RunId, ThreadId};
-use workspace_ui::{SplitDirection, WindowRect};
 
 use super::features::FeatureId;
 use super::local::files::FileTabs;
 use super::run_tabs::{MAX_RESTORED, RunPane};
 use super::shell::{self, CoreTab};
 use crate::dock::{child_path, enforce_min_fraction_left_of};
+
+/// The direction a saved dock split divides in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// A floating window's rectangle, in points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
 
 pub const FILE_NAME: &str = "core-layout.json";
 const VERSION: u32 = 1;

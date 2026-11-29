@@ -2,15 +2,6 @@
 //!
 //! 層構造: `model` (egui 非依存 view model) -> `pty` / `terminal` / `events` (adapter) -> panes/app (Wave 3)。
 
-// The CEF GUI is the only supported GUI build; the code paths for building
-// without it are gone, so refuse the configuration instead of compiling a
-// partial GUI.
-#[cfg(not(feature = "cef"))]
-compile_error!(
-    "gui requires the `cef` feature (on by default): build without --no-default-features; \
-     see docs/browser.md for the CEF distribution"
-);
-
 pub mod attachments;
 mod composer_input;
 pub mod core_client;
@@ -26,5 +17,11 @@ mod pty;
 mod repaint;
 mod restore_metrics;
 mod terminal;
+/// The check verdict the pull request bar computes, for the test that compares it with the
+/// runtime's (`core-client-e2e`).
+pub mod pull_request_checks {
+    pub use crate::panes::pull_request_widgets::{CheckRow, Verdict, verdict_of_labels};
+}
 pub mod theme;
+pub mod ui_settings;
 pub mod window;

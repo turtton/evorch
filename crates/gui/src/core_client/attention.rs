@@ -3,9 +3,9 @@
 //! should read stays flagged until its tab is drawn with the window focused.
 use std::collections::BTreeMap;
 
+use crate::theme::tokens::ThreadRunPhase;
 use workbench_protocol::ids::ThreadId;
 use workbench_protocol::views::RunSummary;
-use workspace_ui::ThreadRunPhase;
 
 use super::cache::Cache;
 use super::run_tabs::{RunTabId, RunTabs};

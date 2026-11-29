@@ -1,75 +1,8 @@
-//! workspace-ui の KeyChord を egui の入力状態へ解決します。
+//! `ui_settings` の KeyChord を egui の入力状態へ解決します。
 
 use std::collections::BTreeMap;
 
-use workspace_ui::{KeyAction, KeybindSettings};
-
-#[derive(Debug, thiserror::Error)]
-pub enum PanelKeybindError {
-    #[error("unknown panel key action: {0}")]
-    Action(String),
-    #[error("invalid panel key chord: {0}")]
-    Chord(String),
-}
-
-pub fn panel_keybinds(
-    base: &KeybindSettings,
-    panel: &config::PanelConfig,
-) -> Result<KeybindSettings, PanelKeybindError> {
-    let mut settings = base.clone();
-    for (name, value) in &panel.keybinds {
-        let action = match name.as_str() {
-            "focus_agent_pane" => KeyAction::FocusAgentPane,
-            "focus_terminal_pane" => KeyAction::FocusTerminalPane,
-            "save_layout" => KeyAction::SaveLayout,
-            "reset_layout" => KeyAction::ResetLayout,
-            "cycle_agent_role" => KeyAction::CycleAgentRole,
-            _ => return Err(PanelKeybindError::Action(name.clone())),
-        };
-        let chord: workspace_ui::KeyChord = value
-            .parse()
-            .map_err(|_| PanelKeybindError::Chord(value.clone()))?;
-        if egui::Key::from_name(&chord.key).is_none() {
-            return Err(PanelKeybindError::Chord(value.clone()));
-        }
-        settings.bindings.insert(action, chord);
-    }
-    Ok(settings)
-}
-
-/// `base` with the `[panel.keybinds]` of the configuration in `config_dir` over it, read
-/// as the embedded workbench reads them (its user layer and the environment; a project
-/// layer cannot set them). A configuration that does not load leaves `base`, as the
-/// embedded workbench then uses the default configuration. A binding that does not
-/// resolve also leaves `base`, with a warning, where the embedded workbench refuses to
-/// start.
-#[must_use]
-pub fn configured_panel_keybinds(
-    base: &KeybindSettings,
-    config_dir: &std::path::Path,
-) -> KeybindSettings {
-    panel_keybinds_from(
-        base,
-        &config::LoadOptions {
-            user_config_dir: Some(config_dir.to_owned()),
-            ..Default::default()
-        },
-    )
-}
-
-fn panel_keybinds_from(base: &KeybindSettings, options: &config::LoadOptions) -> KeybindSettings {
-    let panel = match config::Config::load(options) {
-        Ok(config) => config.panel,
-        Err(error) => {
-            tracing::warn!(%error, "configuration load failed; panel keybinds not applied");
-            return base.clone();
-        }
-    };
-    panel_keybinds(base, &panel).unwrap_or_else(|error| {
-        tracing::warn!(%error, "panel keybinds not applied");
-        base.clone()
-    })
-}
+use crate::ui_settings::{KeyAction, KeybindSettings};
 
 /// 設定されたキーバインドを egui 入力に解決するマッパーです。
 #[derive(Debug, Clone)]
@@ -163,91 +96,9 @@ fn is_letter(key: egui::Key) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Key, Modifiers};
-    use workspace_ui::{KeyAction, KeybindSettings};
-
     use super::Keymap;
-
-    #[test]
-    fn panel_overrides_preserve_unconfigured_bindings() {
-        // Given: a panel override and saved UI defaults.
-        let panel = config::PanelConfig {
-            keybinds: [("save_layout".into(), "Alt+S".into())].into(),
-            ..Default::default()
-        };
-        // When: resolve the panel map.
-        let resolved = super::panel_keybinds(&KeybindSettings::default(), &panel).expect("keys");
-        // Then: configured actions override while other bindings survive.
-        assert_eq!(
-            resolved.bindings[&KeyAction::SaveLayout].to_string(),
-            "Alt+S"
-        );
-        assert_eq!(
-            resolved.bindings[&KeyAction::FocusAgentPane].to_string(),
-            "Ctrl+1"
-        );
-    }
-
-    #[test]
-    fn panel_rejects_unknown_actions_and_keys() {
-        // Given: invalid action or key names.
-        for (action, key) in [
-            ("unknown", "Ctrl+S"),
-            ("focus_tasks_pane", "Ctrl+3"),
-            ("save_layout", "Ctrl+Unknown"),
-        ] {
-            let panel = config::PanelConfig {
-                keybinds: [(action.into(), key.into())].into(),
-                ..Default::default()
-            };
-            // When / Then: no silently ignored binding is accepted.
-            assert!(super::panel_keybinds(&KeybindSettings::default(), &panel).is_err());
-        }
-    }
-
-    fn panel_keybinds_in(config_toml: Option<&str>) -> KeybindSettings {
-        let dir = tempfile::tempdir().unwrap();
-        if let Some(text) = config_toml {
-            std::fs::write(dir.path().join("config.toml"), text).unwrap();
-        }
-        let base = KeybindSettings::default();
-        super::panel_keybinds_from(
-            &base,
-            &config::LoadOptions {
-                user_config_dir: Some(dir.path().to_owned()),
-                env: Some(Default::default()),
-                ..Default::default()
-            },
-        )
-    }
-
-    #[test]
-    fn configured_panel_keybinds_read_the_user_config_and_fall_back_on_errors() {
-        // Given / When: a config.toml that rebinds Save Layout.
-        let resolved = panel_keybinds_in(Some("[panel.keybinds]\nsave_layout = \"Alt+S\"\n"));
-        // Then: it overrides that chord only.
-        assert_eq!(
-            resolved.bindings[&KeyAction::SaveLayout].to_string(),
-            "Alt+S"
-        );
-        assert_eq!(
-            resolved.bindings[&KeyAction::FocusAgentPane].to_string(),
-            "Ctrl+1"
-        );
-        // Given / When: no file, a file that does not parse, an unknown key.
-        // Then: the base bindings, without failing.
-        for text in [
-            None,
-            Some("[panel.keybinds\n"),
-            Some("[panel.keybinds]\nsave_layout = \"Ctrl+Unknown\"\n"),
-        ] {
-            assert_eq!(
-                panel_keybinds_in(text),
-                KeybindSettings::default(),
-                "{text:?}"
-            );
-        }
-    }
+    use crate::ui_settings::{KeyAction, KeybindSettings};
+    use egui::{Key, Modifiers};
 
     fn run_with_key(key: Key, modifiers: Modifiers) -> egui::Context {
         let ctx = egui::Context::default();

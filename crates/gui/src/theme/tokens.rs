@@ -1,6 +1,17 @@
 use egui::Color32;
-use event_bus::AgentRunPhase;
-use workspace_ui::{ThreadRunPhase, ThreadState};
+
+/// The run phases the GUI shows, as one status vocabulary for badges, rows,
+/// tooltips and notifications. `Stopped` is operator-stopped and resumable;
+/// `Waiting` awaits input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadRunPhase {
+    Stopped,
+    Pending,
+    Running,
+    Waiting,
+    Done,
+    Error,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(non_snake_case)]
@@ -198,17 +209,6 @@ pub fn text_style_badge() -> egui::TextStyle {
     egui::TextStyle::Name("badge".into())
 }
 
-pub fn state_color(state: ThreadState) -> Color32 {
-    match state {
-        ThreadState::Active => palette().ACCENT,
-        ThreadState::Stopped => palette().WARNING_FG,
-        ThreadState::Running => palette().RUNNING,
-        ThreadState::Waiting => palette().WAITING,
-        ThreadState::Done => palette().SUCCESS,
-        ThreadState::Error => palette().ERROR_FG,
-    }
-}
-
 pub fn phase_color(phase: ThreadRunPhase) -> Color32 {
     match phase {
         ThreadRunPhase::Pending => palette().TEXT_MUTED,
@@ -217,17 +217,6 @@ pub fn phase_color(phase: ThreadRunPhase) -> Color32 {
         ThreadRunPhase::Done => palette().SUCCESS,
         ThreadRunPhase::Error => palette().ERROR_FG,
         ThreadRunPhase::Stopped => palette().WARNING_FG,
-    }
-}
-
-pub fn agent_phase_color(phase: AgentRunPhase) -> Color32 {
-    match phase {
-        AgentRunPhase::Pending => palette().TEXT_MUTED,
-        AgentRunPhase::Running => palette().RUNNING,
-        AgentRunPhase::Waiting => palette().WAITING,
-        AgentRunPhase::Done => palette().SUCCESS,
-        AgentRunPhase::Error => palette().ERROR_FG,
-        AgentRunPhase::Stopped => palette().WARNING_FG,
     }
 }
 
@@ -257,17 +246,6 @@ pub fn phase_hint(phase: ThreadRunPhase) -> &'static str {
 
 /// How to resume a stopped run; shown on hover instead of a banner.
 pub const STOPPED_HINT: &str = "Stopped — send a message or /continue to resume";
-
-pub fn agent_phase_label(phase: AgentRunPhase) -> &'static str {
-    phase_label(match phase {
-        AgentRunPhase::Pending => ThreadRunPhase::Pending,
-        AgentRunPhase::Running => ThreadRunPhase::Running,
-        AgentRunPhase::Waiting => ThreadRunPhase::Waiting,
-        AgentRunPhase::Done => ThreadRunPhase::Done,
-        AgentRunPhase::Error => ThreadRunPhase::Error,
-        AgentRunPhase::Stopped => ThreadRunPhase::Stopped,
-    })
-}
 
 /// A run its owner cancelled ends in `Error` on the wire but is not a failure.
 pub const CANCELLED_LABEL: &str = "Cancelled";
@@ -387,58 +365,30 @@ mod tests {
         assert_eq!(phase_color(ThreadRunPhase::Running), palette().RUNNING);
         assert_eq!(phase_color(ThreadRunPhase::Waiting), palette().WAITING);
         assert_eq!(phase_color(ThreadRunPhase::Stopped), palette().WARNING_FG);
-        assert_eq!(
-            agent_phase_color(AgentRunPhase::Stopped),
-            palette().WARNING_FG
-        );
-        assert_eq!(agent_phase_color(AgentRunPhase::Running), palette().RUNNING);
-        assert_eq!(agent_phase_color(AgentRunPhase::Waiting), palette().WAITING);
     }
 
     #[test]
-    fn agent_and_thread_phases_share_one_label_and_color() {
-        let pairs = [
-            (AgentRunPhase::Pending, ThreadRunPhase::Pending),
-            (AgentRunPhase::Running, ThreadRunPhase::Running),
-            (AgentRunPhase::Waiting, ThreadRunPhase::Waiting),
-            (AgentRunPhase::Done, ThreadRunPhase::Done),
-            (AgentRunPhase::Error, ThreadRunPhase::Error),
-            (AgentRunPhase::Stopped, ThreadRunPhase::Stopped),
+    fn every_phase_has_its_own_label() {
+        let phases = [
+            ThreadRunPhase::Pending,
+            ThreadRunPhase::Running,
+            ThreadRunPhase::Waiting,
+            ThreadRunPhase::Done,
+            ThreadRunPhase::Error,
+            ThreadRunPhase::Stopped,
         ];
-        for (agent, thread) in pairs {
-            assert_eq!(agent_phase_label(agent), phase_label(thread));
-            assert_eq!(agent_phase_color(agent), phase_color(thread));
-        }
-        let labels: std::collections::HashSet<_> = pairs
+        let labels: std::collections::HashSet<_> = phases
             .iter()
-            .map(|(_, thread)| phase_label(*thread))
+            .map(|phase| phase_label(*phase))
             .chain([CANCELLED_LABEL])
             .collect();
-        assert_eq!(labels.len(), pairs.len() + 1);
+        assert_eq!(labels.len(), phases.len() + 1);
         assert_eq!(phase_label(ThreadRunPhase::Error), "Failed");
         assert_eq!(attention_color(), palette().WARNING_FG);
     }
 
     #[test]
-    fn state_color_is_exhaustive_and_distinct() {
-        let colors = [
-            state_color(ThreadState::Active),
-            state_color(ThreadState::Stopped),
-            state_color(ThreadState::Running),
-            state_color(ThreadState::Waiting),
-            state_color(ThreadState::Done),
-            state_color(ThreadState::Error),
-        ];
-        let distinct: std::collections::HashSet<_> = colors.iter().copied().collect();
-        assert_eq!(distinct.len(), colors.len());
-        assert_eq!(
-            state_color(ThreadState::Running),
-            phase_color(ThreadRunPhase::Running)
-        );
-        assert_eq!(
-            state_color(ThreadState::Waiting),
-            phase_color(ThreadRunPhase::Waiting)
-        );
+    fn status_colors_are_distinct_in_every_preset() {
         for p in [Palette::graphite(), Palette::tokyo_night()] {
             let colors = [
                 p.ACCENT,

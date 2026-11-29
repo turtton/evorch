@@ -594,29 +594,30 @@ mod theme {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ui.toml");
-        let mut written = workspace_ui::UiSettings::default();
-        written.keybinds.bindings.insert(
-            workspace_ui::KeyAction::ResetLayout,
-            "Ctrl+Shift+F9".parse().unwrap(),
-        );
-        written.sidebar_view.project_sort = workspace_ui::ProjectSort::Name;
-        workspace_ui::save_settings(&written, &path).unwrap();
+        std::fs::write(
+            &path,
+            "version = 1\n[keybinds.bindings]\nreset_layout = 'Ctrl+Shift+F9'\n[sidebar_view]\nproject_sort = 'name'\n",
+        )
+        .unwrap();
 
         let mut screen = picker(Some(path.clone()));
         screen.harness.get_by_label("Tokyo Night").click();
         screen.harness.run_steps(2);
 
-        let saved = workspace_ui::load_settings(&path).unwrap();
+        let saved = crate::ui_settings::load_settings(&path).unwrap();
+        assert_eq!(saved.theme_preset, ThemePreset::TokyoNight);
         assert_eq!(
-            saved,
-            workspace_ui::UiSettings {
-                theme_preset: workspace_ui::ThemePresetName::TokyoNight,
-                ..written
-            }
+            saved.keybinds.bindings[&crate::ui_settings::KeyAction::ResetLayout].to_string(),
+            "Ctrl+Shift+F9"
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("project_sort")
         );
         assert!(screen.harness.query_by_label(NO_SETTINGS_PATH).is_none());
         assert_eq!(
-            ThemePreset::from(crate::core_client::ui_settings(dir.path()).theme_preset),
+            crate::core_client::ui_settings(dir.path()).theme_preset,
             ThemePreset::TokyoNight,
             "the next start reads the chosen preset"
         );
@@ -638,7 +639,9 @@ mod theme {
         screen.harness.run_steps(2);
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = \"x\"\n");
-        let error = workspace_ui::load_settings(&path).unwrap_err().to_string();
+        let error = crate::ui_settings::load_settings(&path)
+            .unwrap_err()
+            .to_string();
         screen.harness.get_by_label_contains(&error);
         assert_eq!(
             visuals_of(&screen),

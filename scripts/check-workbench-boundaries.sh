@@ -29,6 +29,15 @@
 #      and core-launcher are the intended way to reach the core and need no
 #      entry. An entry whose dependency is gone is reported as stale
 #      (a warning; a failure when WORKBENCH_BOUNDARY_STALE_ALLOWLIST=fail).
+#      The walk from gui and evorch through crates outside the workspace is
+#      checked too: such a relay must not reach a workspace crate that the
+#      allowlist would refuse as a direct dependency. Every package in the
+#      metadata may declare a path dependency only from a workspace member to a
+#      member directory (optional, target-specific and unused-feature
+#      declarations included), so a local non-member crate cannot hide an
+#      internal one at any depth. Not guaranteed: an unused [patch] or
+#      [replace] target (not in the metadata, not in any build) and a git or
+#      registry copy of an internal crate (a separate package).
 #      Because those four are exempt, core-instance must reach no other workspace
 #      crate and core-launcher only core-instance, workbench-client and
 #      workbench-protocol (checked once the crates exist).
@@ -137,6 +146,11 @@ fi
 # "resolved" edges come from the resolve graph (package ids); "declared" edges
 # come from each manifest and so also cover optional and target-specific
 # dependencies that the resolved graph may leave out.
+# Every value taken from the metadata that is free text (a target cfg, a path, a
+# rename) is JSON-encoded where it is printed, so a tab or a newline in it cannot
+# shift the columns that the awk rules below read. Names, versions and kinds
+# cannot hold one (cargo refuses them). Verdicts that need such a value are
+# reached in jq itself (path_violations.jq) and print finished lines.
 cat > "$work/edges.jq" <<'JQ'
 . as $m
 | if $m.resolve == null then error("metadata has no resolve graph; run cargo metadata without --no-deps") else . end
@@ -145,12 +159,12 @@ cat > "$work/edges.jq" <<'JQ'
 | ($m.workspace_members | map($byid[.].name)) as $ws
 | def pkg_label($p): if $wsid[$p.id] then $p.name else "\($p.name)@\($p.version)" end;
   def note($optional; $target):
-    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target)" else empty end)] | join(", ");
+    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target | tojson)" else empty end)] | join(", ");
   ($ws[] | "W\t\(.)"),
   ($m.resolve.nodes[] | . as $n | $byid[$n.id] as $from
     | $n.deps[] | . as $d | $byid[$d.pkg] as $to
     | $d.dep_kinds[]
-    | "E\t\(pkg_label($from))\t\(pkg_label($to))\t\(.kind // "normal")\tresolved\(if .target then ", target \(.target)" else "" end)"),
+    | "E\t\(pkg_label($from))\t\(pkg_label($to))\t\(.kind // "normal")\tresolved\(if .target then ", target \(.target | tojson)" else "" end)"),
   ($m.packages[] | select($wsid[.id]) | . as $p | .dependencies[]
     | . as $d
     | ($d.kind // "normal") as $kind
@@ -368,6 +382,78 @@ ratchet_violations() {
     }' "$work/allow.tsv" "$work/edges.tsv"
 }
 ratchet_violations >> "$violations"
+
+# Rule 7, relays. The allowlist above sees only the direct workspace
+# dependencies of gui and evorch. A crate outside the workspace (a path
+# dependency that is not a member, or a third-party crate) that itself depends
+# on a workspace crate would hide that crate from it, so walk from each of the
+# two crates through every non-member crate and report each workspace crate the
+# walk reaches, with the path. Workspace members are not entered: the client
+# crates are checked by their own closure rules and an allowlisted dependency
+# is the ratchet's to remove. Dev edges count only at the root.
+relay_violations() {
+  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " '
+    $1 == "W" { ws[$2] = 1 }
+    $1 == "E" { n++; from[n] = $2; to[n] = $3; kind[n] = $4; note[n] = $5; out[$2] = out[$2] " " n }
+    END {
+      for (root in ws) {
+        if (!index(roots, " " root " ")) continue
+        delete seen; delete via; delete reported
+        queue[1] = root; head = 1; tail = 1; seen[root] = 1
+        while (head <= tail) {
+          node = queue[head++]
+          m = split(out[node], idx, " ")
+          for (k = 1; k <= m; k++) {
+            i = idx[k]
+            if (kind[i] == "dev" && node != root) continue
+            t = to[i]
+            if (t in ws) {
+              if (node == root || index(free, " " t " ") || (t in reported)) continue
+              reported[t] = 1
+              path = " -> " t " [" kind[i] "; " note[i] "]"; cur = node
+              while (cur != root) {
+                j = via[cur]
+                path = " -> " cur " [" kind[j] "; " note[j] "]" path
+                cur = from[j]
+              }
+              print "VIOLATION: " root " reaches workspace crate " t " through a crate outside the workspace (a relay does not hide it from the ratchet): " root path
+              continue
+            }
+            if (t in seen) continue
+            seen[t] = 1; via[t] = i; queue[++tail] = t
+          }
+        }
+      }
+    }' "$work/edges.tsv"
+}
+relay_violations >> "$violations"
+
+# Rule 7, path dependencies. Whatever the walks above can reach, a path
+# dependency is how a local crate that is not a workspace member (a vendored
+# patch, a relay) could hide an internal crate. Every package in the metadata
+# is checked: a path dependency must be declared by a workspace member and name
+# a member directory, whatever its kind, optional flag, target or rename. A
+# declaration that no enabled feature turns on is checked too. The walks above
+# remain for a [patch] that points a third-party dependency at a member.
+# Not covered: the target of an unused [patch] or [replace] (it is not in the
+# metadata and not in any build), and a git or registry copy of an internal
+# crate (a separate package, outside this graph).
+cat > "$work/path_violations.jq" <<'JQ'
+. as $m
+| ($m.packages | map({key: .id, value: .}) | from_entries) as $byid
+| ($m.workspace_members | map({key: ., value: true}) | from_entries) as $wsid
+| ($m.workspace_members | map($byid[.].manifest_path | sub("/Cargo.toml$"; ""))) as $memberdirs
+| def pkg_name($p): if $wsid[$p.id] then $p.name else "\($p.name)@\($p.version)" end;
+  def note($optional; $target):
+    ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target | tojson)" else empty end)] | join(", ");
+  $m.packages[] | . as $p | .dependencies[] | select(.source == null) | . as $d
+  | select((($wsid[$p.id] // false) and ($memberdirs | index($d.path // "")) != null) | not)
+  | "VIOLATION: \(pkg_name($p)) declares path dependency \($d.name) [\($d.kind // "normal"); \(note($d.optional; $d.target))\(if $d.rename then "; rename \($d.rename | tojson)" else "" end)] at \($d.path // "" | tojson), which is not a workspace member directory declared by a member (path dependencies go from a member to a member; a local crate outside the workspace could hide an internal crate)"
+JQ
+path_violations() {
+  jq -r -f "$work/path_violations.jq" "$work/metadata.json"
+}
+path_violations >> "$violations"
 
 closure_violations "$PROTOCOL" "" >> "$violations"
 closure_violations "$CLIENT" "$PROTOCOL $TEST_LEAF" >> "$violations"

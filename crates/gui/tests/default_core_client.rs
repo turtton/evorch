@@ -44,7 +44,6 @@ fn install() -> Install {
     fs::create_dir(&bin).unwrap();
     let exe = bin.join("evorch-gui");
     fs::copy(std::env::var_os("CARGO_BIN_EXE_evorch-gui").unwrap(), &exe).unwrap();
-    test_support::guard_bundle::bind_copy(&exe, "gui").unwrap();
     let config = dir.path().join("config");
     fs::create_dir(&config).unwrap();
     Install {

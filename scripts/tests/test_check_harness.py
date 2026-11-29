@@ -94,7 +94,6 @@ class HarnessTests(unittest.TestCase):
             (bin_dir / name).symlink_to(dispatch)
         (scripts / "check-cache-contracts.sh").symlink_to(dispatch)
         (scripts / "guard-cargo.sh").symlink_to(dispatch)
-        (scripts / "tests" / "test_gui_requires_cef.sh").symlink_to(dispatch)
         self.trace = self.root / "trace.jsonl"
         self.env = {
             **os.environ,
@@ -144,7 +143,6 @@ class HarnessTests(unittest.TestCase):
             FOCUSED_SELECTIONS,
             [["test", "-p", "tools", "-p", "sandbox", "--doc"]],
         )
-        self.assertNotIn("test_gui_requires_cef.sh", [command[0] for command in commands])
 
     def test_full_retains_workspace_and_optional_feature_doctests(self):
         result, commands = self.invoke("full")
@@ -158,7 +156,6 @@ class HarnessTests(unittest.TestCase):
                 ["test", "-p", "event-bus", "--features", "otel-exporter", "--doc"],
             ],
         )
-        self.assertIn(["test_gui_requires_cef.sh"], commands)
 
     def test_runner_failure_stops_later_groups_and_reports_its_log(self):
         result, commands = self.invoke("focused", fail="all")

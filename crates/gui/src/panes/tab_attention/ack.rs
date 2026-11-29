@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use workspace_ui::ThreadRunPhase;
+use crate::theme::tokens::ThreadRunPhase;
 
 /// Opaque render token, bound to one pane/thread model lifetime.
 #[derive(Debug, Clone)]

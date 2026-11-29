@@ -26,6 +26,7 @@ mod transcript;
 pub mod transcript_shell_output;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
+use crate::ui_settings::KeyAction;
 use connection::Action;
 use std::{
     collections::BTreeMap,
@@ -40,7 +41,6 @@ use workbench_protocol::{
     handshake::{BuildInfo, Capability},
     ids::*,
 };
-use workspace_ui::KeyAction;
 
 #[derive(Default)]
 pub struct Draft {
@@ -276,8 +276,8 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
     let options = crate::window::native_options(&title);
     let settings = ui_settings(&config_dir);
     let ui_settings_path = config_dir.join("ui.toml");
-    let theme_preset = crate::theme::style::ThemePreset::from(settings.theme_preset);
-    let keybinds = crate::keymap::configured_panel_keybinds(&settings.keybinds, &config_dir);
+    let theme_preset = settings.theme_preset;
+    let keybinds = crate::ui_settings::configured_panel_keybinds(&settings.keybinds, &config_dir);
     eframe::run_native(
         &title,
         options,
@@ -315,14 +315,14 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
 
 /// The workbench's UI settings (theme and keymap), shared with the embedded one: a file
 /// that does not load gives the defaults, as in the embedded workbench.
-fn ui_settings(config_dir: &std::path::Path) -> workspace_ui::UiSettings {
+fn ui_settings(config_dir: &std::path::Path) -> crate::ui_settings::UiSettings {
     let path = config_dir.join("ui.toml");
     if !path.exists() {
-        return workspace_ui::UiSettings::default();
+        return crate::ui_settings::UiSettings::default();
     }
-    workspace_ui::load_settings(&path).unwrap_or_else(|error| {
+    crate::ui_settings::load_settings(&path).unwrap_or_else(|error| {
         tracing::warn!(%error, "UI settings load failed; using Graphite defaults");
-        workspace_ui::UiSettings::default()
+        crate::ui_settings::UiSettings::default()
     })
 }
 
@@ -330,11 +330,11 @@ fn ui_settings(config_dir: &std::path::Path) -> workspace_ui::UiSettings {
 /// client has no use for: a chord bound to it is left to the terminal and the widgets.
 /// `settings` are those of `ui.toml` with `config.toml`'s `[panel.keybinds]` over them,
 /// as the embedded workbench merges them.
-fn core_keymap(settings: &workspace_ui::KeybindSettings) -> crate::keymap::Keymap {
+fn core_keymap(settings: &crate::ui_settings::KeybindSettings) -> crate::keymap::Keymap {
     let mut settings = settings.clone();
     settings
         .bindings
-        .remove(&workspace_ui::KeyAction::CycleAgentRole);
+        .remove(&crate::ui_settings::KeyAction::CycleAgentRole);
     crate::keymap::Keymap::from_settings(&settings)
 }
 
@@ -396,7 +396,7 @@ impl CoreClientScreen {
             subagents: subagent_panes::SubagentWatch::default(),
             attention: attention::TabAttention::default(),
             local: local::LocalPanes::default(),
-            keymap: core_keymap(&workspace_ui::KeybindSettings::default()),
+            keymap: core_keymap(&crate::ui_settings::KeybindSettings::default()),
             store: None,
             window_rects: persistence::WindowRects::default(),
             restore: None,
@@ -1784,6 +1784,9 @@ mod keymap_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ui.toml"), "version = \"x\"").unwrap();
 
-        assert_eq!(ui_settings(dir.path()), workspace_ui::UiSettings::default());
+        assert_eq!(
+            ui_settings(dir.path()),
+            crate::ui_settings::UiSettings::default()
+        );
     }
 }

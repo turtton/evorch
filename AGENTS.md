@@ -99,8 +99,9 @@ mismatch. Revisit this policy before cutting a v1 release.
   `scripts/reproduce-under-limits.sh` (see the `test-policy` skill, "flaky や hang の再現");
   never generate load outside a limited scope. It needs host `systemd-run`, so inside
   the sandbox ask for approval to run it unsandboxed.
-- `gui` enables CEF by default, so cargo builds of it need the CEF distribution.
-  The default Nix dev shell sets `CEF_PATH` and `LD_LIBRARY_PATH` for it, but a
+- `gui` links no CEF; `evorch-renderer` and `browser-cef` (its `cef` feature) do,
+  so cargo builds of them need the CEF distribution. The default Nix dev shell
+  sets `CEF_PATH` and `LD_LIBRARY_PATH` for it, but a
   sandbox does not inherit them: pass both explicitly (docs/browser.md,
   `scripts/setup-cef.sh`). The `sandbox-build` skill gives a wrapper that
   loads the whole dev shell environment (also `LIBCLANG_PATH`) in a sandbox.

@@ -3,10 +3,10 @@
 
 pub mod ack;
 
+use crate::theme::tokens::ThreadRunPhase;
 use egui::Color32;
 use egui_dock::TabStyle;
 use workbench_protocol::views::RunPhase;
-use workspace_ui::ThreadRunPhase;
 
 use crate::theme::tokens::palette;
 use ack::AttentionAck;
