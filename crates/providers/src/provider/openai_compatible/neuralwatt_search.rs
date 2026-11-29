@@ -94,32 +94,24 @@ async fn read_error_body(mut response: reqwest::Response) -> Body {
 /// returns that judgement; `None` if the stream ends first. Frames that cannot change the
 /// result are dropped as they arrive, so nothing is kept between frames and the length of
 /// the stream is not a condition. What is bounded is one block (from a blank line to the
-/// next, counted whether or not it becomes a frame) by [`classify::FRAME_LIMIT`].
+/// next, whether or not it becomes a frame): the parser that assembles it reports its size,
+/// so what ends a block is decided in one place, by [`classify::FRAME_LIMIT`].
 async fn read_stream(response: reqwest::Response, max_results: usize) -> Body {
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::new();
-    // Bytes since the last blank line, and whether the next piece starts a line (a chunk
-    // can end in the middle of one).
-    let mut block = 0usize;
-    let mut at_line_start = true;
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => return read_failure(error),
         };
+        // One line at a time, so that the size is seen before a block can grow past it.
         for piece in chunk.split_inclusive(|byte| *byte == b'\n') {
-            let blank = at_line_start && piece.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
-            at_line_start = piece.ends_with(b"\n");
-            block = block.saturating_add(piece.len());
-            if block > classify::FRAME_LIMIT {
-                return Body::Oversized;
-            }
             let frames = match parser.feed(piece) {
                 Ok(frames) => frames,
                 Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
             };
-            if blank {
-                block = 0;
+            if parser.pending_block_len() > classify::FRAME_LIMIT {
+                return Body::Oversized;
             }
             for frame in frames {
                 if let Some(judged) = classify::judge_frame(&frame, max_results) {

@@ -858,6 +858,20 @@ async fn row_1_comment_blocks_beyond_the_frame_limit_in_total_do_not_fail_a_comp
     assert_eq!(recorded, 1, "usage is recorded once");
 }
 
+// Given: one comment block of exactly 16 MiB (or one byte more) ended by a CRLF blank line,
+//        and then a correct completed frame
+// When: the stream is judged
+// Then: the block at the limit is accepted and one byte more is not
+#[tokio::test]
+async fn row_1_a_block_of_exactly_the_frame_limit_is_accepted() {
+    let limit = 16 * 1024 * 1024;
+    let block = |len: usize| format!(":{}\r\n\r\n{}", "c".repeat(len - 3), good_completed());
+    let (result, _) = search_counting_usage(open_ended_sse(&block(limit)), false).await;
+    assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+    let (result, _) = search_counting_usage(open_ended_sse(&block(limit + 1)), false).await;
+    assert_eq!(outcome(&result), Outcome::Failed, "{result:?}");
+}
+
 // Given: a very large number of small events before the completed frame
 // When: the stream is judged
 // Then: it succeeds; nothing is held between frames, so the count of events is not a condition
@@ -1136,9 +1150,18 @@ async fn row_5_responses_that_never_complete_cleanly_fail_without_the_fallback()
             sse_reply(&sse([completed_with(json!({"id":"r","status":true,
                 "output":[search_call(), message()],"usage":usage_block()}))])),
         ),
+        // A valid completion follows, so it is the limit that fails these.
         case(
             "one block beyond the frame limit",
-            sse_reply(&format!("data: {{\"type\":\"response.mystery\",\"pad\":\"{}\"}}\n\n", "z".repeat(17 * 1024 * 1024))),
+            sse_reply(&format!(
+                "data: {{\"type\":\"response.mystery\",\"pad\":\"{}\"}}\n\n{}",
+                "z".repeat(17 * 1024 * 1024),
+                good_completed()
+            )),
+        ),
+        case(
+            "lines of two carriage returns never end a block",
+            sse_reply(&format!("{}\n{}", "\r\r\n".repeat(6 * 1024 * 1024), good_completed())),
         ),
         case(
             "completed with a status other than completed",
