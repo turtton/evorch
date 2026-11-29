@@ -61,11 +61,19 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
     harness.runtime = harness
         .runtime
         .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
-    let run = harness.runtime.delegate_background(
-        Role::Worker,
-        "Read the fixture, then check.".into(),
-        RunConfig::default(),
-    );
+    let project = RunConfig {
+        project_root: Some(file_dir.path().to_owned()),
+        ..RunConfig::default()
+    };
+    let run = harness
+        .runtime
+        .delegate_chat(
+            "redacted-read",
+            Role::Worker,
+            "Read the fixture, then check.".into(),
+            project.clone(),
+        )
+        .unwrap();
     let run_id = run.to_string();
     let mut events = Vec::new();
     loop {
@@ -172,6 +180,53 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
         assert_eq!(part["text"], canonical["text"]);
     }
     verify_trace(&harness, run, &events, 0);
+
+    harness.mock.enqueue([
+        ScriptedResponse::tool_call(
+            "inspect",
+            MODEL,
+            0,
+            "read-thread",
+            "thread_read",
+            [json!({"thread":"redacted-read", "view":"messages", "run":run_id}).to_string()],
+        ),
+        ScriptedResponse::tool_call(
+            "search",
+            MODEL,
+            0,
+            "grep-thread",
+            "thread_grep",
+            [json!({"thread":"redacted-read", "pattern":"[REDACTED:github-token]", "kinds":["tool_result"]}).to_string()],
+        ),
+        text_response("Done inspecting."),
+    ]);
+    let audit = harness
+        .runtime
+        .delegate_chat(
+            "redaction-audit",
+            Role::Worker,
+            "Inspect the saved result.".into(),
+            project,
+        )
+        .unwrap();
+    assert_eq!(harness.runtime.wait(audit).await, Ok(AgentRunPhase::Done));
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 6);
+    for (request, call_id) in [(&requests[4], "read-thread"), (&requests[5], "grep-thread")] {
+        assert!(!request.to_string().contains(&fixture));
+        let content = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == call_id)
+            .unwrap()["content"]
+            .as_str()
+            .expect("a saved redaction marker does not add a second notice");
+        assert!(
+            content.contains("[REDACTED:github-token]"),
+            "no redacted result material in {call_id}"
+        );
+    }
 }
 
 fn canonical_read_parts(messages: &[Value]) -> &[Value] {

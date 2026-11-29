@@ -136,9 +136,9 @@ fn artifact_only_replacement_still_marks_the_returned_capture() {
 #[cfg(test)]
 #[test]
 fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text() {
-    let first = ["gh", "p_", &"a".repeat(36)].concat();
+    let first = ["AK", "IA", &"A".repeat(16)].concat();
     let second = ["gh", "o_", &"b".repeat(36)].concat();
-    let plain = ToolResult::success(format!("{first},{second}\n{}", "data\n".repeat(600)));
+    let plain = ToolResult::success(format!("{first}{second}\n{}", "data\n".repeat(600)));
     let mut structured = ToolResult::success(
         serde_json::json!({"answer":format!("\n{second}"),"padding":"data".repeat(6000)})
             .to_string(),

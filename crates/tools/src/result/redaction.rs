@@ -77,11 +77,16 @@ mod tests {
     fn adjacent_shapes_known_value_and_multiline_key_reach_a_fixed_point() {
         let known = ["fixture", "-known"].concat();
         let redactor = SecretRedactor::with_known_values([known.clone()]);
-        let first = ["gh", "p_", &"a".repeat(36)].concat();
+        let first = ["AK", "IA", &"A".repeat(16)].concat();
         let second = ["gh", "o_", &"b".repeat(36)].concat();
         let label = ["PRIVATE", " KEY"].concat();
         let text = format!(
-            "{first},{second} {known}\n-----BEGIN {label}-----\nline\n-----END {label}-----"
+            "{first}{second} {known}\n-----BEGIN {label}-----\nline\n-----END {label}-----"
+        );
+        assert!(
+            !redactor
+                .redaction_counts(&redactor.redact(&text).text)
+                .is_empty()
         );
         let safe = redact_agent_text(&redactor, &text);
         assert!(!safe.omitted);
