@@ -99,8 +99,20 @@ async fn wait_stage(core: &RestartCoordinator, stage: PreparationStage) {
     let mut changed = core.subscribe();
     let mut runtime_changed = core.0.runtime.subscribe_restart_state();
     loop {
-        if core.0.state.lock().unwrap().preparation_stage == stage {
-            return;
+        {
+            let state = core.0.state.lock().unwrap();
+            if state.preparation_stage == stage {
+                return;
+            }
+            assert!(
+                !matches!(
+                    state.phase,
+                    RestartPhase::Running | RestartPhase::FailedClosed | RestartPhase::ShuttingDown
+                ),
+                "ended before {stage:?} in {:?}: {:?}",
+                state.phase,
+                state.diagnostics.back(),
+            );
         }
         tokio::select! {
             change = changed.changed() => change.unwrap(),
@@ -283,7 +295,14 @@ fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
     }
 }
 
-struct HeldShell(Model);
+#[derive(Default)]
+struct HeldShell {
+    model: Model,
+    second_entered: Notify,
+    second_release: Notify,
+    third_entered: Notify,
+    third_release: Notify,
+}
 
 #[async_trait::async_trait]
 impl runtime::AgentModel for HeldShell {
@@ -291,10 +310,10 @@ impl runtime::AgentModel for HeldShell {
         false
     }
     fn selected_model(&self, role: runtime::Role, hint: Option<&str>) -> String {
-        self.0.selected_model(role, hint)
+        self.model.selected_model(role, hint)
     }
     fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
-        self.0.checkpoint_provider_input(run)
+        self.model.checkpoint_provider_input(run)
     }
     async fn complete(
         &self,
@@ -303,8 +322,22 @@ impl runtime::AgentModel for HeldShell {
         messages: &[providers::Message],
         tools: &[providers::ToolSpec],
     ) -> Result<providers::ChatResponse, RuntimeError> {
-        let mut response = self.0.complete(invocation, role, messages, tools).await?;
-        if self.0.0.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+        match self.model.0.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => {
+                self.second_entered.notify_one();
+                self.second_release.notified().await;
+            }
+            2 => {
+                self.third_entered.notify_one();
+                self.third_release.notified().await;
+            }
+            _ => {}
+        }
+        let mut response = self
+            .model
+            .complete(invocation, role, messages, tools)
+            .await?;
+        if self.model.0.load(std::sync::atomic::Ordering::SeqCst) == 1 {
             response.message.content = vec![providers::ContentBlock::ToolUse {
                 id: "held-shell".into(),
                 name: "shell".into(),
@@ -319,8 +352,8 @@ impl runtime::AgentModel for HeldShell {
 #[tokio::test]
 async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
     use std::io::Read;
-    let model = Arc::new(HeldShell(Model::default()));
-    let (dir, mut host) = boot_composition(model, true).await;
+    let model = Arc::new(HeldShell::default());
+    let (dir, mut host) = boot_composition(model.clone(), true).await;
     let root = dir.path().canonicalize().unwrap();
     for file in ["entered", "held"] {
         assert!(
@@ -364,6 +397,7 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
             break;
         }
     }
+    model.second_entered.notified().await;
     let core = RestartCoordinator::new(&host);
     let clock = ManualClock::pause().await;
     let id = core
@@ -378,6 +412,7 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
     wait_stage(&core, PreparationStage::SafePoints).await;
     let mut changed = host.runtime.subscribe_restart_state();
     tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
+    model.second_release.notify_one();
     loop {
         if host.runtime.restart_blockers().iter().any(|blocker| {
             blocker.run == run
@@ -404,6 +439,8 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
     assert!(tool.reason().contains("all shell descendants"));
 
     drop(clock);
+    // The reopened loop resumed normally, not by replaying the shell call.
+    model.third_entered.notified().await;
     let retry = core.request_planned(recipes(run)).unwrap();
     assert_ne!(retry, id);
     wait_stage(&core, PreparationStage::SafePoints).await;
@@ -420,6 +457,7 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
         .await
         .unwrap();
     assert_eq!(terminal.state, tools::ShellJobState::Terminal);
+    model.third_release.notify_one();
     core.wait_sealed(retry).await.unwrap();
     let context = host.runtime.run_context_view(run).unwrap().unwrap();
     let shell_results = context

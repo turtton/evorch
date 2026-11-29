@@ -347,7 +347,7 @@ impl RestartCoordinator {
     ) -> Result<RestartId, RuntimeError> {
         self.request_at_boundary(
             recipes,
-            preparation_limit,
+            policy,
             recipe_source,
             operation,
             ledger,
@@ -358,7 +358,7 @@ impl RestartCoordinator {
     fn request_at_boundary(
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
-        preparation_limit: std::time::Duration,
+        policy: impl Into<PreparationPolicy>,
         #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
         #[cfg(not(target_os = "linux"))] _: Option<()>,
         operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,

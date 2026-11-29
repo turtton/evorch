@@ -206,6 +206,8 @@ impl LocalTargets {
 fn incompatible(snapshot_format: u32) -> AdminFailure {
     error(
         ErrorCode::InvalidRequest,
-        &format!("restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; a build using an older format cannot be a restart target)"),
+        &format!(
+            "restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; a build using an older format cannot be a restart target)"
+        ),
     )
 }
