@@ -49,7 +49,8 @@ pub(super) async fn list_chat_models(
     base_url: &str,
     auth: &ProviderAuth,
 ) -> Result<Vec<String>, ProviderError> {
-    let request = build_http_client_without_redirects(Some(CATALOG_TIMEOUT))?
+    let request = build_http_client_without_redirects(Some(CATALOG_TIMEOUT))
+        .map_err(sanitize)?
         .get(gateway.models_url(base_url))
         .bearer_auth(&auth.api_key);
     let list: ModelList = crate::models::fetch_list(request).await.map_err(sanitize)?;

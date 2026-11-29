@@ -19,14 +19,17 @@ use crate::{
 pub(crate) struct SearchDialect {
     /// Provider name used in error details.
     pub(crate) label: &'static str,
-    /// Whether a structured error object explicitly rejects the search tool.
-    pub(crate) explicit_unsupported: fn(&Value, bool) -> bool,
+    /// Whether an error object delivered inside the stream (an `error` or
+    /// `response.failed` event) explicitly rejects the search tool.
+    pub(crate) explicit_unsupported: fn(&Value) -> bool,
     /// Probe an endpoint that may not implement the completion format.
     ///
-    /// A fully read response without a completed `web_search_call` and at least one
-    /// safe citation (or that cannot be interpreted) is reported as
-    /// [`HostedWebSearchError::Unsupported`] instead of a protocol error, and a missing
-    /// usage block is tolerated. Explicit provider errors are never reclassified.
+    /// A successful response the client judged incompatible (no completed
+    /// `web_search_call`, no safe citation, or content it cannot interpret) is reported
+    /// as [`HostedWebSearchError::Unsupported`] instead of a protocol error, and a
+    /// missing usage block is tolerated. That judgment is made on what was read up to
+    /// the first frame that cannot be a compatible search, not on a fully read body.
+    /// Explicit provider errors are never reclassified.
     pub(crate) probe_compatibility: bool,
 }
 
@@ -115,6 +118,13 @@ impl SearchStream {
                 if let Some(status) = response.get("status")
                     && status != "completed"
                 {
+                    // A response that did not complete and says why is the provider's
+                    // answer, not a format the client failed to understand.
+                    if dialect.probe_compatibility
+                        && response.get("error").is_some_and(|error| !error.is_null())
+                    {
+                        return Err(dialect.invalid("request failed").into());
+                    }
                     return Err(dialect.incompatible("response is not completed"));
                 }
                 // Some subscription responses omit streamed items from the
@@ -156,21 +166,17 @@ impl SearchStream {
                 }));
             }
             "response.failed" | "error" => {
-                // `nested` tells whether the error object sat under an `error` key or the
-                // event itself was taken for it.
-                let (error, nested) = if event == "response.failed" {
-                    (&value["response"]["error"], true)
+                let error = if event == "response.failed" {
+                    &value["response"]["error"]
                 } else {
-                    value
-                        .get("error")
-                        .map_or((&value, false), |error| (error, true))
+                    value.get("error").unwrap_or(&value)
                 };
                 let status = value
                     .get("status")
                     .or_else(|| value.get("status_code"))
                     .and_then(Value::as_u64);
                 if status.is_none_or(|status| status == 400)
-                    && (dialect.explicit_unsupported)(error, nested)
+                    && (dialect.explicit_unsupported)(error)
                 {
                     return Err(HostedWebSearchError::Unsupported);
                 }

@@ -177,12 +177,6 @@ async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallba
             stream(sse([json!({"type":"response.incomplete","response":{}})])),
         ),
         (
-            "unsupported tool in the stream",
-            stream(sse([
-                json!({"type":"error","error":{"code":"unsupported_tool_type","message":"x"}}),
-            ])),
-        ),
-        (
             "blank call id",
             stream(sse([completed(json!([
                 json!({"type":"web_search_call","id":"  \t","status":"completed","action":{"type":"search"}}),
@@ -197,10 +191,9 @@ async fn responses_that_are_not_a_compatible_completed_search_ask_for_the_fallba
             ]))])),
         ),
         (
-            "unsupported tool in a JSON body with a success status",
-            ResponseTemplate::new(200).set_body_json(
-                json!({"error":{"code":"unsupported_tool_type","message":"x","type":"invalid_request_error"}}),
-            ),
+            "a long text-only stream",
+            stream(sse([completed(json!([json!({"type":"message","id":"m","role":"assistant",
+                "status":"completed","content":[{"type":"output_text","text":"x".repeat(100_000)}]})]))])),
         ),
         (
             "unsupported tool status",
@@ -275,6 +268,16 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
             400,
         ),
     ];
+    // A 400 too large to read whole is an ordinary rejection, not an unsupported tool.
+    let mut cases = cases;
+    cases.push((
+        "400 too large to read",
+        rejected(
+            400,
+            json!({"error":{"code":"unsupported_tool_type","message":"x".repeat(100_000)}}),
+        ),
+        400,
+    ));
     for (name, response, status) in cases {
         let (result, server) = search(response, None).await;
         match result {
@@ -309,6 +312,52 @@ async fn explicit_provider_errors_never_ask_for_the_fallback() {
         (
             "typeless SSE error event",
             stream(sse([json!({"error":{"code":"invalid_api_key","message":"bad key"}})])),
+        ),
+        (
+            "unsupported tool inside an SSE error event",
+            stream(sse([
+                json!({"type":"error","error":{"code":"unsupported_tool_type","message":"x"}}),
+            ])),
+        ),
+        (
+            "unsupported tool inside response.failed",
+            stream(sse([json!({"type":"response.failed","response":{"error":{
+                "code":"unsupported_tool_type","message":"x"}}})])),
+        ),
+        (
+            "unsupported tool inside a typeless SSE event",
+            stream(sse([json!({"error":{"code":"unsupported_tool_type","message":"x"}})])),
+        ),
+        (
+            "unsupported tool inside a JSON body with a success status",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"error":{"code":"unsupported_tool_type","message":"x","type":"invalid_request_error"}}),
+            ),
+        ),
+        (
+            "a response that did not complete and names its error",
+            stream(sse([json!({"type":"response.completed","response":{"id":"r","status":"failed",
+                "error":{"code":"invalid_api_key","message":"bad key"},"output":[],
+                "usage":{"input_tokens":1,"output_tokens":0}}})])),
+        ),
+        (
+            "an auth error too large to keep whole",
+            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"invalid_api_key",
+                "message":"bad key ".repeat(20_000),"type":"authentication_error"}})),
+        ),
+        (
+            "a model error too large to keep whole",
+            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"model_not_found",
+                "message":"no model ".repeat(20_000)}})),
+        ),
+        (
+            "unsupported tool in an error too large to keep whole",
+            ResponseTemplate::new(200).set_body_json(json!({"error":{"code":"unsupported_tool_type",
+                "message":"x".repeat(100_000)}})),
+        ),
+        (
+            "a JSON body too large to judge",
+            ResponseTemplate::new(200).set_body_json(json!({"output_text":"y".repeat(100_000)})),
         ),
         (
             "top-level unsupported code in an SSE event",

@@ -237,3 +237,212 @@ async fn a_failed_listing_never_carries_response_text() {
         }
     }
 }
+
+fn leaks(error: &ProviderError, server: &MockServer) -> Option<String> {
+    let text = format!("{error} {error:?}");
+    [SECRET, KEY, server.uri().as_str()]
+        .into_iter()
+        .find(|secret| text.contains(secret))
+        .map(|secret| format!("{secret} in {text}"))
+}
+
+// Given: a chat that fails with a body, a stream error event or a malformed answer, each
+//        carrying a secret and the gateway's URL
+// When: each gateway sends it, once through send and once through stream
+// Then: the failure keeps its status and its Retry-After, none of its text reaches the error
+//       or any event on the bus, and the classes callers branch on survive: a context window
+//       that is too small, an overloaded server, a rejected output format
+#[tokio::test]
+async fn a_failed_chat_keeps_its_meaning_but_never_its_text() {
+    let body = |code: &str| {
+        format!("{{\"error\":{{\"code\":\"{code}\",\"message\":\"{SECRET} {KEY}\"}}}}")
+    };
+    let failing: Vec<(&str, ResponseTemplate)> = vec![
+        ("401", ResponseTemplate::new(401).set_body_string(SECRET)),
+        ("500", ResponseTemplate::new(500).set_body_string(body("boom"))),
+        (
+            "400 context",
+            ResponseTemplate::new(400).set_body_string(body("context_length_exceeded")),
+        ),
+        (
+            "400 overloaded",
+            ResponseTemplate::new(400).set_body_string(body("server_is_overloaded")),
+        ),
+        (
+            "400 output format",
+            ResponseTemplate::new(400).set_body_string(format!(
+                "{{\"error\":{{\"code\":\"unsupported_parameter\",\"param\":\"response_format\",\"message\":\"{SECRET} is not supported\"}}}}"
+            )),
+        ),
+        (
+            "429",
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .set_body_string(SECRET),
+        ),
+    ];
+    for (case, response) in failing {
+        let server = MockServer::start().await;
+        let bus = Arc::new(EventBus::new(128));
+        let mut events = bus.subscribe();
+        for (_, _, route) in clients(&server, None) {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(response.clone())
+                .mount(&server)
+                .await;
+        }
+        for (name, client, _) in clients(&server, Some(bus.clone())).into_iter().take(2) {
+            let auth = ProviderAuth::new(KEY);
+            let sent = client.send(&auth, &request()).await.unwrap_err();
+            let streamed = client
+                .stream(&auth, &request())
+                .await
+                .err()
+                .expect("a refused stream is an error");
+            for error in [&sent, &streamed] {
+                assert_eq!(leaks(error, &server), None, "{name} {case}");
+                match case {
+                    "401" | "500" => assert!(matches!(
+                        error,
+                        ProviderError::Http { status, .. } if status.to_string() == case
+                    )),
+                    "400 context" => assert!(error.is_context_window_exceeded(), "{name}"),
+                    "400 overloaded" => {
+                        assert!(providers::retry::is_retryable(error), "{name}");
+                    }
+                    "400 output format" => {
+                        assert!(error.is_structured_output_unsupported(), "{name}");
+                    }
+                    _ => assert!(matches!(
+                        error,
+                        ProviderError::RateLimited { retry_after: Some(wait) }
+                            if *wait == Duration::from_secs(7)
+                    )),
+                }
+            }
+            for event in events.drain_pending_snapshot() {
+                let text = format!("{:?}", event.kind);
+                assert!(
+                    ![SECRET, KEY, server.uri().as_str()]
+                        .iter()
+                        .any(|secret| text.contains(secret)),
+                    "{name} {case}: {text}"
+                );
+            }
+        }
+    }
+}
+
+// Given: an answer that is not a chat response, a stream error event, a stream that is cut
+//        off and a gateway that cannot be reached
+// When: each gateway receives it
+// Then: the error says only that, with no excerpt of the answer and no URL
+#[tokio::test]
+async fn a_malformed_or_broken_chat_answer_never_carries_its_excerpt_or_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = MockServer::start().await;
+    let stream_error =
+        format!("data: {{\"error\":{{\"message\":\"{SECRET} {KEY}\"}}}}\n\ndata: [DONE]\n\n");
+    let cases: Vec<(&str, String, bool)> = vec![
+        (
+            "wrong shape",
+            format!("{{\"id\":\"c\",\"choices\":\"{SECRET}\"}}"),
+            false,
+        ),
+        ("not json", format!("<html>{SECRET}</html>"), false),
+        ("stream error event", stream_error, true),
+    ];
+    for (case, answer, streaming) in cases {
+        server.reset().await;
+        for (_, _, route) in clients(&server, None) {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(if streaming {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(answer.clone())
+                } else {
+                    ResponseTemplate::new(200).set_body_string(answer.clone())
+                })
+                .mount(&server)
+                .await;
+        }
+        for (name, client, _) in clients(&server, None).into_iter().take(2) {
+            let auth = ProviderAuth::new(KEY);
+            let error = if streaming {
+                client
+                    .stream(&auth, &request())
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .find_map(Result::err)
+                    .expect("the error event fails the stream")
+            } else {
+                client.send(&auth, &request()).await.unwrap_err()
+            };
+            assert_eq!(leaks(&error, &server), None, "{name} {case}");
+        }
+    }
+
+    // A stream cut off in the body, and a gateway nobody listens on.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0; 16384];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 100000\r\n\r\ndata: {\"id\":",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_address = closed.local_addr().unwrap();
+    drop(closed);
+    let timeout = Duration::from_secs(5);
+    for (name, base, cut) in [
+        ("cut", format!("http://{address}"), true),
+        ("unreachable", format!("http://{closed_address}"), false),
+    ] {
+        for client in [
+            OpenAiCompatibleClient::opencode_go(&base, timeout, None).unwrap(),
+            OpenAiCompatibleClient::neuralwatt(&base, timeout, None).unwrap(),
+        ] {
+            let auth = ProviderAuth::new(KEY);
+            let mut errors = vec![];
+            if cut {
+                let items = client
+                    .stream(&auth, &request())
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                errors.extend(items.into_iter().filter_map(Result::err));
+                errors.push(client.send(&auth, &request()).await.unwrap_err());
+            } else {
+                errors.push(client.send(&auth, &request()).await.unwrap_err());
+                errors.push(client.stream(&auth, &request()).await.err().unwrap());
+            }
+            assert!(!errors.is_empty(), "{name}");
+            for error in errors {
+                let text = format!("{error} {error:?}");
+                assert!(!text.contains(&address.to_string()), "{name}: {text}");
+                assert!(
+                    !text.contains(&closed_address.to_string()),
+                    "{name}: {text}"
+                );
+                assert!(!text.contains("127.0.0.1"), "{name}: {text}");
+                assert!(!text.contains(KEY), "{name}: {text}");
+            }
+        }
+    }
+}

@@ -545,3 +545,65 @@ async fn a_missing_credential_is_reported_without_any_request() {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
+
+// Given: a reset time with a fraction of a second, from either gateway
+// When: the window is mapped to the wire
+// Then: the milliseconds survive, they are not cut to the second
+#[tokio::test]
+async fn a_reset_time_keeps_its_milliseconds() {
+    let (go, _go_server) = gateway_fetch(
+        QuotaProvider::OpencodeGo,
+        "/inference/go/v1/usage",
+        "/inference/go",
+        ResponseTemplate::new(200).set_body_json(json!({"usage": {
+            "rolling": {"percent": 30, "resetsAt": "2026-11-21T15:00:00.123Z"}
+        }})),
+    )
+    .await;
+    assert_eq!(go.unwrap()[0].resets_at_ms, Some(1_795_273_200_123));
+    let (nw, _nw_server) = gateway_fetch(
+        QuotaProvider::Neuralwatt,
+        "/v1/quota",
+        "/v1",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "daily_free_energy": {"kwh_included": 0.15, "kwh_remaining": 0.1,
+                "reset_at": "2026-04-17T00:00:00.5Z"}
+        })),
+    )
+    .await;
+    assert_eq!(nw.unwrap()[0].resets_at_ms, Some(1_776_384_000_500));
+}
+
+// Given: a gateway answer whose window has the wrong type
+// When: the profile is fetched
+// Then: it is a protocol issue, which keeps the last good value as stale
+#[tokio::test]
+async fn a_window_of_the_wrong_type_is_a_protocol_issue_not_an_empty_answer() {
+    for (kind, route, base, body) in [
+        (
+            QuotaProvider::Neuralwatt,
+            "/v1/quota",
+            "/v1",
+            json!({"subscription": [], "balance": null}),
+        ),
+        (
+            QuotaProvider::OpencodeGo,
+            "/inference/go/v1/usage",
+            "/inference/go",
+            json!({"usage": {"rolling": "70%"}}),
+        ),
+    ] {
+        let (result, _server) = gateway_fetch(
+            kind,
+            route,
+            base,
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().code,
+            QuotaIssueCode::Protocol,
+            "{kind:?}"
+        );
+    }
+}

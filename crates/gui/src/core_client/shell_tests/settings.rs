@@ -683,16 +683,7 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
     use egui::{Key, Modifiers, accesskit::Role};
     use workbench_protocol::{
         commands::Command,
-        ids::ProjectId,
-        namespaces::settings::{
-            CredentialRef, ModelProfileChoice, ProjectModelChoices, ProviderInput, RoleModelChoice,
-            SettingsCommand,
-        },
-    };
-
-    use crate::{
-        model::model_picker::{PickerRow, picker_rows},
-        panes::core_model_picker::profiles,
+        namespaces::settings::{CredentialRef, ProviderInput, SettingsCommand},
     };
 
     for (entry, kind, key, model, label) in [
@@ -784,7 +775,7 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
         );
         assert_eq!(format!("{saved_kind:?}"), format!("{kind:?}"), "{entry}");
 
-        // Read back → edit again → fetch models.
+        // Read back → edit again → fetch models → add one → save again.
         let (mut screen, before) = settings_with(view_of_saved(&saved));
         screen
             .harness
@@ -796,49 +787,168 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
             screen.harness.query_all_by_value(key).next().is_some(),
             "{entry}: {key} in the form"
         );
+        let quota = screen
+            .harness
+            .get_by_role_and_label(Role::CheckBox, "Show quota in the status bar");
+        quota.scroll_to_me();
+        screen.harness.run_steps(4);
+        assert_eq!(
+            screen
+                .harness
+                .get_by_role_and_label(Role::CheckBox, "Show quota in the status bar")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::False),
+            "{entry}: the quota switch is still off"
+        );
         fetch_models_of(&mut screen, alias, &[model, "listed-by-the-gateway"]);
-        screen.harness.get_by_label("listed-by-the-gateway");
+        screen.harness.get_by_label("listed-by-the-gateway").click();
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .get_by_label("Add selected (1)")
+            .scroll_to_me();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Add selected (1)").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Save").scroll_to_me();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Save").click();
         assert_english(&screen, &before);
-
-        // The picker names the dedicated kind for the alias and lists its models.
-        let choices = ProjectModelChoices {
-            project: ProjectId::new("p").unwrap(),
-            profiles: vec![ModelProfileChoice {
-                name: alias.into(),
-                provider_type: kind,
-                models: vec![model.into(), "listed-by-the-gateway".into()],
-                default_model: Some(model.into()),
-                effort_levels: Default::default(),
-            }],
-            worker: RoleModelChoice {
-                model: model.into(),
-                reasoning_effort: None,
-            },
-            orchestrator: RoleModelChoice {
-                model: model.into(),
-                reasoning_effort: None,
-            },
+        let resaved =
+            screen
+                .settle()
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::Feature(FeatureAction {
+                        request:
+                            FeatureRequest::Command(Command::Settings(SettingsCommand::SaveProvider(
+                                save,
+                            ))),
+                        ..
+                    }) => Some(save),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{entry}: the second Save sent a provider"));
+        assert_eq!(resaved.original_name.as_deref(), Some(alias), "{entry}");
+        let ProviderInput::OpenaiCompatible {
+            name: resaved_name,
+            kind: resaved_kind,
+            credential: resaved_credential,
+            models,
+            default_model: resaved_default,
+            show_quota: resaved_quota,
+            ..
+        } = &resaved.provider
+        else {
+            panic!("{entry}: an API-key provider was expected");
         };
-        let summaries = profiles(&choices);
-        let rows = picker_rows(&summaries, label);
-        let listed: Vec<_> = rows
-            .iter()
-            .filter_map(|row| match row {
-                PickerRow::Model(option) => Some((
-                    option.preference.profile.as_str(),
-                    option.preference.model.as_deref(),
-                    option.provider,
-                )),
-                PickerRow::Automatic => None,
+        assert_eq!(resaved_name, alias, "{entry}");
+        assert_eq!(format!("{resaved_kind:?}"), format!("{kind:?}"), "{entry}");
+        assert_eq!(resaved_credential, credential, "{entry}");
+        assert_eq!(resaved_default, model, "{entry}");
+        assert_eq!(*resaved_quota, Some(false), "{entry}");
+        let kept: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.enabled)).collect();
+        assert_eq!(
+            kept,
+            [(model, true), ("listed-by-the-gateway", true)],
+            "{entry}"
+        );
+
+        // What the core would offer for the saved provider reaches the composer's picker,
+        // which names the dedicated kind and lets the added model be chosen under the alias.
+        let offered = workbench_protocol::namespaces::settings::ModelProfileChoice {
+            name: resaved_name.clone(),
+            provider_type: kind,
+            models: models.iter().map(|m| m.id.clone()).collect(),
+            default_model: Some(resaved_default.clone()),
+            effort_levels: Default::default(),
+        };
+        let mut picker = screen_with_models(model, offered.clone());
+        picker.harness.get_by_label(model).click();
+        picker.harness.run_steps(2);
+        // The row names the dedicated kind, not a generic compatible endpoint.
+        let summaries = crate::panes::core_model_picker::profiles(
+            &workbench_protocol::namespaces::settings::ProjectModelChoices {
+                project: workbench_protocol::ids::ProjectId::new("p").unwrap(),
+                profiles: vec![offered.clone()],
+                worker: workbench_protocol::namespaces::settings::RoleModelChoice {
+                    model: model.into(),
+                    reasoning_effort: None,
+                },
+                orchestrator: workbench_protocol::namespaces::settings::RoleModelChoice {
+                    model: model.into(),
+                    reasoning_effort: None,
+                },
+            },
+        );
+        assert!(
+            crate::model::model_picker::picker_rows(&summaries, label)
+                .iter()
+                .any(
+                    |row| matches!(row, crate::model::model_picker::PickerRow::Model(option)
+                    if option.provider == label && option.preference.profile == alias)
+                ),
+            "{entry}: the picker offers the alias as {label}"
+        );
+        // Automatic routing, the default model, then the model that was added.
+        picker
+            .harness
+            .get_by_label_contains(&format!("{alias} / listed-by-the-gateway"));
+        {
+            picker.harness.key_press(Key::ArrowDown);
+            picker.harness.run_steps(2);
+        }
+        {
+            picker.harness.key_press(Key::ArrowDown);
+            picker.harness.run_steps(2);
+        }
+        // The model has no listed effort levels, so the picker offers the common ones; the
+        // first row keeps the provider default.
+        for _ in 0..2 {
+            picker.harness.key_press(Key::Enter);
+            picker.harness.run_steps(2);
+        }
+        picker.harness.run_steps(2);
+        let mut sent = Vec::new();
+        while let Ok(action) = picker.actions.try_recv() {
+            sent.push(action);
+        }
+        let chosen = sent
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Feature(FeatureAction {
+                    request:
+                        FeatureRequest::Command(Command::Workspace(
+                            workbench_protocol::namespaces::workspace::WorkspaceCommand::SetThreadModelChoice(
+                                save,
+                            ),
+                        )),
+                    ..
+                }) => Some(save),
+                _ => None,
             })
-            .collect();
-        assert!(
-            listed.contains(&(alias, Some(model), label)),
-            "{entry}: {listed:?}"
+            .unwrap_or_else(|| panic!("{entry}: the choice reached the core"));
+        let workbench_protocol::commands::ModelChoice::Explicit(chosen) = &chosen.choice else {
+            panic!("{entry}: an explicit choice");
+        };
+        assert_eq!(
+            (chosen.profile.as_str(), chosen.model.as_deref()),
+            (alias, Some("listed-by-the-gateway")),
+            "{entry}"
         );
-        assert!(
-            listed.contains(&(alias, Some("listed-by-the-gateway"), label)),
-            "{entry}: {listed:?}"
-        );
+        assert_eq!(chosen.reasoning_effort, None, "{entry}");
     }
+}
+
+/// A window whose core offers `profile` to the composer, with `default` as the role's model.
+fn screen_with_models(
+    default: &str,
+    profile: workbench_protocol::namespaces::settings::ModelProfileChoice,
+) -> Screen {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    MODEL_FIXTURE.with_borrow_mut(|fixture| *fixture = (default.into(), vec![profile]));
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen
 }

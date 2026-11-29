@@ -224,18 +224,19 @@ impl ProviderClient for OpenAiCompatibleClient {
 
 struct OpenAiCompatibleInterpreterAdapter {
     interpreter: OpenAiStreamInterpreter,
-    /// A hosted gateway that sent no usage chunk has not measured zero tokens; the pump
-    /// then records the usage as missing instead of emitting and observing a zero. The
-    /// other compatible endpoints keep their existing handling.
-    missing_usage_is_unreported: bool,
+    /// Set for OpenCode Go and Neuralwatt. A gateway that sent no usage chunk has not
+    /// measured zero tokens, so the pump records the usage as missing instead of emitting
+    /// and observing a zero; and its error text never leaves the route. The other
+    /// compatible endpoints keep their existing handling.
+    gateway: bool,
     reported: bool,
 }
 
 impl OpenAiCompatibleInterpreterAdapter {
-    fn new(missing_usage_is_unreported: bool) -> Self {
+    fn new(gateway: bool) -> Self {
         Self {
             interpreter: OpenAiStreamInterpreter::new(),
-            missing_usage_is_unreported,
+            gateway,
             reported: true,
         }
     }
@@ -243,10 +244,17 @@ impl OpenAiCompatibleInterpreterAdapter {
 
 impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
     fn interpret(&mut self, frame: SseFrame) -> Result<FrameInterpretation, ProviderError> {
-        let events = self.interpreter.interpret(&frame)?;
+        // The stream's own error text is the gateway's: it never leaves this route.
+        let events = self.interpreter.interpret(&frame).map_err(|error| {
+            if self.gateway {
+                crate::http::redact_gateway_error(error)
+            } else {
+                error
+            }
+        })?;
         let completion = if self.interpreter.is_done() {
             let (usage, reason) = self.interpreter.take_result();
-            self.reported = usage.is_some() || !self.missing_usage_is_unreported;
+            self.reported = usage.is_some() || !self.gateway;
             Some((
                 usage.unwrap_or_default(),
                 reason.unwrap_or(FinishReason::Stop),

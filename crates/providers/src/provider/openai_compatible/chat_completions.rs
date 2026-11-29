@@ -7,15 +7,16 @@ use event_bus::EventBus;
 
 use crate::auth::ProviderAuth;
 use crate::error::ProviderError;
-use crate::http::stream::{WireStreamInterpreter, adapt_sse_stream};
+use crate::http::stream::{WireStreamInterpreter, adapt_sse_stream_with_errors};
 use crate::http::{
     UsageEmitter, build_http_client, build_http_client_without_redirects, map_request_error,
-    map_response_error,
+    map_response_error, redact_gateway_error,
 };
 use crate::message::{ChatRequest, ChatResponse};
 use crate::observe::AttemptObserver;
 use crate::stream::DeltaStream;
 use crate::wire::openai::{WireChatRequest, WireChatResponse, from_wire_response, to_wire_request};
+use futures_util::StreamExt as _;
 
 const CHAT_COMPLETIONS_PROTOCOL: &str = "openai-chat-completions";
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
@@ -136,6 +137,15 @@ impl ChatCompletionsClient {
         })
     }
 
+    /// An error leaving a hosted gateway's route keeps its meaning but not its text.
+    fn surface(&self, error: ProviderError) -> ProviderError {
+        if self.headers == ChatHeaders::Generic {
+            error
+        } else {
+            redact_gateway_error(error)
+        }
+    }
+
     pub(crate) fn wire_request(&self, request: &ChatRequest, streaming: bool) -> WireChatRequest {
         let mut wire = to_wire_request(request, streaming);
         if matches!(
@@ -185,38 +195,42 @@ impl ChatCompletionsClient {
             .json(&wire_request)
             .timeout(self.timeout)
             .build()
-            .map_err(map_request_error)?;
+            .map_err(|error| self.surface(map_request_error(error)))?;
         observer.emit_started();
         let response = self
             .http
             .execute(request)
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         if !response.status().is_success() {
-            let error = map_response_error(response).await;
+            let error = self.surface(map_response_error(response).await);
             observer.emit_failed(&error);
             return Err(error);
         }
         let bytes = response
             .bytes()
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         let wire_response: WireChatResponse = serde_json::from_slice(&bytes)
-            .map_err(|error| ProviderError::InvalidJson {
-                detail: format!("OpenAI response の解析に失敗しました: {error}"),
+            .map_err(|error| {
+                self.surface(ProviderError::InvalidJson {
+                    detail: format!("OpenAI response の解析に失敗しました: {error}"),
+                })
             })
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
-        let response = from_wire_response(&wire_response).inspect_err(|error| {
-            observer.emit_failed(error);
-        })?;
+        let response = from_wire_response(&wire_response)
+            .map_err(|error| self.surface(error))
+            .inspect_err(|error| {
+                observer.emit_failed(error);
+            })?;
         UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
             .emit_usage(&model, &response.usage);
         observer.emit_completed(&response.usage, response.finish_reason.clone());
@@ -263,23 +277,32 @@ impl ChatCompletionsClient {
             )
             .json(&wire_request)
             .build()
-            .map_err(map_request_error)?;
+            .map_err(|error| self.surface(map_request_error(error)))?;
         observer.emit_started();
         let response = self
             .http
             .execute(request)
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         if !response.status().is_success() {
-            let error = map_response_error(response).await;
+            let error = self.surface(map_response_error(response).await);
             observer.emit_failed(&error);
             return Err(error);
         }
-        Ok(adapt_sse_stream(
-            response.bytes_stream(),
+        let gateway = self.headers != ChatHeaders::Generic;
+        Ok(adapt_sse_stream_with_errors(
+            response.bytes_stream().map(move |chunk| {
+                chunk.map_err(map_request_error).map_err(|error| {
+                    if gateway {
+                        redact_gateway_error(error)
+                    } else {
+                        error
+                    }
+                })
+            }),
             interpreter,
             UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone()),
             model,

@@ -19,7 +19,7 @@ pub enum SearchError {
     #[error("provider が拒否しました: {0}")]
     ProviderRejected(String),
     /// The selected provider cannot serve the hosted web_search tool: it rejected it, or its
-    /// adapter found no verifiable completed search in a fully read response.
+    /// adapter found no verifiable completed search in a successful response.
     #[error("selected provider does not support hosted web_search")]
     HostedSearchUnsupported,
 }

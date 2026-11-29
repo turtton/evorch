@@ -87,7 +87,9 @@ fn api_key_windows(windows: Vec<ApiKeyQuotaWindow>) -> Vec<QuotaWindow> {
             id: w.id.into(),
             label: text(w.label),
             remaining_basis_points: w.remaining_basis_points.filter(|p| *p <= 10_000),
-            resets_at_ms: w.resets_at.and_then(|t| millis(t.timestamp())),
+            resets_at_ms: w
+                .resets_at
+                .and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
             duration_seconds: w.duration_seconds.filter(|s| *s > 0),
             usage_label: w.usage_label.as_deref().map(text),
         })

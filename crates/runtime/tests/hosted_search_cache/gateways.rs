@@ -222,6 +222,13 @@ fn failure(status: u16, code: &str) -> ResponseTemplate {
         "type":"invalid_request_error", "code":code}}))
 }
 
+/// An error far larger than the part of a body the client keeps to judge it.
+fn long_failure(code: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"error":{
+        "message":"provider text that must never decide anything ".repeat(5_000),
+        "type":"invalid_request_error", "code":code}}))
+}
+
 struct Outcome {
     trace: Trace,
     events: Vec<Event>,
@@ -518,6 +525,10 @@ async fn explicit_provider_errors_are_not_searched_again_elsewhere() {
         || failure(400, "invalid_request"),
         || failure(200, "invalid_api_key"),
         || failure(200, "model_not_found"),
+        // An unsupported-tool code means "fall back" only as an HTTP 400.
+        || failure(200, "unsupported_tool_type"),
+        || long_failure("invalid_api_key"),
+        || long_failure("model_not_found"),
     ] {
         let outcome = research("neuralwatt", 1, Some(Arc::new(reply))).await;
 

@@ -62,23 +62,26 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
         .get("usage")
         .and_then(Value::as_object)
         .ok_or(QuotaError::Protocol("OpenCode Go usage unavailable"))?;
-    let windows: Vec<_> = METERS
-        .into_iter()
-        .filter_map(|(id, label, duration_seconds)| {
-            let meter = usage.get(id)?.as_object()?;
-            let used = meter.get("percent").and_then(Value::as_f64);
-            Some(ApiKeyQuotaWindow {
-                id,
-                label,
-                remaining_basis_points: used
-                    .filter(|used| used.is_finite() && (0.0..=100.0).contains(used))
-                    .and_then(|used| basis_points((100.0 - used) / 100.0)),
-                resets_at: meter.get("resetsAt").and_then(timestamp),
-                duration_seconds,
-                usage_label: None,
-            })
-        })
-        .collect();
+    let mut windows = Vec::new();
+    for (id, label, duration_seconds) in METERS {
+        let meter = match usage.get(id) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Object(meter)) => meter,
+            // Not a meter at all: not this API's answer, and not "no meter".
+            Some(_) => return Err(QuotaError::Protocol("invalid OpenCode Go usage meter")),
+        };
+        let used = meter.get("percent").and_then(Value::as_f64);
+        windows.push(ApiKeyQuotaWindow {
+            id,
+            label,
+            remaining_basis_points: used
+                .filter(|used| used.is_finite() && (0.0..=100.0).contains(used))
+                .and_then(|used| basis_points((100.0 - used) / 100.0)),
+            resets_at: meter.get("resetsAt").and_then(timestamp),
+            duration_seconds,
+            usage_label: None,
+        });
+    }
     if windows.is_empty() {
         return Err(QuotaError::Protocol("OpenCode Go usage meters unavailable"));
     }
@@ -137,6 +140,21 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    // Given: meter が null でもオブジェクトでもない応答 / When: 解釈する / Then: protocol エラー、null は行なし
+    #[test]
+    fn a_meter_of_the_wrong_type_is_a_protocol_error_but_null_is_no_row() {
+        for bad in [json!([]), json!("x"), json!(3), json!(true)] {
+            let body = json!({"usage": {"rolling": {"percent": 10}, "weekly": bad}});
+            assert!(
+                matches!(parse(&body), Err(QuotaError::Protocol(_))),
+                "weekly = {bad}"
+            );
+        }
+        let windows = parse(&json!({"usage": {"rolling": {"percent": 10}, "weekly": null}}))
+            .expect("null is no meter");
+        assert_eq!(windows.len(), 1);
     }
 
     // Given: 範囲外の percent や欠落 / When: 解釈する / Then: 率を作らず None、meter 自体が無ければ行を作らない

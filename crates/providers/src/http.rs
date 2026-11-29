@@ -91,6 +91,55 @@ pub(crate) async fn map_response_error(response: reqwest::Response) -> ProviderE
     http_error_from_parts(status, body, retry_after)
 }
 
+/// Keeps what a hosted gateway's failure means and drops what it said.
+///
+/// The status, `Retry-After` and the three classes the callers branch on (a context window
+/// that is too small, an overloaded server, an output format the endpoint rejects) survive;
+/// the body, the URL and any parser message, which can echo a key, a prompt or an upstream
+/// message, are replaced by fixed text so that no diagnostic or log can carry them.
+pub(crate) fn redact_gateway_error(error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::Http { status, body } => {
+            let probe = ProviderError::Http {
+                status,
+                body: body.clone(),
+            };
+            let body = if probe.is_context_window_exceeded() {
+                "context_length_exceeded: the request is longer than the model's context window"
+            } else if status == 400
+                && crate::error::body_error_code_is(&body, "server_is_overloaded")
+            {
+                "server_is_overloaded: the gateway is overloaded"
+            } else if probe.is_structured_output_unsupported() {
+                "unsupported parameter: response_format is not supported"
+            } else {
+                "the gateway rejected the request"
+            };
+            ProviderError::Http {
+                status,
+                body: body.to_owned(),
+            }
+        }
+        ProviderError::RetriesExhausted { attempts, last } => ProviderError::RetriesExhausted {
+            attempts,
+            last: Box::new(redact_gateway_error(*last)),
+        },
+        ProviderError::InvalidSse { .. } => ProviderError::InvalidSse {
+            detail: "the gateway stream is invalid".into(),
+        },
+        ProviderError::InvalidJson { .. } => ProviderError::InvalidJson {
+            detail: "the gateway response is invalid".into(),
+        },
+        ProviderError::Request(_) => ProviderError::Request("the gateway request failed".into()),
+        ProviderError::Transport { .. } => ProviderError::Transport {
+            message: "the gateway could not be reached".into(),
+        },
+        ProviderError::ResponsesScopeChanged { .. }
+        | ProviderError::RateLimited { .. }
+        | ProviderError::Timeout => error,
+    }
+}
+
 /// ステータス・本文・`Retry-After` の解析結果から HTTP 系エラーを組み立てる。
 ///
 /// 429 なら [`ProviderError::RateLimited`]、それ以外なら

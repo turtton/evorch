@@ -58,8 +58,20 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     {
         return Err(QuotaError::Protocol("Neuralwatt quota windows unavailable"));
     }
+    // A window is an object, or null when the account has none. Anything else is not
+    // this API's answer, and must not read as "no allowance" over the last good value.
+    let window = |key: &str| match root.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(QuotaError::Protocol("invalid Neuralwatt quota window")),
+    };
+    let (subscription, daily, balance) = (
+        window("subscription")?,
+        window("daily_free_energy")?,
+        window("balance")?,
+    );
     let mut windows = Vec::new();
-    if let Some(subscription) = root.get("subscription").filter(|v| v.is_object()) {
+    if let Some(subscription) = subscription {
         let (start, end) = (
             subscription.get("current_period_start").and_then(timestamp),
             subscription.get("current_period_end").and_then(timestamp),
@@ -80,7 +92,7 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             overage,
         ));
     }
-    if let Some(daily) = root.get("daily_free_energy").filter(|v| v.is_object()) {
+    if let Some(daily) = daily {
         windows.push(energy_window(
             "daily_free_energy",
             "Daily free",
@@ -90,8 +102,7 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             false,
         ));
     }
-    if let Some(remaining) = root
-        .get("balance")
+    if let Some(remaining) = balance
         .and_then(|balance| balance.get("credits_remaining_usd"))
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite())
@@ -290,6 +301,29 @@ mod tests {
             .expect("parse");
             assert_eq!(windows[0].duration_seconds, None);
         }
+    }
+
+    // Given: 枠の値が null でもオブジェクトでもない応答 / When: 解釈する / Then: 「枠なし」ではなく protocol エラー
+    // （前回の値を空の応答で消さない）。null と欠損は従来どおり枠なし
+    #[test]
+    fn a_window_of_the_wrong_type_is_a_protocol_error_but_null_and_absent_are_not() {
+        for bad in [json!([]), json!("x"), json!(3), json!(true)] {
+            for key in ["subscription", "daily_free_energy", "balance"] {
+                let mut body = json!({"balance": null});
+                body[key] = bad.clone();
+                assert!(
+                    matches!(parse(&body), Err(QuotaError::Protocol(_))),
+                    "{key} = {bad}"
+                );
+            }
+        }
+        assert_eq!(
+            parse(&json!({"subscription": null, "daily_free_energy": null, "balance": null}))
+                .unwrap(),
+            []
+        );
+        assert_eq!(parse(&json!({"balance": {}})).unwrap(), []);
+        assert_eq!(parse(&json!({"subscription": {}})).unwrap().len(), 1);
     }
 
     // Given: quota として認識できない JSON / When: 解釈する / Then: protocol エラー
