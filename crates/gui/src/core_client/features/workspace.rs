@@ -249,6 +249,10 @@ pub struct WorkspaceFeature {
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
+    /// Threads the core answered NotFound for. They are not asked for again until the core
+    /// reports a change or the snapshot is replaced, so they cannot keep the detail queries
+    /// at their cap every pass and hold back the threads after them.
+    absent_details: BTreeSet<String>,
     refetch_access: BTreeSet<String>,
     /// What the lanes feature can offer in a lane thread's menu; `None` while it cannot.
     lane_menu: Option<super::lanes::LaneMenu>,
@@ -510,7 +514,11 @@ impl WorkspaceFeature {
             .inflight
             .values()
             .any(|f| matches!(f, Inflight::Detail(t) if t == thread));
-        if known || waiting >= cap || self.current_detail(thread) {
+        if known
+            || waiting >= cap
+            || self.absent_details.contains(thread)
+            || self.current_detail(thread)
+        {
             return;
         }
         let Ok(id) = ThreadId::new(thread) else {
@@ -864,6 +872,11 @@ impl WorkspaceFeature {
     }
 
     fn failed(&mut self, what: &Inflight, error: &FeatureError) {
+        if let Inflight::Detail(thread) = what
+            && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
+        {
+            self.absent_details.insert(thread.clone());
+        }
         if matches!(what, Inflight::Families) {
             self.family_pages.clear();
             self.refreshing = false;
@@ -938,6 +951,7 @@ impl Feature for WorkspaceFeature {
     fn reset(&mut self) {
         self.model = SidebarModel::default();
         self.detail_generation += 1;
+        self.absent_details.clear();
         self.model_catalogs.clear();
         self.model_catalog_generation += 1;
         self.forget_skills();
@@ -964,6 +978,7 @@ impl Feature for WorkspaceFeature {
             UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
         ) {
             self.detail_generation += 1;
+            self.absent_details.clear();
             self.refetch_details
                 .extend(self.model.details.keys().cloned());
             self.stale = true;
@@ -1930,6 +1945,98 @@ mod tests {
         harness.run();
 
         assert_eq!(details(&asked(harness.state())), [ids[19].clone()]);
+    }
+
+    fn detail_asks(screen: &mut Screen) -> Vec<(u64, String)> {
+        let asks = screen
+            .frame
+            .actions
+            .iter()
+            .filter_map(|action| match &action.request {
+                super::super::FeatureRequest::Query(Query::Workspace(
+                    WorkspaceQuery::GetThreadDetail(target),
+                )) => Some((action.tag, target.thread.as_str().to_owned())),
+                _ => None,
+            })
+            .collect();
+        screen.frame.actions.clear();
+        asks
+    }
+
+    fn not_found() -> FeatureReply {
+        FeatureReply::Query(Err(FeatureError {
+            code: Some(workbench_protocol::errors::ErrorCode::NotFound),
+            ..FeatureError::new("unknown thread")
+        }))
+    }
+
+    // Given: twenty threads the core does not know (more than the detail cap), sorting
+    //        before one the core knows
+    // When: the sidebar is drawn, each pass answering what it asked
+    // Then: the known thread's detail is read, so its row can offer Archive
+    #[test]
+    fn threads_the_core_does_not_know_do_not_starve_the_detail_of_a_later_one() {
+        let mut harness = screen(true);
+        let unknown: Vec<String> = (0..20).map(|n| format!("a{n:02}")).collect();
+        for id in unknown.iter().map(String::as_str).chain(["z"]) {
+            harness
+                .state_mut()
+                .cache
+                .threads
+                .insert(id.into(), summary(id, ThreadState::Idle));
+        }
+        for _ in 0..6 {
+            harness.run();
+            for (tag, id) in detail_asks(harness.state_mut()) {
+                let reply = if id == "z" {
+                    detail_reply(detail("z", 1, "z"))
+                } else {
+                    not_found()
+                };
+                harness.state_mut().feature.reply(tag, reply);
+            }
+        }
+        assert!(harness.state().feature.model().details.contains_key("z"));
+    }
+
+    // Given: a thread the core answered NotFound for
+    // When: the sidebar is drawn again and again, then the core reports a change
+    // Then: it is not asked for again until the change
+    #[test]
+    fn a_thread_the_core_does_not_know_is_not_asked_for_every_pass() {
+        let mut harness = screen(true);
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.run();
+        let asked = detail_asks(harness.state_mut());
+        let [(tag, id)] = asked.as_slice() else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(id, "gone");
+        harness.state_mut().feature.reply(*tag, not_found());
+
+        for _ in 0..3 {
+            harness.run();
+            assert_eq!(detail_asks(harness.state_mut()), []);
+        }
+
+        harness
+            .state_mut()
+            .feature
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+        harness.run();
+        assert_eq!(
+            detail_asks(harness.state_mut())
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
+            ["gone"]
+        );
     }
 
     /// Lists the families once and answers with `items`, leaving the project listing
