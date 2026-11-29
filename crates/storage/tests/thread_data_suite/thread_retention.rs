@@ -2754,6 +2754,73 @@ fn a_thread_lineage_cycle_or_a_self_parent_is_unresolved_and_confirms_nothing() 
     );
 }
 
+// Given: an older thread whose parent has no row and was never tombstoned, with a fork under it
+// When: the family is explored and confirmed
+// Then: the thread tops the family (as the sidebar resolves it) and is deleted with its fork
+#[test]
+fn a_thread_whose_parent_is_gone_tops_its_family_and_is_confirmed() {
+    let f = Fixture::new();
+    f.thread("A", Some("gone"), Some("ra"), None);
+    f.thread("B", Some("A"), Some("rb"), None);
+    f.run("ra", None, Some("A"), "chat:Worker:A");
+    f.run("rb", None, Some("B"), "chat:Worker:B");
+    let database = f.database();
+    let input = sidebar(&["A", "B"], &[]);
+
+    let states = settle(&database, &input, &policy(), BIG);
+
+    let explored: Vec<_> = states
+        .iter()
+        .filter(|(_, state)| matches!(state, FamilyState::Explored { .. }))
+        .collect();
+    assert_eq!(explored.len(), 1, "{states:?}");
+    match &explored[0].1 {
+        FamilyState::Explored { threads, .. } => assert_eq!(threads, &["A", "B"]),
+        other => panic!("{other:?}"),
+    }
+    let status = database
+        .retention_schedule(&input, &policy(), &BTreeMap::new())
+        .unwrap();
+    assert!(
+        status
+            .iter()
+            .all(|(_, s)| !matches!(s, RetentionStatus::Blocked(_))),
+        "{status:?}"
+    );
+    assert!(matches!(
+        finalize(&database, &explored[0].0, &input),
+        FinalizeOutcome::Confirmed(_)
+    ));
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM thread_tombstones WHERE thread_id IN ('A', 'B')"),
+        2
+    );
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM thread_tombstones WHERE thread_id = 'gone'"),
+        0
+    );
+}
+
+#[test]
+fn a_thread_whose_parent_was_tombstoned_stays_unresolved() {
+    let f = Fixture::new();
+    f.thread("A", Some("deleted"), Some("ra"), None);
+    f.run("ra", None, Some("A"), "chat:Worker:A");
+    f.sql("INSERT INTO thread_tombstones(thread_id, family_key, deleted_at_ns) VALUES ('deleted', 'deleted', 1)");
+    let database = f.database();
+    let input = sidebar(&["A"], &[]);
+
+    let states = settle(&database, &input, &policy(), BIG);
+
+    assert!(
+        matches!(
+            states.as_slice(),
+            [(_, FamilyState::Blocked(BlockReason::FamilyUnresolved(_)))]
+        ),
+        "{states:?}"
+    );
+}
+
 #[test]
 fn a_run_bound_to_a_thread_with_a_cyclic_ancestry_is_unresolved_too() {
     // Given: threads whose bound runs loop back through their parents.

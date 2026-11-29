@@ -178,6 +178,23 @@ fn thread_neighbor(conn: &Connection, thread_id: String) -> Result<Neighbor, Sto
     })
 }
 
+/// The parent a thread's own row names. A parent that has no row and was never
+/// tombstoned is gone for good (an older thread left behind): the thread then tops
+/// its family, as the sidebar resolves it, instead of leaving the family unresolved.
+fn parent_neighbor(conn: &Connection, parent: String) -> Result<Option<Neighbor>, StorageError> {
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1) \
+         OR EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id = ?1)",
+        [&parent],
+        |row| row.get(0),
+    )?;
+    if known {
+        thread_neighbor(conn, parent).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn run_neighbor(conn: &Connection, run_id: String) -> Result<Neighbor, StorageError> {
     let gone: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id = ?1)",
@@ -278,7 +295,9 @@ pub(super) fn expand_node(
                             if !sink(Neighbor::Gone(id.to_owned()))? {
                                 return Ok(Expansion::Stopped);
                             }
-                        } else if !sink(thread_neighbor(conn, parent)?)? {
+                        } else if let Some(neighbor) = parent_neighbor(conn, parent)?
+                            && !sink(neighbor)?
+                        {
                             return Ok(Expansion::Stopped);
                         }
                     }

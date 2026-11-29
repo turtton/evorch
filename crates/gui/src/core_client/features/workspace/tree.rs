@@ -199,9 +199,15 @@ pub fn project_tree<'a>(
             .as_ref()
             .or_else(|| detail(root).and_then(|d| d.parent_thread.as_ref()))?
             .as_str();
-        // A parent this project does not list leaves the thread a root, as the core
-        // makes it the top of its own family.
-        let (&parent, _) = threads.get_key_value(parent)?;
+        // A parent this project does not list leaves the thread a root only when the core
+        // resolved the group's family to the group's root: a parent in another project
+        // is part of the family, and archiving would take that family with it.
+        let Some((&parent, _)) = threads.get_key_value(parent) else {
+            let orphan = detail(root)
+                .and_then(|d| d.family.as_ref())
+                .is_some_and(|family| family.as_str() == root);
+            return if orphan { None } else { Some(parent) };
+        };
         Some(shown_version(parent))
     };
     let kind = |id: &'a str| -> Option<BranchKind> {
@@ -716,27 +722,36 @@ mod tests {
         assert_eq!(find(&tree.main, "fork").kind, Some(BranchKind::Fork));
     }
 
-    // Given: a fork and a lane whose parent and lead are not among the project's threads
-    //        (an older thread whose parent is gone)
+    // Given: a fork and a lane whose parent and lead are gone, and a fork whose parent lives in
+    //        another project (so the core's family is that parent's)
     // When: the tree is built
-    // Then: each is a root without a branch kind, so it gets the Archive and Restore buttons
+    // Then: the first two are roots without a branch kind, so they get the Archive and Restore
+    //       buttons; the cross-project fork stays a child, with no Archive of its own
     #[test]
-    fn a_thread_whose_parent_is_gone_is_a_root() {
-        let mut world = World::new(&[("fork", 8), ("lane", 7), ("kept", 6)]);
+    fn a_thread_whose_parent_is_gone_is_a_root_but_one_with_a_parent_elsewhere_is_not() {
+        let mut world = World::new(&[("fork", 8), ("lane", 7), ("kept", 6), ("abroad", 5)]);
         world.cache.threads.get_mut("lane").unwrap().lead_thread =
             Some(ThreadId::new("gone-lead").unwrap());
+        let alone = |id: &str, parent: &str| ThreadDetail {
+            family: Some(ThreadId::new(id).unwrap()),
+            ..child(id, parent, LineageType::Fork)
+        };
         world
-            .detail(child("fork", "gone", LineageType::Fork))
+            .detail(alone("fork", "gone"))
             .detail(detail("lane"))
             .detail(ThreadDetail {
                 archived: true,
-                ..child("kept", "gone", LineageType::Fork)
-            });
+                ..alone("kept", "gone")
+            })
+            .detail(child("abroad", "other-project-parent", LineageType::Fork));
         let tree = world.tree();
-        assert_eq!(shape(&tree.main), [("fork", 0), ("lane", 0)]);
-        for row in tree.main.iter().map(|(row, _)| row) {
-            assert!(row.display_root && row.kind.is_none(), "{}", row.id());
+        assert_eq!(shape(&tree.main), [("fork", 0), ("lane", 0), ("abroad", 0)]);
+        for id in ["fork", "lane"] {
+            let row = find(&tree.main, id);
+            assert!(row.display_root && row.kind.is_none(), "{id}");
         }
+        let abroad = find(&tree.main, "abroad");
+        assert!(!abroad.display_root && abroad.kind == Some(BranchKind::Fork));
         assert_eq!(shape(&tree.archived), [("kept", 0)]);
         assert!(tree.archived[0].0.display_root);
     }
