@@ -369,6 +369,14 @@ Admission checks run again after resolution and the target is revalidated
 before capture and exec. An invalid, changed or unavailable target is not
 resolved again and cannot fall back to `current`.
 
+Resolver output is trusted at the core's same-UID boundary, just like a fixed
+target. The capture re-probe launches the entrypoint in the core's environment,
+not the resolver's reduced environment. If the entrypoint or previously
+described ELF has changed before revalidation, the probe is not launched;
+these checks cannot prevent replacement racing with launch. Do not use
+locations writable by sandboxed agents for restart targets or resolver output;
+prefer immutable paths such as `/nix/store`.
+
 Smoke (NixOS x86_64, Nix 2.35.6, local daemon selected by system configuration):
 `git archive 6210b2f4` into a fresh tracked-files-only source, then
 `cd /; env -i LANG=C HOME="$HOME" TMPDIR="$TMPDIR" /run/current-system/sw/bin/nix build --no-link --print-out-paths "path:$source#evorch-core"`.

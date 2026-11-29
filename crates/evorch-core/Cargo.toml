@@ -10,12 +10,6 @@ path = "tests/support/mcp_peer.rs"
 test = false
 bench = false
 
-[[bin]]
-name = "core-public-restart-test-target"
-path = "tests/support/restart_target.rs"
-test = false
-bench = false
-
 [features]
 bootstrap-test-support = ["core-instance/recovery-test-support", "storage/recovery-test-support", "workbench-web/test-support"]
 # Builds the fake renderer helper the owned-spawn tests start (PR 16a-2). Off by

@@ -4,7 +4,6 @@
 use super::ProbeLimits;
 use std::{
     ffi::CString,
-    fs::File,
     future::Future,
     io,
     os::{
@@ -17,11 +16,10 @@ use tokio::io::unix::AsyncFd;
 
 pub(super) async fn probe(
     path: &Path,
-    executable: Option<&File>,
     limits: ProbeLimits,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<Vec<u8>> {
-    let (output_read, control_write, pid) = start(path, executable, limits)?;
+    let (output_read, control_write, pid) = start(path, limits)?;
     let mut guard = CancelOnDrop {
         control: Some(control_write),
         pid,
@@ -89,11 +87,7 @@ pub(super) async fn probe(
     }
     result
 }
-fn start(
-    path: &Path,
-    executable: Option<&File>,
-    limits: ProbeLimits,
-) -> io::Result<(OwnedFd, OwnedFd, i32)> {
+fn start(path: &Path, limits: ProbeLimits) -> io::Result<(OwnedFd, OwnedFd, i32)> {
     let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let args = [
         path.as_ptr(),
@@ -114,10 +108,9 @@ fn start(
         .collect();
     let (control_read, control_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
-    // High duplicates avoid fixed slots 3–5 clobbering any source.
+    // High duplicates avoid dup2 into 3/4 clobbering either source.
     let control = duplicate(&control_read)?;
     let output = duplicate(&output_write)?;
-    let executable = executable.map(duplicate).transpose()?;
     // Escaped descendants require procfs enumeration; refuse before spawning
     // when that cleanup guarantee is unavailable.
     std::fs::File::open("/proc/thread-self/children").map_err(|e| {
@@ -173,7 +166,6 @@ fn start(
                 parent,
                 control: control.as_raw_fd(),
                 output: output.as_raw_fd(),
-                executable: executable.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 max_fd,
                 path: path.as_ptr(),
                 args: args.as_ptr(),
@@ -215,7 +207,7 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
-fn duplicate(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
+fn duplicate(fd: &OwnedFd) -> io::Result<OwnedFd> {
     let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
     if n < 0 {
         return Err(io::Error::last_os_error());
@@ -275,7 +267,6 @@ struct ForkParameters {
     parent: i32,
     control: i32,
     output: i32,
-    executable: i32,
     max_fd: i32,
     path: *const libc::c_char,
     args: *const *const libc::c_char,
@@ -292,7 +283,6 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
         parent,
         control,
         output,
-        executable,
         max_fd,
         path,
         args,
@@ -303,11 +293,7 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
     if libc::dup2(control, 3) < 0 || libc::dup2(output, 4) < 0 {
         libc::_exit(125);
     }
-    let pinned = executable >= 0;
-    if pinned && libc::dup3(executable, 5, libc::O_CLOEXEC) < 0 {
-        libc::_exit(125);
-    }
-    close_from(if pinned { 6 } else { 5 }, max_fd);
+    close_from(5, max_fd);
     for fd in 0..3 {
         libc::close(fd);
     }
@@ -355,30 +341,10 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
                 libc::sigaction(signal, &action, std::ptr::null_mut());
             }
         }
-        if pinned {
-            libc::close(3);
-            libc::close(4);
-            close_from(6, max_fd);
-        } else {
-            close_from(3, max_fd);
-        }
+        close_from(3, max_fd);
         libc::sigprocmask(libc::SIG_SETMASK, original_mask, std::ptr::null_mut());
-        if pinned {
-            libc::syscall(
-                libc::SYS_execveat,
-                5,
-                c"".as_ptr(),
-                args,
-                env,
-                libc::AT_EMPTY_PATH,
-            );
-        } else {
-            libc::execve(path, args, env);
-        }
+        libc::execve(path, args, env);
         libc::_exit(127);
-    }
-    if pinned {
-        libc::close(5);
     }
     libc::close(4);
     libc::setpgid(child, child);

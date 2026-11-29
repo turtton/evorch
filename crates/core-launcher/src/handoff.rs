@@ -12,10 +12,10 @@ use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     ffi::OsString,
-    fs::{File, OpenOptions},
+    fs::File,
     future::Future,
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -150,13 +150,8 @@ struct Fingerprint {
 }
 impl Fingerprint {
     fn read(binary: &CoreBinary) -> io::Result<Self> {
-        Self::read_open(&open_entry(binary)?)
-    }
-    fn read_open(mut file: &File) -> io::Result<Self> {
+        let mut file = File::open(&binary.0)?;
         let m = file.metadata()?;
-        if !m.is_file() {
-            return Err(changed());
-        }
         let mut hash = Sha256::new();
         let mut buf = [0; 65536];
         loop {
@@ -165,10 +160,6 @@ impl Fingerprint {
                 break;
             }
             hash.update(&buf[..n]);
-        }
-        let end = file.metadata()?;
-        if (m.len(), m.ctime(), m.ctime_nsec()) != (end.len(), end.ctime(), end.ctime_nsec()) {
-            return Err(changed());
         }
         Ok(Self {
             device: m.dev(),
@@ -179,12 +170,6 @@ impl Fingerprint {
             digest: format!("{:x}", hash.finalize()),
         })
     }
-}
-fn open_entry(binary: &CoreBinary) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&binary.0)
 }
 fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "handoff target changed")
@@ -270,7 +255,7 @@ impl HandoffTarget {
         let binary = CoreBinary::explicit(path)?;
         check_containment(&binary, output_root)?;
         let entry = Fingerprint::read(&binary)?;
-        let output = supervisor::probe(&binary.0, None, limits, cancel).await?;
+        let output = supervisor::probe(&binary.0, limits, cancel).await?;
         let description: HandoffDescription = serde_json::from_slice(&output)?;
         description.validate()?;
         let elf = CoreBinary::explicit(&description.elf_path)?;
@@ -304,34 +289,27 @@ impl HandoffTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let limits = limits.validate()?;
-        preflight_exec()?;
-        let (elf, file) = self.open_verified_elf()?;
-        // An entrypoint wrapper may resolve other paths while it runs. At
-        // capture, run only the known ELF through its verified descriptor.
-        let output = supervisor::probe(&elf.0, Some(&file), limits, cancel).await?;
-        let description: HandoffDescription = serde_json::from_slice(&output)?;
-        if description != self.description {
+        self.revalidate()?;
+        let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
+            .await?;
+        if next.description != self.description || next.entry != self.entry || next.elf != self.elf
+        {
             return Err(changed());
         }
-        self.revalidate()
+        Ok(())
     }
     pub fn revalidate(&self) -> io::Result<()> {
-        self.open_verified_elf().map(drop)
-    }
-    fn open_verified_elf(&self) -> io::Result<(CoreBinary, File)> {
         let binary = CoreBinary::explicit(&self.requested)?;
         let elf = CoreBinary::explicit(&self.description.elf_path)?;
         check_containment(&binary, self.output_root.as_deref())?;
         check_containment(&elf, self.output_root.as_deref())?;
-        if binary.0 != self.binary.0 || Fingerprint::read(&binary)? != self.entry {
+        if binary.0 != self.binary.0
+            || Fingerprint::read(&binary)? != self.entry
+            || Fingerprint::read(&elf)? != self.elf
+        {
             return Err(changed());
         }
-        let file = open_entry(&elf)?;
-        if Fingerprint::read_open(&file)? != self.elf {
-            return Err(changed());
-        }
-        Ok((elf, file))
+        Ok(())
     }
     /// # Safety
     /// All Instance::exec_handoff final-fence requirements apply. An error is

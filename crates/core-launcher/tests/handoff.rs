@@ -504,7 +504,7 @@ async fn resolved_target_rejects_a_symlinked_parent_that_escapes_the_build_outpu
 }
 
 #[tokio::test]
-async fn capture_reprobe_never_executes_an_entry_or_elf_replaced_inside_the_build_output() {
+async fn capture_reprobe_does_not_launch_after_an_entry_or_elf_was_replaced() {
     use core_launcher::handoff::{
         CurrentElf,
         targets::{RestartTarget, TargetRequirements, TargetSelection},
@@ -547,17 +547,6 @@ async fn capture_reprobe_never_executes_an_entry_or_elf_replaced_inside_the_buil
                 std::future::pending(),
             )
         };
-        let valid = preflight().await.unwrap();
-        fs::remove_file(&original).unwrap();
-        valid
-            .before_capture(&current, ProbeLimits::default(), std::future::pending())
-            .await
-            .unwrap();
-        assert!(
-            !original.exists(),
-            "re-probe must run the ELF, not the wrapper"
-        );
-
         let target = preflight().await.unwrap();
         fs::remove_file(&original).unwrap();
         let launched = dist.path().join("replacement-started");
@@ -578,6 +567,58 @@ async fn capture_reprobe_never_executes_an_entry_or_elf_replaced_inside_the_buil
         assert!(!original.exists());
         assert!(!launched.exists(), "the replacement was executed");
     }
+}
+
+#[tokio::test]
+async fn fixed_target_capture_reprobes_the_wrapper_and_rejects_a_changed_elf_selection() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let dist = tempfile::tempdir().unwrap();
+    let first = dist.path().join("first");
+    let second = dist.path().join("second");
+    fs::copy(fixture(), &first).unwrap();
+    fs::copy(fixture(), &second).unwrap();
+    let selected = dist.path().join("selected");
+    std::os::unix::fs::symlink(&first, &selected).unwrap();
+    let entry = dist.path().join("entry");
+    fs::write(
+        &entry,
+        format!("#!/bin/sh\nexec {} \"$@\"\n", quote(&selected)),
+    )
+    .unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let current = CurrentElf::record().unwrap();
+    let target = RestartTarget::preflight(
+        TargetSelection {
+            id: "next",
+            configured_path: Some(&entry),
+            timeout: Duration::from_secs(300),
+        },
+        &current,
+        TargetRequirements {
+            handoff: 1,
+            snapshot: 1,
+            storage_schema: 63,
+            protocol: 1,
+            platform: &format!("linux-{}", std::env::consts::ARCH),
+        },
+        ProbeLimits::default(),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    fs::remove_file(&selected).unwrap();
+    std::os::unix::fs::symlink(&second, &selected).unwrap();
+    let error = target
+        .before_capture(&current, ProbeLimits::default(), std::future::pending())
+        .await
+        .err()
+        .expect("the unchanged wrapper now chooses a different ELF");
+    assert_eq!(error.to_string(), "handoff target changed");
 }
 
 #[tokio::test]
