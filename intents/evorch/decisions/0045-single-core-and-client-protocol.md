@@ -96,9 +96,13 @@ Web UI はデスクトップ GUI の別表現であり、機能制限は設け�
 
 - **操作権限**: ユーザー入力、質問回答、ツール実行承認をデフォルトで有効とする。
 - **配信設定**: コアの Web 配信機能自体は設定により明示的にオン/オフを切り替えられる。
-- **ネットワーク境界**: コアの HTTP/SSE サーバーは `127.0.0.1` のみにバインドする。外部からのアクセスは Tailscale（Tailscale Serve 等）による安全なトンネリングを前提とする。
+- **ネットワーク境界と利用者前提**: クライアントは agent を動かす環境の持ち主本人だけが使う前提とし、Web（loopback または Tailscale 経由）も本人用として扱う。コアの HTTP/SSE サーバーは `127.0.0.1` のみにバインドする。外部からのアクセスは Tailscale（Tailscale Serve 等）による安全なトンネリングを前提とする。
 - **初期セキュリティ**: 初期段階では独自認証を設けず、Tailscale 等のネットワーク層でのアクセス制限に委ねる（後日、トークン認証等を別途検討）。ただし、ブラウザ経由の攻撃を防ぐため、CSRF 対策および DNS rebinding 対策として `Origin` ヘッダーおよび `Host` ヘッダーの厳格な検証を行う。
-- **出力保護**: Web クライアントへのイベント・本文配信時にも、既存の `secret-guard`（秘密情報マスク）をデスクトップ同様に適用する。
+- **出力保護（クライアント表示と漏洩防止の境界）**:
+  - 本人用クライアント（Unix domain socket のデスクトップ GUI、loopback / Tailscale 経由の Web）への出力（reply、snapshot、event）には、表示目的の伏せ字をかけない。
+  - 表示目的の伏せ字は、第三者が見る空間（Discord 等）につなぐ adapter にだけ適用する。非プライベート空間を判定する仕組みや新しい設定項目は設けない。
+  - 外部や他経路への漏洩を防ぐための保護は維持し、弱めない。対象は [ADR 0008](0008-threat-model-phased-adoption.md) の credential 隔離、[ADR 0018](0018-sqlite-storage-schema.md) の DB 保存、[ADR 0041](0041-thread-context-reference.md) の thread 参照と検索テキスト、各種保存、ログ・診断、および agent や provider への漏洩防止である。
+  - なお、ツール結果に含まれる secret 形の文字列を保存・送信前に伏せ字化して run を止めない扱いは別途定める。
 
 ### 6. Provenance とマルチクライアント協調
 
@@ -245,16 +249,20 @@ CLI（`evorch run` 等）は次の方針とする。
 - [mission.md](../../mission.md): 原則 6（GUI は Headless Agent Kernel の上に乗るだけ）。
 - [ADR 0003](0003-cache-first-context-engine.md): キャッシュ第一コンテキストエンジン（run 内安定性）。
 - [ADR 0005](0005-headless-kernel-and-gui-separation.md): Headless Agent Kernel と GUI の分離。
+- [ADR 0008](0008-threat-model-phased-adoption.md): 脅威モデル（credential 隔離・漏洩防止）。
 - [ADR 0009](0009-platform-linux-first-gui-only.md): プラットフォーム方針（Linux first GUI）。
 - [ADR 0017](0017-event-bus-transport.md): Event Bus の transport（in-process tokio broadcast のコア内維持）。
+- [ADR 0018](0018-sqlite-storage-schema.md): SQLite アクセス層と storage schema（DB 保存時の秘密情報保護）。
 - [ADR 0024](0024-process-owner-claim.md): thread process owner / claim モデル（本 ADR により置換・撤去済み）。
 - [ADR 0027](0027-restore-contract.md): 復旧契約（restore contract）。
 - [ADR 0037](0037-owner-checkpoint-metadata.md): owner checkpoint metadata。
+- [ADR 0041](0041-thread-context-reference.md): 他スレッドの会話参照（thread 参照・検索テキストの秘密情報保護）。
 - [ADR 0042](0042-event-driven-waits.md): イベント駆動待機。
 - [ADR 0044](0044-lane-threads.md): lane を独立した Orchestrator thread として管理する。
 
 ## 改訂履歴
 
+- 2026-11-29: §5 の利用者前提と出力保護を改訂。本人用クライアント（Unix socket の GUI、loopback / Tailscale 経由の Web）への出力には表示目的の伏せ字をかけず、第三者が見る空間（Discord 等）につなぐ adapter に限定すること、および ADR 0008 / 0018 / 0041 等による漏洩防止の契約を維持することを明記。
 - 2026-11-28: §12 に PR 20（ADR 0024 の撤去、#866、main `4f02becf`）の完了、単一 core 前提の排他、複数 core 非サポート、旧 core からの更新手順を追記。
 - 2026-11-10: §12 に PR 20 までの移行期間の既知制約（Stop の永続化遅延、一時的な二重 MCP 接続、MCP 結果と credential redaction の扱い）を追記。
 - 2026-11-09: §2（ロック 2 本、AlreadyRunning の再接続扱い、connect-or-start）、§3（CEF renderer helper の分離）、§6（CLI の Provenance、切断時の扱い）、§8（restart transaction、予定再起動、CLI の再接続）、§9（ローカル限定の自動再起動、永続予算、CLI run の非復活）、§10（CLI の全面改訂）、§11（allowlist のゼロ化）、§12（opt-in 移行と 19a / 20 / 19b の順序）を反映。

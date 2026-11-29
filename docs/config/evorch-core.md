@@ -110,12 +110,11 @@ Started のまま残ったジョブは再実行せず、終端にして evidence
 
 ## 出力と後続作業
 
-Unix/Web は同じ CommandHost と Projection を使う。`HostBackend` が reply、
-subscription snapshot、event を **送信前** に secret-guard で保護する。
-WorkbenchBackend の protect_output を JSON 応答の最終 layer と SSE data の
-シリアライズ時に呼び、adapter 合成のエラー・Ping/Pong・ResyncRequired も保護する。
-request/correlation/subscription id や JSON object key も例外にしない。Unix も
-handshake と最終 writer で同じ保護を適用し、早期 Subscribe reply の迂回を防ぐ。
+Unix/Web は同じ CommandHost と Projection を使う。どちらも環境の持ち主本人だけが使う
+client なので、`HostBackend` は reply、subscription snapshot、event を表示目的で
+伏せ字にせず、host が作った内容のまま送る。伏せ字は第三者が見る adapter だけの責務である。
+WorkbenchBackend の protect_output は JSON 応答の最終 layer と SSE data のシリアライズ時に
+呼ばれる出口 hook で、既定は値をそのまま返す。
 backend を通らない decode エラーも入力値を反射しない。未知 type・未知フィールド名・
 不正な値はエラー文に含めず、JSON syntax エラーは固定文言と行・列だけを返す。
 runtime の入力・既送信 prompt は transport が書き換えない。

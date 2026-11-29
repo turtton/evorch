@@ -86,6 +86,32 @@ struct LaneMaterial {
     title: String,
     /// Seconds since the epoch.
     created_at: i64,
+    /// The `threads` row's project, to find the sidebar project that lists the lane.
+    project_id: Option<String>,
+    project_root: Option<String>,
+}
+
+impl LaneMaterial {
+    fn of(lane: &storage::lanes::LaneRecord, row: Option<&storage::threads::ThreadRow>) -> Self {
+        let title = row
+            .and_then(|row| row.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or_else(
+                || runtime::thread_title::fallback_title(&lane.brief.objective),
+                str::to_owned,
+            );
+        let created_ns = row
+            .map(|row| row.created_at_ns)
+            .filter(|at| *at > 0)
+            .unwrap_or(lane.created_at_ns);
+        Self {
+            title,
+            created_at: created_ns.max(0) / 1_000_000_000,
+            project_id: row.and_then(|row| row.project_id.clone()),
+            project_root: row.and_then(|row| row.project_root.clone()),
+        }
+    }
 }
 
 /// A conversation the core created, to be listed in the sidebar.
@@ -113,8 +139,13 @@ pub struct WorkspaceArea {
 }
 
 mod archive_read;
+mod archived_waiting;
 mod branch;
-pub use archive_read::{SidebarArchiveReader, SidebarThreadArchive};
+pub use archive_read::{SidebarArchiveLease, SidebarArchiveReader, SidebarThreadArchive};
+pub(crate) use archived_waiting::RetainedBinding;
+pub use archived_waiting::{
+    ArchiveWaitingPublication, RetainedBindingError, repair_initial_retained_binding,
+};
 pub(crate) use branch::read_recorded_fork;
 
 fn unwired() -> WorkbenchError {
@@ -197,6 +228,12 @@ fn store_rejection(error: StoreError) -> WorkspaceRejection {
             reason: other.to_string(),
         },
     }
+}
+
+pub(crate) struct SavedArchive {
+    pub family: FamilyIdentity,
+    pub archived: bool,
+    pub revision: Revision,
 }
 
 struct Done {
@@ -323,12 +360,27 @@ impl WorkspaceArea {
             .map_err(|reason| internal(&reason))
     }
 
+    pub(crate) fn retained_send_workspace(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+
     /// Resolve the wire send after duplicate checks. An explicit send saves under
     /// the shared lock, but does not update any live run or runtime binding.
     pub(crate) fn choice_for_send(
         &self,
         thread: &str,
         explicit: Option<&runtime::ModelPreference>,
+    ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
+        self.choose_send(thread, explicit, None)
+    }
+
+    pub(crate) fn choose_send(
+        &self,
+        thread: &str,
+        explicit: Option<&runtime::ModelPreference>,
+        lease: Option<&SidebarArchiveLease>,
     ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
         let Some(service) = self.inner.as_ref() else {
             return Ok(explicit.cloned().map_or(
@@ -340,17 +392,23 @@ impl WorkspaceArea {
         if deleted(thread) {
             return Err(not_found("thread was deleted"));
         }
-        let lock = service.store.lock().map_err(|error| match error {
-            StoreError::Busy => WorkbenchError::new(
-                ErrorCode::Busy,
-                "the shared sidebar is being saved; send again",
-                RetryAdvice::SameRequest,
-            ),
-            error => internal(&error.to_string()),
-        })?;
+        let owned;
+        let lock = if let Some(lease) = lease {
+            &lease.lock
+        } else {
+            owned = service.store.lock().map_err(|error| match error {
+                StoreError::Busy => WorkbenchError::new(
+                    ErrorCode::Busy,
+                    "the shared sidebar is being saved; send again",
+                    RetryAdvice::SameRequest,
+                ),
+                error => internal(&error.to_string()),
+            })?;
+            &owned
+        };
         let mut document = service
             .store
-            .read(&lock)
+            .read(lock)
             .map_err(|e| internal(&e.to_string()))?;
         let selection = if let Some(p) = explicit {
             let selection = workspace_state::ModelPreference {
@@ -383,7 +441,7 @@ impl WorkspaceArea {
             if changed {
                 service
                     .store
-                    .write(&lock, &document)
+                    .write(lock, &document)
                     .map_err(|e| internal(&e.to_string()))?;
                 service.publish(&Done {
                     applied: Applied {
@@ -479,13 +537,22 @@ impl WorkspaceArea {
         command: WorkspaceCommand,
         provenance: &Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        self.command_observing_save(command, provenance, &mut None)
+    }
+
+    pub(crate) fn command_observing_save(
+        &self,
+        command: WorkspaceCommand,
+        provenance: &Provenance,
+        saved: &mut Option<SavedArchive>,
+    ) -> Result<CommandReply, WorkbenchError> {
         let _admission = self
             .inner
             .as_ref()
             .and_then(|s| s.runtime.as_ref())
             .map(|r| r.retention_workspace_admission());
         let service = self.inner.as_ref().ok_or_else(unwired)?;
-        let result = match service.run(&command, provenance) {
+        let result = match service.run(&command, provenance, saved) {
             Ok(done) => {
                 service.publish(&done);
                 WorkspaceResult::Applied(done.applied)
@@ -557,28 +624,69 @@ impl Service {
                 let Some(lane) = db.lane_by_thread(thread)? else {
                     return Ok(None);
                 };
-                let row = db.thread(thread)?;
-                let title = row
-                    .as_ref()
-                    .and_then(|row| row.title.as_deref())
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map_or_else(
-                        || runtime::thread_title::fallback_title(&lane.brief.objective),
-                        str::to_owned,
-                    );
-                let created_ns = row
-                    .as_ref()
-                    .map(|row| row.created_at_ns)
-                    .filter(|at| *at > 0)
-                    .unwrap_or(lane.created_at_ns);
-                Ok(Some(LaneMaterial {
-                    title,
-                    created_at: created_ns.max(0) / 1_000_000_000,
-                }))
+                Ok(Some(LaneMaterial::of(&lane, db.thread(thread)?.as_ref())))
             })
             .map(Option::flatten)
             .map_err(|error| format!("the lane ledger could not be read: {error}"))
+    }
+
+    /// Lists the lane threads the ledger holds and the sidebar lacks. A runtime lane
+    /// (`open_lane`) creates its thread in the ledger only; without an entry here its detail
+    /// is unknown and it stays out of its lead's family. Listed as `register_thread` lists an
+    /// existing lane, under the sidebar project that holds its project root. A lane whose
+    /// project the sidebar does not hold is left out (no project is invented); deleted
+    /// threads are never listed. Nothing changes once every lane thread is listed.
+    fn adopt_lane_threads(
+        &self,
+        sidebar: &mut workspace_state::SidebarState,
+    ) -> Result<(), String> {
+        let Some(mirror) = &self.mirror else {
+            return Ok(());
+        };
+        let unlisted = mirror
+            .unlisted_lane_threads(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
+            .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
+        if unlisted.is_empty() {
+            return Ok(());
+        }
+        let deleted = (self.tombstones)()?;
+        for (record, row) in unlisted {
+            let thread = record.thread_id.clone();
+            if deleted(&thread) {
+                continue;
+            }
+            let lane = LaneMaterial::of(&record, row.as_ref());
+            let by_id = lane
+                .project_id
+                .as_deref()
+                .filter(|id| sidebar.projects.iter().any(|p| p.id.to_string() == *id));
+            let project = by_id.map(workspace_state::ProjectId::new).or_else(|| {
+                let root = canonical(Path::new(lane.project_root.as_deref()?));
+                sidebar
+                    .projects
+                    .iter()
+                    .find(|p| canonical(&p.repo_root) == root)
+                    .map(|p| p.id.clone())
+            });
+            let Some(project) = project else {
+                continue;
+            };
+            let id = ThreadId::new(&thread);
+            let title = if lane.title.is_empty() {
+                "New conversation"
+            } else {
+                &lane.title
+            };
+            sidebar
+                .create_thread(id.clone(), project, title)
+                .map_err(|e| e.to_string())?;
+            if let Some(record) = sidebar.threads.iter_mut().find(|t| t.id == id) {
+                record.title_is_placeholder = false;
+                record.created_at = lane.created_at;
+                record.chat_role = Some(ThreadChatRole::Orchestrator);
+            }
+        }
+        Ok(())
     }
 
     fn register_thread(&self, new: &NewThread<'_>) -> Result<(), String> {
@@ -760,6 +868,7 @@ impl Service {
         let Some(mirror) = &self.mirror else {
             return Ok(None);
         };
+        self.adopt_lane_threads(sidebar)?;
         let snapshot = mirror
             .sidebar_projection_snapshot(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
             .map_err(|error| format!("the lane ledger could not be read: {error}"))?;
@@ -830,6 +939,7 @@ impl Service {
         &self,
         command: &WorkspaceCommand,
         provenance: &Provenance,
+        saved: &mut Option<SavedArchive>,
     ) -> Result<Done, WorkspaceRejection> {
         if command.grants_access()
             && !workbench_protocol::namespaces::workspace::actor_may_grant(provenance.actor)
@@ -844,8 +954,14 @@ impl Service {
         let attachment_guard = if let (WorkspaceCommand::SetFamilyArchived(c), Some(runtime)) =
             (command, self.runtime.as_ref())
         {
-            let document = self.read().map_err(|e| WorkspaceRejection::StorageFailed {
-                reason: e.to_string(),
+            let document = self.read().map_err(|e| {
+                if e.code == ErrorCode::Busy {
+                    WorkspaceRejection::Busy
+                } else {
+                    WorkspaceRejection::StorageFailed {
+                        reason: e.to_string(),
+                    }
+                }
             })?;
             let id = ThreadId::new(c.thread.as_str());
             let key = document.sidebar.family_key(&id).map_err(thread_rejection)?;
@@ -919,6 +1035,13 @@ impl Service {
             self.store
                 .write(&lock, &document)
                 .map_err(store_rejection)?;
+        }
+        if let WorkspaceCommand::SetFamilyArchived(c) = command {
+            *saved = Some(SavedArchive {
+                family: c.expected_family.clone(),
+                archived: c.archived,
+                revision: done.applied.revision,
+            });
         }
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);

@@ -100,6 +100,18 @@ pub async fn run(cell: &str) -> io::Result<()> {
         let root_identity = &tree.require(peer)?.identity;
         let guard = guard_owner(&tree, peer)?;
         let tracer = super::trace::tracer()?;
+        let pty_master = if cell == "shell_pty" {
+            check(
+                guard["mode"] == "--launch-pty",
+                "shell_pty has no PTY guard",
+            )?;
+            Some(super::pty::hold_master(
+                &tree.owner,
+                tree.require(guard["target_root"].as_i64().unwrap() as i32)?,
+            )?)
+        } else {
+            None
+        };
         check(
             tree.descendants
                 .values()
@@ -203,6 +215,9 @@ pub async fn run(cell: &str) -> io::Result<()> {
             format!("core not SIGKILL: {status}"),
         )?;
         super::trace::finish(cell, &trace, trace_worker, &tracer, &guard).await?;
+        // Only now may the test release the master. No terminal HUP was needed
+        // for the group's death or for the guard's final reap.
+        drop(pty_master);
         if let Some(cli_guard) = &cli_guard {
             super::trace::finish("eval_cli_client", &trace, None, &tracer, cli_guard).await?;
         }

@@ -40,6 +40,13 @@ impl LoopState {
             .any(|message| self.channels.user_inbox.is_pending(message.3))
     }
 
+    pub(crate) fn has_wait_interrupting_user_input(&self) -> bool {
+        // A retained Send already committed its input with the new incarnation.
+        // Let the old wait return without injecting it before the ToolResult.
+        self.has_pending_user_messages()
+            || (!self.recovery_waits.is_empty() && self.initial_prompt_pending.is_some())
+    }
+
     pub(crate) fn queue_user_message(&mut self, message: crate::runtime::user_inbox::UserInput) {
         if self.channels.user_inbox.is_pending(message.3) {
             self.pending_user_messages.push(message);

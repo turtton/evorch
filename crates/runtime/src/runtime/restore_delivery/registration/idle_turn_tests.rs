@@ -61,6 +61,7 @@ impl Fixture {
             .unwrap()
             .map_or(0, |bundle| bundle.snapshot_revision);
         let restored = RestoredState {
+            archive_cache_diagnostic: None,
             input_selection_transition: None,
             recovery_waits: Vec::new(),
             tool_descriptions: None,

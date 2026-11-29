@@ -149,10 +149,6 @@ fn conflict(text: &str) -> ReplyResult {
 }
 
 impl WorkbenchBackend for Facade {
-    fn protect_output(&self, output: serde_json::Value) -> serde_json::Value {
-        output
-    }
-
     async fn handle_request(
         &self,
         _session: &WebSession,

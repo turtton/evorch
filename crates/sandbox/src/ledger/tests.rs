@@ -493,7 +493,17 @@ async fn a_joiner_that_cannot_start_leaves_the_worker_registered() {
     assert_eq!(ledger.worker_stats().finished, 1);
 }
 
-// Given: a worker thread that has ended but whose handle is not yet published /
+async fn wait_for_worker_finish(ledger: &SpawnLedger) {
+    // Subscribe before checking so a finish between the check and the wait is
+    // observed. A `wait_for` predicate would hold the watch's read lock while
+    // `worker_stats` locks the table; updates take those locks in reverse order.
+    let mut activity = ledger.watch_workers();
+    while ledger.worker_stats().finished == 0 {
+        activity.changed().await.unwrap();
+    }
+}
+
+// Given: a worker whose body has ended but whose handle is not yet published /
 // When: the handle is published after the join has started its joins and before
 // it looks at what is left / Then: the join is woken by the publication and
 // completes, instead of waiting for a change that was already missed
@@ -511,13 +521,9 @@ async fn a_handle_published_during_a_join_wakes_it() {
                 .unwrap();
         })
     };
-    // The worker has ended, so its own notification is behind us; its handle is
-    // held back, and only publishing it can wake the join.
-    ledger
-        .watch_workers()
-        .wait_for(|_| ledger.worker_stats().finished == 1)
-        .await
-        .unwrap();
+    // The body's finish must be published before the join subscribes, so only
+    // publishing the held-back handle can wake the join.
+    wait_for_worker_finish(&ledger).await;
     *locked(&ledger.inner.seams.join_window) = Some(Box::new(move || {
         publish.send(()).unwrap();
         spawner.join().unwrap();
@@ -529,7 +535,7 @@ async fn a_handle_published_during_a_join_wakes_it() {
     assert_eq!(ledger.worker_stats().finished, 1);
 }
 
-// Given: a worker thread that has ended, one join that took its handle and then
+// Given: a worker whose body has ended, one join that took its handle and then
 // fails to start a joiner, and a second join that found the record without a
 // handle and waits / When: the first join gives the handle back / Then: the
 // second join is woken by that, joins the thread and completes (S4), instead of
@@ -543,11 +549,7 @@ async fn a_handle_given_back_by_a_failed_join_wakes_a_concurrent_join() {
             .spawn_worker_thread("quick-worker", || {})
             .unwrap();
     }
-    ledger
-        .watch_workers()
-        .wait_for(|_| ledger.worker_stats().finished == 1)
-        .await
-        .unwrap();
+    wait_for_worker_finish(&ledger).await;
     ledger
         .inner
         .seams

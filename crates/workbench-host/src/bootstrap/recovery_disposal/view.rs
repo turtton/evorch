@@ -75,7 +75,15 @@ pub fn binding_for(
 }
 
 pub(super) fn progress(graph: &OwnedGraphSnapshot) -> DisposalProgressView {
-    let revoked = graph.control.as_ref().is_some_and(|c| c.revoked);
+    if archive_retained(graph) {
+        return DisposalProgressView {
+            eligibility: StepObservation::ConfirmedApplied,
+            prepared_release: StepObservation::NotApplicable,
+            scratch: StepObservation::NotApplicable,
+            completion: DisposalCompletion::Complete,
+        };
+    }
+    let revoked = eligibility_revoked(graph);
     let threads = thread_ids(&graph.cas);
     let n = threads.len();
     // One row per thread: the key no longer carries a generation.
@@ -151,7 +159,9 @@ fn disposition(d: RestartDisposition) -> RestartDispositionView {
         RestartDisposition::RetryPending => RestartDispositionView::RetryPending,
         RestartDisposition::Activated => RestartDispositionView::Activated,
         RestartDisposition::Released => RestartDispositionView::Released,
-        RestartDisposition::Quarantined => RestartDispositionView::Quarantined,
+        RestartDisposition::Quarantined | RestartDisposition::ArchivedWaiting => {
+            RestartDispositionView::Quarantined
+        }
     }
 }
 fn blocked(detail: GraphProblemDetail) -> ActionAvailability {
@@ -183,7 +193,7 @@ pub fn detail(
         Some(RecoveryClaimState::Activated) => ClaimView::Activated,
         Some(RecoveryClaimState::Released { .. }) => ClaimView::Released,
     };
-    let revoked = graph.control.as_ref().is_some_and(|c| c.revoked);
+    let revoked = eligibility_revoked(graph);
     let control = match graph.control.as_ref().map(|c| c.mode.as_str()) {
         None => GraphControlView::Open,
         Some("manual_running") => GraphControlView::ManualRunning,
@@ -224,7 +234,9 @@ pub fn detail(
     } else {
         GraphEligibilityView::NeedsAttention
     };
-    let release = if thread_count > 64 {
+    let release = if graph.cas.component.disposition == RestartDisposition::ArchivedWaiting {
+        blocked(GraphProblemDetail::EligibilityRevoked)
+    } else if thread_count > 64 {
         blocked(GraphProblemDetail::TooManyThreads)
     } else if preadoption {
         blocked(GraphProblemDetail::PreAdoption)
@@ -513,7 +525,7 @@ pub(super) fn graph_fact(
         .as_ref()
         .is_some_and(|c| c.state == RecoveryClaimState::Activated)
         || graph.cas.component.disposition == RestartDisposition::Activated;
-    let revoked = if graph.control.as_ref().is_some_and(|c| c.revoked) {
+    let revoked = if eligibility_revoked(graph) {
         RevocationObservation::Confirmed
     } else {
         RevocationObservation::NotApplied
@@ -545,6 +557,22 @@ pub(super) fn graph_fact(
         over_limit: threads > 64,
         threads,
     })
+}
+
+fn archive_retained(graph: &OwnedGraphSnapshot) -> bool {
+    graph.cas.component.disposition == RestartDisposition::ArchivedWaiting
+        && graph.cas.manifest.superseded
+        && graph.cas.claim.is_none()
+        && graph.cas.control_revision == 0
+        && graph.control.is_none()
+}
+
+fn eligibility_revoked(graph: &OwnedGraphSnapshot) -> bool {
+    if graph.cas.component.disposition == RestartDisposition::ArchivedWaiting {
+        archive_retained(graph)
+    } else {
+        graph.control.as_ref().is_some_and(|c| c.revoked)
+    }
 }
 /// `legacy` are graphs in a format this build does not execute. They are
 /// listed with the warnings (never as restart blockers) so that a person can

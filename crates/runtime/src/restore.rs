@@ -32,6 +32,7 @@ pub struct InputSelectionTransition {
 }
 
 pub(crate) struct RestoredState {
+    pub(crate) archive_cache_diagnostic: Option<crate::quiesce::ArchiveCacheDiagnostic>,
     pub(crate) input_selection_transition: Option<InputSelectionTransition>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
     pub(crate) mcp_snapshot: Option<tools::mcp::types::FrozenMcpSnapshot>,
@@ -132,6 +133,7 @@ impl RestoredState {
                         .any(|block| matches!(block, providers::ContentBlock::ToolUse { .. }))
             });
         Ok(Self {
+            archive_cache_diagnostic: None,
             input_selection_transition: descriptor.input_selection_transition,
             recovery_waits: descriptor.recovery_waits,
             tool_descriptions: descriptor.tool_descriptions,

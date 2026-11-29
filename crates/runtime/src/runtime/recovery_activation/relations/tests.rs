@@ -177,6 +177,85 @@ fn completion_queue_and_output_share_the_saved_generation_and_observation() {
 }
 
 #[test]
+fn archived_waiting_publishes_the_original_completion_once_on_release() {
+    struct NoProvider;
+    #[async_trait::async_trait]
+    impl crate::AgentModel for NoProvider {
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "unused".into()
+        }
+
+        async fn complete(
+            &self,
+            _: &crate::AgentInvocationContext,
+            _: Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, RuntimeError> {
+            panic!("relation transfer cannot call a provider");
+        }
+    }
+
+    let root_id = RunId::new(1);
+    let child_id = RunId::new(2);
+    let mut root = source(1, None);
+    root.record.deliveries = vec![delivery("msg-5")];
+    let mut consumed = delivery("msg-6");
+    consumed.state = DurableDeliveryState::Consumed;
+    consumed.consumed_receipt = Some(consumed.message_id.clone());
+    consumed.message = None;
+    consumed.notice = DurableNotice::Explicit;
+    root.record.deliveries.push(consumed);
+    let mut sources = [root, source(2, Some(1))];
+    let mut retained = PreparedRelations::prepare(&sources).unwrap();
+    retained.hold_for_archived_root(root_id);
+    let (state, queued) = &retained.queues[&root_id][0];
+    assert_eq!(retained.queues[&root_id].len(), 1);
+    assert_eq!(*state, DurableDeliveryState::Held);
+    assert_eq!(queued.message.message_id, "msg-5");
+    assert!(!queued.observed());
+    assert!(!retained.completions[&child_id].observed());
+    assert!(retained.deliveries.iter().any(|d| d.message_id == "msg-6"
+        && d.state == DurableDeliveryState::Consumed
+        && d.consumed_receipt.as_deref() == Some("msg-6")));
+
+    // Capture/restore again: neither the event identity nor its observation
+    // position should advance just because there is a second successor.
+    sources[0].record.deliveries = retained.deliveries;
+    let mut second = PreparedRelations::prepare(&sources).unwrap();
+    second.hold_for_archived_root(root_id);
+    let [(state, queued)] = second.queues[&root_id].as_slice() else {
+        panic!("a second retention must neither drop nor duplicate the completion")
+    };
+    assert_eq!(*state, DurableDeliveryState::Held);
+    assert_eq!(queued.message.message_id, "msg-5");
+    assert_eq!(second.completions[&child_id].generation, 7);
+    assert!(!queued.observed());
+
+    let notice = Arc::clone(&second.completions[&child_id]);
+    let bus = Arc::new(event_bus::EventBus::new(64));
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(NoProvider),
+    );
+    let mailbox = RunMailbox::new();
+    second.publish(&runtime, &mut vec![]);
+    assert!(mailbox.drain_all().is_empty());
+    assert_eq!(runtime.held_message_count(), 1);
+    runtime.release_held_messages(root_id, &mailbox);
+    let arrived = mailbox.drain_queued_where(|_| true);
+    let [delivery] = arrived.as_slice() else {
+        panic!("the original completion must reach the resumed mailbox once");
+    };
+    assert_eq!(delivery.message.message_id, "msg-5");
+    runtime.observe_completion(&notice);
+    assert!(delivery.observed());
+    runtime.release_held_messages(root_id, &mailbox);
+    assert!(mailbox.drain_all().is_empty());
+}
+
+#[test]
 fn consumed_receipt_has_no_queue_or_live_sender_dependency_and_duplicates_are_fenced() {
     let mut root = source(1, None);
     let mut consumed = delivery("msg-5");

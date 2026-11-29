@@ -304,7 +304,15 @@ impl Renderer {
                 feature: FeatureId::Browser,
                 tag,
                 request,
-            }) => {
+            })
+            | Action::PreviewOpen(
+                FeatureAction {
+                    feature: FeatureId::Browser,
+                    tag,
+                    request,
+                },
+                _,
+            ) => {
                 let reply = match request {
                     FeatureRequest::Command(command) => {
                         let output = self.output(&command);

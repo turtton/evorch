@@ -1,5 +1,5 @@
-//! Current read-only recipe evidence. Installation belongs to V1b-2b.
-//! No binding or execution authority is restored from a saved recipe.
+//! Current recipe evidence. Only initial admission can publish a missing
+//! binding, from current sidebar authority, never from a saved recipe.
 #![cfg(target_os = "linux")]
 use crate::restart::public::{
     LedgerVerification, ObservedRecipes, RecipeLedgerKeys, RecipeLedgers, RecipeSource,
@@ -19,6 +19,7 @@ use workbench_host::{
     admin::{AdminFailure, AdminIo, AdminReader},
     areas::workspace::{SidebarArchiveReader, SidebarThreadArchive},
     bootstrap::BootstrappedHost,
+    commands::RootRecoveryActivity,
     ingress::CommandHost,
     lane::BindingObservation,
 };
@@ -35,6 +36,7 @@ pub struct HostRecipeSource {
 }
 struct Bindings {
     observed: BindingObservation,
+    recovery: RootRecoveryActivity,
     chats: BTreeMap<String, RunId>,
     goals: BTreeMap<String, RunId>,
     projects: BTreeMap<String, String>,
@@ -58,10 +60,15 @@ impl HostRecipeSource {
     fn bindings(&self) -> Result<Bindings, AdminFailure> {
         let host = self.host.lock().map_err(|_| unavailable())?;
         let service = host.service();
+        let recovery = service.observe_root_recovery();
+        if recovery.in_flight() {
+            return Err(conflict());
+        }
         let observed = service.lane_bindings().observe();
         // Only memory copies under CommandHost; all storage I/O is outside.
         Ok(Bindings {
             observed,
+            recovery,
             chats: service.bindings.chat_runs.clone(),
             goals: service.bindings.goal_runs.clone(),
             projects: service.bindings.goal_projects.clone(),
@@ -83,6 +90,7 @@ impl HostRecipeSource {
         cause: &mut Option<PreparationCause>,
     ) -> Result<ObservedRecipes, AdminFailure> {
         let bindings = self.bindings()?;
+        let recovery = bindings.recovery.clone();
         let initial = self
             .runtime
             .restart_recipe_inventory()
@@ -145,6 +153,11 @@ impl HostRecipeSource {
             *cause = Some(child);
             return Err(failure);
         }
+        let waiting_roots = members
+            .iter()
+            .filter(|m| m.parent.is_none() && m.active && m.waiting && m.conversation && !m.lane)
+            .map(|m| m.run)
+            .collect::<std::collections::BTreeSet<_>>();
         for member in &members {
             if member.team {
                 return Err(unsupported(member.run, "team"));
@@ -180,16 +193,29 @@ impl HostRecipeSource {
             {
                 return Err(unsupported(member.run, "goal"));
             }
-            if !member.lane
-                && (bindings.chats.get(thread) != Some(&member.root)
-                    || bindings
-                        .chats
-                        .values()
-                        .filter(|run| **run == member.root)
-                        .count()
-                        != 1)
-            {
-                return Err(unsupported(member.run, "unconfirmed current root binding"));
+            if !member.lane {
+                let ledger = &bindings.ledgers[thread];
+                let current = bindings.chats.get(thread);
+                let aliased = bindings
+                    .chats
+                    .iter()
+                    .any(|(key, run)| run == &member.root && key != thread);
+                if ledger.archive.is_archived() {
+                    if !waiting_roots.contains(&member.root)
+                        || ledger.thread.as_ref().is_none_or(|row| {
+                            row.superseded || row.root.as_deref() != Some(&member.root.to_string())
+                        })
+                        || current.is_some_and(|run| run != &member.root)
+                        || aliased
+                    {
+                        return Err(unsupported(
+                            member.run,
+                            "archive is not a current Waiting conversation",
+                        ));
+                    }
+                } else if current != Some(&member.root) || aliased {
+                    return Err(unsupported(member.run, "unconfirmed current root binding"));
+                }
             }
             if member.parent.is_none() && !member.conversation {
                 return Err(unsupported(member.run, "non-conversation root"));
@@ -220,6 +246,9 @@ impl HostRecipeSource {
         // Evidence, not an admission reservation. Public preflight independently
         // binds this inventory to its opaque runtime observation.
         self.check_inventory(&members)?;
+        if recovery.in_flight() {
+            return Err(conflict());
+        }
         if !recipes.bindings.is_current() {
             return Err(binding_changed());
         }
@@ -229,6 +258,35 @@ impl HostRecipeSource {
 impl RecipeSource for HostRecipeSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         Box::pin(async { self.collect_current(&mut None).await })
+    }
+
+    fn collect_for_admission(&self) -> AdminIo<'_, ObservedRecipes> {
+        Box::pin(async {
+            use workbench_host::areas::workspace::{
+                RetainedBindingError, repair_initial_retained_binding,
+            };
+            let runtime = self.runtime.clone();
+            let host = self.host.clone();
+            self.reader.read(move || {
+                for member in runtime.restart_recipe_inventory().map_err(inventory_error)? {
+                    if member.parent.is_none() && member.active && member.waiting && !member.lane
+                        && let Some(thread) = member.thread.as_deref()
+                    {
+                        repair_initial_retained_binding(&host, thread).map_err(|error| match error {
+                            RetainedBindingError::Progress => conflict_for(member.run),
+                            RetainedBindingError::Storage(reason) => {
+                                tracing::warn!(run = %member.run, %reason, "retained binding observation failed");
+                                unavailable_for(member.run)
+                            }
+                            RetainedBindingError::Archived | RetainedBindingError::AuthorityChanged =>
+                                unsupported(member.run, "retained Waiting binding authority changed"),
+                        })?;
+                    }
+                }
+                Ok(())
+            }).await?;
+            self.collect_current(&mut None).await
+        })
     }
 
     fn collect_for_preparation<'a>(
@@ -300,6 +358,7 @@ fn inventory_unchanged(
             prior
                 .context_fingerprint
                 .clone_from(&after.context_fingerprint);
+            prior.waiting = after.waiting;
             return Err(if prior == *after {
                 conflict_for(before.run)
             } else {
@@ -432,11 +491,34 @@ fn read_recipes(
         {
             return Err(unsupported(member.run, "missing or changed snapshot"));
         }
+        let policy = if !member.lane && actual.archive.is_archived() {
+            let Some(identity) = db
+                .archived_waiting_thread(thread, &member.root.to_string())
+                .map_err(|_| unavailable_for(member.run))?
+            else {
+                return Err(unsupported(member.run, "missing archive Waiting identity"));
+            };
+            if !actual.archive.matches_waiting_thread(&identity, true)
+                || descriptor.project_root.as_deref()
+                    != Some(std::path::Path::new(&identity.project_root))
+                || (member.active && (!member.waiting || member.parent.is_some()))
+                || (!member.active
+                    && !matches!(record.terminal_phase.as_str(), "Done" | "Error" | "Stopped"))
+            {
+                return Err(unsupported(
+                    member.run,
+                    "archive Waiting snapshot or authority mismatch",
+                ));
+            }
+            ResumePolicy::CoreOwnedArchivedWaiting { thread: identity }
+        } else {
+            ResumePolicy::CoreOwned
+        };
         recipes.insert(
             member.run,
             RecoveryRecipe {
                 settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy: ResumePolicy::CoreOwned,
+                policy,
                 goal_id: None,
                 team: None,
                 lane: descriptor.lane_scope,

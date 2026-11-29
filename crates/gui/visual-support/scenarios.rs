@@ -86,6 +86,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         id: "settings-models",
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
+    ScenarioSpec {
+        id: "conversation-composing",
+        required: &["Composing…", COMPOSING_TEXT],
+    },
 ];
 
 /// What the fixture's core says a running shell job has printed; one drawn text.
@@ -522,7 +526,9 @@ fn action_name(action: &Action) -> String {
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
         Action::Upload { .. } => "upload".into(),
-        Action::Feature(action) => format!("{:?} request", action.feature),
+        Action::Feature(action) | Action::PreviewOpen(action, _) => {
+            format!("{:?} request", action.feature)
+        }
         Action::Data(_) => "data".into(),
         Action::Receipts(_) => "receipts".into(),
         Action::ShellOutput { request, .. } => format!("shell output of {}", request.job_uid),
@@ -905,6 +911,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "shell-output" {
         built.show_shell_output();
     }
+    if id == "conversation-composing" {
+        set_composing_fixture(&mut built.shared.lock().unwrap());
+    }
     built.settle()?;
     if id == "shell-output" {
         built.fold_shell_jobs();
@@ -917,4 +926,14 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.harness.run_steps(2);
     built.check_ready(spec, forbidden)?;
     Ok(built)
+}
+
+const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
+
+fn set_composing_fixture(shared: &mut Shared) {
+    shared.cache.replace_composing(
+        ThreadId::new("thr-1").expect("a fixture id"),
+        RunId::new("run-1").expect("a fixture id"),
+        Some(COMPOSING_TEXT.into()),
+    );
 }

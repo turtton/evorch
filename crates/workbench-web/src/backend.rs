@@ -6,13 +6,14 @@
 //! `workbench-protocol` types plus JSON output values, so a fake backend is
 //! enough to test the adapter.
 //!
-//! # Secret masking
+//! # Output hook
 //!
-//! Secret masking (`secret-guard`, ADR 0045 §5) belongs to the backend. Every
-//! serialized reply and event is protected by the backend policy: this crate does
-//! not depend on `secret-guard`. Immediately before JSON/SSE serialization it
-//! also passes adapter-generated output through [`WorkbenchBackend::protect_output`],
-//! so correlation ids and locally synthesized events cannot bypass protection.
+//! The web client is the environment owner's own client (loopback or Tailscale),
+//! so the backend hands it replies and events as produced: no display-only
+//! secret masking. Immediately before JSON/SSE serialization the adapter still
+//! passes all output, including adapter-generated output, through
+//! [`WorkbenchBackend::protect_output`], the one place a backend may transform
+//! egress. This crate does not depend on `secret-guard`.
 
 use std::future::Future;
 use tokio::sync::mpsc;
@@ -86,14 +87,14 @@ pub trait WorkbenchBackend: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Final egress protection, including output synthesized by the adapter.
+    /// Final egress hook, including output synthesized by the adapter.
     ///
-    /// Production backends apply secret masking to string values and object
-    /// keys. Preserve the message structure and numeric fields; this must be
-    /// idempotent because backend replies/events may already be protected.
-    /// In particular, request/correlation/subscription ids are not exempt.
-    /// A test backend may return the value unchanged. Never change model input.
-    fn protect_output(&self, output: serde_json::Value) -> serde_json::Value;
+    /// The default returns the value unchanged: the owner's own client sees the
+    /// original text. An override must preserve the message structure and
+    /// numeric fields and be idempotent. Never change model input.
+    fn protect_output(&self, output: serde_json::Value) -> serde_json::Value {
+        output
+    }
 
     /// Execute one command or query.
     ///

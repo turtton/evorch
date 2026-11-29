@@ -117,7 +117,7 @@ async fn sse_event(response: &mut reqwest::Response, buffer: &mut Vec<u8>) -> Ev
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unix_and_web_preserve_model_prefix_and_mask_committed_output() {
+async fn unix_and_web_preserve_model_prefix_and_deliver_unmasked_output() {
     let dir = test_socket_dir::SplitDir::new();
     let secret = format!("sk-proj-{}", "A".repeat(64));
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
@@ -396,13 +396,11 @@ context_window_tokens = 1000000
     let history = client.query(query.clone()).await.unwrap();
     let serialized = serde_json::to_string(&history).unwrap();
     assert!(serialized.contains("hello"));
-    assert!(!serialized.contains(&secret));
     loop {
         let event = subscription.next().await.unwrap();
         if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) = &event.event
             && serde_json::to_string(message).unwrap().contains("hello")
         {
-            assert!(!serde_json::to_string(&event).unwrap().contains(&secret));
             break;
         }
     }
@@ -566,8 +564,10 @@ context_window_tokens = 1000000
         assert!(pair[1].1 >= pair[0].0);
     }
 
-    // Secrets in diagnostics and approval summaries must never cross either
-    // transport; model-output secrets are already refused by durable storage.
+    // Both clients are the owner's own, so a diagnostic reaches them with its
+    // original text over Unix and over Web alike. The approval summary is
+    // masked inside workbench-host before the backend sees it; that masking is
+    // not part of the client output boundary and stays.
     let Command::Conversation(ConversationCommand::SendChat(mut unknown)) =
         send("unknown", "unknown-sub", "do not run")
     else {
@@ -590,14 +590,17 @@ context_window_tokens = 1000000
         .text()
         .await
         .unwrap();
-    assert!(!response.contains(&secret));
+    assert!(response.contains(&secret), "{response}");
     let diagnostic = client
         .command(Command::Conversation(ConversationCommand::SendChat(
             unknown,
         )))
         .await
         .unwrap_err();
-    assert!(!format!("{diagnostic:?}").contains(&secret));
+    assert!(
+        format!("{diagnostic:?}").contains(&secret),
+        "{diagnostic:?}"
+    );
     let registry = backend.projection.approval_registry();
     let mut sse = http
         .get(format!("{root}/api/v1/events?scope=all"))

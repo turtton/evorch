@@ -37,11 +37,13 @@ impl CommandService {
     }
 
     pub(super) fn stop_chat(&mut self, thread_id: String) -> Vec<HostEvent> {
-        let Some(&run_id) = self
+        let Some(run_id) = self
             .bindings
             .chat_runs
             .get(&thread_id)
             .or_else(|| self.bindings.goal_runs.get(&thread_id))
+            .copied()
+            .or_else(|| self.runtime.retained_chat_root(&thread_id))
         else {
             return vec![HostEvent::ChatNotice {
                 outcome: NoticeOutcome::NotApplied,

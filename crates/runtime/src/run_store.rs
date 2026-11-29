@@ -19,6 +19,19 @@ pub struct RunStore {
     pub(crate) restore_gate: Mutex<()>,
 }
 
+#[cfg(feature = "test-support")]
+impl crate::AgentRuntime {
+    /// Report the state of the connection shared by title and body search,
+    /// without being affected by readers on other connections.
+    pub fn has_run_store_transaction_for_test(&self) -> Result<bool, StorageError> {
+        self.shared
+            .run_store
+            .get()
+            .ok_or_else(|| StorageError::Io("run store unavailable".into()))?
+            .with_database(storage::test_support::has_active_transaction)
+    }
+}
+
 impl RunStore {
     /// One read on the shared connection. Thread search composes its scoped
     /// queries here; callers authorize before reading anything.

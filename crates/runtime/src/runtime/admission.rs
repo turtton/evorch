@@ -100,10 +100,17 @@ impl AgentRuntime {
             .spawn_intents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let unstarted = indexes
+        let mut unstarted: std::collections::BTreeSet<_> = indexes
             .iter()
             .filter_map(|(id, index)| index.paused_recovery.as_ref().map(|_| *id))
             .collect();
+        // An archive endpoint owns no dispatch task. It cannot be promoted
+        // through the held-delivery path once restart has closed dispatch.
+        unstarted.extend(
+            lock_runs(&self.shared.runs)
+                .iter()
+                .filter_map(|(id, entry)| entry.archived_waiting.as_ref().map(|_| *id)),
+        );
         self.shared.quiesce.complete(
             self.shared.run_store.get(),
             &unstarted,

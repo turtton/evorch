@@ -31,7 +31,7 @@ use crate::areas::settings::operations::{Lookup, Operations, Tracked, digest_of}
 use crate::areas::{AreaTasks, ProjectionSource, StopSignal};
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::restart::HostCommandPermit;
-use crate::queries::{error, masked, text};
+use crate::queries::{error, masked, protected_text, text};
 
 /// Side questions the core remembers (running ones are never dropped).
 const MAX_BTW_OPERATIONS: usize = 32;
@@ -268,6 +268,8 @@ impl Inner {
             state.cancels.remove(id);
             state.table.update(id, |view| match ended {
                 Ended::Answered(answer) => {
+                    // Masked: the GUI renders the answer as Markdown, so a link
+                    // target in it can carry the text out of the owner's display.
                     let full = masked(&answer.text);
                     let cut = text(&full, MAX_BTW_ANSWER_BYTES);
                     view.truncated = cut.len() < full.len();
@@ -275,7 +277,9 @@ impl Inner {
                     view.operation.state = OperationState::Ready;
                 }
                 Ended::Failed(failure) => {
-                    view.failure = Some(text(&failure.to_string(), MAX_BTW_FAILURE_BYTES));
+                    // A provider's error body is a diagnostic, not the owner's own text.
+                    view.failure =
+                        Some(protected_text(&failure.to_string(), MAX_BTW_FAILURE_BYTES));
                     view.operation.state = OperationState::Failed {
                         code: context_error(&failure).code,
                     };

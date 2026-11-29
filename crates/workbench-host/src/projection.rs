@@ -32,6 +32,7 @@ use workbench_protocol::{
 };
 
 mod activity;
+mod composing;
 mod shell_jobs;
 
 struct Replay {
@@ -65,6 +66,7 @@ struct State {
     project_names: std::collections::BTreeMap<String, String>,
     models: Models,
     activities: BTreeMap<(String, String), activity::LiveTool>,
+    composing: composing::Composing,
     shell_jobs: shell_jobs::ShellJobs,
     replay: VecDeque<Replay>,
     replay_bytes: usize,
@@ -127,6 +129,8 @@ impl State {
         self.epoch_tx.send_replace(self.epoch);
         self.sequence = 0;
         self.activities.clear();
+        self.composing
+            .invalidate(event_bus::EventMeta::now().monotonic);
         self.shell_jobs.clear();
         self.replay.clear();
         self.replay_bytes = 0;
@@ -163,7 +167,6 @@ struct ModelRefresh {
 /// Transport-independent host read service. All adapters may share this instance.
 pub struct Projection {
     activity_now: Arc<dyn Fn() -> std::time::Duration + Send + Sync>,
-    activity_redactor: secret_guard::SecretRedactor,
     #[cfg(test)]
     activity_formats: std::sync::atomic::AtomicUsize,
     runtime: AgentRuntime,
@@ -201,6 +204,7 @@ struct RefreshWakeups {
 
 impl RefreshWakeups {
     async fn drain(
+        projection: &Projection,
         events: &mut event_bus::EventReceiver,
         mut event: Result<event_bus::Event, RecvError>,
     ) -> Self {
@@ -208,7 +212,8 @@ impl RefreshWakeups {
         for index in 0..MAX_REFRESH_WAKEUPS {
             match event {
                 Ok(event) => {
-                    // Fragments are neither projected nor replayed.
+                    // Raw fragments never wake a model refresh or enter replay.
+                    projection.observe_composing(&event);
                     wakeups.dirty |= !matches!(
                         event.kind,
                         EventKind::Tool(event_bus::ToolEvent::ShellJobOutput { .. })
@@ -228,6 +233,7 @@ impl RefreshWakeups {
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
+                    projection.invalidate();
                     wakeups.activities.clear();
                     wakeups.lagged = true;
                     wakeups.dirty = true;
@@ -306,7 +312,6 @@ impl Projection {
         let epoch_tx = Arc::new(tokio::sync::watch::Sender::new(epoch));
         let this = Arc::new(Self {
             activity_now,
-            activity_redactor: secret_guard::SecretRedactor::from_env(),
             #[cfg(test)]
             activity_formats: std::sync::atomic::AtomicUsize::new(0),
             _commit_observer: observer,
@@ -339,6 +344,7 @@ impl Projection {
                 project_names: Default::default(),
                 models: Models::default(),
                 activities: BTreeMap::new(),
+                composing: Default::default(),
                 shell_jobs: Default::default(),
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -383,10 +389,9 @@ impl Projection {
                 let Some(this) = weak.upgrade() else { break };
                 match (this, change) {
                     (this, Change::Event(event)) => {
-                        let wakeups = RefreshWakeups::drain(&mut events, event).await;
+                        let wakeups = RefreshWakeups::drain(&this, &mut events, event).await;
                         if wakeups.lagged {
                             pending.activities.clear();
-                            this.invalidate();
                         }
                         pending.dirty |= wakeups.dirty;
                         pending.closed |= wakeups.closed;
@@ -417,7 +422,11 @@ impl Projection {
                     (_this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Closed))) => {
                         approvals_closed = true;
                     }
-                    (this, Change::ShellFlush) => this.flush_shell(tokio::time::Instant::now()),
+                    (this, Change::ShellFlush) => {
+                        let now = tokio::time::Instant::now();
+                        this.flush_shell(now);
+                        this.flush_composing(now);
+                    }
                     (this, Change::Refresh) => {
                         pending.dirty = false;
                         let activities = std::mem::take(&mut pending.activities);
@@ -605,6 +614,11 @@ impl Projection {
         if result.as_ref().is_ok_and(|rewritten| !*rewritten) {
             for message in messages {
                 if state.models.threads.contains_key(message.thread.as_str()) {
+                    if message.role == MessageRole::Assistant {
+                        state
+                            .composing
+                            .committed(message.run.as_str(), (self.activity_now)());
+                    }
                     state.publish(
                         UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),
                         self.limits,
@@ -1451,6 +1465,7 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
         UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
             Some(&message.thread)
         }
+        UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, .. }) => Some(thread),
         _ => None,
     }
 }

@@ -343,17 +343,7 @@ impl ShellJobs {
     }
 }
 impl Projection {
-    pub(super) fn observe_shell(&self, mut event: event_bus::Event, now: Instant) {
-        // Same masking policy as activity; command text never leaves the host raw.
-        if let EventKind::Tool(ToolEvent::ToolStarted {
-            tool_name,
-            input: Some(input),
-            ..
-        }) = &mut event.kind
-            && tool_name == "shell"
-        {
-            self.activity_redactor.redact_json(input);
-        }
+    pub(super) fn observe_shell(&self, event: event_bus::Event, now: Instant) {
         let mut state = self.state.lock().unwrap();
         let State {
             shell_jobs, models, ..
