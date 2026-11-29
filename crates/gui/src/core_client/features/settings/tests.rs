@@ -937,6 +937,38 @@ fn reopening_the_modal_before_the_new_snapshot_does_not_open_the_provider_from_t
     );
 }
 
+// Given: a provider saved, whose first read of the snapshot afterwards fails
+// When: the modal is closed and opened again before the read is retried and succeeds
+// Then: the provider is not opened from the snapshot of before the save in between
+#[test]
+fn a_failed_read_after_the_save_does_not_let_a_reopened_modal_open_the_old_snapshot() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider(&mut screen);
+    let read = settings_asked(&mut screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    answer(
+        &mut screen,
+        read[0].tag,
+        FeatureReply::Query(Err(FeatureError::new("the core is not reachable"))),
+    );
+    let retry = settings_asked(&mut screen);
+    assert_eq!(retry.len(), 1, "the failed read is asked for again");
+    screen.get_by_label("Close").click();
+    screen.run();
+    open_modal(&mut screen, "Providers");
+    assert!(
+        screen
+            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .is_none(),
+        "nothing is opened from the snapshot of before the save"
+    );
+
+    answer_read_with(&mut screen, &retry[0], 'b', "x");
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+}
+
 // Given: a new OpenAI-compatible form, which starts without a base URL
 // When: it is saved
 // Then: nothing is sent and the missing field is named; an API key is never a field
