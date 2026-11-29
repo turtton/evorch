@@ -3,6 +3,7 @@
 //! commands, and a command with a lost reply is reconciled, never replayed.
 mod data;
 mod queue;
+mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
 use super::disconnect_log::{Episode, SessionEnd};
 use super::features::data::DataAction;
@@ -59,6 +60,12 @@ pub enum Action {
     Data(DataAction),
     /// Read a thread's input receipts again (the retry of a read that failed).
     Receipts(ThreadId),
+    /// The retained output of a shell job a card shows, read once per projection. The
+    /// answer belongs to `projection` and is dropped when another one is installed.
+    ShellOutput {
+        projection: u64,
+        request: workbench_protocol::namespaces::execution::shell::ReadShellOutput,
+    },
     Reconnect,
     Shutdown,
 }
@@ -520,6 +527,7 @@ pub async fn serve(
                                 if run.is_none() && !older { queue::read_receipts(&client, &shared, &ctx, thread).await; }
                             }
                             Action::Receipts(thread) => queue::read_receipts(&client, &shared, &ctx, thread).await,
+                            Action::ShellOutput { projection, request } => shell_output::read(&client, &shared, &ctx, projection, request).await,
                             Action::Body(id) => {
                                 match body(&client, id.clone()).await {
                                     Ok(text) => update(&shared, &ctx, |s| { s.cache.bodies.insert(id.to_string(), text); }),
@@ -1274,7 +1282,11 @@ async fn pause_for_reconnect(
 
 /// Nothing is sent while there is no session: the action is refused and the
 /// human input it came from is kept.
-fn refuse_while_disconnected(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, action: Action) {
+pub(super) fn refuse_while_disconnected(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    action: Action,
+) {
     let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
     update(shared, ctx, |s| {
         match action {
@@ -1293,6 +1305,16 @@ fn refuse_while_disconnected(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, a
                 s.attachment_draft(project, thread.as_str(), file).uploading = false;
             }
             Action::History(thread, None, false) => s.cache.history_not_asked(thread.as_str()),
+            // Not asked again in this projection: the card says the output is unavailable.
+            Action::ShellOutput {
+                projection,
+                request,
+            } => super::transcript_shell_output::refuse(
+                s,
+                projection,
+                &super::transcript_shell_output::key_of_request(&request),
+                "disconnected",
+            ),
             Action::Feature(action) => s.features.refuse(&action, "disconnected"),
             Action::Data(action) if s.features.data.current(&action) => {
                 s.features.data_notice(

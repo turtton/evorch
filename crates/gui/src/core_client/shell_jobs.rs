@@ -23,12 +23,12 @@ impl JobCatalog {
         }
     }
 }
-#[derive(Default)]
-struct Tail {
-    text: String,
+#[derive(Default, Clone)]
+pub(crate) struct Tail {
+    pub(crate) text: String,
     offset: u64,
     end: u64,
-    gap: bool,
+    pub(crate) gap: bool,
 }
 fn boundary(text: &str, mut index: usize) -> usize {
     while !text.is_char_boundary(index) {
@@ -37,7 +37,7 @@ fn boundary(text: &str, mut index: usize) -> usize {
     index
 }
 impl Tail {
-    fn append(&mut self, offset: u64, chunk: &str) {
+    pub(crate) fn append(&mut self, offset: u64, chunk: &str) {
         let Some(end) = offset.checked_add(chunk.len() as u64) else {
             return;
         };
@@ -65,7 +65,7 @@ impl Tail {
             self.gap = true;
         }
     }
-    fn read(&mut self, output: ShellOutput) {
+    pub(crate) fn read(&mut self, output: ShellOutput) {
         let old = std::mem::take(self);
         self.append(output.offset, &output.chunk);
         if old.end > self.end {

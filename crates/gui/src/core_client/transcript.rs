@@ -21,6 +21,7 @@ use crate::theme::widgets::{ghost, ghost_icon_button};
 
 pub(super) mod artifacts;
 mod cards;
+mod shell_output;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
@@ -152,6 +153,7 @@ pub(super) fn transcript(
     let data_changed = before.as_ref().is_some_and(|(_, was)| *was != shown);
     let mut near_top = false;
     let mut ticking = false;
+    let effects_before = effects.len();
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
         .stick_to_bottom(true)
@@ -249,6 +251,9 @@ pub(super) fn transcript(
     // The first frame of an area is laid out at the top before it follows the newest
     // message, so it only measures; a page is read from the next frame on.
     if before.is_none() || shifted {
+        // What is in view in a frame that is only measured, or thrown away for its offset,
+        // is not what the person sees: the next frame asks for what is.
+        shell_output::drop_reads(effects, effects_before);
         ui.ctx().request_repaint();
     } else if near_top && !loading && !older_failed {
         effects.push(load_earlier());
@@ -284,6 +289,7 @@ fn data_fingerprint(
     for live in live {
         cards::live_key(live).hash(&mut hasher);
         live.running().hash(&mut hasher);
+        shell_output::live_presence(cache, live).hash(&mut hasher);
         if let Some(MessageContent::Body(body)) = &live.tool.input {
             cache
                 .bodies
@@ -295,6 +301,7 @@ fn data_fingerprint(
     for message in messages {
         message.run.as_str().hash(&mut hasher);
         message.index.get().hash(&mut hasher);
+        shell_output::row_presence(cache, message).hash(&mut hasher);
         if let Some(presentation) = &message.presentation {
             artifacts::fingerprint(presentation, &mut hasher);
         }
@@ -603,7 +610,14 @@ fn tool_group(
     if tools().any(|tool| tool.status == ToolCallStatus::Failed) {
         title.push_str(", some failed");
     }
-    let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    // A group holding a call that started a job still running is open until it is pressed:
+    // the job's output is what the person came to see.
+    let open = ui.data(|data| {
+        data.get_temp::<bool>(id).unwrap_or_else(|| {
+            rows.iter()
+                .any(|row| shell_output::row_keeps_open(env.cache, row))
+        })
+    });
     let icon = if open {
         icons::CARET_DOWN
     } else {
