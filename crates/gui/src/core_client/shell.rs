@@ -9,6 +9,7 @@ use egui_dock::{DockState, NodeIndex, TabIndex, TabViewer};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::attention::TabAttention;
+use super::branches::{self, BranchView};
 use super::connection::Action;
 use super::conversation::{self, ConversationIo, ConversationPane};
 use super::features::settings::SettingsIntent;
@@ -84,6 +85,11 @@ pub enum Effect {
     /// Edit or Restore pressed on a queued follow-up, or the failure of one dismissed, for the
     /// execution feature.
     Queue(super::features::execution::queued_input::Intent),
+    /// "ここから分岐" pressed under a completed turn: reserve a branch of it.
+    Branch(super::branches::BranchRequest),
+    /// A selection made inside the conversation (a version of a turn chosen): applied as a
+    /// click on the selector is.
+    Navigate(Navigation),
     ResetLayout,
     ThemeSettings,
     /// ⚙ → Model Settings, Features or Config file, and what a button elsewhere opens.
@@ -525,6 +531,13 @@ impl TabViewer for Viewer<'_, '_> {
                     .as_ref()
                     .and_then(|thread| self.pass.execution().and_then(|e| e.btw_card(thread)));
                 self.conversation.set_mention_scope(self.local.roots());
+                let branch = self.selection.project.as_ref().map(|project| BranchView {
+                    project,
+                    branching: self.io.branching,
+                    details: workspace.map_or(&branches::NO_DETAILS, |workspace| {
+                        &workspace.model().details
+                    }),
+                });
                 conversation::show(
                     ui,
                     self.conversation,
@@ -541,11 +554,15 @@ impl TabViewer for Viewer<'_, '_> {
                             .execution()
                             .map(|e| e.queue_view())
                             .unwrap_or_default(),
+                        branch,
                     },
                     root.as_ref(),
                     self.effects,
                 );
                 if let Some(navigation) = self.conversation.take_navigation() {
+                    self.pass.navigate(navigation);
+                }
+                for navigation in branches::take_navigations(self.effects) {
                     self.pass.navigate(navigation);
                 }
             }

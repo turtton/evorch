@@ -18,7 +18,7 @@ mod thread;
 
 pub use errors::{ProjectError, SidebarError, ThreadError};
 pub use family::{FamilyState, FamilyUnresolved, MigrationReport, ResolvedState};
-pub use lane::{LaneLink, LanePolicy};
+pub use lane::{LaneCloseArchive, LaneLink, LanePolicy};
 pub use lineage::{
     LineageIndex, display_parent, normalize_versions, point_versions, show_version, version_root,
     visible_version,

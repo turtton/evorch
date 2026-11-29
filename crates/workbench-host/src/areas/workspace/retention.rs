@@ -181,25 +181,27 @@ impl Service {
         if let Some(hook) = state.before_archive_save.take() {
             hook();
         }
-        let done = Self::archive_transition(
+        Self::archive_transition(
             &mut document.sidebar,
             &key,
             true,
             now_ns.div_euclid(1_000_000_000),
         )
         .map_err(|_| "family archive failed")?;
+        Self::settle_effective(&mut document.sidebar, snapshot.as_ref())?;
         self.store
             .write(&lock, &document)
             .map_err(|_| "sidebar save failed")?;
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
-        self.publish(&done);
+        self.publish();
         report.published = 1;
         Ok(())
     }
     fn automatic_cleanup(
         &self,
         state: &mut AutoArchiveCoordinator,
+        db: &storage::Database,
         report: &mut RetentionReport,
     ) -> Result<(), String> {
         let runtime = self.runtime.as_ref().ok_or("runtime unavailable")?;
@@ -208,7 +210,7 @@ impl Service {
         let document = self.store.read(&lock).map_err(|_| "sidebar read failed")?;
         let mut ids: Vec<_> = document
             .sidebar
-            .resolve_states()
+            .resolve_effective_states()
             .into_iter()
             .filter_map(|(id, s)| s.archived.then_some(id.to_string()))
             .collect();
@@ -216,6 +218,13 @@ impl Service {
         let chosen = ids
             .into_iter()
             .find(|id| state.cleanup_after.as_ref().is_none_or(|after| id > after));
+        let close_candidate = chosen.as_ref().is_some_and(|id| {
+            !document
+                .sidebar
+                .resolve_states()
+                .get(&ThreadId::new(id))
+                .is_some_and(|s| s.archived)
+        });
         drop(lock);
         let Some(id) = chosen else {
             state.cleanup_after = None;
@@ -228,23 +237,56 @@ impl Service {
         let _attachment = root
             .try_lock_thread(&id)
             .map_err(|_| "AttachmentCleanupPending")?;
+        let usage = if close_candidate && !state.recovery_pending() {
+            runtime
+                .observe_close_attachment_usage()
+                .map_err(|_| "AttachmentCleanupPending")?
+        } else {
+            None
+        };
         let lock = self.store.lock().map_err(|_| "SidebarBusy")?;
         let current = self.store.read(&lock).map_err(|_| "sidebar read failed")?;
-        let archived = current
+        let manual = current
             .sidebar
             .resolve_states()
             .get(&ThreadId::new(&id))
             .is_some_and(|s| s.archived);
+        let close = if !manual
+            && !state.recovery_pending()
+            && let Some(writer) = &self.mirror
+        {
+            super::close_archive::observe_close_cleanup(
+                &current.sidebar,
+                &ThreadId::new(&id),
+                db,
+                writer,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
         drop(lock);
-        if archived {
+        if manual || close.is_some() {
             if let Some(hint) = &self.scratch_hint {
                 hint(&id);
                 report.scratch_hints = 1;
             }
             report.hold("ScratchHintBestEffort");
-            report.attachment_calls = 1;
-            root.remove_thread(&id)
-                .map_err(|_| "AttachmentCleanupPending")?;
+            if let Some(close) = close {
+                if let Some(usage) = usage
+                    && usage
+                        .remove(&id, close)
+                        .map_err(|_| "AttachmentCleanupPending")?
+                {
+                    report.attachment_calls = 1;
+                } else {
+                    report.hold("AttachmentCleanupPending");
+                }
+            } else {
+                report.attachment_calls = 1;
+                root.remove_thread(&id)
+                    .map_err(|_| "AttachmentCleanupPending")?;
+            }
         }
         Ok(())
     }
@@ -274,7 +316,6 @@ impl WorkspaceArea {
         db: &storage::Database,
         now_ns: i64,
         report: &mut RetentionReport,
-        cleanup_bound: bool,
     ) {
         let Some(service) = &self.inner else {
             report.hold("WorkspaceUnavailable");
@@ -287,11 +328,23 @@ impl WorkspaceArea {
                 _ => report.failure(error),
             }
         }
+    }
+
+    pub(crate) fn archive_cleanup_tick(
+        &self,
+        state: &mut AutoArchiveCoordinator,
+        db: &storage::Database,
+        report: &mut RetentionReport,
+        cleanup_bound: bool,
+    ) {
+        let Some(service) = &self.inner else {
+            return;
+        };
         if !cleanup_bound {
             report.hold("BindingMismatch");
             return;
         }
-        if let Err(error) = service.automatic_cleanup(state, report) {
+        if let Err(error) = service.automatic_cleanup(state, db, report) {
             match error.as_str() {
                 "SidebarBusy" => report.hold("SidebarBusy"),
                 "AttachmentCleanupPending" => report.hold("AttachmentCleanupPending"),

@@ -191,7 +191,19 @@ fn apply_inner(
         if old.policy.is_managed() != policy.is_managed() {
             tx.execute("UPDATE lane_state SET family_topology_revision=family_topology_revision+1 WHERE id=1",[])?;
             if policy == LanePolicy::Detached {
+                let was_archived = tx
+                    .query_row(
+                        "SELECT archived FROM threads WHERE thread_id=?1",
+                        [&old.thread_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
                 tx.execute("UPDATE threads SET pinned=0,archived=0,archived_at_ns=NULL,pin_revision=pin_revision+1,archive_revision=archive_revision+1 WHERE thread_id=?1",[&old.thread_id])?;
+                if was_archived {
+                    crate::repo::thread_index::SqliteThreadIndex::new(&tx)
+                        .unarchive_runs(&old.thread_id)?;
+                }
             }
         }
         checkpoint(7)?;

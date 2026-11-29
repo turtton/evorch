@@ -39,6 +39,8 @@ fn eligible_profiles_follow_the_existing_quota_switch() {
         ProviderTypeConfig::AnthropicSubscription,
         ProviderTypeConfig::Cursor,
         ProviderTypeConfig::KimiSubscription,
+        ProviderTypeConfig::OpenCodeGo,
+        ProviderTypeConfig::Neuralwatt,
         ProviderTypeConfig::OpenAi,
     ] {
         for enabled in [None, Some(false), Some(true)] {
@@ -254,4 +256,37 @@ async fn restart_gate_cancels_pending_fetch_and_reopens_without_another_query() 
     w.event().await;
     assert_eq!(w.service.snapshot().profiles[0].state, QuotaState::Ready);
     w.tasks.shutdown().await.unwrap();
+}
+#[test]
+fn hosted_gateway_profiles_keep_their_own_quota_kind_and_defaults() {
+    let mut config = config::Config::default();
+    for (name, kind, expected) in [
+        (
+            "go",
+            ProviderTypeConfig::OpenCodeGo,
+            QuotaProvider::OpencodeGo,
+        ),
+        (
+            "nw",
+            ProviderTypeConfig::Neuralwatt,
+            QuotaProvider::Neuralwatt,
+        ),
+    ] {
+        config.providers.insert(
+            name.into(),
+            ProviderProfileConfig {
+                provider_type: kind,
+                base_url: format!("https://{name}.example.test"),
+                ..Default::default()
+            },
+        );
+        let listed = profiles(&config);
+        let profile = listed.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(profile.kind, expected);
+        assert_eq!(profile.base_url, format!("https://{name}.example.test"));
+    }
+    assert_eq!(
+        serde_json::to_value([QuotaProvider::OpencodeGo, QuotaProvider::Neuralwatt]).unwrap(),
+        serde_json::json!(["opencode_go", "neuralwatt"])
+    );
 }

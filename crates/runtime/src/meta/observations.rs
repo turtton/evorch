@@ -34,8 +34,32 @@ pub(crate) struct Observations {
     pub(crate) messages: Vec<QueuedMessage>,
     pub(crate) shell: Vec<tools::ShellJobIdentity>,
     pub(crate) events: Vec<String>,
+    pub(crate) lane_reports: Vec<String>,
 }
 impl Observations {
+    pub(crate) fn present_result(
+        mut self,
+        state: &mut LoopState,
+        id: String,
+        result: tools::ToolResult,
+    ) {
+        let result = result.prepare_for_agent();
+        let omitted = result.agent_body_bounded();
+        let lanes = std::mem::take(&mut self.lane_reports);
+        state.context.push_tool_result(id, result);
+        if omitted {
+            return;
+        }
+        if !lanes.is_empty()
+            && let Some(body) = state.context.messages.last().and_then(|message| {
+                crate::budget_tracker::presentation_texts(std::slice::from_ref(message)).next()
+            })
+        {
+            state.budget.queue_lane_presentation(body, lanes);
+        }
+        self.presented(state);
+    }
+
     pub(crate) fn presented(self, state: &mut LoopState) {
         let Some(runtime) = state.runtime() else {
             return;

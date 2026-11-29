@@ -286,7 +286,7 @@ pub async fn run_until_shutdown(
     flush_every: Duration,
     shutdown: impl Future<Output = ()>,
 ) {
-    let subscriber = bus.subscribe();
+    let subscriber = bus.subscribe_for_storage();
     let bus_lifetime = Arc::downgrade(&bus);
     drop(bus);
     let (_flush_sender, flush_requests) = tokio::sync::mpsc::unbounded_channel();
@@ -500,7 +500,7 @@ fn spawn_test_bridge_until_shutdown(
     flush_every: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
-    let subscriber = bus.subscribe();
+    let subscriber = bus.subscribe_for_storage();
     let lifetime = Arc::downgrade(bus);
     let (flush_sender, flush_requests) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {

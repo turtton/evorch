@@ -48,12 +48,12 @@ pub(crate) fn is_queued(status: storage::HostInputStatus) -> bool {
     )
 }
 
-/// The wire preview of stored data. The words are masked again here: a secret that
-/// became known after they were stored must not reach a client.
+/// The wire preview of stored data. The words are the owner's own, shown to the
+/// owner's client as stored (ADR 0045 §5).
 pub(crate) fn preview_view(stored: &storage::HostInputPreview) -> InputPreview {
     let shown = text(&stored.preview, MAX_INPUT_PREVIEW_BYTES);
     InputPreview {
-        truncated: stored.preview_truncated || shown.len() < masked(&stored.preview).len(),
+        truncated: stored.preview_truncated || shown.len() < stored.preview.len(),
         text: shown,
         image_count: stored.image_count,
         attachment_count: stored.attachment_count,
@@ -108,6 +108,9 @@ pub(crate) fn read(
             "the input is too large to edit",
         ));
     };
+    // Masked: unlike the preview, these words go back into the input box and are
+    // sent again, so a secret that became known after they were stored must not
+    // travel on to the agent through them.
     let words = masked(&words);
     if words.len() > MAX_INPUT_DRAFT_BYTES {
         return Err(error(

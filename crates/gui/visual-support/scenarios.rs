@@ -83,6 +83,16 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["Shell output · job-1 · Running", SHELL_TAIL, "Message"],
     },
     ScenarioSpec {
+        id: "branch-versions",
+        required: &[
+            "ここから分岐",
+            "版 2/3",
+            "前の版",
+            "次の版",
+            "分岐位置: ここまで「ログイン後のリダイレクトを修正」の履歴。以降はこの会話",
+        ],
+    },
+    ScenarioSpec {
         id: "settings-models",
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
@@ -152,6 +162,18 @@ fn threads(waiting: bool) -> Vec<Fixture> {
             project: "proj-2",
             ..thread("thr-4", "Landing page copy", 1_793_799_030_000)
         },
+    ]
+}
+
+/// The other versions of the first turn of thr-1 (ADR 0045 E8): forks made from it.
+fn branch_fixtures() -> Vec<Fixture> {
+    vec![
+        thread(
+            "thr-b1",
+            "リダイレクトをセッションに保存する案",
+            1_793_799_140_000,
+        ),
+        thread("thr-b2", "next を検証してから使う案", 1_793_799_150_000),
     ]
 }
 
@@ -311,6 +333,7 @@ fn answer(query: &WorkspaceQuery, attention: bool) -> Result<WorkspaceReply, Str
         WorkspaceQuery::GetThreadDetail(target) => {
             let fixture = threads(attention)
                 .into_iter()
+                .chain(branch_fixtures())
                 .find(|t| t.id == target.thread.as_str())
                 .ok_or_else(|| format!("no fixture thread {}", target.thread.as_str()))?;
             WorkspaceReply::ThreadDetail(Box::new(detail(&fixture)))
@@ -503,6 +526,7 @@ fn settings_snapshot() -> SettingsSnapshot {
             ),
         ],
         problem: None,
+        provider_templates: vec![],
     }
 }
 
@@ -537,7 +561,7 @@ fn action_name(action: &Action) -> String {
 }
 
 impl Built {
-    fn new(attention: bool) -> Self {
+    fn new(attention: bool, thread: &str) -> Self {
         let (tx, actions) = tokio::sync::mpsc::channel(256);
         let shared = Arc::new(Mutex::new(populated(attention)));
         let local = LocalPanes::new(Arc::new(gui::diff::FixtureDiffSource::empty()), None)
@@ -546,7 +570,7 @@ impl Built {
             shared.clone(),
             tx,
             Some(ProjectId::new("proj-1").expect("a fixture id")),
-            Some(ThreadId::new("thr-1").expect("a fixture id")),
+            Some(ThreadId::new(thread).expect("a fixture id")),
         )
         .with_local_panes(local);
         let harness = Harness::builder()
@@ -583,6 +607,105 @@ impl Built {
             .cache
             .history
             .insert("thr-1".into(), history);
+    }
+
+    /// thr-1 with two completed turns and two forks of the first, the second of which is
+    /// shown: the first turn it inherited, the branch point, and its own turn, each footer
+    /// offering a branch and the versions of its turn.
+    fn show_branch_versions(&mut self) {
+        let row =
+            |thread: &str, run: &str, index: u64, role: &str, text: &str, len: Option<u64>| {
+                view::<CommittedMessage>(json!({
+                    "thread": thread, "run": run, "index": index.to_string(), "role": role,
+                    "content": {"type": "inline", "payload": {"text": text}},
+                    "context_len": len.map(|len| len.to_string()),
+                }))
+            };
+        let page = |items: Vec<CommittedMessage>| Page {
+            items,
+            next_cursor: None,
+            snapshot_revision: Revision(1),
+        };
+        let fork = |id: &str, title: &str| -> ThreadSummary {
+            view(json!({
+                "id": id, "project": "proj-1", "title": title, "state": "idle",
+                "branch_origin": {"parent_thread": "thr-1",
+                    "point": {"source_run_id": "run-1", "context_len": "2"}},
+                "revision": "3", "updated_at": "1793799140000",
+            }))
+        };
+        let mut shared = self.shared.lock().expect("the fixture is not poisoned");
+        let cache = &mut shared.cache;
+        let parent = vec![
+            row(
+                "thr-1",
+                "run-1",
+                0,
+                "user",
+                "ログイン後のページが、`next` を指定しても `/home` になります。直してください。",
+                None,
+            ),
+            row(
+                "thr-1",
+                "run-1",
+                1,
+                "assistant",
+                "原因を調べます。ログイン処理が `next` を読んでいないようです。",
+                None,
+            ),
+            row("thr-1", "run-1", 2, "turn_boundary", "", Some(2)),
+            row(
+                "thr-1",
+                "run-1",
+                3,
+                "user",
+                "`next` を使うように直してください。",
+                None,
+            ),
+            row(
+                "thr-1",
+                "run-1",
+                4,
+                "assistant",
+                "`next` を使うように変更しました。",
+                None,
+            ),
+            row("thr-1", "run-1", 5, "turn_boundary", "", Some(5)),
+        ];
+        cache.history_page("thr-1", page(parent), false);
+        for fixture in branch_fixtures() {
+            cache
+                .threads
+                .insert(fixture.id.into(), fork(fixture.id, fixture.title));
+            cache.history_page(fixture.id, page(Vec::new()), false);
+        }
+        cache.runs.insert(
+            "run-b1".into(),
+            view(json!({
+                "id": "run-b1", "thread": "thr-b1", "role": "orchestrator",
+                "phase": "done", "revision": "4",
+            })),
+        );
+        let own = vec![
+            row(
+                "thr-b1",
+                "run-b1",
+                0,
+                "user",
+                "セッションに保存する方法で直してください。",
+                None,
+            ),
+            row(
+                "thr-b1",
+                "run-b1",
+                1,
+                "assistant",
+                "リダイレクト先をセッションに保存し、ログイン後に読み出すようにしました。",
+                None,
+            ),
+            row("thr-b1", "run-b1", 2, "turn_boundary", "", Some(4)),
+        ];
+        cache.history_page("thr-b1", page(own), false);
     }
 
     /// A call that started a shell job and went on without waiting for it, a later reply that
@@ -903,7 +1026,15 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         .iter()
         .find(|spec| spec.id == id)
         .ok_or_else(|| format!("unknown scenario {id:?}"))?;
-    let mut built = Built::new(id == "attention");
+    let thread = if id == "branch-versions" {
+        "thr-b1"
+    } else {
+        "thr-1"
+    };
+    let mut built = Built::new(id == "attention", thread);
+    if id == "branch-versions" {
+        built.show_branch_versions();
+    }
     if id == "tool-calls" {
         built.show_tool_calls();
     }

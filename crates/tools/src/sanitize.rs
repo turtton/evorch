@@ -44,6 +44,36 @@ pub fn escape_control_markers_in_value(value: serde_json::Value) -> serde_json::
     }
 }
 
+/// Escape markers in decoded body keys and strings before displaying their JSON.
+pub(crate) fn escape_structured_body_markers(value: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            let safe = escape_control_markers(text);
+            let changed = safe != *text;
+            *text = safe;
+            changed
+        }
+        Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            escape_structured_body_markers(value) | changed
+        }),
+        Value::Object(fields) => {
+            let mut changed = false;
+            for (key, mut child) in std::mem::take(fields) {
+                let mut safe = escape_control_markers(&key);
+                changed |= safe != key;
+                changed |= escape_structured_body_markers(&mut child);
+                while fields.contains_key(&safe) {
+                    safe.push('_');
+                }
+                fields.insert(safe, child);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -92,7 +92,7 @@ impl SearchStream {
                         .or_else(|| self.response_id.clone()),
                     text,
                     citations,
-                    usage,
+                    usage: Some(usage),
                 }));
             }
             "response.failed" | "error" => {

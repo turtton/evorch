@@ -186,14 +186,7 @@ impl WorkspaceArea {
         service.project_saved(&lock, &mut document, snapshot);
         runtime.set_thread_read_only_directories(thread.as_str(), dirs);
         drop(lock);
-        service.publish(&Done {
-            applied: Applied {
-                revision: Revision(0),
-                changed: true,
-                project: None,
-            },
-            access: false,
-        });
+        service.publish();
         Ok(CommandDisposition::Accepted)
     }
 }

@@ -166,6 +166,20 @@ fn extra_lane(id: &str) -> Option<Fixture> {
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         return Some(thread(id, title, 0));
     }
+    // The old rewind of thr-1 the branching tests give a turn of its own.
+    if id == "thr-branch-rw" {
+        return Some(Fixture {
+            parent: Some(("thr-1", LineageType::Rewind)),
+            family: "thr-1",
+            ..thread("thr-branch-rw", "Branch thr-branch-rw", 0)
+        });
+    }
+    // Threads the branching tests add to the cache: "Branch <id>".
+    if BRANCH_THREADS.with_borrow(|threads| threads.contains(id)) {
+        let title: &'static str = Box::leak(format!("Branch {id}").into_boxed_str());
+        let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
+        return Some(thread(id, title, 0));
+    }
     for (prefix, name) in [("thr-bulk-", "Bulk"), ("thr-pool-", "Pool")] {
         if let Some(number) = id.strip_prefix(prefix) {
             let title: &'static str = Box::leak(format!("{name} {number}").into_boxed_str());
@@ -360,6 +374,10 @@ struct Screen {
 }
 
 thread_local! {
+    /// The threads a branching test put in the cache that the fixture does not know; the
+    /// workspace feature asks for each one's detail.
+    static BRANCH_THREADS: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     /// The default model and the profiles the model catalog of every project lists, for
     /// the screen the test thread built last; no profile unless a test sets some.
     static MODEL_FIXTURE: std::cell::RefCell<(String, Vec<workbench_protocol::namespaces::settings::ModelProfileChoice>)> =
@@ -3409,6 +3427,7 @@ mod settings;
 mod lanes;
 mod sidebar_lanes;
 
+mod branching;
 mod composer;
 mod english_panes;
 mod features;

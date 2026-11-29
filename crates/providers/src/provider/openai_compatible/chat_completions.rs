@@ -7,14 +7,64 @@ use event_bus::EventBus;
 
 use crate::auth::ProviderAuth;
 use crate::error::ProviderError;
-use crate::http::stream::{WireStreamInterpreter, adapt_sse_stream};
-use crate::http::{UsageEmitter, build_http_client, map_request_error, map_response_error};
+use crate::http::stream::{WireStreamInterpreter, adapt_sse_stream_with_errors};
+use crate::http::{
+    UsageEmitter, build_http_client, build_http_client_without_redirects, map_request_error,
+    map_response_error, redact_gateway_error,
+};
 use crate::message::{ChatRequest, ChatResponse};
 use crate::observe::AttemptObserver;
 use crate::stream::DeltaStream;
-use crate::wire::openai::{WireChatRequest, WireChatResponse, from_wire_response, to_wire_request};
+use crate::wire::openai::{
+    WireChatRequest, WireChatResponse, WireUsage, from_wire_response, to_wire_request,
+};
+use futures_util::StreamExt as _;
 
 const CHAT_COMPLETIONS_PROTOCOL: &str = "openai-chat-completions";
+const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+const NEURALWATT_TOOLS_OPT_OUT_HEADER: &str = "x-nw-tools-opt-out";
+
+/// Provider-specific request headers added to ordinary chat requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatHeaders {
+    /// No extra headers.
+    Generic,
+    /// OpenCode Go: client identification and a per-run session.
+    OpenCodeGo,
+    /// Neuralwatt: keep account-side hosted tools out of ordinary chat.
+    Neuralwatt,
+}
+
+impl ChatHeaders {
+    fn apply(
+        self,
+        builder: reqwest::RequestBuilder,
+        observation: Option<&crate::message::ObservationContext>,
+    ) -> reqwest::RequestBuilder {
+        match self {
+            Self::Generic => builder,
+            Self::OpenCodeGo => {
+                let builder = builder.header(
+                    reqwest::header::USER_AGENT,
+                    concat!("evorch/", env!("CARGO_PKG_VERSION")),
+                );
+                // The session ID is derived from the run so every turn and retry of
+                // one run shares it. Without a run there is no session to name.
+                match observation
+                    .map(|context| context.run_id.as_str())
+                    .filter(|run_id| !run_id.is_empty())
+                {
+                    Some(run_id) => builder.header(
+                        OPENCODE_SESSION_HEADER,
+                        crate::provider::codex::run_cache_affinity(run_id),
+                    ),
+                    None => builder,
+                }
+            }
+            Self::Neuralwatt => builder.header(NEURALWATT_TOOLS_OPT_OUT_HEADER, "true"),
+        }
+    }
+}
 
 /// Output limit parameter supported by the selected provider client.
 pub(crate) enum OutputLimitField {
@@ -49,10 +99,13 @@ pub(crate) struct ChatCompletionsConfig {
     pub(crate) event_bus: Option<Arc<EventBus>>,
     /// 観測イベントへ記録する provider profile。
     pub(crate) profile: Option<String>,
+    /// 通常 Chat に付ける provider 固有ヘッダー。
+    pub(crate) headers: ChatHeaders,
 }
 
 /// OpenAI Chat Completions wire 形式の HTTP クライアント。
 pub(crate) struct ChatCompletionsClient {
+    headers: ChatHeaders,
     output_limit_field: OutputLimitField,
     http: reqwest::Client,
     endpoint: String,
@@ -68,15 +121,31 @@ impl ChatCompletionsClient {
     /// # Errors
     /// reqwest クライアントの構築に失敗した場合 [`ProviderError`] を返す。
     pub(crate) fn new(config: ChatCompletionsConfig) -> Result<Self, ProviderError> {
+        // A hosted gateway receives an API key it must never hand to a redirect target.
+        let http = if config.headers == ChatHeaders::Generic {
+            build_http_client(None)?
+        } else {
+            build_http_client_without_redirects(None)?
+        };
         Ok(Self {
-            http: build_http_client(None)?,
+            http,
             output_limit_field: config.output_limit_field,
             endpoint: format!("{}/chat/completions", config.base_url.trim_end_matches('/')),
             provider_label: config.provider_label,
             timeout: config.timeout,
             event_bus: config.event_bus,
             profile: config.profile,
+            headers: config.headers,
         })
+    }
+
+    /// An error leaving a hosted gateway's route keeps its meaning but not its text.
+    fn surface(&self, error: ProviderError) -> ProviderError {
+        if self.headers == ChatHeaders::Generic {
+            error
+        } else {
+            redact_gateway_error(error)
+        }
     }
 
     pub(crate) fn wire_request(&self, request: &ChatRequest, streaming: bool) -> WireChatRequest {
@@ -120,46 +189,72 @@ impl ChatCompletionsClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let request = self
-            .http
-            .post(&self.endpoint)
-            .bearer_auth(&auth.api_key)
+            .headers
+            .apply(
+                self.http.post(&self.endpoint).bearer_auth(&auth.api_key),
+                request.observation.as_ref(),
+            )
             .json(&wire_request)
             .timeout(self.timeout)
             .build()
-            .map_err(map_request_error)?;
+            .map_err(|error| self.surface(map_request_error(error)))?;
         observer.emit_started();
         let response = self
             .http
             .execute(request)
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         if !response.status().is_success() {
-            let error = map_response_error(response).await;
+            let error = self.surface(map_response_error(response).await);
             observer.emit_failed(&error);
             return Err(error);
         }
         let bytes = response
             .bytes()
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         let wire_response: WireChatResponse = serde_json::from_slice(&bytes)
-            .map_err(|error| ProviderError::InvalidJson {
-                detail: format!("OpenAI response の解析に失敗しました: {error}"),
+            .map_err(|error| {
+                self.surface(ProviderError::InvalidJson {
+                    detail: format!("OpenAI response の解析に失敗しました: {error}"),
+                })
             })
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
-        let response = from_wire_response(&wire_response).inspect_err(|error| {
-            observer.emit_failed(error);
-        })?;
-        UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
-            .emit_usage(&model, &response.usage);
+        // A hosted gateway (OpenCode Go, Neuralwatt) may answer without a usage block; that
+        // is a success whose usage is unreported, not a failure and not a measured zero.
+        let mut wire_response = wire_response;
+        let unreported = self.headers != ChatHeaders::Generic && wire_response.usage.is_none();
+        if unreported {
+            wire_response.usage = Some(WireUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: None,
+                prompt_tokens_details: None,
+                cached_tokens: None,
+                completion_tokens_details: None,
+            });
+        }
+        let mut response = from_wire_response(&wire_response)
+            .map_err(|error| self.surface(error))
+            .inspect_err(|error| {
+                observer.emit_failed(error);
+            })?;
+        response.usage_reported = !unreported;
+        if response.usage_reported {
+            UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone())
+                .emit_usage(&model, &response.usage);
+        } else {
+            // Neither a usage event nor a cache observation for a placeholder usage.
+            observer.mark_usage_missing();
+        }
         observer.emit_completed(&response.usage, response.finish_reason.clone());
         Ok(response)
     }
@@ -197,28 +292,39 @@ impl ChatCompletionsClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let request = self
-            .http
-            .post(&self.endpoint)
-            .bearer_auth(&auth.api_key)
+            .headers
+            .apply(
+                self.http.post(&self.endpoint).bearer_auth(&auth.api_key),
+                request.observation.as_ref(),
+            )
             .json(&wire_request)
             .build()
-            .map_err(map_request_error)?;
+            .map_err(|error| self.surface(map_request_error(error)))?;
         observer.emit_started();
         let response = self
             .http
             .execute(request)
             .await
-            .map_err(map_request_error)
+            .map_err(|error| self.surface(map_request_error(error)))
             .inspect_err(|error| {
                 observer.emit_failed(error);
             })?;
         if !response.status().is_success() {
-            let error = map_response_error(response).await;
+            let error = self.surface(map_response_error(response).await);
             observer.emit_failed(&error);
             return Err(error);
         }
-        Ok(adapt_sse_stream(
-            response.bytes_stream(),
+        let gateway = self.headers != ChatHeaders::Generic;
+        Ok(adapt_sse_stream_with_errors(
+            response.bytes_stream().map(move |chunk| {
+                chunk.map_err(map_request_error).map_err(|error| {
+                    if gateway {
+                        redact_gateway_error(error)
+                    } else {
+                        error
+                    }
+                })
+            }),
             interpreter,
             UsageEmitter::new(self.event_bus.clone(), self.provider_label.clone()),
             model,

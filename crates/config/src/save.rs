@@ -20,7 +20,7 @@ pub enum ProviderCredentialInput {
 pub struct OpenAiCompatibleProviderInput {
     /// 保存先のプロファイル名。
     pub name: String,
-    /// 保存するプロバイダ種別。`openai-compatible` または `kimi-subscription`。
+    /// 保存するプロバイダ種別。`openai-compatible`・`kimi-subscription`・`opencode-go`・`neuralwatt` のいずれか。
     pub provider_type: crate::types::provider::ProviderTypeConfig,
     /// HTTP または HTTPS のベース URL (前後の空白は除去する)。
     pub base_url: String,

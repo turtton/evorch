@@ -146,6 +146,8 @@ pub struct ThreadScratch {
     attachments: sandbox::attachments::AttachmentRoot,
     state: Mutex<State>,
     archive_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    #[cfg(feature = "idle-test-support")]
+    before_close_cleanup: archive::CloseCleanupPause,
 }
 
 #[derive(Debug, Default)]
@@ -172,17 +174,23 @@ impl ThreadScratch {
     /// # Errors
     /// Propagates [`ScratchRoot::fixed`] failures.
     pub fn for_ownership_root(ownership_root: &Path) -> io::Result<Self> {
+        Self::for_ownership_root_in(Path::new("/var/tmp"), ownership_root)
+    }
+
+    /// [`Self::for_ownership_root`] with both parents under `base` instead of `/var/tmp`,
+    /// so a test can keep them inside its temporary directory.
+    ///
+    /// # Errors
+    /// Propagates [`ScratchRoot::fixed_for_owner_in`] failures.
+    pub fn for_ownership_root_in(base: &Path, ownership_root: &Path) -> io::Result<Self> {
         let canonical = ownership_root.canonicalize()?;
         let digest = hex_digest(canonical.as_os_str().as_bytes());
-        let mut scratch = Self::new(ScratchRoot::fixed_for_owner(
-            &digest[..8],
-            &digest,
-            &canonical,
-        )?);
         // Attachments use the complete ownership identity, not the scratch
         // parent's short hash (whose collision guard belongs only to scratch).
-        scratch.attachments = sandbox::attachments::AttachmentRoot::for_scope(&canonical);
-        Ok(scratch)
+        Ok(Self::new(
+            ScratchRoot::fixed_for_owner_in(base, &digest[..8], &digest, &canonical)?,
+            sandbox::attachments::AttachmentRoot::for_scope_in(base, &canonical),
+        ))
     }
 
     /// Isolated attachment root for a synthetic exclusive-writer fixture.
@@ -197,20 +205,36 @@ impl ThreadScratch {
     /// # Errors
     /// Propagates directory creation failures.
     pub fn ephemeral() -> io::Result<Self> {
-        Ok(Self::new(ScratchRoot::ephemeral()?))
+        let root = ScratchRoot::ephemeral()?;
+        // Hidden from the per-thread directory names, and removed with the parent.
+        let attachments =
+            sandbox::attachments::AttachmentRoot::at(root.parent().join(".attachments"));
+        Ok(Self::new(root, attachments))
     }
 
     /// Directories under a caller-chosen parent, such as a test's temporary directory.
+    /// Attachments sit next to it as `<parent>.attachments`, so they stay with the caller's
+    /// directory instead of `/var/tmp`.
     pub fn at(parent: PathBuf) -> Self {
-        Self::new(ScratchRoot::at(parent))
+        let attachments = match (parent.parent(), parent.file_name()) {
+            (Some(base), Some(name)) if !base.as_os_str().is_empty() => {
+                let mut name = name.to_os_string();
+                name.push(".attachments");
+                sandbox::attachments::AttachmentRoot::at(base.join(name))
+            }
+            _ => sandbox::attachments::AttachmentRoot::for_scope(&parent),
+        };
+        Self::new(ScratchRoot::at(parent), attachments)
     }
 
-    fn new(root: ScratchRoot) -> Self {
+    fn new(root: ScratchRoot, attachments: sandbox::attachments::AttachmentRoot) -> Self {
         Self {
-            attachments: sandbox::attachments::AttachmentRoot::for_scope(root.parent()),
+            attachments,
             root,
             state: Mutex::default(),
             archive_wake: Mutex::default(),
+            #[cfg(feature = "idle-test-support")]
+            before_close_cleanup: archive::CloseCleanupPause::default(),
         }
     }
 
@@ -545,7 +569,71 @@ impl Drop for RunScratch {
         }
     }
 }
+/// An idle observation for an attachment bucket. Runs on any scratch key may
+/// mount ancestor attachments, so keys other than the target also matter.
+pub struct CloseAttachmentUsage {
+    scratch: Arc<ThreadScratch>,
+    epochs: HashMap<ScratchKey, u64>,
+}
+
+impl CloseAttachmentUsage {
+    /// The caller still holds the attachment lock used to check the close.
+    pub fn remove(self, thread: &str, close: storage::CloseCleanupObservation) -> io::Result<bool> {
+        self.scratch
+            .publish_archive(
+                archive::CleanupTarget::Attachments,
+                archive::ArchiveAuthorization::Close(close),
+                |state| {
+                    state.usage.len() == self.epochs.len()
+                        && state.usage.iter().all(|(key, usage)| {
+                            usage.users.is_empty() && self.epochs.get(key) == Some(&usage.epoch)
+                        })
+                },
+                |_| self.scratch.attachments.remove_thread(thread).map(|_| ()),
+            )
+            .map(|removed| removed.is_some())
+    }
+}
+
 impl AgentRuntime {
+    /// Called before checking a saved close under the attachment lock. No
+    /// filesystem or DB wait is moved under the usage gate.
+    pub fn observe_close_attachment_usage(&self) -> io::Result<Option<CloseAttachmentUsage>> {
+        let Some(context) = self.shared.disposal_context.get() else {
+            return Ok(None);
+        };
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(None);
+        };
+        if !context.validate(&store.db_path)? {
+            return Ok(None);
+        }
+        let Some(scratch) = self
+            .shared
+            .thread_scratch
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+        else {
+            return Ok(None);
+        };
+        let state = scratch.lock();
+        if state
+            .usage
+            .values()
+            .any(|usage| usage.epoch == u64::MAX || !usage.users.is_empty())
+        {
+            return Ok(None);
+        }
+        let epochs = state
+            .usage
+            .iter()
+            .map(|(key, value)| (key.clone(), value.epoch))
+            .collect();
+        drop(state);
+        Ok(Some(CloseAttachmentUsage { scratch, epochs }))
+    }
+
     /// Resolve keys before taking registration/index locks: scratch_key reads
     /// goals and runs. The hook itself must never perform those lookups.
     pub(crate) fn scratch_publication_keys(
@@ -664,6 +752,20 @@ mod tests {
             scratch.attachment_root().path(),
             sandbox::attachments::AttachmentRoot::for_scope(scratch.parent()).path()
         );
+    }
+
+    // Given: a scratch under a caller-chosen parent / When: asking for its attachments /
+    // Then: they stay beside that parent, never under /var/tmp
+    #[test]
+    fn a_scratch_at_a_chosen_parent_keeps_its_attachments_beside_it() {
+        let base = tempfile::tempdir().unwrap();
+        let at = ThreadScratch::at(base.path().join("scratch"));
+        assert_eq!(
+            at.attachment_root().path(),
+            base.path().join("scratch.attachments")
+        );
+        at.attachment_root().files("thread").unwrap();
+        assert!(base.path().join("scratch.attachments").is_dir());
     }
 
     // Given: thread ids and unbound runs / When: deriving directories / Then: they depend

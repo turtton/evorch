@@ -336,6 +336,7 @@ fn transact(
                 verification_id: None,
                 at_ns,
             },
+            crate::repo::lane_control::CloseArchive::Maintenance,
         )?;
         if result.outcome != LaneCloseOutcome::Closed {
             return Err(invalid(format!(

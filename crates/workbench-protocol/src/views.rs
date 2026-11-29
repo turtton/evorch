@@ -1,7 +1,10 @@
 //! Read models. Stable DTOs, not runtime or storage types.
 //!
-//! Text in views may be shown to remote clients, so the core must pass it
-//! through secret masking before building a view; this crate only bounds it.
+//! Views go to the owner's own clients (ADR 0045 §5), so the core does not mask
+//! text that is only displayed. A string that also leaves the owner's display (a
+//! browser title, a CLI diagnostic, a link target, an answer sent back to an
+//! agent) is masked by the core before it is put in a view; this crate only
+//! bounds text.
 
 use crate::commands::ForkSeed;
 use crate::envelope::Provenance;
@@ -85,6 +88,11 @@ pub struct ThreadSummary {
     /// The owning thread and completed turn this fork was created from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin: Option<BranchOrigin>,
+    /// True when this is the thread of a lane, attached or detached, whether or not its
+    /// lead is known: clients that must not treat a lane as an ordinary conversation
+    /// (no branching from it) read this, never an id or a lead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lane: bool,
     pub revision: Revision,
     pub updated_at: UnixMillis,
 }

@@ -174,8 +174,10 @@ impl World {
             1,
         )
         .unwrap();
-        let scratch =
-            Arc::new(runtime::scratch::ThreadScratch::for_ownership_root(sockets.path()).unwrap());
+        let scratch = Arc::new(
+            runtime::scratch::ThreadScratch::for_ownership_root_in(sockets.path(), sockets.path())
+                .unwrap(),
+        );
         let (consulted_tx, consulted) = unbounded_channel();
         let archive = runtime::scratch::archive::ArchiveService::new(
             &scratch,

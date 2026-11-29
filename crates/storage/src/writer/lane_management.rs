@@ -5,7 +5,7 @@ impl crate::StorageHandle {
         &self,
         request: LaneMonitorFailure,
     ) -> Result<Option<crate::lanes::LaneReportAppended>, StorageError> {
-        self.lane_job(true, move |c| {
+        self.close_archive_job(move |c| {
             crate::repo::lane_management::monitor_failure::append(c, request)
         })
     }

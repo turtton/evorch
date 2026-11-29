@@ -53,7 +53,7 @@ impl StorageHandle {
         report: crate::lanes::LaneReportInput,
         at_ns: i64,
     ) -> Result<crate::lanes::LaneReportAppended, StorageError> {
-        self.lane_job(true, move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lane_delivery::append_report(
                 conn,
                 &lane_id,
@@ -69,7 +69,7 @@ impl StorageHandle {
         lane_id: String,
         receipt: crate::HostInputReceipt,
     ) -> Result<(), StorageError> {
-        self.lane_job(true, move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lane_delivery::accept_input(conn, &lane_id, receipt)
         })
     }
@@ -165,7 +165,7 @@ impl StorageHandle {
         write: crate::thread_index::SnapshotWrite,
         now_ns: i64,
     ) -> Result<Option<crate::thread_index::SnapshotReceipt>, StorageError> {
-        self.lane_job(true, move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lane_delivery::accept_delivery(conn, &claim, write, now_ns, true)
         })
     }
@@ -245,7 +245,7 @@ impl StorageHandle {
         attempt: LaneRecoveryAttempt,
         now_ns: i64,
     ) -> Result<LaneRecoveryFailure, StorageError> {
-        self.lane_job(true, move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lane_delivery::fail_recovery(conn, &claim, attempt, now_ns)
         })
     }
@@ -287,7 +287,7 @@ impl StorageHandle {
         attempt: LaneRecoveryAttempt,
         now_ns: i64,
     ) -> Result<LaneRecoveryFailure, StorageError> {
-        self.lane_job(true, move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lane_delivery::fail_destination_recovery(conn, attempt, now_ns)
         })
     }

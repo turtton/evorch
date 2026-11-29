@@ -40,6 +40,7 @@ observation; it does not persist approval tokens or
 approval authority. Planned handoff probes require both exact format versions
 before capture. Old records can be diagnosed and quarantined by their
 relational headers without interpreting an old execution recipe.
+The relational clean-stop fields are installed by storage migration v86.
 
 Planned successors stage the captured pending follow-ups in the new inbox and
 channel before making the whole graph active. The cut records only ordered IDs;

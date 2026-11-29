@@ -51,7 +51,8 @@ impl McpTool {
                             ToolResult::error(result_text(&result))
                         } else {
                             ToolResult::success(result_text(&result))
-                        },
+                        }
+                        .with_structured_content(result.structured_content.is_some()),
                         &result,
                     ),
                     detail,
@@ -361,6 +362,27 @@ mod tests {
             ]
         );
         assert!(!text.contains("YWJj") && !text.contains("embedded body"));
+    }
+
+    #[test]
+    fn marked_mcp_json_is_redacted_even_with_lines_after_the_payload() {
+        let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+        let response: super::super::McpToolResult = serde_json::from_value(serde_json::json!({
+            "content":[{"type":"text","text":"MCP response"}, {"type":"image","data":"not an image","mimeType":"image/png"}],
+            "structuredContent":{"answer":format!("\n{fixture}")}
+        })).unwrap();
+        let mut result = with_images(
+            ToolResult::success(result_text(&response)).with_structured_content(true),
+            &response,
+        );
+        result.redact_for_agent();
+        assert!(!result.content.contains(&fixture));
+        let lines: Vec<_> = result.content.lines().collect();
+        assert_eq!(lines[0], "MCP response");
+        let structured: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(structured["answer"], "\n[REDACTED:github-token]");
+        assert!(lines[2].contains("omitted"));
+        assert!(result.has_agent_redactions());
     }
 
     #[test]

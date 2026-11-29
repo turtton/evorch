@@ -50,6 +50,8 @@ pub(super) fn profiles(config: &config::Config) -> Vec<Profile> {
                 ProviderTypeConfig::AnthropicSubscription => QuotaProvider::Claude,
                 ProviderTypeConfig::Cursor => QuotaProvider::Cursor,
                 ProviderTypeConfig::KimiSubscription => QuotaProvider::Kimi,
+                ProviderTypeConfig::OpenCodeGo => QuotaProvider::OpencodeGo,
+                ProviderTypeConfig::Neuralwatt => QuotaProvider::Neuralwatt,
                 _ => return None,
             };
             if name.is_empty()

@@ -183,11 +183,12 @@ pub(super) async fn delegate(
 fn project_direct_wait_result(result: DispatchResult) -> DispatchResult {
     // Direct dispatch goes through this handler rather than wait_delegates;
     // both paths return the same output-bearing idle-turn snapshot.
-    if !result.result.is_error
-        && let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(&result.result.content)
-        && let Some(run) = snapshot["runs"].as_array().and_then(|runs| runs.first())
-        && run["status"] == "turn_completed"
-    {
+    let project = |content: &str| {
+        let snapshot = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        let run = snapshot["runs"].as_array()?.first()?;
+        if run["status"] != "turn_completed" {
+            return None;
+        }
         let mut value = run.clone();
         // Keep every global observation paired with the fields actually shown.
         // A simultaneous shell/lane/question event must not be silently ACKed
@@ -204,7 +205,15 @@ fn project_direct_wait_result(result: DispatchResult) -> DispatchResult {
         ] {
             value[field] = snapshot[field].clone();
         }
+        Some(value)
+    };
+    if !result.result.is_error
+        && let Some(value) = project(&result.result.content)
+    {
         let mut dispatch = super::serialize(&value);
+        if let Some(live) = result.live_content.as_deref().and_then(project) {
+            dispatch.set_legacy_preview(live.to_string());
+        }
         dispatch.result.progress = result.result.progress;
         dispatch.observations = result.observations;
         return dispatch;
@@ -346,63 +355,33 @@ pub(crate) async fn wait_delegates(
                 .collect();
         }
     };
+    let live_snapshot: Option<serde_json::Value> = waited
+        .live_content
+        .as_deref()
+        .map(|content| serde_json::from_str(content).expect("serialized legacy wait snapshot"));
+    let interrupted = snapshot["events"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|e| e["kind"] != "run_completed" && e["kind"] != "turn_completed")
+    }) || snapshot["inbox_ready"] == true
+        || snapshot["user_input_ready"] == true;
     let mut first = true;
     children
         .into_iter()
         .map(|child| match child {
             Err(result) => result,
             Ok(run_id) => {
-                let run = snapshot["runs"]
-                    .as_array()
-                    .and_then(|runs| runs.iter().find(|run| run["run_id"] == run_id.to_string()));
-                let interrupted = snapshot["events"].as_array().is_some_and(|events| {
-                    events
-                        .iter()
-                        .any(|e| e["kind"] != "run_completed" && e["kind"] != "turn_completed")
-                }) || snapshot["inbox_ready"] == true
-                    || snapshot["user_input_ready"] == true;
-                let mut dispatch = match run {
-                    Some(run)
-                        if matches!(
-                            run["status"].as_str(),
-                            Some("completed" | "cancelled" | "stopped" | "failed")
-                        ) && run["has_pending_question"] != true
-                            && !interrupted =>
-                    {
-                        success(run["phase"].as_str().unwrap_or("Error"))
-                    }
-                    Some(run) if run["status"] == "turn_completed" => {
-                        let mut value = run.clone();
-                        if interrupted {
-                            for field in [
-                                "inbox_ready",
-                                "user_input_ready",
-                                "answer_ready",
-                                "question_ids",
-                                "attention_question_ids",
-                                "events",
-                                "shell_jobs",
-                            ] {
-                                value[field] = snapshot[field].clone();
-                            }
-                        }
-                        super::serialize(&value)
-                    }
-                    Some(run) => super::serialize(&serde_json::json!({
-                        "run_id": run_id.to_string(),
-                        "phase": run["phase"],
-                        "needs_user_input": run["needs_user_input"],
-                        "has_pending_question": run["has_pending_question"],
-                        "inbox_ready": snapshot["inbox_ready"],
-                        "user_input_ready": snapshot["user_input_ready"],
-                        "answer_ready": snapshot["answer_ready"],
-                        "question_ids": snapshot["question_ids"],
-                        "attention_question_ids": snapshot["attention_question_ids"],
-                        "events": snapshot["events"],
-                        "shell_jobs": snapshot["shell_jobs"],
-                    })),
-                    None => error(format!("missing child wait result for {run_id}")),
-                };
+                let run = delegate_snapshot(&snapshot, run_id);
+                let mut dispatch = project_delegate_snapshot(&snapshot, run, run_id, interrupted);
+                if let Some(live) = &live_snapshot {
+                    let projected = project_delegate_snapshot(
+                        live,
+                        delegate_snapshot(live, run_id),
+                        run_id,
+                        interrupted,
+                    );
+                    dispatch.set_legacy_preview(projected.result.content);
+                }
                 if !dispatch.result.is_error {
                     dispatch.observations.child_progress = waited
                         .observations
@@ -432,6 +411,67 @@ pub(crate) async fn wait_delegates(
             }
         })
         .collect()
+}
+
+fn delegate_snapshot(
+    snapshot: &serde_json::Value,
+    run_id: crate::RunId,
+) -> Option<&serde_json::Value> {
+    let id = run_id.to_string();
+    snapshot["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| run["run_id"] == id)
+}
+
+fn project_delegate_snapshot(
+    snapshot: &serde_json::Value,
+    run: Option<&serde_json::Value>,
+    run_id: crate::RunId,
+    interrupted: bool,
+) -> DispatchResult {
+    match run {
+        Some(run)
+            if matches!(
+                run["status"].as_str(),
+                Some("completed" | "cancelled" | "stopped" | "failed")
+            ) && run["has_pending_question"] != true
+                && !interrupted =>
+        {
+            success(run["phase"].as_str().unwrap_or("Error"))
+        }
+        Some(run) if run["status"] == "turn_completed" => {
+            let mut value = run.clone();
+            if interrupted {
+                for field in [
+                    "inbox_ready",
+                    "user_input_ready",
+                    "answer_ready",
+                    "question_ids",
+                    "attention_question_ids",
+                    "events",
+                    "shell_jobs",
+                ] {
+                    value[field] = snapshot[field].clone();
+                }
+            }
+            super::serialize(&value)
+        }
+        Some(run) => super::serialize(&serde_json::json!({
+            "run_id": run_id.to_string(),
+            "phase": run["phase"],
+            "needs_user_input": run["needs_user_input"],
+            "has_pending_question": run["has_pending_question"],
+            "inbox_ready": snapshot["inbox_ready"],
+            "user_input_ready": snapshot["user_input_ready"],
+            "answer_ready": snapshot["answer_ready"],
+            "question_ids": snapshot["question_ids"],
+            "attention_question_ids": snapshot["attention_question_ids"],
+            "events": snapshot["events"],
+            "shell_jobs": snapshot["shell_jobs"],
+        })),
+        None => error(format!("missing child wait result for {run_id}")),
+    }
 }
 
 pub(crate) async fn cleanup_delegates(
@@ -470,6 +510,10 @@ mod tests {
             "shell_jobs":[{"job_id":"job", "call_id":"original-shell", "content":"shell body"}]
         });
         let mut waited = super::super::serialize(&snapshot);
+        let mut legacy = snapshot.clone();
+        legacy["runs"][0]["output"] = serde_json::json!("owner's child preview");
+        legacy["shell_jobs"][0]["content"] = serde_json::json!("owner's shell preview");
+        waited.set_legacy_preview(legacy.to_string());
         waited.result.progress = Some(tools::Progress::Advanced);
         waited
             .observations
@@ -488,6 +532,18 @@ mod tests {
             ));
         let projected = project_direct_wait_result(waited);
         let value: serde_json::Value = serde_json::from_str(&projected.result.content).unwrap();
+        let live: serde_json::Value = serde_json::from_str(
+            projected
+                .live_content
+                .as_deref()
+                .expect("owner's projected preview"),
+        )
+        .unwrap();
+        let mut expected_live = value.clone();
+        expected_live["output"] = legacy["runs"][0]["output"].clone();
+        expected_live["shell_jobs"] = legacy["shell_jobs"].clone();
+        assert_eq!(live, expected_live);
+        assert!(projected.result.has_agent_redactions());
         assert_eq!(value["output"], "child body");
         assert_eq!(value["turn_generation"], 7);
         for field in [

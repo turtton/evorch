@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use event_bus::AgentRunPhase;
+use mock_openai::ScriptedResponse;
 use sandbox::CredentialStore as _;
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_host::provenance::local_desktop;
@@ -692,6 +693,368 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
     }
     cache::assert_usage_reuse(&completions, 3);
     provider.assert_drained();
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversation_alone() {
+    use workbench_protocol::namespaces::settings::{
+        BindingSettingsView, BindingValue, ChainEntry, RouteCandidate, SaveRoleBinding, SaveRoute,
+    };
+
+    // The wire is the Responses one: Chat Completions sends no cache key, and this scenario
+    // must show the affinity key (the run's id) and a ToolResult both survive the saves.
+    let project = cache::Project::new();
+    let provider = cache::Provider::new(false).await;
+    let cache::Provider::Api(mock) = &provider else {
+        panic!("the API mock");
+    };
+    let mut config = cache::configuration(&provider);
+    {
+        let profile = config.providers.get_mut("fixture").unwrap();
+        profile.provider_type = config::ProviderTypeConfig::OpenAi;
+        profile.api_protocol = config::ApiProtocolConfig::OpenAiResponses;
+    }
+    let root = project.root().canonicalize().unwrap();
+    let evidence = root.join("evidence.txt");
+    std::fs::write(&evidence, "evidence read before the saves\n").unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "version = {}\n# kept\n[providers.local]\ntype = 'openai-compatible'\nbase_url = 'https://llm.example.invalid/v1'\napi_key_env = 'EVORCH_TEST_ABSENT_KEY'\nmodels = ['m']\ndefault_model = 'm'\n\n[routing.routes]\nfast = [{{ profile = 'local' }}]\n\n[agents.explorer]\nmodels = [{{ route = 'fast' }}]\n",
+            config::CURRENT_VERSION
+        ),
+    )
+    .unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
+        .unwrap();
+    document.sidebar.threads.push(ThreadRecord::new(
+        StateThread::new("t1"),
+        StateProject::new("p"),
+        "first",
+    ));
+    document.sidebar.refresh_derived();
+    {
+        let lock = store.lock().unwrap();
+        store.write(&lock, &document).unwrap();
+    }
+    project
+        .secrets
+        .set(
+            "claude",
+            &sandbox::Secret::from(
+                serde_json::json!({
+                    "access_token": "fixture-mcp-token",
+                    "refresh_token": "fixture-refresh",
+                    "expires_at": 4_102_444_800u64
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &config,
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let mut core = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: user.clone(),
+            project_root: root.clone(),
+            ownership_root: project.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model,
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    let mut h = cache::Harness {
+        runtime: core.runtime.clone(),
+        receiver: core.runtime.event_bus().subscribe(),
+    };
+    let mut settings_events = core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+
+    // A harmless tool runs first, so the conversation holds a ToolResult before anything is saved.
+    let answer = |id: &str| {
+        ScriptedResponse::text_stream(
+            id,
+            cache::MODEL,
+            ["Retained analysis with evidence. ".repeat(150)],
+        )
+    };
+    mock.enqueue([
+        ScriptedResponse::tool_call(
+            "read-evidence",
+            cache::MODEL,
+            0,
+            "call-read-evidence",
+            "read",
+            [serde_json::json!({ "path": evidence }).to_string()],
+        ),
+        answer("first"),
+    ]);
+    let run: runtime::RunId = {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("t1").unwrap(),
+            submission_id: SubmissionId::new("00000000-0000-4000-8000-000000000009").unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let responses = || -> Vec<serde_json::Value> {
+        mock.recorded_requests()
+            .into_iter()
+            .filter(|request| request.path == "/v1/responses")
+            .map(|request| request.body)
+            .collect()
+    };
+    let sent = responses();
+    assert_eq!(
+        sent.len(),
+        2,
+        "the tool call and the answer after its result"
+    );
+    assert!(
+        sent[1]["input"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "function_call_output" && item["call_id"] == "call-read-evidence"
+        }),
+        "the ToolResult is on the wire before the saves: {}",
+        sent[1]["input"]
+    );
+
+    let query = |core: &BootstrappedHost, query: SettingsQuery| -> SettingsReply {
+        match core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(
+                &SessionId::new("bindings-cache").unwrap(),
+                &Query::Settings(query),
+                &local_desktop(),
+            )
+            .unwrap()
+        {
+            QueryReply::Settings(reply) => reply,
+            other => panic!("{other:?}"),
+        }
+    };
+    let bindings = |core: &BootstrappedHost| -> BindingSettingsView {
+        match query(core, SettingsQuery::GetBindingSettings { profile: None }) {
+            SettingsReply::BindingSettings(view) => *view,
+            other => panic!("{other:?}"),
+        }
+    };
+    let snapshot =
+        |core: &BootstrappedHost| match query(core, SettingsQuery::GetSettingsSnapshot {}) {
+            SettingsReply::Settings(snapshot) => *snapshot,
+            other => panic!("{other:?}"),
+        };
+    let before = bindings(&core);
+    let applied = snapshot(&core).applied_revision;
+    assert!(applied.is_some());
+
+    // Save a route and then a role through the typed commands, while the run is alive.
+    let route = OperationId::new("save-route").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &route,
+            SettingsCommand::SaveRoute(SaveRoute {
+                operation_id: route.clone(),
+                expected_revision: before.revision.clone(),
+                profile: "default".into(),
+                original_name: Some("fast".into()),
+                name: "faster".into(),
+                candidates: vec![RouteCandidate {
+                    provider_profile: "local".into(),
+                    model: Some("m".into()),
+                    auto: false,
+                }],
+            }),
+        )
+        .await,
+        OperationState::Ready
+    );
+    let renamed = bindings(&core);
+    assert_ne!(renamed.revision, before.revision);
+    assert!(renamed.routes.iter().any(|route| route.name == "faster"));
+    let role = OperationId::new("save-role").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &role,
+            SettingsCommand::SaveRoleBinding(Box::new(SaveRoleBinding {
+                operation_id: role.clone(),
+                expected_revision: renamed.revision.clone(),
+                profile: "default".into(),
+                role: "explorer".into(),
+                binding: BindingValue {
+                    models: vec![ChainEntry {
+                        route: "faster".into(),
+                        reasoning_effort: None,
+                    }],
+                    ..BindingValue::default()
+                },
+                categories: vec![],
+            })),
+        )
+        .await,
+        OperationState::Ready
+    );
+    // Saved, not applied: the running core still holds what it applied before the saves.
+    let after = snapshot(&core);
+    assert_eq!(after.applied_revision, applied);
+    assert!(
+        after.pending_apply(),
+        "the saves wait for an explicit reload"
+    );
+
+    mock.enqueue([answer("after-saves")]);
+    core.runtime
+        .send_message(
+            run,
+            "Continue after the route and the role were saved".into(),
+        )
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    mock.enqueue([answer("once-more")]);
+    core.runtime
+        .send_message(run, "Continue once more".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    // An explicit reload applies the saves; the conversation keeps its model, so the turn after
+    // it still extends what was sent.
+    let reload = OperationId::new("reload-after-typed-saves").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &mut settings_events,
+            &reload,
+            SettingsCommand::ReloadModels(ReloadModels {
+                operation_id: reload.clone(),
+            }),
+        )
+        .await,
+        OperationState::Ready
+    );
+    assert!(!snapshot(&core).pending_apply());
+    mock.enqueue([answer("after-reload")]);
+    core.runtime
+        .send_message(run, "Continue after the reload".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+
+    let requests = responses();
+    assert_eq!(requests.len(), 5);
+    // Tool definitions and their order, and the history, stay as sent: each request extends the
+    // one before.
+    for pair in requests.windows(2) {
+        assert_eq!(
+            pair[0]["tools"], pair[1]["tools"],
+            "the tool definitions a started run sent did not move after the save"
+        );
+        mock_openai::cache_contract::assert_append_only(
+            mock_openai::cache_contract::CacheProtocol::Codex,
+            &pair[0],
+            &pair[1],
+        )
+        .unwrap();
+    }
+    // The ToolResult sent before the saves is carried unchanged through the saves and the reload.
+    let result_of = |request: &serde_json::Value| {
+        request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .cloned()
+    };
+    let result = result_of(&requests[1]).expect("the ToolResult");
+    for request in &requests[2..] {
+        assert_eq!(result_of(request).as_ref(), Some(&result));
+    }
+    // The affinity key is sent, is not empty, and is the same on every request: the saves and the
+    // reload did not move it.
+    let key = requests[0]["prompt_cache_key"]
+        .as_str()
+        .expect("the Responses wire sends the affinity key");
+    assert!(!key.is_empty());
+    assert_eq!(key, run.to_string());
+    for request in &requests {
+        assert_eq!(request["prompt_cache_key"], key);
+        assert_eq!(request["model"], requests[0]["model"]);
+        assert_eq!(request["instructions"], requests[0]["instructions"]);
+    }
+    let mut completions = Vec::new();
+    while completions.len() < 5 {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
+    }
+    cache::assert_usage_reuse(&completions, 5);
+    assert_eq!(mock.remaining_scripts(), 0);
     core.runtime
         .stop(run, runtime::StopScope::SelfOnly)
         .unwrap();

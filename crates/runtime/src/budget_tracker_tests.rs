@@ -695,6 +695,30 @@ fn text_read_result(content: impl Into<String>) -> tools::ToolResult {
 }
 
 #[test]
+fn a_shorter_redacted_page_cannot_turn_the_footer_into_new_file_contents() {
+    let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+    let bus = EventBus::new(16);
+    let settings = BudgetSettings {
+        max_file_rereads: 1,
+        ..Default::default()
+    };
+    let ctx = context(&bus, &settings);
+    let mut counters = BudgetCounters::default();
+    let paths = Path::new("file.txt");
+    for n in 0..3 {
+        let mut result = text_read_result(&fixture);
+        result
+            .content
+            .push_str(&format!("\nvariable footer for presentation {n:04}"));
+        result.redact_for_agent();
+        assert!(result.has_agent_redactions());
+        counters.read_result(paths, &serde_json::json!({"offset": n + 1}), &result);
+        counters.mark_read_progress();
+    }
+    assert_ne!(counters.publish(3, &ctx), BudgetDecision::Continue);
+}
+
+#[test]
 fn rereads_are_scoped_to_content_and_effective_range() {
     let bus = EventBus::new(16);
     let settings = BudgetSettings {

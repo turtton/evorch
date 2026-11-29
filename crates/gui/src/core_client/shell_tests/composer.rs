@@ -1265,3 +1265,68 @@ fn a_clicked_or_shift_tabbed_candidate_fills_the_draft() {
     screen.press(Key::Enter);
     assert_eq!(screen.draft("thr-1"), "/btw ");
 }
+
+// Given: the Team objective toggled on, and a branch of thr-1 that has not had its first
+//        message (the core refuses a goal there)
+// When: a message is typed in the branch and sent
+// Then: the toggle is not offered in it and the message goes as a chat of the branch's own
+//       thread with the role of the conversation it was made from, with no goal and no seed;
+//       back in thr-1 the toggle is still on
+#[test]
+fn an_unsent_branch_sends_its_first_message_as_a_chat_whatever_the_team_toggle_says() {
+    let mut screen = composer();
+    screen
+        .harness
+        .get_by_label_contains("Team objective")
+        .click();
+    screen.harness.run_steps(2);
+    let source = {
+        let mut shared = screen.shared.lock().unwrap();
+        let source = shared
+            .cache
+            .runs
+            .values()
+            .find(|run| run.thread.as_str() == "thr-1" && run.parent_run.is_none())
+            .expect("thr-1 has a root run")
+            .id
+            .to_string();
+        BRANCH_THREADS.with_borrow_mut(|known| known.insert("thr-branch-f".into()));
+        let summary = serde_json::from_value(serde_json::json!({
+            "id": "thr-branch-f", "project": "proj-1", "title": "Branch thr-branch-f",
+            "state": "idle",
+            "branch_origin": {
+                "parent_thread": "thr-1",
+                "point": {"source_run_id": source, "context_len": "2"},
+            },
+            "revision": "3", "updated_at": "1793799134000",
+        }))
+        .unwrap();
+        shared.cache.threads.insert("thr-branch-f".into(), summary);
+        source
+    };
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-branch-f").unwrap());
+    screen.harness.run_steps(3);
+    screen.type_message("go on");
+    screen.press(Key::Enter);
+    let commands = screen.commands();
+    let [Command::Conversation(ConversationCommand::SendChat(chat))] = commands.as_slice() else {
+        panic!("one chat message, got {commands:?} (source run {source})");
+    };
+    assert_eq!(chat.thread.as_str(), "thr-branch-f");
+    assert_eq!(chat.text, "go on");
+    assert_eq!(chat.composer_role, ComposerRole::Worker);
+    assert_eq!(chat.fork_seed, None);
+
+    screen.harness.state_mut().selected = Some(ThreadId::new("thr-1").unwrap());
+    screen.harness.run_steps(3);
+    screen.type_message("goal");
+    screen.press(Key::Enter);
+    let commands = screen.commands();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [Command::Execution(ExecutionCommand::SubmitGoal(_))]
+        ),
+        "the toggle is still on in an ordinary thread: {commands:?}"
+    );
+}

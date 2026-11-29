@@ -152,6 +152,7 @@ pub(super) fn render(ui: &mut Ui, live: &LiveUsage, window: &mut usize, quotas: 
         "Input split by cache use, plus output, per minute",
     );
     token_bars(ui, &recent, window);
+    super::quota::provider_quota_table(ui, quotas);
     if !live.quota_windows.is_empty() {
         section(
             ui,

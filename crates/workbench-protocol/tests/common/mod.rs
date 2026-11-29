@@ -374,6 +374,7 @@ pub fn thread_summary() -> ThreadSummary {
         state: ThreadState::WaitingForUser,
         lead_thread: Some(ThreadId::new("thr-lead").unwrap()),
         branch_origin: None,
+        lane: false,
         revision: Revision(12),
         updated_at: UnixMillis(1_793_799_134_000),
     }
@@ -394,6 +395,16 @@ pub fn branched_thread() -> ThreadSummary {
             parent_thread: thread(),
             point: fork_point(),
         }),
+        ..thread_summary()
+    }
+}
+
+/// A detached lane's thread: no lead is known, yet it is a lane.
+pub fn lane_thread() -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId::new("thr-lane").unwrap(),
+        lead_thread: None,
+        lane: true,
         ..thread_summary()
     }
 }

@@ -119,7 +119,7 @@ impl StorageHandle {
     /// The close transaction compares the lane's revisions, latest Ready and brief, and
     /// the caller's root. It reads no artifact, Git or GitHub state.
     pub fn close_lane(&self, request: CloseLane) -> Result<LaneCloseResult, StorageError> {
-        self.lane_job(true, move |c| ledger::close_lane(c, request))
+        self.close_archive_job(move |c| ledger::close_lane(c, request))
     }
     /// Derived unresolved state; does not mark anything read or append input.
     pub fn lane_attention(

@@ -97,12 +97,13 @@ impl LoopState {
         skipped: impl IntoIterator<Item = (String, LifecycleInterrupt)>,
     ) {
         for (id, dispatch) in dispatched {
-            self.ledger_tool_completed("delegate", &id, &dispatch.result);
+            self.ledger_meta_completed("delegate", &id, &dispatch);
             self.record_tool_outcome("delegate", &dispatch.result, None);
             // Retire only this completed call, not other restored waits.
             self.recovery_waits.retain(|wait| wait.tool_call_id != id);
-            self.context.push_tool_result(id, dispatch.result);
-            dispatch.observations.presented(self);
+            dispatch
+                .observations
+                .present_result(self, id, dispatch.result);
             self.publish_message_count();
         }
         self.delegate_wait_calls.clear();

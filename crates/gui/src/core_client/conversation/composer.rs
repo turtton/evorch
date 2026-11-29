@@ -224,7 +224,12 @@ pub(super) fn composer(
                 // the current root is not known) and waits for a new conversation.
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
-                if let Some(choice) = selectors(ui, pane, (role, can_switch_role), can_choose) {
+                // The core refuses a goal in a branch before its first message, so the team
+                // objective is not offered there and the message goes as a chat.
+                let team_allowed = !super::super::branches::is_unsent(io.cache, thread);
+                if let Some(choice) =
+                    selectors(ui, pane, (role, can_switch_role, team_allowed), can_choose)
+                {
                     if io.cache.threads.contains_key(thread.as_str()) {
                         pane.model_saving = true;
                         effects.push(Effect::ModelChoice(thread.clone(), choice));
@@ -427,7 +432,7 @@ fn completions(
 fn selectors(
     ui: &mut Ui,
     pane: &mut ConversationPane,
-    (role, can_switch_role): (ComposerRole, bool),
+    (role, can_switch_role, team_allowed): (ComposerRole, bool, bool),
     can_choose: bool,
 ) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
@@ -459,13 +464,20 @@ fn selectors(
             role == ComposerRole::Orchestrator,
             can_choose,
         );
-        ui.toggle_value(
-            &mut pane.team,
-            icons::with_icon(icons::USERS_THREE, "Team objective"),
-        )
-        .on_hover_text(
-            "Send the message as an objective for a team. Attachments are not supported.",
-        );
+        let mut team = pane.team && team_allowed;
+        ui.add_enabled_ui(team_allowed, |ui| {
+            ui.toggle_value(
+                &mut team,
+                icons::with_icon(icons::USERS_THREE, "Team objective"),
+            )
+            .on_hover_text(
+                "Send the message as an objective for a team. Attachments are not supported.",
+            )
+            .on_disabled_hover_text("A branch starts with a message, not a team objective");
+        });
+        if team_allowed {
+            pane.team = team;
+        }
         chosen
     })
     .inner
@@ -663,14 +675,17 @@ fn submit(
         .flatten()
         .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
         .collect();
-    if pane.team && !attachments.is_empty() {
+    // A branch that has not had its first message takes it as a chat whatever the toggle
+    // says (the core refuses a goal there).
+    let team = pane.team && !super::super::branches::is_unsent(io.cache, thread);
+    if team && !attachments.is_empty() {
         effects.push(Effect::Status(
             "A team objective cannot carry attachments".into(),
         ));
         return;
     }
     let mut unlisted = false;
-    let skills = if pane.team {
+    let skills = if team {
         Vec::new()
     } else {
         let known = pane.skills.project.as_ref() == Some(project);
@@ -693,7 +708,7 @@ fn submit(
             }
         }
     };
-    let command = if pane.team {
+    let command = if team {
         let goal = SubmitGoal {
             project: project.clone(),
             thread: thread.clone(),

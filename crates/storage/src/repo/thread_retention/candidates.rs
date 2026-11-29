@@ -194,6 +194,9 @@ pub(super) fn family_blocked(
     if management_projection_pending(conn)? {
         return Ok(Some(BlockReason::Exploring));
     }
+    if close_projection_pending(conn, threads)? {
+        return Ok(Some(BlockReason::Exploring));
+    }
     let restart: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM retention_staging s JOIN restart_expected_members m ON m.run_id=s.id JOIN restart_transactions t USING(restart_id) WHERE s.family_key=?1 AND s.kind='run' AND t.phase!='completed')",[family_key],|r|r.get(0))?;
     if restart {
         return Ok(Some(BlockReason::SafetyHold(
@@ -253,5 +256,21 @@ fn management_projection_pending(conn: &Connection) -> Result<bool, StorageError
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM lanes WHERE management_revision > 1 AND management_projection_revision < management_revision)",
         [], |row| row.get(0),
+    )?)
+}
+
+/// A saved archive bit can outlive a committed reopen. Fence retention of that
+/// closure until the archive owner has mirrored the current close pointer.
+pub(super) fn close_projection_pending(
+    conn: &Connection,
+    threads: &[String],
+) -> Result<bool, StorageError> {
+    let ids = serde_json::to_string(threads)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM json_each(?1) j JOIN lanes l ON l.thread_id=j.value
+         WHERE l.close_projection_pending=1)",
+        [ids],
+        |row| row.get(0),
     )?)
 }

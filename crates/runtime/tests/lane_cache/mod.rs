@@ -22,8 +22,13 @@ fn result(h: &Harness, id: &str) -> Value {
         .find_map(|r| {
             if r.path == Wire::ChatCompletions.path() {
                 r.body["messages"].as_array()?.iter().rev().find_map(|m| {
-                    (m["role"] == "tool" && m["tool_call_id"] == id)
-                        .then(|| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+                    (m["role"] == "tool" && m["tool_call_id"] == id).then(|| {
+                        let body = m["content"]
+                            .as_str()
+                            .or_else(|| m["content"][0]["text"].as_str())
+                            .unwrap();
+                        serde_json::from_str(body).unwrap()
+                    })
                 })
             } else if r.path == Wire::Responses.path() {
                 r.body["input"].as_array()?.iter().rev().find_map(|item| {

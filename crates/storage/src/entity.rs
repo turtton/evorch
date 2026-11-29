@@ -188,12 +188,14 @@ pub(crate) fn redact_tool_event(event: &event_bus::Event) -> event_bus::Event {
                 redactor.redact_json(input);
             }
         }
+        // Failed calls can arrive without a pre-sanitized copy from the
+        // executor. A first replacement may expose the next credential.
         EventKind::Tool(ToolEvent::ToolCompleted { output, detail, .. }) => {
             if let Some(output) = output {
-                *output = redactor.redact(output).text;
+                *output = secret_guard::redact_text_to_fixed_point(&redactor, output).text;
             }
             if let Some(detail) = detail {
-                redactor.redact_json(detail);
+                secret_guard::redact_json_to_fixed_point(&redactor, detail);
             }
         }
         _ => {}

@@ -1,5 +1,6 @@
 //! Quota state and footer rendering, isolated from Live/scoped usage (E4 PR3).
 use super::{FeatureContext, FeatureReply, Pending, Visibility};
+use crate::panes::usage_widgets::section;
 use crate::theme::{
     text::muted,
     tokens::{FONT_SMALL, palette},
@@ -91,11 +92,13 @@ impl Quotas {
 }
 
 /// The services in footer order; each shows one of its profiles.
-const SERVICES: [(wire::QuotaProvider, &str); 4] = [
+const SERVICES: [(wire::QuotaProvider, &str); 6] = [
     (wire::QuotaProvider::Codex, "Codex"),
     (wire::QuotaProvider::Claude, "Claude"),
     (wire::QuotaProvider::Cursor, "Cursor"),
     (wire::QuotaProvider::Kimi, "Kimi"),
+    (wire::QuotaProvider::OpencodeGo, "OpenCode Go"),
+    (wire::QuotaProvider::Neuralwatt, "Neuralwatt"),
 ];
 const HEALTHY_PERCENT: f64 = 50.0;
 const LOW_PERCENT: f64 = 20.0;
@@ -207,6 +210,10 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
     }
     for window in quota.windows.iter().filter(|w| !is_code_review(w)) {
         let Some(points) = window.remaining_basis_points else {
+            if let Some(amount) = balance_amount(quota.provider, window) {
+                ui.label(muted(format!("{} {amount}", window.label)).size(FONT_SMALL))
+                    .on_hover_text(&details);
+            }
             continue;
         };
         ui.label(muted(&window.label).size(FONT_SMALL))
@@ -237,7 +244,10 @@ fn summary(quota: &wire::ProviderQuota) -> String {
         .filter(|w| !is_code_review(w))
         .map(|w| {
             w.remaining_basis_points.map_or_else(
-                || format!("{} unknown", w.label),
+                || match balance_amount(quota.provider, w) {
+                    Some(amount) => format!("{} {amount}", w.label),
+                    None => format!("{} unknown", w.label),
+                },
                 |p| format!("{:.0}% {}", f64::from(p) / 100.0, w.label),
             )
         })
@@ -251,6 +261,101 @@ fn summary(quota: &wire::ProviderQuota) -> String {
         format!("{usage} · stale")
     } else {
         usage
+    }
+}
+
+/// A balance has no ratio, so its amount is what the chip shows. Only Neuralwatt reports
+/// one; the amounts other providers attach to a window stay in the tooltip.
+fn balance_amount(provider: wire::QuotaProvider, window: &wire::QuotaWindow) -> Option<&str> {
+    (provider == wire::QuotaProvider::Neuralwatt && window.id == "balance")
+        .then_some(window.usage_label.as_deref())
+        .flatten()
+}
+
+/// The allowance OpenCode Go and Neuralwatt report for each profile. It comes from the
+/// provider, not from the ledger, so it is shown without any recorded usage.
+pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
+    let reported: Vec<_> = quotas
+        .iter()
+        .filter(|quota| {
+            matches!(
+                quota.provider,
+                wire::QuotaProvider::OpencodeGo | wire::QuotaProvider::Neuralwatt
+            )
+        })
+        .collect();
+    if reported.is_empty() {
+        return;
+    }
+    section(
+        ui,
+        "Provider quota",
+        "What the provider reports as left in each profile's allowance",
+    );
+    egui::Grid::new("usage-provider-quota")
+        .striped(true)
+        .spacing(egui::vec2(16.0, 4.0))
+        .show(ui, |ui| {
+            for title in [
+                "Profile",
+                "Window",
+                "Remaining",
+                "Amount",
+                "Resets",
+                "Status",
+            ] {
+                ui.label(muted(title));
+            }
+            ui.end_row();
+            for quota in reported {
+                let status = provider_quota_status(quota);
+                if quota.windows.is_empty() {
+                    ui.label(&quota.profile);
+                    for _ in 0..4 {
+                        ui.label("—");
+                    }
+                    ui.label(&status);
+                    ui.end_row();
+                }
+                for window in &quota.windows {
+                    ui.label(&quota.profile);
+                    ui.label(&window.label);
+                    ui.label(window.remaining_basis_points.map_or_else(
+                        || "—".to_owned(),
+                        |basis_points| format!("{:.1}%", f64::from(basis_points) / 100.0),
+                    ));
+                    ui.label(window.usage_label.as_deref().unwrap_or("—"));
+                    ui.label(
+                        window
+                            .resets_at_ms
+                            .and_then(|ms| i64::try_from(ms).ok())
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map_or_else(
+                                || "—".to_owned(),
+                                |at| {
+                                    at.with_timezone(&chrono::Local)
+                                        .format("%m-%d %H:%M")
+                                        .to_string()
+                                },
+                            ),
+                    );
+                    ui.label(&status);
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn provider_quota_status(quota: &wire::ProviderQuota) -> String {
+    let state = match quota.state {
+        wire::QuotaState::Loading => "Loading",
+        wire::QuotaState::Ready => "Updated",
+        wire::QuotaState::Stale => "Stale",
+        wire::QuotaState::Unavailable => "Unavailable",
+    };
+    match quota.issue {
+        Some(issue) => format!("{state}: {}", issue_text(issue.code)),
+        None => state.to_owned(),
     }
 }
 
@@ -432,6 +537,117 @@ mod tests {
                 ("Kimi personal 7d remaining".to_owned(), 40.0),
             ]
         );
+    }
+
+    // Given: windows that carry an amount but no ratio / When: the summary and footer are drawn
+    // Then: only the Neuralwatt balance shows its amount; Claude extra usage and Cursor stay
+    // exactly as before (no bar, no amount, "unknown" in the summary)
+    #[test]
+    fn only_the_neuralwatt_balance_shows_an_amount_without_a_ratio() {
+        use egui_kittest::kittest::Queryable;
+        let with_usage = |id: &str, label: &str, ratio: Option<u16>, usage: &str| {
+            let mut w = window(label, ratio);
+            w.id = id.into();
+            w.usage_label = Some(usage.into());
+            w
+        };
+        let nw = ready(
+            "nw",
+            wire::QuotaProvider::Neuralwatt,
+            vec![
+                with_usage(
+                    "subscription",
+                    "Subscription",
+                    Some(3049),
+                    "6.0977 / 20 kWh remaining",
+                ),
+                with_usage("balance", "Balance", None, "$32.68 remaining"),
+            ],
+        );
+        let claude = ready(
+            "claude",
+            wire::QuotaProvider::Claude,
+            vec![with_usage(
+                "extra",
+                "Extra usage",
+                None,
+                "$ 3.00 used; cap unavailable",
+            )],
+        );
+        let cursor = ready(
+            "cursor",
+            wire::QuotaProvider::Cursor,
+            vec![with_usage(
+                "window-0",
+                "Spend",
+                None,
+                "3.00 used; limit unavailable",
+            )],
+        );
+        assert_eq!(summary(&nw), "30% Subscription · Balance $32.68 remaining");
+        assert_eq!(summary(&claude), "Extra usage unknown");
+        assert_eq!(summary(&cursor), "Spend unknown");
+        let mut screen = screen(vec![nw, claude, cursor]);
+        screen.run_steps(2);
+        screen.get_by_label("Neuralwatt · nw · 30% Subscription · Balance $32.68 remaining");
+        screen.get_by_label("Balance $32.68 remaining");
+        assert!(screen.query_by_label_contains("3.00 used").is_none());
+        assert!(
+            screen
+                .query_by_label_contains("limit unavailable")
+                .is_none()
+        );
+        assert_eq!(
+            bars(&screen),
+            vec![("Neuralwatt nw Subscription remaining".to_owned(), 30.49)]
+        );
+    }
+
+    // Given: provider quota snapshots / When: the Usage table is drawn
+    // Then: OpenCode Go and Neuralwatt rows show window, ratio, amount and state; other
+    // providers are not listed
+    #[test]
+    fn the_usage_table_lists_only_the_hosted_gateway_allowances() {
+        use egui_kittest::kittest::Queryable;
+        let mut stale = ready(
+            "go",
+            wire::QuotaProvider::OpencodeGo,
+            vec![window("5h", Some(7000))],
+        );
+        stale.state = wire::QuotaState::Stale;
+        stale.issue = Some(wire::QuotaIssue {
+            code: wire::QuotaIssueCode::Http,
+            http_status: Some(403),
+        });
+        let mut balance = window("Balance", None);
+        balance.usage_label = Some("$32.68 remaining".into());
+        let profiles = vec![
+            stale,
+            ready("nw", wire::QuotaProvider::Neuralwatt, vec![balance]),
+            ready(
+                "work",
+                wire::QuotaProvider::Codex,
+                vec![window("5h", Some(2500))],
+            ),
+        ];
+        let mut screen = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 400.0))
+            .build_ui_state(|ui, profiles| provider_quota_table(ui, profiles), profiles);
+        screen.run_steps(2);
+        screen.get_by_label("Provider quota");
+        screen.get_by_label("go");
+        screen.get_by_label("70.0%");
+        screen.get_by_label_contains("Stale: Quota service rejected the request");
+        screen.get_by_label("nw");
+        screen.get_by_label("$32.68 remaining");
+        screen.get_by_label("Updated");
+        assert!(
+            screen.query_by_label("work").is_none(),
+            "Codex keeps its own table"
+        );
+        screen.state_mut().clear();
+        screen.run_steps(2);
+        assert!(screen.query_by_label("Provider quota").is_none());
     }
 
     // Given: a service with two profiles / When: its picker is opened and the other one chosen

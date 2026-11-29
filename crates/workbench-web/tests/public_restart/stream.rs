@@ -61,6 +61,7 @@ fn thread_summary() -> ThreadSummary {
         state: ThreadState::Idle,
         lead_thread: None,
         branch_origin: None,
+        lane: false,
         revision: 1.into(),
         updated_at: 1.into(),
     }

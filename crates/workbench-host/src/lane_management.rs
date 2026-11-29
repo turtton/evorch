@@ -140,6 +140,14 @@ fn request(value: wire::LaneManagementRequest) -> rt::LaneManagementRequest {
 struct SidebarFamilies {
     version: u32,
     families: Vec<Family>,
+    #[serde(default)]
+    threads: Vec<ThreadArchiveRevision>,
+}
+#[derive(serde::Deserialize)]
+struct ThreadArchiveRevision {
+    id: String,
+    #[serde(default)]
+    effective_archive: Option<serde::de::IgnoredAny>,
 }
 #[derive(serde::Deserialize)]
 struct Family {
@@ -206,7 +214,17 @@ fn family(
     let mut revision = wire::LaneFamilyRevision {
         key: ThreadId::new(&lane.thread_id)?,
         membership_epoch: Revision(epoch),
-        archive_revision: Revision(row.archive_revision.unwrap_or(0)),
+        archive_revision: Revision(
+            if sidebar
+                .threads
+                .iter()
+                .any(|t| t.id == lane.thread_id && t.effective_archive.is_some())
+            {
+                0
+            } else {
+                row.archive_revision.unwrap_or(0)
+            },
+        ),
         pin_revision: Revision(row.pin_revision.unwrap_or(0)),
     };
     let mut guard = rt::LaneAttachGuard {

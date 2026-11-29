@@ -7,6 +7,7 @@ use std::path::Path;
 use egui::Ui;
 use workbench_protocol::{ids::*, views::*};
 
+use super::branches::BranchView;
 use super::cache::Cache;
 use super::connection::Action;
 use super::features::pull_requests::PullRequestChips;
@@ -20,6 +21,7 @@ use crate::theme::tokens::*;
 use crate::theme::widgets::{ghost, ghost_icon_button};
 
 pub(super) mod artifacts;
+pub(super) mod branching;
 mod cards;
 mod composing;
 mod shell_output;
@@ -41,6 +43,8 @@ pub(super) struct TranscriptView<'a> {
     pub base: Option<&'a Path>,
     /// The open pull request suggestions, offered on the cards of the calls that made them.
     pub chips: Option<&'a PullRequestChips<'a>>,
+    /// Branching, offered in the thread view of a conversation that may branch.
+    pub branch: Option<BranchView<'a>>,
 }
 
 /// How often a running call's time and mark are redrawn while its card is in view.
@@ -66,7 +70,20 @@ pub(super) fn transcript(
         scope,
         base,
         chips,
+        branch,
     } = view;
+    let inherited = match (scope, branch) {
+        (Scope::Thread(thread), Some(_)) => branching::inheritance(cache, thread),
+        _ => branching::Inheritance::None,
+    };
+    let top = match &inherited {
+        branching::Inheritance::Ready { top, .. } => Some(*top),
+        _ => None,
+    };
+    let footers = match (scope, branch) {
+        (Scope::Thread(thread), Some(view)) => Some(branching::Footers::new(cache, view, thread)),
+        _ => None,
+    };
     let chips = chips.filter(|chips| {
         chips.thread
             == match scope {
@@ -75,18 +92,26 @@ pub(super) fn transcript(
     });
     let mut failed = None;
     let (salt, messages, older, earlier): (_, Vec<_>, _, _) = match scope {
-        Scope::Thread(thread) => (
-            ("core-transcript", thread.as_str()),
-            cache
+        Scope::Thread(thread) => {
+            let own = cache
                 .history
                 .get(thread.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|m| cache.shows_in_thread(m))
-                .collect(),
-            cache.older.get(thread.as_str()),
-            (thread.clone(), None),
-        ),
+                .filter(|m| cache.shows_in_thread(m));
+            let inherited_rows = match &inherited {
+                branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
+                _ => &[],
+            };
+            // What the branch inherited has its older pages above it, not the branch's own.
+            let top = top.unwrap_or(thread);
+            (
+                ("core-transcript", thread.as_str()),
+                inherited_rows.iter().copied().chain(own).collect(),
+                cache.older.get(top.as_str()),
+                (top.clone(), None),
+            )
+        }
         Scope::Run { thread, run } => {
             failed = cache
                 .run_read_failed(run.as_str())
@@ -106,8 +131,20 @@ pub(super) fn transcript(
         }
     };
     let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
+    // A cursor into an ancestor's history may no longer be valid (the core refuses one whose
+    // history changed), so a retry there reads the ancestor again from its newest page, and
+    // the pages in between come back by themselves ([`Cache::regains`]).
+    let inherited_top =
+        matches!(scope, Scope::Thread(thread) if top.is_some_and(|top| top != thread));
+    let retry_earlier = || {
+        if inherited_top {
+            Effect::send(Action::History(earlier.0.clone(), None, false))
+        } else {
+            load_earlier()
+        }
+    };
     let older_id = match scope {
-        Scope::Thread(thread) => thread.as_str(),
+        Scope::Thread(thread) => top.unwrap_or(thread).as_str(),
         Scope::Run { run, .. } => run.as_str(),
     };
     let loading = cache.older_loading(older_id);
@@ -146,7 +183,8 @@ pub(super) fn transcript(
         &messages,
         &live,
         (older.is_some_and(Option::is_some), older_failed),
-    );
+    )
+    .wrapping_add(branching::layout_key(&inherited, footers.as_ref()));
     let previews = composing::shown(cache, scope);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
@@ -169,7 +207,7 @@ pub(super) fn transcript(
                     ui.horizontal(|ui| {
                         ui.label(muted("Could not read earlier messages"));
                         if ui.add(ghost("Retry")).clicked() {
-                            effects.push(load_earlier());
+                            effects.push(retry_earlier());
                         }
                     });
                 } else {
@@ -193,7 +231,12 @@ pub(super) fn transcript(
                     }
                 });
             }
-            let items = items(&messages);
+            branching::inheritance_status(ui, &inherited, effects);
+            let items = items_with(&messages, |message| {
+                footers
+                    .as_ref()
+                    .is_some_and(|footers| footers.wants(message))
+            });
             if items.is_empty() && previews.is_empty() {
                 empty(ui);
             }
@@ -215,6 +258,11 @@ pub(super) fn transcript(
                             tool_group(ui, &mut env, &rows, &mut view);
                         } else {
                             cards::rows(ui, &mut env, &rows, &mut view);
+                        }
+                    }
+                    Item::Footer(boundary) => {
+                        if let Some(footers) = &footers {
+                            footers.draw(ui, boundary, effects);
                         }
                     }
                 }
@@ -270,6 +318,8 @@ pub(super) fn transcript(
 #[derive(Debug, PartialEq, Eq)]
 enum Item<'a> {
     Message(&'a CommittedMessage),
+    /// The footer of the completed turn this boundary row ends, where it offers branching.
+    Footer(&'a CommittedMessage),
     Tools {
         /// Tool calls, and the asides committed between them.
         rows: Vec<&'a CommittedMessage>,
@@ -400,12 +450,26 @@ fn is_aside(message: &CommittedMessage) -> bool {
     )
 }
 
+#[cfg(test)]
 fn items<'a>(history: &[&'a CommittedMessage]) -> Vec<Item<'a>> {
+    items_with(history, |_| false)
+}
+
+/// [`items`], and a footer in place of each boundary row `footer` accepts: a boundary row is
+/// metadata that is never drawn as a message.
+fn items_with<'a>(
+    history: &[&'a CommittedMessage],
+    footer: impl Fn(&CommittedMessage) -> bool,
+) -> Vec<Item<'a>> {
     let mut items: Vec<Item<'a>> = Vec::new();
     // Asides after a run's last call: they join its group when another call follows, and
     // stand on their own after it otherwise.
     let mut trailing: Vec<&'a CommittedMessage> = Vec::new();
-    for message in history.iter().copied().filter(|message| drawn(message)) {
+    for message in history
+        .iter()
+        .copied()
+        .filter(|message| drawn(message) || footer(message))
+    {
         let open_run =
             matches!(items.last(), Some(Item::Tools { rows, .. }) if rows[0].run == message.run);
         match message.role {
@@ -421,6 +485,10 @@ fn items<'a>(history: &[&'a CommittedMessage]) -> Vec<Item<'a>> {
                     rows: vec![message],
                     folded: false,
                 });
+            }
+            MessageRole::TurnBoundary => {
+                items.extend(trailing.drain(..).map(Item::Message));
+                items.push(Item::Footer(message));
             }
             _ if is_aside(message) && open_run => trailing.push(message),
             MessageRole::Assistant | MessageRole::User => {
@@ -725,10 +793,46 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 Item::Message(message) => message,
-                Item::Tools { .. } => panic!("unexpected tool row"),
+                Item::Tools { .. } | Item::Footer(_) => panic!("unexpected item"),
             })
             .collect();
         assert_eq!(visible, [&before, &after]);
+    }
+
+    // Given: a turn's tool calls, its reply, and the boundary row that ends it
+    // When: the boundary is accepted for a footer, and when it is not
+    // Then: the footer stands where the boundary row was, after the folded calls and the reply,
+    //       and a boundary nobody accepts stays out of the rows
+    #[test]
+    fn a_boundary_row_becomes_a_footer_only_where_it_is_accepted() {
+        let history = [
+            call("r", 0),
+            committed("r", 1, "assistant", "done"),
+            CommittedMessage {
+                context_len: Some(workbench_protocol::wire::MessageCount(2)),
+                ..committed("r", 2, "turn_boundary", "")
+            },
+            committed("r", 3, "user", "next"),
+        ];
+        let refs: Vec<_> = history.iter().collect();
+        let shape = |items: Vec<Item<'_>>| {
+            items
+                .iter()
+                .map(|item| match item {
+                    Item::Tools { folded, .. } => format!("calls(folded={folded})"),
+                    Item::Message(m) => format!("{:?}", m.role),
+                    Item::Footer(m) => format!("footer@{}", m.index.get()),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shape(items_with(&refs, |m| m.role == MessageRole::TurnBoundary)),
+            ["calls(folded=true)", "Assistant", "footer@2", "User"]
+        );
+        assert_eq!(
+            shape(items_with(&refs, |_| false)),
+            ["calls(folded=true)", "Assistant", "User"]
+        );
     }
 
     fn shapes(history: &[CommittedMessage]) -> Vec<(usize, bool)> {
@@ -737,7 +841,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 Item::Tools { rows, folded } => Some((rows.len(), *folded)),
-                Item::Message(_) => None,
+                Item::Message(_) | Item::Footer(_) => None,
             })
             .collect()
     }
@@ -812,7 +916,7 @@ mod tests {
             .iter()
             .map(|item| match item {
                 Item::Tools { .. } => "calls".to_owned(),
-                Item::Message(m) => format!("{:?}", m.role),
+                Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
             })
             .collect();
         assert_eq!(kinds, ["calls", "Artifacts", "calls", "Assistant", "User"]);
@@ -899,6 +1003,7 @@ mod tests {
                         scope: Scope::Thread(&thread),
                         base: None,
                         chips: None,
+                        branch: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -1220,6 +1325,7 @@ mod tests {
                             scope: Scope::Thread(&thread),
                             base: None,
                             chips: None,
+                            branch: None,
                         },
                         |_| {},
                         |_, _| {},

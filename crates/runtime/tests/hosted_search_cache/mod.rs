@@ -13,6 +13,7 @@ use wiremock::{
     matchers::{method, path},
 };
 
+mod gateways;
 mod support;
 
 #[tokio::test]

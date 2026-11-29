@@ -154,7 +154,7 @@ impl CommandHost {
                 "fork source is not visible in this project",
             ));
         }
-        if lane || parent.lineage_kind == Some(storage::threads::ThreadLineageKind::Lane) {
+        if crate::lane::belongs_to_lane(lane, parent.lineage_kind) {
             return Err(error(
                 ErrorCode::InvalidRequest,
                 "cannot branch from a thread that belongs to a lane",

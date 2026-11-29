@@ -1,6 +1,16 @@
 //! Role profile selection shared by the role and routing settings modals.
 
-use config::{Config, DEFAULT_ROLE_PROFILE, is_valid_role_profile_name};
+/// The reserved name of the profile that is the top-level routing and agents of the file.
+pub const DEFAULT_ROLE_PROFILE: &str = "default";
+
+/// Whether `name` is 1-64 lowercase letters, digits, `-` or `_`: the spelling the core accepts
+/// for a named profile, checked here only to answer while a name is typed.
+fn is_valid_role_profile_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
 
 /// Which user-config role profile a settings modal edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,11 +54,10 @@ pub enum RoleProfileAction {
 impl RoleProfilePicker {
     /// `preferred` wins when it exists; otherwise the project's effective profile is edited.
     pub fn new(
-        config: &Config,
+        names: Vec<String>,
         preferred: Option<&str>,
         project: Option<ProjectRoleProfile>,
     ) -> Self {
-        let names = config.role_profile_names();
         let mut picker = Self {
             names,
             project,
@@ -118,28 +127,15 @@ impl RoleProfilePicker {
     }
 }
 
-/// The config with `profile`'s agents and routing in place of the top-level ones.
-pub fn profile_view(config: &Config, profile: &str) -> Config {
-    let mut view = config.clone();
-    if let Some(selected) = config.role_profile_config(Some(profile)) {
-        view.agents = selected.agents;
-        view.routing = selected.routing;
-    }
-    view
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config_with(names: &[&str]) -> Config {
-        let mut config = Config::default();
-        for name in names {
-            config
-                .role_profiles
-                .insert((*name).into(), config::RoleProfileConfig::default());
-        }
-        config
+    fn config_with(names: &[&str]) -> Vec<String> {
+        std::iter::once(DEFAULT_ROLE_PROFILE)
+            .chain(names.iter().copied())
+            .map(str::to_owned)
+            .collect()
     }
 
     fn project(requested: Option<&str>) -> Option<ProjectRoleProfile> {
@@ -153,15 +149,15 @@ mod tests {
     fn new_prefers_existing_choice_then_project_effective_profile() {
         let config = config_with(&["fast"]);
         assert_eq!(
-            RoleProfilePicker::new(&config, None, project(Some("fast"))).selected,
+            RoleProfilePicker::new(config.clone(), None, project(Some("fast"))).selected,
             "fast"
         );
         assert_eq!(
-            RoleProfilePicker::new(&config, Some("missing"), project(None)).selected,
+            RoleProfilePicker::new(config.clone(), Some("missing"), project(None)).selected,
             "default"
         );
         assert_eq!(
-            RoleProfilePicker::new(&config, Some("default"), project(Some("fast"))).selected,
+            RoleProfilePicker::new(config.clone(), Some("default"), project(Some("fast"))).selected,
             "default"
         );
     }
@@ -169,12 +165,12 @@ mod tests {
     #[test]
     fn notice_reports_effective_profile_and_unknown_fallback() {
         let config = config_with(&["fast"]);
-        let picker = RoleProfilePicker::new(&config, Some("default"), project(Some("fast")));
+        let picker = RoleProfilePicker::new(config.clone(), Some("default"), project(Some("fast")));
         assert_eq!(
             picker.notice().as_deref(),
             Some("Project demo uses role profile 'fast'. Edits to 'default' do not affect it.")
         );
-        let picker = RoleProfilePicker::new(&config, None, project(Some("gone")));
+        let picker = RoleProfilePicker::new(config.clone(), None, project(Some("gone")));
         assert_eq!(
             picker.notice().as_deref(),
             Some(
@@ -182,14 +178,14 @@ mod tests {
             )
         );
         assert_eq!(
-            RoleProfilePicker::new(&Config::default(), None, project(None)).notice(),
+            RoleProfilePicker::new(config_with(&[]), None, project(None)).notice(),
             None
         );
     }
 
     #[test]
     fn new_name_rejects_reserved_invalid_and_duplicate_names() {
-        let picker = RoleProfilePicker::new(&config_with(&["fast"]), None, None);
+        let picker = RoleProfilePicker::new(config_with(&["fast"]), None, None);
         for name in ["default", "Fast", "", "fast"] {
             assert!(picker.validate_new_name(name).is_err(), "{name}");
         }

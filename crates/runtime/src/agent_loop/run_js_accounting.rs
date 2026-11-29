@@ -148,6 +148,7 @@ mod tests {
             paths: path.map(PathBuf::from).into_iter().collect(),
             continuation: false,
             executed: true,
+            redacted: false,
         }
     }
 

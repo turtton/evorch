@@ -34,6 +34,8 @@ mod routing_health_cache;
 #[path = "run_js_cache/mod.rs"]
 mod run_js_cache;
 mod support;
+#[path = "cache_preservation_e2e/tool_result_redaction.rs"]
+mod tool_result_redaction;
 mod unauthorized_recovery_cache;
 #[path = "usage_missing_cache/mod.rs"]
 mod usage_missing_cache;
@@ -4895,8 +4897,9 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
         1,
     )
     .unwrap();
-    let scratch =
-        Arc::new(runtime::scratch::ThreadScratch::for_ownership_root(&thread_root).unwrap());
+    let scratch = Arc::new(
+        runtime::scratch::ThreadScratch::for_ownership_root_in(&thread_root, &thread_root).unwrap(),
+    );
     let archive = runtime::scratch::archive::ArchiveService::new(
         &scratch,
         runtime::scratch::archive::authority(

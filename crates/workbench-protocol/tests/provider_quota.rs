@@ -77,3 +77,41 @@ fn states_and_error_shape_cannot_smuggle_provider_text() {
         .unwrap();
     ProviderQuotas::default().validate().unwrap();
 }
+#[test]
+fn hosted_gateway_wire_names_are_literal_and_their_windows_validate() {
+    use workbench_protocol::namespaces::settings::{OpenaiCompatibleKind, ProviderKind};
+    for (provider, name) in [
+        (QuotaProvider::OpencodeGo, "opencode_go"),
+        (QuotaProvider::Neuralwatt, "neuralwatt"),
+    ] {
+        assert_eq!(serde_json::to_value(provider).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<QuotaProvider>(name.into()).unwrap(),
+            provider
+        );
+    }
+    for (kind, name) in [
+        (OpenaiCompatibleKind::OpencodeGo, "opencode_go"),
+        (OpenaiCompatibleKind::Neuralwatt, "neuralwatt"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+    }
+    for (kind, name) in [
+        (ProviderKind::OpencodeGo, "opencode_go"),
+        (ProviderKind::Neuralwatt, "neuralwatt"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+    }
+    // The fixed windows of both providers, with an absolute amount and no duration.
+    let mut q = snapshot();
+    q.profiles[0].provider = QuotaProvider::Neuralwatt;
+    q.profiles[0].windows = vec![QuotaWindow {
+        id: "balance".into(),
+        label: "Balance".into(),
+        remaining_basis_points: None,
+        resets_at_ms: None,
+        duration_seconds: None,
+        usage_label: Some("$32.68 remaining".into()),
+    }];
+    q.validate().unwrap();
+}

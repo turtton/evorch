@@ -233,6 +233,9 @@ pub fn build_provider_client(
         model::ProviderType::OpenAiCompatible | model::ProviderType::KimiSubscription => {
             build_openai_compatible(profile, event_bus, options)
         }
+        model::ProviderType::OpenCodeGo | model::ProviderType::Neuralwatt => {
+            build_hosted_openai_compatible(profile, event_bus, options)
+        }
         other @ (model::ProviderType::GithubCopilot | model::ProviderType::Openrouter) => {
             Err(RoutingError::UnsupportedProviderType {
                 provider_type: provider_type_label(other).to_string(),
@@ -436,6 +439,37 @@ fn build_openai_compatible(
     Ok(Box::new(client))
 }
 
+/// OpenCode Go / Neuralwatt の専用接続先とヘッダーを持つ Chat Completions client を構築する。
+fn build_hosted_openai_compatible(
+    profile: &ProviderProfile,
+    event_bus: Option<Arc<EventBus>>,
+    options: &FactoryOptions,
+) -> Result<Box<dyn ProviderClient>, RoutingError> {
+    if profile.api_protocol != model::ApiProtocol::OpenAiCompletions {
+        return Err(RoutingError::InvalidProfile {
+            reason: format!(
+                "provider type `{}` は api protocol `openai-completions` のみをサポートします (actual: {})",
+                provider_type_label(profile.provider_type),
+                protocol_label(profile.api_protocol)
+            ),
+        });
+    }
+    let timeout = options.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+    let constructor = match profile.provider_type {
+        model::ProviderType::OpenCodeGo => OpenAiCompatibleClient::opencode_go,
+        _ => OpenAiCompatibleClient::neuralwatt,
+    };
+    let client = constructor(&profile.base_url, timeout, event_bus)
+        .map_err(|error| RoutingError::InvalidProfile {
+            reason: format!(
+                "{} client の構築に失敗しました: {error}",
+                provider_type_label(profile.provider_type)
+            ),
+        })?
+        .with_profile(&profile.name);
+    Ok(Box::new(client))
+}
+
 /// プロファイルの `base_url` を解決する。空なら codex 既定へフォールバックする。
 fn resolve_base_url(profile: &ProviderProfile) -> String {
     if profile.base_url.is_empty() {
@@ -474,6 +508,8 @@ const fn provider_type_label(provider_type: model::ProviderType) -> &'static str
         model::ProviderType::Openrouter => "openrouter",
         model::ProviderType::OpenAiCompatible => "openai-compatible",
         model::ProviderType::KimiSubscription => "kimi-subscription",
+        model::ProviderType::OpenCodeGo => "opencode-go",
+        model::ProviderType::Neuralwatt => "neuralwatt",
         model::ProviderType::Cursor => "cursor",
     }
 }

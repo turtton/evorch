@@ -1,6 +1,8 @@
 //! OpenAI 互換 provider 実装を提供します。
 
+mod catalog;
 mod chat_completions;
+mod neuralwatt_search;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +18,57 @@ use crate::message::{ChatRequest, ChatResponse, FinishReason, ProviderCapabiliti
 use crate::sse::SseFrame;
 use crate::stream::DeltaStream;
 use crate::wire::openai::OpenAiStreamInterpreter;
-use chat_completions::{ChatCompletionsClient, ChatCompletionsConfig, OutputLimitField};
+use chat_completions::{
+    ChatCompletionsClient, ChatCompletionsConfig, ChatHeaders, OutputLimitField,
+};
+
+/// Hosted gateways that share the Chat Completions wire but differ in routes,
+/// headers and optional capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gateway {
+    OpenCodeGo,
+    Neuralwatt,
+}
+
+impl Gateway {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::OpenCodeGo => "opencode-go",
+            Self::Neuralwatt => "neuralwatt",
+        }
+    }
+
+    const fn headers(self) -> ChatHeaders {
+        match self {
+            Self::OpenCodeGo => ChatHeaders::OpenCodeGo,
+            Self::Neuralwatt => ChatHeaders::Neuralwatt,
+        }
+    }
+
+    /// Base that `/chat/completions` is appended to.
+    fn chat_base(self, base_url: &str) -> String {
+        let base = base_url.trim_end_matches('/');
+        match self {
+            Self::OpenCodeGo => format!("{base}/openai/v1"),
+            Self::Neuralwatt => base.to_owned(),
+        }
+    }
+
+    fn models_url(self, base_url: &str) -> String {
+        let base = base_url.trim_end_matches('/');
+        match self {
+            Self::OpenCodeGo => format!("{base}/v1/models"),
+            Self::Neuralwatt => format!("{base}/models"),
+        }
+    }
+}
 
 /// OpenAI Chat Completions 互換 API を呼び出す provider クライアント。
 pub struct OpenAiCompatibleClient {
     inner: ChatCompletionsClient,
+    gateway: Option<Gateway>,
+    base_url: String,
+    event_bus: Option<Arc<EventBus>>,
 }
 
 impl OpenAiCompatibleClient {
@@ -36,17 +84,76 @@ impl OpenAiCompatibleClient {
         timeout: Duration,
         event_bus: Option<Arc<EventBus>>,
     ) -> Result<Self, ProviderError> {
-        let base_url = base_url.into();
-        let output_limit_field = OutputLimitField::for_compatible_endpoint(&base_url);
+        Self::build(
+            None,
+            base_url.into(),
+            provider_label.into(),
+            timeout,
+            event_bus,
+        )
+    }
+
+    /// OpenCode Go の gateway ルートを指定して構築する。
+    ///
+    /// # Errors
+    /// HTTP クライアントを構築できない場合 [`ProviderError`] を返す。
+    pub fn opencode_go(
+        base_url: &str,
+        timeout: Duration,
+        event_bus: Option<Arc<EventBus>>,
+    ) -> Result<Self, ProviderError> {
+        Self::gateway(Gateway::OpenCodeGo, base_url, timeout, event_bus)
+    }
+
+    /// Neuralwatt の v1 ルートを指定して構築する。
+    ///
+    /// # Errors
+    /// HTTP クライアントを構築できない場合 [`ProviderError`] を返す。
+    pub fn neuralwatt(
+        base_url: &str,
+        timeout: Duration,
+        event_bus: Option<Arc<EventBus>>,
+    ) -> Result<Self, ProviderError> {
+        Self::gateway(Gateway::Neuralwatt, base_url, timeout, event_bus)
+    }
+
+    fn gateway(
+        gateway: Gateway,
+        base_url: &str,
+        timeout: Duration,
+        event_bus: Option<Arc<EventBus>>,
+    ) -> Result<Self, ProviderError> {
+        Self::build(
+            Some(gateway),
+            base_url.to_owned(),
+            gateway.label().to_owned(),
+            timeout,
+            event_bus,
+        )
+    }
+
+    fn build(
+        gateway: Option<Gateway>,
+        base_url: String,
+        provider_label: String,
+        timeout: Duration,
+        event_bus: Option<Arc<EventBus>>,
+    ) -> Result<Self, ProviderError> {
+        let chat_base = gateway.map_or_else(|| base_url.clone(), |g| g.chat_base(&base_url));
+        let output_limit_field = OutputLimitField::for_compatible_endpoint(&chat_base);
         Ok(Self {
             inner: ChatCompletionsClient::new(ChatCompletionsConfig {
-                base_url,
-                provider_label: provider_label.into(),
+                base_url: chat_base,
+                provider_label,
                 timeout,
-                event_bus,
+                event_bus: event_bus.clone(),
                 profile: None,
                 output_limit_field,
+                headers: gateway.map_or(ChatHeaders::Generic, Gateway::headers),
             })?,
+            gateway,
+            base_url,
+            event_bus,
         })
     }
 
@@ -69,6 +176,19 @@ impl ProviderClient for OpenAiCompatibleClient {
 
     fn supports_structured_output(&self) -> bool {
         true
+    }
+
+    async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+        match self.gateway {
+            Some(gateway) => catalog::list_chat_models(gateway, &self.base_url, auth)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
+        (self.gateway == Some(Gateway::Neuralwatt)).then_some(self as &dyn crate::HostedWebSearch)
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -96,19 +216,45 @@ impl ProviderClient for OpenAiCompatibleClient {
             .stream(
                 auth,
                 request,
-                OpenAiCompatibleInterpreterAdapter(OpenAiStreamInterpreter::new()),
+                OpenAiCompatibleInterpreterAdapter::new(self.gateway.is_some()),
             )
             .await
     }
 }
 
-struct OpenAiCompatibleInterpreterAdapter(OpenAiStreamInterpreter);
+struct OpenAiCompatibleInterpreterAdapter {
+    interpreter: OpenAiStreamInterpreter,
+    /// Set for OpenCode Go and Neuralwatt. A gateway that sent no usage chunk has not
+    /// measured zero tokens, so the pump records the usage as missing instead of emitting
+    /// and observing a zero; and its error text never leaves the route. The other
+    /// compatible endpoints keep their existing handling.
+    gateway: bool,
+    reported: bool,
+}
+
+impl OpenAiCompatibleInterpreterAdapter {
+    fn new(gateway: bool) -> Self {
+        Self {
+            interpreter: OpenAiStreamInterpreter::new(),
+            gateway,
+            reported: true,
+        }
+    }
+}
 
 impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
     fn interpret(&mut self, frame: SseFrame) -> Result<FrameInterpretation, ProviderError> {
-        let events = self.0.interpret(&frame)?;
-        let completion = if self.0.is_done() {
-            let (usage, reason) = self.0.take_result();
+        // The stream's own error text is the gateway's: it never leaves this route.
+        let events = self.interpreter.interpret(&frame).map_err(|error| {
+            if self.gateway {
+                crate::http::redact_gateway_error(error)
+            } else {
+                error
+            }
+        })?;
+        let completion = if self.interpreter.is_done() {
+            let (usage, reason) = self.interpreter.take_result();
+            self.reported = usage.is_some() || !self.gateway;
             Some((
                 usage.unwrap_or_default(),
                 reason.unwrap_or(FinishReason::Stop),
@@ -121,5 +267,9 @@ impl WireStreamInterpreter for OpenAiCompatibleInterpreterAdapter {
 
     fn finish(&mut self) -> Result<FrameInterpretation, ProviderError> {
         Ok(FrameInterpretation::default())
+    }
+
+    fn usage_reported(&self) -> bool {
+        self.reported
     }
 }

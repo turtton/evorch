@@ -244,7 +244,7 @@ fn codex_model_info(model: CodexModel) -> CodexModelInfo {
     }
 }
 
-async fn fetch_list<T: DeserializeOwned>(
+pub(crate) async fn fetch_list<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, ProviderError> {
     let mut response = request.send().await.map_err(map_request_error)?;

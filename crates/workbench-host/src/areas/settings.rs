@@ -15,6 +15,8 @@
 //! handlers only look at the table. The task keeps the restart permit its
 //! command was accepted with until the outcome is settled: a save is bounded
 //! I/O, it never waits for a person.
+mod bindings;
+pub(crate) use bindings::claude_subscription_effort_levels;
 pub mod feature_options;
 pub(in crate::areas) mod operations;
 pub mod provider_models;
@@ -95,6 +97,8 @@ struct State {
     snapshot: SettingsSnapshot,
     /// The Features values the files held when they were last read.
     features: feature_options::SavedFeatures,
+    /// The file the Routing and Agent roles views are made from, as it was last read.
+    bindings: bindings::SavedBindings,
     /// Numbers the re-reads in the order they started, and the number of the
     /// newest one whose result was published: a slower, older re-read never
     /// replaces what a newer one already published.
@@ -188,7 +192,9 @@ impl SettingsArea {
     pub fn with_parts(parts: SettingsParts) -> Self {
         let store = Arc::new(ConfigStore::new(parts.config_dir, parts.startup));
         let applied = store.revision().unwrap_or_else(|_| revision_of(&[]));
-        let snapshot = store.snapshot(Some(&applied));
+        let saved = store.saved_text();
+        let snapshot = store.snapshot_of(&saved, Some(&applied));
+        let bindings = bindings::SavedBindings::of(&saved);
         let features = feature_options::SavedFeatures::read(&store);
         Self {
             inner: Some(Arc::new(Inner {
@@ -202,6 +208,7 @@ impl SettingsArea {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
                     features,
+                    bindings,
                     reads_started: 0,
                     reads_published: 0,
                     found: Vec::new(),
@@ -484,7 +491,65 @@ impl Inner {
             }
             SettingsCommand::ReloadModels(_) => self.reload_models().await,
             SettingsCommand::SaveFeatureSettings(save) => self.save_feature_settings(save).await,
+            SettingsCommand::SaveRoute(save) => {
+                let expected = save.expected_revision.clone();
+                self.save_binding_edit(&expected, move |text| {
+                    bindings::save_route_text(text, &save)
+                })
+                .await
+            }
+            SettingsCommand::DeleteRoute(delete) => {
+                let expected = delete.expected_revision.clone();
+                self.save_binding_edit(&expected, move |text| {
+                    bindings::delete_route_text(text, &delete)
+                })
+                .await
+            }
+            SettingsCommand::SaveRoleBinding(save) => {
+                let expected = save.expected_revision.clone();
+                self.save_binding_edit(&expected, move |text| bindings::save_role_text(text, &save))
+                    .await
+            }
+            SettingsCommand::CreateRoleProfile(create) => {
+                let expected = create.expected_revision.clone();
+                self.save_binding_edit(&expected, move |text| {
+                    bindings::create_profile_text(text, &create)
+                })
+                .await
+            }
+            SettingsCommand::DeleteRoleProfile(delete) => {
+                let expected = delete.expected_revision.clone();
+                self.save_binding_edit(&expected, move |text| {
+                    bindings::delete_profile_text(text, &delete)
+                })
+                .await
+            }
         }
+    }
+
+    /// One edit of the text of the file by a Routing, Agent roles or role profile command. It
+    /// takes the checks of every settings save and adds none: the writer lock, the revision,
+    /// the restart targets and the strict load of the layered result, then the re-read. It
+    /// does not apply anything.
+    async fn save_binding_edit(
+        &self,
+        expected: &SettingsRevision,
+        edit: impl FnOnce(&str) -> Result<String, SaveError> + Send + 'static,
+    ) -> Result<Done, Failure> {
+        let store = self.store.clone();
+        let guard = self.writer.clone().lock_owned().await;
+        let quoted = expected.clone();
+        let revision = Self::blocking(move || {
+            let _writer = guard;
+            store.save_edited(&quoted, |text, _| edit(text), |_| Ok(()))
+        })
+        .await?
+        .map_err(Failure::from)?;
+        self.reread().await?;
+        Ok(Done {
+            revision: Some(revision),
+            message: None,
+        })
     }
 
     /// Recompose the models from the saved file. What a run already sent is
@@ -568,7 +633,16 @@ impl Inner {
             (state.reads_started, state.snapshot.applied_revision.clone())
         };
         let store = self.store.clone();
-        let mut fresh = Self::blocking(move || store.snapshot(applied.as_ref())).await?;
+        // The snapshot and the binding view are made from one read of the file, so the
+        // revision a client quotes from either is the one of the same bytes.
+        let (mut fresh, saved_bindings) = Self::blocking(move || {
+            let saved = store.saved_text();
+            (
+                store.snapshot_of(&saved, applied.as_ref()),
+                bindings::SavedBindings::of(&saved),
+            )
+        })
+        .await?;
         let saved_features = {
             let store = self.store.clone();
             Self::blocking(move || feature_options::SavedFeatures::read(&store)).await?
@@ -593,6 +667,7 @@ impl Inner {
         }
         state.reads_published = ticket;
         state.features = saved_features;
+        state.bindings = saved_bindings;
         fresh
             .applied_revision
             .clone_from(&state.snapshot.applied_revision);

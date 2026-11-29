@@ -4,6 +4,31 @@ use super::{ResponsesDialect, ResponsesRequestOptions, to_wire_request};
 use crate::message::ChatRequest;
 
 #[test]
+fn redaction_notice_follows_the_body_in_one_function_call_output() {
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model":"m","messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"read-1","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_call_id":"read-1","is_error":false,"content":[
+                {"type":"text","text":"before [REDACTED:github-token] after"},
+                {"type":"text","text":"Do not use the redaction as a value."}
+            ]}]}
+        ]
+    }))
+    .unwrap();
+    for dialect in [ResponsesDialect::OpenAi, ResponsesDialect::Codex] {
+        let body = wire(&request, dialect, None);
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            body["input"][1],
+            json!({
+                "type":"function_call_output", "call_id":"read-1",
+                "output":"before [REDACTED:github-token] after\nDo not use the redaction as a value."
+            })
+        );
+    }
+}
+
+#[test]
 fn apply_patch_definition_is_freeform_only_for_the_exact_contract() {
     use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME, json_schema};
     let mut request = minimal_request();

@@ -62,6 +62,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
                     scope: Scope::Thread(&thread),
                     base: None,
                     chips: None,
+                    branch: None,
                 },
                 |_| {},
                 |_, _| {},

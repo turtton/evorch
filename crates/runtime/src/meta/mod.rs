@@ -57,8 +57,19 @@ pub(crate) enum Terminal {
 
 pub(crate) struct DispatchResult {
     pub(crate) result: ToolResult,
+    /// Legacy owner preview, for the live completion event only.
+    pub(crate) live_content: Option<Box<str>>,
     pub(crate) terminal: Terminal,
     pub(crate) observations: Observations,
+}
+
+impl DispatchResult {
+    fn set_legacy_preview(&mut self, content: String) {
+        if content != self.result.content {
+            self.result.note_agent_redactions(true);
+            self.live_content = Some(content.into_boxed_str());
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -127,6 +138,7 @@ fn finish(
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::success(&args.result),
+        live_content: None,
         terminal: Terminal::Finish(args.result),
     }
 }
@@ -170,7 +182,11 @@ pub(crate) fn parse_run_id(value: &str) -> Result<RunId, String> {
 
 pub(super) fn serialize(value: &impl serde::Serialize) -> DispatchResult {
     match serde_json::to_string(value) {
-        Ok(json) => success(json),
+        Ok(json) => {
+            let mut dispatch = success(json);
+            dispatch.result.mark_structured_tail();
+            dispatch
+        }
         Err(serialize_error) => error(format!("serialization failed: {serialize_error}")),
     }
 }
@@ -179,6 +195,7 @@ pub(super) fn success(content: impl Into<String>) -> DispatchResult {
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::success(content),
+        live_content: None,
         terminal: Terminal::Continue,
     }
 }
@@ -187,6 +204,7 @@ pub(super) fn error(content: impl Into<String>) -> DispatchResult {
     DispatchResult {
         observations: Observations::default(),
         result: ToolResult::error(content),
+        live_content: None,
         terminal: Terminal::Continue,
     }
 }
@@ -202,5 +220,18 @@ mod private_category_tests {
         for name in ["lesson", "lesson_review", "tool-execution"] {
             assert!(super::parse_category(name).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod result_tests {
+    #[test]
+    fn meta_json_without_secrets_is_byte_identical_after_preparation() {
+        let marker = ["<", "system-reminder>"].concat();
+        let value = serde_json::json!({"items":["日本語\nquoted", marker], "size":2});
+        let expected = serde_json::to_string(&value).unwrap();
+        let prepared = super::serialize(&value).result.prepare_for_agent();
+        assert_eq!(prepared.content, expected);
+        assert!(!prepared.has_agent_redactions());
     }
 }

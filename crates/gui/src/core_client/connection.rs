@@ -15,6 +15,7 @@ use data::DataReaders;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
@@ -120,6 +121,10 @@ enum Pending {
         id: String,
         expected: ExpectedUploadReply,
     },
+    /// The creation of a branch (`BranchThread`) whose destination is `thread`.
+    Branch {
+        thread: ThreadId,
+    },
     Feature {
         feature: FeatureId,
         tag: u64,
@@ -144,6 +149,7 @@ impl Pending {
             } => {
                 state.sending.remove(thread);
             }
+            Self::Branch { thread } => state.branching.failed(thread, error.message),
             Self::Upload { thread, id, .. } => {
                 if let Some(image) = state
                     .attachment_drafts
@@ -962,6 +968,22 @@ async fn reconcile_uncertain(
                         s.status = error.to_string();
                     }),
                     CommandReceiptState::Unknown => {
+                        if let Pending::Branch { thread } = &pending {
+                            // Creating a branch is named by its destination, so it is not
+                            // asked about again: the projection settles it, or the person
+                            // presses again and the core answers the same thread.
+                            update(shared, ctx, |s| {
+                                s.outcome_unknown.remove(request.as_str());
+                                s.branching.unsettled(
+                                    thread,
+                                    format!(
+                                        "コアが分岐の作成を確認できませんでした（{request}）。再送はしていません。もう一度押すと同じ分岐を再試行します"
+                                    ),
+                                );
+                                s.status = format!("Outcome unknown: {request}. Not resent.");
+                            });
+                            continue;
+                        }
                         update(shared, ctx, |s| {
                             s.status = format!("Outcome unknown: {request}. Not resent.")
                         });
@@ -988,6 +1010,27 @@ fn feature_error(error: &ClientError) -> FeatureError {
         ClientError::Server(server) => refused.with_code(server.code).with_retry(server.retry),
         _ => refused,
     }
+}
+
+const BINDING_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryReply, FeatureError> {
+    use workbench_protocol::namespaces::settings::SettingsQuery;
+    let settings_view = matches!(
+        query,
+        Query::Settings(SettingsQuery::GetBindingSettings { .. })
+    );
+    let reply = client.query(query);
+    let result = if settings_view {
+        // The actor waits on queries in order. Bound all binding reads so an
+        // earlier read cannot indefinitely block confirmation or recovery.
+        tokio::time::timeout(BINDING_VIEW_TIMEOUT, reply)
+            .await
+            .map_err(|_| FeatureError::new("The settings view request timed out."))?
+    } else {
+        reply.await
+    };
+    result.map_err(|error| feature_error(&error))
 }
 
 async fn send_feature(
@@ -1040,7 +1083,7 @@ async fn send_feature(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .features
                 .query_sending(feature, tag);
-            let result = client.query(query).await.map_err(|e| feature_error(&e));
+            let result = feature_query(client, query).await;
             update(shared, ctx, |s| {
                 s.features.reply(feature, tag, FeatureReply::Query(result));
             });
@@ -1151,6 +1194,10 @@ async fn accepted(
                     .reply(feature, tag, FeatureReply::Command(Ok(reply.clone())));
                 (None, false, false)
             }
+            Pending::Branch { thread } => {
+                s.branching.created(&thread);
+                (None, false, false)
+            }
             Pending::Upload {
                 thread,
                 id,
@@ -1243,6 +1290,11 @@ async fn accepted(
 
 impl Pending {
     fn command(command: &Command, draft: Option<(String, u64)>) -> Self {
+        if let Some(thread) = super::branches::target_of_command(command) {
+            return Self::Branch {
+                thread: thread.clone(),
+            };
+        }
         let elsewhere = match (command, &draft) {
             (
                 Command::Conversation(ConversationCommand::CreateExecution(chat)),
@@ -1370,6 +1422,11 @@ pub(super) fn refuse_while_disconnected(
             } => {
                 s.sending.remove(&thread);
             }
+            Action::Command { command, .. } => {
+                if let Some(thread) = super::branches::target_of_command(&command) {
+                    s.branching.failed(thread, NOT_SENT);
+                }
+            }
             Action::Upload {
                 project,
                 thread,
@@ -1452,6 +1509,53 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_binding_query_times_out_and_its_late_reply_is_not_used_for_the_next_query() {
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            namespaces::settings::{
+                BindingSettingsView, SettingsProblem, SettingsQuery, SettingsReply,
+                SettingsRevision,
+            },
+        };
+        let (client, mut core) = connect().await;
+        let query = Query::Settings(SettingsQuery::GetBindingSettings { profile: None });
+        let pending = {
+            let client = client.clone();
+            let query = query.clone();
+            tokio::spawn(async move { feature_query(&client, query).await })
+        };
+        let late = core.recv_request().await.unwrap().request_id;
+        tokio::time::advance(BINDING_VIEW_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().message,
+            "The settings view request timed out."
+        );
+
+        let view = |byte| {
+            QueryReply::Settings(SettingsReply::BindingSettings(Box::new(
+                BindingSettingsView::unavailable(
+                    SettingsRevision::from_bytes(&[byte; 32]),
+                    "default".into(),
+                    SettingsProblem::InvalidConfig,
+                ),
+            )))
+        };
+        let (reply, ()) = tokio::join!(feature_query(&client, query), async {
+            let current = core.recv_request().await.unwrap().request_id;
+            assert_ne!(late, current);
+            core.reply(&late, ReplyResult::Success(ReplyPayload::Query(view(1))));
+            core.reply(&current, ReplyResult::Success(ReplyPayload::Query(view(2))));
+        });
+        let QueryReply::Settings(SettingsReply::BindingSettings(view)) = reply.unwrap() else {
+            panic!("expected the binding view");
+        };
+        assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
+    }
+
     #[tokio::test]
     async fn a_probe_of_the_core_does_not_hold_back_a_reconnect_or_the_window_closing() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -1563,6 +1667,152 @@ mod tests {
         );
     }
 
+    // Given: a branch being created when the connection is lost
+    // Then: the command is refused with the reason shown at its footer, nothing is replayed,
+    //       and pressing again names the same destination
+    #[tokio::test(start_paused = true)]
+    async fn a_branch_refused_while_disconnected_keeps_its_destination_for_the_retry() {
+        use super::super::branches::{BranchRequest, Point, target_of_command};
+        let (tx, mut rx) = mpsc::channel(4);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let request = BranchRequest {
+            project: ProjectId::new("p").unwrap(),
+            from: ThreadId::new("parent").unwrap(),
+            parent: ThreadId::new("parent").unwrap(),
+            point: Point {
+                run: workbench_protocol::ids::RunId::new("run").unwrap(),
+                context_len: workbench_protocol::wire::MessageCount(2),
+            },
+        };
+        let command = shared
+            .lock()
+            .unwrap()
+            .branching
+            .begin(request.clone())
+            .unwrap();
+        let target = target_of_command(&command).unwrap().clone();
+        tx.send(Action::Command {
+            command,
+            draft: None,
+        })
+        .await
+        .unwrap();
+        tx.send(Action::Reconnect).await.unwrap();
+        assert!(matches!(
+            pause_for_reconnect(
+                std::time::Duration::from_secs(30),
+                &mut rx,
+                &shared,
+                &egui::Context::default()
+            )
+            .await,
+            Paused::Reconnect
+        ));
+        let mut state = shared.lock().unwrap();
+        assert_eq!(
+            state.branching.refusal(&request.parent, &request.point),
+            Some(NOT_SENT)
+        );
+        let retry = state.branching.begin(request).unwrap();
+        assert_eq!(target_of_command(&retry), Some(&target));
+    }
+
+    // Given: a branch whose reply was lost and whose receipt the core cannot give after the
+    //        reconnect
+    // Then: the receipt is not asked for again and nothing is resent; the same press names the
+    //       same destination, and a projection that holds the thread settles it as created
+    #[tokio::test]
+    async fn a_branch_with_an_unknown_receipt_is_pressed_again_for_the_same_thread_or_settled_by_the_projection()
+     {
+        use super::super::branches::{BranchRequest, Point, target_of_command};
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            queries::CommandReceipt,
+        };
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let ctx = egui::Context::default();
+        let (mut uncertain, mut held) = (Vec::new(), Vec::new());
+        let request = BranchRequest {
+            project: ProjectId::new("p").unwrap(),
+            from: ThreadId::new("parent").unwrap(),
+            parent: ThreadId::new("parent").unwrap(),
+            point: Point {
+                run: workbench_protocol::ids::RunId::new("run").unwrap(),
+                context_len: workbench_protocol::wire::MessageCount(2),
+            },
+        };
+        let (parent, point) = (request.parent.clone(), request.point.clone());
+        let command = shared
+            .lock()
+            .unwrap()
+            .branching
+            .begin(request.clone())
+            .unwrap();
+        let target = target_of_command(&command).unwrap().clone();
+        let pending = Pending::command(&command, None);
+
+        let (client, mut core) = connect().await;
+        let (_, request_id) = tokio::join!(
+            send_command(&client, &shared, &ctx, &mut uncertain, command, pending),
+            async {
+                let request = core.recv_request().await.unwrap();
+                core.close();
+                request.request_id
+            },
+        );
+        assert_eq!(uncertain.len(), 1);
+        assert!(shared.lock().unwrap().branching.creating(&parent, &point));
+
+        let (client, mut core) = connect().await;
+        tokio::join!(
+            reconcile_uncertain(&client, &shared, &ctx, &mut uncertain, &mut held),
+            async {
+                let asked = core.recv_request().await.unwrap();
+                core.reply(
+                    &asked.request_id,
+                    ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+                        ProjectionReply::CommandReceipt(CommandReceipt {
+                            request_id: request_id.clone(),
+                            state: CommandReceiptState::Unknown,
+                        }),
+                    ))),
+                );
+            },
+        );
+        assert!(uncertain.is_empty(), "it is not asked about again");
+        assert!(held.is_empty());
+        {
+            let mut state = shared.lock().unwrap();
+            assert!(state.outcome_unknown.is_empty());
+            assert!(!state.branching.creating(&parent, &point));
+            assert!(state.branching.refusal(&parent, &point).is_some());
+            let retry = state.branching.begin(request.clone()).unwrap();
+            assert_eq!(target_of_command(&retry), Some(&target));
+        }
+
+        // The projection that follows holds the thread: the branch is settled as created.
+        let summary = serde_json::from_value(serde_json::json!({
+            "id": target.as_str(), "project": "p", "title": "t", "state": "idle",
+            "branch_origin": {
+                "parent_thread": "parent",
+                "point": {"source_run_id": "run", "context_len": "2"},
+            },
+            "revision": "1", "updated_at": "1",
+        }))
+        .unwrap();
+        {
+            let mut state = shared.lock().unwrap();
+            state.cache.threads.insert(target.to_string(), summary);
+            let state = &mut *state;
+            state.branching.settle(&state.cache);
+            assert_eq!(state.branching.take_created().unwrap().target, target);
+            assert!(!state.branching.creating(&parent, &point));
+            assert!(state.branching.refusal(&parent, &point).is_none());
+        }
+        drop(client);
+        core.close();
+        assert!(core.recv_request().await.is_none(), "nothing was resent");
+    }
     #[tokio::test(start_paused = true)]
     async fn disconnect_keeps_unwritten_input_but_never_replays_queued_commands() {
         let (tx, mut rx) = mpsc::channel(4);

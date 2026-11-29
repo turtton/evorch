@@ -1,42 +1,64 @@
-//! GUI model contracts for model kinds and the image generator chain (ADR 0038).
+//! GUI model contracts for model kinds and the image generator chain (ADR 0038). The kind of
+//! every model and the routes each chain may use are the core's to say; these tests give the
+//! screen a view that says them.
 
-use config::{ChainPurpose, Config, ModelKind};
-use gui::model::role_settings::RoleSettingsModel;
-use gui::model::routing_settings::RoutingSettingsModel;
+use super::view_fixture::{candidate, provider, role, route, view};
+use gui::model::role_settings::{ChainPurpose, RoleSettingsModel};
+use gui::model::routing_settings::{RouteCandidate, RoutingSettingsModel};
+use workbench_protocol::namespaces::settings::{BindingSettingsView, ModelKind, ProviderKind};
 
-const CONFIG: &str = r#"
-[providers.openai]
-type = "openai"
-api_protocol = "openai-responses"
-base_url = "https://example.invalid/v1"
-api_key_env = "TEST_KEY"
-models = ["gpt-5", "gpt-image-1", "dall-e-3"]
-default_model = "gpt-5"
-[providers.local]
-type = "openai-compatible"
-base_url = "https://example.invalid/v1"
-api_key_env = "TEST_KEY"
-models = ["local-chat", "gpt-image-1"]
-default_model = "local-chat"
-[routing.routes]
-chat = [{ profile = "openai" }]
-image = [{ profile = "openai", model = "gpt-image-1" }]
-local-image = [{ profile = "local", model = "gpt-image-1" }]
-mixed = [{ profile = "openai" }, { profile = "openai", model = "dall-e-3" }]
-empty = []
-"#;
-
-fn config() -> Config {
-    toml::from_str(CONFIG).expect("fixture config")
+fn fixture(image_chain: &[&str], other_chain: &[&str]) -> BindingSettingsView {
+    use ModelKind::{Chat, ImageGeneration as Image};
+    let providers = vec![
+        provider(
+            "openai",
+            ProviderKind::Openai,
+            "gpt-5",
+            &[("gpt-5", Chat), ("gpt-image-1", Image), ("dall-e-3", Image)],
+            true,
+        ),
+        provider(
+            "local",
+            ProviderKind::OpenaiCompatible,
+            "local-chat",
+            &[("local-chat", Chat), ("gpt-image-1", Image)],
+            false,
+        ),
+    ];
+    let mut local_image = route(
+        "local-image",
+        vec![candidate("local", Some("gpt-image-1"), Image)],
+    );
+    // The profile cannot generate images, and the route is no chat route either.
+    local_image.fits_image_generation = false;
+    let mut mixed = route(
+        "mixed",
+        vec![
+            candidate("openai", None, Chat),
+            candidate("openai", Some("dall-e-3"), Image),
+        ],
+    );
+    mixed.fits_conversation = false;
+    let routes = vec![
+        route("chat", vec![candidate("openai", None, Chat)]),
+        route(
+            "image",
+            vec![candidate("openai", Some("gpt-image-1"), Image)],
+        ),
+        local_image,
+        mixed,
+        route("empty", vec![]),
+    ];
+    let mut roles = vec![role("roles.image_generator", image_chain)];
+    roles.push(role("explorer", other_chain));
+    view(providers, routes, roles)
 }
 
 #[test]
 fn chains_offer_only_routes_of_their_kind() {
     // Given: chat, image, mixed, empty and unsupported-provider image routes, plus a
     // chain naming a route that does not exist yet.
-    let mut config = config();
-    config.agents.explorer.models = vec![config::ChainEntryConfig::route("planned")];
-    let model = RoleSettingsModel::seed_from_config(&config);
+    let model = RoleSettingsModel::seed_from_view(&fixture(&[], &["planned"]));
     // When
     let conversation = model.chain_routes(ChainPurpose::Conversation);
     let image = model.chain_routes(ChainPurpose::ImageGeneration);
@@ -60,16 +82,14 @@ fn chains_offer_only_routes_of_their_kind() {
 #[test]
 fn route_candidates_offer_only_models_of_the_route_kind() {
     // Given
-    let mut config = config();
-    config.agents.roles.image_generator.models = vec![config::ChainEntryConfig::route("image")];
-    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    let mut model = RoutingSettingsModel::seed_from_view(&fixture(&["image"], &[]));
     // When / Then: a candidate of an image route sees image models only, without the
     // chat profile default; a lone candidate sees every model.
     model
         .routes
         .get_mut("image")
         .expect("route")
-        .push(config::RouteCandidateConfig {
+        .push(RouteCandidate {
             profile: "openai".into(),
             model: Some("dall-e-3".into()),
             auto: false,
@@ -84,7 +104,7 @@ fn route_candidates_offer_only_models_of_the_route_kind() {
     // can generate images.
     assert_eq!(
         model.new_candidate("image"),
-        config::RouteCandidateConfig {
+        RouteCandidate {
             profile: "openai".into(),
             model: Some("gpt-image-1".into()),
             auto: false,
@@ -102,15 +122,13 @@ fn route_candidates_offer_only_models_of_the_route_kind() {
 
 #[test]
 fn changing_to_a_chat_only_profile_never_inserts_an_incompatible_default() {
-    let mut config = config();
-    config
-        .providers
-        .get_mut("local")
-        .unwrap()
+    // Given: the profile the route would move to lists chat models only.
+    let mut view = fixture(&[], &[]);
+    view.providers[1]
         .models
-        .retain(|model| model.effective_kind() == ModelKind::Chat);
+        .retain(|model| model.kind == ModelKind::Chat);
     for count in [1, 2] {
-        let mut model = RoutingSettingsModel::seed_from_config(&config);
+        let mut model = RoutingSettingsModel::seed_from_view(&view);
         let original = model.routes["image"][0].clone();
         model
             .routes
@@ -127,19 +145,19 @@ fn changing_to_a_chat_only_profile_never_inserts_an_incompatible_default() {
 // Then: its first candidate is an image model of a profile that can generate images
 #[test]
 fn a_route_created_for_the_image_generator_starts_on_an_image_model() {
-    let mut config = config();
-    config.agents.roles.image_generator.models = vec![config::ChainEntryConfig::route("new-image")];
-    let mut model = RoutingSettingsModel::seed_from_config(&config);
-    model.add_prefill_route("new-image", &config.agents);
+    let view = fixture(&["new-image"], &[]);
+    let roles = RoleSettingsModel::seed_from_view(&view);
+    let mut model = RoutingSettingsModel::seed_from_view(&view);
+    model.add_prefill_route("new-image", &roles.agents);
     assert_eq!(
         model.routes["new-image"],
-        [config::RouteCandidateConfig {
+        [RouteCandidate {
             profile: "openai".into(),
             model: Some("gpt-image-1".into()),
             auto: false,
         }]
     );
     model
-        .validated_route("new-image", &config.routing.routes)
+        .validated_route("new-image")
         .expect("the new route fits its chain");
 }

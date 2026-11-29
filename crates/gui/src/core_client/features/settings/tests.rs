@@ -13,7 +13,7 @@ use egui_kittest::{
 };
 use workbench_protocol::{
     commands::CommandReply,
-    namespaces::settings::{CredentialRef, ModelKind, ModelView, ProviderKind},
+    namespaces::settings::{CredentialRef, ModelKind, ModelView, ProviderKind, ProviderTemplate},
     operation::OperationView,
     wire::Revision,
 };
@@ -22,6 +22,67 @@ const DOCUMENT: &str = "version = 3\n";
 
 pub(super) fn revision(c: char) -> SettingsRevision {
     SettingsRevision::new(c.to_string().repeat(64)).unwrap()
+}
+
+/// What the core offers for a new provider of each kind, as the screens read it from the snapshot.
+pub(in crate::core_client::features) fn provider_templates() -> Vec<ProviderTemplate> {
+    let template = |kind, prefix: &str, base_url: &str, model: &str| ProviderTemplate {
+        kind,
+        name_prefix: prefix.into(),
+        base_url: base_url.into(),
+        models: if model.is_empty() {
+            vec![]
+        } else {
+            vec![model.into()]
+        },
+        default_model: model.into(),
+        credential_env: None,
+    };
+    let gateway = |kind, prefix: &str, base_url: &str, model: &str, env: &str| ProviderTemplate {
+        credential_env: Some(env.into()),
+        ..template(kind, prefix, base_url, model)
+    };
+    vec![
+        template(ProviderKind::OpenaiCompatible, "openai-compat", "", ""),
+        template(
+            ProviderKind::OpenaiCodex,
+            "codex",
+            "https://chatgpt.example.test/codex",
+            "gpt-5-codex",
+        ),
+        template(
+            ProviderKind::AnthropicSubscription,
+            "claude",
+            "https://claude.example.test",
+            "claude-sonnet",
+        ),
+        template(
+            ProviderKind::Cursor,
+            "cursor",
+            "https://cursor.example.test",
+            "cursor-model",
+        ),
+        template(
+            ProviderKind::KimiSubscription,
+            "kimi",
+            "https://kimi.example.test/v1",
+            "kimi-k2",
+        ),
+        gateway(
+            ProviderKind::OpencodeGo,
+            "opencode-go",
+            "https://opencode.example.test/go",
+            "kimi-k3",
+            "OPENCODE_API_KEY",
+        ),
+        gateway(
+            ProviderKind::Neuralwatt,
+            "neuralwatt",
+            "https://neuralwatt.example.test/v1",
+            "nw-small",
+            "NEURALWATT_API_KEY",
+        ),
+    ]
 }
 
 pub(super) fn provider(name: &str) -> ProviderView {
@@ -56,6 +117,7 @@ fn snapshot_of(saved: char, applied: Option<char>, failure: Option<&str>) -> Fea
             document: DOCUMENT.into(),
             providers: vec![provider("local")],
             problem: None,
+            provider_templates: provider_templates(),
         },
     )))))
 }
@@ -716,6 +778,7 @@ fn answer_read_with(
                 document: DOCUMENT.into(),
                 providers: vec![written],
                 problem: None,
+                provider_templates: provider_templates(),
             },
         ))))),
     );

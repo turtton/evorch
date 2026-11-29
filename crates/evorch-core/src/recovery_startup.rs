@@ -319,8 +319,12 @@ impl<'a> StartupCoordinator<'a> {
                     .map_err(|_| StartupBlocked::NeedsAttention)
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let bindings = bindings::load(self.inputs.storage, self.inputs.projects)
-            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        let bindings = bindings::load_with_sidebar(
+            self.inputs.storage,
+            self.inputs.projects,
+            Some(&self.inputs.options.config_dir.join("sidebar.json")),
+        )
+        .map_err(|_| StartupBlocked::StorageUnavailable)?;
         let authority = CurrentAuthorityProvider {
             runtime: self.inputs.runtime,
             bindings: &bindings,
@@ -448,8 +452,12 @@ impl<'a> StartupCoordinator<'a> {
                     .map_err(|_| StartupBlocked::NeedsAttention)
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let bindings = bindings::load(self.inputs.storage, self.inputs.projects)
-            .map_err(|_| StartupBlocked::StorageUnavailable)?;
+        let bindings = bindings::load_with_sidebar(
+            self.inputs.storage,
+            self.inputs.projects,
+            Some(&self.inputs.options.config_dir.join("sidebar.json")),
+        )
+        .map_err(|_| StartupBlocked::StorageUnavailable)?;
         let provider = CurrentAuthorityProvider {
             runtime: self.inputs.runtime,
             bindings: &bindings,

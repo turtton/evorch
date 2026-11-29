@@ -319,6 +319,24 @@ pub fn acknowledged_cut_off(result: &ToolResult) -> Vec<u32> {
     if kept { told.seqs.clone() } else { Vec::new() }
 }
 
+#[cfg(test)]
+#[test]
+fn cut_off_receipt_requires_the_sanitized_summary_to_survive_limiting() {
+    let fixture = ["gh", "p_", &"a".repeat(36)].concat();
+    let summary = format!("[run_js: shell #3 `check {fixture}` may have partly run]");
+    let mut shown = ToolResult::error(format!("Output\n{summary}")).with_cut_off_told(CutOffTold {
+        seqs: vec![3],
+        summary_line: summary,
+    });
+    shown.redact_for_agent();
+    assert!(!shown.content.contains(&fixture));
+    assert_eq!(acknowledged_cut_off(&shown), [3]);
+
+    shown.content = "Output\n[Output truncated]".into();
+    shown.redact_for_agent();
+    assert!(acknowledged_cut_off(&shown).is_empty());
+}
+
 /// What the output ceiling appends after the preview it keeps (see `output.rs`).
 const CEILING_NOTES: [&str; 2] = ["\n[Output artifact: ", "\n[Output truncated;"];
 

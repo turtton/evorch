@@ -356,7 +356,8 @@ pub(super) fn run_writer_with_index(
                     state
                         .conn
                         .pragma_query_value(None, "synchronous", |r| r.get(0));
-                let result = (|| {
+                // Inserting a user receipt can clear the lane's standing close.
+                let result = ledger_clock.write_close_if(host_inputs.accepts_user_input(), || {
                     if full {
                         state.conn.pragma_update(None, "synchronous", "FULL")?;
                     }
@@ -394,7 +395,7 @@ pub(super) fn run_writer_with_index(
                         }
                         Ok((receipt, applied))
                     })
-                })();
+                });
                 if full
                     && let Ok(previous) = previous
                     && let Err(error) = state.conn.pragma_update(None, "synchronous", previous)
@@ -467,7 +468,7 @@ pub(super) fn run_writer_with_index(
                 host_inputs,
                 reply,
             )) => {
-                let result =
+                let result = ledger_clock.write_close_if(host_inputs.accepts_user_input(), || {
                     crate::system_time_to_ns(std::time::SystemTime::now()).and_then(|now_ns| {
                         review_transaction(&state, |conn| {
                             crate::repo::assistant_reference::consume(
@@ -484,23 +485,31 @@ pub(super) fn run_writer_with_index(
                                 now_ns,
                             )
                         })
-                    });
+                    })
+                });
                 let _ = reply.send(result);
             }
             Ok(Command::UpsertRunContextWithReceipts(record, host_inputs, reply)) => {
-                let _ = reply.send(upsert_run_context_with_receipts(
-                    &state,
-                    &record,
-                    &host_inputs,
-                ));
+                let result = ledger_clock.write_close_if(host_inputs.accepts_user_input(), || {
+                    upsert_run_context_with_receipts(&state, &record, &host_inputs)
+                });
+                let _ = reply.send(result);
             }
             Ok(Command::AppendHostInputAccepted(rows, edges, reference_id, receipt, reply)) => {
-                let result = review_transaction(&state, |conn| {
-                    crate::repo::assistant_reference::consume(conn, reference_id.as_deref())?;
-                    crate::repo::review_lineage::insert(conn, &edges)?;
-                    crate::repo::review_evidence::insert(conn, &rows)?;
-                    crate::repo::host_input_receipt::insert(conn, &receipt)
-                });
+                let result = ledger_clock.write_close_if(
+                    receipt.provenance == crate::HostInputProvenance::User,
+                    || {
+                        review_transaction(&state, |conn| {
+                            crate::repo::assistant_reference::consume(
+                                conn,
+                                reference_id.as_deref(),
+                            )?;
+                            crate::repo::review_lineage::insert(conn, &edges)?;
+                            crate::repo::review_evidence::insert(conn, &rows)?;
+                            crate::repo::host_input_receipt::insert(conn, &receipt)
+                        })
+                    },
+                );
                 let _ = reply.send(result);
             }
             Ok(Command::TransitionHostInputs(transitions, reply)) => {

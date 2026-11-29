@@ -107,7 +107,7 @@ pub mod thread_start;
 pub mod threads;
 pub mod usage;
 mod writer;
-pub use thread_ledger_fence::ThreadLedgerObservation;
+pub use thread_ledger_fence::{CloseCleanupObservation, ThreadLedgerObservation};
 
 pub use config::{HardLimits, LimitKind, StorageConfig};
 pub use db::{Database, ns_to_system_time, system_time_to_ns, watch_exclusions};
