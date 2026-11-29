@@ -18,6 +18,8 @@ pub(super) enum ProviderAction {
     Duplicate(ProviderView),
     /// Open the selected provider again from the newest settings.
     Reread,
+    /// The provider of the form was deleted elsewhere: keep the edits as a new provider.
+    KeepAsNew,
     Form(FormAction),
     /// Save the form, then sign in to the provider it names once that save worked.
     SaveAndSignIn,
@@ -177,6 +179,10 @@ impl SettingsFeature {
             return;
         };
         let Some(view) = snapshot.providers.iter().find(|p| p.name == name) else {
+            // Edits of a provider deleted elsewhere stay until they are discarded.
+            if self.form.as_ref().is_some_and(|form| form.deleted) {
+                return;
+            }
             // A save that renamed it is waiting for the snapshot that has the new name.
             if !(self.stale || self.snapshot_in_flight) {
                 self.selected = None;
@@ -305,6 +311,17 @@ impl SettingsFeature {
                         name,
                         ("New \u{b7} not saved", palette().TEXT_MUTED),
                         palette().TEXT_MUTED,
+                        false,
+                    );
+                }
+                if let Some(form) = self.form.as_ref().filter(|form| form.deleted) {
+                    provider_row(
+                        ui,
+                        true,
+                        false,
+                        form.original.as_deref().unwrap_or_default(),
+                        ("Deleted elsewhere \u{b7} edits kept", palette().WARNING_FG),
+                        palette().WARNING_FG,
                         false,
                     );
                 }
@@ -465,7 +482,15 @@ impl SettingsFeature {
             (busy, duplicable),
             &mut action,
         );
-        if !form.saved
+        if form.deleted {
+            ui.colored_label(
+                palette().WARNING_FG,
+                "This provider was deleted elsewhere. Your edits are kept until you discard them or save them as a new provider.",
+            );
+            if ui.button("Keep as a new provider").clicked() {
+                action = Some(ProviderAction::KeepAsNew);
+            }
+        } else if !form.saved
             && form
                 .based_on
                 .as_ref()
@@ -486,7 +511,7 @@ impl SettingsFeature {
             name: &name,
             login: form.kind.login(),
             saved: saved.is_some(),
-            savable: form.to_input().is_ok(),
+            savable: form.to_input().is_ok() && !form.deleted,
             saving: self.provider_saving.is_some() || self.waiting_for_saved_write(),
         };
         if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
@@ -615,7 +640,7 @@ impl SettingsFeature {
         let form = self.form.as_ref()?;
         let dirty = form.original.is_none() || self.form_dirty();
         let mut action = None;
-        ui.add_enabled_ui(!busy && dirty, |ui| {
+        ui.add_enabled_ui(!busy && dirty && !form.deleted, |ui| {
             let save = primary_button(ui, icons::with_icon(icons::FLOPPY_DISK, "Save"));
             accessible(&save, "Save");
             if save.clicked() {
@@ -711,6 +736,17 @@ impl SettingsFeature {
                     }
                 }
             }
+            ProviderAction::KeepAsNew => {
+                if self.provider_saving.is_none()
+                    && let Some(form) = &mut self.form
+                    && form.deleted
+                {
+                    form.original = None;
+                    form.deleted = false;
+                    form.based_on = Some(snapshot.revision.clone());
+                    self.selected = None;
+                }
+            }
             ProviderAction::Form(FormAction::Cancel) => {
                 if self.provider_saving.is_none() {
                     self.login_after_save = None;
@@ -760,6 +796,9 @@ impl SettingsFeature {
         let Some(form) = &mut self.form else {
             return;
         };
+        if form.deleted {
+            return;
+        }
         if let Some(original) = &form.original
             && form.name.trim() != original
             && self.auth.login_of(original)

@@ -616,7 +616,31 @@ impl SettingsFeature {
         if let Some(modal) = &mut self.modal {
             modal.follow(&snapshot);
         }
+        self.mark_deleted_form(&snapshot);
         self.snapshot = Some(snapshot);
+    }
+
+    /// Whether the provider the open form edits is gone from `snapshot`. Only a form with edits
+    /// (against the snapshot it was opened from) is kept for it; an unedited one is dropped by
+    /// `ensure_selection`; with no earlier snapshot (after a reconnect) the form is kept. A
+    /// provider that is back clears the mark.
+    fn mark_deleted_form(&mut self, snapshot: &SettingsSnapshot) {
+        let Some(form) = self.form.as_mut().filter(|form| !form.saved) else {
+            return;
+        };
+        let Some(name) = &form.original else {
+            return;
+        };
+        if snapshot.providers.iter().any(|p| &p.name == name) {
+            form.deleted = false;
+        } else if !form.deleted
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|old| form_edited(old, form))
+        {
+            form.deleted = true;
+        }
     }
 
     fn send(&mut self, ctx: &mut FeatureContext<'_>, command: SettingsCommand) {

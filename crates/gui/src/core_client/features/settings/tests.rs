@@ -1148,6 +1148,125 @@ fn a_finished_save_does_not_close_a_form_it_was_not_made_from() {
     assert!(screen.query_all_by_label("openai-compat").next().is_some());
 }
 
+/// Another client deletes `local`: this screen reads revision `b`, without any provider.
+fn read_snapshot_without_providers(screen: &mut Harness<'static, Screen>) {
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision('b'),
+            applied_revision: Some(revision('b')),
+        }));
+    screen.run_steps(2);
+    let read = settings_asked(screen);
+    assert_eq!(read.len(), 1);
+    answer(
+        screen,
+        read[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+            SettingsSnapshot {
+                revision: revision('b'),
+                applied_revision: Some(revision('b')),
+                apply_failure: None,
+                document: DOCUMENT.into(),
+                providers: vec![],
+                problem: None,
+                provider_templates: provider_templates(),
+            },
+        ))))),
+    );
+    screen.run_steps(4);
+}
+
+// Given: a provider form with unsaved edits
+// When: another client deletes that provider and the screen reads the new snapshot
+// Then: the edits stay with a note that the provider is gone, saving over it is not offered,
+//       and Discard drops them
+#[test]
+fn edits_of_a_provider_deleted_elsewhere_are_kept_until_discarded() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    read_snapshot_without_providers(&mut screen);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(
+        screen
+            .query_all_by_label_contains("deleted elsewhere")
+            .next()
+            .is_some()
+    );
+    assert!(screen.get_by_label("Save").accesskit_node().is_disabled());
+    screen.get_by_label("Save").click();
+    screen.run_steps(2);
+    assert!(
+        settings_asked(&mut screen).is_empty(),
+        "nothing is saved over the missing provider"
+    );
+    // Further snapshots do not drop it either.
+    read_snapshot_without_providers(&mut screen);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+
+    screen.get_by_label("Discard").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .query_all_by_label_contains("deleted elsewhere")
+            .next()
+            .is_none()
+    );
+    assert!(
+        screen
+            .query_all_by_label("Excluded models")
+            .next()
+            .is_none()
+    );
+}
+
+// Given: a provider form with unsaved edits whose provider was deleted elsewhere
+// When: the edits are kept as a new provider and saved
+// Then: the save adds a provider (no profile is replaced) against the newest revision
+#[test]
+fn edits_of_a_deleted_provider_can_be_saved_as_a_new_provider() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    read_snapshot_without_providers(&mut screen);
+    screen.get_by_label("Keep as a new provider").scroll_to_me();
+    screen.run();
+    screen.get_by_label("Keep as a new provider").click();
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let save = provider_save(&sent[0]);
+    assert_eq!(save.original_name, None);
+    assert_eq!(save.provider.name(), "local");
+    assert_eq!(save.expected_revision, revision('b'));
+}
+
+// Given: a provider form without edits
+// When: another client deletes that provider
+// Then: the form is dropped as before; there is nothing to keep
+#[test]
+fn an_unedited_form_of_a_provider_deleted_elsewhere_is_dropped() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    read_snapshot_without_providers(&mut screen);
+    assert!(
+        screen
+            .query_all_by_label_contains("deleted elsewhere")
+            .next()
+            .is_none()
+    );
+    assert!(
+        screen
+            .query_all_by_label("Excluded models")
+            .next()
+            .is_none()
+    );
+}
+
 // Given: a reload whose reply was lost
 // When: asking for its operation fails with an error other than not-found
 // Then: the screen is not left busy, and the error is shown
