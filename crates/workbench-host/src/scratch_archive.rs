@@ -12,9 +12,11 @@
 //! - no shared sidebar configured, or the file cannot be read or parsed;
 //! - the thread is not listed, or its family cannot be resolved.
 //!
-//! Only a resolved family decides: archived (collect) or not archived (the
-//! hint is dropped). Attachments are never touched from here.
-use runtime::scratch::archive::{ArchiveService, ScratchArchiveChecker};
+//! The ordinary family is authoritative in the file; a close-only reason
+//! also needs a current lane ledger observation.
+use runtime::scratch::archive::{
+    ArchiveAuthorization, ArchiveAuthorizationChecker, ArchiveService, ScratchArchiveChecker,
+};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +26,21 @@ use workspace_state::{SidebarStore, ThreadId};
 /// sidebar, every query keeps the scratch).
 #[must_use]
 pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
+    let check = checker(sidebar, None);
+    Arc::new(move |thread| Ok(matches!(check(thread)?, ArchiveAuthorization::Ordinary)))
+}
+
+struct CloseCheck {
+    database: PathBuf,
+    root: PathBuf,
+    writer: storage::StorageHandle,
+    recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
+}
+
+fn checker(
+    sidebar: Option<PathBuf>,
+    close_check: Option<CloseCheck>,
+) -> Arc<ArchiveAuthorizationChecker> {
     Arc::new(move |thread: &str| {
         let Some(path) = &sidebar else {
             return Err(io::Error::other(
@@ -33,11 +50,8 @@ pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
         let document = SidebarStore::new(path.clone())
             .read_unlocked()
             .map_err(|error| io::Error::other(format!("shared sidebar unreadable: {error}")))?;
-        match document
-            .sidebar
-            .resolve_states()
-            .get(&ThreadId::new(thread))
-        {
+        let id = ThreadId::new(thread);
+        match document.sidebar.resolve_states().get(&id) {
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "thread is not in the shared sidebar; keeping the scratch",
@@ -45,7 +59,50 @@ pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
             Some(state) if !state.is_resolved() => Err(io::Error::other(
                 "thread family is unresolved; keeping the scratch",
             )),
-            Some(state) => Ok(state.archived),
+            Some(state) if state.archived => Ok(ArchiveAuthorization::Ordinary),
+            Some(_) => {
+                if !document
+                    .sidebar
+                    .resolve_effective_states()
+                    .get(&id)
+                    .is_some_and(|s| s.archived)
+                {
+                    return Ok(ArchiveAuthorization::Retain);
+                }
+                let Some(check) = &close_check else {
+                    return Ok(ArchiveAuthorization::Retain);
+                };
+                if check
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|d| d.has_pending_work())
+                {
+                    return Ok(ArchiveAuthorization::Retain);
+                }
+                let db =
+                    storage::Database::open_read_only(&check.database).map_err(io::Error::other)?;
+                let binding = runtime::thread_retention::check_binding(
+                    &db,
+                    runtime::thread_retention::BindingPaths {
+                        ownership_root: &check.root,
+                        sidebar_path: path,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                if binding != runtime::thread_retention::BindingStatus::Bound {
+                    return Ok(ArchiveAuthorization::Retain);
+                }
+                crate::areas::workspace::close_archive::observe_close_cleanup(
+                    &document.sidebar,
+                    &id,
+                    &db,
+                    &check.writer,
+                )
+                .map(|close| {
+                    close.map_or(ArchiveAuthorization::Retain, ArchiveAuthorization::Close)
+                })
+                .map_err(io::Error::other)
+            }
         }
     })
 }
@@ -54,4 +111,23 @@ pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
 /// before archive hints can arrive.
 pub fn install(archive: &ArchiveService, sidebar: Option<PathBuf>) {
     archive.set_checker(sidebar_checker(sidebar));
+}
+
+pub(crate) fn install_close_checker(
+    archive: &ArchiveService,
+    sidebar: PathBuf,
+    database: PathBuf,
+    ownership_root: PathBuf,
+    writer: storage::StorageHandle,
+    recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
+) {
+    archive.set_authorization_checker(checker(
+        Some(sidebar),
+        Some(CloseCheck {
+            database,
+            root: ownership_root,
+            writer,
+            recovery,
+        }),
+    ));
 }

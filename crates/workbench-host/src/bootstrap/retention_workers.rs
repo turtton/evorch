@@ -54,6 +54,7 @@ impl BootstrappedHost {
                 after_days: self.config.storage.thread_retention.auto_archive_after_days,
             },
         )
+        .with_close_recovery(self.recovery_diagnostics.clone())
         .with_tool_body_policy(
             self.config
                 .storage

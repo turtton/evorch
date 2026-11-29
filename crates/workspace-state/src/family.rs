@@ -4,7 +4,8 @@
 //! top ancestor: forks, rewound versions, escalated conversations, lanes a lead
 //! manages and their descendants (a detached lane starts a family of its own). Its key is that top ancestor's ID, which does not depend on the
 //! version shown or on the thread in view. The family owns **one** archive series and
-//! **one** pin series ([`FamilyState`]); a thread record holds no state of its own.
+//! **one** pin series ([`FamilyState`]). Close reasons overlay this state per
+//! lane subtree, without becoming a family edit.
 //!
 //! * Archiving, restoring, pinning and unpinning are the only edits of a state, and
 //!   each numbers its own series (done under the sidebar save lock by the host).
@@ -13,7 +14,7 @@
 //! * `archived`, `archived_at` and `pinned` on [`ThreadRecord`] are a derived cache for
 //!   the views that read a record; [`SidebarState::refresh_derived`] is their only
 //!   writer. Anything that must agree with the sidebar (the database projection, the
-//!   retention input, the display) takes [`SidebarState::resolve_states`] instead.
+//!   retention input, the display) takes [`SidebarState::resolve_effective_states`] instead.
 //! * A thread whose family cannot be found (missing parent, cycle) is *unresolved*:
 //!   it has no state, it is never deleted and nothing is projected for it.
 
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{SidebarState, ThreadError, ThreadId};
+use crate::{LaneCloseArchive, LaneLink, SidebarState, ThreadError, ThreadId};
 
 /// The newest sidebar version: families own the archive and pin state.
 pub(crate) const FAMILY_SCHEMA_VERSION: u32 = 2;
@@ -129,6 +130,15 @@ impl ResolvedState {
     }
 }
 
+/// The last effective state saved for a thread affected by a close. The manual
+/// family CAS does not read this series, even after the close has been cleared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveArchive {
+    pub archived: bool,
+    pub at_ns: Option<i64>,
+    pub revision: u64,
+}
+
 /// What a one-time conversion of an older sidebar did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -195,8 +205,7 @@ impl SidebarState {
         keys
     }
 
-    /// The state of every thread. The one resolution function: the display cache, the
-    /// database projection, the retention input and the schedule all read this.
+    /// The ordinary family state of every thread, without any lane close overlay.
     #[must_use]
     pub fn resolve_states(&self) -> BTreeMap<ThreadId, ResolvedState> {
         let states: BTreeMap<&ThreadId, &FamilyState> = self
@@ -243,6 +252,168 @@ impl SidebarState {
                 (id, resolved)
             })
             .collect()
+    }
+
+    /// Saved lane links on this thread's upward path, including the thread itself.
+    /// An incomplete or cyclic path provides no cleanup authority.
+    pub fn resolved_lane_path(&self, id: &ThreadId) -> Option<Vec<(&ThreadId, &LaneLink)>> {
+        let threads: BTreeMap<_, _> = self.threads.iter().map(|t| (&t.id, t)).collect();
+        let mut seen = BTreeSet::new();
+        let mut lanes = Vec::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let record = threads.get(id)?;
+            if !seen.insert(&record.id) || self.parent_conflicts.contains(id) {
+                return None;
+            }
+            if let Some(lane) = &record.lane {
+                lanes.push((&record.id, lane));
+            }
+            next = record.tree_parent();
+        }
+        Some(lanes)
+    }
+
+    /// Walk downward: a lane's close must never reach its parent or siblings.
+    pub fn subtree(&self, root: &ThreadId) -> BTreeSet<ThreadId> {
+        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for thread in &self.threads {
+            if let Some(parent) = thread.tree_parent() {
+                children.entry(parent).or_default().push(&thread.id);
+            }
+        }
+        let mut pending = vec![root];
+        let mut ids = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if ids.insert(id.clone())
+                && let Some(children) = children.get(id)
+            {
+                pending.extend(children);
+            }
+        }
+        ids
+    }
+
+    fn close_reasons(&self) -> BTreeMap<ThreadId, i64> {
+        if !self
+            .threads
+            .iter()
+            .any(|t| t.lane.as_ref().is_some_and(|l| l.close_archive.is_some()))
+        {
+            return BTreeMap::new();
+        }
+        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for thread in &self.threads {
+            if let Some(parent) = thread.tree_parent() {
+                children.entry(parent).or_default().push(&thread.id);
+            }
+        }
+        let mut closed = BTreeMap::new();
+        for thread in &self.threads {
+            if let Some(LaneCloseArchive { at_ns, .. }) =
+                thread.lane.as_ref().and_then(|l| l.close_archive.as_ref())
+            {
+                let mut pending = vec![&thread.id];
+                while let Some(id) = pending.pop() {
+                    if closed.get(id).is_some_and(|at| at <= at_ns) {
+                        continue;
+                    }
+                    closed.insert(id.clone(), *at_ns);
+                    if let Some(children) = children.get(id) {
+                        pending.extend(children);
+                    }
+                }
+            }
+        }
+        closed
+    }
+
+    /// Thread view and DB projection; the family series remains independent.
+    pub fn resolve_effective_states(&self) -> BTreeMap<ThreadId, ResolvedState> {
+        let mut states = self.resolve_states();
+        let reasons = self.close_reasons();
+        for thread in &self.threads {
+            if let Some(state) = states.get_mut(&thread.id).filter(|s| s.is_resolved()) {
+                let close_at = reasons.get(&thread.id).copied();
+                let archived = state.archived || close_at.is_some();
+                if let Some(saved) = thread
+                    .effective_archive
+                    .as_ref()
+                    .filter(|s| s.archived == archived)
+                {
+                    state.archived_at = saved.at_ns.map(|at| at.div_euclid(1_000_000_000));
+                    state.archive_revision = saved.revision;
+                } else if !state.archived {
+                    state.archived_at = close_at.map(|at| at.div_euclid(1_000_000_000));
+                }
+                state.archived = archived;
+            }
+        }
+        states
+    }
+
+    /// Settle close-affected threads before saving. Missing fields start from
+    /// their ordinary family state, not from inferred close history.
+    pub fn settle_effective_archive(
+        &mut self,
+        floor: &dyn Fn(&ThreadId) -> u64,
+    ) -> Result<(), &'static str> {
+        self.settle_effective_archive_matching(floor, |_| true)
+    }
+
+    pub fn settle_effective_archive_matching(
+        &mut self,
+        floor: &dyn Fn(&ThreadId) -> u64,
+        include: impl Fn(&ThreadId) -> bool,
+    ) -> Result<(), &'static str> {
+        let family = self.resolve_states();
+        let reasons = self.close_reasons();
+        for thread in &mut self.threads {
+            if !include(&thread.id) {
+                continue;
+            }
+            let Some(state) = family.get(&thread.id).filter(|s| s.is_resolved()) else {
+                continue;
+            };
+            let close_at = reasons.get(&thread.id).copied();
+            if close_at.is_none() && thread.effective_archive.is_none() {
+                continue;
+            }
+            let family_at = state.archived_at.map(|at| at.saturating_mul(1_000_000_000));
+            let old = thread
+                .effective_archive
+                .clone()
+                .unwrap_or(EffectiveArchive {
+                    archived: state.archived,
+                    at_ns: family_at,
+                    revision: state.archive_revision,
+                });
+            let archived = state.archived || close_at.is_some();
+            let lower = old.revision.max(floor(&thread.id));
+            let revision = if old.archived != archived {
+                lower
+                    .checked_add(1)
+                    .filter(|r| i64::try_from(*r).is_ok())
+                    .ok_or("effective archive revision exhausted")?
+                    .max(state.archive_revision)
+            } else {
+                lower
+            };
+            let at_ns = if archived == old.archived {
+                old.at_ns
+            } else if archived {
+                if state.archived { family_at } else { close_at }
+            } else {
+                None
+            };
+            thread.effective_archive = Some(EffectiveArchive {
+                archived,
+                at_ns,
+                revision,
+            });
+        }
+        self.refresh_derived();
+        Ok(())
     }
 
     /// The family `id` belongs to.
@@ -292,7 +463,7 @@ impl SidebarState {
         for key in independent {
             self.family_entry(&key);
         }
-        let states = self.resolve_states();
+        let states = self.resolve_effective_states();
         for thread in &mut self.threads {
             let state = states.get(&thread.id);
             thread.archived = state.is_some_and(|state| state.archived);

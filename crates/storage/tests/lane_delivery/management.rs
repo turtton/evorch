@@ -406,8 +406,15 @@ fn monitor_failure_cas_never_overwrites_ready_progress_or_new_report() {
             }
             _ => {}
         }
+        let observed = f.h().observe_close_cleanup().unwrap();
         let result = f.h().append_lane_monitor_failure(req).unwrap();
         assert_eq!(result.is_some(), change == "none");
+        if result.is_some() {
+            assert!(
+                !observed.is_current(),
+                "the harness report can clear a close"
+            );
+        }
         let reports = f.h().lane_reports("lane-1", 0, 20).unwrap();
         if change == "ready" {
             assert_eq!(reports.len(), 1);

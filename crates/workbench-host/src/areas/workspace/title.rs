@@ -128,14 +128,7 @@ impl Service {
             .map_err(|e| e.to_string())?;
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
-        self.publish(&super::Done {
-            applied: super::Applied {
-                revision: super::Revision(0),
-                changed: true,
-                project: None,
-            },
-            access: false,
-        });
+        self.publish();
         Ok(Saved::Titled)
     }
 }

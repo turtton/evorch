@@ -12,14 +12,50 @@ pub fn load(
     config: &storage::StorageConfig,
     projects: &dyn ProjectDirectory,
 ) -> Result<BindingTable, storage::StorageError> {
+    load_with_sidebar(config, projects, None)
+}
+
+/// A matching saved effective projection can distinguish a close-only mirror
+/// from a manual archive. It does not create any binding that the ordinary
+/// unarchived path could not have supplied.
+pub fn load_with_sidebar(
+    config: &storage::StorageConfig,
+    projects: &dyn ProjectDirectory,
+    sidebar: Option<&std::path::Path>,
+) -> Result<BindingTable, storage::StorageError> {
     let db = storage::Database::open(config)?;
+    let close_only = sidebar
+        .and_then(|path| {
+            workspace_state::SidebarStore::new(path)
+                .read_unlocked()
+                .ok()
+        })
+        .map(|document| {
+            let family = document.sidebar.resolve_states();
+            document
+                .sidebar
+                .threads
+                .into_iter()
+                .filter_map(|thread| {
+                    let ordinary = family.get(&thread.id)?;
+                    let effective = thread.effective_archive?;
+                    (ordinary.is_resolved() && !ordinary.archived && effective.archived)
+                        .then(|| (thread.id.to_string(), effective.revision))
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
     let mut bindings = BTreeMap::new();
     for (project, root) in projects.entries() {
         let mut cursor = None;
         loop {
             let page = db.threads_in_project(&root.to_string_lossy(), cursor.as_ref(), 200)?;
             for thread in page.threads {
-                if thread.archived || thread.superseded {
+                if thread.superseded
+                    || (thread.archived
+                        && close_only.get(&thread.thread_id).copied() != thread.archive_revision)
+                    || (thread.archived && thread.archive_revision.is_none())
+                {
                     continue;
                 }
                 let Some(run) = thread

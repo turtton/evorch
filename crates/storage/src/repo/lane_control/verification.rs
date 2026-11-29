@@ -404,10 +404,15 @@ fn review_snapshot(
 }
 pub(crate) fn close_lane(conn: &Connection, r: CloseLane) -> Result<LaneCloseResult, StorageError> {
     let tx = tx(conn)?;
-    let result = close_lane_in(&tx, r)?;
+    let result = close_lane_in(&tx, r, CloseArchive::Explicit)?;
     tx.commit()?;
     Ok(result)
 }
+pub(crate) enum CloseArchive {
+    Explicit,
+    Maintenance,
+}
+
 /// The close itself, inside a transaction the caller owns and commits. Everything a
 /// close records (the close row, `current_close_id`, the Closed notification) is
 /// written here, so a caller that batches several closes keeps them atomic without a
@@ -415,6 +420,7 @@ pub(crate) fn close_lane(conn: &Connection, r: CloseLane) -> Result<LaneCloseRes
 pub(crate) fn close_lane_in(
     tx: &Connection,
     r: CloseLane,
+    archive: CloseArchive,
 ) -> Result<LaneCloseResult, StorageError> {
     let note = r.note.trim();
     if note.is_empty() || note.len() > LANE_CLOSE_NOTE_MAX_BYTES {
@@ -543,13 +549,14 @@ pub(crate) fn close_lane_in(
         outcome: LaneCloseOutcome::Closed,
     };
     tx.execute(
-        "INSERT INTO lane_closes(close_id,lane_id,verification_id,kind,payload) VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO lane_closes(close_id,lane_id,verification_id,kind,payload,archive_at_ns) VALUES (?1,?2,?3,?4,?5,?6)",
         params![
             result.close_id,
             l.lane_id,
             r.verification_id.map(|id| id.to_string()),
             r.kind.as_str(),
-            bounded(&result, 32768)?
+            bounded(&result, 32768)?,
+            matches!(archive, CloseArchive::Explicit).then_some(r.at_ns),
         ],
     )?;
     tx.execute(

@@ -180,6 +180,8 @@ impl CommandHost {
             let document = store.read(&lock).map_err(|_| {
                 reject_error(RejectKind::Unavailable, "attachment sidebar unavailable")
             })?;
+            // Close-only cleanup needs the recovery-aware retention owner and
+            // its run/shell usage gate, neither of which is ready at startup.
             removed.extend(
                 document
                     .sidebar
@@ -279,7 +281,15 @@ impl CommandHost {
             return Ok(None);
         }
         let root = self.attachment_service()?.root().clone();
-        self.check_attachment_thread_active(&chat.thread_id)?;
+        let native = chat
+            .attachments
+            .iter()
+            .any(|a| matches!(a, ChatAttachment::Native(_)));
+        if native {
+            // Native drafts upload before the send takes its final attachment
+            // lock. They cannot use the existing-upload exception.
+            self.check_attachment_thread_active(&chat.thread_id)?;
+        }
         let thread = workbench_protocol::ids::ThreadId::new(chat.thread_id.clone())
             .map_err(|_| reject_error(RejectKind::Invalid, "invalid attachment thread"))?;
         let project_root = chat
@@ -320,7 +330,20 @@ impl CommandHost {
             };
             ids.push(reference.id);
         }
-        let lock = self.lock_active_attachment_thread(&root, &chat.thread_id)?;
+        let lock = if native {
+            self.lock_active_attachment_thread(&root, &chat.thread_id)?
+        } else {
+            let lock = root.lock_thread(&chat.thread_id).map_err(|_| {
+                reject_error(RejectKind::Unavailable, "attachment lock unavailable")
+            })?;
+            crate::attachments::AttachmentAuthorizer {
+                runtime: self.service.runtime().clone(),
+                sidebar: self.lane_sidebar_path.clone(),
+            }
+            .check_uploaded_send(&chat.thread_id)?;
+            self.areas.workspace.check_uploaded_send(&chat.thread_id)?;
+            lock
+        };
         let committed = self
             .attachment_service()?
             .commit_locked(&project, &thread, &ids)?;

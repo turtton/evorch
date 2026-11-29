@@ -346,10 +346,25 @@ fn execution_release_forgets_its_incarnation_but_preserves_the_epoch_on_resume()
     assert_eq!(resumed_epoch, epoch + 1);
     // Even after the resumed user leaves, a snapshot from before that resume
     // cannot detach the tree. Removing the execution lookup must not reset it.
-    assert!(scratch.detach_archived("thread", epoch).unwrap().is_none());
+    assert!(
+        scratch
+            .detach_archived(
+                "thread",
+                epoch,
+                super::super::archive::ArchiveAuthorization::Ordinary
+            )
+            .unwrap()
+            .is_none()
+    );
     assert!(path.exists());
     assert_eq!(
-        scratch.detach_archived("thread", resumed_epoch).unwrap(),
+        scratch
+            .detach_archived(
+                "thread",
+                resumed_epoch,
+                super::super::archive::ArchiveAuthorization::Ordinary
+            )
+            .unwrap(),
         Some(true)
     );
     assert!(!path.exists());
@@ -373,14 +388,26 @@ fn exhausted_epoch_or_notice_counter_keeps_the_tree_without_wrapping() {
             assert!(scratch.archive_snapshot("thread").is_none());
             assert!(
                 scratch
-                    .detach_archived("thread", u64::MAX)
+                    .detach_archived(
+                        "thread",
+                        u64::MAX,
+                        super::super::archive::ArchiveAuthorization::Ordinary
+                    )
                     .unwrap()
                     .is_none()
             );
             assert_eq!(scratch.lock().usage[&key].epoch, u64::MAX);
         } else {
             scratch.lock().archived.insert(key.name(), u64::MAX);
-            assert!(scratch.detach_archived("thread", 0).is_err());
+            assert!(
+                scratch
+                    .detach_archived(
+                        "thread",
+                        0,
+                        super::super::archive::ArchiveAuthorization::Ordinary
+                    )
+                    .is_err()
+            );
             assert_eq!(scratch.lock().archived[&key.name()], u64::MAX);
         }
         assert_eq!(std::fs::read_to_string(path.join("keep")).unwrap(), "keep");

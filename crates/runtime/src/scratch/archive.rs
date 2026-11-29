@@ -10,16 +10,99 @@ use std::{
 };
 /// Saved shared-sidebar archive state, queried only by the archive worker.
 pub type ScratchArchiveChecker = dyn Fn(&str) -> io::Result<bool> + Send + Sync;
-pub(crate) type Checker = Arc<ScratchArchiveChecker>;
+pub type ArchiveAuthorizationChecker =
+    dyn Fn(&str) -> io::Result<ArchiveAuthorization> + Send + Sync;
+pub(crate) type Checker = Arc<ArchiveAuthorizationChecker>;
+
+#[derive(Debug)]
+pub enum ArchiveAuthorization {
+    Retain,
+    Ordinary,
+    Close(storage::CloseCleanupObservation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupTarget {
+    Scratch,
+    Attachments,
+}
+
+#[cfg(feature = "idle-test-support")]
+type CleanupHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(feature = "idle-test-support")]
+#[derive(Default)]
+pub(super) struct CloseCleanupPause(Mutex<Option<(CleanupTarget, CleanupHook)>>);
+
+#[cfg(feature = "idle-test-support")]
+impl std::fmt::Debug for CloseCleanupPause {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("CloseCleanupPause")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "idle-test-support")]
+impl CloseCleanupPause {
+    fn run(&self, target: CleanupTarget) {
+        let pause = {
+            let mut pending = lock(&self.0);
+            if pending
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == target)
+            {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, hook)) = pause {
+            hook();
+        }
+    }
+}
+
+impl ThreadScratch {
+    #[cfg(feature = "idle-test-support")]
+    pub fn before_next_close_cleanup_for_test(
+        &self,
+        target: CleanupTarget,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *lock(&self.before_close_cleanup.0) = Some((target, Box::new(hook)));
+    }
+
+    pub(super) fn publish_archive<T>(
+        &self,
+        _target: CleanupTarget,
+        authority: ArchiveAuthorization,
+        idle: impl FnOnce(&super::State) -> bool,
+        publish: impl FnOnce(&mut super::State) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        #[cfg(feature = "idle-test-support")]
+        if matches!(authority, ArchiveAuthorization::Close(_)) {
+            self.before_close_cleanup.run(_target);
+        }
+        let mut state = self.lock();
+        if !idle(&state) {
+            return Ok(None);
+        }
+        // One linearization point for both file operations. If an invalidating
+        // write has started, its old authorization cannot reach publication.
+        match authority {
+            ArchiveAuthorization::Ordinary => publish(&mut state).map(Some),
+            ArchiveAuthorization::Close(observed) if observed.is_current() => {
+                publish(&mut state).map(Some)
+            }
+            ArchiveAuthorization::Retain | ArchiveAuthorization::Close(_) => Ok(None),
+        }
+    }
+}
 
 /// Conservative archive authorization/rename supplied by the current runtime authority.
 /// The worker owns scheduling and I/O isolation; this callback must revalidate
 /// before mutating scratch. It does not authorize runs or manufacture permits.
-pub type ArchiveAttempt = dyn Fn(
-        &str,
-        Option<&Arc<ScratchArchiveChecker>>,
-        Option<&TombstoneGuard>,
-    ) -> Result<bool, ArchiveError>
+pub type ArchiveAttempt = dyn Fn(&str, Option<&Checker>, Option<&TombstoneGuard>) -> Result<bool, ArchiveError>
     + Send
     + Sync;
 
@@ -67,6 +150,15 @@ impl ArchiveService {
         })
     }
     pub fn set_checker(&self, checker: Arc<ScratchArchiveChecker>) {
+        self.set_authorization_checker(Arc::new(move |thread| {
+            Ok(if checker(thread)? {
+                ArchiveAuthorization::Ordinary
+            } else {
+                ArchiveAuthorization::Retain
+            })
+        }));
+    }
+    pub fn set_authorization_checker(&self, checker: Checker) {
         lock(&self.state).checker = Some(checker);
         let _ = self.wake.try_send(());
     }
@@ -212,17 +304,18 @@ pub fn authority(
                 return Ok(false);
             };
             let deleted = tombstones.is_some_and(|guard| guard.check_thread(thread).is_err());
-            if !deleted {
+            let authorization = if deleted {
+                ArchiveAuthorization::Ordinary
+            } else {
                 let Some(checker) = checker else {
                     return Ok(false);
                 };
-                if !checker(thread)? {
-                    return Ok(true);
+                match checker(thread)? {
+                    ArchiveAuthorization::Retain => return Ok(true),
+                    authorized => authorized,
                 }
-            }
-            // The epoch and every run/shell user are checked again under the
-            // publication gate, immediately before detaching this one namespace.
-            let result = scratch.detach_archived(thread, epoch)?;
+            };
+            let result = scratch.detach_archived(thread, epoch, authorization)?;
             if result == Some(true) {
                 scratch.wake_trash()?;
             }

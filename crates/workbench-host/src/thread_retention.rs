@@ -47,6 +47,8 @@ pub struct AutoArchiveCoordinator {
     pub(crate) policy: AutoArchivePolicy,
     pub(crate) after_family: Option<String>,
     pub(crate) cleanup_after: Option<String>,
+    close_projection_after: Option<String>,
+    recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
     stopped: bool,
     last_holds: BTreeMap<&'static str, usize>,
     online_policy: Option<storage::thread_retention::ThreadRetentionPolicy>,
@@ -72,6 +74,8 @@ impl AutoArchiveCoordinator {
             policy,
             after_family: None,
             cleanup_after: None,
+            close_projection_after: None,
+            recovery: None,
             stopped: false,
             last_holds: BTreeMap::new(),
             online_policy: None,
@@ -89,6 +93,17 @@ impl AutoArchiveCoordinator {
             #[cfg(feature = "test-support")]
             before_archive_save: None,
         }
+    }
+    pub(crate) fn with_close_recovery(
+        mut self,
+        recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
+    ) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    pub(crate) fn recovery_pending(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|d| d.has_pending_work())
     }
     /// Runs between the family decision and the admission re-check (a test places an
     /// admission exactly there).
@@ -138,6 +153,7 @@ impl AutoArchiveCoordinator {
             return report;
         }
         let binding = host.areas.workspace.auto_archive_binding();
+        let workspace = host.areas.workspace.close_projection_source();
         drop(host);
         // Connection setup, filesystem durability and the writer ACK are outside the host mutex.
         let db = match storage::Database::open(&self.config) {
@@ -170,6 +186,20 @@ impl AutoArchiveCoordinator {
                 }
             }
         });
+        match db.pending_close_projection_after(self.close_projection_after.as_deref()) {
+            Ok(Some(lane)) if cleanup_bound => {
+                self.close_projection_after = Some(lane.clone());
+                match workspace.project_pending_close(&db, &lane, !self.recovery_pending()) {
+                    Ok(hints) => report.scratch_hints += hints,
+                    Err(error) => report.failure(error),
+                }
+                self.log(&report);
+                return report;
+            }
+            Ok(Some(_)) => report.hold("BindingMismatch"),
+            Ok(None) => self.close_projection_after = None,
+            Err(error) => report.failure(error),
+        }
         self.tool_body_tick(host_arc, authority, &db, now_ns, cleanup_bound, &mut report);
         if self.online_policy.is_some() {
             let deleting = self.delete_turn;
@@ -195,11 +225,12 @@ impl AutoArchiveCoordinator {
         }
         host.areas
             .workspace
-            .auto_archive_tick(self, &db, now_ns, &mut report, cleanup_bound);
+            .auto_archive_tick(self, &db, now_ns, &mut report);
         drop(host);
         report.host_lock_ns = report
             .host_lock_ns
             .max(u64::try_from(locked.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        workspace.archive_cleanup_tick(self, &db, &mut report, cleanup_bound);
         self.log(&report);
         report
     }

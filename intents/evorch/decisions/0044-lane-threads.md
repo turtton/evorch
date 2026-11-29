@@ -318,6 +318,9 @@ artifact revision の有無・一致、clean な checkout、PR facts（[ADR 0043
 
 `close_id` は `(lane, kind, management_revision, request_revision, ready_seq)` から決まる。同じ引数の再送は同じ `close_id` と `already_closed` を返し、行も通知も増やさない（最初の close の記録が残る）。lane への新しい入力、新しい Report、brief／management の変更があれば現在の close は解除されて `request_revision` が進み、古い引数の再送は `stale_request` 等で拒否して現在の revision（`current`）を返す。
 
+新たに成立した明示 close は lane とその sidebar 子孫を archive し、PR 監視・auto-fix を停止する。一時 scratch と添付は利用中でないことを確認してから回収する。解除後は未着手の close 由来の回収を行わない。過去の close と maintenance の一括 close は対象外。
+回収の最終判定は core の writer fence に依拠する。[ストレージ保守の契約](../../../docs/storage-maintenance.md) に従い、writer lease を守らない書き込みは保証対象外とする。
+
 #### `lane_verify`（任意の補助）
 
 - `lane_verify` は任意の判断補助とする。Ready に固定参照（フル commit SHA、PR URL、または 64 MiB 以下の単一通常ファイルの SHA-256 等）を付けるのは推奨にとどめ、必須にしない。
@@ -328,7 +331,7 @@ artifact revision の有無・一致、clean な checkout、PR facts（[ADR 0043
 
 #### 人間による close と破棄
 
-- 人間による close（`human_closed`）と破棄（`discarded`）は、**台帳上の終結だけ**を行う（run の停止、thread／worktree の削除、detach は別の操作。PR #566）。
+- 人間による close（`human_closed`）と破棄（`discarded`）も明示 close として扱う（run の停止、thread／worktree の削除、detach は別の操作。PR #566）。
 - verified close（設けない）や `lead_closed` とは区別して記録する（人間は Ready がない状態でも終結できる）。
 - 実行経路は、認証済みの人間が使う wire 経路（`Command::CloseLane`、namespace `lanes/close_lane`、host が provenance を付与）と、GUI の Close…／Discard… の確認画面（理由 `note` の入力が必須、成果物の参照等を参考情報として表示）から実行できる。agent の tool、MCP、dispatch からは到達できない（信頼された host 経路 `HumanLaneManagement::close_lane_as`、`Actor::Human` のみ許可。PR #566）。
 
@@ -340,7 +343,7 @@ detached はこの管理から外れる。既存 goal checks や通常のレビ�
 
 - lead 配下に入れ子表示する。
 - 配下の lane は最新更新順。
-- lane 単体の pin/archive は持たない。
+- lane 単体の手動 pin/archive は持たない。実効 archive は family の archive または現在の明示 close で決まり、close は lead や兄弟 lane に波及しない。
 - 現行 family と同じく lead の pin/archive 操作に従う。
 
 **detached**
@@ -354,7 +357,13 @@ detached はこの管理から外れる。既存 goal checks や通常のレビ�
 - pin または archive 中の detached lane は再 attach できない。ドロップ時に理由を表示して拒否し、先に pin/archive を解除する。
 - 再 attach 後は managed lane として lead family に従い、単体 pin/archive を持たない。
 
-immutable な作成元と、現在の表示親・管理親を分離する。GUI、mirror、retention は同じ有効 family 解決規則を使う。古い sidebar 保存で管理関係を復活させない。
+immutable な作成元と、現在の表示親・管理親を分離する。GUI、mirror、retention は thread の実効 archive を使う。family の手動操作は元の family 単位のままとする。
+
+| 読み手 | archive の扱い |
+|---|---|
+| thread 検索、thread の子一覧 | thread の実効 archive。close 済み lane も通常の archive 済み thread と同様に除外する |
+
+古い sidebar 保存で管理関係を復活させない。
 
 ### 11. 監視と要対応一覧
 
@@ -549,7 +558,7 @@ detach は management revision を更新し、以下を一つの管理遷移と�
 | fork/rewind 後の管理対象 | lane 作成不可 scope を維持。台帳が追う現行 root/version を一つに定める。未対応操作は明示拒否 |
 | stall/nudge 閾値 | configurable、episode 単位。作業時間制限にはしない |
 | PR/CI 証拠 adapter | [ADR 0043](0043-pull-request-integration.md) の Fresh 定義を維持し、lane では強制 gate ではなく状態つきの参考情報（`pr_context` / `pr_evidence` と `caveats`）として使う |
-| 人間による close／破棄の範囲 | 台帳上の終結（`human_closed` / `discarded`）のみを行い、run の停止、thread／worktree の削除、detach は別操作とする（GUI 操作画面の接続時にユーザー最終確認） |
+| 人間による close／破棄の範囲 | 明示 close として扱う。run の停止、thread／worktree の削除、detach は別操作 |
 | 未回収 lane 進捗の抑止閾値 | Phase 4B の初期閾値は 100。初期値 100 と 20 の比較は Phase 4E で評価し、既定値を 20 へ変更するにはユーザーの追加確認を要する |
 | cursor 保持期間 | bounded な snapshot 保持と明示的 `stale_cursor`。現在の権限検査は省略しない |
 | 単一コア構成への移行 | [ADR 0024](0024-process-owner-claim.md) 廃止・コア集約（thread-9gkyvvvf）確定時の、`recover_unstarted_lanes` / `bind_lane_root` や wake 往復・NACK 処理のコア側移管 |

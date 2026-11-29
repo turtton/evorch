@@ -26,10 +26,18 @@ use workbench_protocol::namespaces::{
 };
 use workbench_protocol::queries::{Query, QueryReply};
 
+#[path = "lane_continuation/close_archive.rs"]
+mod close_archive;
+
 const LEAD: &str = "lead";
 const OBJECTIVE_LINE: &str = "Investigate the flaky   build";
 const TITLE: &str = "Investigate the flaky build";
 const FOLLOW_UP: &str = "please also check the second target";
+
+struct BlockedTurn {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
 
 /// A run with a scripted tool call makes it once, a run listed in `finishing` ends its turn
 /// with `finish`, and every other turn only says it is idle and waits. The prefix of the
@@ -40,6 +48,7 @@ struct Model {
     finishing: Mutex<std::collections::HashSet<String>>,
     /// The messages each run was sent, in request order.
     requests: Mutex<HashMap<String, Vec<Vec<serde_json::Value>>>>,
+    blocked: Mutex<HashMap<String, BlockedTurn>>,
 }
 
 #[async_trait::async_trait]
@@ -62,6 +71,11 @@ impl AgentModel for Model {
                     .map(|message| serde_json::to_value(message).unwrap())
                     .collect(),
             );
+        let blocked = self.blocked.lock().unwrap().remove(&invocation.run_id);
+        if let Some(blocked) = blocked {
+            blocked.entered.send(()).unwrap();
+            blocked.release.await.unwrap();
+        }
         let scripted = self.scripted.lock().unwrap().remove(&invocation.run_id);
         let finish = self.finishing.lock().unwrap().contains(&invocation.run_id);
         let tool = scripted.or_else(|| {
@@ -350,6 +364,145 @@ impl Core {
             .and_then(|lane| lane.root_run_id)
             .expect("a started lane has a root")
     }
+}
+
+// Exercise the real branch ingress and runtime seed path: a lane attachment in the
+// sidebar is not a Waiting receipt's DB ancestry, and a runtime fork keeps lane scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_and_its_runtime_history_fork_are_not_retained_waiting_roots() {
+    use workbench_protocol::{ErrorCode, commands::ForkSeed, wire::MessageCount};
+    let mut core = Core::open().await;
+    let lead = core.send("lead", LEAD, ComposerRole::Orchestrator, "coordinate");
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let rt = core.boot.runtime.clone();
+    let lane = rt.open_lane(lead, "fixture-lane", brief()).unwrap();
+    let root = lane.root_run_id;
+    core.phase(&[root], AgentRunPhase::Waiting).await;
+    let (project, count) = rt
+        .with_storage_reader(|db| {
+            let lead = db.thread(LEAD)?.unwrap();
+            let row = db.thread(&lane.thread_id)?.unwrap();
+            assert_eq!(row.parent_thread_id, None);
+            let record = db.run_context(&root.to_string())?.unwrap();
+            let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+            let count = messages
+                .iter()
+                .filter(|m| m.role != providers::Role::System)
+                .count() as u64;
+            assert!(count > 0);
+            Ok((ProjectId::new(lead.project_id.unwrap()).unwrap(), count))
+        })
+        .unwrap()
+        .unwrap();
+    for id in ["fork", "rewind"] {
+        let reply = core.backend.request(
+            RequestEnvelope {
+                request_id: RequestId::new(id).unwrap(),
+                session_id: SessionId::new("session").unwrap(),
+                body: RequestBody::Command(Command::Conversation(
+                    ConversationCommand::BranchThread {
+                        project: project.clone(),
+                        thread: ThreadId::new(id).unwrap(),
+                        fork_seed: ForkSeed {
+                            source_run_id: workbench_protocol::ids::RunId::new(root.to_string())
+                                .unwrap(),
+                            context_len: MessageCount(count),
+                        },
+                    },
+                )),
+            },
+            Provenance::human(Surface::Cli, ClientId::new("client").unwrap()),
+        );
+        let ReplyResult::Error(error) = reply.result else {
+            panic!("branch accepted: {id}");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    let fork = rt
+        .delegate_chat_seeded(
+            "runtime-fork",
+            runtime::Role::Orchestrator,
+            "continue at the prior boundary".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                project_root: Some(core.config_dir.clone()),
+                ..Default::default()
+            },
+            Some(runtime::ChatForkSeed {
+                source_run_id: root.to_string(),
+                context_len: count,
+            }),
+        )
+        .unwrap();
+    core.phase(&[fork], AgentRunPhase::Waiting).await;
+    for run in [root, fork] {
+        let members = rt.restart_recipe_inventory().unwrap();
+        let member = members.iter().find(|member| member.run == run).unwrap();
+        assert_eq!(member.root, run);
+        assert!(
+            member.lane,
+            "lane recipes cannot produce a retained Waiting receipt"
+        );
+    }
+    rt.with_storage_reader(|db| {
+        let row = db.thread("runtime-fork")?.unwrap();
+        assert_eq!(
+            row.parent_thread_id.as_deref(),
+            Some(lane.thread_id.as_str())
+        );
+        assert_eq!(
+            db.waiting_thread_identity("runtime-fork", &fork.to_string())?,
+            None
+        );
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+
+    let source = core.send(
+        "handoff-source",
+        "handoff-source",
+        ComposerRole::Worker,
+        "coordinate a handoff",
+    );
+    core.phase(&[source], AgentRunPhase::Waiting).await;
+    core.script(source, ContentBlock::ToolUse {
+        id: "handoff-fixture".into(),
+        name: "handoff_to_lane".into(),
+        input: serde_json::json!({"original_request":"coordinate a handoff","escalation_reason":"needs orchestration"}),
+    }, "handoff now");
+    core.phase(&[source], AgentRunPhase::Done).await;
+    let handoff = core
+        .boot
+        .storage_writer()
+        .handoff_for_source(source.to_string())
+        .unwrap()
+        .unwrap();
+    let target: RunId = handoff.target_run_id.parse().unwrap();
+    core.phase(&[target], AgentRunPhase::Waiting).await;
+    let members = rt.restart_recipe_inventory().unwrap();
+    assert!(
+        members
+            .iter()
+            .any(|m| m.root == target && m.run == target && m.lane)
+    );
+    rt.with_storage_reader(|db| {
+        let lane = db.lane(&handoff.lane_id)?.unwrap();
+        assert!(lane.lead_thread_id.is_none());
+        let row = db.thread(&lane.thread_id)?.unwrap();
+        assert_eq!(row.escalation_source_run_id, Some(source.to_string()));
+        assert!(row.parent_thread_id.is_none());
+        assert_eq!(
+            db.waiting_thread_identity(&lane.thread_id, &target.to_string())?,
+            None
+        );
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    core.boot.shutdown().await.unwrap();
 }
 
 fn brief() -> event_bus::LaneBrief {

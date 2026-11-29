@@ -5,13 +5,25 @@ use crate::{
     lanes::LaneRecord,
     threads::{ThreadUpsert, ThreadWriter},
 };
-use rusqlite::{Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarMembershipFence {
     pub topology_revision: u64,
     pub management_revisions: Vec<(String, u64)>,
+    pub closes: Vec<CloseProjection>,
+}
+
+/// The exact lane state against which a saved projection can be mirrored or ACKed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseProjection {
+    pub lane_id: String,
+    pub thread_id: String,
+    pub current_close_id: Option<String>,
+    pub archive_at_ns: Option<i64>,
+    pub request_revision: u64,
+    pub management_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +80,25 @@ impl crate::StorageHandle {
         fence: SidebarMembershipFence,
         acknowledge: bool,
     ) -> Result<usize, StorageError> {
+        self.project_sidebar(threads, fence, acknowledge, None)
+    }
+
+    pub fn project_sidebar_close(
+        &self,
+        threads: Vec<ThreadUpsert>,
+        fence: SidebarMembershipFence,
+        lane: String,
+    ) -> Result<usize, StorageError> {
+        self.project_sidebar(threads, fence, true, Some(lane))
+    }
+
+    fn project_sidebar(
+        &self,
+        threads: Vec<ThreadUpsert>,
+        fence: SidebarMembershipFence,
+        acknowledge: bool,
+        close_ack: Option<String>,
+    ) -> Result<usize, StorageError> {
         self.thread_ledger_job(move |conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if crate::repo::lane_management::topology_revision(&tx)? != fence.topology_revision {
@@ -86,7 +117,21 @@ impl crate::StorageHandle {
                     ));
                 }
             }
+            // Compare pointer and request revision too: clearing and reclosing must
+            // not ACK a file saved for the superseded reason.
+            for close in &fence.closes {
+                if close_projection(&tx, &close.lane_id)?.as_ref() != Some(close) {
+                    return Err(stale());
+                }
+            }
             let skipped = crate::repo::threads::upsert_in(&tx, ThreadWriter::Host, &threads)?;
+            if let Some(id) = close_ack {
+                let close = fence.closes.iter().find(|close| close.lane_id == id).ok_or_else(stale)?;
+                if skipped != 0 || !threads.iter().any(|thread| thread.thread_id == close.thread_id) {
+                    return Err(stale());
+                }
+                tx.execute("UPDATE lanes SET close_projection_pending=0 WHERE lane_id=?1 AND close_projection_pending=1", [&close.lane_id])?;
+            }
             if acknowledge {
                 for (id, revision) in &fence.management_revisions {
                     crate::repo::lane_management::ack_projection(&tx, id, *revision)?;
@@ -99,6 +144,39 @@ impl crate::StorageHandle {
 }
 
 impl crate::Database {
+    /// One short, consistent observation of the live lane links on a saved
+    /// sidebar path. No read transaction spans a filesystem operation.
+    pub fn close_path_projection(
+        &self,
+        lanes: &[&str],
+        thread: &str,
+    ) -> Result<Vec<CloseProjection>, StorageError> {
+        let ids =
+            serde_json::to_string(lanes).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let mut query = self.conn.prepare_cached(&format!(
+            "{CLOSE_SELECT} WHERE l.lane_id IN (SELECT value FROM json_each(?1)) AND {LIVE}
+              AND NOT EXISTS(SELECT 1 FROM thread_tombstones WHERE thread_id=?2)"
+        ))?;
+        Ok(query
+            .query_map(rusqlite::params![ids, thread], decode_close)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn close_projection(&self, lane: &str) -> Result<Option<CloseProjection>, StorageError> {
+        close_projection(&self.conn, lane)
+    }
+
+    pub fn pending_close_projection_after(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT lane_id FROM lanes WHERE close_projection_pending=1 AND lane_id>COALESCE(?1,'')
+              AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) ORDER BY lane_id LIMIT 1",
+            [after], |r| r.get(0),
+        ).optional()?)
+    }
+
     /// Read-only observation; callers fence concurrent ledger writes. Do not
     /// keep a read transaction open across a whole sidebar or across file I/O.
     pub fn sidebar_projection_snapshot(
@@ -109,32 +187,58 @@ impl crate::Database {
     }
 }
 
+const CLOSE_SELECT: &str = "SELECT l.lane_id,l.thread_id,l.current_close_id,c.archive_at_ns,l.request_revision,l.management_revision
+    FROM lanes l LEFT JOIN lane_closes c ON c.close_id=l.current_close_id AND c.lane_id=l.lane_id";
+const LIVE: &str = "l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones)";
+
+fn decode_close(row: &Row<'_>) -> rusqlite::Result<CloseProjection> {
+    Ok(CloseProjection {
+        lane_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        current_close_id: row.get(2)?,
+        archive_at_ns: row.get(3)?,
+        request_revision: row.get(4)?,
+        management_revision: row.get(5)?,
+    })
+}
+
+fn close_projection(
+    conn: &Connection,
+    lane: &str,
+) -> Result<Option<CloseProjection>, StorageError> {
+    Ok(conn
+        .prepare_cached(&format!("{CLOSE_SELECT} WHERE l.lane_id=?1 AND {LIVE}"))?
+        .query_row([lane], decode_close)
+        .optional()?)
+}
+
+fn stale() -> StorageError {
+    StorageError::LaneManagement(
+        crate::lane_management::LaneManagementError::StaleManagementRevision,
+    )
+}
+
 fn membership_snapshot(
     conn: &rusqlite::Connection,
     thread_ids: Vec<String>,
 ) -> Result<SidebarProjectionSnapshot, StorageError> {
-    let mut lanes = Vec::new();
-    let mut projection_pending = false;
+    let ids = serde_json::to_string(&thread_ids)
+        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+    let (lanes, projection_pending) = crate::repo::lanes::projection_lanes(conn, &ids)?;
     let mut revision_floors = BTreeMap::new();
-    for id in thread_ids {
-        if let Some(lane) = crate::repo::lanes::get_by_thread(conn, &id)? {
-            projection_pending |= conn.query_row(
-                "SELECT management_projection_revision < management_revision FROM lanes WHERE lane_id=?1",
-                [&lane.lane_id], |row| row.get::<_, bool>(0),
-            )?;
-            lanes.push(lane);
-        }
-        if let Some(thread) = crate::repo::threads::get(conn, &id)? {
-            revision_floors.insert(
-                id,
-                (
-                    thread.archive_revision.unwrap_or(0),
-                    thread.pin_revision.unwrap_or(0),
-                ),
-            );
-        }
+    let mut floors = conn.prepare_cached("SELECT thread_id,COALESCE(archive_revision,0),COALESCE(pin_revision,0) FROM threads WHERE thread_id IN (SELECT value FROM json_each(?1))")?;
+    for row in floors.query_map([&ids], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))? {
+        let (id, revisions) = row?;
+        revision_floors.insert(id, revisions);
     }
+    let mut closes = conn.prepare_cached(&format!(
+        "{CLOSE_SELECT} WHERE l.thread_id IN (SELECT value FROM json_each(?1)) AND {LIVE}"
+    ))?;
+    let closes = closes
+        .query_map([&ids], decode_close)?
+        .collect::<Result<_, _>>()?;
     let fence = SidebarMembershipFence {
+        closes,
         topology_revision: crate::repo::lane_management::topology_revision(conn)?,
         management_revisions: lanes
             .iter()
