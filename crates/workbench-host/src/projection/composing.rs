@@ -4,7 +4,7 @@ use event_bus::{
     AgentRunPhase, LifecycleEvent as BusLifecycle, MessageEvent, ProviderEvent, RequestPurpose,
     RunActivity,
 };
-use secret_guard::SecretRedactor;
+use secret_guard::{PrivateKeyWindow, SecretRedactor};
 use std::time::Duration;
 use tokio::time::Instant;
 use workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES;
@@ -67,6 +67,7 @@ pub(super) struct Composing {
 #[derive(Default)]
 struct Draft {
     raw: String,
+    private_keys: PrivateKeyWindow,
     head_cut: bool,
     pending: bool,
     shown: Option<String>,
@@ -81,24 +82,26 @@ impl Draft {
         if self.raw.capacity() == 0 {
             self.raw = String::with_capacity(limit);
         }
-        if delta.len() >= limit {
-            self.head_cut |= !self.raw.is_empty() || delta.len() > limit;
-            self.raw.clear();
-            self.raw.push_str(tail(delta, limit));
-        } else {
-            let keep = limit - delta.len();
-            if self.raw.len() > keep {
-                let drop = self.raw.ceil_char_boundary(self.raw.len() - keep);
-                self.raw.drain(..drop);
-                self.head_cut = true;
-            }
-            self.raw.push_str(delta);
+        let retained = tail(delta, limit);
+        let keep = limit.saturating_sub(delta.len());
+        let drop = self
+            .raw
+            .ceil_char_boundary(self.raw.len().saturating_sub(keep));
+        let discarded = drop + (delta.len() - retained.len());
+        if discarded > 0 {
+            self.private_keys
+                .discard_prefix(&self.raw, delta, discarded);
+            self.raw.drain(..drop);
+            self.head_cut = true;
         }
+        self.raw.push_str(retained);
     }
 
     fn replacement(&mut self, redactor: &SecretRedactor) -> Option<String> {
         let skip = if self.head_cut {
-            redactor.max_credential_len()
+            redactor
+                .max_credential_len()
+                .max(self.private_keys.visible_from(&self.raw))
         } else {
             0
         };

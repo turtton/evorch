@@ -1817,6 +1817,75 @@ fn composing_replay(p: &Projection) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+#[test]
+fn composing_masks_long_private_key_blocks_in_live_delivery_and_replay() {
+    let begin = ["-----", "BEGIN ", "TEST PRIVATE", " KEY", "-----"].concat();
+    let end = ["-----", "END ", "TEST PRIVATE", " KEY", "-----"].concat();
+    let unrelated_end = ["-----", "END ", "WRONG PRIVATE", " KEY", "-----"].concat();
+    let fragment = "fixture payload, not a real key";
+    let payload = format!("\n{fragment}\n").repeat(2048);
+    let before = "Public preview before the block.";
+    let after = "\nPublic preview after the block.";
+    for giant_delta in [false, true] {
+        let (rt, _dir, _store, p, _clock, _bus) = activity_fixture();
+        let mut live = p.subscribe_with_snapshot(&all(None)).unwrap();
+        let cursor = live.started.high_water;
+        let mut now = tokio::time::Instant::now();
+        p.observe_composing(&Event::new(model_boundary("run")));
+        let mut append = |text: &str| {
+            p.observe_composing(&Event::new(body_delta("run", text)));
+            p.flush_composing(now);
+            now += shell_jobs::OUTPUT_INTERVAL;
+        };
+        append(before);
+        if giant_delta {
+            append(&format!(
+                "\n{begin}{payload}{unrelated_end}\n{fragment}{end}{after}"
+            ));
+        } else {
+            let (start, rest) = begin.split_at(10);
+            append(&format!("\n{start}"));
+            append(rest);
+            for part in payload.as_bytes().chunks(4096) {
+                append(std::str::from_utf8(part).unwrap());
+            }
+            append(&format!("{unrelated_end}\n{fragment}"));
+            let (start, rest) = end.split_at(10);
+            append(start);
+            append(&format!("{rest}{after}"));
+        }
+
+        let mut replay = p.subscribe_with_snapshot(&all(Some(cursor))).unwrap();
+        assert!(replay.started.initial_page.is_none());
+        rt.block_on(async {
+            for stream in [&mut live, &mut replay] {
+                let received: Vec<_> = std::future::poll_fn(|cx| {
+                    let mut previews = Vec::new();
+                    while let std::task::Poll::Ready(Some(envelope)) =
+                        std::pin::pin!(stream.recv()).as_mut().poll(cx)
+                    {
+                        if let UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                            text: Some(text),
+                            ..
+                        }) = envelope.event
+                        {
+                            assert!(
+                                !text.contains(fragment),
+                                "raw fixture body in a composing event (giant delta: {giant_delta})"
+                            );
+                            previews.push(text);
+                        }
+                    }
+                    std::task::Poll::Ready(previews)
+                })
+                .await;
+                assert_eq!(received.first().map(String::as_str), Some(before));
+                assert_eq!(received.last().map(String::as_str), Some(after));
+            }
+        });
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_immediately() {
     use tokio::time::{Instant, advance};
