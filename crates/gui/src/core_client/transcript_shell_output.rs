@@ -153,8 +153,8 @@ impl ShellTails {
         self.entries.contains_key(key)
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// The read of `key` is about to be sent. False when the projection already asked (or

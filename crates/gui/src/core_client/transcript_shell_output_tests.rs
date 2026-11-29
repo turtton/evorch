@@ -211,7 +211,7 @@ fn retired_jobs_take_their_output_and_read_state_with_them() {
         );
     }
     assert!(!cache.shell_tails.contains(&first));
-    assert_eq!(cache.shell_tails.len(), 0);
+    assert!(cache.shell_tails.is_empty());
     assert!(
         !cache.shell_output_begin(&first),
         "a retired job is not asked"
