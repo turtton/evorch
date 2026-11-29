@@ -521,7 +521,9 @@ fn action_name(action: &Action) -> String {
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
         Action::Upload { .. } => "upload".into(),
-        Action::Feature(action) => format!("{:?} request", action.feature),
+        Action::Feature(action) | Action::PreviewOpen(action, _) => {
+            format!("{:?} request", action.feature)
+        }
         Action::Data(_) => "data".into(),
         Action::Receipts(_) => "receipts".into(),
         Action::ShellOutput { request, .. } => format!("shell output of {}", request.job_uid),
