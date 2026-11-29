@@ -7,10 +7,10 @@
 //!
 //! | Row | Condition | Result |
 //! |---|---|---|
-//! | 1 | A 2xx `text/event-stream` whose error-free `response.completed` (status `completed` or absent) holds a completed `web_search_call` with an ID and at least one safe HTTP(S) citation | [`Verdict::Success`] |
+//! | 1 | A 2xx `text/event-stream` whose error-free `response.completed` (`status` the string `completed`, or absent; a `null` or any other status is row 5) holds a completed `web_search_call` with an ID and at least one safe HTTP(S) citation | [`Verdict::Success`] |
 //! | 2 | An error-free `response.completed` arrived but the search cannot be confirmed (no qualified call, no safe citation, output that cannot be read) | [`Verdict::Unsupported`] |
 //! | 3 | HTTP 400 whose body, read to the end within [`UNSUPPORTED_BODY_LIMIT`], has `error.code == "unsupported_tool_type"` | [`Verdict::Unsupported`] |
-//! | 4 | 429, 5xx, or a timeout | [`Verdict::Retryable`] |
+//! | 4 | 429, 5xx, or a timeout (also one before any HTTP response, and one while reading a body) | [`Verdict::Retryable`] |
 //! | 5 | Anything else: an empty, truncated or non-SSE body, a `Content-Type` other than `text/event-stream` (or none), a stream without `response.completed`, `response.incomplete`, a frame or output item with a non-null `error` (found at once, whatever its event name), any other status | [`Verdict::Failed`] |
 //!
 //! Only rows 2 and 3 create [`Verdict::Unsupported`]. A call that is unfinished or has a
@@ -30,13 +30,18 @@ use crate::{HostedWebSearchCitation, HostedWebSearchResponse, ProviderError, Usa
 /// ordinary rejection.
 pub(super) const UNSUPPORTED_BODY_LIMIT: usize = 1024 * 1024;
 
-/// How much of an event stream is kept for judging. The search answer is small; a stream
-/// that exceeds this is not one the client can judge (row 5).
-pub(super) const STREAM_LIMIT: usize = 16 * 1024 * 1024;
+/// How much is held in memory while an event stream is read: the frames that matter for the
+/// judgement ([`inspect`]) and the frame being assembled. It bounds memory, not the length
+/// of the stream: deltas, comments and other frames that cannot change the result are not
+/// held, and nothing after the completed frame is read. A single frame or a set of
+/// relevant frames beyond this is not one the client can judge (row 5).
+pub(super) const HELD_LIMIT: usize = 16 * 1024 * 1024;
 
 /// What was received, as input to [`classify`].
 pub(super) struct Reply<'a> {
-    pub(super) status: u16,
+    /// `None` when no HTTP response arrived (the request could not be sent, or timed out
+    /// before the response head); `body` then says why.
+    pub(super) status: Option<u16>,
     pub(super) content_type: Option<&'a str>,
     pub(super) retry_after: Option<Duration>,
     pub(super) body: Body,
@@ -105,21 +110,38 @@ pub(super) fn is_event_stream(content_type: Option<&str>) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// Whether reading the stream can stop after this frame: it decides the result, whatever
-/// follows. A completed or failed response, any frame with an error, a frame that is not
-/// JSON, and the `[DONE]` marker.
-pub(super) fn is_terminal(frame: &SseFrame) -> bool {
+/// What reading the stream should do with a frame.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Inspect {
+    /// The frame cannot change the result (a delta, a comment-only keep-alive, a frame the
+    /// judgement ignores): it need not be held.
+    Skip,
+    /// The frame is part of the judgement and is held.
+    Keep,
+    /// The frame decides the result whatever follows it (a completed or failed response, a
+    /// frame with an error, a frame that is not JSON, the `[DONE]` marker): hold it and stop.
+    Terminal,
+}
+
+/// Classify a frame for the reader. It mirrors [`judge_stream`]: a frame is `Skip` only if
+/// that function would pass over it.
+pub(super) fn inspect(frame: &SseFrame) -> Inspect {
     if frame.data.trim() == "[DONE]" {
-        return true;
+        return Inspect::Terminal;
     }
     let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
-        return true;
+        return Inspect::Terminal;
     };
-    carries_error(&value)
-        || matches!(
-            frame.event.as_deref().or_else(|| value["type"].as_str()),
-            Some("response.completed" | "response.failed" | "response.incomplete" | "error")
-        )
+    if carries_error(&value) {
+        return Inspect::Terminal;
+    }
+    match frame.event.as_deref().or_else(|| value["type"].as_str()) {
+        Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
+            Inspect::Terminal
+        }
+        Some("response.created" | "response.output_item.done") | None => Inspect::Keep,
+        Some(_) => Inspect::Skip,
+    }
 }
 
 /// Judge a reply. See the module table for the rows.
@@ -131,6 +153,15 @@ pub(super) fn classify(reply: Reply<'_>) -> Judged {
         body,
         max_results,
     } = reply;
+
+    // Row 4 (and 5): no HTTP response arrived.
+    let Some(status) = status else {
+        return match body {
+            Body::TimedOut => Judged::of(Verdict::Retryable(ProviderError::Timeout)),
+            Body::Unreadable(error) => Judged::of(Verdict::Failed(error)),
+            _ => failed("no response"),
+        };
+    };
 
     // Rows 1 and 2: a 2xx event stream.
     if (200..300).contains(&status) {
@@ -263,18 +294,21 @@ fn judge_completed(
     created_id: Option<String>,
     max_results: usize,
 ) -> Judged {
-    // Row 5: a status other than `completed` (an absent or null status is accepted).
-    if response
-        .get("status")
-        .is_some_and(|status| !status.is_null() && status != "completed")
-    {
-        return failed("response is not completed");
-    }
-    // Usage is independent of the content and is kept whatever the verdict. A response
-    // without a valid usage block reports none, not zero.
+    // Usage is independent of the content and of the status, and is kept whatever the
+    // verdict. A response without a valid usage block reports none, not zero.
     let usage = serde_json::from_value::<ResponseUsage>(response["usage"].clone())
         .ok()
         .map(Usage::from);
+    // Row 5: a status that is present must be the string `completed`; `null` is not absent.
+    if response
+        .get("status")
+        .is_some_and(|status| status != "completed")
+    {
+        return Judged {
+            verdict: Verdict::Failed(invalid("response is not completed")),
+            usage,
+        };
+    }
     let verdict = match confirmed_search(response, done, max_results) {
         Some((text, citations)) => Verdict::Success(HostedWebSearchResponse {
             response_id: response["id"].as_str().map(str::to_owned).or(created_id),

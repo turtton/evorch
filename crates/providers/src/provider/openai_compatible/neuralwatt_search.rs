@@ -90,34 +90,47 @@ async fn read_error_body(mut response: reqwest::Response) -> Body {
     }
 }
 
-/// The frames of an event stream up to and including the first terminal one, or to the end
-/// of the stream. A frame the stream never closed with a blank line is not delivered.
+/// The frames of an event stream that matter, up to and including the first terminal one, or
+/// to the end of the stream. A frame the stream never closed with a blank line is not
+/// delivered. How long the stream is does not matter: frames that cannot change the result
+/// are dropped as they arrive, and only what is held (plus the frame being assembled) is
+/// bounded by [`classify::HELD_LIMIT`].
 async fn read_frames(response: reqwest::Response) -> Body {
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::new();
     let mut frames = Vec::new();
-    let mut size = 0usize;
+    let mut held = 0usize;
+    // Bytes of the frame being assembled, which the parser keeps until its blank line.
+    let mut assembling = 0usize;
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => return read_failure(error),
         };
-        size = size.saturating_add(chunk.len());
-        if size > classify::STREAM_LIMIT {
-            return Body::Oversized;
-        }
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
-            match parser.feed(line) {
-                Ok(parsed) => {
-                    for frame in parsed {
-                        let terminal = classify::is_terminal(&frame);
+            let parsed = match parser.feed(line) {
+                Ok(parsed) => parsed,
+                Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
+            };
+            assembling = if parsed.is_empty() {
+                assembling.saturating_add(line.len())
+            } else {
+                0
+            };
+            if held.saturating_add(assembling) > classify::HELD_LIMIT {
+                return Body::Oversized;
+            }
+            for frame in parsed {
+                match classify::inspect(&frame) {
+                    classify::Inspect::Skip => {}
+                    inspected => {
+                        held = held.saturating_add(frame.data.len());
                         frames.push(frame);
-                        if terminal {
+                        if inspected == classify::Inspect::Terminal {
                             return Body::Frames(frames);
                         }
                     }
                 }
-                Err(_) => return Body::Unreadable(invalid("SSE is invalid")),
             }
         }
     }
@@ -166,21 +179,38 @@ impl HostedWebSearch for OpenAiCompatibleClient {
         let emitter = UsageEmitter::new(self.event_bus.clone(), PROVIDER_LABEL);
         let max_results = request.max_results.unwrap_or(10).min(10) as usize;
         let judged = async {
-            let http = build_http_client_without_redirects(None).map_err(sanitize)?;
-            let http_request = http
+            // Before any HTTP response: what could not be sent or timed out is judged by
+            // `classify` too (no status), so a timeout is retryable there like any other.
+            let no_response = |body: Body| {
+                classify::classify(Reply {
+                    status: None,
+                    content_type: None,
+                    retry_after: None,
+                    body,
+                    max_results,
+                })
+            };
+            let http = match build_http_client_without_redirects(None) {
+                Ok(http) => http,
+                Err(error) => return no_response(Body::Unreadable(sanitize(error))),
+            };
+            let http_request = match http
                 .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
                 .bearer_auth(&auth.api_key)
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .json(&wire_request(request))
                 .build()
-                .map_err(map_request_error)
-                .map_err(sanitize)?;
+            {
+                Ok(http_request) => http_request,
+                Err(error) => {
+                    return no_response(Body::Unreadable(sanitize(map_request_error(error))));
+                }
+            };
             observer.emit_started();
-            let response = http
-                .execute(http_request)
-                .await
-                .map_err(map_request_error)
-                .map_err(sanitize)?;
+            let response = match http.execute(http_request).await {
+                Ok(response) => response,
+                Err(error) => return no_response(read_failure(error)),
+            };
             let status = response.status().as_u16();
             let content_type = response
                 .headers()
@@ -206,22 +236,16 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             } else {
                 Body::NotRead
             };
-            Ok::<_, ProviderError>(classify::classify(Reply {
-                status,
+            classify::classify(Reply {
+                status: Some(status),
                 content_type: content_type.as_deref(),
                 retry_after,
                 body,
                 max_results,
-            }))
+            })
         }
         .await;
-        let Judged { verdict, usage } = match judged {
-            Ok(judged) => judged,
-            Err(error) => Judged {
-                verdict: Verdict::Failed(error),
-                usage: None,
-            },
-        };
+        let Judged { verdict, usage } = judged;
         // The cost of a completed response is recorded here, once, whatever the verdict.
         // There is no await between classifying and recording it, so cancellation cannot
         // discard it. Whether the search succeeded is recorded separately below.

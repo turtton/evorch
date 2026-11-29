@@ -60,6 +60,9 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
     {
         return Err(QuotaError::Protocol("Neuralwatt quota windows unavailable"));
     }
+    // Fields that are read for no row are still checked: a value of another type is not this
+    // API's answer.
+    typed(root, "snapshot_at", Value::is_string, FIELD)?;
     // A window is an object, or null when the account has none. Anything else is not
     // this API's answer, and must not read as "no allowance" over the last good value.
     let window = |key: &str| match root.get(key) {
@@ -113,7 +116,10 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
         )?);
     }
     let credits = match balance {
-        Some(balance) => typed(balance, "credits_remaining_usd", Value::is_number, FIELD)?,
+        Some(balance) => {
+            typed(balance, "total_credits_usd", Value::is_number, FIELD)?;
+            typed(balance, "credits_remaining_usd", Value::is_number, FIELD)?
+        }
         None => None,
     };
     if let Some(remaining) = credits
@@ -376,6 +382,32 @@ mod tests {
                 );
             }
         }
+        for bad in [json!("52.34"), json!(true), json!({"usd": 1})] {
+            assert!(
+                matches!(
+                    parse(
+                        &json!({"balance": {"credits_remaining_usd": 1.0, "total_credits_usd": bad}})
+                    ),
+                    Err(QuotaError::Protocol(_))
+                ),
+                "total_credits_usd = {bad}"
+            );
+        }
+        for bad in [json!(1_795_273_200), json!(true), json!({"at": "x"})] {
+            assert!(
+                matches!(
+                    parse(&json!({"snapshot_at": bad, "balance": {"credits_remaining_usd": 1.0}})),
+                    Err(QuotaError::Protocol(_))
+                ),
+                "snapshot_at = {bad}"
+            );
+        }
+        assert_eq!(
+            parse(&json!({"snapshot_at": null, "balance": {"credits_remaining_usd": 1.0, "total_credits_usd": null}}))
+                .unwrap()
+                .len(),
+            1
+        );
         for bad in [json!("32.68"), json!(true), json!({"usd": 1})] {
             assert!(
                 matches!(

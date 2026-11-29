@@ -207,6 +207,13 @@ async fn a_body_that_cannot_be_read_to_the_end_is_not_a_fallback_trigger() {
 async fn usage_is_counted_once_while_a_rejected_search_is_recorded_as_failed() {
     use event_bus::{EventBus, EventKind, ProviderEvent, RequestPurpose, UsageEvent};
     let cases = [
+        (
+            "an incomplete status with a valid usage",
+            json!({"type":"response.completed","response":{"id":"r","status":"incomplete",
+                "output":[search_call(), message()],
+                "usage":{"input_tokens":42,"output_tokens":7}}}),
+            false,
+        ),
         ("no citations", completed(json!([plain_message()])), false),
         (
             "blank call id",
@@ -249,6 +256,10 @@ async fn usage_is_counted_once_while_a_rejected_search_is_recorded_as_failed() {
             .await;
 
         assert_eq!(result.is_ok(), succeeds, "{name}: {result:?}");
+        if name.starts_with("an incomplete status") {
+            // Row 5: no fallback, though the cost was recorded.
+            assert_eq!(outcome(&result), Outcome::Failed, "{name}: {result:?}");
+        }
         assert_eq!(sunk.lock().unwrap().len(), 1, "{name}: sink");
         let seen = events.drain_pending_snapshot();
         let count =
@@ -602,12 +613,6 @@ async fn row_1_a_confirmed_search_succeeds() {
             )])),
         ),
         case(
-            "status null",
-            sse_reply(&sse([completed_with(
-                json!({"id":"r","status":null,"output":ok(),"usage":usage_block()}),
-            )])),
-        ),
-        case(
             "streamed items only",
             sse_reply(&sse([
                 json!({"type":"response.created","response":{"id":"r"}}),
@@ -787,6 +792,87 @@ async fn row_2_a_completed_response_without_a_confirmed_search_asks_for_the_fall
 
 // Row 3: HTTP 400 whose body, read to the end within 1 MiB, has error.code ==
 // "unsupported_tool_type". Only that field is read.
+// Given: a confirmed search behind far more than the held limit of deltas, and more bytes after
+//        its completed frame
+// When: the stream is judged
+// Then: it is a success: the length of the stream is not a condition, only what is held is
+#[tokio::test]
+async fn row_1_the_length_of_the_stream_does_not_change_the_result() {
+    let delta = format!(
+        "data: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"y".repeat(1000)})
+    );
+    let comment = format!(": {}\n\n", "c".repeat(1000));
+    let padding = || format!("{delta}{comment}").repeat(9000); // ~18 MiB
+    let completed = format!("data: {}\n\n", completed(json!([search_call(), message()])));
+    let body = format!("{}{completed}{}", padding(), padding());
+    assert!(body.len() > 32 * 1024 * 1024);
+    let (base, server) = serve_once(sse_reply(&body), false, None).await;
+    let result = search_at(&base).await;
+    server.await.unwrap();
+    assert_eq!(outcome(&result), Outcome::Success, "{result:?}");
+}
+
+// Row 3 boundary: the 400 body is read up to exactly 1 MiB.
+#[tokio::test]
+async fn row_3_the_body_limit_is_exactly_one_mebibyte() {
+    let of_len = |len: usize| {
+        let empty = json!({"error":{"code":"unsupported_tool_type","message":""}}).to_string();
+        let body = json!({"error":{"code":"unsupported_tool_type",
+            "message":"x".repeat(len - empty.len())}});
+        assert_eq!(body.to_string().len(), len);
+        json_reply("400 Bad Request", &body)
+    };
+    let mib = 1024 * 1024;
+    table(
+        "3",
+        Outcome::Fallback,
+        vec![case("exactly 1 MiB", of_len(mib))],
+    )
+    .await;
+    table(
+        "5",
+        Outcome::Failed,
+        vec![case("1 MiB and one byte", of_len(mib + 1))],
+    )
+    .await;
+}
+
+// Row 4: a request that gets no HTTP response before its read timeout is retryable, like a
+// timeout while reading a body.
+#[tokio::test]
+async fn row_4_a_timeout_before_any_response_is_retryable() {
+    let (sent, request_taken) = tokio::sync::oneshot::channel();
+    let (base, server) = serve_once(Vec::new(), true, Some(sent)).await;
+    let mut pending = Box::pin(search_at(&base));
+    tokio::select! {
+        result = &mut pending => panic!("the server never answers: {result:?}"),
+        _ = request_taken => {}
+    }
+    for _ in 0..64 {
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    let mut result = None;
+    for _ in 0..8 {
+        tokio::time::advance(Duration::from_secs(100)).await;
+        if let std::task::Poll::Ready(done) = futures_util::poll!(&mut pending) {
+            result = Some(done);
+            break;
+        }
+    }
+    tokio::time::resume();
+    drop(pending);
+    server.abort();
+    let result = result.expect("the search timed out");
+    assert_eq!(outcome(&result), Outcome::Retryable, "{result:?}");
+    assert!(matches!(
+        result,
+        Err(HostedWebSearchError::Provider(ProviderError::Timeout))
+    ));
+}
+
 #[tokio::test]
 async fn row_3_an_unsupported_tool_type_400_asks_for_the_fallback() {
     let with = |error: Value| json_reply("400 Bad Request", &json!({"error": error}));
@@ -972,6 +1058,20 @@ async fn row_5_responses_that_never_complete_cleanly_fail_without_the_fallback()
         case(
             "response.incomplete",
             sse_reply(&sse([json!({"type":"response.incomplete","response":{}})])),
+        ),
+        case(
+            "completed with a null status",
+            sse_reply(&sse([completed_with(json!({"id":"r","status":null,
+                "output":[search_call(), message()],"usage":usage_block()}))])),
+        ),
+        case(
+            "completed with a status that is not a string",
+            sse_reply(&sse([completed_with(json!({"id":"r","status":true,
+                "output":[search_call(), message()],"usage":usage_block()}))])),
+        ),
+        case(
+            "one frame beyond the held limit",
+            sse_reply(&format!("data: {{\"type\":\"response.mystery\",\"pad\":\"{}\"}}\n\n", "z".repeat(17 * 1024 * 1024))),
         ),
         case(
             "completed with a status other than completed",

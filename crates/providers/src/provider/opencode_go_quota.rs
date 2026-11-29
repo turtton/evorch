@@ -72,6 +72,7 @@ fn parse(raw: &Value) -> Result<Vec<ApiKeyQuotaWindow>, QuotaError> {
             // Not a meter at all: not this API's answer, and not "no meter".
             Some(_) => return Err(QuotaError::Protocol("invalid OpenCode Go usage meter")),
         };
+        typed(meter, "status", Value::is_string, FIELD)?;
         let used = typed(meter, "percent", Value::is_number, FIELD)?.and_then(Value::as_f64);
         let resets_at = typed(meter, "resetsAt", Value::is_string, FIELD)?.and_then(timestamp);
         windows.push(ApiKeyQuotaWindow {
@@ -169,6 +170,9 @@ mod tests {
             ("percent", json!([30])),
             ("resetsAt", json!(1_795_273_200)),
             ("resetsAt", json!({"at": "x"})),
+            ("status", json!(1)),
+            ("status", json!({"state": "ok"})),
+            ("status", json!(["ok"])),
         ] {
             let mut meter = json!({"percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"});
             meter[field] = bad.clone();
@@ -181,13 +185,18 @@ mod tests {
             );
         }
         for meter in [
-            json!({"percent": null, "resetsAt": null}),
+            json!({"percent": null, "resetsAt": null, "status": null}),
             json!({"status": "ok"}),
         ] {
             let windows = parse(&json!({"usage": {"rolling": meter}})).expect("null and absent");
             assert_eq!(windows[0].remaining_basis_points, None);
             assert_eq!(windows[0].resets_at, None);
         }
+        // A string status of any value (here "rate-limited") is read, not rejected.
+        let windows =
+            parse(&json!({"usage": {"rolling": {"percent": 30, "status": "rate-limited"}}}))
+                .expect("string status");
+        assert_eq!(windows[0].remaining_basis_points, Some(7000));
     }
 
     // Given: 範囲外の percent や欠落 / When: 解釈する / Then: 率を作らず None、meter 自体が無ければ行を作らない
