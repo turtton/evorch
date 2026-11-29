@@ -103,6 +103,10 @@ pub(super) struct ConfigStore {
     /// The configuration the core started with: the restart-target baseline
     /// when the file on disk does not load.
     startup: Arc<Config>,
+    /// Test seam: runs once just before a write replaces the file, to stand in for an external
+    /// editor that changes it at that moment.
+    #[cfg(test)]
+    before_replace: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(super) fn revision_of(bytes: &[u8]) -> SettingsRevision {
@@ -127,7 +131,12 @@ fn local_view(text: &str) -> Result<Config, ConfigError> {
 
 impl ConfigStore {
     pub(super) fn new(dir: PathBuf, startup: Arc<Config>) -> Self {
-        Self { dir, startup }
+        Self {
+            dir,
+            startup,
+            #[cfg(test)]
+            before_replace: std::sync::Mutex::new(None),
+        }
     }
 
     /// The configuration the core started with.
@@ -235,7 +244,7 @@ impl ConfigStore {
         // only drops (an unknown field): a file that passed only the lenient
         // one would be saved and then not start.
         self.strict_check(text)?;
-        self.write(text)?;
+        self.write(text, expected)?;
         Ok(revision_of(text.as_bytes()))
     }
 
@@ -277,7 +286,7 @@ impl ConfigStore {
         self.guard_restart_targets(&current_text, &text, &effective)?;
         self.strict_check(&text)?;
         if text != current_text {
-            self.write(&text)?;
+            self.write(&text, expected)?;
         }
         Ok(revision_of(text.as_bytes()))
     }
@@ -301,12 +310,19 @@ impl ConfigStore {
             })
             .map(|profile| profile.models.clone())
             .unwrap_or_default();
-        self.typed_save(|| {
-            self.save_provider_unchecked(original_name, input, &existing, &effective)
+        let revision = self.typed_save(expected, |options, path| {
+            Self::save_provider_unchecked(
+                options,
+                path,
+                original_name,
+                input,
+                &existing,
+                &effective,
+            )
         })?;
         let after = Config::load_unresolved(&self.options()).ok();
         Ok(Saved {
-            revision: self.revision()?,
+            revision,
             models_unchanged: before
                 .zip(after)
                 .is_some_and(|(before, after)| same_but_quota(before, after)),
@@ -327,19 +343,18 @@ impl ConfigStore {
     }
 
     fn save_provider_unchecked(
-        &self,
+        options: &LoadOptions,
+        path: &Path,
         original_name: Option<&str>,
         input: &ProviderInput,
         existing: &[ModelEntryConfig],
         effective: &[ModelEntryConfig],
     ) -> Result<(), ConfigError> {
-        let options = self.options();
-        let context = config::LayeredSaveContext::new(&options).with_show_quota(match input {
+        let context = config::LayeredSaveContext::new(options).with_show_quota(match input {
             ProviderInput::OpenaiCompatible { show_quota, .. }
             | ProviderInput::Codex { show_quota, .. }
             | ProviderInput::Subscription { show_quota, .. } => *show_quota,
         });
-        let path = self.path();
         let model_entries = |models: &[ModelInput]| model_entries(models, existing, effective);
         match input {
             ProviderInput::OpenaiCompatible {
@@ -352,7 +367,7 @@ impl ConfigStore {
                 default_model,
                 ..
             } => context.save_openai_compatible_provider_edit(
-                &path,
+                path,
                 &OpenAiCompatibleProviderInput {
                     name: name.clone(),
                     provider_type: match kind {
@@ -389,7 +404,7 @@ impl ConfigStore {
                 default_model,
                 ..
             } => context.save_codex_provider_edit(
-                &path,
+                path,
                 &CodexProviderInput {
                     name: name.clone(),
                     account: account.clone(),
@@ -414,7 +429,7 @@ impl ConfigStore {
                 default_model,
                 ..
             } => context.save_subscription_provider_edit(
-                &path,
+                path,
                 &SubscriptionProviderInput {
                     name: name.clone(),
                     provider_type: match kind {
@@ -457,32 +472,45 @@ impl ConfigStore {
         name: &str,
     ) -> Result<SettingsRevision, SaveError> {
         self.check_revision(expected)?;
-        self.typed_save(|| {
-            let options = self.options();
-            config::LayeredSaveContext::new(&options).delete_provider(&self.path(), name)
-        })?;
-        self.revision()
+        self.typed_save(expected, |options, path| {
+            config::LayeredSaveContext::new(options).delete_provider(path, name)
+        })
     }
 
-    /// A typed save of the configuration crate, held to the strict load the
-    /// core starts with. A file that does not pass it already is not edited
-    /// (the result would not start either); a result that does not pass is
-    /// put back as it was.
-    fn typed_save(&self, save: impl FnOnce() -> Result<(), ConfigError>) -> Result<(), SaveError> {
+    /// A typed save of the configuration crate, held to the strict load the core starts with.
+    /// A file that does not pass it already is not edited (the result would not start either).
+    ///
+    /// The crate edits a copy of the file as it is at `expected`, in a scratch directory, and
+    /// the result is checked there; only then does it replace the file, through [`Self::write`]
+    /// like every other save. So a result that does not pass is never written (nothing has to
+    /// be put back over what another process may have written since), and the revision is
+    /// compared again just before the file is replaced. Returns the revision written.
+    fn typed_save(
+        &self,
+        expected: &SettingsRevision,
+        save: impl FnOnce(&LoadOptions, &Path) -> Result<(), ConfigError>,
+    ) -> Result<SettingsRevision, SaveError> {
         let original = self.read()?;
+        if &revision_of(&original) != expected {
+            return Err(SaveError::Stale);
+        }
+        let io = |_| SaveError::Io("the configuration could not be checked".into());
         let original_text = String::from_utf8(original)
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
         self.strict_check(&original_text)?;
-        save()?;
-        let saved = self.read()?;
-        let checked = String::from_utf8(saved)
-            .map_err(|_| SaveError::Io("the configuration file is not text".into()))
-            .and_then(|text| self.strict_check(&text));
-        if let Err(error) = checked {
-            self.write(&original_text)?;
-            return Err(error);
-        }
-        Ok(())
+        let scratch = Scratch::new()?;
+        self.mirror(&scratch, &original_text)?;
+        let options = LoadOptions {
+            user_config_dir: Some(scratch.path().to_path_buf()),
+            ..self.options()
+        };
+        let target = scratch.path().join(CONFIG_FILE);
+        save(&options, &target)?;
+        let text = String::from_utf8(std::fs::read(&target).map_err(io)?)
+            .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
+        self.strict_check(&text)?;
+        self.write(&text, expected)?;
+        Ok(revision_of(text.as_bytes()))
     }
 
     /// `text` as the file, loaded the way the core loads its configuration:
@@ -490,6 +518,17 @@ impl ConfigStore {
     /// has. Composed in a scratch directory so the file itself is not touched.
     fn strict_check(&self, text: &str) -> Result<(), SaveError> {
         let scratch = Scratch::new()?;
+        self.mirror(&scratch, text)?;
+        let options = LoadOptions {
+            user_config_dir: Some(scratch.path().to_path_buf()),
+            ..self.options()
+        };
+        Config::load_strict(&options)?;
+        Ok(())
+    }
+
+    /// Fills `scratch` with `text` as the file and the drop-ins of the real directory.
+    fn mirror(&self, scratch: &Scratch, text: &str) -> Result<(), SaveError> {
         let io = |_| SaveError::Io("the configuration could not be checked".into());
         write_private(&scratch.path().join(CONFIG_FILE), text.as_bytes()).map_err(io)?;
         let drop_ins = self.dir.join("config.d");
@@ -504,11 +543,6 @@ impl ConfigStore {
                 }
             }
         }
-        let options = LoadOptions {
-            user_config_dir: Some(scratch.path().to_path_buf()),
-            ..self.options()
-        };
-        Config::load_strict(&options)?;
         Ok(())
     }
 
@@ -554,38 +588,79 @@ impl ConfigStore {
             .map_err(|_| SaveError::RestartTargets)
     }
 
-    /// Atomic replacement. A leftover temporary file is never overwritten.
-    fn write(&self, text: &str) -> Result<(), SaveError> {
+    /// Atomic replacement of the file, when it is still the revision `expected`.
+    ///
+    /// The revision is read again just before the rename and a file that changed since is left
+    /// as it is (`Stale`). That narrows the window in which a change by another process can be
+    /// overwritten to the gap between this read and the rename; it does not close it, as no
+    /// lock is shared with other editors. The temporary file has a name of its own, and one
+    /// left behind by a crash does not stop later saves.
+    fn write(&self, text: &str, expected: &SettingsRevision) -> Result<(), SaveError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path();
-        let mut temporary = path.as_os_str().to_os_string();
-        temporary.push(".tmp");
-        let temporary = Path::new(&temporary);
         let io = |_| SaveError::Io("the configuration file could not be written".into());
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temporary)
-            .map_err(io)?;
+        let mut attempts = 0;
+        let (mut file, temporary) = loop {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(format!(
+                ".{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let temporary = PathBuf::from(name);
+            // Never open an existing temporary file (including symlinks).
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+            {
+                Ok(file) => break (file, temporary),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 8 => {
+                    attempts += 1;
+                }
+                Err(error) => return Err(io(error)),
+            }
+        };
+        let remove = |error: SaveError| {
+            let _ = std::fs::remove_file(&temporary);
+            error
+        };
         // The replacement keeps the mode of the file it replaces: a file made
         // readable by its owner only does not become readable by others.
         if let Ok(existing) = std::fs::metadata(&path)
             && let Err(error) = file.set_permissions(existing.permissions())
         {
             drop(file);
-            let _ = std::fs::remove_file(temporary);
-            return Err(io(error));
+            return Err(remove(io(error)));
         }
-        let written = file
+        if let Err(error) = file
             .write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| {
-                drop(file);
-                std::fs::rename(temporary, &path)
-            });
-        if written.is_err() {
-            let _ = std::fs::remove_file(temporary);
+        {
+            drop(file);
+            return Err(remove(io(error)));
         }
-        written.map_err(io)
+        drop(file);
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_replace
+            .lock()
+            .ok()
+            .and_then(|mut hook| hook.take())
+        {
+            hook();
+        }
+        if &self.revision().map_err(remove)? != expected {
+            return Err(remove(SaveError::Stale));
+        }
+        std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
+        // Best effort: the file is replaced already, so a directory that cannot be synced
+        // does not fail the save.
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 
@@ -898,5 +973,169 @@ mod tests {
         let nested = scratch.path().join("config.d");
         create_private_dir(&nested).unwrap();
         assert_eq!(mode(&nested), 0o700);
+    }
+
+    fn provider_input(name: &str) -> ProviderInput {
+        ProviderInput::OpenaiCompatible {
+            name: name.into(),
+            kind: OpenaiCompatibleKind::OpenaiCompatible,
+            base_url: "https://llm.example.invalid/v1".into(),
+            credential: CredentialRef::Env {
+                var: "EVORCH_TEST_ABSENT_KEY".into(),
+            },
+            models: vec![ModelInput {
+                id: "m".into(),
+                enabled: true,
+                kind: None,
+                context_override: None,
+            }],
+            excluded_models: vec![],
+            default_model: "m".into(),
+            show_quota: None,
+        }
+    }
+
+    /// Makes the next write see `text` in the file at the moment it would replace it, as an
+    /// external editor saving in between would.
+    fn external_edit_before_replace(store: &ConfigStore, dir: &Path, text: &'static str) {
+        let file = dir.join(CONFIG_FILE);
+        *store.before_replace.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(file, text).unwrap();
+        }));
+    }
+
+    fn files_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const EXTERNAL: &str = "version = 2\n[core]\nidle_grace_secs = 99\n";
+
+    // Given: a whole-text save that passed every check against the revision it quoted
+    // When: another process rewrites the file just before the save replaces it
+    // Then: the save is stale, the other process's text stays and no temporary file is left
+    #[test]
+    fn a_whole_text_save_does_not_replace_a_file_changed_just_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let empty = store.revision().unwrap();
+        external_edit_before_replace(&store, dir.path(), EXTERNAL);
+        assert!(matches!(
+            store.save_document(&empty, "version = 2\n[core]\nidle_grace_secs = 5\n"),
+            Err(SaveError::Stale)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+            EXTERNAL
+        );
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    // Given: a text-edit save (the one the role bindings and feature options use)
+    // When: another process rewrites the file just before the replacement
+    // Then: it is stale and the other process's text stays
+    #[test]
+    fn an_edited_save_does_not_replace_a_file_changed_just_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "version = 2\n").unwrap();
+        let store = store(dir.path());
+        let revision = store.revision().unwrap();
+        external_edit_before_replace(&store, dir.path(), EXTERNAL);
+        let saved = store.save_edited(
+            &revision,
+            |_, _| Ok("version = 2\n[core]\nidle_grace_secs = 5\n".into()),
+            |_| Ok(()),
+        );
+        assert!(matches!(saved, Err(SaveError::Stale)));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+            EXTERNAL
+        );
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    // Given: a typed provider save and a typed provider delete that quoted the current revision
+    // When: another process rewrites the file while they run, just before the replacement
+    // Then: both are stale and write nothing over the other process's text
+    #[test]
+    fn typed_saves_do_not_replace_a_file_changed_just_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let empty = store.revision().unwrap();
+        external_edit_before_replace(&store, dir.path(), EXTERNAL);
+        assert!(matches!(
+            store.save_provider(&empty, None, &provider_input("local")),
+            Err(SaveError::Stale)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+            EXTERNAL
+        );
+
+        let saved = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        let after_save = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert_eq!(saved.revision, revision_of(after_save.as_bytes()));
+        external_edit_before_replace(&store, dir.path(), EXTERNAL);
+        assert!(matches!(
+            store.delete_provider(&saved.revision, "local"),
+            Err(SaveError::Stale)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+            EXTERNAL
+        );
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    // Given: a typed save and a delete
+    // When: nothing else touches the file
+    // Then: they write it once each, return the revision of what they wrote and leave no
+    //       temporary file
+    #[test]
+    fn typed_saves_write_the_file_and_report_its_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let saved = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("local"), "{text}");
+        assert_eq!(saved.revision, store.revision().unwrap());
+        let deleted = store.delete_provider(&saved.revision, "local").unwrap();
+        let text = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(!text.contains("local"), "{text}");
+        assert_eq!(deleted, store.revision().unwrap());
+        assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    // Given: temporary files left by a save that was cut off, one under the name this store
+    //        used to take for every save
+    // When: a save is made
+    // Then: it succeeds and does not touch the leftovers
+    #[test]
+    fn leftover_temporary_files_do_not_stop_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = format!("{CONFIG_FILE}.tmp");
+        let crashed = format!("{CONFIG_FILE}.{}-0.tmp", std::process::id());
+        std::fs::write(dir.path().join(&temporary), "left").unwrap();
+        std::fs::write(dir.path().join(&crashed), "left").unwrap();
+        let store = store(dir.path());
+        let empty = store.revision().unwrap();
+        store.save_document(&empty, "version = 2\n").unwrap();
+        store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        for name in [&temporary, &crashed] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                "left"
+            );
+        }
     }
 }
