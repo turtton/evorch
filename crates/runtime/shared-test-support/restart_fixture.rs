@@ -67,6 +67,7 @@ pub fn inherited_fixture_proof_with_metadata(
                     thread_id: r.thread,
                     intent_revision: member.intent_revision,
                     snapshot: member.snapshot.clone(),
+                    pending_follow_up_ids: Vec::new(),
                     lane_id: r.recipe.lane.map(|_| r.root.to_string()),
                 });
             }
@@ -120,11 +121,15 @@ pub fn inherited_fixture_proof_with_metadata(
     };
 
     Ok(Some(core_instance::test_support::inherited_handoff_proof(
-        tx.metadata.restart_id,
-        tx.metadata.config_identity,
-        tx.metadata.successor_epoch,
+        tx.metadata.restart_id.clone(),
+        tx.metadata.config_identity.clone(),
+        tx.metadata.planned_target().unwrap().successor_epoch,
         tx.ticket_nonce_hash.unwrap_or_default(),
-        tx.metadata.successor_build,
+        tx.metadata
+            .planned_target()
+            .unwrap()
+            .successor_build
+            .clone(),
     )))
 }
 pub fn fixture_restart_metadata(id: &str) -> RestartMetadata {
@@ -133,10 +138,14 @@ pub fn fixture_restart_metadata(id: &str) -> RestartMetadata {
         capture_id: format!("fixture-capture/{id}"),
         config_identity: "fixture-config".into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: "fixture-build".into(),
-        successor_build: "fixture-build".into(),
-        target_identity: "fixture-target".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: "fixture-build".into(),
+                target_identity: "fixture-target".into(),
+            },
+        ),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
         snapshot_version: 1,
         storage_version: 62,

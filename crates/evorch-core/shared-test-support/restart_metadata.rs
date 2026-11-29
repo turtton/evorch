@@ -7,10 +7,14 @@ pub fn metadata() -> RestartMetadata {
         capture_id: "capture".into(),
         config_identity: "config".into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: "old".into(),
-        successor_build: "new".into(),
-        target_identity: "target".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: "new".into(),
+                target_identity: "target".into(),
+            },
+        ),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
         snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: 62,

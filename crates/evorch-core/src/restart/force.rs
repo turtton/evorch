@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Version 4 includes lifecycle interruption receipts and retained archive Waiting endpoints.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(30);
 

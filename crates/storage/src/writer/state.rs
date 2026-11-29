@@ -150,13 +150,19 @@ pub(super) fn run_writer_with_index(
         task_progress_cursor: Default::default(),
         event_retention_cursor: Default::default(),
     };
+    let mut seal_barrier = None;
     loop {
         let deadline = state.next_flush_at.min(state.next_checkpoint_at);
         let deadline = state
             .index
             .deadline(Instant::now())
             .map_or(deadline, |index| index.min(deadline));
-        let received = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let received = if seal_barrier.is_some() {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        };
+        let preceding_seal_barrier = seal_barrier.take();
         let idle = matches!(received, Err(RecvTimeoutError::Timeout));
         let ordinary = matches!(&received, Ok(command) if !matches!(command, Command::Index(_)));
         match received {
@@ -638,10 +644,20 @@ pub(super) fn run_writer_with_index(
                 let _ = reply.send(result);
             }
             Ok(Command::Recovery(command, reply)) => {
-                let result = crate::recovery::write(&state.conn, command);
+                let qualified = preceding_seal_barrier.as_ref().filter(|permit| matches!(&command, crate::recovery::Write::Restart {
+                    mutation: crate::recovery::restart::RestartMutation::SealCleanStop { commit, .. },
+                    ..
+                } if commit.same_attempt(permit)));
+                let result =
+                    crate::recovery::write_after_barrier(&state.conn, command, qualified.is_some());
                 let _ = reply.send(result);
+                // This seal is the final transaction of this writer. This is
+                // true even if its ACK was lost; the owner reads back from DB.
+                if qualified.is_some_and(|permit| permit.committed()) {
+                    break;
+                }
             }
-            Ok(Command::Barrier(reply)) => {
+            Ok(Command::Barrier(permit, reply)) => {
                 let result = flush_usage(&mut state).and_then(|()| {
                     let (busy, frames, synced): (i64, i64, i64) =
                         state
@@ -656,7 +672,10 @@ pub(super) fn run_writer_with_index(
                     }
                     Ok(())
                 });
-                let _ = reply.send(result);
+                let success = result.is_ok();
+                if reply.send(result).is_ok() && success {
+                    seal_barrier = permit;
+                }
             }
             Ok(Command::FlushUsage(reply)) => {
                 let result = flush_usage(&mut state);
@@ -781,7 +800,12 @@ pub(super) fn run_writer_with_index(
         if ordinary {
             state.index.note_command();
         }
-        run_due_work(&mut state, idle);
+        // Do not interpose periodic writes between the Barrier ACK and a
+        // seal. The drain owner is responsible for sending the seal or closing
+        // the writer; the next command consumes this qualification.
+        if seal_barrier.is_none() {
+            run_due_work(&mut state, idle);
+        }
     }
 }
 

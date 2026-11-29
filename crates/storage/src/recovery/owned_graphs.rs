@@ -44,6 +44,13 @@ impl Database {
             let tx = self
                 .restart_transaction(&header.restart_id)?
                 .ok_or_else(|| invalid("restart disappeared"))?;
+            let Some(successor_epoch) = tx.adopted_epoch.or_else(|| {
+                tx.metadata
+                    .planned_target()
+                    .map(|target| target.successor_epoch)
+            }) else {
+                continue;
+            };
             for component in &tx.components {
                 let schema: u32 = self.conn.query_row(
                     "SELECT schema_version FROM recovery_manifests WHERE manifest_id=?1",
@@ -105,7 +112,7 @@ impl Database {
                     cas: GraphControlCas {
                         restart_id: tx.metadata.restart_id.clone(),
                         capture_id: tx.metadata.capture_id.clone(),
-                        successor_epoch: tx.metadata.successor_epoch,
+                        successor_epoch,
                         phase: tx.phase,
                         component: component.clone(),
                         membership,
@@ -227,6 +234,7 @@ mod scratch_membership_tests {
                 incarnation: "inc".into(),
                 intent_revision: 0,
                 snapshot: None,
+                pending_follow_up_ids: Vec::new(),
                 lane_id: None,
             }],
             manifest: RecoveryManifestRecord {

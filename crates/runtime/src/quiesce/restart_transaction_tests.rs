@@ -13,10 +13,14 @@ fn metadata() -> RestartMetadata {
         capture_id: "capture".into(),
         config_identity: "config".into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: "old".into(),
-        successor_build: "new".into(),
-        target_identity: "target".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: "new".into(),
+                target_identity: "target".into(),
+            },
+        ),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
         snapshot_version: 1,
         storage_version: 62,
@@ -253,6 +257,7 @@ async fn restart_quarantined_corrupt_transaction_does_not_block_new_attempt() {
                     thread_id: None,
                     intent_revision: 0,
                     snapshot: None,
+                    pending_follow_up_ids: Vec::new(),
                     lane_id: None,
                 }]),
             )

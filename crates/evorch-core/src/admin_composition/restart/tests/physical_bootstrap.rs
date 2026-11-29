@@ -131,6 +131,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
         thread_id: Some("owned".into()),
         intent_revision: 0,
         snapshot: None,
+        pending_follow_up_ids: Vec::new(),
         lane_id: None,
     };
     let build = running_elf_identity().unwrap();
@@ -146,10 +147,14 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
         capture_id: CAPTURE.into(),
         config_identity: identity.identity().into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: build.clone(),
-        successor_build: build,
-        target_identity: "current".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: build,
+                target_identity: "current".into(),
+            },
+        ),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
         snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: schema,

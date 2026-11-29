@@ -126,6 +126,7 @@ impl LoopState {
             .push(LifecycleReceipt {
                 call_id: id.clone(),
                 reason,
+                after_dispatch: None,
             });
         self.context.push_tool_result(id, result);
         self.publish_message_count();

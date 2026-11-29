@@ -19,6 +19,7 @@ pub fn build(
         current,
         Requirements {
             handoff: description.handoff_format,
+            restart: description.restart_format,
             snapshot: description.snapshot_format,
             storage_schema: description.schema.maximum,
             protocol: description.protocol,

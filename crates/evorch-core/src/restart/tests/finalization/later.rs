@@ -7,7 +7,8 @@ use crate::restart::tests::checked_target;
 async fn target(dir: &Path) -> (FinalizationTarget, RestartMetadata) {
     let (current, checked) = checked_target::checked_target(dir).await;
     let mut metadata = metadata();
-    metadata.successor_build = checked.request().description().build_identity.clone();
+    metadata.planned_target_mut().unwrap().successor_build =
+        checked.request().description().build_identity.clone();
     (FinalizationTarget::new(current, checked), metadata)
 }
 async fn owned_chat(host: &BootstrappedHost, core: &RestartCoordinator) -> (RunId, RestartId) {

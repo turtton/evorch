@@ -107,7 +107,11 @@ impl PlannedStorage {
         if tx.metadata.restart_id != restart_id {
             return Err("adopted transaction mismatch".into());
         }
-        let successor_epoch = tx.metadata.successor_epoch;
+        let successor_epoch = tx
+            .metadata
+            .planned_target()
+            .ok_or("not a planned exec")?
+            .successor_epoch;
         if successor_epoch <= tx.metadata.old_epoch
             || successor_epoch == u64::MAX
             || tx.adopted_epoch != Some(successor_epoch)

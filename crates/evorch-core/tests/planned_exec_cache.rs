@@ -43,6 +43,11 @@ async fn raw_exec_after_natural_shell_safe_point_resumes_the_same_child_and_pare
     planned_exec_cache::natural_graph::check().await;
 }
 
+#[tokio::test]
+async fn restored_pending_follow_ups_withdraw_or_deliver_once_in_order_after_raw_exec() {
+    planned_exec_cache::natural_graph::check_follow_ups().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_after_forced_non_dispatch_preserves_results_and_cache() {
     planned_exec_cache::natural_graph::check_skipped().await;

@@ -139,8 +139,10 @@ impl RestoredState {
             tool_descriptions: descriptor.tool_descriptions,
             mcp_snapshot: descriptor.mcp_snapshot,
             harness_notice_pending: descriptor.harness_notice_pending,
-            provenance: provenance::ConversationProvenance::unknown()
-                .with_lifecycle_receipts(descriptor.lifecycle_receipts),
+            provenance: provenance::ConversationProvenance::unknown().with_lifecycle_receipts(
+                descriptor.lifecycle_receipts,
+                descriptor.shutdown_dispatch_joins,
+            ),
             snapshot_revision: revision::SnapshotRevision::unknown(),
             admission_reservation: None,
             turn: descriptor.turn,
@@ -249,6 +251,8 @@ pub struct RunRestoreDescriptor {
     pub interrupted_tool_calls: Vec<InterruptedToolCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_receipts: Vec<lifecycle::LifecycleReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shutdown_dispatch_joins: Vec<lifecycle::ShutdownDispatchJoin>,
     /// These calls' recovery notices are already in this snapshot's history.
     /// Fresh execution snapshots reset this: synthetic shell IDs can recur.
     #[serde(default)]
@@ -384,6 +388,7 @@ pub(crate) fn persist_tools_waiting(
     if !lifecycle::uncertain_calls(
         &state.context.messages,
         &state.context.provenance.lifecycle_receipts,
+        &state.context.provenance.shutdown_dispatch_joins,
     )
     .is_empty()
     {
@@ -625,6 +630,7 @@ fn write_snapshot_with_context(
     for call in lifecycle::uncertain_calls(
         &context.messages[..end],
         &context.provenance.lifecycle_receipts,
+        &context.provenance.shutdown_dispatch_joins,
     ) {
         if !interrupted_tool_calls
             .iter()
@@ -668,6 +674,11 @@ fn write_snapshot_with_context(
             _ => Some(format!("復元対象外の実行状態: {}", unsupported.join(", "))),
         }
     };
+    let (lifecycle_receipts, shutdown_dispatch_joins) = lifecycle::recoverable_receipts(
+        &context.messages[..end],
+        &context.provenance.lifecycle_receipts,
+        &context.provenance.shutdown_dispatch_joins,
+    );
     let descriptor = RunRestoreDescriptor {
         recovery_waits: if terminal_phase == "Checkpoint" && end == context.messages.len() {
             state.recovery_waits.clone()
@@ -706,10 +717,8 @@ fn write_snapshot_with_context(
         non_restorable_reason,
         renewable_team,
         interrupted_tool_calls,
-        lifecycle_receipts: lifecycle::recoverable_receipts(
-            &context.messages[..end],
-            &context.provenance.lifecycle_receipts,
-        ),
+        lifecycle_receipts,
+        shutdown_dispatch_joins,
         outcome_notices_persisted: false,
         durable_task_id: config.task_id.clone(),
         selected_model: Some(crate::compaction::selected_model(state)),

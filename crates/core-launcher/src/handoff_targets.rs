@@ -16,6 +16,7 @@ pub struct TargetSelection<'a> {
 
 pub struct TargetRequirements<'a> {
     pub handoff: u32,
+    pub restart: u32,
     pub snapshot: u32,
     pub storage_schema: u32,
     pub protocol: u32,
@@ -114,6 +115,7 @@ impl RestartTarget {
         let target = HandoffTarget::probe_within(&path, output, limits, cancel).await?;
         target.description().require(
             requirements.handoff,
+            requirements.restart,
             requirements.snapshot,
             requirements.storage_schema,
             requirements.protocol,

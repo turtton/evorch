@@ -1,0 +1,578 @@
+//! Storage evidence only. The caller must retain exclusive process ownership;
+//! neither a committed capture nor this module starts a run.
+use super::*;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Instant,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcludedMember {
+    pub run_id: String,
+    pub root_run_id: String,
+    pub thread_id: Option<String>,
+    pub lane_id: Option<String>,
+    pub component_id: String,
+    pub reason: String,
+}
+
+/// The supplied inventory is enumerated before classification. Only expected
+/// members carry execution evidence. Excluded members can fence by ID only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    pub members: Vec<String>,
+    pub edges: Vec<RecoveryEdge>,
+    pub excluded: Vec<ExcludedMember>,
+}
+
+impl Inventory {
+    fn canonicalize(&mut self) {
+        self.members.sort();
+        self.edges
+            .sort_by(|a, b| (&a.from, &a.to, &a.kind).cmp(&(&b.from, &b.to, &b.kind)));
+        self.excluded.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    }
+
+    fn partition<'a>(
+        &'a self,
+        expected: &'a [RestartExpectedMember],
+    ) -> Result<BTreeMap<&'a str, &'a str>, StorageError> {
+        let mut adjacency = BTreeMap::<&str, Vec<&str>>::new();
+        for id in &self.members {
+            if id.is_empty() || adjacency.insert(id, Vec::new()).is_some() {
+                return Err(invalid("duplicate or empty inventory member"));
+            }
+        }
+        let mut edge_ids = BTreeSet::new();
+        for edge in &self.edges {
+            if edge.kind.is_empty() || !edge_ids.insert((&edge.from, &edge.to, &edge.kind)) {
+                return Err(invalid("duplicate or unidentified inventory edge"));
+            }
+            let missing = || invalid("inventory edge endpoint missing");
+            adjacency
+                .get_mut(edge.from.as_str())
+                .ok_or_else(missing)?
+                .push(&edge.to);
+            adjacency
+                .get_mut(edge.to.as_str())
+                .ok_or_else(missing)?
+                .push(&edge.from);
+        }
+        let mut components = BTreeMap::new();
+        for &id in adjacency.keys() {
+            let mut pending = vec![id];
+            while let Some(node) = pending.pop() {
+                if let std::collections::btree_map::Entry::Vacant(entry) = components.entry(node) {
+                    entry.insert(id);
+                    pending.extend(adjacency[node].iter().copied());
+                }
+            }
+        }
+        let mut classifications = BTreeMap::<&str, Option<&str>>::new();
+        let mut covered = BTreeSet::<&str>::new();
+        let mut excluded_components = BTreeMap::new();
+        for (id, root, exclusion) in expected
+            .iter()
+            .map(|m| (m.run_id.as_str(), m.root_run_id.as_str(), None))
+            .chain(
+                self.excluded
+                    .iter()
+                    .map(|m| (m.run_id.as_str(), m.root_run_id.as_str(), Some(m))),
+            )
+        {
+            let component = components
+                .get(id)
+                .ok_or_else(|| invalid("unknown classified member"))?;
+            if components.get(root) != Some(component) || !covered.insert(id) {
+                return Err(invalid("inventory root or member partition mismatch"));
+            }
+            if let Some(excluded) = exclusion
+                && (excluded.component_id.is_empty()
+                    || excluded.reason.is_empty()
+                    || excluded.reason.len() > 2048
+                    || excluded_components
+                        .insert(excluded.component_id.as_str(), component)
+                        .is_some_and(|previous| previous != component))
+            {
+                return Err(invalid("invalid excluded component identity"));
+            }
+            let label = exclusion.map(|m| m.component_id.as_str());
+            if classifications
+                .insert(component, label)
+                .is_some_and(|previous| previous != label)
+            {
+                return Err(invalid(
+                    "classification splits a weakly connected component",
+                ));
+            }
+        }
+        if covered.len() != self.members.len() {
+            return Err(invalid("inventory classification incomplete"));
+        }
+        Ok(components)
+    }
+}
+
+pub(super) fn save_inventory(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    expected: &[RestartExpectedMember],
+    mut inventory: Inventory,
+) -> Result<(), StorageError> {
+    require_clean(tx)?;
+    inventory.canonicalize();
+    inventory.partition(expected)?;
+    let id = &tx.metadata.restart_id;
+    let json = encode(&inventory)?;
+    exact_json(&json)?;
+    let mut owned = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM restart_expected_members e
+         JOIN restart_transactions t USING(restart_id)
+         JOIN restart_components c ON c.restart_id=e.restart_id AND c.manifest_id=e.manifest_id
+         WHERE e.run_id=?1 AND t.phase='adopted' AND c.disposition='retry_pending')",
+    )?;
+    for member in expected {
+        if owned.query_row([&member.run_id], |r| r.get::<_, bool>(0))? {
+            return Err(invalid(
+                "prior adopted restart still owns clean stop member",
+            ));
+        }
+    }
+    for excluded in &inventory.excluded {
+        conn.execute(
+            "INSERT INTO restart_excluded_members(restart_id,run_id,root_run_id,thread_id,lane_id,component_id,reason)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![id, excluded.run_id, excluded.root_run_id, excluded.thread_id, excluded.lane_id,
+                excluded.component_id, excluded.reason],
+        )?;
+    }
+    conn.execute(
+        "UPDATE restart_transactions SET inventory_json=?2,inventory_digest=?3 WHERE restart_id=?1",
+        params![id, json, restart_digest(&inventory)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn validate_inventory(
+    conn: &Connection,
+    tx: &RestartTransaction,
+) -> Result<String, StorageError> {
+    let id = &tx.metadata.restart_id;
+    let (json, digest): (String, String) = conn.query_row(
+        "SELECT inventory_json,inventory_digest FROM restart_transactions WHERE restart_id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let inventory: Inventory = decode(&json)?;
+    if digest != restart_digest(&inventory)? {
+        return Err(invalid("clean stop inventory digest changed"));
+    }
+    let excluded: Vec<_> = conn
+        .prepare(
+            "SELECT run_id,root_run_id,thread_id,lane_id,component_id,reason
+         FROM restart_excluded_members WHERE restart_id=?1 ORDER BY run_id",
+        )?
+        .query_map([id], |r| {
+            Ok(ExcludedMember {
+                run_id: r.get(0)?,
+                root_run_id: r.get(1)?,
+                thread_id: r.get(2)?,
+                lane_id: r.get(3)?,
+                component_id: r.get(4)?,
+                reason: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if inventory.excluded != excluded {
+        return Err(invalid("relational exclusions changed"));
+    }
+    let partition = inventory.partition(&tx.expected)?;
+    let mut assigned = BTreeSet::new();
+    for component in &tx.components {
+        let mut manifest = super::super::load_for_restart(conn, &component.manifest_id)?;
+        let first = manifest
+            .members
+            .first()
+            .ok_or_else(|| invalid("empty clean stop component"))?;
+        let group = partition
+            .get(first.run_id.as_str())
+            .ok_or_else(|| invalid("unknown clean stop component"))?;
+        if !assigned.insert(group)
+            || manifest
+                .members
+                .iter()
+                .any(|m| partition.get(m.run_id.as_str()) != Some(group))
+        {
+            return Err(invalid("manifest is not one weakly connected component"));
+        }
+        manifest
+            .edges
+            .sort_by(|a, b| (&a.from, &a.to, &a.kind).cmp(&(&b.from, &b.to, &b.kind)));
+        if !inventory
+            .edges
+            .iter()
+            .filter(|e| partition[e.from.as_str()] == *group)
+            .eq(&manifest.edges)
+        {
+            return Err(invalid("manifest edges differ from inventory"));
+        }
+    }
+    Ok(digest)
+}
+
+const PENDING: u8 = 0;
+const ABANDONED: u8 = 1;
+const COMMITTING: u8 = 2;
+const COMMITTED: u8 = 3;
+
+/// One attempt's process-local deadline arbitration. Dropping an ACK waiter
+/// alone cannot stop the queued command. If abandon loses, join/read back.
+#[derive(Clone)]
+pub struct SealCommit {
+    deadline: Instant,
+    state: Arc<AtomicU8>,
+    #[cfg(test)]
+    pub(super) clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SealCommit {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("SealCommit").finish_non_exhaustive()
+    }
+}
+
+impl SealCommit {
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            state: Arc::new(AtomicU8::new(PENDING)),
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    pub fn abandon(&self) -> bool {
+        match self
+            .state
+            .compare_exchange(PENDING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) | Err(ABANDONED) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), StorageError> {
+        if self.now() >= self.deadline {
+            self.abandon();
+        }
+        if self.state.load(Ordering::Acquire) != PENDING {
+            return Err(invalid(
+                "clean stop seal deadline expired or commit abandoned",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acquire_commit(&self) -> Result<(), StorageError> {
+        self.check()?;
+        self.state
+            .compare_exchange(PENDING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| invalid("clean stop seal commit authority unavailable"))?;
+        // The previous clock sample may precede an arbitrarily delayed CAS.
+        if self.now() >= self.deadline {
+            self.state.store(ABANDONED, Ordering::Release);
+            return Err(invalid(
+                "clean stop commit authority was not confirmed before deadline",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_committed(&self) {
+        self.state.store(COMMITTED, Ordering::Release);
+    }
+
+    pub(crate) fn committed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == COMMITTED
+    }
+}
+
+#[derive(Debug)]
+pub struct ColdBoot(ColdBootIdentity);
+
+/// The durable identity to compare, not itself proof of the instance lock.
+#[derive(Debug)]
+pub struct ColdBootIdentity {
+    pub db_identity: String,
+    pub config_identity: String,
+    pub epoch: u64,
+    pub build: String,
+    pub handoff_version: u32,
+    pub snapshot_version: u32,
+    pub storage_version: u32,
+}
+
+impl ColdBoot {
+    /// Production boot proof is deliberately not issued in PR3a.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub fn fixture(identity: ColdBootIdentity) -> Self {
+        Self(identity)
+    }
+}
+
+fn require_clean(tx: &RestartTransaction) -> Result<(), StorageError> {
+    if tx.metadata.purpose != RestartPurpose::CleanStop || tx.ticket_nonce_hash.is_some() {
+        return Err(invalid("not clean stop evidence"));
+    }
+    Ok(())
+}
+
+fn validate_db(conn: &Connection, storage_version: u32) -> Result<String, StorageError> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != storage_version || version != *crate::supported_schema_versions()?.end() {
+        return Err(invalid("clean stop storage format changed"));
+    }
+    conn.query_row("SELECT db_id FROM retention_identity WHERE id=1", [], |r| {
+        r.get(0)
+    })
+    .map_err(Into::into)
+}
+
+fn complete_capture(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    capture_digest: &str,
+) -> Result<String, StorageError> {
+    if Some(capture_digest) != tx.manifest_digest.as_deref()
+        || manifest_digest(conn, tx)? != capture_digest
+    {
+        return Err(invalid("clean stop capture digest changed"));
+    }
+    validate_inventory(conn, tx)
+}
+
+fn seal_digest(
+    tx: &RestartTransaction,
+    db_identity: &str,
+    inventory: &str,
+    revision: u64,
+) -> Result<String, StorageError> {
+    restart_digest(&(
+        RESTART_FORMAT_VERSION,
+        &tx.metadata,
+        db_identity,
+        inventory,
+        revision,
+        &tx.expected_digest,
+        &tx.manifest_digest,
+    ))
+}
+
+pub(super) fn seal(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    capture_digest: &str,
+) -> Result<(), StorageError> {
+    require_clean(tx)?;
+    phase(tx.phase, RestartPhase::Committed)?;
+    validate_capture(conn, tx)?;
+    tools::require_provider_snapshots(conn, tx)?;
+    let inventory = complete_capture(conn, tx, capture_digest)?;
+    let revision = tx
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("restart revision exhausted"))?;
+    let db = validate_db(conn, tx.metadata.storage_version)?;
+    let header = format::restart_header(conn, &tx.metadata.restart_id)?
+        .and_then(|h| h.authority)
+        .ok_or_else(|| invalid("clean stop header missing"))?;
+    if header.db_identity != db
+        || header.seal_digest.is_some()
+        || header.seal_revision.is_some()
+        || header.adopted_epoch.is_some()
+        || header.adopted_build.is_some()
+    {
+        return Err(invalid(
+            "clean stop seal already used or database mismatched",
+        ));
+    }
+    let digest = seal_digest(tx, &db, &inventory, revision)?;
+    conn.execute(
+        "UPDATE restart_transactions SET seal_digest=?2,seal_revision=?3 WHERE restart_id=?1",
+        params![tx.metadata.restart_id, digest, revision],
+    )?;
+    Ok(())
+}
+
+pub(super) struct GenuineSeal {
+    id: String,
+    pub(super) revision: u64,
+    pub(super) digest: String,
+}
+
+enum Examined {
+    Genuine(GenuineSeal),
+    Damaged,
+}
+
+/// Classify errors from reading and verifying one identified candidate. An
+/// unreadable ID or an execution error is not evidence of a damaged seal.
+fn examine(conn: &Connection, id: &str, db_identity: &str) -> Result<Examined, StorageError> {
+    match verify_seal(conn, id, db_identity) {
+        Ok(seal) => Ok(Examined::Genuine(seal)),
+        Err(
+            StorageError::Serialization(_)
+            | StorageError::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..),
+            ),
+        ) => Ok(Examined::Damaged),
+        Err(error) => Err(error),
+    }
+}
+
+fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<GenuineSeal>, StorageError> {
+    let b = &boot.0;
+    if b.epoch == 0
+        || b.build.is_empty()
+        || b.config_identity.is_empty()
+        || validate_db(conn, b.storage_version)? != b.db_identity
+    {
+        return Err(invalid("cold boot identity mismatch"));
+    }
+    let mut query = conn.prepare(
+        "SELECT restart_id FROM restart_transactions
+         WHERE format_version=?1 AND purpose='clean_stop' AND phase='sealed'
+         AND db_identity=?2 AND config_identity=?3 AND handoff_version=?4 AND snapshot_version=?5
+         AND storage_version=?6 AND seal_digest IS NOT NULL AND seal_revision=revision
+         AND adopted_epoch IS NULL AND adopted_build IS NULL AND ticket_nonce_hash IS NULL
+         ORDER BY restart_id",
+    )?;
+    let ids: Vec<String> = query
+        .query_map(
+            params![
+                RESTART_FORMAT_VERSION,
+                b.db_identity,
+                b.config_identity,
+                b.handoff_version,
+                b.snapshot_version,
+                b.storage_version
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut valid = Vec::new();
+    for id in ids {
+        if let Examined::Genuine(seal) = examine(conn, &id, &b.db_identity)? {
+            valid.push(seal);
+        }
+    }
+    Ok(valid)
+}
+
+pub(super) fn verify_seal(
+    conn: &Connection,
+    id: &str,
+    db_identity: &str,
+) -> Result<GenuineSeal, StorageError> {
+    let tx = load(conn, id)?.ok_or_else(|| invalid("clean stop candidate missing"))?;
+    require_clean(&tx)?;
+    phase(tx.phase, RestartPhase::Sealed)?;
+    validate_capture_members(conn, &tx, false)?;
+    let capture = tx
+        .manifest_digest
+        .as_deref()
+        .ok_or_else(|| invalid("clean stop capture missing"))?;
+    let inventory = complete_capture(conn, &tx, capture)?;
+    let revision = tx.revision;
+    let digest = seal_digest(&tx, db_identity, &inventory, revision)?;
+    let header = format::restart_header(conn, id)?
+        .and_then(|h| h.authority)
+        .ok_or_else(|| invalid("clean stop header missing"))?;
+    if header.db_identity != db_identity
+        || header.seal_revision != Some(revision)
+        || header.seal_digest.as_deref() != Some(&digest)
+    {
+        return Err(invalid("clean stop seal changed"));
+    }
+    Ok(GenuineSeal {
+        id: id.to_owned(),
+        revision,
+        digest,
+    })
+}
+
+pub(super) fn adopt(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    digest: &str,
+    boot: &ColdBoot,
+) -> Result<(), StorageError> {
+    require_clean(tx)?;
+    phase(tx.phase, RestartPhase::Sealed)?;
+    let id = &tx.metadata.restart_id;
+    let b = &boot.0;
+    // A cold projection draws a fresh epoch; only planned exec reserves a successor.
+    if b.epoch == tx.metadata.old_epoch {
+        return Err(invalid("clean stop boot must have a fresh epoch"));
+    }
+    let candidates = candidates(conn, boot)?;
+    let [seal] = candidates.as_slice() else {
+        return Err(invalid("clean stop lacks a unique seal for this boot"));
+    };
+    if seal.id != *id || seal.revision != tx.revision {
+        return Err(invalid("clean stop lacks a unique seal for this boot"));
+    }
+    validate_capture(conn, tx)?;
+    tools::require_provider_snapshots(conn, tx)?;
+    if seal.digest != digest {
+        return Err(invalid("clean stop seal changed"));
+    }
+    conn.execute(
+        "UPDATE restart_transactions SET adopted_epoch=?2,adopted_build=?3 WHERE restart_id=?1",
+        params![id, b.epoch, b.build],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn quarantine_ambiguous(
+    conn: &Connection,
+    boot: &ColdBoot,
+    expected: &[(String, u64)],
+) -> Result<(), StorageError> {
+    if expected.len() < 2
+        || !candidates(conn, boot)?
+            .iter()
+            .map(|seal| (&seal.id, seal.revision))
+            .eq(expected.iter().map(|(id, revision)| (id, *revision)))
+    {
+        return Err(invalid("ambiguous clean stop candidate set changed"));
+    }
+    // A separate transaction per seal could leave one falsely unique seal if
+    // the process crashed after quarantining only part of the set.
+    for (id, revision) in expected {
+        quarantine_cold(conn, id, *revision)?;
+    }
+    Ok(())
+}

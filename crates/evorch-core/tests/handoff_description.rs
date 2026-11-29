@@ -22,6 +22,14 @@ fn product_description_is_hidden_canonical_and_has_no_bootstrap_side_effects() {
     );
     let description: HandoffDescription = serde_json::from_slice(&output.stdout).unwrap();
     let range = storage::supported_schema_versions().unwrap();
+    assert_eq!(
+        description.restart_format,
+        storage::recovery::restart::RESTART_FORMAT_VERSION
+    );
+    assert_eq!(
+        description.snapshot_format,
+        evorch_core::restart::SNAPSHOT_FORMAT_VERSION
+    );
     assert_eq!(description.schema.minimum, *range.start());
     assert_eq!(description.schema.maximum, *range.end());
     assert_eq!(

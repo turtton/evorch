@@ -755,23 +755,71 @@ impl AgentRuntime {
             let mut members = Vec::new();
             for intent in s.intents.values() {
                 let root = super::recovery_graph::root_of(intent.run_id, &s.intents)?;
+                let pending_follow_up_ids = self
+                    .entry(intent.run_id)
+                    .ok()
+                    .map(|entry| entry.user_inbox.pending_prompt_ids())
+                    .unwrap_or_default();
+                let snapshot = super::recovery_graph::snapshot_receipt(intent);
+                let root_id = root.to_string();
+                let run_id = intent.run_id.to_string();
+                let intent_revision = store
+                    .with_database(|db| {
+                        let revision = db.resume_intent_revision(&run_id)?.unwrap_or(0);
+                        if !pending_follow_up_ids.is_empty()
+                            || intent.inputs.iter().any(|i| i.trusted_user)
+                        {
+                            let receipt_error = || {
+                                storage::StorageError::Serialization(
+                                    "pending follow-up capture changed".into(),
+                                )
+                            };
+                            let durable = db
+                                .resume_intent(&run_id)?
+                                .and_then(|r| ResumeIntent::decode(r).ok())
+                                .ok_or_else(receipt_error)?;
+                            let record = db.run_context(&run_id)?;
+                            if durable.incarnation != intent.incarnation
+                                || durable.inputs != intent.inputs
+                                || snapshot
+                                    .as_ref()
+                                    .is_some_and(|s| record.as_ref().is_none_or(|r| !s.matches(r)))
+                            {
+                                return Err(receipt_error());
+                            }
+                            let checked = super::follow_up_recovery::accepted(
+                                db,
+                                &durable,
+                                &root_id,
+                                record.as_ref(),
+                            )?;
+                            if (!checked.is_empty() && snapshot.is_none())
+                                || !super::follow_up_recovery::matches(
+                                    &pending_follow_up_ids,
+                                    &checked,
+                                )
+                            {
+                                return Err(receipt_error());
+                            }
+                        }
+                        Ok(revision)
+                    })
+                    .map_err(error)?;
                 let recipe = s
                     .recipes
                     .get(&intent.run_id)
                     .or_else(|| s.recipes.get(&root));
                 let descriptor = recipe.and_then(|r| r.descriptor.as_ref());
                 members.push(RestartExpectedMember {
-                    run_id: intent.run_id.to_string(),
+                    run_id,
                     incarnation: intent.incarnation.clone(),
-                    root_run_id: root.to_string(),
+                    root_run_id: root_id,
                     thread_id: descriptor
                         .and_then(|d| d.thread_id.clone())
                         .or_else(|| self.goal_thread(root)),
-                    intent_revision: store
-                        .with_database(|db| db.resume_intent_revision(&intent.run_id.to_string()))
-                        .map_err(error)?
-                        .unwrap_or(0),
-                    snapshot: super::recovery_graph::snapshot_receipt(intent),
+                    intent_revision,
+                    snapshot,
+                    pending_follow_up_ids,
                     lane_id: recipe
                         .and_then(|r| r.lane.as_ref())
                         .map(|_| root.to_string()),
@@ -936,8 +984,10 @@ impl AgentRuntime {
         let matches_proof = |tx: &RestartTransaction| {
             tx.metadata.restart_id == proof.restart_id()
                 && tx.metadata.config_identity == proof.config_identity()
-                && tx.metadata.successor_epoch == proof.successor_epoch()
-                && tx.metadata.successor_build == proof.successor_build()
+                && tx.metadata.planned_target().is_some_and(|target| {
+                    target.successor_epoch == proof.successor_epoch()
+                        && target.successor_build == proof.successor_build()
+                })
                 && tx.ticket_nonce_hash.as_deref() == Some(proof.nonce_hash())
         };
         let before = read()?;

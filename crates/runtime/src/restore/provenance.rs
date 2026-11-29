@@ -9,6 +9,7 @@ use storage::thread_index::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConversationProvenance {
     status: ProvenanceStatus,
+    pub(crate) shutdown_dispatch_joins: Vec<super::lifecycle::ShutdownDispatchJoin>,
     pub(crate) lifecycle_receipts: Vec<super::lifecycle::LifecycleReceipt>,
     messages: Vec<MessageProvenance>,
 }
@@ -21,6 +22,7 @@ impl Default for ConversationProvenance {
             },
             messages: Vec::new(),
             lifecycle_receipts: Vec::new(),
+            shutdown_dispatch_joins: Vec::new(),
         }
     }
 }
@@ -29,8 +31,10 @@ impl ConversationProvenance {
     pub(super) fn with_lifecycle_receipts(
         mut self,
         receipts: Vec<super::lifecycle::LifecycleReceipt>,
+        joins: Vec<super::lifecycle::ShutdownDispatchJoin>,
     ) -> Self {
         self.lifecycle_receipts = receipts;
+        self.shutdown_dispatch_joins = joins;
         self
     }
 
@@ -43,6 +47,7 @@ impl ConversationProvenance {
             status: ProvenanceStatus::Unknown { reason },
             messages: Vec::new(),
             lifecycle_receipts: Vec::new(),
+            shutdown_dispatch_joins: Vec::new(),
         }
     }
 
@@ -65,6 +70,7 @@ impl ConversationProvenance {
             status: sidecar.status.clone(),
             messages: sidecar.map.messages.clone(),
             lifecycle_receipts: Vec::new(),
+            shutdown_dispatch_joins: Vec::new(),
         }
     }
 

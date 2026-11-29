@@ -492,6 +492,7 @@ async fn public_cancel_checks_revision_and_existing_capture_boundary() {
         &f.current,
         TargetRequirements {
             handoff: 1,
+            restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
             snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: 62,
             protocol: 1,
@@ -510,10 +511,14 @@ async fn public_cancel_checks_revision_and_existing_capture_boundary() {
         capture_id: "capture".into(),
         config_identity: "config".into(),
         old_epoch: 7,
-        successor_epoch: 8,
         old_build: "old".into(),
-        successor_build: f.description.build_identity.clone(),
-        target_identity: "selected".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 8,
+                successor_build: f.description.build_identity.clone(),
+                target_identity: "selected".into(),
+            },
+        ),
         handoff_version: 1,
         snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
         storage_version: 62,

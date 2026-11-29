@@ -163,16 +163,13 @@ impl RestartToolsEvidence {
         })
     }
 }
-pub(super) fn capture(
-    conn: &Connection,
+fn validate_capture_snapshot(
     tx: &RestartTransaction,
     run: &str,
     incarnation: &str,
     snapshot: &ToolSnapshot,
 ) -> Result<(), StorageError> {
-    phase(tx.phase, RestartPhase::Capturing)?;
     names(&snapshot.effective)?;
-    names(&snapshot.builtins)?;
     if !tx
         .expected
         .iter()
@@ -185,6 +182,18 @@ pub(super) fn capture(
     {
         return Err(invalid("tool snapshot capture mismatch"));
     }
+    Ok(())
+}
+
+pub(super) fn capture(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    run: &str,
+    incarnation: &str,
+    snapshot: &ToolSnapshot,
+) -> Result<(), StorageError> {
+    phase(tx.phase, RestartPhase::Capturing)?;
+    validate_capture_snapshot(tx, run, incarnation, snapshot)?;
     let json = encode(snapshot)?;
     exact_json(&json)?;
     let prior:Option<String>=conn.query_row("SELECT old_snapshot_json FROM restart_run_tools WHERE restart_id=?1 AND run_id=?2 AND incarnation=?3",params![tx.metadata.restart_id,run,incarnation],|r|r.get(0)).optional()?;
@@ -195,6 +204,55 @@ pub(super) fn capture(
         return Err(invalid("tool snapshot already fixed"));
     }
     conn.execute("INSERT INTO restart_run_tools(restart_id,run_id,incarnation,old_snapshot_json) VALUES(?1,?2,?3,?4)",params![tx.metadata.restart_id,run,incarnation,json])?;
+    Ok(())
+}
+
+pub(super) fn predecessor_digest(
+    conn: &Connection,
+    tx: &RestartTransaction,
+) -> Result<String, StorageError> {
+    let mut query = conn.prepare(
+        "SELECT run_id,incarnation,old_snapshot_json FROM restart_run_tools
+         WHERE restart_id=?1 ORDER BY run_id,incarnation",
+    )?;
+    let rows = query.query_map([&tx.metadata.restart_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut snapshots = Vec::new();
+    for row in rows {
+        let (run, incarnation, json) = row?;
+        let snapshot: ToolSnapshot = decode(&json)?;
+        validate_capture_snapshot(tx, &run, &incarnation, &snapshot)?;
+        snapshots.push((run, incarnation, snapshot));
+    }
+    restart_digest(&snapshots)
+}
+
+pub(super) fn require_provider_snapshots(
+    conn: &Connection,
+    tx: &RestartTransaction,
+) -> Result<(), StorageError> {
+    let mut query = conn.prepare(
+        "SELECT json_type(i.payload,'$.provider_input'), EXISTS(
+             SELECT 1 FROM restart_run_tools t
+             WHERE t.restart_id=?1 AND t.run_id=i.run_id AND t.incarnation=i.incarnation)
+         FROM resume_intents i WHERE i.run_id=?2 AND i.incarnation=?3",
+    )?;
+    for member in &tx.expected {
+        let (input_type, captured): (Option<String>, bool) = query.query_row(
+            params![tx.metadata.restart_id, member.run_id, member.incarnation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if input_type.is_some_and(|ty| ty != "null") && !captured {
+            return Err(invalid(
+                "missing predecessor tools for captured provider input",
+            ));
+        }
+    }
     Ok(())
 }
 fn eligible(
@@ -249,7 +307,7 @@ pub(super) fn save(
 ) -> Result<(), StorageError> {
     phase(tx.phase, RestartPhase::Adopted)?;
     if e.old_build != tx.metadata.old_build
-        || e.new_build != tx.metadata.successor_build
+        || tx.adopted_build.as_ref() != Some(&e.new_build)
         || !tx
             .expected
             .iter()

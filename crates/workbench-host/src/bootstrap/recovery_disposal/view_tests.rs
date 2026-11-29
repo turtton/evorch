@@ -13,6 +13,7 @@ fn graph(n: usize) -> OwnedGraphSnapshot {
             thread_id: Some(format!("/private/thread-{i}")),
             intent_revision: 0,
             snapshot: None,
+            pending_follow_up_ids: Vec::new(),
             lane_id: None,
         })
         .collect::<Vec<_>>();
@@ -163,6 +164,7 @@ fn legacy_header(
             format_version: 1,
             revision: 3,
             phase,
+            authority: None,
         }),
         component: disposition.map(|disposition| RestartComponent {
             manifest_id: "/private/manifest".into(),

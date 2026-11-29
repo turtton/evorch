@@ -30,6 +30,52 @@ scratch retention. The header-scan fault tests supplement (do not replace) the
 real old-build cutover fixture required before merge. No owner removal is a
 provider-input cache boundary.
 
+## PR3a: persisted evidence is not permission to resume
+
+Restart format 4 separates `PlannedExec` (reserved target and successor,
+inherited lifetime lock and single-use ticket) from `CleanStop` (no target,
+ticket or reserved successor). Snapshot format 5 binds typed shutdown
+evidence to the completed tool wave and a separately recorded dispatch/join
+observation; it does not persist approval tokens or
+approval authority. Planned handoff probes require both exact format versions
+before capture. Old records can be diagnosed and quarantined by their
+relational headers without interpreting an old execution recipe.
+The relational clean-stop fields are installed by storage migration v86.
+
+Planned successors stage the captured pending follow-ups in the new inbox and
+channel before making the whole graph active. The cut records only ordered IDs;
+the intent contains the payload and the original receipt remains authoritative.
+It is not a replay of the submission ledger.
+
+The storage writer can persist and consume a clean seal in fixtures. A capture
+commit is not a seal: the same writer must acknowledge its Barrier before
+committing the seal, and consuming it is a separate CAS against a unique
+candidate and the boot identity. Partial captures and planned Armed rows
+cannot use this path. A corrupt seal cannot count as an ambiguous candidate.
+The capture digest binds the exact ordered predecessor tools evidence; a seal
+requires this evidence for members that have provider input.
+**No signal, shutdown or startup path emits or consumes
+a clean seal in this change.** Cold startup still quarantines captured
+work, including a complete clean seal, and does not invoke the provider.
+
+PR3a fixes the evidence format and checks that would require another format or
+schema change if added later. The remaining checks belong to the PR3b issuers
+and adoption paths. The core and same-UID processes are inside the trust
+boundary; sandboxed tools are assumed unable to write to the state DB. These
+digests detect corrupt or inconsistent evidence, not coordinated forgery by
+someone able to rewrite the state DB.
+
+| Evidence | Source of truth | Validation point and owner |
+|---|---|---|
+| Seal, revision and DB identity | Same DB's relational header and immutable capture: metadata, expected members, manifests, edges, inventory and tools rows | PR3a `verify_seal` recomputes the digest in the writer transaction. `examine` excludes identified candidates with missing or malformed values or mismatches, without mutating them. An unreadable candidate ID, SQLite execution failure or unclassified error aborts the scan. |
+| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b supplies proof of the live instance lock and current eligibility before product adoption. |
+| Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b issues the receipt at the fenced dispatch boundary. |
+| Joined interruption or interrupted retry | Separate dispatch/join record for call/run, incarnation, attempt, wave, task and typed outcome; original `ToolUse` and normalized `ToolResult` from the message wave | PR3a runtime reconstructs the expected evidence from the join and compares the whole record. The join's call digest covers the full `ToolUse` block from the messages before executor argument rewriting, not the executor's internal arguments. The wave must contain one use and result per call. |
+| Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b records the call digest at dispatch and binds it to that task's join. It verifies the owner/incarnation/attempt/wave at issuance and does not infer provenance from tool text, a name fallback, or an approval registration. |
+| Pending follow-up cut | Captured pending IDs in order, matching the snapshot, intent revision and original `Accepted` receipts | PR3a checks the cut during capture and stages matching inputs before planned activation; PR3b uses the same contract for clean capture and cold activation. |
+| Predecessor tools | Ordered `restart_run_tools` rows | PR3a requires the rows for captured provider input and binds them into the seal; this is not a comparison of their contents with the provider request. |
+| Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b acceptance: derive the capture with `tool_snapshot` from the persisted intent; on adoption compare the persisted provider input's tools to `old.effective`. Validate the stable context and builtins against runtime authority and catalog. |
+
 ---
 
 # D-3a2 B1/B2a: distribution and additive ownership API

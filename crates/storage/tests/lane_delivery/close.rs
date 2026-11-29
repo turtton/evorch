@@ -476,8 +476,11 @@ fn opening_a_v84_close_never_turns_it_into_an_archive_even_on_retry() {
     storage.close();
     {
         let conn = Connection::open(&config.db_path).unwrap();
-        conn.execute_batch(include_str!("../../undo/undo_v85.sql"))
-            .unwrap();
+        conn.execute_batch(concat!(
+            include_str!("../../undo/undo_v86.sql"),
+            include_str!("../../undo/undo_v85.sql"),
+        ))
+        .unwrap();
         conn.pragma_update(None, "user_version", 84).unwrap();
     }
     let storage = Storage::open(config.clone()).unwrap();

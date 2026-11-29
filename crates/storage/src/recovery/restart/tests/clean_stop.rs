@@ -1,0 +1,754 @@
+use super::*;
+use crate::recovery::restart::clean_stop::{
+    ColdBoot, ColdBootIdentity, ExcludedMember, Inventory, SealCommit, verify_seal,
+};
+use std::time::{Duration, Instant};
+
+fn write(
+    db: &Database,
+    id: &str,
+    rev: Option<u64>,
+    mutation: RestartMutation,
+    barrier: bool,
+) -> Result<RestartTransaction, StorageError> {
+    match crate::recovery::write_after_barrier(
+        &db.conn,
+        Write::Restart {
+            id: id.into(),
+            expected_revision: rev,
+            mutation,
+        },
+        barrier,
+    )? {
+        Written::Restart(tx) => Ok(*tx),
+        _ => unreachable!(),
+    }
+}
+
+fn version() -> u32 {
+    *crate::supported_schema_versions().unwrap().end()
+}
+
+fn create_clean(db: &Database, id: &str, epoch: u64) -> RestartTransaction {
+    let mut m = metadata(id);
+    m.purpose = RestartPurpose::CleanStop;
+    m.storage_version = version();
+    m.old_epoch = epoch;
+    write(db, id, None, RestartMutation::Create(Box::new(m)), false).unwrap()
+}
+
+fn inventory() -> Inventory {
+    Inventory {
+        members: vec![],
+        edges: vec![],
+        excluded: vec![],
+    }
+}
+
+fn apply(db: &Database, tx: &RestartTransaction, m: RestartMutation) -> RestartTransaction {
+    write(db, &tx.metadata.restart_id, Some(tx.revision), m, false).unwrap()
+}
+
+fn committed(db: &Database, id: &str, epoch: u64) -> RestartTransaction {
+    let tx = create_clean(db, id, epoch);
+    let tx = apply(
+        db,
+        &tx,
+        RestartMutation::BeginCleanCapture {
+            expected: vec![],
+            inventory: inventory(),
+        },
+    );
+    apply(db, &tx, RestartMutation::Commit)
+}
+
+fn boot(db: &Database, config: &str, epoch: u64) -> ColdBoot {
+    ColdBoot::fixture(ColdBootIdentity {
+        db_identity: db.retention_identity().unwrap(),
+        config_identity: config.into(),
+        epoch,
+        build: "running-ELF".into(),
+        handoff_version: 1,
+        snapshot_version: 1,
+        storage_version: version(),
+    })
+}
+
+fn seal_with(
+    db: &Database,
+    tx: &RestartTransaction,
+    commit: SealCommit,
+    barrier: bool,
+) -> Result<RestartTransaction, StorageError> {
+    write(
+        db,
+        &tx.metadata.restart_id,
+        Some(tx.revision),
+        RestartMutation::SealCleanStop {
+            capture_digest: tx.manifest_digest.clone().unwrap(),
+            commit,
+        },
+        barrier,
+    )
+}
+
+fn authority() -> SealCommit {
+    let now = Instant::now();
+    let mut permit = SealCommit::new(now + Duration::from_secs(75));
+    permit.clock = Some(std::sync::Arc::new(move || now));
+    permit
+}
+
+fn header(db: &Database, id: &str) -> RestartHeader {
+    db.restart_headers()
+        .unwrap()
+        .into_iter()
+        .find(|h| h.restart_id == id)
+        .unwrap()
+}
+
+#[test]
+fn clean_seal_ack_loss_and_once_only_epoch_consumption() {
+    let db = Database::open_in_memory().unwrap();
+    let tx = committed(&db, "clean", 5);
+    assert!(tx.metadata.planned_target().is_none());
+    let rev = Some(tx.revision);
+    assert!(
+        write(
+            &db,
+            "clean",
+            rev,
+            RestartMutation::Arm {
+                nonce_hash: "planned-only".into()
+            },
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        write(
+            &db,
+            "clean",
+            rev,
+            RestartMutation::AdoptCleanStop {
+                seal_digest: "not sealed".into(),
+                boot: boot(&db, "config", 2)
+            },
+            false
+        )
+        .is_err()
+    );
+    assert!(seal_with(&db, &tx, authority(), false).is_err());
+    crate::recovery::RESTART_WRITE_FAULT.with(|f| f.set(Some(false)));
+    assert!(seal_with(&db, &tx, authority(), true).is_err());
+    assert_eq!(header(&db, "clean").phase, RestartPhase::Committed);
+    crate::recovery::RESTART_WRITE_FAULT.with(|f| f.set(Some(true)));
+    let permit = authority();
+    assert!(seal_with(&db, &tx, permit.clone(), true).is_err());
+    assert!(!permit.abandon(), "commit won before the ACK was lost");
+    let sealed = header(&db, "clean");
+    assert_eq!(sealed.phase, RestartPhase::Sealed);
+    assert_eq!(sealed.revision, tx.revision + 1);
+    let authority = sealed.authority.unwrap();
+    assert_eq!(authority.seal_revision, Some(sealed.revision));
+    let digest = authority.seal_digest.unwrap();
+    let adopt = |boot| RestartMutation::AdoptCleanStop {
+        seal_digest: digest.clone(),
+        boot,
+    };
+    let other_db = Database::open_in_memory().unwrap();
+    for wrong_boot in [
+        boot(&db, "different", 2),
+        boot(&other_db, "config", 2),
+        boot(&db, "config", 5),
+    ] {
+        assert!(
+            write(
+                &db,
+                "clean",
+                Some(sealed.revision),
+                adopt(wrong_boot),
+                false
+            )
+            .is_err()
+        );
+    }
+    crate::recovery::RESTART_WRITE_FAULT.with(|f| f.set(Some(true)));
+    assert!(
+        write(
+            &db,
+            "clean",
+            Some(sealed.revision),
+            adopt(boot(&db, "config", 2)),
+            false
+        )
+        .is_err()
+    );
+    let adopted = header(&db, "clean");
+    assert_eq!(adopted.phase, RestartPhase::Adopted);
+    let authority = adopted.authority.unwrap();
+    assert_eq!(authority.adopted_epoch, Some(2));
+    assert_eq!(authority.adopted_build.as_deref(), Some("running-ELF"));
+    assert_eq!(authority.seal_digest, Some(digest.clone()));
+    assert!(
+        write(
+            &db,
+            "clean",
+            Some(adopted.revision),
+            adopt(boot(&db, "config", 3)),
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn clean_seal_writer_arbitrates_deadline_abandon_and_lost_ack() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    for outcome in ["queued", "precommit", "post_cas", "abandoned", "lost_ack"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig {
+            db_path: dir.path().join("test.db"),
+            ..Default::default()
+        };
+        let db = Database::open(&config).unwrap();
+        let tx = committed(&db, "deadline", 1);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(75);
+        let expired = Arc::new(AtomicBool::new(false));
+        let samples = AtomicUsize::new(0);
+        let mut permit = SealCommit::new(deadline);
+        permit.clock = Some(Arc::new({
+            let expired = expired.clone();
+            move || {
+                let before = samples.fetch_add(1, Ordering::Relaxed);
+                if expired.load(Ordering::Acquire) || (outcome == "post_cas" && before == 2) {
+                    deadline
+                } else {
+                    now
+                }
+            }
+        }));
+        let writer = crate::Storage::open(config).unwrap();
+        let handle = writer.handle();
+        let (queued, in_queue) = mpsc::channel();
+        let (run, release_queue) = mpsc::channel();
+        let (stage, stage_reached) = mpsc::channel();
+        let (release_stage, proceed) = mpsc::channel();
+        if outcome != "queued" {
+            handle.pause_next_graph_write(stage, proceed).unwrap();
+        }
+        if outcome == "lost_ack" {
+            handle.inject_restart_write_fault(true).unwrap();
+        }
+        handle.pause_writer_for_test(queued, release_queue).unwrap();
+        in_queue.recv().unwrap();
+        let (barrier, final_ack) = handle.enqueue_clean_seal_test(
+            "deadline".into(),
+            tx.revision,
+            tx.manifest_digest.clone().unwrap(),
+            permit.clone(),
+        );
+        if outcome == "queued" {
+            expired.store(true, Ordering::Release);
+        }
+        run.send(()).unwrap();
+        barrier.recv().unwrap().unwrap();
+        if outcome != "queued" {
+            assert!(!stage_reached.recv().unwrap(), "at pre-commit");
+            if outcome == "precommit" {
+                expired.store(true, Ordering::Release);
+            } else if outcome == "abandoned" {
+                assert!(permit.abandon());
+            }
+            release_stage.send(()).unwrap();
+        }
+        if outcome == "lost_ack" {
+            assert!(
+                stage_reached.recv().unwrap(),
+                "after FULL commit, before ACK"
+            );
+            expired.store(true, Ordering::Release);
+            assert!(!permit.abandon());
+            release_stage.send(()).unwrap();
+        }
+        assert!(final_ack.recv().unwrap().is_err(), "{outcome}");
+        let after = header(&db, "deadline");
+        let readback = db.restart_transaction("deadline").unwrap().unwrap();
+        assert_eq!(readback.manifest_digest, tx.manifest_digest);
+        let authority = after.authority.unwrap();
+        if outcome == "lost_ack" {
+            assert!(permit.committed());
+            assert_eq!(
+                (after.phase, after.revision),
+                (RestartPhase::Sealed, tx.revision + 1)
+            );
+            assert_eq!(authority.seal_revision, Some(after.revision));
+            let verified = verify_seal(&db.conn, "deadline", &authority.db_identity).unwrap();
+            assert_eq!(verified.revision, after.revision);
+            assert_eq!(verified.digest, authority.seal_digest.unwrap());
+        } else {
+            assert!(!permit.committed());
+            assert_eq!(
+                (after.phase, after.revision),
+                (RestartPhase::Committed, tx.revision)
+            );
+            assert!(authority.seal_digest.is_none());
+        }
+    }
+}
+
+#[test]
+fn writer_barrier_busy_does_not_authorize_the_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::StorageConfig {
+        db_path: dir.path().join("test.db"),
+        ..Default::default()
+    };
+    let mut db = Database::open(&config).unwrap();
+    let tx = committed(&db, "reader", 1);
+    let writer = crate::Storage::open(config.clone()).unwrap();
+    let handle = writer.handle();
+    handle.barrier().unwrap();
+    let read = db.conn.transaction().unwrap();
+    let count = |conn: &Connection| {
+        conn.query_row("SELECT count(*) FROM restart_transactions", [], |row| {
+            row.get::<_, usize>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&read), 1);
+    let mut other = metadata("after-reader");
+    other.purpose = RestartPurpose::CleanStop;
+    other.storage_version = version();
+    handle
+        .mutate_restart(
+            "after-reader".into(),
+            None,
+            RestartMutation::Create(Box::new(other)),
+        )
+        .unwrap();
+    assert_eq!(
+        count(&read),
+        1,
+        "reader pins the snapshot before the last WAL write"
+    );
+    let permit = authority();
+    let write_seal = |commit| {
+        handle.mutate_restart(
+            "reader".into(),
+            Some(tx.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: tx.manifest_digest.clone().unwrap(),
+                commit,
+            },
+        )
+    };
+    assert!(
+        matches!(handle.barrier_for_clean_stop(&permit), Err(StorageError::Io(ref message)) if message.contains("incomplete"))
+    );
+    assert!(write_seal(permit).is_err());
+    read.rollback().unwrap();
+    assert_eq!(header(&db, "reader").phase, RestartPhase::Committed);
+    let permit = authority();
+    handle.barrier_for_clean_stop(&permit).unwrap();
+    assert!(
+        write_seal(authority()).is_err(),
+        "ACK cannot qualify another attempt"
+    );
+    handle.barrier_for_clean_stop(&permit).unwrap();
+    assert_eq!(write_seal(permit).unwrap().phase, RestartPhase::Sealed);
+    assert!(
+        handle.barrier().is_err(),
+        "sealed writer cannot write again"
+    );
+}
+
+#[test]
+fn clean_create_preserves_prior_retry_pending_without_recapturing_it() {
+    let db = Database::open_in_memory().unwrap();
+    seed(&db, "run");
+    let old = create(&db);
+    let old = step(
+        &db,
+        old,
+        RestartMutation::BeginCapture(vec![expected("run")]),
+    );
+    let old = step(&db, old, RestartMutation::SaveComponent(component("run")));
+    let old = step(&db, old, RestartMutation::Commit);
+    let old = step(
+        &db,
+        old,
+        RestartMutation::Arm {
+            nonce_hash: "nonce".into(),
+        },
+    );
+    let old = step(&db, old, adopt());
+    assert_eq!(old.retry_pending(), 1);
+    assert!(
+        write(
+            &db,
+            "next",
+            None,
+            RestartMutation::Create(Box::new(metadata("next"))),
+            false
+        )
+        .is_err()
+    );
+    let next = create_clean(&db, "next", 1);
+    assert!(
+        write(
+            &db,
+            "next",
+            Some(next.revision),
+            RestartMutation::BeginCleanCapture {
+                expected: vec![expected("run")],
+                inventory: Inventory {
+                    members: vec!["run".into()],
+                    ..inventory()
+                },
+            },
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(db.restart_transaction("restart").unwrap(), Some(old));
+}
+
+#[test]
+fn ambiguous_clean_seals_are_quarantined_together() {
+    let db = Database::open_in_memory().unwrap();
+    let mut candidates = Vec::new();
+    for id in ["one", "two"] {
+        let t = committed(&db, id, 1);
+        let sealed = seal_with(&db, &t, authority(), true).unwrap();
+        candidates.push((id.into(), sealed.revision));
+    }
+    let step = |candidates| {
+        crate::recovery::write(
+            &db.conn,
+            Write::AmbiguousCleanStopQuarantine {
+                boot: boot(&db, "config", 2),
+                candidates,
+            },
+        )
+    };
+    assert!(step(candidates[..1].to_vec()).is_err());
+    crate::recovery::RESTART_WRITE_FAULT.with(|f| f.set(Some(false)));
+    assert!(step(candidates.clone()).is_err());
+    assert!(
+        db.restart_headers()
+            .unwrap()
+            .iter()
+            .all(|h| h.phase == RestartPhase::Sealed)
+    );
+    step(candidates).unwrap();
+    assert!(
+        db.restart_headers()
+            .unwrap()
+            .iter()
+            .all(|h| h.phase == RestartPhase::Invalidated)
+    );
+}
+
+#[test]
+fn corrupted_seal_does_not_count_as_an_ambiguous_candidate() {
+    for (case, sql) in [
+        (
+            "digest mismatch",
+            "UPDATE restart_transactions SET seal_digest='corrupt' WHERE restart_id='bad'",
+        ),
+        (
+            "negative member count",
+            "UPDATE recovery_manifests SET member_count=-1 WHERE manifest_id='component/bad-run'",
+        ),
+        (
+            "incorrect column type",
+            "UPDATE recovery_manifests SET member_count=x'FF' WHERE manifest_id='component/bad-run'",
+        ),
+        (
+            "invalid UTF-8",
+            "UPDATE restart_transactions SET metadata_json=CAST(x'FF' AS TEXT) WHERE restart_id='bad'",
+        ),
+        (
+            "invalid JSON",
+            "UPDATE restart_transactions SET metadata_json='{' WHERE restart_id='bad'",
+        ),
+        (
+            "missing manifest",
+            "UPDATE restart_components SET manifest_id='missing' WHERE restart_id='bad'",
+        ),
+        (
+            "negative revision",
+            "UPDATE restart_transactions SET revision=-1,seal_revision=-1 WHERE restart_id='bad'",
+        ),
+    ] {
+        let db = Database::open_in_memory().unwrap();
+        let (good, bad) = two_clean_seals(&db);
+        if case == "negative revision" {
+            // Fault injection only: normal writes cannot violate the revision CHECK.
+            db.conn
+                .pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+        }
+        assert_eq!(db.conn.execute(sql, []).unwrap(), 1, "{case}");
+        if case == "negative revision" {
+            db.conn
+                .pragma_update(None, "ignore_check_constraints", false)
+                .unwrap();
+        }
+        assert!(
+            crate::recovery::write(
+                &db.conn,
+                Write::AmbiguousCleanStopQuarantine {
+                    boot: boot(&db, "config", 2),
+                    candidates: vec![("bad".into(), bad.revision), ("good".into(), good.revision)],
+                }
+            )
+            .is_err(),
+            "{case}: must not quarantine as an ambiguous pair"
+        );
+        let adopted = adopt_good_seal(&db, &good).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(adopted.phase, RestartPhase::Adopted, "{case}");
+        assert!(
+            db.conn
+                .query_row(
+                    "SELECT phase='sealed' AND adopted_epoch IS NULL FROM restart_transactions WHERE restart_id='bad'",
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap(),
+            "{case}: the scan must not consume or rewrite the damaged row"
+        );
+    }
+}
+
+#[test]
+fn sqlite_execution_error_prevents_adoption_of_another_clean_seal() {
+    let db = Database::open_in_memory().unwrap();
+    let (good, _) = two_clean_seals(&db);
+    db.conn
+        .execute(
+            "ALTER TABLE recovery_manifests RENAME TO unavailable_manifests",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        adopt_good_seal(&db, &good),
+        Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(..)))
+    ));
+    assert_eq!(header(&db, "good").phase, RestartPhase::Sealed);
+}
+
+fn two_clean_seals(db: &Database) -> (RestartTransaction, RestartTransaction) {
+    let good = seal_with(db, &committed(db, "good", 1), authority(), true).unwrap();
+    seed(db, "bad-run");
+    let bad = apply(
+        db,
+        &create_clean(db, "bad", 1),
+        RestartMutation::BeginCleanCapture {
+            expected: vec![expected("bad-run")],
+            inventory: Inventory {
+                members: vec!["bad-run".into()],
+                ..inventory()
+            },
+        },
+    );
+    let bad = apply(
+        db,
+        &bad,
+        RestartMutation::SaveComponent(component("bad-run")),
+    );
+    let bad = apply(db, &bad, RestartMutation::Commit);
+    (good, seal_with(db, &bad, authority(), true).unwrap())
+}
+
+fn adopt_good_seal(
+    db: &Database,
+    good: &RestartTransaction,
+) -> Result<RestartTransaction, StorageError> {
+    let authority = format::restart_header(&db.conn, "good")?
+        .unwrap()
+        .authority
+        .unwrap();
+    write(
+        db,
+        "good",
+        Some(good.revision),
+        RestartMutation::AdoptCleanStop {
+            seal_digest: authority.seal_digest.unwrap(),
+            boot: boot(db, "config", 2),
+        },
+        false,
+    )
+}
+
+#[test]
+fn clean_seal_requires_and_binds_old_provider_tools() {
+    for damage in ["missing", "before_seal", "after_seal"] {
+        let db = Database::open_in_memory().unwrap();
+        seed(&db, "provider-run");
+        db.conn.execute(
+            "UPDATE resume_intents SET payload=json_set(payload,'$.provider_input',json('{}')) WHERE run_id='provider-run'",
+            [],
+        ).unwrap();
+        let intent_revision = db
+            .conn
+            .query_row(
+                "SELECT revision FROM resume_intents WHERE run_id='provider-run'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tx = create_clean(&db, "capture-with-tools", 1);
+        let tx = apply(
+            &db,
+            &tx,
+            RestartMutation::BeginCleanCapture {
+                expected: vec![RestartExpectedMember {
+                    intent_revision,
+                    ..expected("provider-run")
+                }],
+                inventory: Inventory {
+                    members: vec!["provider-run".into()],
+                    ..inventory()
+                },
+            },
+        );
+        let mut manifest = component("provider-run");
+        manifest.members[0].intent_revision = intent_revision;
+        let tx = apply(&db, &tx, RestartMutation::SaveComponent(manifest));
+        let tx = if damage != "missing" {
+            apply(
+                &db,
+                &tx,
+                RestartMutation::CaptureTools {
+                    run_id: "provider-run".into(),
+                    incarnation: "old".into(),
+                    snapshot: tools::ToolSnapshot {
+                        effective: vec![json!({"name":"fixture-tool"})],
+                        builtins: metadata("capture-with-tools")
+                            .old_builtin_tool_names
+                            .iter()
+                            .map(|name| json!({"name":name}))
+                            .collect(),
+                        stable_context: "source context".into(),
+                    },
+                },
+            )
+        } else {
+            tx
+        };
+        let change_tools = || {
+            db.conn.execute(
+                "UPDATE restart_run_tools SET old_snapshot_json=json_set(old_snapshot_json,'$.stable_context','changed')",
+                [],
+            ).unwrap();
+        };
+        let tx = apply(&db, &tx, RestartMutation::Commit);
+        if damage == "before_seal" {
+            change_tools();
+        }
+        let sealed = seal_with(&db, &tx, authority(), true);
+        if damage != "after_seal" {
+            assert!(sealed.is_err());
+            assert_eq!(
+                header(&db, "capture-with-tools").phase,
+                RestartPhase::Committed
+            );
+            continue;
+        }
+        let sealed = sealed.unwrap();
+        let seal_digest = header(&db, "capture-with-tools")
+            .authority
+            .unwrap()
+            .seal_digest
+            .unwrap();
+        change_tools();
+        assert!(
+            write(
+                &db,
+                "capture-with-tools",
+                Some(sealed.revision),
+                RestartMutation::AdoptCleanStop {
+                    seal_digest,
+                    boot: boot(&db, "config", 2),
+                },
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            header(&db, "capture-with-tools").phase,
+            RestartPhase::Sealed
+        );
+    }
+}
+
+#[test]
+fn clean_inventory_excludes_entire_components_and_rejects_dangling_edges() {
+    let db = Database::open_in_memory().unwrap();
+    seed(&db, "healthy");
+    let tx = create_clean(&db, "selection", 1);
+    let excluded = ExcludedMember {
+        run_id: "unsupported".into(),
+        root_run_id: "unsupported".into(),
+        thread_id: None,
+        lane_id: None,
+        component_id: "excluded".into(),
+        reason: "unsupported".into(),
+    };
+    let mut inventory = Inventory {
+        members: vec!["unsupported".into(), "healthy".into()],
+        edges: vec![],
+        excluded: vec![excluded],
+    };
+    for endpoint in ["unknown", "unsupported"] {
+        inventory.edges = vec![RecoveryEdge {
+            from: "healthy".into(),
+            to: endpoint.into(),
+            kind: "wait".into(),
+        }];
+        assert!(
+            write(
+                &db,
+                "selection",
+                Some(tx.revision),
+                RestartMutation::BeginCleanCapture {
+                    expected: vec![expected("healthy")],
+                    inventory: inventory.clone(),
+                },
+                false
+            )
+            .is_err()
+        );
+    }
+    inventory.edges.clear();
+    let tx = apply(
+        &db,
+        &tx,
+        RestartMutation::BeginCleanCapture {
+            expected: vec![expected("healthy")],
+            inventory,
+        },
+    );
+    let tx = apply(
+        &db,
+        &tx,
+        RestartMutation::SaveComponent(component("healthy")),
+    );
+    let tx = apply(&db, &tx, RestartMutation::Commit);
+    assert_eq!(
+        db.restart_excluded_run_ids().unwrap(),
+        BTreeSet::from(["healthy".into(), "unsupported".into()])
+    );
+    db.conn
+        .execute("UPDATE restart_excluded_members SET reason='changed'", [])
+        .unwrap();
+    assert!(seal_with(&db, &tx, authority(), true).is_err());
+    assert_eq!(header(&db, "selection").phase, RestartPhase::Committed);
+}

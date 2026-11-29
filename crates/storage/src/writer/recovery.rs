@@ -1,13 +1,48 @@
 use super::{Command, StorageHandle};
 use crate::{StorageError, recovery::*};
+
+#[cfg(test)]
+pub(crate) type CleanSealTestReplies = (
+    std::sync::mpsc::Receiver<Result<(), StorageError>>,
+    std::sync::mpsc::Receiver<Result<Written, StorageError>>,
+);
+
 impl StorageHandle {
+    #[cfg(test)]
+    pub(crate) fn enqueue_clean_seal_test(
+        &self,
+        id: String,
+        revision: u64,
+        capture_digest: String,
+        commit: restart::clean_stop::SealCommit,
+    ) -> CleanSealTestReplies {
+        let (barrier, barrier_reply) = std::sync::mpsc::channel();
+        self.0
+            .send(Command::Barrier(Some(commit.clone()), barrier))
+            .unwrap();
+        let (reply, seal_reply) = std::sync::mpsc::channel();
+        self.0
+            .send(Command::Recovery(
+                Write::Restart {
+                    id,
+                    expected_revision: Some(revision),
+                    mutation: restart::RestartMutation::SealCleanStop {
+                        capture_digest,
+                        commit,
+                    },
+                },
+                reply,
+            ))
+            .unwrap();
+        (barrier_reply, seal_reply)
+    }
     /// Explicit unsupported-graph disposal, FULL durable and relational-CAS checked.
     /// No old payload or external resource is interpreted as executable evidence.
     pub fn discard_legacy_recovery_graph(
         &self,
         expected: RecoveryGraphHeader,
     ) -> Result<(), StorageError> {
-        self.recovery_write(Write::DiscardLegacy(expected))
+        self.recovery_write(Write::DiscardLegacy(Box::new(expected)))
             .map(|_| ())
     }
 
@@ -59,6 +94,15 @@ impl StorageHandle {
             expected_revision,
         })
         .map(|_| ())
+    }
+    /// Classify the entire ambiguous set before changing any seal.
+    pub fn quarantine_ambiguous_clean_stops(
+        &self,
+        boot: restart::clean_stop::ColdBoot,
+        candidates: Vec<(String, u64)>,
+    ) -> Result<(), StorageError> {
+        self.recovery_write(Write::AmbiguousCleanStopQuarantine { boot, candidates })
+            .map(|_| ())
     }
     /// Independent of manifest/member decoding and terminal intent persistence.
     pub fn invalidate_restart(

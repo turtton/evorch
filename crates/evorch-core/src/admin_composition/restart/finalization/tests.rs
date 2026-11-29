@@ -37,7 +37,8 @@ async fn metadata_uses_current_hello_epoch_and_full_builtin_inventory() {
     assert_eq!(m.config_identity, core.context.instance().identity);
     assert_eq!(m.old_epoch, hello.0);
     assert_ne!(m.old_epoch, management_epoch.0);
-    assert_eq!(m.successor_epoch, hello.0 + 1);
+    let planned = m.planned_target().unwrap();
+    assert_eq!(planned.successor_epoch, hello.0 + 1);
     assert_eq!(
         m.old_build,
         crate::handoff_description::describe()
@@ -45,10 +46,10 @@ async fn metadata_uses_current_hello_epoch_and_full_builtin_inventory() {
             .build_identity
     );
     assert_eq!(
-        m.successor_build,
+        planned.successor_build,
         target.request().description().build_identity
     );
-    assert_eq!(m.target_identity, target.request().id());
+    assert_eq!(planned.target_identity, target.request().id());
     assert_eq!(
         m.old_builtin_tool_names,
         core.host.runtime.restart_builtin_tool_names()

@@ -372,10 +372,11 @@ impl Fixture {
         let elf = root.join("described-elf");
         std::fs::copy("/bin/sh", &elf).unwrap();
         let description = HandoffDescription {
-            version: 1,
+            version: 2,
             build_identity: core_instance::handoff::elf_identity(&elf).unwrap(),
             elf_path: elf,
             handoff_format: 1,
+            restart_format: storage::recovery::restart::RESTART_FORMAT_VERSION,
             snapshot_format: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             schema: SchemaRange {
                 minimum: 1,
@@ -420,6 +421,7 @@ impl Fixture {
             current.clone(),
             Requirements {
                 handoff: 1,
+                restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
                 snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
                 storage_schema: 62,
                 protocol: 1,

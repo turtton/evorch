@@ -168,7 +168,10 @@ const C_GC: u64 = 24;
 // writes 41/48 frames at 10/100,000 unrelated rows, with 40,351 steps at both
 // sizes. Reserve only the additional 11 frames over the v84 budget of 37.
 const V85_SCHEMA_FRAMES: u64 = 11;
-const MIGRATION_FRAMES: u64 = V85_SCHEMA_FRAMES
+// v86 upgrades restart headers and pre-populates the persistent DB identity.
+const V86_RESTART_FRAMES: u64 = 12;
+const MIGRATION_FRAMES: u64 = V86_RESTART_FRAMES
+    + V85_SCHEMA_FRAMES
     + 8
     + 9
     + 18
@@ -433,6 +436,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v86.sql"),
                     include_str!("../undo/undo_v85.sql"),
                     include_str!("../undo/undo_v84.sql"),
                     include_str!("../undo/undo_v83.sql"),
@@ -537,6 +541,7 @@ fn content_blob_collection_is_bounded() {
     oversized_blob_is_registered_not_deleted();
     tick_work_ignores_the_size_of_the_reference_table();
     recent_schema_has_fixed_cost_for_unrelated_thread_history();
+    restart_header_schema_has_fixed_cost_for_unrelated_thread_history();
     migration_does_not_scale_with_existing_rows();
 }
 
@@ -550,6 +555,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v86.sql"),
                 include_str!("../undo/undo_v85.sql"),
                 include_str!("../undo/undo_v84.sql"),
                 include_str!("../undo/undo_v83.sql"),
@@ -574,7 +580,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
             .unwrap();
         let before = wal_bytes(&path);
         VM_STEPS.store(0, Ordering::Relaxed);
-        drop(Database::open_unchecked(&config(&path)).unwrap());
+        apply_production_ddl(&path, 81..=85);
         let frames = (wal_bytes(&path) - before) / (page_size(&observer) + PAGE_OVERHEAD);
         let steps = VM_STEPS.load(Ordering::Relaxed);
         observer.execute_batch("COMMIT").unwrap();
@@ -592,4 +598,61 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
         small.1, large.1,
         "unrelated thread history must not be scanned"
     );
+}
+
+fn apply_production_ddl(path: &Path, versions: std::ops::RangeInclusive<u32>) {
+    let migrations =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src/migrations");
+    let writer = Connection::open(path).unwrap();
+    writer.pragma_update(None, "foreign_keys", true).unwrap();
+    for version in versions {
+        let sql = std::fs::read_to_string(migrations.join(format!("v{version}.sql"))).unwrap();
+        let tx = writer.unchecked_transaction().unwrap();
+        tx.execute_batch(&sql).unwrap();
+        tx.pragma_update(None, "user_version", version).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+/// Isolate v86 so its budget cannot alter the v81–v85 contract.
+fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
+    fn cost(rows: i64) -> (u64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-header.db");
+        drop(Database::open(&config(&path)).unwrap());
+        let observer = Connection::open(&path).unwrap();
+        observer
+            .execute_batch(include_str!("../undo/undo_v86.sql"))
+            .unwrap();
+        observer
+            .execute_batch(&format!(
+                "PRAGMA user_version=85;
+             DELETE FROM retention_identity;
+             WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1)
+             INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth)
+             SELECT printf('r-%07d',x),'t','r-0000000',0 FROM n;
+             PRAGMA wal_checkpoint(TRUNCATE);"
+            ))
+            .unwrap();
+        observer.execute_batch("BEGIN").unwrap();
+        observer
+            .query_row("SELECT COUNT(*) FROM thread_runs", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let before = wal_bytes(&path);
+        VM_STEPS.store(0, Ordering::Relaxed);
+        apply_production_ddl(&path, 86..=86);
+        let frames = (wal_bytes(&path) - before) / (page_size(&observer) + PAGE_OVERHEAD);
+        let steps = VM_STEPS.load(Ordering::Relaxed);
+        observer.execute_batch("COMMIT").unwrap();
+        (frames, steps)
+    }
+    let v86_small = cost(10);
+    let v86_large = cost(100_000);
+    println!("v86 only: 10 rows {v86_small:?}, 100,000 rows {v86_large:?} (frames, VM steps)");
+    assert!((1..=V86_RESTART_FRAMES).contains(&v86_small.0));
+    assert!((1..=V86_RESTART_FRAMES).contains(&v86_large.0));
+    assert!(v86_small.1 > 0);
+    assert_eq!(v86_small.1, v86_large.1);
 }

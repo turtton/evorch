@@ -159,7 +159,10 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
         tx.phase,
         RestartPhase::Adopted | RestartPhase::Completed
     ));
-    assert_eq!(tx.adopted_epoch, Some(tx.metadata.successor_epoch));
+    assert_eq!(
+        tx.adopted_epoch,
+        Some(tx.metadata.planned_target().unwrap().successor_epoch)
+    );
     assert!(tx.ready_at_ms.is_some());
     assert_eq!(tx.expected.len(), 3);
     let runs: BTreeSet<_> = before["runs"]
@@ -190,7 +193,7 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
         sockets.path(),
         &product,
         tx.metadata.old_epoch,
-        tx.metadata.successor_epoch,
+        tx.metadata.planned_target().unwrap().successor_epoch,
     );
     assert_unpublished_root(
         &identity.socket(sockets.path()).unwrap(),
@@ -301,14 +304,19 @@ fn m2_product_worker() {
         } else { product.clone() };
         let current = Arc::new(core_launcher::handoff::CurrentElf::record().unwrap());
         let checked = core_launcher::handoff::targets::RestartTarget::preflight(core_launcher::handoff::targets::TargetSelection { id: "target", configured_path: Some(&target_path), timeout: std::time::Duration::from_secs(300) }, &current,
-            core_launcher::handoff::targets::TargetRequirements { handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_schema: schema, protocol: description.protocol, platform: &description.platform }, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap()
+            core_launcher::handoff::targets::TargetRequirements { handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION, restart: storage::recovery::restart::RESTART_FORMAT_VERSION, snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_schema: schema, protocol: description.protocol, platform: &description.platform }, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap()
             .before_capture(&current, core_launcher::handoff::ProbeLimits::default(), std::future::pending()).await.unwrap();
         let target = FinalizationTarget::new(current, checked).with_environment(FinalizationEnvironment::new(instance.clone(), signal_entry::mask().clone(), signals.clone(), driver.control_drain(), vec!["--config-dir".into(), config_dir.into_os_string()]));
         let metadata_mismatch = std::env::var("EVORCH_D3B_METADATA_MISMATCH").unwrap() == "1";
         let old_build = core_instance::handoff::running_elf_identity().unwrap();
         let successor_build = if metadata_mismatch { assert_ne!(old_build, build); old_build.clone() } else { build };
         let metadata = RestartMetadata { restart_id: "d3b".into(), capture_id: "d3b-capture".into(), config_identity: instance.identity.clone(), old_epoch: backend.hello().instance_epoch.0,
-            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(), old_build, successor_build, target_identity: "target".into(), handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_version: schema,
+            old_build,
+            purpose: storage::recovery::restart::RestartPurpose::PlannedExec(storage::recovery::restart::PlannedTarget {
+            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(),
+            successor_build,
+            target_identity: "target".into(),
+            }), handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION, snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION, storage_version: schema,
             old_builtin_tool_names: host.runtime.restart_builtin_tool_names(), old_compiled_catalog_fingerprint: None, new_compiled_catalog_fingerprint: None, old_effective_tools_fingerprint: None, new_effective_tools_fingerprint: None };
         let tx = host.composition.storage_writer.mutate_restart("d3b".into(), None, RestartMutation::Create(Box::new(metadata))).unwrap();
         println!("D3B-BEFORE {}", serde_json::json!({"pid":std::process::id(), "runs":runs.iter().map(ToString::to_string).collect::<Vec<_>>()})); std::io::stdout().flush().unwrap();

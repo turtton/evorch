@@ -82,6 +82,7 @@ pub(super) fn activate(
     graph_control::check_activation(conn, &claim.manifest_id, &request.reservation)?;
     let manifest =
         load(conn, &claim.manifest_id).map_err(|_| invalid("corrupt recovery manifest"))?;
+    restart::validate_activation_follow_ups(conn, &manifest)?;
     let resume: BTreeSet<_> = manifest
         .members
         .iter()

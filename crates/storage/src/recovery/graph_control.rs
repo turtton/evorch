@@ -90,9 +90,9 @@ impl Database {
         let snapshot = self.conn.unchecked_transaction()?;
         let tx = restart::load(&snapshot, restart_id)?
             .ok_or_else(|| invalid("missing graph transaction"))?;
-        if tx.adopted_epoch != Some(tx.metadata.successor_epoch) {
-            return Err(invalid("graph was not adopted"));
-        }
+        let successor_epoch = tx
+            .adopted_epoch
+            .ok_or_else(|| invalid("graph was not adopted"))?;
         let manifest =
             load(&snapshot, manifest_id).map_err(|_| invalid("unreadable graph manifest"))?;
         let component = tx
@@ -115,7 +115,7 @@ impl Database {
         Ok(GraphControlCas {
             restart_id: restart_id.into(),
             capture_id: tx.metadata.capture_id,
-            successor_epoch: tx.metadata.successor_epoch,
+            successor_epoch,
             phase: tx.phase,
             component,
             membership,
@@ -233,7 +233,6 @@ pub(super) fn check_cas(conn: &Connection, expected: &GraphControlCas) -> Result
     let component = tx.components.iter().find(|c| &c.manifest_id == manifest_id);
     let membership = graph_membership(conn, &tx, &expected.manifest)?;
     if tx.metadata.capture_id != expected.capture_id
-        || tx.metadata.successor_epoch != expected.successor_epoch
         || tx.adopted_epoch != Some(expected.successor_epoch)
         || tx.phase != expected.phase
         || component != Some(&expected.component)

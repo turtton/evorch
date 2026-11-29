@@ -40,7 +40,10 @@ impl AgentRuntime {
             .ok_or_else(|| error("missing restart diagnostic"))?;
         if tx.metadata.config_identity != receipt.config_identity
             || tx.metadata.old_epoch != receipt.predecessor_epoch
-            || tx.metadata.successor_epoch != receipt.successor_epoch
+            || tx
+                .metadata
+                .planned_target()
+                .is_none_or(|target| target.successor_epoch != receipt.successor_epoch)
         {
             return Err(error("stale boot diagnostic"));
         }
@@ -105,9 +108,11 @@ impl AgentRuntime {
             .ok_or_else(|| error("missing adopted restart"))?;
         if tx.metadata.restart_id != proof.restart_id()
             || tx.metadata.config_identity != proof.config_identity()
-            || tx.metadata.successor_epoch != proof.successor_epoch()
+            || tx.metadata.planned_target().is_none_or(|t| {
+                t.successor_epoch != proof.successor_epoch()
+                    || t.successor_build != proof.successor_build()
+            })
             || tx.adopted_epoch != Some(proof.successor_epoch())
-            || tx.metadata.successor_build != proof.successor_build()
             || tx.ticket_nonce_hash.as_deref() != Some(proof.nonce_hash())
             || !(tx.phase == RestartPhase::Adopted
                 || completed && tx.phase == RestartPhase::Completed)
@@ -647,7 +652,8 @@ impl AgentRuntime {
             run.to_string(),
             incarnation.into(),
             tx.metadata.old_build,
-            tx.metadata.successor_build,
+            tx.adopted_build
+                .ok_or_else(|| error("missing adopted build"))?,
             old,
             old_wire,
             wire_tool_snapshot(new, new_catalog, permissions_fingerprint)?,

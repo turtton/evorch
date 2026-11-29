@@ -20,6 +20,7 @@ mod child_renewal;
 mod completion_relay;
 mod disposal_authority;
 mod disposal_support;
+mod follow_up_recovery;
 pub mod graph_observation;
 mod held_messages;
 mod host_prompt;

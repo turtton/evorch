@@ -207,6 +207,7 @@ impl RestoredState {
         super::lifecycle::ensure_verified_on_recovery(
             &restored.messages,
             &restored.provenance.lifecycle_receipts,
+            &restored.provenance.shutdown_dispatch_joins,
             &bundle.record.run_id,
         )?;
         restored.attach_bundle(bundle);

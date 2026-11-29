@@ -16,10 +16,14 @@ fn graph(f: &Fixture, claimed: bool) -> (GraphControlWrite, RecoveryActivationRe
         capture_id: "capture".into(),
         config_identity: "config".into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: "old".into(),
-        successor_build: "new".into(),
-        target_identity: "target".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: "new".into(),
+                target_identity: "target".into(),
+            },
+        ),
         handoff_version: 1,
         snapshot_version: 1,
         storage_version: 71,
@@ -50,6 +54,7 @@ fn graph(f: &Fixture, claimed: bool) -> (GraphControlWrite, RecoveryActivationRe
             thread_id: Some(m.run_id.clone()),
             intent_revision: m.intent_revision,
             snapshot: m.snapshot.clone(),
+            pending_follow_up_ids: Vec::new(),
             lane_id: None,
         })
         .collect();

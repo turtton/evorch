@@ -1493,6 +1493,122 @@ async fn startup_same_process_ack_loss_cleans_only_for_explicit_manual_continue(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_cold_captured_graph_never_adopts_or_calls_the_provider() {
+    cold_quarantines_capture(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_cold_ignores_even_a_complete_clean_stop_seal() {
+    cold_quarantines_capture(true).await;
+}
+
+fn add_clean_seal(config: &storage::StorageConfig, root: &str) {
+    use std::time::{Duration, Instant};
+    use storage::recovery::restart::{
+        RestartExpectedMember, RestartMetadata, RestartMutation, RestartPhase, RestartPurpose,
+        clean_stop::{Inventory, SealCommit},
+    };
+
+    let db = storage::Database::open(config).unwrap();
+    let [loaded] = &db.recovery_manifests().unwrap()[..] else {
+        panic!("expected one captured graph");
+    };
+    let manifest = loaded.record.as_ref().unwrap();
+    let expected = manifest
+        .members
+        .iter()
+        .map(|member| RestartExpectedMember {
+            run_id: member.run_id.clone(),
+            incarnation: member.incarnation.clone(),
+            intent_revision: member.intent_revision,
+            snapshot: member.snapshot.clone(),
+            root_run_id: root.into(),
+            thread_id: Some("thread".into()),
+            lane_id: None,
+            pending_follow_up_ids: vec![],
+        })
+        .collect();
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let handle = storage.handle();
+    let write = |revision, mutation| {
+        handle
+            .mutate_restart("fixture-clean".into(), revision, mutation)
+            .unwrap()
+    };
+    let tx = write(
+        None,
+        RestartMutation::Create(Box::new(RestartMetadata {
+            restart_id: "fixture-clean".into(),
+            capture_id: "fixture-clean-capture".into(),
+            config_identity: "fixture-config".into(),
+            old_epoch: 1,
+            old_build: "fixture-predecessor".into(),
+            purpose: RestartPurpose::CleanStop,
+            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
+            storage_version: *storage::supported_schema_versions().unwrap().end(),
+            old_builtin_tool_names: Default::default(),
+            old_compiled_catalog_fingerprint: None,
+            new_compiled_catalog_fingerprint: None,
+            old_effective_tools_fingerprint: None,
+            new_effective_tools_fingerprint: None,
+        })),
+    );
+    let tx = write(
+        Some(tx.revision),
+        RestartMutation::BeginCleanCapture {
+            expected,
+            inventory: Inventory {
+                members: manifest.members.iter().map(|m| m.run_id.clone()).collect(),
+                edges: manifest.edges.clone(),
+                excluded: vec![],
+            },
+        },
+    );
+    let tx = write(
+        Some(tx.revision),
+        RestartMutation::BindComponent {
+            manifest_id: manifest.manifest_id.clone(),
+        },
+    );
+    let mut tx = tx;
+    for member in &manifest.members {
+        let intent: runtime::quiesce::ResumeIntent =
+            serde_json::from_str(&db.resume_intent(&member.run_id).unwrap().unwrap().payload)
+                .unwrap();
+        if let Some(input) = intent.provider_input {
+            tx = write(
+                Some(tx.revision),
+                RestartMutation::CaptureTools {
+                    run_id: member.run_id.clone(),
+                    incarnation: member.incarnation.clone(),
+                    snapshot: storage::recovery::restart::tools::ToolSnapshot {
+                        effective: input
+                            .request
+                            .tools
+                            .iter()
+                            .map(|tool| serde_json::to_value(tool).unwrap())
+                            .collect(),
+                        builtins: vec![],
+                        stable_context: "startup cold isolation fixture".into(),
+                    },
+                },
+            );
+        }
+    }
+    let tx = write(Some(tx.revision), RestartMutation::Commit);
+    let commit = SealCommit::new(Instant::now() + Duration::from_secs(75));
+    handle.barrier_for_clean_stop(&commit).unwrap();
+    let sealed = write(
+        Some(tx.revision),
+        RestartMutation::SealCleanStop {
+            capture_digest: tx.manifest_digest.unwrap(),
+            commit,
+        },
+    );
+    assert_eq!(sealed.phase, RestartPhase::Sealed);
+}
+
+async fn cold_quarantines_capture(sealed: bool) {
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![ScriptedResponse::text_stream(
         "before",
         "mock-model",
@@ -1500,8 +1616,15 @@ async fn startup_cold_captured_graph_never_adopts_or_calls_the_provider() {
     )]);
     let dir = fixture(&mock);
     let mut source = Process::spawn(&dir, "capture");
-    source.checkpoint("captured").await;
+    let captured = source.checkpoint("captured").await;
     source.kill().await;
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("evorch-events.db"),
+        ..Default::default()
+    };
+    if sealed {
+        add_clean_seal(&config, captured["run"].as_str().unwrap());
+    }
     let mut cold = Process::spawn(&dir, "cold_observe");
     let ready = cold.checkpoint("bootstrapped").await;
     assert!(
@@ -1519,15 +1642,12 @@ async fn startup_cold_captured_graph_never_adopts_or_calls_the_provider() {
             .count(),
         1
     );
-    let config = storage::StorageConfig {
-        db_path: dir.path().join("evorch-events.db"),
-        ..Default::default()
-    };
-    assert!(
-        storage::Database::open(&config)
-            .unwrap()
-            .recovery_claims()
-            .unwrap()
-            .is_empty()
-    );
+    let db = storage::Database::open(&config).unwrap();
+    assert!(db.recovery_claims().unwrap().is_empty());
+    if sealed {
+        use storage::recovery::restart::RestartPhase;
+        let tx = db.restart_transaction("fixture-clean").unwrap().unwrap();
+        assert_eq!(tx.phase, RestartPhase::Invalidated);
+        assert!(tx.adopted_epoch.is_none());
+    }
 }
