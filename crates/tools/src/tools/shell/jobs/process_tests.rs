@@ -34,7 +34,6 @@ fn job() -> (Arc<Job>, mpsc::Receiver<Input>, watch::Receiver<bool>) {
         changed,
         registry_changes: watch::channel(0).0,
         cancel,
-        lifecycle_interrupt: watch::channel(None).0,
         input,
         escalated: None,
     });

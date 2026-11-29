@@ -1,29 +1,13 @@
-//! Test-only predecessor wiring: the product successor has no test flag.
+//! Event-driven shell and clock fixtures for the natural/forced wait matrix.
 use super::*;
 use mock_openai::server::ResponseGate;
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(1);
-const ENV: &str = "EVORCH_TEST_CACHE_FORCE";
 const EFFECT: &str = "shell-effect.log";
 const ENTERED: &str = "shell-entered.fifo";
 const NEVER: &str = "shell-held.fifo";
 pub(super) const CALL: &str = "original-shell";
-
-pub(super) fn selected() -> bool {
-    std::env::var_os(ENV).is_some_and(|v| v == "1")
-}
-
-pub(super) fn selected_background() -> bool {
-    std::env::var_os("EVORCH_TEST_CACHE_BACKGROUND").is_some_and(|v| v == "1")
-}
-
-pub(super) fn configure(command: &mut OsCommand, forced: bool, background: bool) -> &mut OsCommand {
-    command.env(ENV, if forced { "1" } else { "0" }).env(
-        "EVORCH_TEST_CACHE_BACKGROUND",
-        if background { "1" } else { "0" },
-    )
-}
 
 pub(super) struct Release(ResponseGate);
 pub(super) fn gated_text(id: &str, text: &'static str) -> (ScriptedResponse, Release) {
@@ -42,10 +26,7 @@ impl Drop for Release {
     }
 }
 
-pub(super) fn scripts(
-    root: &Path,
-    background: bool,
-) -> (ScriptedResponse, ScriptedResponse, Release) {
+pub(super) fn scripts(root: &Path) -> (ScriptedResponse, ScriptedResponse, Release) {
     for name in [ENTERED, NEVER] {
         assert!(
             OsCommand::new("mkfifo")
@@ -61,13 +42,10 @@ pub(super) fn scripts(
             root.join(name).to_str().unwrap().replace('\'', "'\\''")
         )
     };
-    let mut args = json!({
+    let args = json!({
         "command": format!("printf 'effect\n' >> {}; printf 'entered\n' > {}; read value < {}; printf 'shell finished normally\n'", quote(EFFECT), quote(ENTERED), quote(NEVER)),
         "cwd": root,
     });
-    if background {
-        args["yield_ms"] = json!(0);
-    }
     let shell = ScriptedResponse::tool_call(
         "shell-request",
         "mock-model",
@@ -133,76 +111,6 @@ pub(super) async fn elapse_natural_wait(core: &evorch_core::restart::RestartCoor
         changes.changed().await.unwrap();
     }
     tokio::time::advance(WAIT + Duration::from_millis(1)).await;
-}
-
-pub(super) fn assert_intent(
-    host: &workbench_host::bootstrap::BootstrappedHost,
-    intent: &runtime::quiesce::ResumeIntent,
-) {
-    assert!(
-        intent.tool_intent.is_empty(),
-        "joined interruption is not an unknown effect"
-    );
-    assert_eq!(
-        intent.checkpoint.as_ref().unwrap().boundary,
-        runtime::checkpoint::CheckpointBoundary::ToolsApplied
-    );
-    let record = host
-        .runtime
-        .run_context_view(intent.run_id)
-        .unwrap()
-        .unwrap();
-    assert!(record.messages.iter().flat_map(|m| &m.content).any(|block| matches!(block, providers::ContentBlock::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == CALL)));
-}
-
-pub(super) fn assert_wire(original: &[Value], first: &[Value], next: &[Value], root: &Path) {
-    assert_eq!(original.len(), 1, "one real result was already sent");
-    assert_eq!(first.len(), original.len() + 1);
-    assert_eq!(&first[..original.len()], original);
-    assert_eq!(first, next);
-    let result = first.last().unwrap();
-    assert_eq!(result["tool_call_id"], CALL);
-    let content = result["content"].as_str().unwrap();
-    assert!(content.contains("Interrupted by restart"));
-    assert!(content.contains("Side effects may already have occurred"));
-    assert!(!content.contains("ToolExecutionOutcomeUnknown"));
-    assert_effect_once(root);
-}
-
-pub(super) fn assert_background_wire(requests: &[Value], root: &Path) {
-    let [_, _, before, after, next] = requests else {
-        panic!("unexpected request count: {}", requests.len())
-    };
-    let collect = |request: &Value, notice: bool| {
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|message| {
-                if notice {
-                    message["role"] == "user"
-                        && message["content"].as_str().is_some_and(|text| {
-                            text.contains(
-                                "Shell job terminal result (original call: original-shell, job:",
-                            ) && text.contains("Interrupted by restart")
-                        })
-                } else {
-                    message["role"] == "tool" && message["tool_call_id"] == CALL
-                }
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let original = collect(before, false);
-    assert_eq!(original.len(), 1);
-    assert!(original[0]["content"].as_str().unwrap().contains("running"));
-    assert!(collect(before, true).is_empty());
-    let notice = collect(after, true);
-    assert_eq!(notice.len(), 1);
-    assert_eq!(collect(next, true), notice);
-    assert_eq!(collect(after, false), original);
-    assert_eq!(collect(next, false), original);
-    assert_effect_once(root);
 }
 
 pub(super) fn assert_effect_once(root: &Path) {

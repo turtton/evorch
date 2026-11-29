@@ -45,12 +45,7 @@ async fn wait(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
 }
 pub(crate) fn run() {
     let root = PathBuf::from(std::env::var_os("EVORCH_EXEC_CACHE_ROOT").unwrap());
-    let mut builder = if super::force::selected() || super::natural_graph::selected() {
-        tokio::runtime::Builder::new_current_thread()
-    } else {
-        tokio::runtime::Builder::new_multi_thread()
-    };
-    builder
+    super::natural_graph::predecessor_runtime()
         .enable_all()
         .build()
         .unwrap()
@@ -99,7 +94,7 @@ async fn run_async(root: PathBuf) {
         sandbox: Arc::new(Direct),
     };
     let disconnected_mcp = std::env::var("EVORCH_EXEC_CACHE_MCP").unwrap() == "1";
-    let (mut host, mcp_prepared) = if disconnected_mcp {
+    let (host, mcp_prepared) = if disconnected_mcp {
         let (mcp, prepared) = super::mcp::services(&config_dir);
         // Only this cold, empty predecessor uses embedded bootstrap to inject
         // MCP. It has no graph to recover, so omitting its Core startup scan
@@ -137,7 +132,7 @@ async fn run_async(root: PathBuf) {
     let launch = LaunchGuard::acquire(&identity).unwrap();
     let instance = Arc::new(Instance::acquire_default(&launch).unwrap());
     drop(launch);
-    let mut driver = LifecycleDriver::new(&host);
+    let driver = LifecycleDriver::new(&host);
     let core = driver.restart.clone();
     let backend = Arc::new(HostBackend::new(
         host.host.clone(),
@@ -147,25 +142,53 @@ async fn run_async(root: PathBuf) {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
-    let mut events = host.runtime.event_bus().subscribe();
-    let forced = super::force::selected();
-    let role = if forced {
-        runtime::Role::Worker
+    let (run, usage, id) = if super::natural_graph::selected() {
+        super::natural_graph::prepare(&root, &host, &core, provider_events).await
     } else {
-        runtime::Role::Orchestrator
+        prepare_standard(&root, &host, &core, &mut provider_events).await
     };
+    exec(
+        ExecSetup {
+            host,
+            driver,
+            core,
+            backend,
+            listener,
+            signals,
+            instance,
+            config_dir,
+            mcp_prepared,
+        },
+        run,
+        usage,
+        id,
+    )
+    .await;
+}
+
+async fn prepare_standard(
+    root: &Path,
+    host: &workbench_host::bootstrap::BootstrappedHost,
+    core: &evorch_core::restart::RestartCoordinator,
+    provider_events: &mut event_bus::EventReceiver,
+) -> (
+    runtime::RunId,
+    Vec<(u64, u64)>,
+    evorch_core::restart::RestartId,
+) {
+    let mut events = host.runtime.event_bus().subscribe();
     let run = host
         .runtime
         .delegate_chat(
             "cache-thread",
-            role,
+            runtime::Role::Orchestrator,
             "Preserve this exact prefix and the tool result".into(),
             runtime::RunConfig {
-                project_root: Some(root.clone()),
+                project_root: Some(root.to_path_buf()),
                 memory: workbench_host::lane::memory_boundary(
                     &host.runtime,
                     Some(&host.composition.storage),
-                    Some(&root),
+                    Some(root),
                 ),
                 interactive: true,
                 conversation: true,
@@ -174,32 +197,16 @@ async fn run_async(root: PathBuf) {
             },
         )
         .unwrap();
-    let graph = super::natural_graph::selected();
-    let background = super::force::selected_background();
-    if forced || graph {
-        super::force::shell_entered(&root).await;
-    }
-    if !(forced || graph) {
-        wait(&mut events, run).await;
-    }
+    wait(&mut events, run).await;
     let mut usage = Vec::new();
-    loop {
-        use event_bus::{EventKind::Provider, ProviderEvent};
-        match provider_events.recv().await.unwrap().kind {
-            Provider(ProviderEvent::RequestCompleted {
-                input_tokens,
-                cache_read_tokens,
-                ..
-            }) => {
-                usage.push((input_tokens, cache_read_tokens));
-                if !background && usage.len() == 2 {
-                    break;
-                }
-            }
-            Provider(ProviderEvent::RequestStarted { .. }) if background && usage.len() == 2 => {
-                break;
-            }
-            _ => (),
+    while usage.len() < 2 {
+        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            ..
+        }) = provider_events.recv().await.unwrap().kind
+        {
+            usage.push((input_tokens, cache_read_tokens));
         }
     }
     host.composition
@@ -208,87 +215,65 @@ async fn run_async(root: PathBuf) {
             thread_id: "cache-thread".into(),
             project_root: Some(root.to_string_lossy().into_owned()),
             root_run_id: Some(run.to_string()),
-            chat_role: Some(role.name().into()),
+            chat_role: Some(runtime::Role::Orchestrator.name().into()),
             ..Default::default()
         })
         .unwrap();
-    let child = graph.then(|| {
-        host.runtime
-            .list_agents()
-            .into_iter()
-            .find(|agent| agent.parent_run_id == Some(run))
-            .unwrap()
-            .run_id
-    });
-    let mut recipes = BTreeMap::from([(
-        run,
-        runtime::quiesce::RecoveryRecipe {
-            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-            policy: runtime::quiesce::ResumePolicy::CoreOwned,
-            goal_id: None,
-            team: None,
-            lane: None,
-            descriptor: None,
-        },
-    )]);
-    if let Some(child) = child {
-        recipes.insert(child, recipes[&run].clone());
-        super::natural_graph::let_natural_attempt_expire(&core, child, recipes.clone()).await;
-        super::force::assert_effect_once(&root);
-    }
-    let _manual_clock = forced.then(super::force::pause_for_predecessor);
-    let id = if forced {
-        let id = core
-            .request_planned_with_policy(recipes, super::force::policy())
-            .unwrap();
-        super::force::elapse_natural_wait(&core).await;
-        if background {
-            let mut changes = core.subscribe();
-            while core.current_preparation_stage()
-                != evorch_core::restart::PreparationStage::ForcedSafePoints
-            {
-                changes.changed().await.unwrap();
-            }
-
-            println!("CACHE-BACKGROUND-FORCE {{}} ");
-            std::io::stdout().flush().unwrap();
-        }
-        id
-    } else {
-        core.request_planned(recipes).unwrap()
-    };
-    if let Some(child) = child {
-        super::natural_graph::hold_shell_to_safe_point(&root, &core, child).await;
-    }
+    let id = core
+        .request_planned(BTreeMap::from([(
+            run,
+            runtime::quiesce::RecoveryRecipe {
+                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: runtime::quiesce::ResumePolicy::CoreOwned,
+                goal_id: None,
+                team: None,
+                lane: None,
+                descriptor: None,
+            },
+        )]))
+        .unwrap();
     core.wait_sealed(id).await.unwrap();
-    let intent = host
+    (run, usage, id)
+}
+
+struct ExecSetup {
+    host: BootstrappedHost,
+    driver: LifecycleDriver,
+    core: evorch_core::restart::RestartCoordinator,
+    backend: Arc<HostBackend>,
+    listener: tokio::net::UnixListener,
+    signals: OperatorSignals,
+    instance: Arc<Instance>,
+    config_dir: PathBuf,
+    mcp_prepared: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+async fn exec(
+    setup: ExecSetup,
+    run: runtime::RunId,
+    usage: Vec<(u64, u64)>,
+    id: evorch_core::restart::RestartId,
+) {
+    let ExecSetup {
+        mut host,
+        mut driver,
+        core,
+        backend,
+        listener,
+        signals,
+        instance,
+        config_dir,
+        mcp_prepared,
+    } = setup;
+    let old_input = host
         .runtime
         .resume_intents()
         .unwrap()
         .into_iter()
         .find(|intent| intent.run_id == run)
+        .unwrap()
+        .provider_input
         .unwrap();
-    if forced && !background {
-        super::force::assert_intent(&host, &intent);
-    }
-    if background {
-        assert!(intent.tool_intent.is_empty());
-        loop {
-            if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-                input_tokens,
-                cache_read_tokens,
-                ..
-            }) = provider_events.recv().await.unwrap().kind
-            {
-                usage.push((input_tokens, cache_read_tokens));
-                break;
-            }
-        }
-    }
-    if let Some(child) = child {
-        super::natural_graph::assert_checkpoints(&host.runtime, &intent, child);
-    }
-    let old_input = intent.provider_input.unwrap();
     assert_eq!(old_input.affinity_key, run.to_string());
     let stored_affinity: String = rusqlite::Connection::open(&host.composition.storage.db_path)
         .unwrap()
@@ -381,7 +366,7 @@ async fn run_async(root: PathBuf) {
         .unwrap();
     println!(
         "CACHE-BEFORE {}",
-        json!({"pid":std::process::id(), "run":run, "child":child, "usage":usage, "usage_watermark":usage_watermark})
+        json!({"pid":std::process::id(), "run":run, "usage":usage, "usage_watermark":usage_watermark})
     );
     std::io::stdout().flush().unwrap();
     tokio::task::spawn_blocking(|| {

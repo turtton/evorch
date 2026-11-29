@@ -758,13 +758,11 @@ impl LoopState {
         let mut rule_targets = Vec::new();
         let mut shell_cwds = Vec::new();
         let mut remaining = tool_uses.into_iter().peekable();
-        let mut wave_interrupted = None;
         while remaining.peek().is_some() {
             if self.interrupted().is_none()
-                && let Some(reason) = wave_interrupted.or_else(|| {
-                    self.active_lifecycle_interrupt()
-                        .map(|request| request.reason)
-                })
+                && let Some(reason) = self
+                    .active_lifecycle_interrupt()
+                    .map(|request| request.reason)
             {
                 for (id, name, _) in remaining.by_ref() {
                     self.record_skipped_lifecycle_call(id, &name, reason);
@@ -923,12 +921,10 @@ impl LoopState {
             }
             while let Some(first) = calls.pop_front() {
                 if self.interrupted().is_none()
-                    && let Some(reason) = wave_interrupted.or_else(|| {
-                        self.active_lifecycle_interrupt()
-                            .map(|request| request.reason)
-                    })
+                    && let Some(reason) = self
+                        .active_lifecycle_interrupt()
+                        .map(|request| request.reason)
                 {
-                    wave_interrupted = Some(reason);
                     for call in std::iter::once(first).chain(calls.drain(..)) {
                         self.record_skipped_lifecycle_call(call.id, &call.name, reason);
                     }
@@ -962,7 +958,9 @@ impl LoopState {
                     let mut ids = Vec::with_capacity(wave.len());
                     let mut children = Vec::with_capacity(wave.len());
                     let mut spawned = Vec::with_capacity(wave.len());
-                    for call in wave {
+                    let mut skipped = Vec::new();
+                    let mut wave = wave.into_iter();
+                    while let Some(call) = wave.next() {
                         if let Err(error) = self.validate_execution_mutation().await {
                             meta::cleanup_delegates(&runtime, spawned).await;
                             self.finish_error(error.to_string());
@@ -975,13 +973,18 @@ impl LoopState {
                             self.finish_interrupted(kind);
                             return false;
                         }
-                        if let Some(reason) = wave_interrupted.or_else(|| {
-                            self.active_lifecycle_interrupt()
-                                .map(|request| request.reason)
-                        }) {
-                            wave_interrupted = Some(reason);
-                            self.record_skipped_lifecycle_call(call.id, &call.name, reason);
-                            continue;
+                        if let Some(reason) = self
+                            .active_lifecycle_interrupt()
+                            .map(|request| request.reason)
+                        {
+                            // These trailing results must not precede results for
+                            // already dispatched delegates, even while their wait parks.
+                            skipped.extend(
+                                std::iter::once(call)
+                                    .chain(wave)
+                                    .map(|call| (call.id, reason)),
+                            );
+                            break;
                         }
                         // Each awaited delegate is its own call in the transcript, so it
                         // reports its lifecycle like any other runtime-owned operation.
@@ -1019,20 +1022,8 @@ impl LoopState {
                                 })
                         })
                         .collect();
-                    for (id, dispatch) in ids
-                        .into_iter()
-                        .zip(meta::wait_delegates(self, &runtime, children).await)
-                    {
-                        self.ledger_tool_completed("delegate", &id, &dispatch.result);
-                        self.record_tool_outcome("delegate", &dispatch.result, None);
-                        // A live wait may have projected recovery state while parked.
-                        // Retire only this completed call, not other restored waits.
-                        self.recovery_waits.retain(|wait| wait.tool_call_id != id);
-                        self.context.push_tool_result(id, dispatch.result);
-                        dispatch.observations.presented(self);
-                        self.publish_message_count();
-                    }
-                    self.delegate_wait_calls.clear();
+                    let dispatched = meta::wait_delegates(self, &runtime, children).await;
+                    self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
                     if let Some(kind) = self.interrupted() {
                         self.finish_interrupted(kind);
                         return false;
@@ -1162,7 +1153,8 @@ impl LoopState {
                     pending.insert(handle.id(), metadata);
                 }
                 while !tasks.is_empty() {
-                    // A queued actual outcome wins over signalling that call.
+                    lifecycle.observe(self, pending.values());
+                    // Always drain real task results through the original join.
                     let result = tokio::select! {
                         biased;
                         result = tasks.join_next_with_id() => result,
@@ -1175,12 +1167,8 @@ impl LoopState {
                         break;
                     };
                     match result {
-                        Ok((task_id, mut result)) => {
+                        Ok((task_id, result)) => {
                             pending.remove(&task_id);
-                            if let ReadyCall::Executed(output) = &mut result.4 {
-                                wave_interrupted = wave_interrupted
-                                    .or(lifecycle.joined_result(self, &result.1, output));
-                            }
                             completed.push(result);
                         }
                         Err(error) => {
@@ -1233,18 +1221,15 @@ impl LoopState {
                 let mut stalled = None;
                 for (_, id, name, input, ready) in completed {
                     if let ReadyCall::LifecycleSkipped(reason) = ready {
-                        wave_interrupted = Some(reason);
                         self.record_skipped_lifecycle_call(id, &name, reason);
                         continue;
                     }
                     if matches!(ready, ReadyCall::Local)
                         && self.interrupted().is_none()
-                        && let Some(reason) = wave_interrupted.or_else(|| {
-                            self.active_lifecycle_interrupt()
-                                .map(|request| request.reason)
-                        })
+                        && let Some(reason) = self
+                            .active_lifecycle_interrupt()
+                            .map(|request| request.reason)
                     {
-                        wave_interrupted = Some(reason);
                         self.record_skipped_lifecycle_call(id, &name, reason);
                         continue;
                     }

@@ -613,15 +613,6 @@ impl ToolExecutor {
     pub fn interrupt_shell_job(&self, identity: &crate::ShellJobIdentity) -> Result<(), ToolError> {
         self.shell_tool()?.interrupt_shell_job(identity)
     }
-    pub fn request_shell_lifecycle_interrupt(
-        &self,
-        identity: &crate::ShellJobIdentity,
-        generation: u64,
-        reason: &'static str,
-    ) -> Result<bool, ToolError> {
-        self.shell_tool()?
-            .request_shell_lifecycle_interrupt(identity, generation, reason)
-    }
     pub fn shell_job_result(
         &self,
         identity: &crate::ShellJobIdentity,
@@ -1175,17 +1166,14 @@ impl ToolExecutor {
                             .whole_text
                             .filter(|_| ctx.parent_call_id.is_some())
                             .map(|text| escape_control_markers(&text)),
-                        lifecycle_shell: only.lifecycle_shell,
                         // Escaped like `content`, which it must still end with.
                         cut_off_told: only.cut_off_told.map(|told| crate::result::CutOffTold {
                             seqs: told.seqs,
                             summary_line: escape_control_markers(&told.summary_line),
                         }),
                     };
-                    (only.whole_text.is_some()
-                        || only.cut_off_told.is_some()
-                        || only.lifecycle_shell.is_some())
-                    .then(|| Box::new(only))
+                    (only.whole_text.is_some() || only.cut_off_told.is_some())
+                        .then(|| Box::new(only))
                 });
                 let result = ToolResult {
                     content,

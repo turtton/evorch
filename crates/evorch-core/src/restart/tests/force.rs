@@ -282,3 +282,178 @@ fn a_pre_lifecycle_snapshot_target_cannot_be_used_for_capture() {
         );
     }
 }
+
+struct HeldShell(Model);
+
+#[async_trait::async_trait]
+impl runtime::AgentModel for HeldShell {
+    fn requires_admission(&self) -> bool {
+        false
+    }
+    fn selected_model(&self, role: runtime::Role, hint: Option<&str>) -> String {
+        self.0.selected_model(role, hint)
+    }
+    fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
+        self.0.checkpoint_provider_input(run)
+    }
+    async fn complete(
+        &self,
+        invocation: &runtime::AgentInvocationContext,
+        role: runtime::Role,
+        messages: &[providers::Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, RuntimeError> {
+        let mut response = self.0.complete(invocation, role, messages, tools).await?;
+        if self.0.0.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            response.message.content = vec![providers::ContentBlock::ToolUse {
+                id: "held-shell".into(),
+                name: "shell".into(),
+                input: serde_json::json!({"command":"printf 'launch\n' >> launches; printf 'entered\n' > entered; read value < held", "yield_ms":0}),
+            }];
+            response.finish_reason = providers::FinishReason::ToolUse;
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
+    use std::io::Read;
+    let model = Arc::new(HeldShell(Model::default()));
+    let (dir, mut host) = boot_composition(model, true).await;
+    let root = dir.path().canonicalize().unwrap();
+    for file in ["entered", "held"] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join(file))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut events = host.runtime.event_bus().subscribe();
+    let run = host
+        .runtime
+        .delegate_chat(
+            "thread",
+            runtime::Role::Worker,
+            "hold shell".into(),
+            runtime::RunConfig {
+                project_root: Some(root.clone()),
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let entered = root.join("entered");
+    tokio::task::spawn_blocking(move || {
+        let mut input = String::new();
+        std::fs::File::open(entered)
+            .unwrap()
+            .read_to_string(&mut input)
+            .unwrap();
+        assert_eq!(input, "entered\n");
+    })
+    .await
+    .unwrap();
+    // This job already returned its continuing handle before the attempt.
+    loop {
+        if matches!(events.recv().await.unwrap().kind, event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted { call_id, .. }) if call_id == "held-shell")
+        {
+            break;
+        }
+    }
+    let core = RestartCoordinator::new(&host);
+    let clock = ManualClock::pause().await;
+    let id = core
+        .request_planned_with_policy(
+            recipes(run),
+            PreparationPolicy {
+                natural_wait: NATURAL,
+                interrupt_on_timeout: true,
+            },
+        )
+        .unwrap();
+    wait_stage(&core, PreparationStage::SafePoints).await;
+    let mut changed = host.runtime.subscribe_restart_state();
+    tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
+    loop {
+        if host.runtime.restart_blockers().iter().any(|blocker| {
+            blocker.run == run
+                && blocker
+                    .uninterruptible_tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.call_id == "held-shell")
+        }) {
+            break;
+        }
+        changed.changed().await.unwrap();
+    }
+    tokio::time::advance(FIXED_FORCE).await;
+    phase(&core, RestartPhase::Running).await;
+    let diagnostic = core.preparation_diagnostic(id).unwrap();
+    assert_eq!(diagnostic.reason, PreparationFailure::InterruptDeadline);
+    let cause = diagnostic
+        .causes
+        .iter()
+        .find(|cause| cause.run == run)
+        .unwrap();
+    let tool = cause.uninterruptible_tool.as_ref().unwrap();
+    assert_eq!((&*tool.call_id, &*tool.tool_name), ("held-shell", "shell"));
+    assert!(tool.reason().contains("all shell descendants"));
+
+    drop(clock);
+    let retry = core.request_planned(recipes(run)).unwrap();
+    assert_ne!(retry, id);
+    wait_stage(&core, PreparationStage::SafePoints).await;
+    let attempt = core.0.state.lock().unwrap().attempt.clone().unwrap();
+    let jobs = host
+        .runtime
+        .restart_shell_jobs(&attempt, "retry", "epoch")
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].snapshot().call_id.as_deref(), Some("held-shell"));
+    let terminal = host
+        .runtime
+        .interrupt_restart_shell_job(&attempt, "retry", "epoch", &jobs[0])
+        .await
+        .unwrap();
+    assert_eq!(terminal.state, tools::ShellJobState::Terminal);
+    core.wait_sealed(retry).await.unwrap();
+    let context = host.runtime.run_context_view(run).unwrap().unwrap();
+    let shell_results = context
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "held-shell" => Some(content),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(shell_results.len(), 1);
+    assert_eq!(
+        context
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, providers::ContentBlock::Text { text } if text.contains("Shell job terminal result (original call: held-shell, job:")))
+            .count(),
+        1
+    );
+    assert!(
+        !shell_results[0][0]
+            .text_or_image_note()
+            .contains("Interrupted by restart")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("launches")).unwrap(),
+        "launch\n"
+    );
+    core.cancel(retry).unwrap();
+    host.shutdown().await.unwrap();
+}

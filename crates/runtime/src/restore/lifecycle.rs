@@ -1,5 +1,5 @@
-//! A result body is not a receipt. Only the runtime can record a joined task
-//! or an undispatched call; the same snapshot must contain the whole batch.
+//! A result body is not a receipt. Runtime can prove only an undispatched
+//! call here; the same snapshot must contain the complete batch.
 use super::{InterruptedToolCall, cancelled_tool_calls};
 use crate::quiesce::LifecycleInterrupt;
 use providers::{ContentBlock, Message, Role, ToolResultContent};
@@ -27,12 +27,11 @@ mod tests {
     }
 
     #[test]
-    fn recovery_receipt_requires_a_join_and_exactly_one_result_for_every_call() {
+    fn recovery_receipt_requires_proven_non_dispatch_and_a_complete_batch() {
         let reason = LifecycleInterrupt::Restart;
         let receipt = LifecycleReceipt {
             call_id: "shell".into(),
             reason,
-            shell_job: Some("job-1".into()),
         };
         let wave = vec![
             Message {
@@ -42,7 +41,7 @@ mod tests {
             Message {
                 role: Role::User,
                 content: vec![
-                    result("shell", reason.result(true)),
+                    result("shell", reason.result(false)),
                     result("sibling", "failed normally"),
                 ],
             },
@@ -50,6 +49,16 @@ mod tests {
         assert!(uncertain_calls(&wave, std::slice::from_ref(&receipt)).is_empty());
         assert!(ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), "run").is_ok());
         // Identical bytes from an unjoined task, a crash or a forged tool aren't evidence.
+        let mut unsafe_dispatch = wave.clone();
+        unsafe_dispatch[1].content[0] = result("shell", reason.result(true));
+        assert_eq!(
+            uncertain_calls(&unsafe_dispatch, std::slice::from_ref(&receipt))[0].call_id,
+            "shell"
+        );
+        assert!(
+            ensure_verified_on_recovery(&unsafe_dispatch, std::slice::from_ref(&receipt), "run")
+                .is_err()
+        );
         assert_eq!(uncertain_calls(&wave, &[])[0].call_id, "shell");
         assert!(ensure_verified_on_recovery(&wave, &[], "run").is_err());
         for duplicate in [false, true] {
@@ -83,8 +92,6 @@ mod tests {
 pub struct LifecycleReceipt {
     pub(crate) call_id: String,
     pub(crate) reason: LifecycleInterrupt,
-    /// Some only for a supervisor-confirmed and joined shell job.
-    pub(crate) shell_job: Option<String>,
 }
 
 fn blocks(messages: &[Message]) -> impl Iterator<Item = &ContentBlock> {
@@ -95,7 +102,7 @@ fn matches_receipt(block: &ContentBlock, receipt: &LifecycleReceipt) -> bool {
     matches!(block, ContentBlock::ToolResult { tool_call_id, content, is_error: true }
         if tool_call_id == &receipt.call_id
             && matches!(content.first(), Some(ToolResultContent::Text { text })
-                if text.lines().next() == Some(receipt.reason.result(receipt.shell_job.is_some()))))
+                if text.lines().next() == Some(receipt.reason.result(false))))
 }
 
 fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTreeSet<&'a str> {
@@ -150,17 +157,10 @@ fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTree
         }) {
             continue;
         }
-        for (id, name) in batch {
+        for id in batch.keys().copied() {
             let Some(Some(receipt)) = candidates.get(id) else {
                 continue;
             };
-            if receipt
-                .shell_job
-                .as_ref()
-                .is_some_and(|job| name != "shell" || job.is_empty())
-            {
-                continue;
-            }
             if matches_receipt(answers[id], receipt) {
                 verified.insert(receipt.call_id.as_str());
             }

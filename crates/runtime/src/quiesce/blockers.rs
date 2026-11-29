@@ -30,8 +30,13 @@ pub struct UninterruptibleTool {
 }
 
 impl UninterruptibleTool {
-    pub const REASON: &'static str =
-        "not eligible for forced interruption: teardown cannot be confirmed";
+    pub fn reason(&self) -> &'static str {
+        if self.tool_name == "shell" {
+            "not eligible for forced interruption: teardown of all shell descendants cannot be confirmed"
+        } else {
+            "not eligible for forced interruption: teardown cannot be confirmed"
+        }
+    }
 }
 
 impl Coordinator {

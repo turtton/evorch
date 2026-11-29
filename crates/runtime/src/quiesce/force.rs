@@ -29,6 +29,22 @@ mod tests {
         f.runtime.wait_quiesced().await.unwrap();
         assert!(f.entered.try_recv().is_err());
         assert!(f.intent(run).tool_intent.is_empty());
+        let record = f
+            .runtime
+            .shared
+            .run_store
+            .get()
+            .unwrap()
+            .restore_record(run)
+            .unwrap()
+            .unwrap();
+        let restored = crate::restore::RestoredState::for_conversation(&record).unwrap();
+        assert_eq!(restored.provenance.lifecycle_receipts.len(), 1);
+        assert!(
+            !serde_json::to_string(&restored.messages)
+                .unwrap()
+                .contains("ToolExecutionOutcomeUnknown")
+        );
         let view = f.runtime.run_context_view(run).unwrap().unwrap();
         let outcomes = view
             .messages
@@ -58,6 +74,63 @@ mod tests {
                 )
             ]
         );
+        f.cleanup(run).await;
+    }
+
+    #[tokio::test]
+    async fn completed_owner_result_wins_when_delivery_is_later_than_force() {
+        let delivery = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut f = Fixture::with_outcome_delivery(
+            1,
+            false,
+            false,
+            tools::ToolExecutionMode::Exclusive,
+            Some(delivery.clone()),
+        );
+        let run = f.start();
+        f.model.entered.notified().await;
+        f.model.release.add_permits(1);
+        assert_eq!(f.entered.recv().await, Some(0));
+        f.release[0].add_permits(1);
+        // The owner already selected its real result, but the wave cannot
+        // observe it yet. A force request must not replace that result.
+        assert_eq!(f.completed.recv().await, Some(0));
+        let attempt = f.runtime.begin_restart_quiesce().unwrap();
+        f.runtime
+            .begin_lifecycle_interrupt(
+                &attempt,
+                LifecycleInterrupt::Restart,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_ne!(f.runtime.quiesce_state(), QuiesceState::Checkpointed);
+        delivery.add_permits(1);
+        f.runtime.wait_quiesced().await.unwrap();
+        let record = f
+            .runtime
+            .shared
+            .run_store
+            .get()
+            .unwrap()
+            .restore_record(run)
+            .unwrap()
+            .unwrap();
+        let restored = crate::restore::RestoredState::for_conversation(&record).unwrap();
+        assert!(restored.provenance.lifecycle_receipts.is_empty());
+        let result = restored
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                providers::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } if tool_call_id == "call-0" => Some((*is_error, content[0].text_or_image_note())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result, (false, "result-0".into()));
         f.cleanup(run).await;
     }
 
@@ -191,30 +264,6 @@ impl crate::AgentRuntime {
     ) -> Option<ForceRequest> {
         let request = self.shared.quiesce.lock().force_for(run, incarnation)?;
         self.pending_approvals().is_empty().then_some(request)
-    }
-
-    /// Signal only the exact job while the attempt and incarnation still own the
-    /// decision. The supervisor, not this caller, arbitrates exit vs interrupt.
-    pub(crate) fn signal_lifecycle_shell_job(
-        &self,
-        request: ForceRequest,
-        run: RunId,
-        incarnation: &str,
-        executor: &tools::ToolExecutor,
-        identity: &tools::ShellJobIdentity,
-    ) -> Result<bool, tools::ToolError> {
-        if !self.pending_approvals().is_empty() {
-            return Ok(false);
-        }
-        let inner = self.shared.quiesce.lock();
-        if inner.force_for(run, incarnation) != Some(request) {
-            return Ok(false);
-        }
-        executor.request_shell_lifecycle_interrupt(
-            identity,
-            request.generation,
-            request.reason.result(true),
-        )
     }
 }
 

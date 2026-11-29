@@ -253,7 +253,9 @@ summary_idle_timeout_secs = 60
         .send_message(run, "Continue after this boundary".into())
         .unwrap();
     if let Some(summary) = &mut held_summary {
-        summary.try_force_then_cancel(&runtime, run).await;
+        summary
+            .force_through_committed_safe_point(&runtime, run)
+            .await;
     }
     through(AgentRunPhase::Done).await;
     // Then: one model-switch compaction precedes the first request to the new member.

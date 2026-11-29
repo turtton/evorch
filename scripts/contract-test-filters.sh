@@ -94,7 +94,7 @@ CACHE_CONTRACT_FILTER='
       | binary(=harness_notice_delivery_cache)
       | binary(=pull_request_e2e)))
   | (package(=evorch-core) & (binary(=core_cache) | binary(=core_scratch_cache) | binary(=planned_exec_cache) | binary(=core_mcp_cache) | binary(=core_workspace_cache) | binary(=startup_recovery) | binary(=core_settings_cache) | binary(=core_pr_cache) | binary(=core_eval_cache) | binary(=core_cli_run_cache) | binary(=core_renderer_cache) | binary(=f4_product_cache) | binary(=agent_observation_cache) | binary(=public_restart_cache) | binary(=cli_continuity_cache) | binary(=recovery_disposal)))
-  | (package(=evorch-core) & binary(=planned_exec_cache) & (test(raw_exec_after_verified_force_preserves_shell_result_and_wire_prefix) | test(raw_exec_after_natural_shell_safe_point_resumes_the_same_child_and_parent_wait) | test(raw_exec_after_background_interrupt_keeps_the_sent_handle_and_reports_once)))
+  | (package(=evorch-core) & binary(=planned_exec_cache) & (test(raw_exec_after_natural_shell_safe_point_resumes_the_same_child_and_parent_wait)))
   | (package(=runtime) & binary(=model_switch_cache) & test(force_during_))
   | (package(=tools) & binary(=bounded_output))
   | (package(=core-client-e2e) & (binary(=default_gui_cache) | binary(=gui_pull_request_cache)

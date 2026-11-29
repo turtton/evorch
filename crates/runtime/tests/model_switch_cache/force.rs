@@ -28,7 +28,7 @@ impl HeldSummary {
             .with_gate(self.gate.clone())
     }
 
-    pub(super) async fn try_force_then_cancel(
+    pub(super) async fn force_through_committed_safe_point(
         &mut self,
         runtime: &runtime::AgentRuntime,
         run: runtime::RunId,
@@ -58,8 +58,12 @@ impl HeldSummary {
             )
             .unwrap();
         assert_ne!(runtime.quiesce_state(), QuiesceState::Checkpointed);
-        runtime.cancel_restart_quiesce(&attempt).unwrap();
+        // Release the real summary request while force is active, not after
+        // cancelling. The loop must take the next normal, durable boundary.
         self.gate.release();
+        runtime.wait_quiesced().await.unwrap();
+        assert_eq!(runtime.quiesce_state(), QuiesceState::Checkpointed);
+        runtime.cancel_restart_quiesce(&attempt).unwrap();
     }
 }
 

@@ -20,7 +20,7 @@ use workbench_protocol::{
 };
 mod force;
 mod mcp;
-mod natural_graph;
+pub(super) mod natural_graph;
 pub(super) mod worker;
 
 struct Process(Child);
@@ -123,16 +123,12 @@ fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
     );
     destination.to_path_buf()
 }
-fn send(submission: &str, forced: bool) -> Command {
+fn send(submission: &str) -> Command {
     Command::Conversation(ConversationCommand::SendChat(SendChat {
         project: ProjectId::new("p").unwrap(),
         thread: ThreadId::new("cache-thread").unwrap(),
         submission_id: SubmissionId::new(submission).unwrap(),
-        composer_role: if forced {
-            ComposerRole::Worker
-        } else {
-            ComposerRole::Orchestrator
-        },
+        composer_role: ComposerRole::Orchestrator,
         text: format!("Continue {submission}"),
         skills: vec![],
         attachments: vec![],
@@ -144,7 +140,7 @@ async fn waiting(
     client: &WorkbenchClient,
     subscription: &mut workbench_client::Subscription,
     run: &str,
-) -> Result<(), RunPhase> {
+) {
     let mut resyncs = 0;
     while let Some(event) = subscription.next().await {
         if let UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) = &event.event {
@@ -175,7 +171,7 @@ async fn waiting(
                     })
                 })
             {
-                return Ok(());
+                return;
             }
             continue;
         }
@@ -183,9 +179,9 @@ async fn waiting(
             && summary.id.as_str() == run
         {
             match summary.phase {
-                RunPhase::WaitingForUser => return Ok(()),
+                RunPhase::WaitingForUser => return,
                 RunPhase::Failed | RunPhase::Cancelled | RunPhase::Done => {
-                    return Err(summary.phase);
+                    panic!("successor run ended: {:?}", summary.phase)
                 }
                 _ => (),
             }
@@ -197,19 +193,9 @@ async fn waiting(
     );
 }
 pub(super) async fn check(changed_catalog: bool, disconnected_mcp: bool) {
-    check_mode(changed_catalog, disconnected_mcp, false, false, false).await;
-}
-
-pub(super) async fn check_mode(
-    changed_catalog: bool,
-    disconnected_mcp: bool,
-    forced: bool,
-    graph: bool,
-    background: bool,
-) {
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
-    let read = || {
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(vec![
         ScriptedResponse::tool_call(
             "read-request",
             "mock-model",
@@ -217,36 +203,11 @@ pub(super) async fn check_mode(
             "original-read",
             "read",
             [json!({"path":root.path().join("read.txt")}).to_string()],
-        )
-    };
-    let mut background_release = None;
-    let (mut scripts, release) = if graph {
-        let (scripts, release) = natural_graph::scripts(root.path());
-        (scripts, Some(release))
-    } else if background {
-        let (shell, after, release) = force::scripts(root.path(), true);
-        let (held, before) = force::gated_text("old-stream-after-handle", "observed running shell");
-        background_release = Some(before);
-        (vec![read(), shell, held, after], Some(release))
-    } else {
-        let (second, third, release) = if forced {
-            let (shell, after, release) = force::scripts(root.path(), false);
-            (shell, after, Some(release))
-        } else {
-            (
-                ScriptedResponse::text_stream("before", "mock-model", ["parked"]),
-                ScriptedResponse::text_stream("boundary", "mock-model", ["first successor turn"]),
-                None,
-            )
-        };
-        (vec![read(), second, third], release)
-    };
-    scripts.push(ScriptedResponse::text_stream(
-        "reuse",
-        "mock-model",
-        ["reused new prefix"],
-    ));
-    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(scripts);
+        ),
+        ScriptedResponse::text_stream("before", "mock-model", ["parked"]),
+        ScriptedResponse::text_stream("boundary", "mock-model", ["first successor turn"]),
+        ScriptedResponse::text_stream("reuse", "mock-model", ["reused new prefix"]),
+    ]);
     fixture(root.path(), &mock);
     let product = stripped_copy(
         Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
@@ -258,43 +219,32 @@ pub(super) async fn check_mode(
         &root.path().join("predecessor"),
     );
     let mut process = Process(
-        natural_graph::configure(
-            force::configure(&mut OsCommand::new(&predecessor_path), forced, background),
-            graph,
-        )
-        .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
-        .current_dir(root.path())
-        .env("EVORCH_MASKED_TEST_CHILD", "1")
-        .env("EVORCH_EXEC_CACHE_ROOT", root.path())
-        .env("EVORCH_EXEC_CACHE_PRODUCT", &product)
-        .env(
-            "EVORCH_EXEC_CACHE_OLD_CATALOG",
-            if changed_catalog { "1" } else { "0" },
-        )
-        .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
-        .env(
-            "EVORCH_EXEC_CACHE_MCP",
-            u8::from(disconnected_mcp).to_string(),
-        )
-        .env("XDG_RUNTIME_DIR", sockets.path())
-        .env("XDG_STATE_HOME", sockets.path().join("state"))
-        .env("XDG_CACHE_HOME", root.path().join("cache"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap(),
+        OsCommand::new(&predecessor_path)
+            .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
+            .current_dir(root.path())
+            .env("EVORCH_MASKED_TEST_CHILD", "1")
+            .env("EVORCH_EXEC_CACHE_ROOT", root.path())
+            .env("EVORCH_EXEC_CACHE_PRODUCT", &product)
+            .env(
+                "EVORCH_EXEC_CACHE_OLD_CATALOG",
+                if changed_catalog { "1" } else { "0" },
+            )
+            .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
+            .env(
+                "EVORCH_EXEC_CACHE_MCP",
+                u8::from(disconnected_mcp).to_string(),
+            )
+            .env("XDG_RUNTIME_DIR", sockets.path())
+            .env("XDG_STATE_HOME", sockets.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
     );
-    // Drop/release before the mock joins its server, including on assertion failure.
-    let release = release;
-    let background_release = background_release;
     let mut input = process.0.stdin.take().unwrap();
     let mut output = BufReader::new(process.0.stdout.take().unwrap());
-    if let Some(gate) = &background_release {
-        checkpoint(&mut output, Some("CACHE-BACKGROUND-FORCE "));
-
-        gate.release();
-    }
     let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
     let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
     let successor = core_instance::handoff::elf_identity(&product).unwrap();
@@ -305,7 +255,7 @@ pub(super) async fn check_mode(
             .iter()
             .filter(|r| r.path == "/v1/chat/completions")
             .count(),
-        if background { 3 } else { 2 }
+        2
     );
     if disconnected_mcp {
         let sent = mock
@@ -347,28 +297,14 @@ pub(super) async fn check_mode(
         .await
         .unwrap();
     let run = before["run"].as_str().unwrap();
-    let mut resumed = Ok(());
-    if let Some(gate) = &release {
-        gate.release();
-        resumed = waiting(&client, &mut subscription, run).await;
-    }
-    for submission in if resumed.is_err() {
-        &[][..]
-    } else if forced || graph {
-        &["reuse"][..]
-    } else {
-        &["boundary", "reuse"][..]
-    } {
-        let reply = client.command(send(submission, forced)).await.unwrap();
+    for submission in ["boundary", "reuse"] {
+        let reply = client.command(send(submission)).await.unwrap();
         assert_eq!(
             reply.run_id.unwrap().as_str(),
             run,
             "resume the captured run, not a cold conversation"
         );
-        resumed = waiting(&client, &mut subscription, run).await;
-        if resumed.is_err() {
-            break;
-        }
+        waiting(&client, &mut subscription, run).await;
     }
     subscription.unsubscribe().await.unwrap();
     drop(client);
@@ -387,37 +323,6 @@ pub(super) async fn check_mode(
         ..Default::default()
     };
     let db = storage::Database::open(&config).unwrap();
-    if let Err(phase) = resumed {
-        let lines: Vec<_> = db
-            .events_all_ordered()
-            .unwrap()
-            .into_iter()
-            .map(|r| format!("{:?}", r.event.kind))
-            .filter(|line| {
-                line.contains("Error") || line.contains("Failed") || line.contains("Done")
-            })
-            .collect();
-        let chat: Vec<_> = mock
-            .recorded_requests()
-            .into_iter()
-            .filter(|r| r.path == "/v1/chat/completions")
-            .map(|r| {
-                r.body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .take(6)
-                    .filter(|m| m["role"] != "system")
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        panic!(
-            "successor run ended {phase:?}: {}\n{chat:#?}",
-            lines.join("\n")
-        );
-    }
     let tx = db.restart_transaction("exec-cache").unwrap().unwrap();
     assert!(matches!(
         tx.phase,
@@ -454,25 +359,14 @@ pub(super) async fn check_mode(
         .filter(|r| r.path == "/v1/chat/completions")
         .map(|r| r.body)
         .collect::<Vec<_>>();
-    if graph {
-        assert_eq!(mock.remaining_scripts(), 0);
-        natural_graph::assert_graph(&db, &tx, &requests, &before, root.path());
-        return;
-    }
-    if background {
-        assert_eq!(mock.remaining_scripts(), 0);
-        force::assert_background_wire(&requests, root.path());
-    } else {
-        assert_eq!(requests.len(), 4);
-    }
+    assert_eq!(requests.len(), 4);
     if disconnected_mcp {
         mcp::assert_frozen_wire(&requests);
     }
     assert_eq!(mock.remaining_scripts(), 0);
-    let offset = usize::from(background);
-    let original = &requests[1 + offset];
-    let first = &requests[2 + offset];
-    let next = &requests[3 + offset];
+    let original = &requests[1];
+    let first = &requests[2];
+    let next = &requests[3];
     assert_append_only(CacheProtocol::OpenAi, &requests[0], original).unwrap();
     let tool_results = |request: &Value| {
         request["messages"]
@@ -485,21 +379,11 @@ pub(super) async fn check_mode(
     };
     assert_eq!(
         tool_results(original).len(),
-        1 + offset,
-        "the sent ToolResults are present"
+        1,
+        "a real sent ToolResult is present"
     );
-    if forced && !background {
-        force::assert_wire(
-            &tool_results(original),
-            &tool_results(first),
-            &tool_results(next),
-            root.path(),
-        );
-        assert!(!first.to_string().contains("ToolExecutionOutcomeUnknown"));
-    } else {
-        assert_eq!(tool_results(original), tool_results(first));
-        assert_eq!(tool_results(first), tool_results(next));
-    }
+    assert_eq!(tool_results(original), tool_results(first));
+    assert_eq!(tool_results(first), tool_results(next));
     assert!(
         tool_results(original)[0]["content"]
             .as_str()
@@ -585,12 +469,11 @@ pub(super) async fn check_mode(
     assert_eq!(successor_usage.len(), 2);
     let mut usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();
     usage.extend(successor_usage);
-    assert_eq!(usage.len(), 4 + offset);
-    assert!(usage[1 + offset].1 > 0);
+    assert_eq!(usage.len(), 4);
+    assert!(usage[1].1 > 0);
     if !changed_catalog {
         assert_eq!(
-            usage[2 + offset].1,
-            usage[1 + offset].0,
+            usage[2].1, usage[1].0,
             "unchanged tools preserve the complete sent prefix"
         );
     }
@@ -600,8 +483,7 @@ pub(super) async fn check_mode(
         "input-derived cache sees only the documented boundary"
     );
     assert_eq!(
-        usage[3 + offset].1,
-        usage[2 + offset].0,
+        usage[3].1, usage[2].0,
         "the following turn reuses the new prefix"
     );
 }

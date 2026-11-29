@@ -150,7 +150,7 @@ impl PreparationDiagnostic {
                         (
                             tool.tool_name.as_str(),
                             tool.call_id.as_str(),
-                            runtime::quiesce::UninterruptibleTool::REASON,
+                            tool.reason(),
                         )
                     }),
                     cause.reason,

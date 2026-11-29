@@ -451,3 +451,107 @@ async fn goal_resume_after_paused_boundary_survives_post_boundary_inbox_drain() 
     runtime.cancel(root).unwrap();
     runtime.wait(root).await.unwrap();
 }
+
+#[tokio::test]
+async fn partial_delegate_wave_records_its_wait_then_the_skipped_tail_in_call_order() {
+    use crate::quiesce::{
+        DurableWait, DurableWaitMode, LifecycleInterrupt, WaitContinuation, WaitKind, WaitPayload,
+    };
+    use providers::{ContentBlock, Message};
+    let (_cancel, cancel_rx) = watch::channel(RunInterrupt::None);
+    let (runtime, mut state) = fixture(cancel_rx);
+    let run = state.caller_run_id();
+    let child =
+        runtime.delegate_background(Role::Worker, "original child".into(), RunConfig::default());
+    let call = |id: &str, name: &str, input| ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+    };
+    state.context.messages.push(Message {
+        role: providers::Role::Assistant,
+        content: vec![
+            call(
+                "first",
+                "delegate",
+                serde_json::json!({"target":{"role":"worker"},"prompt":"first"}),
+            ),
+            call(
+                "skipped",
+                "delegate",
+                serde_json::json!({"target":{"role":"worker"},"prompt":"second"}),
+            ),
+        ],
+    });
+    state
+        .delegate_wait_calls
+        .push(crate::quiesce::DelegateWaitCall {
+            tool_call_id: "first".into(),
+            child,
+        });
+    // No complete ACK is possible while the original wait is unresolved.
+    assert!(
+        crate::restore::waiting::validate_wait_messages(run, &state.context.messages, &[]).is_err()
+    );
+    let (finished, finish) = oneshot::channel();
+    let outcome = tokio::spawn(async move {
+        let dispatch = finish.await.unwrap();
+        state.finish_delegate_wave(
+            [("first".into(), dispatch)],
+            [("skipped".into(), LifecycleInterrupt::Restart)],
+        );
+        state
+    });
+    finished
+        .send(crate::meta::DispatchResult {
+            result: tools::ToolResult::success("Done"),
+            observations: Default::default(),
+            terminal: crate::meta::Terminal::Continue,
+        })
+        .ok()
+        .unwrap();
+    let state = outcome.await.unwrap();
+    let messages = &state.context.messages;
+    crate::restore::waiting::validate_wait_messages(run, messages, &[]).unwrap();
+    let ids = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["first", "skipped"]);
+    assert!(state.delegate_wait_calls.is_empty());
+    // The restorer validates earlier results even when saving a later wait.
+    let mut next = messages.clone();
+    let input = serde_json::json!({"run_ids":[child.to_string()], "mode":"all"});
+    next.push(Message {
+        role: providers::Role::Assistant,
+        content: vec![call("later-wait", "wait", input.clone())],
+    });
+    let wait = DurableWait {
+        requester: run,
+        targets: vec![child],
+        mode: DurableWaitMode::All,
+        tool_call_id: "later-wait".into(),
+        completions: vec![],
+        questions: vec![],
+        answers: vec![],
+        continuation: WaitContinuation {
+            tool_name: "wait".into(),
+            legacy_result: false,
+            consume_mailbox: true,
+            payload: Some(WaitPayload {
+                position: 2,
+                input,
+                kind: WaitKind::Runs,
+            }),
+        },
+    };
+    crate::restore::waiting::validate_wait_messages(run, &next, &[wait]).unwrap();
+    runtime.cancel(child).unwrap();
+    runtime.cancel(run).unwrap();
+    runtime.wait(child).await.unwrap();
+    runtime.wait(run).await.unwrap();
+}

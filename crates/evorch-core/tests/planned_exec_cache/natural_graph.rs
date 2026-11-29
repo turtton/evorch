@@ -1,9 +1,10 @@
 use super::*;
 use evorch_core::restart::{
-    PreparationFailure, PreparationPolicy, PreparationStage, RestartCoordinator, RestartPhase,
+    PreparationFailure, PreparationPolicy, PreparationStage, RestartCoordinator, RestartId,
 };
 use runtime::checkpoint::CheckpointBoundary;
-use runtime::quiesce::{ResumeIntent, RunRecoveryRecord};
+use runtime::quiesce::{RecoveryRecipe, ResumeIntent, ResumePolicy, RunRecoveryRecord};
+use std::collections::BTreeMap;
 
 const ENV: &str = "EVORCH_TEST_CACHE_NATURAL_GRAPH";
 const DELEGATE: &str = "original-delegate";
@@ -12,12 +13,12 @@ pub(super) fn selected() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
 }
 
-pub(super) fn configure(command: &mut OsCommand, graph: bool) -> &mut OsCommand {
-    command.env(ENV, if graph { "1" } else { "0" })
+pub(super) fn configure(command: &mut OsCommand) -> &mut OsCommand {
+    command.env(ENV, "1")
 }
 
 pub(super) fn scripts(root: &Path) -> (Vec<ScriptedResponse>, force::Release) {
-    let (shell, parent_answer, release) = force::scripts(root, false);
+    let (shell, parent_answer, release) = force::scripts(root);
     let delegate = ScriptedResponse::tool_call("delegate-child", "mock-model", 0, DELEGATE, "delegate", [json!({"target":{"role":"worker"}, "prompt":"Run the shell fixture once and report its result"}).to_string()]);
     (
         vec![
@@ -39,53 +40,128 @@ pub(super) fn scripts(root: &Path) -> (Vec<ScriptedResponse>, force::Release) {
     )
 }
 
-pub(super) async fn let_natural_attempt_expire(
+pub(super) fn predecessor_runtime() -> tokio::runtime::Builder {
+    if selected() {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    }
+}
+
+pub(super) async fn prepare(
+    root: &Path,
+    host: &workbench_host::bootstrap::BootstrappedHost,
     core: &RestartCoordinator,
-    child: runtime::RunId,
-    recipes: std::collections::BTreeMap<runtime::RunId, runtime::quiesce::RecoveryRecipe>,
-) {
-    let _clock = force::pause_for_predecessor();
-    let id = core
-        .request_planned_with_policy(
-            recipes,
-            PreparationPolicy {
-                interrupt_on_timeout: false,
-                ..force::policy()
+    mut provider_events: event_bus::EventReceiver,
+) -> (runtime::RunId, Vec<(u64, u64)>, RestartId) {
+    let run = host
+        .runtime
+        .delegate_chat(
+            "cache-thread",
+            runtime::Role::Orchestrator,
+            "Preserve this exact prefix and the tool result".into(),
+            runtime::RunConfig {
+                project_root: Some(root.to_path_buf()),
+                memory: workbench_host::lane::memory_boundary(
+                    &host.runtime,
+                    Some(&host.composition.storage),
+                    Some(root),
+                ),
+                interactive: true,
+                conversation: true,
+                keep_alive: true,
+                ..Default::default()
             },
         )
         .unwrap();
-    force::elapse_natural_wait(core).await;
-    assert!(core.wait_sealed(id).await.is_err());
-    let mut changes = core.subscribe();
-    while core.snapshot().phase != RestartPhase::Running {
-        changes.changed().await.unwrap();
+    host.composition
+        .storage_writer
+        .upsert_thread_runtime(&storage::threads::ThreadUpsert {
+            thread_id: "cache-thread".into(),
+            project_root: Some(root.to_string_lossy().into_owned()),
+            root_run_id: Some(run.to_string()),
+            chat_role: Some(runtime::Role::Orchestrator.name().into()),
+            ..Default::default()
+        })
+        .unwrap();
+    force::shell_entered(root).await;
+    let mut usage = Vec::new();
+    while usage.len() < 2 {
+        if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            ..
+        }) = provider_events.recv().await.unwrap().kind
+        {
+            usage.push((input_tokens, cache_read_tokens));
+        }
     }
-    let diagnostic = core
-        .preparation_diagnostic(id)
-        .expect("expired attempt remains inspectable after reopening");
-    assert_eq!(diagnostic.reason, PreparationFailure::Deadline);
-    assert!(diagnostic.retryable);
-    assert!(diagnostic.causes.iter().any(|cause| cause.run == child));
-    tokio::time::resume();
-}
-
-pub(super) async fn hold_shell_to_safe_point(
-    root: &Path,
-    core: &RestartCoordinator,
-    child: runtime::RunId,
-) {
+    let child = host
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.parent_run_id == Some(run))
+        .unwrap()
+        .run_id;
+    let recipes = [run, child]
+        .into_iter()
+        .map(|run| {
+            (
+                run,
+                RecoveryRecipe {
+                    settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                    policy: ResumePolicy::CoreOwned,
+                    goal_id: None,
+                    team: None,
+                    lane: None,
+                    descriptor: None,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    {
+        let _clock = force::pause_for_predecessor();
+        let id = core
+            .request_planned_with_policy(
+                recipes.clone(),
+                PreparationPolicy {
+                    interrupt_on_timeout: false,
+                    ..force::policy()
+                },
+            )
+            .unwrap();
+        force::elapse_natural_wait(core).await;
+        assert!(core.wait_sealed(id).await.is_err());
+        let mut changes = core.subscribe();
+        while core.snapshot().phase != evorch_core::restart::RestartPhase::Running {
+            changes.changed().await.unwrap();
+        }
+        let diagnostic = core.preparation_diagnostic(id).unwrap();
+        assert_eq!(diagnostic.reason, PreparationFailure::Deadline);
+        assert!(diagnostic.retryable);
+        assert!(diagnostic.causes.iter().any(|cause| cause.run == child));
+        tokio::time::resume();
+    }
+    force::assert_effect_once(root);
+    let id = core.request_planned(recipes).unwrap();
     let mut changes = core.subscribe();
     while core.current_preparation_stage() != PreparationStage::SafePoints {
         changes.changed().await.unwrap();
     }
-    assert_eq!(core.snapshot().phase, RestartPhase::WaitingSafePoint);
-    assert!(
-        core.snapshot()
-            .blockers
-            .iter()
-            .any(|blocker| blocker.run == child)
-    );
+    assert!(core.snapshot().blockers.iter().any(|b| b.run == child));
+    // The original shell exits and drains under its original call ID.
     force::release_shell(root).await;
+    core.wait_sealed(id).await.unwrap();
+    let intent = host
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap();
+    assert_checkpoints(&host.runtime, &intent, child);
+    (run, usage, id)
 }
 
 pub(super) fn assert_checkpoints(
@@ -128,7 +204,13 @@ pub(super) fn assert_graph(
     root: &Path,
 ) {
     let parent = before["run"].as_str().unwrap();
-    let child = before["child"].as_str().unwrap();
+    let child = tx
+        .expected
+        .iter()
+        .find(|member| member.run_id != parent)
+        .unwrap()
+        .run_id
+        .as_str();
     assert_eq!(tx.expected.len(), 2);
     let member = tx
         .expected
@@ -232,4 +314,132 @@ pub(super) fn assert_graph(
     assert_eq!(child_usage[0].1, usage[1].0);
     assert_eq!(parent_usage[1].1, parent_usage[0].0);
     assert_eq!(parent_usage[2].1, parent_usage[1].0);
+}
+
+pub(crate) async fn check() {
+    let root = tempfile::tempdir().unwrap();
+    let sockets = test_socket_dir::SocketDir::new();
+    let (mut scripts, release) = scripts(root.path());
+    scripts.push(ScriptedResponse::text_stream(
+        "reuse",
+        "mock-model",
+        ["reused new prefix"],
+    ));
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache(scripts);
+    fixture(root.path(), &mock);
+    let product = stripped_copy(
+        Path::new(&std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap()),
+        &root.path().join("product"),
+    );
+    test_support::guard_bundle::bind_copy(&product, "core").unwrap();
+    let predecessor_path = stripped_copy(
+        &std::env::current_exe().unwrap(),
+        &root.path().join("predecessor"),
+    );
+    let mut process = Process(
+        configure(&mut OsCommand::new(&predecessor_path))
+            .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
+            .current_dir(root.path())
+            .env("EVORCH_MASKED_TEST_CHILD", "1")
+            .env("EVORCH_EXEC_CACHE_ROOT", root.path())
+            .env("EVORCH_EXEC_CACHE_PRODUCT", &product)
+            .env("EVORCH_EXEC_CACHE_OLD_CATALOG", "0")
+            .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
+            .env("EVORCH_EXEC_CACHE_MCP", "0")
+            .env("XDG_RUNTIME_DIR", sockets.path())
+            .env("XDG_STATE_HOME", sockets.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    // Drop/release before the mock joins its server, including on assertion failure.
+    let release = release;
+    let mut input = process.0.stdin.take().unwrap();
+    let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
+    let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
+    let successor = core_instance::handoff::elf_identity(&product).unwrap();
+    assert_ne!(predecessor, successor, "never forge a same-build identity");
+    assert_eq!(before["pid"], process.0.id());
+    input.write_all(b"exec\n").unwrap();
+    input.flush().unwrap();
+    let ready = checkpoint(&mut output, None);
+    assert_eq!(
+        std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+        std::fs::canonicalize(&product).unwrap(),
+        "same PID actually exec'd the unmodified production product"
+    );
+    let client = WorkbenchClient::connect(
+        UnixTransport::connect(Path::new(ready["socket"].as_str().unwrap()))
+            .await
+            .unwrap(),
+        ClientConfig::new(
+            ClientId::new("cache-proof").unwrap(),
+            BuildInfo {
+                name: "cache-proof".into(),
+                version: "1".into(),
+                revision: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let mut subscription = client
+        .subscribe(Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .await
+        .unwrap();
+    let run = before["run"].as_str().unwrap();
+    release.release();
+    waiting(&client, &mut subscription, run).await;
+    let reply = client.command(send("reuse")).await.unwrap();
+    assert_eq!(reply.run_id.unwrap().as_str(), run);
+    waiting(&client, &mut subscription, run).await;
+    subscription.unsubscribe().await.unwrap();
+    drop(client);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(process.0.id() as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(process.0.wait().unwrap().success());
+    assert!(
+        !Path::new(&format!("/proc/{}", process.0.id())).exists(),
+        "successor reaped"
+    );
+    let config = storage::StorageConfig {
+        db_path: root.path().join("config/evorch-events.db"),
+        ..Default::default()
+    };
+    let db = storage::Database::open(&config).unwrap();
+    let tx = db.restart_transaction("exec-cache").unwrap().unwrap();
+    assert!(matches!(
+        tx.phase,
+        RestartPhase::Adopted | RestartPhase::Completed
+    ));
+    assert!(tx.ready_at_ms.is_some());
+    assert_eq!(tx.metadata.old_build, predecessor);
+    assert_eq!(tx.metadata.successor_build, successor);
+    db.validate_restart_capture_digest("exec-cache").unwrap();
+    let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
+    let (evidence, consumed) = db
+        .restart_tools_evidence("exec-cache", run, &member.incarnation)
+        .unwrap()
+        .expect("production must record the comparison");
+    assert!(!evidence.boundary && !consumed);
+    assert_eq!(evidence.old_build, predecessor);
+    assert_eq!(evidence.new_build, successor);
+    let requests = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
+        .collect::<Vec<_>>();
+    assert_eq!(mock.remaining_scripts(), 0);
+    assert_graph(&db, &tx, &requests, &before, root.path());
 }

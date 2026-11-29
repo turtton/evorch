@@ -113,6 +113,7 @@ pub(super) struct GateRead {
     pub(super) completed: mpsc::UnboundedSender<usize>,
     pub(super) release: Vec<Arc<Semaphore>>,
     execution_mode: ToolExecutionMode,
+    delivery: Option<Arc<Semaphore>>,
 }
 #[async_trait::async_trait]
 impl Tool for GateRead {
@@ -132,8 +133,12 @@ impl Tool for GateRead {
         let index = input["index"].as_u64().unwrap() as usize;
         self.entered.send(index).unwrap();
         self.release[index].acquire().await.unwrap().forget();
+        let result = ToolResult::success(format!("result-{index}"));
         self.completed.send(index).unwrap();
-        Ok(ToolResult::success(format!("result-{index}")))
+        if let Some(delivery) = &self.delivery {
+            delivery.acquire().await.unwrap().forget();
+        }
+        Ok(result)
     }
 }
 pub(super) struct Fixture {
@@ -166,6 +171,15 @@ impl Fixture {
         admission: bool,
         approval: bool,
         execution_mode: ToolExecutionMode,
+    ) -> Self {
+        Self::with_outcome_delivery(count, admission, approval, execution_mode, None)
+    }
+    pub(super) fn with_outcome_delivery(
+        count: usize,
+        admission: bool,
+        approval: bool,
+        execution_mode: ToolExecutionMode,
+        delivery: Option<Arc<Semaphore>>,
     ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let config = storage::StorageConfig {
@@ -208,6 +222,7 @@ impl Fixture {
                 completed: completed_tx,
                 release: release.clone(),
                 execution_mode,
+                delivery,
             }))
             .unwrap();
         let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone())
