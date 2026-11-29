@@ -222,7 +222,7 @@ fn service_footer(ui: &mut egui::Ui, service: &str, group: &[&wire::ProviderQuot
         bar.widget_info(|| {
             let mut info =
                 egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &name);
-            info.value = Some(percent.floor());
+            info.value = Some(percent);
             info
         });
         bar.on_hover_text(&details);
@@ -406,7 +406,7 @@ mod tests {
             ready(
                 "work",
                 wire::QuotaProvider::Codex,
-                vec![window("5h", Some(7500)), window("7d", Some(1500))],
+                vec![window("5h", Some(7550)), window("7d", Some(1500))],
             ),
             ready(
                 "spare",
@@ -415,7 +415,7 @@ mod tests {
             ),
         ]);
         screen.run_steps(2);
-        let codex = screen.get_by_label("Codex · work · 75% 5h · 15% 7d");
+        let codex = screen.get_by_label("Codex · work · 76% 5h · 15% 7d");
         let kimi = screen.get_by_label("Kimi · personal · 40% 7d");
         assert!(
             codex.rect().left() < kimi.rect().left(),
@@ -423,11 +423,11 @@ mod tests {
         );
         assert!(screen.query_by_label_contains("Codex · spare").is_none());
         // The percentage is only in the accessible summary, not drawn as text.
-        assert_eq!(screen.query_all_by_label_contains("75%").count(), 1);
+        assert_eq!(screen.query_all_by_label_contains("76%").count(), 1);
         assert_eq!(
             bars(&screen),
             vec![
-                ("Codex work 5h remaining".to_owned(), 75.0),
+                ("Codex work 5h remaining".to_owned(), 75.5),
                 ("Codex work 7d remaining".to_owned(), 15.0),
                 ("Kimi personal 7d remaining".to_owned(), 40.0),
             ]
