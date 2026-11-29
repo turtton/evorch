@@ -1688,7 +1688,12 @@ impl AgentRuntime {
     ) -> Result<RunAdmission, RuntimeError> {
         let _retention = self.deny_deleted_spawn(run_id, parent, &config)?;
         let _dispatch = self.dispatch_registration_guard().inspect_err(|error| {
-            self.fail_admission(run_id, parent, &config, error.clone());
+            // A retained wake may have won the writer CAS just before shutdown
+            // closed registration. The old passive endpoint is still the Stop
+            // target; creating an admission for the new one would shadow it.
+            if !(preadmitted.is_some() && self.is_retained_waiting(run_id)) {
+                self.fail_admission(run_id, parent, &config, error.clone());
+            }
         })?;
         // Every spawn path ends here: an infallible entry point (`delegate_background`)
         // still cannot start a child Orchestrator. Its admission fails instead.
@@ -3314,6 +3319,12 @@ impl AgentRuntime {
         }
     }
 
+    /// The teardown owner has selected shutdown. Wait for any earlier resume
+    /// without holding the operator's host/coordinator locks.
+    pub fn stop_for_shutdown(&self, run_id: RunId, scope: StopScope) -> Result<(), RuntimeError> {
+        crate::quiesce::StopDelivery::new(self, run_id, scope).deliver_for_shutdown()
+    }
+
     /// Stop an eligible retention member only at an idle chat boundary. The owner
     /// first passes common read-only deletion checks for the whole closure. This
     /// uses the existing lifecycle boundary/token/durable intent path, outside host locks.
@@ -3382,33 +3393,28 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn stop_with_dispatch(
-        &self,
-        run_id: RunId,
-        scope: StopScope,
-        expected: Option<&str>,
-        between_turns_only: bool,
-    ) -> Result<(), RuntimeError> {
-        // Collect before taking admissions: spawning locks intents before admissions.
+    pub(crate) fn stop_targets(&self, run: RunId, scope: StopScope) -> Vec<RunId> {
         let mut targets = match scope {
-            StopScope::SelfOnly => vec![run_id],
-            StopScope::Subtree => self.run_subtree_ids(run_id).into_iter().collect(),
+            StopScope::SelfOnly => vec![run],
+            StopScope::Subtree => self.run_subtree_ids(run).into_iter().collect(),
         };
         targets.sort_unstable();
-        let gates = targets
-            .iter()
-            .map(|run| self.stop_restore_gate(*run))
-            .collect::<Vec<_>>();
+        targets
+    }
+
+    pub(crate) fn lock_stop_targets<'a>(
+        &self,
+        targets: &[RunId],
+        gates: &'a [Arc<Mutex<()>>],
+        nonblocking: bool,
+    ) -> Result<Vec<std::sync::MutexGuard<'a, ()>>, RuntimeError> {
         // Renewals take only their own gate. Sort subtree stops so overlapping
         // stops agree on lock order, without waiting for unrelated chat storage.
-        let _restore_guards = targets
+        targets
             .iter()
-            .zip(&gates)
+            .zip(gates)
             .map(|(_target, gate)| {
-                if between_turns_only {
-                    // Retention already holds the input serializer. Continue
-                    // takes this gate before that serializer, so never wait
-                    // here: an in-flight Continue makes this candidate busy.
+                if nonblocking {
                     return match gate.try_lock() {
                         Ok(guard) => Ok(guard),
                         Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
@@ -3426,8 +3432,17 @@ impl AgentRuntime {
                         .unwrap_or_else(std::sync::PoisonError::into_inner))
                 }
             })
-            .collect::<Result<Vec<_>, RuntimeError>>()?;
-        // Under the restore gates a resume of this run cannot interleave.
+            .collect()
+    }
+
+    pub(crate) fn stop_with_dispatch(
+        &self,
+        run_id: RunId,
+        targets: &[RunId],
+        expected: Option<&str>,
+        between_turns_only: bool,
+    ) -> Result<(), RuntimeError> {
+        // The caller retains the restore gates, pinning the current incarnation.
         if let Some(expected) = expected
             && self.execution_snapshot(run_id)?.publication().incarnation() != expected
         {
@@ -3435,7 +3450,7 @@ impl AgentRuntime {
                 run_id: run_id.to_string(),
             });
         }
-        for target in &targets {
+        for target in targets {
             self.ensure_no_saved_compaction(*target)?;
         }
         let paused = {
@@ -3510,14 +3525,13 @@ impl AgentRuntime {
         {
             return Err(unknown_run(run_id));
         }
-        let durable = targets.clone();
         let mut archived = Vec::new();
         let mut operator_stops = self
             .shared
             .operator_stops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for target in targets {
+        for &target in targets {
             if paused.contains_key(&target) {
                 operator_stops.insert(target);
                 continue;
@@ -3589,7 +3603,7 @@ impl AgentRuntime {
                 failure.get_or_insert(error);
             }
         }
-        for target in durable {
+        for &target in targets {
             if let Err(error) = self
                 .persist_lane_start_cancellation(target, storage::lanes::LANE_START_OPERATOR_STOP)
             {

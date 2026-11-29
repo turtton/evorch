@@ -58,7 +58,12 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         (
             "ingress.rs",
             "admin answer_provenance attachment_writer command_receipt connections full_approval_input handle_command handle_query handle_request handle_request_preparing_archive install_agent_observation_for_test management_enabled new new_with_epoch projection receipts reconcile_attachments reject_error renderer_data_plane renderer_owner renderer_reconnect_grace renderer_reconnect_grace request_provenance reserve_new_chat_thread running_invocations service service_mut status_probe submission_provenance submit_local with_admin with_areas with_projects with_receipts",
-            "G2/G4/G8/G9: handle_command registers global admission before dispatch, held through side effects/ACK. Conversation inputs additionally enter runtime/run admission and serialized inbox acceptance; workspace and attachment writers admit before publishing. handle_request_preparing_archive retains that permit through out-of-lock validation and deferred binding publication before the wire reply. Host mutex alone is not an online deletion exemption. Read-only provenance/observation changes no work.",
+            "G2/G4/G8/G9: handle_command registers global admission before dispatch, held through side effects/ACK. Conversation inputs additionally enter runtime/run admission and serialized inbox acceptance; workspace and attachment writers admit before publishing. handle_request_preparing_archive retains both admissions through out-of-lock validation and deferred binding/delivery before the wire reply; the borrowed wrappers refuse work they cannot finish. Host mutex alone is not an online deletion exemption. Read-only provenance/observation changes no work.",
+        ),
+        (
+            "ingress/retained.rs",
+            "finish",
+            "G2/G4/G8: finish consumes a previously admitted command; the command owns both permits and the job owns the root fence through runtime registration and receipt publication.",
         ),
         (
             "bootstrap/mod.rs",

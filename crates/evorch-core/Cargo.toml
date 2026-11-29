@@ -70,6 +70,10 @@ path = "tests/public_restart_deny.rs"
 name = "public_restart_product"
 path = "tests/public_restart_product.rs"
 
+[[test]]
+name = "public_retained_restart_cache"
+path = "src/admin_composition/public_retained_restart_cache.rs"
+
 [dependencies]
 sandbox = { path = "../sandbox" }
 workbench-authority = { path = "../workbench-authority" }

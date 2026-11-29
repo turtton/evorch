@@ -27,6 +27,17 @@ impl runtime::SandboxFactory for Direct {
 }
 
 struct RestoreArchivedFixture;
+#[allow(dead_code)] // The raw-exec-only harness does not publish management.
+pub struct PublicRestartFixture {
+    pub host: BootstrappedHost,
+    pub backend: Arc<HostBackend>,
+    pub instance: Arc<Instance>,
+    pub driver: LifecycleDriver,
+    pub listener: tokio::net::UnixListener,
+    pub signals: OperatorSignals,
+    pub config_dir: PathBuf,
+}
+
 impl workbench_host::bootstrap::core_startup::CoreStartupHook for RestoreArchivedFixture {
     fn start<'a>(
         &'a self,
@@ -173,16 +184,47 @@ async fn run_async(root: PathBuf) {
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
     if restore_archived {
+        let attachments = host.runtime.attachment_root().unwrap();
+        if std::env::var("EVORCH_EXEC_CACHE_PUBLIC_SUCCESSOR").as_deref() == Ok("1") {
+            crate::serve_public_restart_fixture(PublicRestartFixture {
+                host,
+                backend,
+                instance,
+                driver,
+                listener,
+                signals,
+                config_dir,
+            })
+            .await;
+            return;
+        }
+        let mut lifecycle = host.runtime.event_bus().subscribe();
+        let diagnostic = tokio::spawn(async move {
+            while let Ok(event) = lifecycle.recv().await {
+                if let event_bus::EventKind::Lifecycle(
+                    event_bus::LifecycleEvent::AgentRunStateChanged {
+                        run_id,
+                        to: event_bus::AgentRunPhase::Error,
+                        reason,
+                        ..
+                    },
+                ) = event.kind
+                {
+                    eprintln!("restored fixture run {run_id} failed: {reason:?}");
+                }
+            }
+        });
         println!(
             "{}",
             json!({"status":"ready", "socket": listener.local_addr()
-            .unwrap().as_pathname().unwrap()})
+            .unwrap().as_pathname().unwrap(), "attachments": attachments.path()})
         );
         std::io::stdout().flush().unwrap();
         driver
             .run(&host, backend, listener, false, signals)
             .await
             .unwrap();
+        diagnostic.abort();
         let run = std::env::var("EVORCH_EXEC_CACHE_RESTORED_RUN").unwrap();
         let usage = cache_usage(&mut provider_events, &run).await;
         println!("CACHE-AFTER {}", json!(usage));
@@ -536,6 +578,17 @@ async fn cache_usage(events: &mut event_bus::EventReceiver, root_run: &str) -> V
 
 fn emit_before(host: &BootstrappedHost, run: runtime::RunId, usage: Vec<(u64, u64)>) {
     host.composition.storage_writer.flush_usage_now().unwrap();
+    let affinity = host
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == run)
+        .unwrap()
+        .provider_input
+        .unwrap()
+        .affinity_key;
+    assert_eq!(affinity, run.to_string());
     let usage_watermark: i64 = rusqlite::Connection::open(&host.composition.storage.db_path)
         .unwrap()
         .query_row(

@@ -22,6 +22,10 @@ mod force;
 mod mcp;
 pub(super) mod natural_graph;
 mod skipped_handoff;
+mod retained;
+use retained::{
+    connect_local, continue_chat, fixture_database, provider_requests, request_successor, stop_chat,
+};
 pub(super) mod worker;
 
 struct Process(Child);
@@ -150,11 +154,15 @@ fn send(submission: &str, worker: bool) -> Command {
     }))
 }
 
-async fn unarchive(client: &WorkbenchClient) {
+async fn archive_request(
+    client: &WorkbenchClient,
+    archived: bool,
+    stale: bool,
+) -> workbench_protocol::namespaces::workspace::WorkspaceResult {
     use workbench_protocol::{
         namespaces::{
             WorkspaceCommand, WorkspaceQuery, WorkspaceReply,
-            workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceResult},
+            workspace::{FamilyIdentity, SetFamilyArchived},
         },
         queries::{PageRequest, Query, QueryReply},
     };
@@ -173,27 +181,39 @@ async fn unarchive(client: &WorkbenchClient) {
         .into_iter()
         .find(|f| f.key == thread)
         .unwrap();
-    assert!(family.archived);
+    assert_ne!(family.archived, archived);
+    let mut revision = family.archive_revision;
+    if stale {
+        revision.0 += 1;
+    }
     let reply = client
         .command(Command::Workspace(WorkspaceCommand::SetFamilyArchived(
             SetFamilyArchived {
                 thread,
-                archived: false,
+                archived,
                 expected_family: FamilyIdentity {
                     key: family.key,
                     membership_epoch: family.membership_epoch,
                 },
-                expected_revision: family.archive_revision,
+                expected_revision: revision,
             },
         )))
         .await
         .unwrap();
+    let Some(CommandResult::Workspace(result)) = reply.result.map(|result| *result) else {
+        panic!("expected Workspace result");
+    };
+    result
+}
+
+async fn unarchive(client: &WorkbenchClient) {
+    let result = archive_request(client, false, false).await;
     assert!(
         matches!(
-            reply.result.as_deref(),
-            Some(CommandResult::Workspace(WorkspaceResult::Applied(_)))
+            result,
+            workbench_protocol::namespaces::workspace::WorkspaceResult::Applied(_)
         ),
-        "{reply:?}"
+        "{result:?}"
     );
 }
 async fn waiting(
@@ -241,7 +261,7 @@ async fn waiting(
             match summary.phase {
                 RunPhase::WaitingForUser => return,
                 RunPhase::Failed | RunPhase::Cancelled | RunPhase::Done => {
-                    panic!("successor run ended: {:?}", summary.phase)
+                    panic!("successor run ended: {summary:?}")
                 }
                 _ => (),
             }
@@ -291,6 +311,18 @@ pub(super) enum Scenario {
     DisconnectedMcp,
     ArchivedCatalog,
     ArchivedChild,
+    ExplicitRetained {
+        send: bool,
+        missing_binding: bool,
+    },
+    Retired {
+        unarchive: bool,
+        send: bool,
+    },
+    #[allow(dead_code)] // Constructed in the public restart harness.
+    RestartPendingChild {
+        missing_binding: bool,
+    },
 }
 
 pub(super) async fn check(scenario: Scenario) {
@@ -303,7 +335,12 @@ pub(super) async fn check(scenario: Scenario) {
         scenario,
         Scenario::ArchivedCatalog | Scenario::ArchivedChild
     );
-    let archived_child = matches!(scenario, Scenario::ArchivedChild);
+    let explicit = matches!(scenario, Scenario::ExplicitRetained { .. });
+    let retired = matches!(scenario, Scenario::Retired { .. });
+    let restart_pending = matches!(scenario, Scenario::RestartPendingChild { .. });
+    let archived_child =
+        matches!(scenario, Scenario::ArchivedChild) || explicit || retired || restart_pending;
+    let archived = archived || archived_child;
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
     let model = if archived_child {
@@ -367,6 +404,15 @@ pub(super) async fn check(scenario: Scenario) {
         &root.path().join("product"),
     );
     test_support::guard_bundle::bind_copy(&product, "core").unwrap();
+    if restart_pending {
+        let path = root.path().join("config/config.toml");
+        let prior = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            path,
+            format!("{prior}\n[core.restart.targets.successor]\npath = {product:?}\n"),
+        )
+        .unwrap();
+    }
     let predecessor_path = stripped_copy(
         &std::env::current_exe().unwrap(),
         &root.path().join("predecessor"),
@@ -453,6 +499,10 @@ pub(super) async fn check(scenario: Scenario) {
                 .env("EVORCH_MASKED_TEST_CHILD", "1")
                 .env("EVORCH_EXEC_CACHE_ARCHIVED_CHILD_RESTORE", "1")
                 .env(
+                    "EVORCH_EXEC_CACHE_PUBLIC_SUCCESSOR",
+                    u8::from(restart_pending).to_string(),
+                )
+                .env(
                     "EVORCH_EXEC_CACHE_RESTORED_RUN",
                     before["run"].as_str().unwrap(),
                 )
@@ -501,7 +551,7 @@ pub(super) async fn check(scenario: Scenario) {
             "same PID actually exec'd the unmodified production product"
         );
     }
-    let client = WorkbenchClient::connect(
+    let mut client = WorkbenchClient::connect(
         UnixTransport::connect(Path::new(ready["socket"].as_str().unwrap()))
             .await
             .unwrap(),
@@ -526,8 +576,86 @@ pub(super) async fn check(scenario: Scenario) {
             if archived_child { 3 } else { 2 },
             "archived root cannot make a provider request before Workspace unarchive"
         );
-        unarchive(&client).await;
-        if archived_child {
+        if explicit || restart_pending {
+            // This fixture rejects only the new incarnation's CAS, after the
+            // Workspace save and binding publication. No real DB readers are pinned.
+            let conn = fixture_database(root.path());
+            conn.execute_batch("CREATE TRIGGER reject_wake BEFORE UPDATE OF incarnation ON resume_intents
+                WHEN NEW.incarnation != OLD.incarnation BEGIN SELECT RAISE(ABORT, 'fixture refuses wake before commit'); END;").unwrap();
+            unarchive(&client).await;
+            assert_eq!(provider_requests(&mock).len(), 3);
+            if matches!(
+                scenario,
+                Scenario::ExplicitRetained {
+                    missing_binding: true,
+                    ..
+                } | Scenario::RestartPendingChild {
+                    missing_binding: true
+                }
+            ) {
+                let attachments = ready["attachments"].as_str().unwrap();
+                retained::retained_binding_follows_saved_archive_not_cleanup_reply(
+                    &client,
+                    Path::new(attachments),
+                    matches!(scenario, Scenario::ExplicitRetained { send: true, .. }),
+                )
+                .await;
+                retained::save_unarchived_without_publication(root.path());
+            }
+            conn.execute_batch("DROP TRIGGER reject_wake").unwrap();
+        } else if let Scenario::Retired {
+            unarchive: restore, ..
+        } = scenario
+        {
+            stop_chat(&client).await;
+            assert_eq!(provider_requests(&mock).len(), 3);
+            if restore {
+                unarchive(&client).await;
+                assert_eq!(provider_requests(&mock).len(), 3);
+            }
+        } else {
+            unarchive(&client).await;
+        }
+        if let Scenario::ExplicitRetained {
+            send: send_first, ..
+        }
+        | Scenario::Retired {
+            send: send_first, ..
+        } = scenario
+        {
+            let command = if send_first {
+                send("explicit-boundary", true)
+            } else {
+                continue_chat()
+            };
+            let reply = client.command(command.clone()).await.unwrap();
+            assert_eq!(reply.run_id.unwrap().as_str(), run);
+            first_reply.complete_turn(&client, run).await;
+            if send_first {
+                let duplicate = client.command(command).await.unwrap();
+                assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
+            } else {
+                client.command(command).await.unwrap_err();
+            }
+            assert_eq!(provider_requests(&mock).len(), 4);
+        } else if restart_pending {
+            let old_epoch = client.server_hello().instance_epoch;
+            let cli = request_successor(Path::new(ready["socket"].as_str().unwrap())).await;
+            let successor_ready = checkpoint(&mut output, None);
+            drop((client, cli));
+            client = connect_local(
+                Path::new(successor_ready["socket"].as_str().unwrap()),
+                "pending-after-exec",
+                workbench_protocol::handshake::LocalSurface::Desktop,
+            )
+            .await;
+            assert!(client.server_hello().instance_epoch > old_epoch);
+            assert_eq!(
+                std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
+                std::fs::canonicalize(&product).unwrap()
+            );
+            first_reply.complete_turn(&client, run).await;
+        } else if archived_child {
             first_reply.complete_turn(&client, run).await;
         } else {
             assert_eq!(
@@ -561,7 +689,8 @@ pub(super) async fn check(scenario: Scenario) {
         rustix::process::Signal::TERM,
     )
     .unwrap();
-    let fixture_usage = archived_child.then(|| checkpoint(&mut output, Some("CACHE-AFTER ")));
+    let fixture_usage =
+        (archived_child && !restart_pending).then(|| checkpoint(&mut output, Some("CACHE-AFTER ")));
     assert!(process.0.wait().unwrap().success());
     assert!(
         !Path::new(&format!("/proc/{}", process.0.id())).exists(),
@@ -667,10 +796,62 @@ pub(super) async fn check(scenario: Scenario) {
         assert_eq!(&delivered[..1], tool_results(original));
         assert_eq!(delivered[1]["tool_call_id"], "original-wait");
         let delivery = delivered[1]["content"].as_str().unwrap();
-        assert!(
-            delivery.contains(archived_child_id.as_deref().unwrap()),
-            "{delivery}"
+        let child = archived_child_id.as_deref().unwrap();
+        if retired {
+            assert!(
+                delivery.contains("Wait aborted by explicit human Continue"),
+                "{delivery}"
+            );
+            assert!(
+                !delivery.contains(child),
+                "abort must not observe the completion: {delivery}"
+            );
+            let notice = |request: &Value| {
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| {
+                        message["role"] != "tool"
+                            && message["content"].to_string().contains(child)
+                            && message["content"].to_string().contains("child")
+                    })
+                    .count()
+            };
+            assert_eq!(
+                notice(first),
+                notice(original) + 1,
+                "held completion was not released to the mailbox"
+            );
+            assert_eq!(
+                notice(next),
+                notice(first),
+                "completion must not be appended twice"
+            );
+        } else {
+            assert!(delivery.contains(child), "{delivery}");
+        }
+        let has_send = matches!(
+            scenario,
+            Scenario::ExplicitRetained { send: true, .. } | Scenario::Retired { send: true, .. }
         );
+        for request in [first, next] {
+            assert_eq!(
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| {
+                        message["role"] == "user"
+                            && message["content"]
+                                .to_string()
+                                .contains("Continue explicit-boundary")
+                    })
+                    .count(),
+                usize::from(has_send),
+                "human input must be in the first request, once"
+            );
+        }
     } else {
         assert_eq!(tool_results(original), tool_results(first));
     }
@@ -690,8 +871,6 @@ pub(super) async fn check(scenario: Scenario) {
             .iter()
             .all(|request| request.get("prompt_cache_key").is_none())
     );
-    assert_eq!(original["prompt_cache_key"], first["prompt_cache_key"]);
-    assert_eq!(first["prompt_cache_key"], next["prompt_cache_key"]);
     assert_eq!(original["tools"] != first["tools"], changed_catalog);
     if changed_catalog {
         let names = |request: &Value| {

@@ -5,7 +5,7 @@ use super::*;
 pub struct SidebarArchiveReader(SidebarStore);
 
 pub struct SidebarArchiveLease {
-    _lock: workspace_state::SidebarLock,
+    pub(super) lock: workspace_state::SidebarLock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,8 +57,11 @@ impl SidebarArchiveReader {
     /// Serialize a disposition of retained Waiting with archive/unarchive.
     /// Call outside CommandHost and never across an await.
     pub fn lock_waiting(&self) -> Result<SidebarArchiveLease, String> {
-        let lock = self.0.lock().map_err(|e| e.to_string())?;
-        Ok(SidebarArchiveLease { _lock: lock })
+        self.try_lock_waiting().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn try_lock_waiting(&self) -> Result<SidebarArchiveLease, StoreError> {
+        self.0.lock().map(|lock| SidebarArchiveLease { lock })
     }
 
     /// A missing thread produces no entry, distinct from a thread with an

@@ -55,13 +55,11 @@ impl CommandHost {
         command: Command,
         provenance: &Provenance,
         restart: crate::bootstrap::restart::HostCommandPermit,
-        archive_waiting: &mut Option<crate::areas::workspace::ArchiveWaitingPublication>,
+        archive_waiting: Option<&mut Option<crate::areas::workspace::ArchiveWaitingPublication>>,
     ) -> Result<CommandReply, WorkbenchError> {
         match command {
             Command::Conversation(c) => self.conversation_command(c, provenance, restart),
-            Command::Workspace(c) => {
-                self.workspace_command(c, provenance, restart, archive_waiting)
-            }
+            Command::Workspace(c) => self.workspace_command(c, provenance, archive_waiting),
             Command::Execution(c) => self.execution_command(c, provenance, restart),
             Command::Questions(c) => self.questions_command(c, provenance, restart),
             Command::Approvals(c) => self.approvals_command(c, provenance, restart),

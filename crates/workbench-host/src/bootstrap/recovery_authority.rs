@@ -151,13 +151,26 @@ impl CurrentAuthorityProvider<'_> {
                     .get(&record.root)
                     .cloned()
                     .ok_or(CurrentAuthorityProblem::CurrentBindingRequired)?;
-                current.model_preference = record
+                let descriptor = record
                     .recipe
                     .descriptor
                     .as_ref()
-                    .ok_or(CurrentAuthorityProblem::CurrentBindingRequired)?
+                    .ok_or(CurrentAuthorityProblem::CurrentBindingRequired)?;
+                current
                     .model_preference
-                    .clone();
+                    .clone_from(&descriptor.model_preference);
+                if execution && let Some(category) = &descriptor.category {
+                    let role = runtime::Role::from_name(&record.role)
+                        .map_err(|_| CurrentAuthorityProblem::CurrentSettingsRequired)?;
+                    if config::agent_categories::CategoryId::parse(category)
+                        .is_none_or(|id| id.role() != role.config_key())
+                    {
+                        return Err(CurrentAuthorityProblem::CurrentSettingsRequired);
+                    }
+                    // A formerly archived root now uses ordinary graph
+                    // activation. Its category still pins the checkpoint route.
+                    current.category = Some(category.clone());
+                }
                 if record.run_id != record.root {
                     current.interactive = false;
                     current.keep_alive = false;

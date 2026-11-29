@@ -116,7 +116,10 @@ mod archive_read;
 mod archived_waiting;
 mod branch;
 pub use archive_read::{SidebarArchiveLease, SidebarArchiveReader, SidebarThreadArchive};
-pub use archived_waiting::ArchiveWaitingPublication;
+pub(crate) use archived_waiting::RetainedBinding;
+pub use archived_waiting::{
+    ArchiveWaitingPublication, RetainedBindingError, repair_initial_retained_binding,
+};
 pub(crate) use branch::read_recorded_fork;
 
 fn unwired() -> WorkbenchError {
@@ -199,6 +202,12 @@ fn store_rejection(error: StoreError) -> WorkspaceRejection {
             reason: other.to_string(),
         },
     }
+}
+
+pub(crate) struct SavedArchive {
+    pub family: FamilyIdentity,
+    pub archived: bool,
+    pub revision: Revision,
 }
 
 struct Done {
@@ -325,12 +334,27 @@ impl WorkspaceArea {
             .map_err(|reason| internal(&reason))
     }
 
+    pub(crate) fn retained_send_workspace(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+
     /// Resolve the wire send after duplicate checks. An explicit send saves under
     /// the shared lock, but does not update any live run or runtime binding.
     pub(crate) fn choice_for_send(
         &self,
         thread: &str,
         explicit: Option<&runtime::ModelPreference>,
+    ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
+        self.choose_send(thread, explicit, None)
+    }
+
+    pub(crate) fn choose_send(
+        &self,
+        thread: &str,
+        explicit: Option<&runtime::ModelPreference>,
+        lease: Option<&SidebarArchiveLease>,
     ) -> Result<runtime::ModelPreferenceUpdate, WorkbenchError> {
         let Some(service) = self.inner.as_ref() else {
             return Ok(explicit.cloned().map_or(
@@ -342,17 +366,23 @@ impl WorkspaceArea {
         if deleted(thread) {
             return Err(not_found("thread was deleted"));
         }
-        let lock = service.store.lock().map_err(|error| match error {
-            StoreError::Busy => WorkbenchError::new(
-                ErrorCode::Busy,
-                "the shared sidebar is being saved; send again",
-                RetryAdvice::SameRequest,
-            ),
-            error => internal(&error.to_string()),
-        })?;
+        let owned;
+        let lock = if let Some(lease) = lease {
+            &lease.lock
+        } else {
+            owned = service.store.lock().map_err(|error| match error {
+                StoreError::Busy => WorkbenchError::new(
+                    ErrorCode::Busy,
+                    "the shared sidebar is being saved; send again",
+                    RetryAdvice::SameRequest,
+                ),
+                error => internal(&error.to_string()),
+            })?;
+            &owned
+        };
         let mut document = service
             .store
-            .read(&lock)
+            .read(lock)
             .map_err(|e| internal(&e.to_string()))?;
         let selection = if let Some(p) = explicit {
             let selection = workspace_state::ModelPreference {
@@ -385,7 +415,7 @@ impl WorkspaceArea {
             if changed {
                 service
                     .store
-                    .write(&lock, &document)
+                    .write(lock, &document)
                     .map_err(|e| internal(&e.to_string()))?;
                 service.publish(&Done {
                     applied: Applied {
@@ -481,13 +511,22 @@ impl WorkspaceArea {
         command: WorkspaceCommand,
         provenance: &Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
+        self.command_observing_save(command, provenance, &mut None)
+    }
+
+    pub(crate) fn command_observing_save(
+        &self,
+        command: WorkspaceCommand,
+        provenance: &Provenance,
+        saved: &mut Option<SavedArchive>,
+    ) -> Result<CommandReply, WorkbenchError> {
         let _admission = self
             .inner
             .as_ref()
             .and_then(|s| s.runtime.as_ref())
             .map(|r| r.retention_workspace_admission());
         let service = self.inner.as_ref().ok_or_else(unwired)?;
-        let result = match service.run(&command, provenance) {
+        let result = match service.run(&command, provenance, saved) {
             Ok(done) => {
                 service.publish(&done);
                 WorkspaceResult::Applied(done.applied)
@@ -832,6 +871,7 @@ impl Service {
         &self,
         command: &WorkspaceCommand,
         provenance: &Provenance,
+        saved: &mut Option<SavedArchive>,
     ) -> Result<Done, WorkspaceRejection> {
         if command.grants_access()
             && !workbench_protocol::namespaces::workspace::actor_may_grant(provenance.actor)
@@ -846,8 +886,14 @@ impl Service {
         let attachment_guard = if let (WorkspaceCommand::SetFamilyArchived(c), Some(runtime)) =
             (command, self.runtime.as_ref())
         {
-            let document = self.read().map_err(|e| WorkspaceRejection::StorageFailed {
-                reason: e.to_string(),
+            let document = self.read().map_err(|e| {
+                if e.code == ErrorCode::Busy {
+                    WorkspaceRejection::Busy
+                } else {
+                    WorkspaceRejection::StorageFailed {
+                        reason: e.to_string(),
+                    }
+                }
             })?;
             let id = ThreadId::new(c.thread.as_str());
             let key = document.sidebar.family_key(&id).map_err(thread_rejection)?;
@@ -921,6 +967,13 @@ impl Service {
             self.store
                 .write(&lock, &document)
                 .map_err(store_rejection)?;
+        }
+        if let WorkspaceCommand::SetFamilyArchived(c) = command {
+            *saved = Some(SavedArchive {
+                family: c.expected_family.clone(),
+                archived: c.archived,
+                revision: done.applied.revision,
+            });
         }
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);

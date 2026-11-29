@@ -44,6 +44,63 @@ async fn raw_exec_after_forced_non_dispatch_preserves_results_and_cache() {
     planned_exec_cache::natural_graph::check_skipped().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_send_or_continue_delivers_retained_wait_once() {
+    check(Scenario::ExplicitRetained {
+        send: true,
+        missing_binding: false,
+    })
+    .await;
+    check(Scenario::ExplicitRetained {
+        send: false,
+        missing_binding: false,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_retained_binding_repairs_only_on_authorized_entry() {
+    for send in [true, false] {
+        check(Scenario::ExplicitRetained {
+            send,
+            missing_binding: true,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_waiting_matches_normal_stopped_history_on_explicit_resume() {
+    check(Scenario::Retired {
+        unarchive: true,
+        send: true,
+    })
+    .await;
+    check(Scenario::Retired {
+        unarchive: true,
+        send: false,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_waiting_allows_attachment_free_explicit_resume_while_archived() {
+    check(Scenario::Retired {
+        unarchive: false,
+        send: true,
+    })
+    .await;
+    check(Scenario::Retired {
+        unarchive: false,
+        send: false,
+    })
+    .await;
+}
+
+async fn serve_public_restart_fixture(_: planned_exec_cache::worker::PublicRestartFixture) {
+    unreachable!("this suite does not install public restart management")
+}
+
 #[test]
 #[ignore = "private predecessor process; entry constructor masks signals before libtest"]
 fn cache_predecessor() {

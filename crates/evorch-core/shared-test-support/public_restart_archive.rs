@@ -174,7 +174,9 @@ pub fn drive(artifact: &ProductArtifact) {
         ] {
             let refused = client.command(command).await.unwrap_err();
             assert!(
-                refused.to_string().contains("not a current chat target"),
+                refused
+                    .to_string()
+                    .contains("retained conversation is archived"),
                 "{refused:?}"
             );
         }
@@ -245,7 +247,13 @@ pub fn drive(artifact: &ProductArtifact) {
     assert!(footprint.remains().is_empty());
 }
 
-pub fn stop_retained(artifact: &ProductArtifact, explicit: bool) {
+pub enum RetainedStop {
+    Explicit,
+    Shutdown,
+    FailedRetirement,
+}
+
+pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
     let env = IsolatedEnv::new();
     let provider = MockProvider::scripted(vec![ScriptedResponse::text_stream(
         "before-stop",
@@ -279,7 +287,7 @@ pub fn stop_retained(artifact: &ProductArtifact, explicit: bool) {
         .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
     drop(clients);
     verify_retained(&env, 1, &product.process.stderr());
-    if explicit {
+    if matches!(kind, RetainedStop::Explicit) {
         rt.block_on(async {
             let client = common::connect(
                 &after.socket,
@@ -300,7 +308,50 @@ pub fn stop_retained(artifact: &ProductArtifact, explicit: bool) {
             assert_retired(&env, run.as_str());
         });
     }
+    let before_failure = if matches!(kind, RetainedStop::FailedRetirement) {
+        let before = read_db(&env).resume_intent(run.as_str()).unwrap().unwrap();
+        rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_retirement BEFORE UPDATE ON resume_intents
+                 WHEN json_extract(NEW.payload, '$.active') = 0
+                 BEGIN SELECT RAISE(ABORT, 'fixture refused durable retirement'); END;",
+            )
+            .unwrap();
+        Some(before)
+    } else {
+        None
+    };
     let (report, _) = product.stop_on_exit_event();
+    if let Some(before) = before_failure {
+        assert!(
+            !report.success(),
+            "failed retirement is not a successful stop"
+        );
+        assert!(
+            report.stderr.contains("fixture refused durable retirement"),
+            "{}",
+            report.stderr
+        );
+        assert_eq!(
+            read_db(&env).resume_intent(run.as_str()).unwrap(),
+            Some(before)
+        );
+        rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_retirement")
+            .unwrap();
+        let mut cold = ProductLaunch::new(artifact, &env).start().unwrap();
+        cold.wait_ready_event().unwrap();
+        let (report, _) = cold.stop_on_exit_event();
+        assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+        assert_eq!(
+            provider.chat_requests().len(),
+            1,
+            "cold boot must not wake the retained intent"
+        );
+        return;
+    }
     assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
     assert_retired(&env, run.as_str());
     assert_eq!(provider.chat_requests().len(), 1, "no wake after Stop");

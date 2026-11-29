@@ -1,16 +1,28 @@
 //! Publish recovered roots without holding CommandHost through activation.
 use super::{CommandService, ThreadBinding};
 use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// A temporary admission fence, not a binding or execution capability. Dropping
 /// it on error, unwind or cancellation unblocks the thread without publishing.
 pub struct RootRecoveryGuard {
-    pending: Arc<Mutex<BTreeSet<String>>>,
+    pending: PendingRoots,
+    invalidated: Arc<AtomicBool>,
     bindings: Vec<(String, ThreadBinding)>,
 }
+pub(super) type PendingRoots = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
+
+impl RootRecoveryGuard {
+    pub(crate) fn invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for RootRecoveryGuard {
     fn drop(&mut self) {
         let mut pending = self
@@ -23,11 +35,19 @@ impl Drop for RootRecoveryGuard {
     }
 }
 impl CommandService {
+    pub fn root_recovery_in_flight(&self) -> bool {
+        !self
+            .recovering_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     pub fn root_recovery_pending(&self, thread: &str) -> bool {
         self.recovering_roots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(thread)
+            .contains_key(thread)
     }
 
     /// The core supplies only current-directory roots validated by recovery's
@@ -43,7 +63,7 @@ impl CommandService {
         let mut threads = BTreeSet::new();
         for (thread, binding) in &bindings {
             if !threads.insert(thread.clone())
-                || pending.contains(thread)
+                || pending.contains_key(thread)
                 || self
                     .bindings
                     .root_of(thread)
@@ -52,11 +72,28 @@ impl CommandService {
                 return Err("conversation binding changed during recovery".into());
             }
         }
-        pending.extend(threads);
+        let invalidated = Arc::new(AtomicBool::new(false));
+        pending.extend(
+            threads
+                .into_iter()
+                .map(|thread| (thread, invalidated.clone())),
+        );
         Ok(RootRecoveryGuard {
             pending: self.recovering_roots.clone(),
+            invalidated,
             bindings,
         })
+    }
+
+    pub(crate) fn invalidate_root_recovery(&self, thread: &str) {
+        if let Some(invalidated) = self
+            .recovering_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+        {
+            invalidated.store(true, Ordering::Release);
+        }
     }
 
     /// Call only after full activation ACK. The caller holds CommandHost for this

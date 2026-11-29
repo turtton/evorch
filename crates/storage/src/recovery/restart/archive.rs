@@ -58,7 +58,7 @@ impl ArchivedWaitingWake {
                 != Some((self.unarchived.clone(), false))
             || !self.ledger.is_current()
         {
-            return Err(invalid("current unarchived authority changed"));
+            return Err(StorageError::StaleMutation);
         }
         let retained = conn.query_row(
             "SELECT EXISTS (
@@ -82,7 +82,7 @@ impl ArchivedWaitingWake {
             |r| r.get::<_, bool>(0),
         )?;
         if !retained {
-            return Err(invalid("retained archive receipt changed"));
+            return Err(StorageError::StaleMutation);
         }
         Ok(())
     }

@@ -246,7 +246,7 @@ impl ArchiveCacheDiagnostic {
             current_build = %build_for_diagnostic(self.current_build.as_deref()),
             old_tools_fingerprint = %digest(&before.request.tools),
             current_tools_fingerprint = %digest(&after.request.tools),
-            "archived conversation's effective tools changed on resumed provider input"
+            "restored Waiting conversation's effective tools changed on resumed provider input"
         );
     }
 }

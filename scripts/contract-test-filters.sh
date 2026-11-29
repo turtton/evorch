@@ -27,6 +27,8 @@
 # It also covers the archived Waiting root through consecutive execs and a subsequent turn.
 # planned_exec_cache also covers Workspace unarchive of a categorized Worker
 # with a pending child delivery, using the planned recovery fixture for that case.
+# Its cache scenarios include explicit retained delivery, retired history and
+# real exec with a still-undelivered child completion.
 # Q2 recovery_disposal is an independent registration-only runtime/core leaf target.
 # Existing quiesce recovery_cache_tests and startup_recovery stay the input-derived
 # wire-prefix proof until the leaf adds its own scenarios.
@@ -97,6 +99,7 @@ CACHE_CONTRACT_FILTER='
       | binary(=harness_notice_delivery_cache)
       | binary(=pull_request_e2e)))
   | (package(=evorch-core) & (binary(=core_cache) | binary(=core_scratch_cache) | binary(=planned_exec_cache) | binary(=core_mcp_cache) | binary(=core_workspace_cache) | binary(=startup_recovery) | binary(=core_settings_cache) | binary(=core_pr_cache) | binary(=core_eval_cache) | binary(=core_cli_run_cache) | binary(=core_renderer_cache) | binary(=f4_product_cache) | binary(=agent_observation_cache) | binary(=public_restart_cache) | binary(=cli_continuity_cache) | binary(=recovery_disposal)))
+  | (package(=evorch-core) & binary(=public_retained_restart_cache))
   | (package(=tools) & binary(=bounded_output))
   | (package(=core-client-e2e) & (binary(=default_gui_cache) | binary(=gui_pull_request_cache)
       | (binary(=execution_teams_lanes) & test(pending_lane_attention_read_and_shown))))

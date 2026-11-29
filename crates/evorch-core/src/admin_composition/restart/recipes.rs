@@ -1,5 +1,5 @@
-//! Current read-only recipe evidence. Installation belongs to V1b-2b.
-//! No binding or execution authority is restored from a saved recipe.
+//! Current recipe evidence. Only initial admission can publish a missing
+//! binding, from current sidebar authority, never from a saved recipe.
 #![cfg(target_os = "linux")]
 use crate::restart::public::{
     LedgerVerification, ObservedRecipes, RecipeLedgerKeys, RecipeLedgers, RecipeSource,
@@ -58,6 +58,9 @@ impl HostRecipeSource {
     fn bindings(&self) -> Result<Bindings, AdminFailure> {
         let host = self.host.lock().map_err(|_| unavailable())?;
         let service = host.service();
+        if service.root_recovery_in_flight() {
+            return Err(conflict());
+        }
         let observed = service.lane_bindings().observe();
         // Only memory copies under CommandHost; all storage I/O is outside.
         Ok(Bindings {
@@ -238,6 +241,15 @@ impl HostRecipeSource {
         // Evidence, not an admission reservation. Public preflight independently
         // binds this inventory to its opaque runtime observation.
         self.check_inventory(&members)?;
+        if self
+            .host
+            .lock()
+            .map_err(|_| unavailable())?
+            .service()
+            .root_recovery_in_flight()
+        {
+            return Err(conflict());
+        }
         if !recipes.bindings.is_current() {
             return Err(binding_changed());
         }
@@ -247,6 +259,35 @@ impl HostRecipeSource {
 impl RecipeSource for HostRecipeSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         Box::pin(async { self.collect_current(&mut None).await })
+    }
+
+    fn collect_for_admission(&self) -> AdminIo<'_, ObservedRecipes> {
+        Box::pin(async {
+            use workbench_host::areas::workspace::{
+                RetainedBindingError, repair_initial_retained_binding,
+            };
+            let runtime = self.runtime.clone();
+            let host = self.host.clone();
+            self.reader.read(move || {
+                for member in runtime.restart_recipe_inventory().map_err(inventory_error)? {
+                    if member.parent.is_none() && member.active && member.waiting && !member.lane
+                        && let Some(thread) = member.thread.as_deref()
+                    {
+                        repair_initial_retained_binding(&host, thread).map_err(|error| match error {
+                            RetainedBindingError::Progress => conflict_for(member.run),
+                            RetainedBindingError::Storage(reason) => {
+                                tracing::warn!(run = %member.run, %reason, "retained binding observation failed");
+                                unavailable_for(member.run)
+                            }
+                            RetainedBindingError::Archived | RetainedBindingError::AuthorityChanged =>
+                                unsupported(member.run, "retained Waiting binding authority changed"),
+                        })?;
+                    }
+                }
+                Ok(())
+            }).await?;
+            self.collect_current(&mut None).await
+        })
     }
 
     fn collect_for_preparation<'a>(

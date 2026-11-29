@@ -152,6 +152,8 @@ enum ResumePath {
     Activate,
     HumanAfterAck,
     Unarchive,
+    RetainedStop,
+    RetainedShutdown,
 }
 
 const ARCHIVED: &str = "archived-wait-cache";
@@ -179,7 +181,10 @@ fn set_archive_state(
 
 async fn assert_recovery_cache(path: ResumePath) {
     let human_after_c3 = matches!(path, ResumePath::HumanAfterAck);
-    let archived = matches!(path, ResumePath::Unarchive);
+    let archived = matches!(
+        path,
+        ResumePath::Unarchive | ResumePath::RetainedStop | ResumePath::RetainedShutdown
+    );
     let dir = test_socket_dir::SplitDir::new();
     let project = dir.path().canonicalize().unwrap();
     let config = storage::StorageConfig {
@@ -336,19 +341,51 @@ async fn assert_recovery_cache(path: ResumePath) {
         );
         assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
         assert_eq!(runtime.retained_waiting_family(ARCHIVED)[0].0, root);
+        let incarnation = runtime.run_incarnation(root).unwrap();
         assert!(
             runtime
-                .wake_retained_archived_waiting(root, current.clone())
+                .deliver_retained_archived_waiting(
+                    root,
+                    incarnation.clone(),
+                    2,
+                    current.clone(),
+                    None
+                )
                 .is_err()
         );
         set_archive_state(&storage, &project, root, false, 2);
+        match path {
+            ResumePath::RetainedStop => {
+                assert_retained_stop(&runtime, &config, &model, root, &incarnation, current);
+                return;
+            }
+            ResumePath::RetainedShutdown => {
+                assert_retained_shutdown(&runtime, &config, &model, root, &incarnation, current)
+                    .await;
+                drop(runtime);
+                storage.close();
+                let storage = storage::Storage::open(config.clone()).unwrap();
+                let cold = process(&config, &storage, model.clone());
+                assert!(cold.recovery_plan().unwrap().components.is_empty());
+                assert!(cold.list_agents().is_empty());
+                assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
+                return;
+            }
+            _ => (),
+        }
         runtime
-            .wake_retained_archived_waiting(root, current.clone())
+            .deliver_retained_archived_waiting(root, incarnation.clone(), 2, current.clone(), None)
             .unwrap();
         model.parent_resumed.notified().await;
         assert!(
             runtime
-                .wake_retained_archived_waiting(root, current.clone())
+                .deliver_retained_archived_waiting(
+                    root,
+                    incarnation.clone(),
+                    2,
+                    current.clone(),
+                    None
+                )
                 .is_err()
         );
         assert!(runtime.retained_waiting_family(ARCHIVED).is_empty());
@@ -523,4 +560,132 @@ async fn tools_waiting_cache_survives_c3_file_reopen_and_explicit_continue_witho
 #[tokio::test]
 async fn archived_waiting_releases_original_child_waits_only_once_after_unarchive() {
     assert_recovery_cache(ResumePath::Unarchive).await;
+}
+
+#[tokio::test]
+async fn retained_stop_busy_does_not_cancel_capture_and_failed_retirement_is_retryable() {
+    assert_recovery_cache(ResumePath::RetainedStop).await;
+}
+
+#[tokio::test]
+async fn retained_shutdown_without_boundary_waits_for_registration_after_writer_ack() {
+    assert_recovery_cache(ResumePath::RetainedShutdown).await;
+}
+
+fn assert_retained_stop(
+    runtime: &AgentRuntime,
+    config: &storage::StorageConfig,
+    model: &WaitModel,
+    root: RunId,
+    incarnation: &str,
+    current: RunConfig,
+) {
+    let gate = runtime.stop_restore_gate(root);
+    let guard = gate.lock().unwrap();
+    let attempt = runtime.begin_restart_quiesce().unwrap();
+    runtime.begin_restart_sealing(&attempt).unwrap();
+    assert!(matches!(
+        runtime.stop(root, crate::StopScope::Subtree),
+        Err(RuntimeError::RestartBusy)
+    ));
+    assert_eq!(
+        runtime.restart_attempt_state(&attempt),
+        RestartAttemptState::Active
+    );
+    assert!(!runtime.operator_stopped(root));
+    assert!(runtime.is_retained_waiting(root));
+    drop(guard);
+    runtime.cancel_restart_quiesce(&attempt).unwrap();
+
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_retire BEFORE UPDATE ON resume_intents
+         WHEN json_extract(NEW.payload, '$.active') = 0
+         BEGIN SELECT RAISE(ABORT, 'test refused retirement'); END;",
+    )
+    .unwrap();
+    assert!(runtime.stop(root, crate::StopScope::SelfOnly).is_err());
+    assert!(runtime.is_retained_waiting(root));
+    assert!(runtime.operator_stopped(root));
+    conn.execute_batch("DROP TRIGGER deny_retire").unwrap();
+    runtime.stop(root, crate::StopScope::SelfOnly).unwrap();
+    assert!(!runtime.is_retained_waiting(root));
+    assert_eq!(
+        runtime.inspect_agent(root).unwrap().phase,
+        AgentRunPhase::Stopped
+    );
+    assert!(matches!(
+        runtime.deliver_retained_archived_waiting_prepared(
+            root,
+            incarnation.into(),
+            2,
+            || -> Result<(RunConfig, _), RuntimeError> {
+                drop(current);
+                panic!("Stop won; preparation must not adopt the Send")
+            },
+            std::convert::identity,
+        ),
+        Err(RuntimeError::RestartBusy)
+    ));
+    assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
+    let intent = storage::Database::open(config)
+        .unwrap()
+        .resume_intent(&root.to_string())
+        .unwrap()
+        .unwrap();
+    let intent = ResumeIntent::decode(intent).unwrap();
+    assert!(!intent.active);
+    assert_eq!(intent.stop_reason, Some(StopReason::OperatorStopped));
+}
+
+async fn assert_retained_shutdown(
+    runtime: &AgentRuntime,
+    config: &storage::StorageConfig,
+    model: &WaitModel,
+    root: RunId,
+    incarnation: &str,
+    current: RunConfig,
+) {
+    use crate::runtime::HookPoint;
+    let execution = runtime.execution_snapshot(root).unwrap();
+    let (committed, await_commit) = tokio::sync::oneshot::channel();
+    let (release, await_release) = std::sync::mpsc::channel();
+    runtime.on_execution(HookPoint::RootGoalUpdated, &execution, move || {
+        committed.send(()).unwrap();
+        await_release.recv().unwrap();
+    });
+    let (blocked, await_stop) = tokio::sync::oneshot::channel();
+    runtime.on_execution(HookPoint::StopGateBlocked, &execution, || {
+        blocked.send(()).unwrap()
+    });
+    let wake = {
+        let runtime = runtime.clone();
+        let incarnation = incarnation.to_owned();
+        tokio::task::spawn_blocking(move || {
+            runtime.deliver_retained_archived_waiting(root, incarnation, 2, current, None)
+        })
+    };
+    await_commit.await.unwrap();
+    let db = storage::Database::open(config).unwrap();
+    let committed = db.resume_intent(&root.to_string()).unwrap().unwrap();
+    assert_ne!(committed.incarnation, incarnation);
+    let stop = {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.stop_for_shutdown(root, crate::StopScope::Subtree)
+        })
+    };
+    await_stop.await.unwrap();
+    release.send(()).unwrap();
+    assert!(
+        wake.await.unwrap().is_err(),
+        "shutdown closes normal registration"
+    );
+    stop.await.unwrap().unwrap();
+    assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Stopped);
+    assert_eq!(
+        db.resume_intent(&root.to_string()).unwrap(),
+        Some(committed)
+    );
+    assert_eq!(model.inputs.lock().unwrap()[&root.to_string()].len(), 1);
 }

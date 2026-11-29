@@ -96,7 +96,7 @@ pub struct CommandService {
     team_writer: Option<storage::StorageHandle>,
     memory_config: Option<storage::StorageConfig>,
     sidebar_path: Option<PathBuf>,
-    recovering_roots: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    recovering_roots: recovery::PendingRoots,
     runtime: AgentRuntime,
     shell_cwd: Option<PathBuf>,
     handle: tokio::runtime::Handle,

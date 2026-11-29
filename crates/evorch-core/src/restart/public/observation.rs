@@ -41,7 +41,12 @@ impl PublicRestartCoordinator {
                 self.check_ledger_refusal(ledgers.as_ref()).await?;
             }
             let observation = runtime.observe_restart_recipes();
-            let observed = match self.recipes.collect().await {
+            let collected = if expected.is_none() {
+                self.recipes.collect_for_admission().await
+            } else {
+                self.recipes.collect().await
+            };
+            let observed = match collected {
                 Ok(observed) => observed,
                 Err(error) if ordinary_recipe_progress(&error) => continue,
                 Err(error) => return Err(error),

@@ -130,13 +130,24 @@ impl CommandService {
                 "restart_busy: restoring conversation; retry the same request",
             )];
         }
-        if let Some(retained) = self.runtime.retained_chat_root(&submission.thread_id)
-            && self.bindings.chat_runs.get(&submission.thread_id) != Some(&retained)
+        if self
+            .runtime
+            .retained_chat_root(&submission.thread_id)
+            .is_some()
         {
+            // Only explicit wire ingress owns the sidebar proof and the split
+            // required to deliver without holding CommandHost.
+            if resume_only && self.automatic_resume {
+                return vec![HostEvent::ChatNotice {
+                    outcome: NoticeOutcome::NotApplied,
+                    thread_id: submission.thread_id,
+                    text: "Automatic continuation was not applied to a retained wait".into(),
+                }];
+            }
             return vec![HostEvent::chat_rejected(
                 &submission.thread_id,
-                RejectKind::Fenced,
-                "retained conversation is not a current chat target; unarchive it first",
+                RejectKind::Busy,
+                "retained conversation requires explicit host delivery; retry the same request",
             )];
         }
         if !resume_only {

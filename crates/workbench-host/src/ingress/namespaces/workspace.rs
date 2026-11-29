@@ -19,43 +19,49 @@ impl CommandHost {
         &mut self,
         command: WorkspaceCommand,
         provenance: &Provenance,
-        restart: crate::bootstrap::restart::HostCommandPermit,
-        archive_waiting: &mut Option<ArchiveWaitingPublication>,
+        archive_waiting: Option<&mut Option<ArchiveWaitingPublication>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let changes_projects = matches!(
             command,
             WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::RenameProject(_)
         );
-        let archive = match &command {
-            WorkspaceCommand::SetFamilyArchived(request) => {
-                Some((request.archived, request.expected_family.clone()))
-            }
-            _ => None,
-        };
-        let reply = self.areas.workspace.command(command, provenance)?;
-        if let Some((archived, family)) = archive
-            && let Some(workbench_protocol::commands::CommandResult::Workspace(
-                workbench_protocol::namespaces::workspace::WorkspaceResult::Applied(applied),
-            )) = reply.result.as_deref()
+        if archive_waiting.is_none()
+            && let WorkspaceCommand::SetFamilyArchived(c) = &command
+            && !c.archived
+            && !self
+                .service()
+                .runtime()
+                .retained_waiting_family(c.expected_family.key.as_str())
+                .is_empty()
         {
-            if archived {
+            return Err(crate::ingress::restart::busy());
+        }
+        let mut saved = None;
+        let reply = self
+            .areas
+            .workspace
+            .command_observing_save(command, provenance, &mut saved)?;
+        if let Some(save) = saved {
+            if save.archived {
                 let roots = self
                     .service()
                     .runtime()
-                    .retained_waiting_family(family.key.as_str());
+                    .retained_waiting_family(save.family.key.as_str());
                 let service = self.service_mut();
+                let mut removed = false;
                 for (run, receipt) in roots {
-                    if service.bindings.chat_runs.get(&receipt.thread.thread_id) == Some(&run) {
-                        service.bindings.chat_runs.remove(&receipt.thread.thread_id);
+                    let thread = &receipt.thread.thread_id;
+                    service.invalidate_root_recovery(thread);
+                    if service.bindings.chat_runs.get(thread) == Some(&run) {
+                        service.bindings.chat_runs.remove(thread);
+                        removed = true;
                     }
                 }
-                service.publish_lane_bindings();
-            } else {
-                *archive_waiting = self.areas.workspace.prepare_retained_waiting(
-                    family,
-                    applied.revision,
-                    restart,
-                );
+                if removed {
+                    service.publish_lane_bindings();
+                }
+            } else if let Some(archive_waiting) = archive_waiting {
+                *archive_waiting = ArchiveWaitingPublication::prepare(self, &save);
             }
         }
         if changes_projects {

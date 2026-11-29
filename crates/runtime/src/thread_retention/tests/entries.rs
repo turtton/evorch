@@ -68,9 +68,15 @@ fn table() -> BTreeMap<&'static str, Guard> {
             },
         ),
         (
-            "runtime/chat_restore.rs::wake_retained_archived_waiting",
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting",
             Guarded {
-                via: &["resume", "continue_chat", "continue_chat_fenced"],
+                via: &["deliver_retained_archived_waiting_prepared"],
+            },
+        ),
+        (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
+            Guarded {
+                via: &["continue_chat_under_gates"],
             },
         ),
         (
@@ -371,7 +377,11 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         ("runtime/chat_restore.rs::resume_chat_observed", "G3"),
         ("runtime/chat_restore.rs::wake_chat", "G3"),
         (
-            "runtime/chat_restore.rs::wake_retained_archived_waiting",
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting",
+            "G3",
+        ),
+        (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
             "G3",
         ),
         (
@@ -567,8 +577,23 @@ fn internal_activation_routes_are_closed_and_reach_the_mutable_guard() {
             Some(("runtime/chat_restore.rs", "continue_chat_fenced")),
         ),
         (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting",
+            Some((
+                "runtime/chat_restore.rs",
+                "deliver_retained_archived_waiting_prepared",
+            )),
+        ),
+        (
+            "runtime/chat_restore.rs::deliver_retained_archived_waiting_prepared",
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
+        ),
+        (
             "runtime/chat_restore.rs::continue_chat_fenced",
-            Some(("runtime/chat_restore.rs", "continue_chat_fenced")),
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
+        ),
+        (
+            "runtime/chat_restore.rs::continue_chat_under_gates",
+            Some(("runtime/chat_restore.rs", "continue_chat_under_gates")),
         ),
         (
             "runtime/chat_restore.rs::delegate_chat_seeded",

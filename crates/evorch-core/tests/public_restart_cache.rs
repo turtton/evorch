@@ -95,8 +95,18 @@ fn archived_waiting_survives_two_public_restarts_without_repeating_provider_inpu
 #[test]
 fn archived_waiting_stop_retires_without_wake_and_shutdown_does_not_hang() {
     let artifact = ProductArtifact::require();
-    public_restart_archive::stop_retained(&artifact, true);
-    public_restart_archive::stop_retained(&artifact, false);
+    use public_restart_archive::RetainedStop;
+    public_restart_archive::stop_retained(&artifact, RetainedStop::Explicit);
+    public_restart_archive::stop_retained(&artifact, RetainedStop::Shutdown);
+}
+
+#[test]
+fn failed_retained_retirement_exits_and_cold_boot_does_not_wake() {
+    let artifact = ProductArtifact::require();
+    public_restart_archive::stop_retained(
+        &artifact,
+        public_restart_archive::RetainedStop::FailedRetirement,
+    );
 }
 
 #[test]

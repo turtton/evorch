@@ -51,8 +51,15 @@ impl AgentRuntime {
                 }),
                 waiting: None,
             },
+            Some(execution),
         );
         Ok(())
+    }
+
+    pub fn is_retained_waiting(&self, run: RunId) -> bool {
+        lock_runs(&self.shared.runs).get(&run).is_some_and(|entry| {
+            entry.archived_waiting.is_some() && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+        })
     }
 
     pub fn retained_waiting_family(&self, family: &str) -> Vec<(RunId, ArchivedWaitingReceipt)> {
@@ -75,16 +82,32 @@ impl AgentRuntime {
         self.shared.run_store.get()?.handle.observe_thread_ledger()
     }
 
-    /// Memory-only recheck at host binding publication, after the durable
-    /// archive/intent validation ran outside the command mutex.
-    pub fn archived_waiting_publication_ready(&self, run: RunId) -> bool {
+    /// Memory-only recheck at host publication and under the restore gate.
+    pub fn retained_endpoint_current(&self, run: RunId, incarnation: &str) -> bool {
         !self.operator_stopped(run)
             && lock_runs(&self.shared.runs).get(&run).is_some_and(|entry| {
-                matches!(
-                    *entry.phase_rx.borrow(),
-                    AgentRunPhase::Waiting | AgentRunPhase::Pending | AgentRunPhase::Running
-                ) && *entry.execution.cancel_tx.borrow() == RunInterrupt::None
+                entry.archived_waiting.is_some()
+                    && *entry.phase_rx.borrow() == AgentRunPhase::Waiting
+                    && *entry.execution.cancel_tx.borrow() == RunInterrupt::None
+                    && entry.execution.publication().incarnation() == incarnation
             })
+    }
+
+    pub fn retained_waiting_endpoint(
+        &self,
+        thread: &str,
+    ) -> Option<(RunId, ArchivedWaitingReceipt, String)> {
+        let runs = lock_runs(&self.shared.runs);
+        runs.iter().find_map(|(run, entry)| {
+            let receipt = entry.archived_waiting.as_ref()?;
+            (receipt.thread.thread_id == thread).then(|| {
+                (
+                    *run,
+                    receipt.clone(),
+                    entry.execution.publication().incarnation(),
+                )
+            })
+        })
     }
 
     pub fn retained_chat_root(&self, thread: &str) -> Option<RunId> {
@@ -143,15 +166,15 @@ impl AgentRuntime {
         store: &crate::RunStore,
         run: RunId,
         receipt: ArchivedWaitingReceipt,
+        archive_revision: u64,
         authority: &RunConfig,
         input: Option<crate::quiesce::DurableInput>,
     ) -> Result<RecoveryContinue, RuntimeError> {
-        let fail = crate::quiesce::runtime::error;
         let id = run.to_string();
         let ledger = store
             .handle
             .observe_thread_ledger()
-            .ok_or_else(|| fail("archive ledger is not settled"))?;
+            .ok_or(RuntimeError::RestartLedgerChanged)?;
         let (row, revision, thread) = store
             .with_database(|db| {
                 Ok((
@@ -162,9 +185,10 @@ impl AgentRuntime {
             })
             .map_err(crate::quiesce::runtime::error)?;
         let (Some(row), Some(revision), Some((unarchived, false))) = (row, revision, thread) else {
-            return Err(fail("archive waiting is not currently unarchived"));
+            return Err(RuntimeError::RestartBusy);
         };
         if !receipt.thread.same_authority_scope(&unarchived)
+            || unarchived.archive_revision != archive_revision
             || unarchived.archive_revision <= receipt.thread.archive_revision
             || authority.project_root.as_deref()
                 != Some(std::path::Path::new(&unarchived.project_root))
@@ -172,14 +196,14 @@ impl AgentRuntime {
             || authority.team.is_some()
             || !ledger.is_current()
         {
-            return Err(fail("archive waiting authority changed"));
+            return Err(RuntimeError::RestartBusy);
         }
         let mut intent =
             ResumeIntent::decode(row.clone()).map_err(crate::quiesce::runtime::error)?;
         if !super::super::restart_transaction::archive_waiting_intent(&intent)
             || self.execution_snapshot(run)?.publication().incarnation() != row.incarnation
         {
-            return Err(fail("archive waiting incarnation or checkpoint changed"));
+            return Err(RuntimeError::RestartBusy);
         }
         let execution = ExecutionControl::new(false);
         intent.incarnation = execution.publication().incarnation();
@@ -203,6 +227,35 @@ impl AgentRuntime {
             intent,
             fence,
         })
+    }
+
+    pub(super) fn readback_retained_continue(
+        &self,
+        store: &crate::RunStore,
+        fence: &storage::resume_intent::RecoveryContinueFence,
+        previous_snapshot: u64,
+    ) -> Result<u64, RuntimeError> {
+        let id = &fence.record.run_id;
+        // The unique successor incarnation and the revision written in that
+        // same transaction are evidence of the original request, not a new CAS.
+        let readback = store.with_database(|db| {
+            let row = db.resume_intent(id)?;
+            let revision = db
+                .snapshot_bundle(id)
+                .map_err(crate::restore::provenance::storage_error)?
+                .map(|bundle| bundle.snapshot_revision);
+            Ok((row, revision))
+        });
+        match readback {
+            Ok((Some(row), Some(revision)))
+                if row == fence.record && Some(revision) == previous_snapshot.checked_add(1) =>
+            {
+                Ok(revision)
+            }
+            _ => Err(crate::quiesce::runtime::error(
+                "retained Waiting delivery ACK could not be confirmed",
+            )),
+        }
     }
 
     pub(super) fn prepare_recovery_continue(

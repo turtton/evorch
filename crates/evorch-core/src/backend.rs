@@ -308,6 +308,7 @@ impl HostBackend {
     // HTTP checks the original correlation id before its final egress hook.
     fn raw_request(&self, request: RequestEnvelope, context: IngressContext) -> ReplyEnvelope {
         let id = request.request_id.clone();
+        let mut deferred = None;
         let outcome = (|| {
             if let Some(action) = request.body.admin_action() {
                 self.authorize_management(&context, action)?;
@@ -336,9 +337,12 @@ impl HostBackend {
                         provenance,
                     );
                     drop(host);
-                    if let Some(publication) = archive_waiting {
-                        publication.run(&self.host);
-                    }
+                    deferred = archive_waiting;
+                    let reply = if let Some(job) = &mut deferred {
+                        job.finish(&self.host, reply)
+                    } else {
+                        reply
+                    };
                     reply.map(ReplyPayload::Command)
                 }
                 RequestBody::Query(query) => {
