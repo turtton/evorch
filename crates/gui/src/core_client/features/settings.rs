@@ -19,7 +19,7 @@ use super::auth::{self as auth_controller, AuthFeature};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::model::provider_defaults::new_provider_defaults;
 use crate::panes::provider_widgets::provider_kind_label;
-use crate::panes::settings::SettingsTab;
+pub use crate::panes::settings::SettingsTab;
 use crate::theme::{
     icons,
     text::{medium, muted},
