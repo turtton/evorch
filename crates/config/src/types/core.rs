@@ -23,25 +23,38 @@ impl Default for RestartConfig {
         }
     }
 }
+const MAX_RESTART_ARGV_ITEMS: usize = 64;
+const MAX_RESTART_ARGV_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RestartTargetConfig {
-    pub path: PathBuf,
+#[serde(untagged, deny_unknown_fields)]
+pub enum RestartTargetConfig {
+    Fixed {
+        #[schemars(length(min = 1, max = 4096), regex(pattern = r"^/"))]
+        path: PathBuf,
+    },
+    Command {
+        /// Absolute executable followed by literal arguments. No shell or PATH lookup.
+        #[schemars(length(min = 1, max = 64))]
+        argv: Vec<String>,
+        /// Normal relative components appended to the command's single output directory.
+        #[schemars(length(min = 1, max = 4096))]
+        result_suffix: PathBuf,
+        /// Build/resolve only. Does not consume the safe-point waiting budget.
+        #[schemars(range(min = 1, max = 3600))]
+        resolve_timeout_secs: u64,
+    },
 }
 impl RestartConfig {
     /// None means the startup-recorded ELF, not PATH or a re-resolved wrapper.
-    pub fn target_path(&self, id: &str) -> Result<Option<&std::path::Path>, crate::ConfigError> {
-        self.validate()?;
+    pub fn target(&self, id: &str) -> Result<Option<&RestartTargetConfig>, crate::ConfigError> {
         validate_restart_target_id(id)?;
         if id == "current" {
             return Ok(None);
         }
-        self.targets
-            .get(id)
-            .map(|t| Some(t.path.as_path()))
-            .ok_or_else(|| {
-                crate::save::invalid_field("core.restart.targets", "unknown restart target ID")
-            })
+        self.targets.get(id).map(Some).ok_or_else(|| {
+            crate::save::invalid_field("core.restart.targets", "unknown restart target ID")
+        })
     }
     /// Filesystem identity is checked by the launcher at the three boundaries.
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
@@ -66,23 +79,62 @@ impl RestartConfig {
                     "current is reserved for the running ELF",
                 ));
             }
-            let field = format!("core.restart.targets.{id}.path");
-            let Some(path) = target.path.to_str() else {
-                return Err(invalid_field(&field, "must be a UTF-8 absolute path"));
+            let field = |key: &str, reason| {
+                invalid_field(&format!("core.restart.targets.{id}.{key}"), reason)
             };
-            if !target.path.is_absolute()
-                || path.len() > MAX_RESTART_PATH_BYTES
-                || path.chars().any(char::is_control)
-            {
-                return Err(invalid_field(
-                    &field,
-                    "must be an absolute path of at most 4096 bytes without control characters",
-                ));
+            let absolute_path = |path: &std::path::Path| {
+                path.is_absolute() && path.to_str().is_some_and(valid_path_text)
+            };
+            match target {
+                RestartTargetConfig::Fixed { path } => {
+                    if !absolute_path(path) {
+                        return Err(field(
+                            "path",
+                            "must be a UTF-8 absolute path of at most 4096 bytes without control characters",
+                        ));
+                    }
+                }
+                RestartTargetConfig::Command {
+                    argv,
+                    result_suffix,
+                    resolve_timeout_secs,
+                } => {
+                    if argv.is_empty()
+                        || argv.len() > MAX_RESTART_ARGV_ITEMS
+                        || !absolute_path(std::path::Path::new(&argv[0]))
+                        || argv.iter().map(String::len).sum::<usize>() > MAX_RESTART_ARGV_BYTES
+                        || argv.iter().any(|arg| arg.chars().any(char::is_control))
+                    {
+                        return Err(field(
+                            "argv",
+                            "must start with an absolute executable path and contain 1..=64 arguments totaling at most 16384 bytes without control characters",
+                        ));
+                    }
+                    if !result_suffix.to_str().is_some_and(|s| {
+                        valid_path_text(s)
+                            && s.split('/').all(|c| !matches!(c, "" | "." | ".."))
+                            && result_suffix
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    }) {
+                        return Err(field(
+                            "result_suffix",
+                            "must contain only normal relative path components",
+                        ));
+                    }
+                    if !(1..=3600).contains(resolve_timeout_secs) {
+                        return Err(field("resolve_timeout_secs", "must be in 1..=3600"));
+                    }
+                }
             }
         }
         Ok(())
     }
 }
+fn valid_path_text(path: &str) -> bool {
+    !path.is_empty() && path.len() <= MAX_RESTART_PATH_BYTES && !path.chars().any(char::is_control)
+}
+
 pub fn validate_restart_target_id(id: &str) -> Result<(), crate::ConfigError> {
     if id.is_empty()
         || id.len() > MAX_RESTART_TARGET_ID_BYTES
@@ -101,7 +153,7 @@ pub fn validate_restart_target_id(id: &str) -> Result<(), crate::ConfigError> {
 /// Settings-save security boundary. Invoke under the write's revision guard,
 /// against the effective full candidate after applying a patch. Missing targets
 /// in a full replacement count as deletion; patches preserve omitted targets.
-/// The later merger of PR10 and 4b-A must wire this into full/partial save APIs.
+/// Compares the entire typed catalog, including every command resolver field.
 pub fn reject_restart_target_changes(
     current: &crate::Config,
     candidate: &crate::Config,

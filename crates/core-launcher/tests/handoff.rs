@@ -463,6 +463,45 @@ async fn configured_target_freezes_selection_and_checks_all_three_boundaries() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn resolved_target_rejects_a_symlinked_parent_that_escapes_the_build_output() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let dist = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let started = outside.path().join("probe-started");
+    let escaped = outside.path().join("core");
+    fs::write(&escaped, format!("#!/bin/sh\n: > {}\n", quote(&started))).unwrap();
+    fs::set_permissions(&escaped, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dist.path().join("bin")).unwrap();
+    let path = dist.path().join("bin/core");
+    let current = CurrentElf::record().unwrap();
+    let platform = format!("linux-{}", std::env::consts::ARCH);
+    let preflight = RestartTarget::preflight_resolved(
+        TargetSelection {
+            id: "next",
+            configured_path: Some(&path),
+            timeout: Duration::from_secs(300),
+        },
+        dist.path(),
+        &current,
+        TargetRequirements {
+            handoff: 1,
+            snapshot: 1,
+            storage_schema: 63,
+            protocol: 1,
+            platform: &platform,
+        },
+        ProbeLimits::default(),
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(preflight.err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert!(!started.exists(), "containment is checked before probing");
+}
 #[tokio::test]
 async fn failed_exec_restores_attributes_and_keeps_lifetime_lock() {
     let config = tempfile::tempdir().unwrap();

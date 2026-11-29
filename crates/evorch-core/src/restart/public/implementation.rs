@@ -4,14 +4,19 @@
 mod local;
 #[path = "observation.rs"]
 mod observation;
+#[path = "pending.rs"]
+mod pending;
+#[path = "resolver.rs"]
+mod resolver;
 #[path = "shell.rs"]
 mod shell;
 use super::{RestartCoordinator, RestartId};
-use crate::restart::{PreparationFailure, PreparationStage};
+use crate::restart::{PreparationFailure, PreparationStage, resolution::ResolutionLease};
 use core_launcher::handoff::{
     CurrentElf,
     targets::{CaptureCheckedTarget, RestartTarget},
 };
+use local::TargetPlan;
 pub use local::{LocalTargets, Requirements};
 #[cfg(test)]
 pub(crate) use observation::compare_ledgers;
@@ -20,6 +25,7 @@ pub(crate) use observation::{
     RecipeSourceProof, ledger_changed, ledger_keys, ledger_refusal, ordinary_recipe_progress,
     read_ledger_refusal,
 };
+use pending::{PendingResolution, ResolutionStart};
 use runtime::{RunId, quiesce::RecoveryRecipe};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -149,9 +155,15 @@ pub trait FinalizationOwner: Send + Sync + 'static {
         target: CaptureCheckedTarget,
     ) -> AdminContinuation;
 }
+struct AdmissionConditions<'a> {
+    binding: &'a RestartBinding,
+    timeout: std::time::Duration,
+    undisposed: Revision,
+    reservation: Option<&'a ResolutionLease>,
+}
 struct Prepared {
     binding: RestartBinding,
-    target: RestartTarget,
+    plan: TargetPlan,
     proof: RecipeProof,
     ledger_fence: Option<storage::ThreadLedgerObservation>,
 }
@@ -166,10 +178,12 @@ struct PublicState {
     // but can never execute a different plan or exhaust an unbounded registry.
     prepared: VecDeque<Prepared>,
     active: Option<Active>,
+    resolving: Option<PendingResolution>,
     cancelled: Option<CancelRestart>,
 }
 /// Does not register/advertise SafeRestart. Common AdminService owns authorization,
 /// accepted/started auditing, operation readback and detached continuations.
+#[derive(Clone)]
 pub struct PublicRestartCoordinator {
     core: RestartCoordinator,
     epoch: InstanceEpoch,
@@ -235,10 +249,11 @@ impl PublicRestartCoordinator {
         // resends of the same operation are handled by common readback before inspect.
         let _ = self.targets.targets(self.epoch).await?;
         self.check_request(binding)?;
-        if self
-            .canonical(&self.state.lock().unwrap(), binding)?
-            .is_some()
-        {
+        let join = {
+            let state = self.state.lock().unwrap();
+            self.canonical(&state, binding)?.is_some() || self.resolving(&state, binding)?.is_some()
+        };
+        if join {
             return Ok(AdminInspection::Restart(binding.clone()));
         }
         // Early, visible refusal of a new restart; the authoritative claim is
@@ -251,7 +266,7 @@ impl PublicRestartCoordinator {
         if pending > 0 {
             return Err(approval_refusal(pending));
         }
-        let target = self.targets.prepare(binding).await?;
+        let plan = self.targets.prepare(binding).await?;
         let proof = self.observe_preflight(None).await?;
         let mut state = self.state.lock().unwrap();
         if state.prepared.len() == 32 {
@@ -262,7 +277,7 @@ impl PublicRestartCoordinator {
             .retain(|p| p.binding.operation_id != binding.operation_id);
         state.prepared.push_back(Prepared {
             binding: binding.clone(),
-            target,
+            plan,
             proof,
             ledger_fence: None,
         });
@@ -282,6 +297,13 @@ impl PublicRestartCoordinator {
                 Ok(AdminExecutionOutcome::AwaitRestartRecovery)
             })));
         }
+        if let Some(pending) = self.resolving(&state, &binding)? {
+            // Keep a joining audit mapping visible to the host drain, just
+            // as for the resolver's owner. Joining never owns the effect.
+            let mapping = self.mapping_admission()?;
+            let audit = admission.restart_audit();
+            return Ok(admission.register(pending.join(audit, mapping)));
+        }
         let position = state
             .prepared
             .iter()
@@ -289,57 +311,124 @@ impl PublicRestartCoordinator {
             .ok_or_else(|| refused("inspection proof missing or expired"))?;
         let prepared = state.prepared.remove(position).unwrap();
         let revision = admission.undisposed_revision().ok_or_else(conflict)?;
-        // Keep the existing #710 host drain open until the durable restart-ID
-        // mapping is acknowledged. Otherwise a fast empty runtime could seal
-        // before this continuation gets its first poll, rejecting its own audit.
-        let mapping_admission = self
-            .core
-            .0
-            .gate
-            .enter_admin_audit()
-            .map_err(|_| conflict())?;
+        let audit = admission.restart_audit();
+        let target = match prepared.plan {
+            TargetPlan::Resolve(plan) => {
+                let lease = self
+                    .core
+                    .reserve_resolution(binding.target_id.clone())
+                    .map_err(preflight_error)?;
+                let (pending, result) = PendingResolution::new(binding.clone());
+                state.resolving = Some(pending);
+                let owner = self.clone();
+                let start = ResolutionStart {
+                    binding: prepared.binding,
+                    proof: prepared.proof,
+                    plan,
+                    revision,
+                    lease,
+                };
+                // Only this post-confirmation, post-Start continuation owns a
+                // resolver spawn. The audit row already exists for replay.
+                return Ok(admission.register(Box::pin(async move {
+                    owner.resolve_and_admit(start, audit, result).await
+                })));
+            }
+            TargetPlan::Fixed(target) => target,
+        };
+        let mapping = self.mapping_admission()?;
+        let (decision, progress_changed) = self.admit_proof(
+            &prepared.proof,
+            prepared.ledger_fence.as_ref(),
+            AdmissionConditions {
+                binding: &binding,
+                timeout: target.timeout(),
+                undisposed: revision,
+                reservation: None,
+            },
+        );
+        let id = match decision {
+            Err(error) if progress_changed => {
+                let runtime = self.core.0.runtime.clone();
+                let source = self.recipes.clone();
+                let ledgers = prepared.proof.ledgers.clone();
+                state.prepared.push_back(Prepared {
+                    plan: TargetPlan::Fixed(target),
+                    ..prepared
+                });
+                return Err(admission.reobserve(
+                    error,
+                    Box::pin(async move {
+                        match read_ledger_refusal(&runtime, &*source, Some(&ledgers)).await? {
+                            Some(refusal) => Err(refusal.failure),
+                            None => Ok(()),
+                        }
+                    }),
+                ));
+            }
+            other => other?,
+        };
+        Self::set_active(&mut state, binding, id);
+        let owner = self.clone();
+        Ok(admission.register(Box::pin(async move {
+            owner.bind_audit(id, audit, mapping).await?;
+            owner.finish_restart(id, *target, None).await
+        })))
+    }
+    fn mapping_admission(&self) -> Result<runtime::quiesce::HostCommandPermit, AdminFailure> {
+        // Keep #710's host drain open until the durable restart-ID mapping
+        // is acknowledged; a fast empty runtime must not seal before then.
+        self.core.0.gate.enter_admin_audit().map_err(|_| conflict())
+    }
+    fn set_active(state: &mut PublicState, binding: RestartBinding, id: RestartId) {
+        state.active = Some(Active { binding, id });
+        state.resolving = None;
+        state.cancelled = None;
+    }
+    fn admit_proof(
+        &self,
+        proof: &RecipeProof,
+        ledger_fence: Option<&storage::ThreadLedgerObservation>,
+        conditions: AdmissionConditions<'_>,
+    ) -> (Result<RestartId, AdminFailure>, bool) {
         let preparation_source = Some(Arc::new(RecipeSourceProof {
             source: self.recipes.clone(),
-            bindings: prepared.proof.bindings.clone(),
-            ledgers: prepared.proof.ledgers.clone(),
-            preflight: prepared.proof.preflight.clone(),
+            bindings: proof.bindings.clone(),
+            ledgers: proof.ledgers.clone(),
+            preflight: proof.preflight.clone(),
         }));
-        let operation = binding.operation_id.clone();
-        let timeout = prepared.target.timeout();
         let mut progress_changed = false;
-        let mut recipes = Some(prepared.proof.recipes.clone());
-        let decision = self.graphs.admit(revision, &mut || {
+        let mut recipes = Some(proof.recipes.clone());
+        let decision = self.graphs.admit(conditions.undisposed, &mut || {
+            self.check_request(conditions.binding)?;
             let recipes = recipes.take().ok_or_else(conflict)?;
-            prepared
-                .proof
+            proof
                 .bindings
                 .with_current(|| {
                     if let Err(error) = self
                         .core
                         .0
                         .runtime
-                        .validate_restart_preflight(&prepared.proof.preflight, &recipes)
+                        .validate_restart_preflight(&proof.preflight, &recipes)
                     {
                         progress_changed =
                             matches!(error, runtime::RuntimeError::RestartObservationChanged);
                         return Err(preflight_error(error));
                     }
-                    if (prepared.ledger_fence.is_none() && !prepared.proof.ledgers.is_empty())
-                        || prepared
-                            .ledger_fence
-                            .as_ref()
-                            .is_some_and(|l| !l.is_current())
+                    if (ledger_fence.is_none() && !proof.ledgers.is_empty())
+                        || ledger_fence.is_some_and(|l| !l.is_current())
                     {
                         progress_changed = true;
                         return Err(ledger_changed());
                     }
                     self.core
-                        .request_with_source(
+                        .request_at_boundary(
                             Some(recipes),
-                            timeout,
+                            conditions.timeout,
                             preparation_source.clone(),
-                            Some(operation.clone()),
-                            prepared.ledger_fence.as_ref(),
+                            Some(conditions.binding.operation_id.clone()),
+                            ledger_fence,
+                            conditions.reservation,
                         )
                         .map_err(|error| match error {
                             runtime::RuntimeError::RestartRefusedByInvocations { running } => {
@@ -357,69 +446,80 @@ impl PublicRestartCoordinator {
                 })
                 .ok_or_else(binding_changed)?
         });
-        let id = match decision {
-            Err(error) if progress_changed => {
-                let runtime = self.core.0.runtime.clone();
-                let source = self.recipes.clone();
-                let ledgers = prepared.proof.ledgers.clone();
-                state.prepared.push_back(prepared);
-                return Err(admission.reobserve(
-                    error,
-                    Box::pin(async move {
-                        match read_ledger_refusal(&runtime, &*source, Some(&ledgers)).await? {
-                            Some(refusal) => Err(refusal.failure),
-                            None => Ok(()),
-                        }
-                    }),
-                ));
-            }
-            other => other?,
-        };
-        state.active = Some(Active { binding, id });
-        state.cancelled = None;
-        let core = self.core.clone();
-        let targets = self.targets.clone();
-        let finalization = self.finalization.clone();
-        let audit = admission.restart_audit();
-        Ok(admission.register(Box::pin(async move {
-            // Mapping failure must not leave an unauditable restart progressing.
-            if let Err(error) = audit.bind(&public_id(id)?).await {
-                core.preparation_stage(id, PreparationStage::AuditMapping);
-                core.cancel_for_failure(id, PreparationFailure::AuditUnavailable, None);
-                return Err(error);
-            }
-            drop(mapping_admission);
-            if core.wait_sealed(id).await.is_err() {
-                let outcome = if core
-                    .preparation_diagnostic(id)
-                    .is_some_and(|d| !d.retryable)
-                {
-                    AdminOutcome::Failed
-                } else {
-                    AdminOutcome::Cancelled
-                };
-                return Ok(AdminExecutionOutcome::Complete(outcome));
-            }
-            core.preparation_stage(id, PreparationStage::TargetValidation);
-            let target = match prepared
-                .target
-                .before_capture(
-                    &targets.current,
-                    targets.limits,
-                    cancelled(core.clone(), id),
-                )
-                .await
+        (decision, progress_changed)
+    }
+    async fn bind_audit(
+        &self,
+        id: RestartId,
+        audit: RestartAuditBinding,
+        mapping: runtime::quiesce::HostCommandPermit,
+    ) -> Result<(), AdminFailure> {
+        if let Err(error) = audit.bind(&public_id(id)?).await {
+            self.core
+                .preparation_stage(id, PreparationStage::AuditMapping);
+            self.core
+                .cancel_for_failure(id, PreparationFailure::AuditUnavailable, None);
+            return Err(error);
+        }
+        drop(mapping);
+        Ok(())
+    }
+    async fn finish_restart(
+        &self,
+        id: RestartId,
+        target: RestartTarget,
+        resolved_binding: Option<RestartBinding>,
+    ) -> Result<AdminExecutionOutcome, AdminFailure> {
+        if self.core.wait_sealed(id).await.is_err() {
+            let outcome = if self
+                .core
+                .preparation_diagnostic(id)
+                .is_some_and(|d| !d.retryable)
             {
-                Ok(target) => target,
-                Err(_) => {
-                    core.cancel_for_failure(id, PreparationFailure::TargetChanged, None);
-                    return Ok(AdminExecutionOutcome::Complete(AdminOutcome::Failed));
-                }
+                AdminOutcome::Failed
+            } else {
+                AdminOutcome::Cancelled
             };
-            finalization
-                .finalize(core, id, targets.current.clone(), target)
-                .await
-        })))
+            return Ok(AdminExecutionOutcome::Complete(outcome));
+        }
+        self.core
+            .preparation_stage(id, PreparationStage::TargetValidation);
+        match self.capture_checked(id, target, resolved_binding).await {
+            Ok(target) => {
+                self.finalization
+                    .finalize(self.core.clone(), id, self.targets.current.clone(), target)
+                    .await
+            }
+            Err(_) => {
+                self.core
+                    .cancel_for_failure(id, PreparationFailure::TargetChanged, None);
+                Ok(AdminExecutionOutcome::Complete(AdminOutcome::Failed))
+            }
+        }
+    }
+    async fn capture_checked(
+        &self,
+        id: RestartId,
+        target: RestartTarget,
+        binding: Option<RestartBinding>,
+    ) -> Result<CaptureCheckedTarget, AdminFailure> {
+        if let Some(binding) = &binding {
+            self.targets.recheck_catalog(binding).await?;
+        }
+        let target = target
+            .before_capture(
+                &self.targets.current,
+                self.targets.limits,
+                cancelled(self.core.clone(), id),
+            )
+            .await
+            .map_err(|_| refused("target executable changed"))?;
+        if let Some(binding) = binding {
+            self.targets.recheck_catalog(&binding).await?;
+            let targets = self.targets.clone();
+            return Ok(target.with_selection_check(move || targets.check_at_exec(&binding)));
+        }
+        Ok(target)
     }
 }
 impl AdminFacade for PublicRestartCoordinator {

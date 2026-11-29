@@ -782,6 +782,30 @@ mod tests {
     }
 
     #[test]
+    fn restart_resolver_fields_cannot_be_changed_via_settings_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CONFIG_FILE);
+        let original = "version = 3\n[core.restart.targets.web]\nargv = ['/bin/nix', 'build']\nresult_suffix = 'bin/core'\nresolve_timeout_secs = 300\n";
+        std::fs::write(&file, original).unwrap();
+        let store = store(dir.path());
+        let revision = store.revision().unwrap();
+        for (old, new) in [
+            ("'/bin/nix'", "'/bin/other'"),
+            ("'build'", "'run'"),
+            ("'bin/core'", "'bin/other'"),
+            ("300", "301"),
+        ] {
+            assert!(matches!(
+                store.save_document(&revision, &original.replace(old, new)),
+                Err(SaveError::RestartTargets)
+            ));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        let kept = format!("{original}\n[core]\nidle_grace_secs = 9\n");
+        assert!(store.save_document(&revision, &kept).is_ok());
+    }
+
+    #[test]
     fn a_text_that_does_not_load_is_refused_and_the_file_stays() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
