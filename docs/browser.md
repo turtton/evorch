@@ -332,7 +332,8 @@ writes a verbose CEF log.
 - The distribution bundles a Vulkan loader (`libvulkan.so.1`) that would shadow
   the system one for wgpu. Put the distribution after the system's Vulkan loader
   on `LD_LIBRARY_PATH`, or use a directory holding only a `libcef.so` link where
-  CEF is not started (CI does, except in `cef-e2e`).
+  CEF is not started (a CI job that runs `setup-cef` links CEF; only one that passes
+  `runtime-path: full`, such as `cef-e2e` and `release-expiry`, starts it).
 
 `cargo build -p gui` builds `evorch-gui` only, and the GUI links no CEF. CEF is linked by
 `evorch-renderer`, the out-of-process helper the core starts for HTML previews, which
@@ -386,10 +387,14 @@ renderer:
 - `a_window_that_exits_or_is_killed_releases_only_its_own_tab`: a client window that
   exits cleanly or is killed lets go of its own tab only.
 
+The core of the test starts the renderer under a process-guard bundle, so prepare one
+and run through `scripts/guard-cargo.sh` as CI does (the `cef-e2e` job):
+
 ```sh
 nix develop
+export "$(scripts/guard-artifact.sh prepare --profile release --out /absolute/outside-target/guard)"
 cargo build -p evorch-renderer
 cargo build -p browser-cef --features cef --bin evorch-cef-helper
-EVORCH_RENDERER_EXE=$PWD/target/debug/evorch-renderer \
-  cargo nextest run -p core-client-e2e --test preview_cef --run-ignored only
+export EVORCH_RENDERER_EXE=$PWD/target/debug/evorch-renderer
+scripts/guard-cargo.sh run -p core-client-e2e --test preview_cef --run-ignored only --success-output immediate --no-tests fail
 ```

@@ -160,8 +160,8 @@ jobs:
           scripts/tests/test_apt_install.sh
 
   # Whole-workspace lint. `gui` links no CEF; `evorch-renderer` and `browser-cef`
-  # (its `cef` feature) do, so the build links libcef.so (setup-cef); nothing
-  # here starts CEF.
+  # (its `cef` feature) do. A job that runs setup-cef links CEF; only a job that
+  # passes `runtime-path: full` to it also starts CEF, and this one does not.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -236,7 +236,8 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: mold ripgrep cmake clang libclang-dev ninja-build perl git
-      # The doctests of the renderer crates link libcef.so; none of them starts CEF.
+      # The doctests of the renderer crates link libcef.so (setup-cef); this job
+      # does not pass `runtime-path: full`, so it never starts CEF.
       - uses: ./.github/actions/setup-cef
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -489,9 +490,9 @@ jobs:
           # strace: the process-guard lifecycle cells need it, and they run in
           # the support and runtime groups.
           packages: mold ripgrep cmake clang libclang-dev ninja-build perl git${{ (matrix.group == 'support' || matrix.group == 'runtime') && ' strace' || '' }}${{ matrix.group == 'runtime' && ' bubblewrap' || '' }}
-      # `evorch-renderer` links CEF, so only the gui group (and lint/docs-schema,
-      # which build the whole workspace) links libcef.so. None of the tests starts
-      # CEF (the cef-e2e job does), so only a libcef.so link goes on the loader path.
+      # `evorch-renderer` links CEF, so a group that builds it (matrix.cef) runs
+      # setup-cef. Without `runtime-path: full` it only links libcef.so: no test of
+      # the group starts CEF, so only a libcef.so link goes on the loader path.
       - uses: ./.github/actions/setup-cef
         if: matrix.cef
       # Restore only: the cache-save job writes the shared dependency cache.
@@ -601,8 +602,7 @@ jobs:
         run: df -h /
 
   # The only writer of the shared dependency cache (key *-ci-workspace-v2) that
-  # every cargo job restores: lint, docs-schema, otel, the test groups,
-  # browser-e2e, cef-e2e and release-expiry. It runs on
+  # every cargo job restores. It runs on
   # main pushes only, so it is never on a PR's critical path and PRs never
   # crowd the repository's 10GB cache budget. It compiles every dependency
   # artifact the other jobs need, with each of their own package and feature
@@ -611,7 +611,8 @@ jobs:
   # the otel-exporter build
   # (otel), the test binaries of every group in scripts/ci-test-groups.json
   # (the test jobs share the gui group's selection) and the browser-e2e, cef-e2e and release-expiry
-  # selections, which resolve features differently. It does not run the normal nextest suite (the
+  # selections, which resolve features differently. It runs setup-cef, so it links
+  # CEF and starts nothing. It does not run the normal nextest suite (the
   # doctests above do run). A failing recipe fails the job, and rust-cache does
   # not save after a failure, so a partial cache is never written. The browser,
   # CEF and release expiry selections must match the readers' `prepare` and `cargo build`
@@ -1068,10 +1069,10 @@ jobs:
           path: target/web-ui-screenshots
 
   # ADR 0034 B: the real CEF HTML preview. setup-cef installs the pinned
-  # distribution (scripts/setup-cef.sh) that the builds linking `evorch-renderer`
-  # or `browser-cef`'s `cef` feature use (the lint, docs-schema and gui-group
-  # jobs, which link without starting it); this job also starts it. The lint of the CEF feature is the workspace clippy in
-  # the lint job, which builds the whole workspace.
+  # distribution (scripts/setup-cef.sh). A job that runs it links CEF; a job that
+  # passes `runtime-path: full` (this one and release-expiry) also starts CEF. The
+  # lint of the CEF feature is the workspace clippy in the lint job, which builds
+  # the whole workspace.
   cef-e2e:
     needs: scope-gate
     # The artifact wait reads this run's jobs (actions: read); nothing else is
