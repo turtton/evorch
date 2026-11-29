@@ -29,10 +29,11 @@ fn version() -> u32 {
     *crate::supported_schema_versions().unwrap().end()
 }
 
-fn create_clean(db: &Database, id: &str) -> RestartTransaction {
+fn create_clean(db: &Database, id: &str, epoch: u64) -> RestartTransaction {
     let mut m = metadata(id);
     m.purpose = RestartPurpose::CleanStop;
     m.storage_version = version();
+    m.old_epoch = epoch;
     write(db, id, None, RestartMutation::Create(Box::new(m)), false).unwrap()
 }
 
@@ -48,8 +49,8 @@ fn apply(db: &Database, tx: &RestartTransaction, m: RestartMutation) -> RestartT
     write(db, &tx.metadata.restart_id, Some(tx.revision), m, false).unwrap()
 }
 
-fn committed(db: &Database, id: &str) -> RestartTransaction {
-    let tx = create_clean(db, id);
+fn committed(db: &Database, id: &str, epoch: u64) -> RestartTransaction {
+    let tx = create_clean(db, id, epoch);
     let tx = apply(
         db,
         &tx,
@@ -109,7 +110,7 @@ fn header(db: &Database, id: &str) -> RestartHeader {
 #[test]
 fn clean_seal_ack_loss_and_once_only_epoch_consumption() {
     let db = Database::open_in_memory().unwrap();
-    let tx = committed(&db, "clean");
+    let tx = committed(&db, "clean", 5);
     assert!(tx.metadata.planned_target().is_none());
     let rev = Some(tx.revision);
     assert!(
@@ -159,7 +160,7 @@ fn clean_seal_ack_loss_and_once_only_epoch_consumption() {
     for wrong_boot in [
         boot(&db, "different", 2),
         boot(&other_db, "config", 2),
-        boot(&db, "config", 1),
+        boot(&db, "config", 5),
     ] {
         assert!(
             write(
@@ -208,7 +209,7 @@ fn clean_seal_deadline_is_checked_at_dequeue_and_after_sql_before_commit() {
         atomic::{AtomicUsize, Ordering},
     };
     let db = Database::open_in_memory().unwrap();
-    let tx = committed(&db, "deadline");
+    let tx = committed(&db, "deadline", 1);
     let clock = Instant::now();
     let deadline = clock + Duration::from_secs(75);
     for (expire_at, checks) in [(0, 1), (1, 2)] {
@@ -243,7 +244,7 @@ fn writer_barrier_busy_does_not_authorize_the_seal() {
         ..Default::default()
     };
     let mut db = Database::open(&config).unwrap();
-    let tx = committed(&db, "reader");
+    let tx = committed(&db, "reader", 1);
     let writer = crate::Storage::open(config.clone()).unwrap();
     let handle = writer.handle();
     handle.barrier().unwrap();
@@ -332,7 +333,7 @@ fn clean_create_preserves_prior_retry_pending_without_recapturing_it() {
         )
         .is_err()
     );
-    let next = create_clean(&db, "next");
+    let next = create_clean(&db, "next", 1);
     assert!(
         write(
             &db,
@@ -357,7 +358,7 @@ fn ambiguous_clean_seals_are_quarantined_together() {
     let db = Database::open_in_memory().unwrap();
     let mut candidates = Vec::new();
     for id in ["one", "two"] {
-        let t = committed(&db, id);
+        let t = committed(&db, id, 1);
         let sealed = seal_with(&db, &t, authority(), true).unwrap();
         candidates.push((id.into(), sealed.revision));
     }
@@ -392,7 +393,7 @@ fn ambiguous_clean_seals_are_quarantined_together() {
 fn clean_inventory_excludes_entire_components_and_rejects_dangling_edges() {
     let db = Database::open_in_memory().unwrap();
     seed(&db, "healthy");
-    let tx = create_clean(&db, "selection");
+    let tx = create_clean(&db, "selection", 1);
     let excluded = ExcludedMember {
         run_id: "unsupported".into(),
         root_run_id: "unsupported".into(),

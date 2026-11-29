@@ -456,7 +456,8 @@ pub(super) fn adopt(
     phase(tx.phase, RestartPhase::Sealed)?;
     let id = &tx.metadata.restart_id;
     let b = &boot.0;
-    if b.epoch <= tx.metadata.old_epoch || candidates(conn, boot)? != [(id.clone(), tx.revision)] {
+    // A cold projection draws a fresh epoch; only planned exec reserves a successor.
+    if b.epoch == tx.metadata.old_epoch || candidates(conn, boot)? != [(id.clone(), tx.revision)] {
         return Err(invalid("clean stop lacks a unique seal for this boot"));
     }
     let header = format::restart_header(conn, id)?
