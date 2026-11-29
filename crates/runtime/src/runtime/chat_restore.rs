@@ -158,23 +158,6 @@ impl AgentRuntime {
 
     /// The host holds the sidebar lease for this revision until delivery is
     /// resolved. Never fall back to history if the observed endpoint retired.
-    pub fn deliver_retained_archived_waiting(
-        &self,
-        run_id: RunId,
-        incarnation: String,
-        archive_revision: u64,
-        authority: RunConfig,
-        input: Option<(String, crate::ModelPreferenceUpdate)>,
-    ) -> Result<Option<RunId>, RuntimeError> {
-        self.deliver_retained_archived_waiting_prepared(
-            run_id,
-            incarnation,
-            archive_revision,
-            || Ok((authority, input)),
-            std::convert::identity,
-        )
-    }
-
     /// Prepare external input only after acquiring the gate and checking the
     /// original endpoint. Stop winning the gate must not claim attachments or
     /// change the saved model preference of an otherwise refused submission.

@@ -630,14 +630,23 @@ pub(super) async fn check(scenario: Scenario) {
             };
             let reply = client.command(command.clone()).await.unwrap();
             assert_eq!(reply.run_id.unwrap().as_str(), run);
-            first_reply.complete_turn(&client, run).await;
+            if retired {
+                first_reply.arrived.recv().unwrap();
+                first_reply.gate.release();
+                // The held completion is a normal mailbox message. It can
+                // wake the run immediately after the explicit turn, without
+                // an observable Waiting projection in between.
+                next_reply.complete_turn(&client, run).await;
+            } else {
+                first_reply.complete_turn(&client, run).await;
+            }
             if send_first {
                 let duplicate = client.command(command).await.unwrap();
                 assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
             } else {
                 client.command(command).await.unwrap_err();
             }
-            assert_eq!(provider_requests(&mock).len(), 4);
+            assert_eq!(provider_requests(&mock).len(), if retired { 5 } else { 4 });
         } else if restart_pending {
             let old_epoch = client.server_hello().instance_epoch;
             let cli = request_successor(Path::new(ready["socket"].as_str().unwrap())).await;
@@ -653,6 +662,22 @@ pub(super) async fn check(scenario: Scenario) {
             assert_eq!(
                 std::fs::canonicalize(format!("/proc/{}/exe", process.0.id())).unwrap(),
                 std::fs::canonicalize(&product).unwrap()
+            );
+            let db = storage::Database::open(&storage::StorageConfig {
+                db_path: root.path().join("config/evorch-events.db"),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                db.restart_transactions().unwrap().iter().any(|tx| {
+                    tx.metadata.successor_epoch == client.server_hello().instance_epoch.0
+                        && tx.components.iter().any(|component| {
+                            component.disposition
+                                == storage::recovery::restart::RestartDisposition::Activated
+                        })
+                }),
+                "successor declined the unarchived root: {:?}",
+                db.restart_transactions().unwrap()
             );
             first_reply.complete_turn(&client, run).await;
         } else if archived_child {
@@ -670,7 +695,11 @@ pub(super) async fn check(scenario: Scenario) {
     }
     for (submission, gate) in [("boundary", &first_reply), ("reuse", &next_reply)]
         .into_iter()
-        .skip(usize::from(archived_child))
+        .skip(if retired {
+            2
+        } else {
+            usize::from(archived_child)
+        })
     {
         let reply = client
             .command(send(submission, archived_child))
@@ -807,26 +836,30 @@ pub(super) async fn check(scenario: Scenario) {
                 "abort must not observe the completion: {delivery}"
             );
             let notice = |request: &Value| {
+                let sender = format!(" from={child} ");
                 request["messages"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|message| {
                         message["role"] != "tool"
-                            && message["content"].to_string().contains(child)
-                            && message["content"].to_string().contains("child")
+                            && message["content"].to_string().contains(&sender)
                     })
                     .count()
             };
             assert_eq!(
                 notice(first),
-                notice(original) + 1,
-                "held completion was not released to the mailbox"
+                notice(original),
+                "explicit resume cannot observe the interrupted wait"
             );
             assert_eq!(
                 notice(next),
-                notice(first),
-                "completion must not be appended twice"
+                notice(first) + 1,
+                "held completion is delivered once by the mailbox turn; appended: {:?}",
+                next["messages"]
+                    .as_array()
+                    .unwrap()
+                    .get(first["messages"].as_array().unwrap().len()..)
             );
         } else {
             assert!(delivery.contains(child), "{delivery}");
@@ -871,6 +904,22 @@ pub(super) async fn check(scenario: Scenario) {
             .iter()
             .all(|request| request.get("prompt_cache_key").is_none())
     );
+    if !changed_catalog && original["tools"] != first["tools"] {
+        let changed = |a: &Value, b: &Value| -> Vec<Value> {
+            a["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| !b["tools"].as_array().unwrap().contains(tool))
+                .map(|tool| tool["function"]["name"].clone())
+                .collect()
+        };
+        panic!(
+            "unexpected tool change: removed {:?}; added {:?}",
+            changed(original, first),
+            changed(first, original)
+        );
+    }
     assert_eq!(original["tools"] != first["tools"], changed_catalog);
     if changed_catalog {
         let names = |request: &Value| {

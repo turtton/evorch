@@ -343,15 +343,15 @@ async fn assert_recovery_cache(path: ResumePath) {
         assert_eq!(runtime.retained_waiting_family(ARCHIVED)[0].0, root);
         let incarnation = runtime.run_incarnation(root).unwrap();
         assert!(
-            runtime
-                .deliver_retained_archived_waiting(
-                    root,
-                    incarnation.clone(),
-                    2,
-                    current.clone(),
-                    None
-                )
-                .is_err()
+            deliver_retained_fixture(
+                &runtime,
+                root,
+                incarnation.clone(),
+                2,
+                current.clone(),
+                None
+            )
+            .is_err()
         );
         set_archive_state(&storage, &project, root, false, 2);
         match path {
@@ -373,20 +373,26 @@ async fn assert_recovery_cache(path: ResumePath) {
             }
             _ => (),
         }
-        runtime
-            .deliver_retained_archived_waiting(root, incarnation.clone(), 2, current.clone(), None)
-            .unwrap();
+        deliver_retained_fixture(
+            &runtime,
+            root,
+            incarnation.clone(),
+            2,
+            current.clone(),
+            None,
+        )
+        .unwrap();
         model.parent_resumed.notified().await;
         assert!(
-            runtime
-                .deliver_retained_archived_waiting(
-                    root,
-                    incarnation.clone(),
-                    2,
-                    current.clone(),
-                    None
-                )
-                .is_err()
+            deliver_retained_fixture(
+                &runtime,
+                root,
+                incarnation.clone(),
+                2,
+                current.clone(),
+                None
+            )
+            .is_err()
         );
         assert!(runtime.retained_waiting_family(ARCHIVED).is_empty());
         runtime.cancel(root).unwrap();
@@ -567,6 +573,23 @@ async fn retained_stop_busy_does_not_cancel_capture_and_failed_retirement_is_ret
     assert_recovery_cache(ResumePath::RetainedStop).await;
 }
 
+fn deliver_retained_fixture(
+    runtime: &AgentRuntime,
+    root: RunId,
+    incarnation: String,
+    revision: u64,
+    current: RunConfig,
+    input: Option<(String, crate::ModelPreferenceUpdate)>,
+) -> Result<Option<RunId>, RuntimeError> {
+    runtime.deliver_retained_archived_waiting_prepared(
+        root,
+        incarnation,
+        revision,
+        || Ok((current, input)),
+        std::convert::identity,
+    )
+}
+
 #[tokio::test]
 async fn retained_shutdown_without_boundary_waits_for_registration_after_writer_ack() {
     assert_recovery_cache(ResumePath::RetainedShutdown).await;
@@ -662,7 +685,7 @@ async fn assert_retained_shutdown(
         let runtime = runtime.clone();
         let incarnation = incarnation.to_owned();
         tokio::task::spawn_blocking(move || {
-            runtime.deliver_retained_archived_waiting(root, incarnation, 2, current, None)
+            deliver_retained_fixture(&runtime, root, incarnation, 2, current, None)
         })
     };
     await_commit.await.unwrap();

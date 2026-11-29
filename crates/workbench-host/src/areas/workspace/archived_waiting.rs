@@ -322,6 +322,40 @@ impl RetainedBinding {
     }
 }
 
+/// A single repair observation for initial restart admission. It must not wake
+/// a run, and must not be used by callers that already own a restart proof.
+pub fn repair_initial_retained_binding(
+    host: &Mutex<crate::CommandHost>,
+    thread: &str,
+) -> Result<(), RetainedBindingError> {
+    let candidate = {
+        let host = host
+            .lock()
+            .map_err(|_| RetainedBindingError::Storage("command host unavailable".into()))?;
+        if host.service().root_recovery_pending(thread) {
+            return Err(RetainedBindingError::Progress);
+        }
+        if host.service().bindings.chat_runs.contains_key(thread) {
+            return Ok(());
+        }
+        host.areas
+            .workspace
+            .retained_binding(thread)
+            .map(|candidate| {
+                let guard = candidate.fence(host.service())?;
+                Ok::<_, RetainedBindingError>((candidate, guard))
+            })
+            .transpose()?
+    };
+    if let Some((candidate, guard)) = candidate {
+        match candidate.publish_once(host, Some(&guard), None) {
+            Ok(_) | Err(RetainedBindingError::Archived) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,38 +404,4 @@ mod tests {
             ));
         }
     }
-}
-
-/// A single repair observation for initial restart admission. It must not wake
-/// a run, and must not be used by callers that already own a restart proof.
-pub fn repair_initial_retained_binding(
-    host: &Mutex<crate::CommandHost>,
-    thread: &str,
-) -> Result<(), RetainedBindingError> {
-    let candidate = {
-        let host = host
-            .lock()
-            .map_err(|_| RetainedBindingError::Storage("command host unavailable".into()))?;
-        if host.service().root_recovery_pending(thread) {
-            return Err(RetainedBindingError::Progress);
-        }
-        if host.service().bindings.chat_runs.contains_key(thread) {
-            return Ok(());
-        }
-        host.areas
-            .workspace
-            .retained_binding(thread)
-            .map(|candidate| {
-                let guard = candidate.fence(host.service())?;
-                Ok::<_, RetainedBindingError>((candidate, guard))
-            })
-            .transpose()?
-    };
-    if let Some((candidate, guard)) = candidate {
-        match candidate.publish_once(host, Some(&guard), None) {
-            Ok(_) | Err(RetainedBindingError::Archived) => (),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
