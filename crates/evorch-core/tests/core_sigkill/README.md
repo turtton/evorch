@@ -25,7 +25,7 @@ DirectSandbox is only T.
 | L05 | comment_checker | P* | agent write → post-edit checker | SandboxSession; yes |
 | L06 | lsp_t | T | real LspDiagnostics explicitly registered | SandboxSession; yes |
 | L07 | mcp | P* | MCP Refresh/PreviewApproval/ConfirmApproval/TestConnection | McpStdio; yes |
-| L08 | js_worker | P* | agent run_js → actual evorch js-worker entry | SandboxSession; yes |
+| L08 | js_worker | P* | agent run_js → the actual evorch-js-worker executable | SandboxSession; yes |
 | L09 | libraries | P* | run_js preparation → library detection (bwrap --list) | SandboxSession; yes |
 | L10 | bwrap_probe | P | core startup → bwrap feature probe | Other; yes |
 | L11 | quota_t | T | real CodexQuotaClient app-server RPC | Other; yes |
@@ -50,9 +50,10 @@ the CLI like a distribution: the ELF from EVORCH_B3_CLI_EXE, the
 `guard-bundle.json` and helper that the build's bind step
 (scripts/guard-cargo.sh, run by CI and locally) wrote beside it, and a sibling
 `evorch-core` (the launcher refuses a CLI without one). `evorch` binds
-itself to that bundle (role `cli`) before doing anything but `js-worker`,
-`--help` and `--version`. A missing or unbound bundle fails the cell with the
-reason; it is never skipped and never made up.
+nothing (since ADR 0045 19b-C D2 it is a thin client and has no guarded child of its own;
+the core it attaches to binds itself). The bundle must still be there and the core must
+start under it: a missing or unbound bundle fails the cell with the reason; it is never
+skipped and never made up.
 
 **Structure: not a second owner level.** `evorch eval run` is a thin client
 of the core running for `--user-config` (the same config dir, so it attaches
