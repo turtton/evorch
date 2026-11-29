@@ -1469,13 +1469,14 @@ fn the_offered_tools_are_those_whose_description_the_models_edit_interface_sends
         )
     };
 
-    // When / Then: only the tools whose description is sent remain; apply_patch and the
-    // non-builtin run_js never do.
     assert_eq!(
         offered(&arm(Edit), Some("p")).unwrap(),
         ["read", "edit", "write"]
     );
-    assert_eq!(offered(&arm(ApplyPatch), Some("p")).unwrap(), ["read"]);
+    assert_eq!(
+        offered(&arm(ApplyPatch), Some("p")).unwrap(),
+        ["read", "apply_patch"]
+    );
     // Then: an unknown profile, no profile, no record or no arm says nothing.
     assert_eq!(offered(&arm(Edit), Some("other")), None);
     assert_eq!(offered(&arm(Edit), None), None);
