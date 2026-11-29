@@ -352,7 +352,12 @@ fn in_a_narrow_panel_every_state_and_time_stay_whole_and_only_the_command_is_cut
     );
     let width = harness.get_by_label(&probe.label).rect().width();
     let mut height = None;
-    for (view, duration) in jobs.iter().zip(durations) {
+    // A running job whose start was not observed cannot come from the catalog, but the row must
+    // still fit it.
+    let mut cases: Vec<_> = jobs.iter().cloned().zip(durations).collect();
+    cases.push((job("run", "unseen", ShellJobState::Running), None));
+    for (view, duration) in &cases {
+        let (view, duration) = (view, *duration);
         let row = Row::layout(
             &ctx,
             &font,
@@ -462,4 +467,33 @@ fn selected_row_capture_in_every_theme() {
             harness.render().unwrap().save(path).unwrap();
         }
     }
+}
+// Given: the rows are drawn by hand / When: Tab moves through them and Enter acts
+// Then: the focused row is the one Enter selects, and its outline differs from a selected row's.
+#[test]
+fn keyboard_focus_moves_with_tab_selects_with_enter_and_is_outlined() {
+    use crate::theme::tokens::palette;
+    let mut harness = panel_harness(mixed_catalog(), 800.0);
+    harness.run();
+    assert!(harness.query_by_label("job-1").is_none());
+    // Tab lands on the "Shell jobs" header first, then on each row in turn.
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label("seen 1m 5s");
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label("seen —");
+    let p = palette();
+    let selected = outline(true, false, &p);
+    let focused = outline(false, true, &p);
+    assert!(selected.is_some() && focused.is_some());
+    assert_ne!(selected, focused);
+    assert_ne!(outline(true, true, &p), selected);
+    assert_eq!(outline(false, false, &p), None);
 }

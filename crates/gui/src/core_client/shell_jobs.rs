@@ -192,6 +192,19 @@ impl Row {
 fn selected_fill(palette: &crate::theme::tokens::Palette) -> egui::Color32 {
     palette.ACTIVE_ROW
 }
+/// The row outline: the accent when selected, a thicker text-coloured one while it has the
+/// keyboard focus (also over a selected row, so Tab shows where Enter will act).
+fn outline(
+    selected: bool,
+    focused: bool,
+    palette: &crate::theme::tokens::Palette,
+) -> Option<egui::Stroke> {
+    if focused {
+        Some(egui::Stroke::new(2.0, palette.TEXT))
+    } else {
+        selected.then(|| egui::Stroke::new(1.0, palette.ACCENT))
+    }
+}
 #[derive(Default, Clone)]
 pub(crate) struct Tail {
     pub(crate) text: String,
@@ -384,12 +397,6 @@ impl ShellJobsPanel {
                                 let round = ui.visuals().widgets.inactive.corner_radius;
                                 if selected {
                                     painter.rect_filled(rect, round, selected_fill(&palette));
-                                    painter.rect_stroke(
-                                        rect,
-                                        round,
-                                        egui::Stroke::new(1.0, palette.ACCENT),
-                                        egui::StrokeKind::Inside,
-                                    );
                                 } else if response.hovered() {
                                     painter.rect_filled(
                                         rect,
@@ -398,6 +405,16 @@ impl ShellJobsPanel {
                                     );
                                 }
                                 row.paint(painter, rect);
+                                if let Some(stroke) =
+                                    outline(selected, response.has_focus(), &palette)
+                                {
+                                    painter.rect_stroke(
+                                        rect,
+                                        round,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                             }
                             if response
                                 .on_hover_text(format!(
