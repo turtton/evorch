@@ -82,7 +82,7 @@ enum Saved {
 impl Service {
     /// The model applied to the project at `root` when it defines the `quick`
     /// category; the one snapshot that both decides and serves the request.
-    pub(super) fn quick_model(&self, root: &Path) -> Option<Arc<dyn AgentModel>> {
+    fn quick_model(&self, root: &Path) -> Option<Arc<dyn AgentModel>> {
         let model = self.runtime.as_ref()?.project_model_snapshot(root);
         model
             .category_configured(Role::Worker, QUICK_CATEGORY)
@@ -150,11 +150,18 @@ impl Service {
 }
 
 impl WorkspaceArea {
+    /// The model applied to the project at `root` now, when it defines the `quick`
+    /// category. Taken when a message is accepted, it decides whether that message
+    /// is titled and serves the request.
+    pub(crate) fn quick_model(&self, root: &Path) -> Option<Arc<dyn AgentModel>> {
+        self.inner.as_ref()?.quick_model(root)
+    }
+
     /// Asks the quick model for the title of a conversation that the message
-    /// `text`, just accepted, began (the caller decides that). The model applied
-    /// when the message was accepted decides whether it is asked at all; `text`
-    /// is all it is given. Never waits; a task stopped or failed is not retried.
-    pub(crate) fn title_by_model(&self, thread: &str, text: &str, project_root: &Path) {
+    /// `text`, just accepted, began (the caller decides that). `model` is the quick
+    /// model applied when the message was accepted; `text` is all it is given.
+    /// Never waits; a task stopped or failed is not retried.
+    pub(crate) fn title_by_model(&self, thread: &str, text: &str, model: Arc<dyn AgentModel>) {
         let Some(service) = self.inner.as_ref() else {
             return;
         };
@@ -164,9 +171,6 @@ impl WorkspaceArea {
         if text.trim().is_empty() {
             return;
         }
-        let Some(model) = service.quick_model(project_root) else {
-            return;
-        };
         let service = Arc::clone(service);
         let (thread, text) = (thread.to_owned(), text.to_owned());
         let started = tasks.spawn_counted("thread-title", move |mut stop| async move {

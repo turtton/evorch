@@ -15,6 +15,8 @@
 
 #[cfg(test)]
 mod attachment_race;
+#[cfg(test)]
+mod begins_conversation;
 pub(crate) mod namespaces;
 mod restart;
 
@@ -87,6 +89,13 @@ enum Seen {
         run_id: Option<String>,
         sent_by: Option<Provenance>,
     },
+}
+
+/// The message that may begin a conversation, to be titled once it is accepted.
+struct TitleStart<'a> {
+    thread: &'a str,
+    text: &'a str,
+    root: &'a std::path::Path,
 }
 
 /// What running a command came to.
@@ -880,7 +889,7 @@ impl CommandHost {
             Ok(permit) => permit,
             Err(refusal) => return vec![refusal],
         };
-        match self.execute(command, provenance, Some(restart.clone()), false) {
+        match self.execute(command, provenance, Some(restart.clone()), false, None) {
             Executed::Duplicate { thread_id, run_id } => vec![HostEvent::ChatAccepted {
                 thread_id,
                 run_id: run_id.unwrap_or_default(),
@@ -895,7 +904,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
     ) -> Result<Vec<HostEvent>, WorkbenchError> {
-        match self.execute(command, provenance, restart, false) {
+        match self.execute(command, provenance, restart, false, None) {
             Executed::Events(events) => Ok(events),
             Executed::Duplicate { .. } => unreachable!("only a chat can be a duplicate"),
         }
@@ -908,6 +917,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
         resolve_wire_choice: bool,
+        title: Option<TitleStart<'_>>,
     ) -> Executed {
         let submission = match &command {
             HostCommand::SendChat(chat) if !chat.submission_id.is_empty() => Some(chat.clone()),
@@ -973,6 +983,17 @@ impl CommandHost {
             None
         };
         let events = self.service.submit_authorized_tracked(command, restart);
+        // The model of the moment of acceptance, before anything the acceptance sets off.
+        if let Some(title) = title
+            && events
+                .iter()
+                .any(|event| matches!(event, HostEvent::ChatAccepted { .. }))
+            && let Some(model) = self.areas.workspace.quick_model(title.root)
+        {
+            self.areas
+                .workspace
+                .title_by_model(title.thread, title.text, model);
+        }
         for event in &events {
             match event {
                 HostEvent::ChatAccepted { run_id, .. } => {
@@ -1194,35 +1215,40 @@ impl CommandHost {
         let command = HostCommand::SendChat(self.chat_input(send)?);
         self.reserve_chat_after_gate(send)?;
         let root = self.project_root(&send.project)?;
-        // The message that creates the conversation's root begins it: a bound root, or a
-        // saved one that is found, means the conversation is older. An unreadable record
-        // is taken as older.
-        let begins_conversation = self
-            .service
-            .bindings
-            .root_of(send.thread.as_str())
-            .is_none()
-            && matches!(
-                self.service.runtime().latest_chat_run(send.thread.as_str()),
-                Ok(None)
-            );
-        match self.execute(command, provenance, None, true) {
+        let title = self
+            .begins_conversation(send.thread.as_str())
+            .then_some(TitleStart {
+                thread: send.thread.as_str(),
+                text: &send.text,
+                root: &root,
+            });
+        match self.execute(command, provenance, None, true, title) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
                 submission_id: Some(send.submission_id.clone()),
                 run_id: run_id.and_then(|run| workbench_protocol::ids::RunId::new(run).ok()),
                 ..CommandReply::accepted()
             }),
-            Executed::Events(events) => {
-                let reply = reply_from_events(events, Some(send.submission_id.clone()))?;
-                if begins_conversation {
-                    self.areas
-                        .workspace
-                        .title_by_model(send.thread.as_str(), &send.text, &root);
-                }
-                Ok(reply)
-            }
+            Executed::Events(events) => reply_from_events(events, Some(send.submission_id.clone())),
         }
+    }
+
+    /// Whether a message accepted now creates the conversation's root: no root is bound,
+    /// none has a saved history, and none is recorded for the thread. A record that cannot
+    /// be read is taken as older.
+    fn begins_conversation(&self, thread: &str) -> bool {
+        let runtime = self.service.runtime();
+        self.service.bindings.root_of(thread).is_none()
+            && matches!(runtime.latest_chat_run(thread), Ok(None))
+            && matches!(
+                runtime.with_storage_reader(|db| db.thread(thread)),
+                Ok(None
+                    | Some(None)
+                    | Some(Some(storage::threads::ThreadRow {
+                        root_run_id: None,
+                        ..
+                    })))
+            )
     }
 
     fn project_root(&self, project: &ProjectId) -> Result<std::path::PathBuf, WorkbenchError> {

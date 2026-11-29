@@ -624,7 +624,22 @@ async fn a_follow_up_after_a_restart_does_not_title_the_conversation() {
     let second = Titler::new("From the follow-up", true, false);
     let core = open_with(&root, dir.sockets(), second.clone()).await;
     let mut w = World { dir, root, core };
+    let mut runs = w.core.runtime.event_bus().subscribe();
     w.start_conversation("p", "fresh", "and more");
+    // The follow-up is answered before the core stops, so a title task it wrongly
+    // started has been given the chance to ask.
+    loop {
+        let event = runs.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Waiting,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
     w.core.shutdown().await.unwrap();
 
     assert!(second.titles.lock().unwrap().is_empty());
