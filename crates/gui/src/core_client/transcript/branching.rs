@@ -1,0 +1,452 @@
+//! Branches in the thread view (ADR 0045 E8): the footer under each completed turn that
+//! branches the conversation there and chooses between the versions of the turn, and the
+//! history a branch inherits from the conversation it was made from.
+//!
+//! Everything here is read from the core's projection: a thread's `branch_origin` names its
+//! parent and the completed turn it starts after, and the turn's boundary row
+//! (`MessageRole::TurnBoundary`) names the run and message count a branch of it is made
+//! from. The versions of a turn are the thread that owns it and the forks made from it, so
+//! choosing one is only a selection.
+//!
+//! A branch shows its parent's own history through the branch point, read page by page like
+//! any thread's: no row of the parent after the point is ever shown, and a late page of
+//! another thread never lands in this one because the rows are picked from the cache by
+//! thread and boundary each frame.
+use std::collections::BTreeMap;
+
+use egui::Ui;
+use workbench_protocol::{ids::*, views::*, wire::MessageCount};
+
+use workbench_protocol::commands::ForkSeed;
+
+use crate::core_client::branches::{BranchRequest, BranchView, Point};
+use crate::core_client::cache::Cache;
+use crate::core_client::connection::Action;
+use crate::core_client::features::Navigation;
+use crate::core_client::shell::Effect;
+use crate::theme::icons;
+use crate::theme::text::muted;
+use crate::theme::tokens::*;
+use crate::theme::widgets::{accessible, ghost, icon_button};
+
+/// A page of a thread's history the inherited rows wait for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::core_client) enum Pull {
+    First(ThreadId),
+    Older(ThreadId),
+}
+
+impl Pull {
+    pub(in crate::core_client) fn action(self) -> Action {
+        match self {
+            Self::First(thread) => Action::History(thread, None, false),
+            Self::Older(thread) => Action::History(thread, None, true),
+        }
+    }
+}
+
+/// What a thread shows above its own rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::core_client) enum Inheritance<'a> {
+    /// Not a branch.
+    None,
+    /// A branch whose own history is not all here: its rows come first, and what it
+    /// inherits is shown once they are.
+    Waiting,
+    /// The rows of the ancestors through the branch point, and the thread whose older
+    /// pages lie above them.
+    Ready {
+        rows: Vec<&'a CommittedMessage>,
+        top: &'a ThreadId,
+    },
+    /// The page to ask for now, unless one is on its way.
+    Reading(Option<Pull>),
+    Unreadable {
+        why: String,
+        retry: Option<Pull>,
+    },
+}
+
+enum Blocked {
+    Reading(Option<Pull>),
+    Unreadable(String, Option<Pull>),
+}
+
+struct Prefix<'a> {
+    rows: Vec<&'a CommittedMessage>,
+    top: &'a ThreadId,
+}
+
+fn origin_of<'a>(cache: &'a Cache, thread: &ThreadId) -> Option<&'a BranchOrigin> {
+    cache.threads.get(thread.as_str())?.branch_origin.as_ref()
+}
+
+fn own<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a CommittedMessage> {
+    cache
+        .history
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|message| cache.shows_in_thread(message))
+        .collect()
+}
+
+fn is_point(message: &CommittedMessage, point: &ForkSeed) -> bool {
+    message.role == MessageRole::TurnBoundary
+        && message.run == point.source_run_id
+        && message.context_len == Some(point.context_len)
+}
+
+/// The thread's first page is in; else why it is not.
+fn first_page(cache: &Cache, thread: &ThreadId) -> Result<(), Blocked> {
+    let key = thread.as_str();
+    if cache.history_loading(key) {
+        return Err(Blocked::Reading(None));
+    }
+    if cache.older.contains_key(key) {
+        return Ok(());
+    }
+    if cache.history_read_failed(key) {
+        return Err(Blocked::Unreadable(
+            "the history could not be read".into(),
+            Some(Pull::First(thread.clone())),
+        ));
+    }
+    Err(Blocked::Reading(
+        cache.want_history(key).then(|| Pull::First(thread.clone())),
+    ))
+}
+
+fn has_older(cache: &Cache, thread: &ThreadId) -> bool {
+    matches!(cache.older.get(thread.as_str()), Some(Some(_)))
+}
+
+/// The next older page of a thread that has one: asked for, or why it is not.
+fn older_page(cache: &Cache, thread: &ThreadId) -> Blocked {
+    let key = thread.as_str();
+    if cache.older_loading(key) {
+        Blocked::Reading(None)
+    } else if cache.older_read_failed(key) {
+        Blocked::Unreadable(
+            "earlier messages could not be read".into(),
+            Some(Pull::Older(thread.clone())),
+        )
+    } else {
+        Blocked::Reading(Some(Pull::Older(thread.clone())))
+    }
+}
+
+/// The rows of `owner`'s conversation through `point`: what it inherited, then its own rows
+/// up to and including the boundary row. A branch's own rows are read whole first, so that
+/// what it inherited sits directly above them.
+fn prefix<'a>(
+    cache: &'a Cache,
+    owner: &'a ThreadId,
+    point: &ForkSeed,
+    visited: &mut Vec<&'a ThreadId>,
+) -> Result<Prefix<'a>, Blocked> {
+    if visited.contains(&owner) {
+        return Err(Blocked::Unreadable("the branches form a loop".into(), None));
+    }
+    visited.push(owner);
+    if !cache.threads.contains_key(owner.as_str()) {
+        return Err(Blocked::Unreadable(
+            "the conversation this was branched from is not available".into(),
+            None,
+        ));
+    }
+    first_page(cache, owner)?;
+    let origin = origin_of(cache, owner);
+    if origin.is_some() && has_older(cache, owner) {
+        return Err(older_page(cache, owner));
+    }
+    let (mut rows, top) = match origin {
+        Some(origin) => {
+            let inherited = prefix(cache, &origin.parent_thread, &origin.point, visited)?;
+            (inherited.rows, inherited.top)
+        }
+        None => (Vec::new(), owner),
+    };
+    let own = own(cache, owner);
+    match own.iter().position(|message| is_point(message, point)) {
+        Some(at) => {
+            rows.extend(&own[..=at]);
+            Ok(Prefix { rows, top })
+        }
+        None if has_older(cache, owner) => Err(older_page(cache, owner)),
+        None => Err(Blocked::Unreadable(
+            "the branch point is not in the conversation it was made from".into(),
+            None,
+        )),
+    }
+}
+
+/// What `thread` inherits, and the page to read next for it.
+pub(in crate::core_client) fn inheritance<'a>(
+    cache: &'a Cache,
+    thread: &'a ThreadId,
+) -> Inheritance<'a> {
+    let Some(origin) = origin_of(cache, thread) else {
+        return Inheritance::None;
+    };
+    if cache.older.get(thread.as_str()) != Some(&None) {
+        return Inheritance::Waiting;
+    }
+    match prefix(
+        cache,
+        &origin.parent_thread,
+        &origin.point,
+        &mut vec![thread],
+    ) {
+        Ok(Prefix { rows, top }) => Inheritance::Ready { rows, top },
+        Err(Blocked::Reading(pull)) => Inheritance::Reading(pull),
+        Err(Blocked::Unreadable(why, retry)) => Inheritance::Unreadable { why, retry },
+    }
+}
+
+/// The page of an ancestor's history `thread`'s inherited rows wait for, to be asked for
+/// without the person's help.
+pub(in crate::core_client) fn pull(cache: &Cache, thread: &ThreadId) -> Option<Pull> {
+    match inheritance(cache, thread) {
+        Inheritance::Reading(pull) => pull,
+        _ => None,
+    }
+}
+
+/// A line above a branch's own rows while its inherited rows are not shown.
+pub(super) fn inheritance_status(
+    ui: &mut Ui,
+    inheritance: &Inheritance<'_>,
+    effects: &mut Vec<Effect>,
+) {
+    match inheritance {
+        Inheritance::Reading(_) => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(muted("継承した履歴を読み込み中…"));
+            });
+        }
+        Inheritance::Unreadable { why, retry } => {
+            ui.horizontal(|ui| {
+                ui.label(muted(format!("継承した履歴を読めません: {why}")));
+                if let Some(retry) = retry
+                    && ui.add(ghost("Retry")).clicked()
+                {
+                    effects.push(Effect::send(retry.clone().action()));
+                }
+            });
+        }
+        Inheritance::None | Inheritance::Waiting | Inheritance::Ready { .. } => {}
+    }
+}
+
+/// A number that differs when what `inheritance_status` or the footers draw changes height.
+pub(super) fn layout_key(inheritance: &Inheritance<'_>, footers: Option<&Footers<'_>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(inheritance).hash(&mut hasher);
+    if let Some(footers) = footers {
+        footers.view.branching.has_refusal().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The footers of one thread view: which completed turns offer a branch, and the versions
+/// of each.
+pub(super) struct Footers<'a> {
+    cache: &'a Cache,
+    view: BranchView<'a>,
+    /// The thread whose screen this is.
+    shown: &'a ThreadId,
+    /// The forks of each completed turn, by the thread that owns it, in thread id order.
+    forks: BTreeMap<(&'a ThreadId, &'a RunId, MessageCount), Vec<&'a ThreadSummary>>,
+}
+
+impl<'a> Footers<'a> {
+    pub(super) fn new(cache: &'a Cache, view: BranchView<'a>, shown: &'a ThreadId) -> Self {
+        let mut forks: BTreeMap<_, Vec<&ThreadSummary>> = BTreeMap::new();
+        for thread in cache.threads.values() {
+            if let Some(origin) = &thread.branch_origin {
+                forks
+                    .entry((
+                        &origin.parent_thread,
+                        &origin.point.source_run_id,
+                        origin.point.context_len,
+                    ))
+                    .or_default()
+                    .push(thread);
+            }
+        }
+        Self {
+            cache,
+            view,
+            shown,
+            forks,
+        }
+    }
+
+    /// Whether the boundary row `message` gets a footer: a completed turn of a root chat run
+    /// of the Worker or the Orchestrator, in a conversation that is not a lane's.
+    pub(super) fn wants(&self, message: &CommittedMessage) -> bool {
+        message.role == MessageRole::TurnBoundary
+            && message.context_len.is_some()
+            && self
+                .cache
+                .runs
+                .get(message.run.as_str())
+                .is_some_and(|run| {
+                    run.parent_run.is_none()
+                        && matches!(run.role, RunRole::Worker | RunRole::Orchestrator)
+                })
+            && self
+                .cache
+                .threads
+                .get(message.thread.as_str())
+                .is_some_and(|owner| &owner.project == self.view.project)
+            && !self.view.is_lane(self.cache, &message.thread)
+    }
+
+    /// The conversation that owns the turn, then the forks of it.
+    pub(super) fn versions(&self, owner: &ThreadId, point: &Point) -> Vec<&'a ThreadSummary> {
+        let Some(owner_summary) = self.cache.threads.get(owner.as_str()) else {
+            return Vec::new();
+        };
+        let mut versions = vec![owner_summary];
+        if let Some(forks) = self.forks.get(&(owner, &point.run, point.context_len)) {
+            versions.extend(
+                forks
+                    .iter()
+                    .copied()
+                    .filter(|fork| fork.project == owner_summary.project && fork.id != *owner),
+            );
+        }
+        versions
+    }
+
+    /// The footer under the completed turn `message` ends.
+    pub(super) fn draw(&self, ui: &mut Ui, message: &CommittedMessage, effects: &mut Vec<Effect>) {
+        let Some(context_len) = message.context_len else {
+            return;
+        };
+        let owner = &message.thread;
+        let point = Point {
+            run: message.run.clone(),
+            context_len,
+        };
+        let versions = self.versions(owner, &point);
+        let branching = self.view.branching;
+        let creating = branching.creating(owner, &point);
+        ui.horizontal(|ui| {
+            let button = ui.add_enabled(
+                !creating,
+                ghost(muted(icons::with_icon(icons::GIT_BRANCH, "ここから分岐"))),
+            );
+            accessible(&button, "ここから分岐");
+            if button
+                .on_hover_text("この完了したターンまでの会話を引き継いだ新しい会話を作る")
+                .clicked()
+            {
+                effects.push(Effect::Branch(BranchRequest {
+                    project: self.view.project.clone(),
+                    from: self.shown.clone(),
+                    parent: owner.clone(),
+                    point: point.clone(),
+                }));
+            }
+            if creating {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(muted("分岐を作成中…"));
+            }
+            if versions.len() > 1 {
+                self.version_controls(ui, &versions, effects);
+            }
+        });
+        if let Some(reason) = branching.refusal(owner, &point) {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("分岐できませんでした: {reason}"))
+                        .color(palette().ERROR_FG)
+                        .size(FONT_SMALL),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(origin) = self
+            .cache
+            .threads
+            .get(self.shown.as_str())
+            .and_then(|shown| shown.branch_origin.as_ref())
+            .filter(|origin| {
+                &origin.parent_thread == owner
+                    && origin.point.source_run_id == point.run
+                    && origin.point.context_len == point.context_len
+            })
+        {
+            self.branch_point(ui, origin);
+        }
+    }
+
+    /// `‹ 版 2/3 ›` and the list of the versions by title. Which one is current: the thread
+    /// shown if it is one of them, else the one that owns the turn (what the rows above are).
+    fn version_controls(
+        &self,
+        ui: &mut Ui,
+        versions: &[&ThreadSummary],
+        effects: &mut Vec<Effect>,
+    ) {
+        let current = versions
+            .iter()
+            .position(|version| &version.id == self.shown)
+            .unwrap_or(0);
+        let select = |version: &ThreadSummary| {
+            Effect::Navigate(Navigation::SelectThread {
+                project: version.project.clone(),
+                thread: version.id.clone(),
+            })
+        };
+        let previous = ui.add_enabled_ui(current > 0, |ui| {
+            icon_button(ui, icons::CARET_LEFT, "前の版")
+        });
+        if previous.inner.clicked() {
+            effects.push(select(versions[current - 1]));
+        }
+        ui.menu_button(
+            muted(format!("版 {}/{}", current + 1, versions.len())),
+            |ui| {
+                for (at, version) in versions.iter().enumerate() {
+                    let label = if at == 0 {
+                        format!("版 {} (元): {}", at + 1, version.title)
+                    } else {
+                        format!("版 {}: {}", at + 1, version.title)
+                    };
+                    if ui.selectable_label(at == current, label).clicked() {
+                        effects.push(select(version));
+                        ui.close();
+                    }
+                }
+            },
+        );
+        let next = ui.add_enabled_ui(current + 1 < versions.len(), |ui| {
+            icon_button(ui, icons::CARET_RIGHT, "次の版")
+        });
+        if next.inner.clicked() {
+            effects.push(select(versions[current + 1]));
+        }
+    }
+
+    /// Where this branch leaves the conversation it was made from.
+    fn branch_point(&self, ui: &mut Ui, origin: &BranchOrigin) {
+        let parent = self
+            .cache
+            .threads
+            .get(origin.parent_thread.as_str())
+            .map_or("", |parent| parent.title.as_str());
+        ui.separator();
+        ui.label(muted(format!(
+            "分岐位置: ここまで「{parent}」の履歴。以降はこの会話"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod tests;

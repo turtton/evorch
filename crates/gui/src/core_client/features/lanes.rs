@@ -461,6 +461,11 @@ impl LanesFeature {
         self.card_actions.push(action);
     }
 
+    /// Whether the core listed or announced `thread` as a lane's thread, attached or detached.
+    pub fn is_lane_thread(&self, thread: &ThreadId) -> bool {
+        self.directory.contains_key(thread)
+    }
+
     /// The card of the selected thread, once its lane was found.
     pub fn card(&self) -> Option<(&ThreadId, LaneCardView<'_>)> {
         let card = self.card.as_ref()?;

@@ -13,6 +13,7 @@ use workbench_protocol::namespaces::{
 };
 use workbench_protocol::{commands::*, ids::*, views::*};
 
+use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::{cost_hint, cost_text};
@@ -198,6 +199,8 @@ pub struct ConversationIo<'a> {
     pub link_base: Option<&'a Path>,
     /// What the ledger holds for the selected thread, once the core answered.
     pub thread_usage: Option<&'a ThreadUsage>,
+    /// The branches being created from the selected project's conversations.
+    pub branching: &'a Branching,
 }
 
 impl ConversationIo<'_> {
@@ -225,6 +228,8 @@ pub struct Bands<'a> {
     pub btw: Option<BtwCardView<'a>>,
     /// The Edit or Restore of a queued input in progress, and why the last one ended.
     pub queue: QueueView,
+    /// What the footers of completed turns need to branch the conversation.
+    pub branch: Option<BranchView<'a>>,
 }
 
 /// `root` is the thread's current root run, as its detail names it.
@@ -240,6 +245,7 @@ pub fn show(
         chips,
         btw,
         queue,
+        branch,
     }: Bands<'_>,
     root: Option<&RunId>,
     effects: &mut Vec<Effect>,
@@ -314,7 +320,7 @@ pub fn show(
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    thread_transcript(ui, pane, io, &thread, chips.as_ref(), effects)
+                    thread_transcript(ui, pane, io, &thread, (chips.as_ref(), branch), effects)
                 });
         });
     });
@@ -369,6 +375,7 @@ pub fn run_tab(
                     },
                     base,
                     chips: chips.as_ref(),
+                    branch: None,
                 },
                 |ui| run_transcript_empty(ui, name),
                 |_, _| {},
@@ -412,12 +419,20 @@ pub(super) struct Activity {
 impl Activity {
     /// What the composer needs of a thread's roots, without its runs' activity.
     pub(super) fn roots_of(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -> Self {
+        let started = cache
+            .runs
+            .values()
+            .any(|run| &run.thread == thread && run.parent_run.is_none());
+        // A branch has no root of its own before its first message, but the core reserved the
+        // role of the conversation it was made from, and refuses another.
+        let reserved = (!started)
+            .then(|| super::branches::reserved_role(cache, thread))
+            .flatten();
         Self {
-            started: cache
-                .runs
-                .values()
-                .any(|run| &run.thread == thread && run.parent_run.is_none()),
-            root_role: current_root(cache, thread, root).map(|run| run.role),
+            started: started || reserved.is_some(),
+            root_role: current_root(cache, thread, root)
+                .map(|run| run.role)
+                .or(reserved),
             ..Self::default()
         }
     }
@@ -670,7 +685,7 @@ fn thread_transcript(
     pane: &mut ConversationPane,
     io: &ConversationIo<'_>,
     thread: &ThreadId,
-    chips: Option<&PullRequestChips<'_>>,
+    (chips, branch): (Option<&PullRequestChips<'_>>, Option<BranchView<'_>>),
     effects: &mut Vec<Effect>,
 ) {
     let questions = open_questions(io.cache, thread);
@@ -713,6 +728,7 @@ fn thread_transcript(
             scope: Scope::Thread(thread),
             base: io.link_base,
             chips,
+            branch,
         },
         |ui| {
             if !waiting && !older && !failed && !loading {

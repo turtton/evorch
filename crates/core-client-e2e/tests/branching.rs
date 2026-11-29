@@ -1,0 +1,517 @@
+//! ADR 0045 E8 on the production composition: a thread is branched from an old completed
+//! turn through the desktop, the unsent branch shows what it inherits, the first message
+//! sends only the inherited turn to the model, and choosing the parent, a sibling or the
+//! branch again, also from a second connection, only selects: it never sends a command or
+//! reaches the model. Every wait is on a change the connection reported or on a frame the
+//! screen asked for at once.
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use egui::Key;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use gui::core_client::{
+    CoreClientScreen, Shared,
+    connection::{Action, serve},
+};
+use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
+use workbench_protocol::commands::Command;
+use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::views::MessageRole;
+
+const BRANCH: &str = "ここから分岐";
+
+/// Hands every request to the test, then answers at once.
+struct Recorder(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);
+
+#[async_trait]
+impl runtime::AgentModel for Recorder {
+    async fn complete(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: runtime::Role,
+        messages: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        self.0.send(messages.to_vec()).unwrap();
+        Ok(providers::ChatResponse {
+            usage_reported: true,
+            message: providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![providers::ContentBlock::Text { text: "ok".into() }],
+            },
+            usage: Default::default(),
+            finish_reason: providers::FinishReason::Stop,
+        })
+    }
+    fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
+        "recording-model".into()
+    }
+}
+
+/// The runs' sandbox is not what is under test, and bwrap is not available everywhere.
+struct Unisolated;
+
+impl runtime::SandboxFactory for Unisolated {
+    fn build(
+        &self,
+        _: &runtime::ExecutionPolicy,
+        _: &runtime::WorkspaceMounts,
+    ) -> Result<Arc<dyn sandbox::Sandbox>, sandbox::SandboxError> {
+        Ok(Arc::new(sandbox::DirectSandbox::new_unchecked()))
+    }
+}
+
+/// One drawn frame lasts as a running app's, so a delayed repaint is not read as one asked
+/// for at once.
+const FRAME: f32 = 1.0 / 60.0;
+
+/// The core a desktop connects to; any number of desktops can connect, one after another.
+struct Core {
+    identity: core_instance::ConfigIdentity,
+    socket: std::path::PathBuf,
+    _dir: test_socket_dir::SplitDir,
+    _instance: evorch_core::instance::Instance,
+    _stop: tokio::sync::watch::Sender<bool>,
+    _boot: BootstrappedHost,
+}
+
+impl Core {
+    async fn start(model: Arc<dyn runtime::AgentModel>) -> Self {
+        let dir = test_socket_dir::SplitDir::new();
+        let root_dir = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root_dir.join("sidebar.json"),
+            serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[],"threads":[]}).to_string(),
+        )
+        .unwrap();
+        let boot = BootstrappedHost::open_with_test_seams(
+            BootstrapOptions {
+                config_dir: root_dir.clone(),
+                project_root: root_dir.clone(),
+                ownership_root: dir.sockets().to_path_buf(),
+            },
+            TestSeams {
+                model,
+                sandbox: Arc::new(Unisolated),
+            },
+        )
+        .await
+        .unwrap();
+        let identity = core_instance::ConfigIdentity::new(&root_dir.join("gui-identity")).unwrap();
+        let instance = evorch_core::instance::Instance::acquire(
+            &core_instance::LaunchGuard::acquire(&identity).unwrap(),
+            dir.sockets(),
+        )
+        .unwrap();
+        let backend = Arc::new(evorch_core::backend::HostBackend::new(
+            boot.host.clone(),
+            instance.identity.clone(),
+        ));
+        let listener = instance.bind().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let held = stop.clone();
+        tokio::spawn(async move {
+            let _keep = held;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (backend, stopped) = (backend.clone(), stopped.clone());
+                tokio::spawn(async move {
+                    let _ = evorch_core::unix::connection(stream, backend, stopped).await;
+                });
+            }
+        });
+        Self {
+            identity,
+            socket: instance.socket.clone(),
+            _dir: dir,
+            _instance: instance,
+            _stop: stop,
+            _boot: boot,
+        }
+    }
+
+    /// A new desktop on a new connection, showing `selected` when it is given.
+    fn desktop(&self, selected: Option<(ProjectId, ThreadId)>) -> Desktop {
+        let launcher = core_launcher::Launcher::with_socket(
+            self.identity.clone(),
+            core_launcher::CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap(),
+            gui::core_client::client_config(),
+            self.socket.clone(),
+        )
+        .unwrap();
+        let (actions, rx) = tokio::sync::mpsc::channel(64);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        tokio::spawn(serve(
+            launcher,
+            rx,
+            shared.clone(),
+            egui::Context::default(),
+        ));
+        Desktop::new(shared, actions, selected)
+    }
+}
+
+struct Desktop {
+    harness: Harness<'static>,
+    shared: Arc<Mutex<Shared>>,
+    actions: tokio::sync::mpsc::Sender<Action>,
+    inbox: tokio::sync::mpsc::Receiver<Action>,
+    /// What the screen asked the core to do, in order, as it left the screen.
+    commands: Vec<Command>,
+}
+
+impl Desktop {
+    fn new(
+        shared: Arc<Mutex<Shared>>,
+        actions: tokio::sync::mpsc::Sender<Action>,
+        selected: Option<(ProjectId, ThreadId)>,
+    ) -> Self {
+        let (outbox, inbox) = tokio::sync::mpsc::channel(64);
+        let (project, thread) = selected.unzip();
+        let mut screen = CoreClientScreen::new(shared.clone(), outbox, project, thread);
+        let harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_step_dt(FRAME)
+            .build_ui(move |ui| screen.ui(ui));
+        Self {
+            harness,
+            shared,
+            actions,
+            inbox,
+            commands: Vec::new(),
+        }
+    }
+
+    async fn flush(&mut self) {
+        self.harness.run_steps(2);
+        while let Ok(action) = self.inbox.try_recv() {
+            if let Action::Command { command, .. } = &action {
+                self.commands.push(command.clone());
+            }
+            self.actions.send(action).await.unwrap();
+        }
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|viewport| viewport.repaint_delay.is_zero())
+    }
+
+    fn shows_part(&self, part: &str) -> bool {
+        self.harness
+            .query_all_by_label_contains(part)
+            .next()
+            .is_some()
+    }
+
+    /// Draws again on each change the connection reports, and at once while the screen asks
+    /// for another frame, until `done`.
+    async fn until(&mut self, done: impl Fn(&Desktop) -> bool) {
+        let changed = self.shared.lock().unwrap().changed.clone();
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            self.flush().await;
+            if done(self) {
+                return;
+            }
+            if !self.wants_frame() {
+                notification.await;
+            }
+        }
+    }
+
+    async fn type_message(&mut self, text: &str) {
+        self.harness.get_by_label("Message").focus();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Message").type_text(text);
+        self.flush().await;
+        self.harness.key_press(Key::Enter);
+        self.flush().await;
+    }
+
+    /// Types into the composer of the thread on screen and presses its send button. A key
+    /// press goes to whichever widget has focus when it arrives; the button does not depend
+    /// on that.
+    async fn send_message(&mut self, text: &str) {
+        self.harness.get_by_label("Message").focus();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Message").type_text(text);
+        self.flush().await;
+        // "Send" starts a conversation, "Continue" goes on with an idle one and "Queue"
+        // adds to one that is still running.
+        let button = self
+            .harness
+            .query_all_by_label_contains("Send")
+            .next()
+            .or_else(|| self.harness.query_all_by_label_contains("Continue").next())
+            .or_else(|| self.harness.query_all_by_label_contains("Queue").next())
+            .expect("the send button");
+        button.click();
+        self.flush().await;
+    }
+
+    /// The thread's completed turns the core has reported, by their `context_len`.
+    fn boundaries(&self, thread: &ThreadId) -> Vec<u64> {
+        let state = self.shared.lock().unwrap();
+        state
+            .cache
+            .history
+            .get(thread.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|row| row.role == MessageRole::TurnBoundary)
+            .filter_map(|row| row.context_len.map(|len| len.get()))
+            .collect()
+    }
+
+    fn sends(&self) -> usize {
+        self.commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    Command::Conversation(
+                        ConversationCommand::SendChat(_) | ConversationCommand::CreateExecution(_)
+                    )
+                )
+            })
+            .count()
+    }
+
+    fn branches(&self) -> Vec<(ThreadId, u64)> {
+        self.commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Conversation(ConversationCommand::BranchThread {
+                    thread,
+                    fork_seed,
+                    ..
+                }) => Some((thread.clone(), fork_seed.context_len.get())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The version control's position, `版 k/n`, once the screen has what it inherits: the
+    /// control sits on the inherited footer, so it appears when that is read.
+    fn position(&self) -> Option<String> {
+        let found = std::cell::RefCell::new(None);
+        let _ = self
+            .harness
+            .query_all_by(|node| {
+                if let Some(label) = node.label()
+                    && label.starts_with("版 ")
+                    && label.contains('/')
+                    && !label.contains(':')
+                {
+                    *found.borrow_mut() = Some(label.to_string());
+                }
+                false
+            })
+            .count();
+        found.into_inner()
+    }
+
+    /// Clicks `label` and waits until the control shows another position.
+    async fn press(&mut self, label: &str) {
+        // A click lands where the last frame drew the button: draw a few more frames so a
+        // layout that is still changing (rows just read) has settled. The thread of a branch
+        // keeps animating, so "no frame is asked for" never holds.
+        for _ in 0..3 {
+            self.flush().await;
+        }
+        let before = self.position();
+        self.harness
+            .query_all_by_label(label)
+            .next()
+            .unwrap_or_else(|| panic!("no {label:?} on screen"))
+            .click();
+        self.until(|d| {
+            d.position()
+                .is_some_and(|now| Some(&now) != before.as_ref())
+        })
+        .await;
+    }
+
+    fn is_parent(&self) -> bool {
+        self.shows_part("second message") && self.shows_part("third message")
+    }
+
+    fn is_branch(&self) -> bool {
+        self.shows_part("分岐位置") && self.shows_part("first message")
+    }
+}
+
+fn user_text(messages: &[providers::Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .filter(|message| message.role == providers::Role::User)
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mentions(messages: &[providers::Message], part: &str) -> bool {
+    user_text(messages).iter().any(|text| text.contains(part))
+}
+
+// Given: a thread of three completed turns, a desktop on the production core
+// When: the first turn's footer branches it twice, the first branch is sent a message, and
+//       the parent, the siblings and the branch are chosen, also from a new connection
+// Then: the unsent branch shows the first turn and the branch point and nothing of the
+//       later turns, creating and choosing send nothing to the model, the branch's first
+//       message reaches the model with the first turn only, and a new connection shows the
+//       same
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions_runs_nothing() {
+    let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::start(Arc::new(Recorder(requests))).await;
+    let mut desktop = core.desktop(None);
+
+    // The parent: three turns, each completed (its boundary reported) before the next.
+    desktop.until(|d| d.shows_part("New thread in")).await;
+    desktop
+        .harness
+        .query_all_by_label_contains("New thread in")
+        .next()
+        .unwrap()
+        .click();
+    desktop
+        .until(|d| d.shows_part("What should we do in"))
+        .await;
+    desktop.type_message("first message").await;
+    desktop
+        .until(|d| {
+            d.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    Command::Conversation(ConversationCommand::CreateExecution(_))
+                )
+            })
+        })
+        .await;
+    let parent = desktop
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Conversation(ConversationCommand::CreateExecution(chat)) => {
+                Some(chat.thread.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let project = desktop
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .projects
+        .keys()
+        .next()
+        .map(|id| ProjectId::new(id.clone()).unwrap())
+        .unwrap();
+    assert!(mentions(&model.recv().await.unwrap(), "first message"));
+    desktop.until(|d| d.boundaries(&parent).len() == 1).await;
+    for (turn, text) in [(2, "second message"), (3, "third message")] {
+        desktop.send_message(text).await;
+        assert!(mentions(&model.recv().await.unwrap(), text));
+        desktop.until(|d| d.boundaries(&parent).len() == turn).await;
+    }
+    let first_turn = desktop.boundaries(&parent)[0];
+    let sends = desktop.sends();
+    assert_eq!(sends, 3);
+
+    // The first branch, from the first turn: the screen moves to it, still unsent.
+    desktop.until(|d| d.shows_part(BRANCH)).await;
+    desktop.press(BRANCH).await;
+    // The parent's own footer shows the new version before the screen moves to it.
+    desktop.until(|d| d.shows_part("分岐位置")).await;
+    let (first_branch, point) = desktop.branches().remove(0);
+    assert_eq!(
+        point, first_turn,
+        "the first footer branches at the first turn"
+    );
+    assert!(
+        !desktop.shows_part("second message") && !desktop.shows_part("third message"),
+        "the unsent branch shows a later turn of its parent"
+    );
+    desktop.until(|d| d.shows_part("版 2/2")).await;
+    assert!(model.try_recv().is_err(), "branching reached the model");
+    assert_eq!(desktop.sends(), sends, "branching sent a message");
+
+    // Its first message is sent as an ordinary message and reaches the model with the
+    // inherited first turn only.
+    desktop.send_message("child message").await;
+    let request = model.recv().await.unwrap();
+    assert!(mentions(&request, "first message"));
+    assert!(mentions(&request, "child message"));
+    assert!(
+        !mentions(&request, "second message") && !mentions(&request, "third message"),
+        "a later turn of the parent reached the child: {:?}",
+        user_text(&request)
+    );
+    desktop
+        .until(|d| d.boundaries(&first_branch).len() == 1)
+        .await;
+    desktop.until(|d| d.shows_part("child message")).await;
+
+    // The sibling: back on the parent, the same footer branches again.
+    while !desktop.is_parent() {
+        desktop.press("前の版").await;
+    }
+    let before = desktop.sends();
+    desktop.until(|d| d.shows_part(BRANCH)).await;
+    desktop.press(BRANCH).await;
+    // The parent's own footer shows the new version before the screen moves to it.
+    desktop.until(|d| d.shows_part("分岐位置")).await;
+    let sibling = desktop.branches().remove(1).0;
+    assert_ne!(sibling, first_branch);
+    desktop.until(|d| d.shows_part("版 ")).await;
+
+    // Choosing the parent, the branch and the sibling is selection only.
+    while !desktop.is_parent() {
+        desktop.press("前の版").await;
+    }
+    assert!(desktop.shows_part("版 1/3"));
+    let mut seen_branch = false;
+    while !desktop.shows_part("版 3/3") {
+        desktop.press("次の版").await;
+        seen_branch |= desktop.shows_part("child message");
+        assert!(
+            !desktop.shows_part("second message"),
+            "a version shows a later turn of the parent"
+        );
+    }
+    assert!(seen_branch, "the branch with its message was not chosen");
+    assert_eq!(desktop.sends(), before, "choosing a version sent a message");
+    assert!(
+        model.try_recv().is_err(),
+        "choosing a version reached the model"
+    );
+    assert_eq!(desktop.branches().len(), 2);
+
+    // A new connection shows the branch as the first did, and asks for nothing but reads.
+    let _ = desktop.actions.send(Action::Shutdown).await;
+    let mut again = core.desktop(Some((project, first_branch.clone())));
+    again
+        .until(|d| d.is_branch() && d.shows_part("child message"))
+        .await;
+    assert!(
+        !again.shows_part("second message") && !again.shows_part("third message"),
+        "after a reconnect the branch shows a later turn of its parent"
+    );
+    assert!(again.commands.is_empty(), "{:?}", again.commands);
+    assert!(model.try_recv().is_err(), "reconnecting reached the model");
+}

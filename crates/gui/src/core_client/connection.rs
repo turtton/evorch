@@ -98,6 +98,10 @@ enum Pending {
         id: String,
         expected: ExpectedUploadReply,
     },
+    /// The creation of a branch (`BranchThread`) whose destination is `thread`.
+    Branch {
+        thread: ThreadId,
+    },
     Feature {
         feature: FeatureId,
         tag: u64,
@@ -122,6 +126,7 @@ impl Pending {
             } => {
                 state.sending.remove(thread);
             }
+            Self::Branch { thread } => state.branching.failed(thread, error.message),
             Self::Upload { thread, id, .. } => {
                 if let Some(image) = state
                     .attachment_drafts
@@ -1077,6 +1082,10 @@ async fn accepted(
                     .reply(feature, tag, FeatureReply::Command(Ok(reply.clone())));
                 (None, false, false)
             }
+            Pending::Branch { thread } => {
+                s.branching.created(&thread);
+                (None, false, false)
+            }
             Pending::Upload {
                 thread,
                 id,
@@ -1169,6 +1178,11 @@ async fn accepted(
 
 impl Pending {
     fn command(command: &Command, draft: Option<(String, u64)>) -> Self {
+        if let Some(thread) = super::branches::target_of_command(command) {
+            return Self::Branch {
+                thread: thread.clone(),
+            };
+        }
         let elsewhere = match (command, &draft) {
             (
                 Command::Conversation(ConversationCommand::CreateExecution(chat)),
@@ -1295,6 +1309,11 @@ pub(super) fn refuse_while_disconnected(
                 ..
             } => {
                 s.sending.remove(&thread);
+            }
+            Action::Command { command, .. } => {
+                if let Some(thread) = super::branches::target_of_command(&command) {
+                    s.branching.failed(thread, NOT_SENT);
+                }
             }
             Action::Upload {
                 project,
@@ -1485,6 +1504,56 @@ mod tests {
             shared.lock().unwrap().status_detail.as_deref(),
             Some("last failure")
         );
+    }
+
+    // Given: a branch being created when the connection is lost
+    // Then: the command is refused with the reason shown at its footer, nothing is replayed,
+    //       and pressing again names the same destination
+    #[tokio::test(start_paused = true)]
+    async fn a_branch_refused_while_disconnected_keeps_its_destination_for_the_retry() {
+        use super::super::branches::{BranchRequest, Point, target_of_command};
+        let (tx, mut rx) = mpsc::channel(4);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let request = BranchRequest {
+            project: ProjectId::new("p").unwrap(),
+            from: ThreadId::new("parent").unwrap(),
+            parent: ThreadId::new("parent").unwrap(),
+            point: Point {
+                run: workbench_protocol::ids::RunId::new("run").unwrap(),
+                context_len: workbench_protocol::wire::MessageCount(2),
+            },
+        };
+        let command = shared
+            .lock()
+            .unwrap()
+            .branching
+            .begin(request.clone())
+            .unwrap();
+        let target = target_of_command(&command).unwrap().clone();
+        tx.send(Action::Command {
+            command,
+            draft: None,
+        })
+        .await
+        .unwrap();
+        tx.send(Action::Reconnect).await.unwrap();
+        assert!(matches!(
+            pause_for_reconnect(
+                std::time::Duration::from_secs(30),
+                &mut rx,
+                &shared,
+                &egui::Context::default()
+            )
+            .await,
+            Paused::Reconnect
+        ));
+        let mut state = shared.lock().unwrap();
+        assert_eq!(
+            state.branching.refusal(&request.parent, &request.point),
+            Some(NOT_SENT)
+        );
+        let retry = state.branching.begin(request).unwrap();
+        assert_eq!(target_of_command(&retry), Some(&target));
     }
 
     #[tokio::test(start_paused = true)]

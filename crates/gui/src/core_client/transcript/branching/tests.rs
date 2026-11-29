@@ -1,0 +1,354 @@
+use super::*;
+use crate::core_client::branches::Branching;
+use workbench_protocol::{ids::PageCursor, wire::Revision};
+
+fn thread(id: &str, origin: Option<(&str, &str, u64)>, lead: Option<&str>) -> ThreadSummary {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "project": "p", "title": format!("title {id}"), "state": "idle",
+        "lead_thread": lead,
+        "branch_origin": origin.map(|(parent, run, len)| serde_json::json!({
+            "parent_thread": parent,
+            "point": {"source_run_id": run, "context_len": len.to_string()},
+        })),
+        "revision": "1", "updated_at": "1",
+    }))
+    .unwrap()
+}
+
+fn run(id: &str, thread: &str, role: &str, parent: Option<&str>) -> RunSummary {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "thread": thread, "role": role, "phase": "done",
+        "revision": "1", "parent_run": parent,
+    }))
+    .unwrap()
+}
+
+fn row(thread: &str, run: &str, index: u64, role: &str, len: Option<u64>) -> CommittedMessage {
+    serde_json::from_value(serde_json::json!({
+        "thread": thread, "run": run, "index": index.to_string(), "role": role,
+        "content": {"type": "inline", "payload": {"text": format!("{run}#{index}")}},
+        "context_len": len.map(|len| len.to_string()),
+    }))
+    .unwrap()
+}
+
+fn page(items: Vec<CommittedMessage>, older: Option<&str>) -> Page<CommittedMessage> {
+    Page {
+        items,
+        next_cursor: older.map(|cursor| PageCursor::new(cursor).unwrap()),
+        snapshot_revision: Revision(1),
+    }
+}
+
+/// The parent's two turns: a user message, a reply and a boundary each.
+fn parent_rows() -> Vec<CommittedMessage> {
+    vec![
+        row("parent", "run-p", 0, "user", None),
+        row("parent", "run-p", 1, "assistant", None),
+        row("parent", "run-p", 2, "turn_boundary", Some(2)),
+        row("parent", "run-p", 3, "user", None),
+        row("parent", "run-p", 4, "assistant", None),
+        row("parent", "run-p", 5, "turn_boundary", Some(5)),
+    ]
+}
+
+fn cache_with_parent() -> Cache {
+    let mut cache = Cache::default();
+    cache
+        .threads
+        .insert("parent".into(), thread("parent", None, None));
+    cache
+        .runs
+        .insert("run-p".into(), run("run-p", "parent", "worker", None));
+    cache.history_page("parent", page(parent_rows(), None), false);
+    cache
+}
+
+fn add_branch(cache: &mut Cache, id: &str, parent: &str, run: &str, len: u64) {
+    cache
+        .threads
+        .insert(id.into(), thread(id, Some((parent, run, len)), None));
+    cache.history_page(id, page(Vec::new(), None), false);
+}
+
+fn id(value: &str) -> ThreadId {
+    ThreadId::new(value).unwrap()
+}
+
+fn keys(rows: &[&CommittedMessage]) -> Vec<(String, u64)> {
+    rows.iter()
+        .map(|m| (m.run.to_string(), m.index.get()))
+        .collect()
+}
+
+fn keyed(rows: &[(&str, u64)]) -> Vec<(String, u64)> {
+    rows.iter()
+        .map(|(run, index)| ((*run).to_string(), *index))
+        .collect()
+}
+
+fn ready(inheritance: Inheritance<'_>) -> (Vec<(String, u64)>, ThreadId) {
+    match inheritance {
+        Inheritance::Ready { rows, top } => (keys(&rows), top.clone()),
+        other => panic!("not ready: {other:?}"),
+    }
+}
+
+// Given: a parent with two completed turns, and a branch of the first
+// Then: the branch inherits the parent's rows through the first boundary and nothing of the
+//       second turn, and a conversation that is not a branch inherits nothing
+#[test]
+fn a_branch_inherits_through_its_point_and_not_the_parents_next_turn() {
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    let (rows, top) = ready(inheritance(&cache, &id("child")));
+    assert_eq!(rows, keyed(&[("run-p", 0), ("run-p", 1), ("run-p", 2)]));
+    assert_eq!(top, id("parent"));
+    assert_eq!(inheritance(&cache, &id("parent")), Inheritance::None);
+}
+
+// Given: the parent keeps working after the branch was made
+// Then: the rows it commits afterwards never reach the branch's inherited rows
+#[test]
+fn rows_the_parent_commits_later_stay_out_of_the_branch() {
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    cache
+        .history
+        .get_mut("parent")
+        .unwrap()
+        .push(row("parent", "run-p", 6, "user", None));
+    let (rows, _) = ready(inheritance(&cache, &id("child")));
+    assert_eq!(rows.len(), 3);
+}
+
+// Given: the branch point lies in an older page of the parent that is not read
+// When: the first page is asked for, answered, and the older one asked for and read
+// Then: the page pulled is the first, then the next older one while the point is missing,
+//       nothing while a page is on its way, and the rows appear once the point is in
+#[test]
+fn an_old_branch_point_pulls_older_pages_until_it_is_found() {
+    let mut cache = Cache::default();
+    cache
+        .threads
+        .insert("parent".into(), thread("parent", None, None));
+    cache
+        .runs
+        .insert("run-p".into(), run("run-p", "parent", "worker", None));
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    let (child, parent) = (id("child"), id("parent"));
+    assert_eq!(
+        inheritance(&cache, &child),
+        Inheritance::Reading(Some(Pull::First(parent.clone())))
+    );
+    cache.history_requested("parent");
+    assert_eq!(inheritance(&cache, &child), Inheritance::Reading(None));
+    let newest = parent_rows().split_off(3);
+    cache.history_page("parent", page(newest, Some("older")), false);
+    assert_eq!(
+        inheritance(&cache, &child),
+        Inheritance::Reading(Some(Pull::Older(parent.clone())))
+    );
+    cache.older_asked("parent");
+    assert_eq!(inheritance(&cache, &child), Inheritance::Reading(None));
+    let oldest = parent_rows()[..3].to_vec();
+    cache.history_page("parent", page(oldest, None), true);
+    let (rows, _) = ready(inheritance(&cache, &child));
+    assert_eq!(rows.last(), Some(&("run-p".to_string(), 2)));
+    assert_eq!(pull(&cache, &child), None);
+}
+
+// Given: a branch with older rows of its own that are not read
+// Then: it inherits nothing yet, so the inherited rows are not shown above a gap
+#[test]
+fn a_branch_waits_for_its_own_history_before_showing_what_it_inherited() {
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    cache.history_page(
+        "child",
+        page(vec![row("child", "run-c", 0, "user", None)], Some("older")),
+        false,
+    );
+    assert_eq!(inheritance(&cache, &id("child")), Inheritance::Waiting);
+}
+
+fn with_child_turn(cache: &mut Cache, older: Option<&str>) {
+    add_branch(cache, "child", "parent", "run-p", 2);
+    cache
+        .runs
+        .insert("run-c".into(), run("run-c", "child", "worker", None));
+    cache.history_page(
+        "child",
+        page(
+            vec![
+                row("child", "run-c", 0, "user", None),
+                row("child", "run-c", 1, "assistant", None),
+                row("child", "run-c", 2, "turn_boundary", Some(4)),
+                row("child", "run-c", 3, "user", None),
+            ],
+            older,
+        ),
+        false,
+    );
+}
+
+// Given: a branch of a branch, each made at the first turn of its parent
+// Then: the rows are the grandparent's through its point, then the parent's own through its
+//       point, in that order, and the older pages above them are the grandparent's
+#[test]
+fn a_grandchild_inherits_each_ancestor_through_its_point() {
+    let mut cache = cache_with_parent();
+    with_child_turn(&mut cache, None);
+    add_branch(&mut cache, "grandchild", "child", "run-c", 4);
+    let (rows, top) = ready(inheritance(&cache, &id("grandchild")));
+    assert_eq!(
+        rows,
+        keyed(&[
+            ("run-p", 0),
+            ("run-p", 1),
+            ("run-p", 2),
+            ("run-c", 0),
+            ("run-c", 1),
+            ("run-c", 2)
+        ])
+    );
+    assert_eq!(top, id("parent"));
+}
+
+// Given: an intermediate branch whose own history has older pages
+// Then: the grandchild pulls them first, so no gap sits between the rows of two ancestors
+#[test]
+fn an_intermediate_branch_is_read_whole() {
+    let mut cache = cache_with_parent();
+    with_child_turn(&mut cache, Some("older"));
+    add_branch(&mut cache, "grandchild", "child", "run-c", 4);
+    assert_eq!(
+        inheritance(&cache, &id("grandchild")),
+        Inheritance::Reading(Some(Pull::Older(id("child"))))
+    );
+}
+
+// Given: a point the parent never had, a parent the projection lacks, branches that loop,
+//        and a parent whose first page failed
+// Then: each is reported rather than replaced by the parent's latest rows; only a failed
+//       page offers a retry
+#[test]
+fn an_unreadable_inheritance_is_reported_not_replaced() {
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "elsewhere", "parent", "run-p", 4);
+    add_branch(&mut cache, "orphan", "gone", "run-x", 2);
+    cache
+        .threads
+        .insert("a".into(), thread("a", Some(("b", "run-p", 2)), None));
+    cache
+        .threads
+        .insert("b".into(), thread("b", Some(("a", "run-p", 2)), None));
+    cache.history_page("a", page(Vec::new(), None), false);
+    cache.history_page("b", page(Vec::new(), None), false);
+    for thread in ["elsewhere", "orphan", "a"] {
+        assert!(
+            matches!(
+                inheritance(&cache, &id(thread)),
+                Inheritance::Unreadable { retry: None, .. }
+            ),
+            "{thread}"
+        );
+    }
+    let mut cache = Cache::default();
+    cache
+        .threads
+        .insert("parent".into(), thread("parent", None, None));
+    add_branch(&mut cache, "child", "parent", "run-p", 2);
+    cache.history_failed("parent");
+    let retry = match inheritance(&cache, &id("child")) {
+        Inheritance::Unreadable { retry, .. } => retry,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(retry, Some(Pull::First(id("parent"))));
+    assert_eq!(pull(&cache, &id("child")), None);
+}
+
+fn footers<'a>(
+    cache: &'a Cache,
+    branching: &'a Branching,
+    project: &'a ProjectId,
+    shown: &'a ThreadId,
+) -> Footers<'a> {
+    let view = BranchView {
+        project,
+        branching,
+        lanes: None,
+    };
+    Footers::new(cache, view, shown)
+}
+
+fn point(run: &str, len: u64) -> Point {
+    Point {
+        run: RunId::new(run).unwrap(),
+        context_len: MessageCount(len),
+    }
+}
+
+// Given: a turn with two forks, a fork of another turn, a fork of the same point in another
+//        project, and a thread that carries no branch origin (an old rewind)
+// Then: the versions of the turn are its owner and exactly its two forks in id order
+#[test]
+fn the_versions_of_a_turn_are_its_owner_and_its_forks() {
+    let mut cache = cache_with_parent();
+    add_branch(&mut cache, "fork-b", "parent", "run-p", 2);
+    add_branch(&mut cache, "fork-a", "parent", "run-p", 2);
+    add_branch(&mut cache, "later-turn", "parent", "run-p", 5);
+    add_branch(&mut cache, "foreign", "parent", "run-p", 2);
+    cache.threads.get_mut("foreign").unwrap().project = ProjectId::new("other").unwrap();
+    cache
+        .threads
+        .insert("rewind".into(), thread("rewind", None, None));
+    let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
+    let shown = id("parent");
+    let footers = footers(&cache, &branching, &project, &shown);
+    let versions = |point: &Point| {
+        footers
+            .versions(&id("parent"), point)
+            .iter()
+            .map(|v| v.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&point("run-p", 2)), ["parent", "fork-a", "fork-b"]);
+    assert_eq!(versions(&point("run-p", 5)), ["parent", "later-turn"]);
+    assert_eq!(versions(&point("run-p", 4)), ["parent"]);
+}
+
+// Given: boundary rows of a root worker run, a subagent run, an advisor run, a run the cache
+//        does not know, a lane's thread, and a row that is not a boundary
+// Then: only the root Worker or Orchestrator run in a conversation that is not a lane's
+//       gets a footer
+#[test]
+fn only_a_completed_turn_of_a_root_chat_outside_a_lane_gets_a_footer() {
+    let mut cache = cache_with_parent();
+    for (id, role, parent) in [
+        ("run-sub", "worker", Some("run-p")),
+        ("run-adv", "advisor", None),
+        ("run-orc", "orchestrator", None),
+    ] {
+        cache
+            .runs
+            .insert(id.into(), run(id, "parent", role, parent));
+    }
+    cache
+        .threads
+        .insert("lane".into(), thread("lane", None, Some("lead")));
+    cache
+        .runs
+        .insert("run-lane".into(), run("run-lane", "lane", "worker", None));
+    let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
+    let shown = id("parent");
+    let footers = footers(&cache, &branching, &project, &shown);
+    let boundary = |thread: &str, run: &str| row(thread, run, 2, "turn_boundary", Some(2));
+    assert!(footers.wants(&boundary("parent", "run-p")));
+    assert!(footers.wants(&boundary("parent", "run-orc")));
+    assert!(!footers.wants(&boundary("parent", "run-sub")));
+    assert!(!footers.wants(&boundary("parent", "run-adv")));
+    assert!(!footers.wants(&boundary("parent", "run-unknown")));
+    assert!(!footers.wants(&boundary("lane", "run-lane")));
+    assert!(!footers.wants(&row("parent", "run-p", 1, "assistant", None)));
+}
