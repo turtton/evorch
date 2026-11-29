@@ -959,6 +959,7 @@ impl BootstrappedHost {
             deferred.options.config_dir.join("sidebar.json"),
             deferred.storage.db_path.clone(),
             deferred.options.ownership_root.clone(),
+            deferred.writer.clone(),
             self.recovery_diagnostics.clone(),
         );
         self.history_owner = Some(storage::history::background::Owner::start(

@@ -189,29 +189,37 @@ impl ThreadScratch {
         };
         Some(epoch)
     }
-    pub(crate) fn detach_archived(&self, thread: &str, epoch: u64) -> io::Result<Option<bool>> {
-        let mut state = self.lock();
+    pub(crate) fn detach_archived(
+        &self,
+        thread: &str,
+        epoch: u64,
+        authorization: super::archive::ArchiveAuthorization,
+    ) -> io::Result<Option<bool>> {
         let key = ScratchKey::Thread(thread.into());
-        if state
-            .usage
-            .get(&key)
-            .is_some_and(|u| !u.users.is_empty() || u.epoch != epoch || u.epoch == u64::MAX)
-        {
-            return Ok(None);
-        }
         let name = key.name();
-        let next = state
-            .archived
-            .get(&name)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("archive notice generation exhausted"))?;
-        let removed = self.root.discard_deferred(&name)?;
-        if removed {
-            state.archived.insert(name, next);
-        }
-        Ok(Some(removed))
+        self.publish_archive(
+            super::archive::CleanupTarget::Scratch,
+            authorization,
+            |state| {
+                state.usage.get(&key).map_or(epoch == 0, |u| {
+                    u.users.is_empty() && u.epoch == epoch && u.epoch != u64::MAX
+                })
+            },
+            |state| {
+                let next = state
+                    .archived
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("archive notice generation exhausted"))?;
+                let removed = self.root.discard_deferred(&name)?;
+                if removed {
+                    state.archived.insert(name, next);
+                }
+                Ok(removed)
+            },
+        )
     }
     pub(crate) fn wake_trash(&self) -> io::Result<()> {
         self.root.purge_trash()

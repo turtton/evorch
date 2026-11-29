@@ -17,7 +17,7 @@ impl crate::StorageHandle {
         actor: LaneInstructionActor,
         at_ns: i64,
     ) -> Result<LaneInstructionResult, StorageError> {
-        self.lane_job(true, move |c| {
+        self.close_archive_job(move |c| {
             crate::repo::lane_instructions::apply(c, &request, &actor, at_ns)
         })
     }

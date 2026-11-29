@@ -146,6 +146,8 @@ pub struct ThreadScratch {
     attachments: sandbox::attachments::AttachmentRoot,
     state: Mutex<State>,
     archive_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    #[cfg(feature = "idle-test-support")]
+    before_close_cleanup: archive::CloseCleanupPause,
 }
 
 #[derive(Debug, Default)]
@@ -211,6 +213,8 @@ impl ThreadScratch {
             root,
             state: Mutex::default(),
             archive_wake: Mutex::default(),
+            #[cfg(feature = "idle-test-support")]
+            before_close_cleanup: archive::CloseCleanupPause::default(),
         }
     }
 
@@ -553,19 +557,21 @@ pub struct CloseAttachmentUsage {
 }
 
 impl CloseAttachmentUsage {
-    /// The caller holds the thread attachment lock and has since checked the
-    /// close reason. This is the same gate used by run and shell registration.
-    pub fn remove(self, thread: &str) -> io::Result<bool> {
-        let state = self.scratch.lock();
-        if state.usage.len() != self.epochs.len()
-            || state.usage.iter().any(|(key, usage)| {
-                !usage.users.is_empty() || self.epochs.get(key) != Some(&usage.epoch)
-            })
-        {
-            return Ok(false);
-        }
-        self.scratch.attachments.remove_thread(thread)?;
-        Ok(true)
+    /// The caller still holds the attachment lock used to check the close.
+    pub fn remove(self, thread: &str, close: storage::CloseCleanupObservation) -> io::Result<bool> {
+        self.scratch
+            .publish_archive(
+                archive::CleanupTarget::Attachments,
+                archive::ArchiveAuthorization::Close(close),
+                |state| {
+                    state.usage.len() == self.epochs.len()
+                        && state.usage.iter().all(|(key, usage)| {
+                            usage.users.is_empty() && self.epochs.get(key) == Some(&usage.epoch)
+                        })
+                },
+                |_| self.scratch.attachments.remove_thread(thread).map(|_| ()),
+            )
+            .map(|removed| removed.is_some())
     }
 }
 

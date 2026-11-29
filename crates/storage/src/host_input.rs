@@ -197,6 +197,12 @@ impl HostInputWrite {
     pub fn is_empty(&self) -> bool {
         self.inserts.is_empty() && self.transitions.is_empty() && self.reconcile_reason.is_none()
     }
+
+    pub(crate) fn accepts_user_input(&self) -> bool {
+        self.inserts
+            .iter()
+            .any(|receipt| receipt.provenance == HostInputProvenance::User)
+    }
 }
 
 /// Lane and harness notifications are durable input, never human intent or approval.

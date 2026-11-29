@@ -14,7 +14,9 @@
 //!
 //! The ordinary family is authoritative in the file; a close-only reason
 //! also needs a current lane ledger observation.
-use runtime::scratch::archive::{ArchiveService, ScratchArchiveChecker};
+use runtime::scratch::archive::{
+    ArchiveAuthorization, ArchiveAuthorizationChecker, ArchiveService, ScratchArchiveChecker,
+};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,19 +26,21 @@ use workspace_state::{SidebarStore, ThreadId};
 /// sidebar, every query keeps the scratch).
 #[must_use]
 pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
-    checker(sidebar, None)
+    let check = checker(sidebar, None);
+    Arc::new(move |thread| Ok(matches!(check(thread)?, ArchiveAuthorization::Ordinary)))
 }
 
-type CloseCheck = (
-    PathBuf,
-    PathBuf,
-    Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
-);
+struct CloseCheck {
+    database: PathBuf,
+    root: PathBuf,
+    writer: storage::StorageHandle,
+    recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
+}
 
 fn checker(
     sidebar: Option<PathBuf>,
     close_check: Option<CloseCheck>,
-) -> Arc<ScratchArchiveChecker> {
+) -> Arc<ArchiveAuthorizationChecker> {
     Arc::new(move |thread: &str| {
         let Some(path) = &sidebar else {
             return Err(io::Error::other(
@@ -55,7 +59,7 @@ fn checker(
             Some(state) if !state.is_resolved() => Err(io::Error::other(
                 "thread family is unresolved; keeping the scratch",
             )),
-            Some(state) if state.archived => Ok(true),
+            Some(state) if state.archived => Ok(ArchiveAuthorization::Ordinary),
             Some(_) => {
                 if !document
                     .sidebar
@@ -63,31 +67,40 @@ fn checker(
                     .get(&id)
                     .is_some_and(|s| s.archived)
                 {
-                    return Ok(false);
+                    return Ok(ArchiveAuthorization::Retain);
                 }
-                let Some((database, root, recovery)) = &close_check else {
-                    return Ok(false);
+                let Some(check) = &close_check else {
+                    return Ok(ArchiveAuthorization::Retain);
                 };
-                if recovery.as_ref().is_some_and(|d| d.has_pending_work()) {
-                    return Ok(false);
+                if check
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|d| d.has_pending_work())
+                {
+                    return Ok(ArchiveAuthorization::Retain);
                 }
-                let db = storage::Database::open_read_only(database).map_err(io::Error::other)?;
+                let db =
+                    storage::Database::open_read_only(&check.database).map_err(io::Error::other)?;
                 let binding = runtime::thread_retention::check_binding(
                     &db,
                     runtime::thread_retention::BindingPaths {
-                        ownership_root: root,
+                        ownership_root: &check.root,
                         sidebar_path: path,
                     },
                 )
                 .map_err(io::Error::other)?;
                 if binding != runtime::thread_retention::BindingStatus::Bound {
-                    return Ok(false);
+                    return Ok(ArchiveAuthorization::Retain);
                 }
-                crate::areas::workspace::close_archive::close_still_archives(
+                crate::areas::workspace::close_archive::observe_close_cleanup(
                     &document.sidebar,
                     &id,
                     &db,
+                    &check.writer,
                 )
+                .map(|close| {
+                    close.map_or(ArchiveAuthorization::Retain, ArchiveAuthorization::Close)
+                })
                 .map_err(io::Error::other)
             }
         }
@@ -105,10 +118,16 @@ pub(crate) fn install_close_checker(
     sidebar: PathBuf,
     database: PathBuf,
     ownership_root: PathBuf,
+    writer: storage::StorageHandle,
     recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
 ) {
-    archive.set_checker(checker(
+    archive.set_authorization_checker(checker(
         Some(sidebar),
-        Some((database, ownership_root, recovery)),
+        Some(CloseCheck {
+            database,
+            root: ownership_root,
+            writer,
+            recovery,
+        }),
     ));
 }

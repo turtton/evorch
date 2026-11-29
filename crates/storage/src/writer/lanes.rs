@@ -49,6 +49,23 @@ impl StorageHandle {
         self.lane_job(true, move |conn| clock.write(|| work(conn)))
     }
 
+    /// Transactions that may set or clear `current_close_id`, but do not
+    /// change retained/restart authority:
+    /// - explicit close, lane user input and lane notification adoption;
+    /// - direct and outbox-backed reports, including monitor and recovery failures;
+    /// - direct and instruction-based brief replacement.
+    ///
+    /// The writer actor also fences receipt inserts (plain, context or snapshot
+    /// writes). Management/topology and retention tombstones use the existing
+    /// thread ledger fence, which invalidates both observations.
+    pub(crate) fn close_archive_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        let clock = self.thread_ledger_clock().clone();
+        self.lane_job(true, move |conn| clock.write_close(|| work(conn)))
+    }
+
     /// A lane job without a foreground admission: the caller registers one, or the work is
     /// not a foreground intent (the gate stamps are not moved by it).
     pub(crate) fn activity_job<T: Send + 'static>(
@@ -141,7 +158,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<LaneReportAppended, StorageError> {
         let lane_id = lane_id.to_owned();
-        self.lane_write(move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lanes::append_report(
                 conn,
                 &lane_id,
@@ -165,7 +182,7 @@ impl StorageHandle {
         at_ns: i64,
     ) -> Result<LaneUpdate, StorageError> {
         let lane_id = lane_id.to_owned();
-        self.lane_write(move |conn| {
+        self.close_archive_job(move |conn| {
             crate::repo::lanes::revise_brief(conn, &lane_id, expected_revision, &brief, at_ns)
         })
     }

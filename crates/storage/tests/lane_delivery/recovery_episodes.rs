@@ -313,11 +313,16 @@ fn lane_failure_report_outbox_and_attempt_are_atomic_and_ready_cannot_be_overwri
             f.sql()
                 .execute_batch("DROP TRIGGER fail_recovery_report")
                 .unwrap();
+            let observed = f.h().observe_close_cleanup().unwrap();
             let fail = f
                 .h()
                 .record_lane_recovery_failure(c.clone(), a.clone(), 12)
                 .unwrap();
             assert!(fail.report.is_some());
+            assert!(
+                !observed.is_current(),
+                "the recovery report can clear a standing close"
+            );
             assert!(fail.episode.failure_report_ref.is_some());
             assert_eq!(f.count("lane_reports"), 1);
             f.h()
@@ -358,10 +363,15 @@ fn accepted_receipt_recovery_and_claimed_delivery_share_one_episode_and_root_ret
             )
             .unwrap();
         assert_eq!(a.episode.episode_id, first.episode_id);
+        let observed = f.h().observe_close_cleanup().unwrap();
         let result = f
             .h()
             .record_lane_destination_recovery_failure(a.clone(), n * 10)
             .unwrap();
+        assert!(
+            !observed.is_current(),
+            "attempts may append a harness report"
+        );
         assert_eq!(result.episode.attempts, n as u32);
         assert_eq!(
             f.h()

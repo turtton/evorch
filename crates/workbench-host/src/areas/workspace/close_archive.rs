@@ -141,35 +141,40 @@ impl Service {
     }
 }
 
-/// Deletion must recheck the current reason and the saved lane links along the
-/// path. In particular a stale close on a detached/reattached lane is no proof.
-pub(crate) fn close_still_archives(
+/// Both cleanup paths call this after proving writer/binding authority. Sample
+/// the writer before reading the current reason so a stale SQLite observation
+/// cannot get a fresh generation after an intervening commit.
+pub(crate) fn observe_close_cleanup(
     sidebar: &workspace_state::SidebarState,
     id: &ThreadId,
     db: &storage::Database,
-) -> Result<bool, storage::StorageError> {
+    writer: &storage::StorageHandle,
+) -> Result<Option<storage::CloseCleanupObservation>, storage::StorageError> {
     let Some(path) = sidebar.resolved_lane_path(id) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !path.iter().any(|(_, link)| link.close_archive.is_some()) {
-        return Ok(false);
+        return Ok(None);
     }
+    let Some(observed) = writer.observe_close_cleanup() else {
+        return Ok(None);
+    };
     let lanes: Vec<_> = path.iter().map(|(_, link)| link.lane_id.as_str()).collect();
     let current = db.close_path_projection(&lanes, &id.to_string())?;
     let mut archived = false;
     for (thread, link) in path {
         let Some(current) = current.iter().find(|record| record.lane_id == link.lane_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         if current.thread_id != thread.to_string()
             || current.management_revision != link.management_revision
         {
-            return Ok(false);
+            return Ok(None);
         }
         archived |= link.close_archive.as_ref().is_some_and(|reason| {
             current.current_close_id.as_ref() == Some(&reason.close_id)
                 && current.archive_at_ns == Some(reason.at_ns)
         });
     }
-    Ok(archived)
+    Ok(archived.then_some(observed))
 }

@@ -1,4 +1,5 @@
 use super::*;
+use runtime::scratch::archive::CleanupTarget;
 use storage::thread_retention::NANOS_PER_DAY;
 use workbench_host::attachments::NativeAttachment;
 use workbench_protocol::{
@@ -64,6 +65,140 @@ fn archive(
         Some(CommandResult::Workspace(result)) => result,
         other => panic!("{other:?}"),
     }
+}
+
+async fn closed_lane_before_projection() -> (
+    Core,
+    runtime::lanes::LaneOpened,
+    i64,
+    workbench_protocol::commands::AttachmentRef,
+) {
+    let mut core = Core::open().await;
+    let lead = core.send("lead", LEAD, ComposerRole::Orchestrator, "coordinate");
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let rt = core.boot.runtime.clone();
+    let lane = rt.open_lane(lead, "a", brief()).unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    let attachment = upload(&core, &lane.thread_id, "before-close");
+    core.report_ready(lane.root_run_id, "ready to close");
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    let before = core
+        .boot
+        .storage_writer()
+        .lane_close_context(lane.lane_id.clone())
+        .unwrap();
+    let closed = rt
+        .close_lane(
+            lead,
+            close_request(
+                &lane.lane_id,
+                before.latest_ready_seq.unwrap(),
+                before.management_revision,
+                before.request_revision,
+            ),
+        )
+        .unwrap();
+    core.boot.enable_retention_producers_for_test().unwrap();
+    (core, lane, closed.at_ns, attachment)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_input_after_attachment_check_keeps_existing_attachment() {
+    let (mut core, lane, now, attachment) = closed_lane_before_projection().await;
+    let db = storage::Database::open(core.boot.storage_config()).unwrap();
+    core.boot.tick_retention_for_test(now).unwrap();
+    let row = db.thread(&lane.thread_id).unwrap().unwrap();
+    assert!(row.archived);
+    let writer = core.boot.storage_writer().clone();
+    let run_id = lane.root_run_id.to_string();
+    core.boot
+        .scratch
+        .before_next_close_cleanup_for_test(CleanupTarget::Attachments, move || {
+            // Commit via the host receipt writer, with no attachment lock or
+            // run/shell registration to incidentally invalidate the usage snapshot.
+            writer
+                .append_host_input_accepted(
+                    &[],
+                    &[],
+                    None,
+                    &storage::HostInputReceipt {
+                        provenance: storage::HostInputProvenance::User,
+                        prompt_id: "cleanup-race-input".into(),
+                        run_id: run_id.clone(),
+                        root_run_id: run_id,
+                        text: "Continue without attachments".into(),
+                        status: storage::HostInputStatus::Accepted,
+                        reason: None,
+                        accepted_at_ns: now + 1,
+                        status_at_ns: now + 1,
+                        evidence_id: None,
+                    },
+                )
+                .unwrap();
+        });
+    let report = core.boot.tick_retention_for_test(now).unwrap();
+    assert_eq!(
+        core.boot
+            .storage_writer()
+            .current_lane_close(lane.lane_id.clone())
+            .unwrap(),
+        None
+    );
+    assert!(db.thread(&lane.thread_id).unwrap().unwrap().archived);
+    assert!(
+        report.holds.contains_key("AttachmentCleanupPending"),
+        "{report:?}"
+    );
+    assert_eq!(report.attachment_calls, 0);
+    let service = workbench_host::attachments::AttachmentService::new(
+        core.boot.runtime.attachment_root().unwrap(),
+    );
+    assert!(
+        service
+            .references(
+                &ProjectId::new(row.project_id.unwrap()).unwrap(),
+                &ThreadId::new(&lane.thread_id).unwrap(),
+                &[attachment.id],
+            )
+            .is_ok()
+    );
+    core.boot.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revised_brief_after_scratch_check_keeps_existing_scratch() {
+    let (mut core, lane, now, _) = closed_lane_before_projection().await;
+    let dir = core.boot.scratch.thread_dir(&lane.thread_id);
+    let file = dir.join("keep-after-release");
+    std::fs::write(&file, "scratch evidence").unwrap();
+    let db = storage::Database::open(core.boot.storage_config()).unwrap();
+    let record = db.lane(&lane.lane_id).unwrap().unwrap();
+    let mut revised = record.brief;
+    revised.objective = "Use the existing scratch evidence".into();
+    let writer = core.boot.storage_writer().clone();
+    let lane_id = lane.lane_id.clone();
+    core.boot
+        .scratch
+        .before_next_close_cleanup_for_test(CleanupTarget::Scratch, move || {
+            writer
+                .revise_lane_brief(&lane_id, record.brief_revision, revised, now + 1)
+                .unwrap();
+        });
+    let projected = core.boot.tick_retention_for_test(now).unwrap();
+    assert_eq!(projected.scratch_hints, 1, "{projected:?}");
+    core.boot.scratch_archive.barrier().recv().unwrap();
+    assert_eq!(
+        core.boot
+            .storage_writer()
+            .current_lane_close(lane.lane_id.clone())
+            .unwrap(),
+        None
+    );
+    assert!(db.thread(&lane.thread_id).unwrap().unwrap().archived);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "scratch evidence");
+    core.boot.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -265,6 +265,137 @@ fn a_retry_returns_the_standing_close_and_never_reopens_a_cleared_one() {
 }
 
 #[test]
+fn close_and_each_user_report_brief_or_management_commit_revoke_cleanup() {
+    use storage::{lane_instructions::*, lane_management::*};
+
+    for update in [
+        "lane input",
+        "host receipt",
+        "snapshot receipts",
+        "context receipts",
+        "context evidence",
+        "report",
+        "report with delivery",
+        "brief",
+        "lead brief instruction",
+        "management",
+    ] {
+        let f = Fixture::new();
+        started(&f);
+        if update == "lead brief instruction" {
+            f.h().upsert_run_context(&snapshot().record).unwrap();
+        }
+        ready_without_artifact(&f);
+        let writer = f.h();
+        let before = writer.observe_close_cleanup().unwrap();
+        writer.close_lane(close_now(&f)).unwrap();
+        assert!(!before.is_current(), "close must revoke the previous probe");
+        let observed = writer.observe_close_cleanup().unwrap();
+        let retained = writer.observe_thread_ledger().unwrap();
+        let lane = f.db().lane("lane-1").unwrap().unwrap();
+        let receipts = storage::HostInputWrite {
+            inserts: vec![user_receipt()],
+            ..Default::default()
+        };
+        let mut snapshot = snapshot();
+        snapshot.record.run_id = "run-1".into();
+        let mut brief = lane.brief;
+        brief.objective = "Revised after the close".into();
+        match update {
+            "lane input" => writer
+                .accept_lane_user_input("lane-1".into(), user_receipt())
+                .unwrap(),
+            "host receipt" => writer
+                .append_host_input_accepted(&[], &[], None, &user_receipt())
+                .unwrap(),
+            "snapshot receipts" => {
+                writer
+                    .save_snapshot_bundle_with_host_inputs(&snapshot, &receipts)
+                    .unwrap();
+            }
+            "context receipts" => {
+                writer
+                    .upsert_run_context_with_receipts(&snapshot.record, &receipts)
+                    .unwrap();
+            }
+            "context evidence" => {
+                writer
+                    .upsert_run_context_with_evidence_and_host_inputs(
+                        &snapshot.record,
+                        &[],
+                        &[],
+                        None,
+                        &receipts,
+                    )
+                    .unwrap();
+            }
+            "report" => {
+                writer
+                    .append_lane_report("lane-1", 1, report(LaneStatus::Working), 4)
+                    .unwrap();
+            }
+            "report with delivery" => {
+                let mut working = report(LaneStatus::Working);
+                working.producer = storage::lane_control::LaneReportProducer::Harness;
+                writer
+                    .append_lane_report_with_delivery("lane-1".into(), 1, working, 4)
+                    .unwrap();
+            }
+            "brief" => {
+                writer.revise_lane_brief("lane-1", 1, brief, 4).unwrap();
+            }
+            "lead brief instruction" => {
+                writer
+                    .apply_lane_instruction(
+                        LaneInstructionRequest {
+                            operation_id: "revise-1".into(),
+                            lane_id: "lane-1".into(),
+                            expected_management_revision: 1,
+                            expected_brief_revision: 1,
+                            action: LaneInstructionAction::ReviseBrief { brief },
+                        },
+                        LaneInstructionActor {
+                            thread_id: "lead".into(),
+                            root_run_id: "lead-root".into(),
+                        },
+                        4,
+                    )
+                    .unwrap();
+            }
+            "management" => {
+                writer
+                    .apply_lane_management_transition(
+                        LaneManagementRequest {
+                            operation_id: "manage-1".into(),
+                            lane_id: "lane-1".into(),
+                            expected_management_revision: 1,
+                            action: LaneManagementAction::SetPolicy {
+                                policy: ManagedLanePolicy::Summary,
+                            },
+                        },
+                        LaneManagementActor::User,
+                        None,
+                        4,
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            writer.current_lane_close("lane-1".into()).unwrap(),
+            None,
+            "{update}"
+        );
+        assert!(!observed.is_current(), "{update}");
+        assert_eq!(retained.is_current(), update != "management", "{update}");
+        assert!(
+            writer.observe_close_cleanup().unwrap().is_current(),
+            "{update}"
+        );
+    }
+}
+
+#[test]
 fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_mirror() {
     let f = Fixture::new();
     started(&f);
@@ -981,9 +1112,11 @@ fn lead_kinds(f: &Fixture) -> Vec<&'static str> {
 }
 fn deliver(f: &Fixture, now: i64) {
     let batch = claim(&f.h(), now);
+    let observed = f.h().observe_close_cleanup().unwrap();
     f.h()
         .accept_lane_delivery(batch.clone(), snapshot(), now + 1)
         .unwrap();
+    assert!(!observed.is_current(), "adoption may carry lane input");
     f.h().ack_lane_delivery(batch, now + 2).unwrap();
 }
 
