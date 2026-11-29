@@ -14,7 +14,9 @@
 
 mod draft;
 mod review;
+mod syntax;
 
 pub use draft::{
-    DraftPair, DraftTransport, DraftValue, DraftValueKind, McpServerDraft, SecretTarget,
+    DraftPair, DraftTransport, DraftValue, DraftValueKind, MCP_ROLE_KEYS, McpServerDraft,
+    SecretTarget,
 };
