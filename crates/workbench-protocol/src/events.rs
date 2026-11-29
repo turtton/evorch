@@ -5,8 +5,9 @@
 //! boundary: events at or before it are already reflected in the snapshot.
 //! Delivery may repeat events (ADR 0045 allows SSE duplicates) but never skips
 //! silently: a subscriber that cannot be served receives
-//! [`ProjectionEvent::ResyncRequired`] and must take a new snapshot. Token deltas are
-//! not events; only committed messages are.
+//! [`ProjectionEvent::ResyncRequired`] and must take a new snapshot. Raw token
+//! deltas are not events. Composing previews are aggregated replacements, not
+//! committed history or snapshot state.
 
 use crate::handshake::CoreStatus;
 use crate::ids::{ProjectId, RequestId, SnapshotId, SubscriptionId, ThreadId};

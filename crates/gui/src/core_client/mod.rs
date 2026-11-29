@@ -4,6 +4,7 @@ pub mod attachments;
 mod attention;
 pub mod auto_reconnect;
 pub mod cache;
+mod composing;
 mod disconnect_log;
 pub mod restart;
 use crate::attachments::AttachmentFile;
@@ -134,6 +135,7 @@ impl Shared {
     /// A control-session transition, not a render-time observation. Call once so
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
+        self.cache.composing.clear();
         if self.connected {
             self.connected = false;
             self.features.disconnected();
