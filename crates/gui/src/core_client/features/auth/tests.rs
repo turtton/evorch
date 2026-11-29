@@ -285,6 +285,11 @@ fn loaded_key() -> Harness<'static, Screen> {
 
 /// A screen whose Claude login has been started and is waiting for a person.
 fn waiting_login(input: bool) -> (Harness<'static, Screen>, OperationId) {
+    waiting_login_at(input, "https://login.example.invalid/authorize?state=s")
+}
+
+/// As [`waiting_login`], with the core announcing `authorize_url`.
+fn waiting_login_at(input: bool, authorize_url: &str) -> (Harness<'static, Screen>, OperationId) {
     let mut screen = loaded();
     screen.get_by_label("Sign in to Claude").click();
     let sent = asked(&mut screen);
@@ -309,7 +314,10 @@ fn waiting_login(input: bool) -> (Harness<'static, Screen>, OperationId) {
     answer(
         &mut screen,
         queries[0].tag,
-        login_reply(login_view(&start.operation_id, LoginPhase::Waiting, input)),
+        login_reply(LoginView {
+            authorize_url: Some(authorize_url.into()),
+            ..login_view(&start.operation_id, LoginPhase::Waiting, input)
+        }),
     );
     (screen, start.operation_id)
 }
@@ -348,6 +356,34 @@ fn every_provider_shows_its_state_and_only_what_can_be_done_with_it() {
     screen.get_by_label("Read from environment variable ENV_KEY.");
     screen.get_by_label("Environment variable ENV_KEY is not set");
     assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 0);
+}
+
+// Given: a login whose announced link is a web page, and ones whose links are not
+// When: Open login page is clicked
+// Then: only the web page is handed to the desktop
+#[test]
+fn the_login_page_opens_externally_only_when_it_is_a_web_page() {
+    for (url, handed) in [
+        ("https://login.example.invalid/authorize?state=s", true),
+        ("file:///etc/passwd", false),
+        ("mailto:me@example.com", false),
+        ("evil-scheme://run", false),
+    ] {
+        let (mut screen, _) = waiting_login_at(true, url);
+        screen.get_by_label("Open login page").click();
+        screen.step();
+        let opened: Vec<_> = screen
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened, if handed { vec![url] } else { vec![] }, "{url}");
+    }
 }
 
 #[test]
@@ -1060,6 +1096,14 @@ fn save_and_sign_in() -> (Harness<'static, Screen>, OperationId, String) {
 /// the providers again. Returns what else was asked (a sign-in start, for one).
 fn answer_new_snapshot(screen: &mut Harness<'static, Screen>, name: &str) -> Vec<FeatureAction> {
     let queries = asked(screen);
+    answer_snapshot(screen, &queries, name);
+    answer_credential_reads(screen, &queries);
+    screen.run_steps(4);
+    settle(screen, &status_reply())
+}
+
+/// Answers the settings read among `queries` with the snapshot that holds the saved provider.
+fn answer_snapshot(screen: &mut Harness<'static, Screen>, queries: &[FeatureAction], name: &str) {
     let snapshot = queries
         .iter()
         .find(|a| {
@@ -1076,7 +1120,11 @@ fn answer_new_snapshot(screen: &mut Harness<'static, Screen>, name: &str) -> Vec
         keyring(name),
     ));
     answer(screen, snapshot.tag, snapshot_reply(all, 'b'));
-    for action in &queries {
+}
+
+/// Answers the credential status reads and refreshes among `queries`.
+fn answer_credential_reads(screen: &mut Harness<'static, Screen>, queries: &[FeatureAction]) {
+    for action in queries {
         if matches!(
             &action.request,
             FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {}))
@@ -1097,8 +1145,6 @@ fn answer_new_snapshot(screen: &mut Harness<'static, Screen>, name: &str) -> Vec
             );
         }
     }
-    screen.run_steps(4);
-    settle(screen, &status_reply())
 }
 
 // Given: a new subscription provider that is not saved
@@ -1191,9 +1237,15 @@ fn choosing_another_provider_drops_the_login_that_waited_for_the_save() {
         .feature
         .event(&settings_ended(&id, OperationState::Ready));
     screen.run_steps(4);
+    // The settings of the save are in, the credential status after them is not: the login waits.
+    let queries = asked(&mut screen);
+    answer_snapshot(&mut screen, &queries, &name);
+    screen.run_steps(4);
     screen.get_by_role_and_label(Role::Button, "key").click();
     screen.run_steps(4);
-    let sent = answer_new_snapshot(&mut screen, &name);
+    answer_credential_reads(&mut screen, &queries);
+    screen.run_steps(4);
+    let sent = settle(&mut screen, &status_reply());
     assert!(
         sent.iter()
             .all(|a| !matches!(a.request, FeatureRequest::Command(_)))
@@ -1275,11 +1327,36 @@ fn a_saved_provider_holds_the_account_actions_until_the_core_read_it() {
         .feature
         .event(&settings_ended(&id, OperationState::Ready));
     screen.run_steps(4);
+    let queries = asked(&mut screen);
+    answer_snapshot(&mut screen, &queries, &name);
+    screen.run_steps(4);
     screen.get_by_role_and_label(Role::Button, "key").click();
     screen.run_steps(4);
     assert!(is_disabled(&screen, "Remove key"));
-    answer_new_snapshot(&mut screen, &name);
+    answer_credential_reads(&mut screen, &queries);
+    settle(&mut screen, &status_reply());
     assert!(!is_disabled(&screen, "Remove key"));
+}
+
+// Given: a new provider saved with Save & sign in, whose settings are not read again yet (that
+//        read has not been answered) while the credential status already is
+// When: Save & sign in is looked at and pressed
+// Then: it is disabled and sends nothing: the saved form is not written a second time
+#[test]
+fn a_saved_provider_cannot_be_saved_again_before_the_core_read_it() {
+    let (mut screen, id, _name) = save_and_sign_in();
+    screen
+        .state_mut()
+        .feature
+        .event(&settings_ended(&id, OperationState::Ready));
+    screen.run_steps(4);
+    let queries = asked(&mut screen);
+    answer_credential_reads(&mut screen, &queries);
+    settle(&mut screen, &status_reply());
+    assert!(is_disabled(&screen, "Save & sign in"));
+    screen.get_by_label("Save & sign in").click();
+    screen.run_steps(4);
+    assert!(sent_commands(&mut screen).is_empty(), "no second save");
 }
 
 // Given: a provider with unsaved edits

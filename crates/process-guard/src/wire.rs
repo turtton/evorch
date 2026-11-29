@@ -245,6 +245,20 @@ pub fn receive(
     death: i32,
     deadline: Option<Instant>,
 ) -> io::Result<(Kind, Vec<u8>)> {
+    receive_with_abort(s, d, death, deadline, -1)
+}
+
+pub(crate) fn launch_interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "guard launch cancelled")
+}
+
+pub(crate) fn receive_with_abort(
+    s: &mut UnixStream,
+    d: &mut Decoder,
+    death: i32,
+    deadline: Option<Instant>,
+    abort: i32,
+) -> io::Result<(Kind, Vec<u8>)> {
     loop {
         if let Some(limit) = deadline
             && Instant::now() >= limit
@@ -257,8 +271,15 @@ pub fn receive(
         if let Some(f) = d.next_frame()? {
             return Ok(f);
         }
-        let mut fds = [fd(s.as_raw_fd(), libc::POLLIN), fd(death, libc::POLLIN)];
+        let mut fds = [
+            fd(s.as_raw_fd(), libc::POLLIN),
+            fd(death, libc::POLLIN),
+            fd(abort, libc::POLLIN),
+        ];
         poll(&mut fds, deadline)?;
+        if fds[2].revents != 0 {
+            return Err(launch_interrupted());
+        }
         // Drain an already-sent FinalStatus before diagnosing helper death.
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 || fds[1].revents != 0 {
             match d.read(s) {

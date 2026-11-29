@@ -3,7 +3,7 @@ use std::os::fd::FromRawFd;
 fn shell() -> std::ffi::OsString {
     std::env::var_os("EVORCH_TEST_SHELL").unwrap_or_else(|| "/bin/sh".into())
 }
-use process_guard::{GuardChild, GuardRuntime, LaunchSpec, pidfd_open, wire};
+use process_guard::{GuardChild, GuardRuntime, LaunchControl, LaunchSpec, pidfd_open, wire};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{
@@ -64,6 +64,97 @@ fn wait_pid(pid: i32) -> i32 {
             std::io::ErrorKind::Interrupted
         );
     }
+}
+#[test]
+fn launch_commit_can_be_refused_after_ready_without_executing() {
+    use std::io::ErrorKind;
+    let (_notify, abort) = UnixStream::pair().unwrap();
+    let (mut output, child_output) = UnixStream::pair().unwrap();
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), b"printf started".to_vec()]);
+    let error = runtime()
+        .spawn_controlled(
+            &spec,
+            [
+                Stdio::null(),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+            LaunchControl {
+                abort: &abort,
+                commit: &|_| Err(ErrorKind::Interrupted.into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    let mut bytes = Vec::new();
+    output.read_to_end(&mut bytes).unwrap();
+    assert!(bytes.is_empty(), "refusing Commit must not fork the target");
+}
+
+#[test]
+fn interrupting_a_committed_launch_before_exec_ack_reaps_the_root() {
+    use std::{cell::RefCell, io::ErrorKind, net::Shutdown};
+    let (notify, abort) = UnixStream::pair().unwrap();
+    let (_input, child_input) = UnixStream::pair().unwrap();
+    let (output, child_output) = UnixStream::pair().unwrap();
+    let output = RefCell::new(BufReader::new(output));
+    let death = RefCell::new(None);
+    let gate = |commit: &mut dyn FnMut() -> std::io::Result<()>| {
+        commit()?;
+        let pid = line(&mut *output.borrow_mut()).parse().unwrap();
+        *death.borrow_mut() = Some(pidfd_open(pid).unwrap());
+        notify.shutdown(Shutdown::Write)
+    };
+    let mut spec = LaunchSpec::new(shell()).unwrap();
+    spec.argv
+        .extend([b"-c".to_vec(), b"echo $$; read gate".to_vec()]);
+    let error = runtime()
+        .spawn_controlled(
+            &spec,
+            [
+                Stdio::from(child_input.into_owned_fd()),
+                Stdio::from(child_output.into_owned_fd()),
+                Stdio::null(),
+            ],
+            LaunchControl {
+                abort: &abort,
+                commit: &gate,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Interrupted,
+        "a clean abort requires a FinalStatus"
+    );
+    let death = death.into_inner().unwrap();
+    let mut fds = [wire::fd(death.as_raw_fd(), libc::POLLIN)];
+    assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+}
+
+#[test]
+fn cancelling_a_committed_launch_with_a_clean_spawn_error_is_confirmed() {
+    use std::{io::ErrorKind, net::Shutdown};
+    let (notify, abort) = UnixStream::pair().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = LaunchSpec::new(dir.path().join("missing")).unwrap();
+    let gate = |commit: &mut dyn FnMut() -> std::io::Result<()>| {
+        commit()?;
+        notify.shutdown(Shutdown::Write)
+    };
+    let error = runtime()
+        .spawn_controlled(
+            &spec,
+            [Stdio::null(), Stdio::null(), Stdio::null()],
+            LaunchControl {
+                abort: &abort,
+                commit: &gate,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
 }
 #[test]
 fn status_errno_stdio_and_wait_reservation() {

@@ -645,6 +645,7 @@ fn an_edited_provider_is_saved_with_its_revision_and_the_outcome_is_shown() {
         query_of(a),
         Query::Settings(SettingsQuery::GetSettingsSnapshot {})
     )));
+    answer(&mut screen, again[0].tag, snapshot('a', 'a'));
     screen.get_by_label("Save").click();
     let sent = asked(&mut screen);
     let save = provider_save(&sent[0]);
@@ -657,17 +658,315 @@ fn an_edited_provider_is_saved_with_its_revision_and_the_outcome_is_shown() {
             OperationState::Pending,
         )),
     );
-    screen.state_mut().feature.event(&completed(view(
-        &save.operation_id,
-        SettingsOperationKind::SaveProvider,
-        OperationState::Ready,
-    )));
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(2);
+    answer_with_written_snapshot(&mut screen);
     screen.run_steps(4);
     screen.get_by_label("Provider settings updated. Reload models to apply them.");
     assert!(
         screen.get_by_label("Save").accesskit_node().is_disabled(),
         "the saved provider is open again as saved, with nothing to save"
     );
+}
+
+/// The end of a provider save, which wrote revision `b`.
+fn saved_provider_view(save: &SaveProvider) -> SettingsOperationView {
+    let mut ready = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveProvider,
+        OperationState::Ready,
+    );
+    ready.revision = Some(revision('b'));
+    ready
+}
+
+/// Answers the one read of the snapshot with revision `b`, in which `local` excludes `x` (what
+/// `edit_provider` typed).
+fn answer_with_written_snapshot(screen: &mut Harness<'static, Screen>) {
+    let read = settings_asked(screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    answer_read_with(screen, &read[0], 'b', "x");
+}
+
+/// Answers the read of the snapshot `read` with revision `saved`, in which `local` excludes
+/// `excluded`.
+fn answer_read_with(
+    screen: &mut Harness<'static, Screen>,
+    read: &crate::core_client::features::FeatureAction,
+    saved: char,
+    excluded: &str,
+) {
+    assert!(matches!(
+        query_of(read),
+        Query::Settings(SettingsQuery::GetSettingsSnapshot {})
+    ));
+    let mut written = provider("local");
+    written.excluded_models = vec![excluded.into()];
+    answer(
+        screen,
+        read.tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+            SettingsSnapshot {
+                revision: revision(saved),
+                applied_revision: Some(revision('a')),
+                apply_failure: None,
+                document: DOCUMENT.into(),
+                providers: vec![written],
+                problem: None,
+            },
+        ))))),
+    );
+}
+
+/// Edits the selected provider and saves it; returns once the core reported the save as
+/// written (revision `b`), with the snapshot still the one from before it.
+fn save_edited_provider(screen: &mut Harness<'static, Screen>) {
+    edit_provider(screen);
+    screen.get_by_label("Save").click();
+    let sent = asked(screen);
+    let save = provider_save(&sent[0]);
+    answer(
+        screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+}
+
+fn excluded_models_shown(screen: &Harness<'static, Screen>) -> Option<String> {
+    screen
+        .get_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+        .value()
+}
+
+// Given: a provider edited and saved, whose end reaches the screen before the snapshot that
+//        holds the write (the snapshot it still has is the one from before the save)
+// When: the new snapshot arrives
+// Then: the form shows what was saved, not what the old snapshot had, and has nothing to save
+#[test]
+fn a_saved_provider_keeps_what_was_saved_until_and_after_the_new_snapshot() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    let save = provider_save(&sent[0]);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+    // Until the new snapshot is read the form still shows what was saved.
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+
+    answer_with_written_snapshot(&mut screen);
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(
+        screen.get_by_label("Save").accesskit_node().is_disabled(),
+        "what is shown is what the core has"
+    );
+}
+
+// Given: a saved provider waiting for the snapshot that holds the write
+// When: what is shown is looked at before that snapshot is in
+// Then: the form cannot be changed (typing, Save and Discard), so nothing typed can be lost
+#[test]
+fn a_saved_provider_is_read_only_until_the_new_snapshot_is_in() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider(&mut screen);
+    let disabled = |screen: &Harness<'static, Screen>, role, label: &str| {
+        screen
+            .get_by_role_and_label(role, label)
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(disabled(
+        &screen,
+        Role::MultilineTextInput,
+        "Excluded models"
+    ));
+    assert!(disabled(&screen, Role::Button, "Save"));
+    assert!(disabled(&screen, Role::Button, "Discard"));
+    assert!(
+        !screen.get_by_label("Close").accesskit_node().is_disabled(),
+        "only the form waits, not the modal"
+    );
+
+    answer_with_written_snapshot(&mut screen);
+    screen.run_steps(4);
+    assert!(!disabled(
+        &screen,
+        Role::MultilineTextInput,
+        "Excluded models"
+    ));
+}
+
+// Given: a provider saved (written as `b`), and another client's change on top of it (`c`)
+// When: the read after the save finds `c`, never `b`
+// Then: the form shows `c`, the newest, and has nothing to save
+#[test]
+fn a_saved_provider_follows_a_snapshot_that_skipped_the_written_revision() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider(&mut screen);
+    let read = settings_asked(&mut screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    answer_read_with(&mut screen, &read[0], 'c', "y");
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("y"));
+    assert!(
+        screen.get_by_label("Save").accesskit_node().is_disabled(),
+        "what is shown is what the core has"
+    );
+}
+
+// Given: a snapshot read asked before the save ended, and the save that then ended
+// When: that early read is answered with the snapshot from before the save
+// Then: it is not taken for the one that holds the write; the read asked after the save is
+#[test]
+fn a_late_snapshot_read_asked_before_the_save_ended_is_not_the_one_that_holds_the_write() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    screen.get_by_label("Save").click();
+    let sent = asked(&mut screen);
+    let save = provider_save(&sent[0]);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    // Another client's change makes the screen read the snapshot while its own save runs.
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision('b'),
+            applied_revision: Some(revision('a')),
+        }));
+    let early = settings_asked(&mut screen);
+    assert_eq!(early.len(), 1);
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+
+    answer_read_with(&mut screen, &early[0], 'a', "");
+    screen.run_steps(4);
+    assert_eq!(
+        excluded_models_shown(&screen).as_deref(),
+        Some("x"),
+        "the form still shows what was saved"
+    );
+    assert!(
+        screen
+            .get_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .accesskit_node()
+            .is_disabled(),
+        "and still waits for the read asked after the save"
+    );
+    answer_with_written_snapshot(&mut screen);
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(screen.get_by_label("Save").accesskit_node().is_disabled());
+}
+
+// Given: a provider saved, and the modal closed and opened again before the new snapshot is in
+// When: the snapshot held is still the one from before the save
+// Then: no form is made from it; the new snapshot opens the provider as it was saved
+#[test]
+fn reopening_the_modal_before_the_new_snapshot_does_not_open_the_provider_from_the_old_one() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider(&mut screen);
+    let read = settings_asked(&mut screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    screen.get_by_label("Close").click();
+    screen.run();
+    assert!(
+        screen
+            .state_mut()
+            .feature
+            .as_settings_mut()
+            .expect("the settings feature")
+            .modal_tab()
+            .is_none(),
+        "waiting for the snapshot does not keep the modal open, nor ask to discard"
+    );
+    open_modal(&mut screen, "Providers");
+    assert!(
+        screen
+            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .is_none(),
+        "nothing is opened from the snapshot of before the save"
+    );
+
+    answer_read_with(&mut screen, &read[0], 'b', "x");
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(
+        screen.get_by_label("Save").accesskit_node().is_disabled(),
+        "what is shown is what the core has"
+    );
+}
+
+// Given: a provider saved, whose first read of the snapshot afterwards fails
+// When: the modal is closed and opened again before the read is retried and succeeds
+// Then: the provider is not opened from the snapshot of before the save in between
+#[test]
+fn a_failed_read_after_the_save_does_not_let_a_reopened_modal_open_the_old_snapshot() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    save_edited_provider(&mut screen);
+    let read = settings_asked(&mut screen);
+    assert_eq!(read.len(), 1, "the snapshot is read again once");
+    answer(
+        &mut screen,
+        read[0].tag,
+        FeatureReply::Query(Err(FeatureError::new("the core is not reachable"))),
+    );
+    let retry = settings_asked(&mut screen);
+    assert_eq!(retry.len(), 1, "the failed read is asked for again");
+    screen.get_by_label("Close").click();
+    screen.run();
+    open_modal(&mut screen, "Providers");
+    assert!(
+        screen
+            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .is_none(),
+        "nothing is opened from the snapshot of before the save"
+    );
+
+    answer_read_with(&mut screen, &retry[0], 'b', "x");
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
 }
 
 // Given: a new OpenAI-compatible form, which starts without a base URL
@@ -792,12 +1091,10 @@ fn a_finished_save_does_not_close_a_form_it_was_not_made_from() {
             .accesskit_node()
             .is_disabled()
     );
-    let ready = completed(view(
-        &save.operation_id,
-        SettingsOperationKind::SaveProvider,
-        OperationState::Ready,
-    ));
+    let ready = completed(saved_provider_view(&save));
     screen.state_mut().feature.event(&ready);
+    screen.run_steps(2);
+    answer_with_written_snapshot(&mut screen);
     screen.run_steps(2);
     add_provider(&mut screen, "OpenAI-compatible");
     assert!(screen.query_all_by_label("openai-compat").next().is_some());
@@ -1213,7 +1510,8 @@ fn a_context_window_override_is_saved_as_tokens_and_a_bad_one_is_refused_in_the_
 
 // Given: models picked from a fetch result and a provider save that is running
 // When: the save is pending
-// Then: the candidates cannot be added (the save would drop the form with them)
+// Then: the candidates cannot be added (the form is opened again from the snapshot of the save,
+//       and what was added meanwhile would be lost), also after it ended and before that snapshot
 #[test]
 fn candidates_are_not_added_while_the_provider_is_being_saved() {
     let mut screen = loaded('a');
@@ -1276,5 +1574,17 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
             .accesskit_node()
             .is_disabled(),
         "the save is running"
+    );
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+    assert!(
+        screen
+            .get_by_label("Add selected (1)")
+            .accesskit_node()
+            .is_disabled(),
+        "the snapshot that holds the write is not in yet"
     );
 }

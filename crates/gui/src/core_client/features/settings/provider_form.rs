@@ -199,6 +199,10 @@ pub(super) struct ProviderForm {
     /// The revision of the settings the form was opened from; a save quotes this one, not the
     /// newest, so a change made since is refused instead of overwritten.
     pub based_on: Option<SettingsRevision>,
+    /// The form was saved and waits for the snapshot that holds the write (`based_on` is the
+    /// revision it wrote). It is not counted as edited meanwhile, and is opened again from that
+    /// snapshot.
+    pub saved: bool,
     /// Tells this form from the ones opened before and after it.
     pub serial: u64,
     pub error: Option<String>,
@@ -240,6 +244,7 @@ impl ProviderForm {
             default_model: defaults.default_model,
             show_quota: true,
             based_on: None,
+            saved: false,
             serial: 0,
             error: None,
         }

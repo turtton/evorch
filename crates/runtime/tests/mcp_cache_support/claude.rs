@@ -16,6 +16,7 @@ impl Respond for Endpoint {
         // Verify the subscription fingerprint/checksum and normalize only the
         // documented moving breakpoint, not arguments or tool definitions.
         let input = claude_model_input(&request.body).unwrap();
+        let streaming = input["stream"] != json!(false);
         let mut normalized = input.clone();
         for message in normalized["messages"].as_array_mut().unwrap() {
             for block in message["content"].as_array_mut().unwrap() {
@@ -57,6 +58,9 @@ impl Respond for Endpoint {
             ),
             Step::Text(text) => (json!({"type":"text","text":text}), "end_turn"),
         };
+        if !streaming {
+            return ResponseTemplate::new(200).set_body_json(json!({"id":format!("msg-{index}"),"type":"message","role":"assistant","model":CLAUDE_MODEL,"content":[block],"stop_reason":reason,"usage":{"input_tokens":total-cached,"output_tokens":1,"cache_read_input_tokens":cached}}));
+        }
         let events = [
             (
                 "message_start",

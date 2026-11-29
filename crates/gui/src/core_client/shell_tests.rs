@@ -3014,7 +3014,7 @@ mod local_panes {
     }
 
     /// Answers with these project roots and thread active roots.
-    fn roots(
+    pub(super) fn roots(
         projects: Vec<(&'static str, PathBuf)>,
         threads: Vec<(&'static str, PathBuf)>,
     ) -> impl Fn(&WorkspaceQuery, &mut WorkspaceReply) {

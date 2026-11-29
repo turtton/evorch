@@ -1752,6 +1752,14 @@ impl AgentModel for RoutedModel {
         self.agents.binding_for(role_key(role), category).ok()
     }
 
+    fn category_configured(&self, role: Role, category: &str) -> bool {
+        match role {
+            Role::Worker => self.agents.worker.categories.contains_key(category),
+            Role::Reviewer => self.agents.reviewer.categories.contains_key(category),
+            _ => false,
+        }
+    }
+
     fn catalog_context_window(&self, selected_model: &str) -> Option<u64> {
         let (_, model_id) = selected_model.split_once('/')?;
         let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);

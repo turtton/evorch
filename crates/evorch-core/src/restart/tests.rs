@@ -53,6 +53,30 @@ async fn resume_idle(runtime: &AgentRuntime, run: RunId) {
 async fn boot() -> (tempfile::TempDir, BootstrappedHost) {
     boot_with_model(Arc::new(Model::default())).await
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn resolver_reservation_arbitrates_idle_exit_and_has_no_preparation_deadline() {
+    let (_dir, mut host) = boot().await;
+    let core = RestartCoordinator::new(&host);
+    let target = workbench_protocol::namespaces::lifecycle::AdminId::new("next").unwrap();
+    let lease = core.reserve_resolution(target.clone()).unwrap();
+    assert!(!core.try_claim_idle_exit());
+    assert!(core.0.state.lock().unwrap().preparation_deadline.is_none());
+    assert!(core.request().is_err());
+    assert!(core.reserve_resolution(target.clone()).is_err());
+    core.0.state.lock().unwrap().cancel_resolution();
+    assert!(*lease.cancellation().borrow());
+    assert!(
+        !core.try_claim_idle_exit(),
+        "cancel request is not a cleanup receipt"
+    );
+    drop(lease);
+    assert!(core.try_claim_idle_exit());
+    assert!(core.reserve_resolution(target).is_err());
+    host.shutdown().await.unwrap();
+}
+
 async fn boot_with_model(
     model: Arc<dyn runtime::AgentModel>,
 ) -> (tempfile::TempDir, BootstrappedHost) {
@@ -251,6 +275,8 @@ async fn sealed_ingress_rejects_before_new_thread_reservation_and_requires_expli
 #[test]
 fn dto_bounds_blockers_and_omits_internal_incarnations() {
     let snapshot = RestartSnapshot {
+        #[cfg(target_os = "linux")]
+        resolving_target: None,
         id: None,
         phase: RestartPhase::FailedClosed,
         revision: 9,

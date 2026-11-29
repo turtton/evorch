@@ -238,6 +238,12 @@ fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
                 "members": members, "members_omitted": 0, "members_total": 2,
                 "revision": "1"}),
         )),
+        EvaluationQuery::GetEvaluationReport(report) => EvaluationReply::Report(ready(
+            &report.operation_id,
+            json!({"artifact": json!({"group": "eval-20261020", "member": report.member,
+                "kind": "report", "presence": "present"}),
+                "text": text("[Open source](source.rs:120)")}),
+        )),
         other => panic!("the evaluation test does not answer {other:?}"),
     };
     QueryReply::Evaluation(reply)
@@ -423,6 +429,39 @@ fn the_evaluations_tab_opens_a_group_in_english() {
         screen.harness.get_by_label(label);
     }
     screen.capture("evaluation");
+}
+
+// Given: proj-1 rooted where source.rs is, and an evaluation report linking it by a
+//        relative path, which the report's markdown has no base for
+// When: the link's menu opens and Open is chosen
+// Then: it opens in a File tab at its line, as the left click does, not in a browser
+#[test]
+fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().canonicalize().unwrap().join("source.rs");
+    let lines: String = (1..=200).map(|line| format!("// line {line}\n")).collect();
+    std::fs::write(&file, lines).unwrap();
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle_with(&super::local_panes::roots(
+        vec![("proj-1", project.path().into())],
+        Vec::new(),
+    ));
+    screen.read_in_front(FeatureId::Evaluation);
+    screen.harness.get_by_label("eval-20261020").click();
+    screen.settle_read(FeatureId::Evaluation);
+    screen.harness.get_by_label("baseline · thr-11").click();
+    screen.settle_read(FeatureId::Evaluation);
+
+    screen.harness.get_by_label("Open source").click_secondary();
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label("Open in browser").is_none());
+    screen.harness.get_by_label("Open").click();
+    screen.harness.run_steps(2);
+    crate::panes::file_viewer::wait_for_file_for_tests(&screen.harness.ctx, &file);
+    screen.harness.run_steps(2);
+
+    screen.harness.get_by_label("source.rs tab");
+    screen.harness.get_by_label("// line 120");
 }
 
 // Given: thr-1 runs a live team of two workers

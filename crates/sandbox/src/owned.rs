@@ -31,6 +31,8 @@ mod command;
 mod pty;
 #[cfg(target_os = "linux")]
 pub use linux::pty::{OwnedPtyChild, OwnedPtyMaster};
+#[cfg(target_os = "linux")]
+pub use process_guard::LaunchCleanupUnconfirmed;
 pub use pty::OwnedPtyCommand;
 #[cfg(not(target_os = "linux"))]
 mod pty_unix;
@@ -142,6 +144,78 @@ impl OwnedChild {
         })
         .await
     }
+
+    /// Unlike `spawn_blocking`, cancel/deadline can veto Commit and interrupt
+    /// the wait for ExecOk. Await the result to keep ownership through reap.
+    #[cfg(target_os = "linux")]
+    pub async fn spawn_blocking_until(
+        ledger: SpawnLedger,
+        kind: ChildKind,
+        mut command: OwnedCommand,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
+        use std::{
+            net::Shutdown,
+            os::unix::net::UnixStream,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        let (notify, abort) = UnixStream::pair()?;
+        let check = cancel.clone();
+        // Exactly one side claims the queued launch. If cancellation wins, a
+        // blocking worker that is dequeued later may not obtain admission.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let worker_claimed = Arc::clone(&claimed);
+        let mut launch = tokio::task::spawn_blocking(move || {
+            if worker_claimed.swap(true, Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let gate = |commit: &mut dyn FnMut() -> io::Result<()>| {
+                // Use the same watch latch as Stop/SIGTERM, held only across
+                // a nonblocking Commit write. Cancellation cannot precede it
+                // after we sampled the latch but before we authorize the fork.
+                let cancelled = check.borrow();
+                if *cancelled {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let result = commit();
+                drop(cancelled);
+                result
+            };
+            gate(&mut || Ok(()))?;
+            let admit = SpawnLedger::admit_optional(Some(&ledger)).map_err(io::Error::from)?;
+            gate(&mut || Ok(()))?;
+            Self::spawn_in_controlled(
+                &admit,
+                kind,
+                &mut command,
+                process_guard::LaunchControl {
+                    abort: &abort,
+                    commit: &gate,
+                },
+            )
+        });
+        let reason = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|stop| *stop) => io::ErrorKind::Interrupted,
+            _ = tokio::time::sleep_until(deadline) => io::ErrorKind::TimedOut,
+            child = &mut launch => return launch_result(child),
+        };
+        if !claimed.swap(true, Ordering::Relaxed) {
+            launch.abort();
+            return Err(reason.into());
+        }
+        // The blocking worker may already own the guard. Interrupt its poll,
+        // but do not drop its join handle or return before its cleanup receipt.
+        let _ = notify.shutdown(Shutdown::Write);
+        launch_result(launch.await)
+    }
 }
 
 /// Runs `work` on a Tokio blocking thread (which carries the runtime context,
@@ -149,9 +223,11 @@ impl OwnedChild {
 async fn offload<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| io::Error::other(format!("blocking launch failed: {error}")))?
+    launch_result(tokio::task::spawn_blocking(work).await)
+}
+
+fn launch_result<T>(result: Result<io::Result<T>, tokio::task::JoinError>) -> io::Result<T> {
+    result.map_err(|error| io::Error::other(format!("blocking launch failed: {error}")))?
 }
 
 /// Bind the immutable bundle beside this running application. Call before

@@ -465,12 +465,27 @@ impl Inner {
                 Ok(receipt)
             })
             .await??;
-        if receipt.changed {
-            self.lock()
-                .attribution
-                .linked(thread_id, receipt.link.link_revision);
+        {
+            let mut state = self.lock();
+            let link = &receipt.link;
+            if receipt.changed {
+                state.attribution.linked(thread_id, link.link_revision);
+            }
+            // A round can see the stored link before this command resumes. If its flight
+            // already serves this link, don't queue another fetch that could outlive it.
+            let covered = state.flights.get(&link.key).is_some_and(|flight| {
+                flight.covers(Target {
+                    thread_id: thread_id.to_owned(),
+                    key: link.key.clone(),
+                    link_id: link.link_id,
+                    link_revision: link.link_revision,
+                })
+            });
+            if !covered {
+                state.forced.insert(thread_id.to_owned());
+            }
         }
-        self.force(thread_id);
+        self.wake.notify_one();
         Ok(receipt)
     }
 

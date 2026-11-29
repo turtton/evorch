@@ -1419,6 +1419,97 @@ fn activity_masks_before_formatting_and_reuses_e2_inputs_and_bodies() {
     assert!(p.retained_bodies() >= 1);
 }
 #[test]
+fn only_a_shell_poll_with_a_well_formed_job_id_carries_a_poll_handle() {
+    let (rt, _dir, _store, p, _now, _bus) = activity_fixture();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let long = format!(
+        "job-{}",
+        "9".repeat(workbench_protocol::limits::MAX_NAME_BYTES)
+    );
+    let cases = [
+        (
+            "poll",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":"job-12"}),
+            Some("job-12"),
+        ),
+        (
+            "start",
+            "shell",
+            serde_json::json!({"command":"sleep 9"}),
+            None,
+        ),
+        (
+            "run",
+            "shell",
+            serde_json::json!({"action":"run","command":"job-3"}),
+            None,
+        ),
+        (
+            "kill",
+            "shell",
+            serde_json::json!({"action":"kill","job_id":"job-4"}),
+            None,
+        ),
+        (
+            "other",
+            "run_js",
+            serde_json::json!({"action":"poll","job_id":"job-5"}),
+            None,
+        ),
+        ("wait", "wait", serde_json::json!({"job_id":"job-6"}), None),
+        ("no-id", "shell", serde_json::json!({"action":"poll"}), None),
+        (
+            "number",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":7}),
+            None,
+        ),
+        (
+            "shape",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":"jobs-7"}),
+            None,
+        ),
+        (
+            "empty",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":"job-"}),
+            None,
+        ),
+        (
+            "text",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":"job-1x"}),
+            None,
+        ),
+        (
+            "long",
+            "shell",
+            serde_json::json!({"action":"poll","job_id":long}),
+            None,
+        ),
+    ];
+    for (call, name, input, _) in &cases {
+        p.observe_activity(activity_start(call, name, input.clone()));
+    }
+    for (call, _, _, expected) in &cases {
+        let UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) =
+            rt.block_on(sub.recv()).unwrap().event
+        else {
+            panic!("start")
+        };
+        assert_eq!(&tool.call_id, call);
+        assert_eq!(tool.shell_poll_handle.as_deref(), *expected, "{call}");
+    }
+    let snapshot = activity_snapshot(&p);
+    assert_eq!(snapshot.len(), cases.len());
+    for (call, _, _, expected) in &cases {
+        let tool = snapshot.iter().find(|t| &t.call_id == call).unwrap();
+        assert_eq!(tool.shell_poll_handle.as_deref(), *expected, "{call}");
+    }
+}
+#[test]
 fn activity_capacity_terminal_and_lag_snapshots_are_bounded_and_empty_after_loss() {
     use workbench_protocol::namespaces::execution::ToolActivityStatus;
     let (rt, _dir, _store, p, _now, bus) = activity_fixture();

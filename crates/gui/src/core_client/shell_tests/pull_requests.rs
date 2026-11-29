@@ -226,6 +226,30 @@ fn a_linked_threads_conversation_draws_its_bar_and_refreshes_it_through_the_core
     assert_eq!(refresh.thread.as_str(), LINKED);
 }
 
+// Given: thr-1's bar, collapsed
+// When: it is expanded and then collapsed again
+// Then: collapsing hands the details' height back, so the bar's summary row returns to where
+//       it was (to the pixel grid: the panel snaps its rect to whole pixels) instead of
+//       staying as tall as the expanded bar
+#[test]
+fn collapsing_the_bar_gives_back_the_height_its_details_took() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle_pull_requests();
+    let top = |screen: &Screen, label: &str| screen.harness.get_by_label(label).rect().min.y;
+    let collapsed = top(&screen, "Expand pull request");
+    screen.harness.get_by_label("Expand pull request").click();
+    screen.settle_pull_requests();
+    assert!(top(&screen, "main ← fix/login") < collapsed - 20.0);
+    screen.harness.get_by_label("Collapse pull request").click();
+    screen.settle_pull_requests();
+    assert!(screen.harness.query_by_label("main ← fix/login").is_none());
+    let restored = top(&screen, "Expand pull request");
+    assert!(
+        (restored - collapsed).abs() <= 1.5,
+        "summary row at {restored}, was at {collapsed}"
+    );
+}
+
 // Given: thr-1's bar, with auto fix off and the failing head pushed by the agent
 // When: Unlink, Send to agent or the Auto fix checkbox is pressed
 // Then: each sends its one command, quoting the revisions and head the core gave

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, Label, Layout, RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType};
 use workbench_protocol::{ids::RunId, namespaces::execution::ToolActivityStatus, views::*};
 
+use super::shell_output;
 use super::{
     Cache, Effect, PullRequestChips, ViewAnchor, content_text, content_text_when, message_key,
 };
@@ -138,7 +139,11 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
     };
     ui.push_id(("tool-card", message.run.as_str(), &tool.call_id), |ui| {
         let id = open_id(&message.run, &tool.call_id);
-        let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+        // A call that started a job still running stays open until it is pressed.
+        let open = ui.data(|data| {
+            data.get_temp::<bool>(id)
+                .unwrap_or_else(|| shell_output::row_keeps_open(env.cache, message))
+        });
         // The scope senses presses below everything drawn in it, so buttons and the like
         // keep theirs.
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
@@ -272,9 +277,13 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
     let time = live.time(now);
     let mut ticking = false;
     let mut header_in_view = false;
+    let job = shell_output::job_of_live(env.cache, live);
     ui.push_id(("tool-card", tool.run.as_str(), &tool.call_id), |ui| {
         let id = open_id(&tool.run, &tool.call_id);
-        let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(live.running()));
+        let open = ui.data(|data| {
+            data.get_temp::<bool>(id)
+                .unwrap_or(live.running() || job.is_some_and(shell_output::running))
+        });
         let scope = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
             soft_frame(palette().SURFACE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -289,6 +298,9 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
                     ui.add_space(SP_1);
                     // Read only once the line standing for the unread input is in view.
                     section(ui, env, "Input", input, false, true);
+                }
+                if open && let Some(job) = job {
+                    shell_output::preview(ui, env, job);
                 }
             });
         });
@@ -337,6 +349,9 @@ fn body(
             ui.add(Label::new(muted("No output").size(FONT_SMALL)).selectable(false));
         }
         output => section(ui, env, "Output", output, true, false),
+    }
+    if let Some(job) = shell_output::job_of_row(env.cache, message) {
+        shell_output::preview(ui, env, job);
     }
     if let Some(detail) = &tool.detail {
         section(ui, env, "Details", detail, false, false);

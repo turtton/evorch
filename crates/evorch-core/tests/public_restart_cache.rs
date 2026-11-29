@@ -27,9 +27,7 @@ fn messages(request: &Value) -> &Vec<Value> {
     request["messages"].as_array().expect("chat messages")
 }
 
-fn check(in_flight: bool) {
-    let artifact = ProductArtifact::require();
-    let evidence = public_restart_product::drive_with(&artifact, in_flight);
+fn check(evidence: public_restart_product::Evidence) {
     let requests = &evidence.requests;
     assert_eq!(
         requests.len(),
@@ -66,12 +64,25 @@ fn check(in_flight: bool) {
 
 #[test]
 fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
-    check(false);
+    check(public_restart_product::drive_with(
+        &ProductArtifact::require(),
+        false,
+    ));
 }
 
 #[test]
 fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
-    check(true);
+    check(public_restart_product::drive_with(
+        &ProductArtifact::require(),
+        true,
+    ));
+}
+
+#[test]
+fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
+    check(public_restart_product::drive_resolved(
+        &ProductArtifact::require(),
+    ));
 }
 
 #[test]

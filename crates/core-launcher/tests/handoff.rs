@@ -463,6 +463,164 @@ async fn configured_target_freezes_selection_and_checks_all_three_boundaries() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn resolved_target_rejects_a_symlinked_parent_that_escapes_the_build_output() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let dist = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let started = outside.path().join("probe-started");
+    let escaped = outside.path().join("core");
+    fs::write(&escaped, format!("#!/bin/sh\n: > {}\n", quote(&started))).unwrap();
+    fs::set_permissions(&escaped, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dist.path().join("bin")).unwrap();
+    let path = dist.path().join("bin/core");
+    let current = CurrentElf::record().unwrap();
+    let platform = format!("linux-{}", std::env::consts::ARCH);
+    let preflight = RestartTarget::preflight_resolved(
+        TargetSelection {
+            id: "next",
+            configured_path: Some(&path),
+            timeout: Duration::from_secs(300),
+        },
+        dist.path(),
+        &current,
+        TargetRequirements {
+            handoff: 1,
+            snapshot: 1,
+            storage_schema: 63,
+            protocol: 1,
+            platform: &platform,
+        },
+        ProbeLimits::default(),
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(preflight.err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert!(!started.exists(), "containment is checked before probing");
+}
+
+#[tokio::test]
+async fn capture_reprobe_does_not_launch_after_an_entry_or_elf_was_replaced() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let current = CurrentElf::record().unwrap();
+    let platform = format!("linux-{}", std::env::consts::ARCH);
+    for replace_entry in [false, true] {
+        let dist = tempfile::tempdir().unwrap();
+        let elf = dist.path().join("elf");
+        fs::copy(fixture(), &elf).unwrap();
+        let entry = dist.path().join("entry");
+        let original = dist.path().join("original-started");
+        fs::write(
+            &entry,
+            format!(
+                "#!/bin/sh\n: > {}\nexec {} \"$@\"\n",
+                quote(&original),
+                quote(&elf)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        let preflight = || {
+            RestartTarget::preflight_resolved(
+                TargetSelection {
+                    id: "next",
+                    configured_path: Some(&entry),
+                    timeout: Duration::from_secs(300),
+                },
+                dist.path(),
+                &current,
+                TargetRequirements {
+                    handoff: 1,
+                    snapshot: 1,
+                    storage_schema: 63,
+                    protocol: 1,
+                    platform: &platform,
+                },
+                ProbeLimits::default(),
+                std::future::pending(),
+            )
+        };
+        let target = preflight().await.unwrap();
+        fs::remove_file(&original).unwrap();
+        let launched = dist.path().join("replacement-started");
+        let replacement = dist.path().join("replacement");
+        fs::write(
+            &replacement,
+            format!("#!/bin/sh\n: > {}\n", quote(&launched)),
+        )
+        .unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(replacement, if replace_entry { &entry } else { &elf }).unwrap();
+        assert!(
+            target
+                .before_capture(&current, ProbeLimits::default(), std::future::pending())
+                .await
+                .is_err()
+        );
+        assert!(!original.exists());
+        assert!(!launched.exists(), "the replacement was executed");
+    }
+}
+
+#[tokio::test]
+async fn fixed_target_capture_reprobes_the_wrapper_and_rejects_a_changed_elf_selection() {
+    use core_launcher::handoff::{
+        CurrentElf,
+        targets::{RestartTarget, TargetRequirements, TargetSelection},
+    };
+    let dist = tempfile::tempdir().unwrap();
+    let first = dist.path().join("first");
+    let second = dist.path().join("second");
+    fs::copy(fixture(), &first).unwrap();
+    fs::copy(fixture(), &second).unwrap();
+    let selected = dist.path().join("selected");
+    std::os::unix::fs::symlink(&first, &selected).unwrap();
+    let entry = dist.path().join("entry");
+    fs::write(
+        &entry,
+        format!("#!/bin/sh\nexec {} \"$@\"\n", quote(&selected)),
+    )
+    .unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let current = CurrentElf::record().unwrap();
+    let target = RestartTarget::preflight(
+        TargetSelection {
+            id: "next",
+            configured_path: Some(&entry),
+            timeout: Duration::from_secs(300),
+        },
+        &current,
+        TargetRequirements {
+            handoff: 1,
+            snapshot: 1,
+            storage_schema: 63,
+            protocol: 1,
+            platform: &format!("linux-{}", std::env::consts::ARCH),
+        },
+        ProbeLimits::default(),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    fs::remove_file(&selected).unwrap();
+    std::os::unix::fs::symlink(&second, &selected).unwrap();
+    let error = target
+        .before_capture(&current, ProbeLimits::default(), std::future::pending())
+        .await
+        .err()
+        .expect("the unchanged wrapper now chooses a different ELF");
+    assert_eq!(error.to_string(), "handoff target changed");
+}
+
 #[tokio::test]
 async fn failed_exec_restores_attributes_and_keeps_lifetime_lock() {
     let config = tempfile::tempdir().unwrap();

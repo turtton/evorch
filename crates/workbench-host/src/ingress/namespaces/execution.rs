@@ -237,6 +237,7 @@ impl CommandHost {
                     &title_of(&start.prompt),
                     start.role == InvocationRole::Orchestrator,
                     None,
+                    false,
                 )?;
             }
             let run = self.service.start_invocation_run(InvocationRun {

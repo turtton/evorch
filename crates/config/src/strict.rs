@@ -7,6 +7,8 @@ use crate::ConfigError;
 use crate::agent_categories::{categories_for_role, category_for_role};
 use crate::types::EditToolConfig;
 
+const RESTART_TARGET_KEYS: &[&str] = &["path", "argv", "result_suffix", "resolve_timeout_secs"];
+
 const ROOT_KEYS: &[&str] = &[
     "version",
     "core",
@@ -298,7 +300,11 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
         if let Some(targets) = restart.get("targets").and_then(toml::Value::as_table) {
             for (id, target) in targets {
                 if let Some(target) = target.as_table() {
-                    check_keys(target, &format!("core.restart.targets.{id}"), &["path"])?;
+                    check_keys(
+                        target,
+                        &format!("core.restart.targets.{id}"),
+                        RESTART_TARGET_KEYS,
+                    )?;
                 }
             }
         }
@@ -550,7 +556,7 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
                     retain_known(
                         target,
                         &format!("core.restart.targets.{id}"),
-                        &["path"],
+                        RESTART_TARGET_KEYS,
                         &mut ignored,
                     );
                 }
