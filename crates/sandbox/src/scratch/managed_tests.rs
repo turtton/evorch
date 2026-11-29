@@ -708,34 +708,26 @@ fn orphan_scratch_attachments_root_in_use_is_kept_until_every_user_is_gone() {
     assert!(!path.exists(), "an unused root is collected");
 }
 
-// Given: an expired attachments root being deleted / When: its owner reappears during the
-// walk / Then: the walk stops at the next top-level entry and the rest stays in place
+// Given: an expired attachments root being deleted / When: its owner reappears while a
+// thread directory is half removed / Then: the walk stops before the next unlink and the
+// rest of that directory stays in place
 #[test]
 fn orphan_scratch_owner_returning_mid_walk_stops_the_deletion() {
     let temp = tempfile::tempdir().unwrap();
     let owner = temp.path().join("owner");
     let path = fixture(temp.path(), Kind::Attachments, Some(&owner));
-    for name in ["t.a", "t.b", "t.c"] {
-        fs::create_dir(path.join(name)).unwrap();
-        fs::write(path.join(name).join("payload"), "attachment").unwrap();
+    let thread = path.join("t.a");
+    fs::create_dir(&thread).unwrap();
+    for name in ["f1", "f2", "f3", "f4"] {
+        fs::write(thread.join(name), "attachment").unwrap();
     }
     let parent = open(temp.path(), FLAGS, Mode::empty()).unwrap();
     let name = CString::new(path.file_name().unwrap().as_bytes()).unwrap();
     let candidate = Candidate::open(&parent, &name, now()).unwrap().unwrap();
     let shared = Shared::default();
+    let files_left = || fs::read_dir(&thread).map_or(0, Iterator::count);
     let step = || {
-        let left = fs::read_dir(&path)
-            .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .as_bytes()
-                    .starts_with(b"t.")
-            })
-            .count();
-        if left < 3 && !owner.exists() {
+        if files_left() < 4 && !owner.exists() {
             fs::create_dir(&owner).unwrap();
         }
     };
@@ -752,18 +744,11 @@ fn orphan_scratch_owner_returning_mid_walk_stops_the_deletion() {
         .is_err()
     );
     assert!(owner.exists());
-    let left = fs::read_dir(&path)
-        .unwrap()
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .file_name()
-                .as_bytes()
-                .starts_with(b"t.")
-        })
-        .count();
-    assert_eq!(left, 2, "only the entry in progress was removed");
+    assert_eq!(
+        files_left(),
+        3,
+        "only the entry before the owner returned is gone"
+    );
     assert!(path.join(MARKER).exists());
 }
 
@@ -809,36 +794,65 @@ fn orphan_scratch_attachments_unsafe_roots_are_refused_and_mismatched_names_reta
     );
 }
 
-// Given: an existing parent / When: its owner prepares it / Then: only a parent that already
-// carried the matching identity marker is adopted; one this call merely claims (no marker
-// before, whatever it holds) stays unmarked, and a new parent is marked
+// Given: parents in different states / When: their owner prepares them, repeatedly and
+// from fresh instances / Then: a parent created now, empty, or holding only hidden leftovers
+// is initialized and marked; one holding visible entries without an identity marker is
+// used as it is and never claimed, marked or collected
 #[test]
-fn orphan_scratch_only_parents_with_a_proven_identity_or_created_now_are_marked() {
+fn orphan_scratch_only_created_initialized_or_proven_parents_are_marked() {
     let owner = Path::new("/nonexistent-owner");
     let digest = owner_digest(owner);
-    for (case, expect_marker) in [("new", true), ("empty", false), ("foreign-content", false)] {
+    for (case, expect_marker) in [
+        ("new", true),
+        ("empty", true),
+        ("hidden-leftover", true),
+        ("legacy-content", false),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join(format!("evo-{}-{}", euid(), &digest[..8]));
+        if case != "new" {
+            fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        }
         match case {
-            "empty" => fs::DirBuilder::new().mode(0o700).create(&parent).unwrap(),
-            "foreign-content" => {
-                fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
-                fs::write(parent.join("restored-by-another-tool"), "data").unwrap();
+            "hidden-leftover" => fs::write(parent.join(".tmpAbC123"), "").unwrap(),
+            "legacy-content" => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(parent.join("thread"))
+                    .unwrap();
+                fs::write(parent.join("thread/data"), "data").unwrap();
             }
             _ => {}
         }
-        let root =
-            ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
-        root.prepare("thread").unwrap();
-        assert_eq!(parent.join(MARKER).exists(), expect_marker, "{case}");
-        if case == "foreign-content" {
-            assert!(parent.join("restored-by-another-tool").exists());
+        for round in 0..3 {
+            let root =
+                ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
+            root.prepare("thread").unwrap();
+            assert_eq!(
+                parent.join(MARKER).exists(),
+                expect_marker,
+                "{case} {round}"
+            );
+            assert_eq!(
+                parent.join(IDENTITY_MARKER).exists(),
+                expect_marker,
+                "{case} {round}"
+            );
+            if !expect_marker {
+                // Still usable: its directories are listed and can be discarded.
+                assert_eq!(root.names().unwrap(), ["thread"]);
+            }
         }
-        drop(root);
         if !expect_marker {
-            modified(&parent.join(IDENTITY_MARKER), old());
-            collect(temp.path(), now());
-            assert!(parent.exists(), "{case}: nothing proves whose it is");
+            assert_eq!(fs::read(parent.join("thread/data")).unwrap(), b"data");
+            for age in [old(), UNIX_EPOCH] {
+                modified(&parent, age);
+                collect(temp.path(), now());
+                assert!(
+                    parent.join("thread/data").exists(),
+                    "{case}: never collected"
+                );
+            }
         }
     }
 
@@ -851,49 +865,64 @@ fn orphan_scratch_only_parents_with_a_proven_identity_or_created_now_are_marked(
     }
 }
 
-// Given: roots the current uid does not own / When: preparing and collecting / Then: nothing
-// is marked, adopted or deleted
+// Given: roots named for another uid but owned by this one, as another user's would be /
+// When: preparing and collecting / Then: nothing is marked, adopted or deleted
 #[test]
 fn orphan_scratch_roots_of_another_uid_are_neither_marked_nor_collected() {
     use crate::{attachments::AttachmentRoot, scratch::as_euid};
     let other = euid() + 1;
     let owner = Path::new("/nonexistent-owner");
     let digest = owner_digest(owner);
+    let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 
+    // Fixed root: the name carries `other`, the actual owner is the current uid.
     let temp = tempfile::tempdir().unwrap();
-    let (_, legacy) = identified_legacy(temp.path(), owner);
-    let parent = legacy.parent().to_owned();
-    legacy.prepare("thread").unwrap();
-    drop(legacy);
-    let root = ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
-    assert!(as_euid(other, || root.prepare("thread")).is_err());
-    assert!(
-        !parent.join(MARKER).exists(),
-        "a foreign root is not marked"
-    );
-    drop(root);
-    let root = ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
-    root.prepare("thread").unwrap();
-    modified(&parent.join(MARKER), old());
-    drop(root);
-    as_euid(other, || collect(temp.path(), now()));
-    assert!(
-        parent.join("thread").exists(),
-        "a foreign root is not collected"
-    );
+    as_euid(other, || {
+        let root =
+            ScratchRoot::fixed_for_owner_in(temp.path(), &digest[..8], &digest, owner).unwrap();
+        let parent = root.parent().to_owned();
+        private(&parent);
+        fs::write(parent.join(IDENTITY_MARKER), &digest).unwrap();
+        fs::set_permissions(
+            parent.join(IDENTITY_MARKER),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        private(&parent.join("thread"));
+        assert!(root.prepare("thread").is_err());
+        assert!(
+            !parent.join(MARKER).exists(),
+            "a foreign root is not marked"
+        );
 
+        Format::new(Kind::Fixed, Some(owner))
+            .write(open(&parent, FLAGS, Mode::empty()).unwrap())
+            .unwrap();
+        modified(&parent.join(MARKER), old());
+        collect(temp.path(), now());
+        assert!(
+            parent.join("thread").exists(),
+            "a foreign root is not collected"
+        );
+        assert!(parent.join(MARKER).exists());
+    });
+
+    // Attachments root.
     let temp = tempfile::tempdir().unwrap();
-    let attachments = AttachmentRoot::for_scope_in(temp.path(), owner);
-    attachments.files("thread").unwrap();
-    modified(&attachments.path().join(MARKER), old());
-    let path = attachments.path().to_owned();
-    drop(attachments);
-    as_euid(other, || collect(temp.path(), now()));
-    assert!(
-        path.join(MARKER).exists(),
-        "a foreign root is not collected"
-    );
-    let foreign = as_euid(other, || AttachmentRoot::for_scope_in(temp.path(), owner));
-    assert!(as_euid(other, || foreign.files("thread")).is_err());
-    assert!(!foreign.path().join(MARKER).exists());
+    as_euid(other, || {
+        let root = AttachmentRoot::for_scope_in(temp.path(), owner);
+        private(root.path());
+        assert!(root.files("thread").is_err());
+        assert!(
+            !root.path().join(MARKER).exists(),
+            "a foreign root is not marked"
+        );
+
+        fs::remove_dir(root.path()).unwrap();
+        let path = fixture(temp.path(), Kind::Attachments, Some(owner));
+        private(&path.join("t.a"));
+        modified(&path.join(MARKER), old());
+        collect(temp.path(), now());
+        assert!(path.join("t.a").exists(), "a foreign root is not collected");
+    });
 }

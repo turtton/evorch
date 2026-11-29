@@ -383,23 +383,24 @@ fn remove_tree_managed(
                 if name == c"." || name == c".." {
                     continue;
                 }
-                if let Some(managed) = managed
-                    && top_level
-                {
-                    if name.to_bytes() == super::managed::MARKER.as_bytes()
-                        || name.to_bytes() == IDENTITY_MARKER.as_bytes()
+                if let Some(managed) = managed {
+                    if top_level
+                        && (name.to_bytes() == super::managed::MARKER.as_bytes()
+                            || name.to_bytes() == IDENTITY_MARKER.as_bytes())
                     {
                         continue;
                     }
-                    // Re-prove the owner is gone before each top-level entry, so one that
-                    // came back during a long walk stops it with the rest still in place.
-                    managed.validate(parent, root_name)?;
+                    // An owner that came back during a long walk stops it before the next
+                    // unlink or descent, with everything not yet removed left in place.
+                    managed.owner_gone()?;
                 }
                 let fd = entries.fd()?;
                 match openat(fd, name, FLAGS, Mode::empty()) {
                     Ok(child) => {
-                        if managed.is_some() {
+                        if let Some(managed) = managed {
                             pace.check_owner(&fstat(&child)?)?;
+                            // The full check once per directory, the cheap one per entry.
+                            managed.validate(parent, root_name)?;
                         }
                         let id = writable(&child)?;
                         stack.push((name.to_owned(), id, Dir::new(child)?));
@@ -435,6 +436,9 @@ fn remove_tree_managed(
                     Some((_, _, dir)) => dir.fd()?,
                     None => parent.as_fd(),
                 };
+                if let Some(managed) = managed {
+                    managed.owner_gone()?;
+                }
                 if stack.is_empty()
                     && let Some(managed) = managed
                 {

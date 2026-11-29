@@ -251,6 +251,8 @@ pub(super) struct Candidate {
     root: Stat,
     marker: Stat,
     bytes: Vec<u8>,
+    /// The owner whose absence made this root collectable; none for roots without one.
+    owner: Option<PathBuf>,
 }
 impl Candidate {
     pub(super) fn open(
@@ -283,9 +285,24 @@ impl Candidate {
             root,
             marker,
             bytes,
+            owner: format
+                .owner
+                .map(|owner| PathBuf::from(std::ffi::OsString::from_vec(owner))),
         };
         candidate.validate(parent, name)?;
         Ok(Some(candidate))
+    }
+    /// The cheap, per-entry form of the owner check: the owner must still not exist.
+    /// Anything but a definitive "not found" stops the deletion.
+    pub(super) fn owner_gone(&self) -> io::Result<()> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(owner) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(invalid()),
+            Err(e) => Err(e),
+        }
     }
     pub(super) fn inode(&self) -> cleanup::Identity {
         cleanup::identity(&self.root)
