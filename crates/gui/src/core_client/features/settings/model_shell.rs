@@ -22,6 +22,7 @@ enum CloseAnswer {
 enum FooterAction {
     Save,
     Discard,
+    Reread,
 }
 
 /// The applied state of the saved settings, at the bottom of the navigation. Returns whether
@@ -92,6 +93,14 @@ impl SettingsFeature {
         match (footer_action, &mut self.modal) {
             (Some(FooterAction::Save), Some(modal)) => save = modal.save_selected().or(save),
             (Some(FooterAction::Discard), Some(modal)) => modal.discard_selected(),
+            (Some(FooterAction::Reread), Some(modal)) if modal.can_reread() => {
+                let operation_id = new_operation();
+                modal.refresh_started(operation_id.clone());
+                self.send(
+                    ctx,
+                    SettingsCommand::RefreshSettings(RefreshSettings { operation_id }),
+                );
+            }
             _ => {}
         }
         if reload {
@@ -182,14 +191,31 @@ impl SettingsFeature {
             0.0
         };
         let reserved = buttons + if state.is_some() { 190.0 } else { 0.0 };
+        let mut chosen = None;
         ui.scope(|ui| {
             ui.set_max_width((ui.available_width() - reserved).max(0.0));
-            if !self.status.is_empty() {
+            if let Some(modal) = self.modal.as_ref().filter(|modal| modal.needs_review()) {
+                if ui
+                    .add_enabled(
+                        !busy && modal.can_reread(),
+                        egui::Button::new("Re-read settings"),
+                    )
+                    .clicked()
+                {
+                    chosen = Some(FooterAction::Reread);
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(modal::UNCONFIRMED).color(palette().WARNING_FG),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(modal::UNCONFIRMED);
+            } else if !self.status.is_empty() {
                 ui.add(egui::Label::new(self.status.as_str()).truncate())
                     .on_hover_text(&self.status);
             }
         });
-        let mut chosen = None;
         let mut provider = None;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if providers {

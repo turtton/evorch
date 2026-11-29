@@ -298,6 +298,12 @@ impl SettingsFeature {
         self.modal.is_some()
     }
 
+    fn modal_save_pending(&self) -> bool {
+        self.modal_saves
+            .values()
+            .any(|(epoch, _)| *epoch == self.modal_epoch)
+    }
+
     pub fn modal_tab(&self) -> Option<SettingsTab> {
         self.modal.as_ref().map(|modal| modal.tab)
     }
@@ -358,6 +364,9 @@ impl SettingsFeature {
         self.quiet_refreshes.remove(id);
         self.provider_quoted.remove(id);
         self.modal_saves.remove(id);
+        if let Some(modal) = &mut self.modal {
+            modal.refresh_ended(id, false);
+        }
         self.drop_login_after(id);
         self.fetch_lost(
             id,
@@ -400,9 +409,19 @@ impl SettingsFeature {
         let Some(known) = self.operations.get(&id) else {
             return;
         };
-        // An end is final: an older reply arriving after the completion
-        // (still `Pending`) does not make the screen busy again.
-        if known.operation.state.is_final() && !view.operation.state.is_final() {
+        // Do not let a late Pending restart an ended operation, or a duplicate
+        // binding Ready (command reply + event) replace its confirmation notice.
+        if known.operation.state.is_final()
+            && (!view.operation.state.is_final()
+                || matches!(
+                    known.kind,
+                    SettingsOperationKind::SaveRoute
+                        | SettingsOperationKind::DeleteRoute
+                        | SettingsOperationKind::SaveRoleBinding
+                        | SettingsOperationKind::CreateRoleProfile
+                        | SettingsOperationKind::DeleteRoleProfile
+                ))
+        {
             return;
         }
         let state = view.operation.state;
@@ -442,6 +461,11 @@ impl SettingsFeature {
             .filter(|(epoch, _)| *epoch == self.modal_epoch)
             .map(|(_, save)| save.clone());
         let modal_save = modal_save.map(|(_, save)| save);
+        if state.is_final()
+            && let Some(modal) = &mut self.modal
+        {
+            modal.refresh_ended(&id, state == OperationState::Ready);
+        }
         if state.is_final() && self.provider_saving.as_ref() == Some(&id) {
             self.provider_saving = None;
             // A refused save keeps what was typed. So does a saved one: the snapshot may still
@@ -481,6 +505,7 @@ impl SettingsFeature {
                         std::mem::take(&mut self.status)
                     }
                     (SettingsOperationKind::Refresh, _) => String::new(),
+                    (_, Some(_)) if current_save.is_some() => String::new(),
                     (_, Some(save)) => save.job.notice(),
                     (SettingsOperationKind::SaveProvider | SettingsOperationKind::DeleteProvider, None) => {
                         "Provider settings updated. Reload models to apply them.".into()
@@ -750,8 +775,11 @@ impl Feature for SettingsFeature {
                         message: error.message,
                     }),
                 };
-                if let Some(modal) = &mut self.modal {
-                    modal.view_arrived(&request, result);
+                let save_pending = self.modal_save_pending();
+                if let Some(modal) = &mut self.modal
+                    && let Some(notice) = modal.view_arrived(&request, result, save_pending)
+                {
+                    self.status = notice;
                 }
             }
             (Pending::Operation(id), FeatureReply::Query(result)) => match result {
@@ -801,6 +829,9 @@ impl Feature for SettingsFeature {
                         self.quiet_refreshes.remove(&id);
                         self.provider_quoted.remove(&id);
                         self.modal_saves.remove(&id);
+                        if let Some(modal) = &mut self.modal {
+                            modal.refresh_ended(&id, false);
+                        }
                         if self.provider_saving.as_ref() == Some(&id) {
                             self.provider_saving = None;
                             self.saving_name = None;
@@ -852,6 +883,7 @@ impl Feature for SettingsFeature {
             );
         }
         if self.modal_open_for_bindings()
+            && !self.modal_save_pending()
             && let Some(request) = self.modal.as_mut().and_then(Modal::next_view_request)
         {
             let profile = request.profile.clone();

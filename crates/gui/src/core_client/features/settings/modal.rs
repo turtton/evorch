@@ -4,15 +4,9 @@
 //!
 //! The screen reads no file and parses no TOML. A save sends only the selected route (a rename
 //! included: the core moves the bindings that name it) or the selected role: the edits of the
-//! others stay drafts, neither saved nor discarded. A view of another revision (this client's own
-//! save, or another writer's) is taken in by `adopt`: a route or role without edits follows the
-//! view, and one with edits is kept as drafted unless the view changed that very route or role
-//! under it, which is flagged and is not saved over the newer one.
-//!
-//! A view is asked for when nothing is seeded yet, when a snapshot of another revision arrives,
-//! and after a save or a profile change. Edits and saves are held while the view that follows a
-//! save or a profile change is awaited, so no command quotes a revision this client has just
-//! replaced, and a view that arrives after a newer need arose is dropped, never adopted.
+//! others stay drafts, neither saved nor discarded. While a save is pending, no view is adopted.
+//! Only the first read asked after Ready can confirm the save, and only by matching its revision.
+//! Otherwise the user must read the current settings to review what was saved before saving again.
 use super::roles::{RolesAction, RolesUi, roles_body};
 use super::routing::{RouteAction, RoutingUi, routing_body};
 use crate::model::bindings::Bindings;
@@ -36,6 +30,7 @@ pub(super) const STALE_DRAFT: &str =
     "The settings were changed elsewhere. This draft is checked against them when they arrive.";
 pub(super) const PROFILE_GONE: &str = "This role profile was removed elsewhere, so these edits cannot be saved. Discard them to continue.";
 const SYNCING: &str = "Waiting for the saved settings";
+pub(super) const UNCONFIRMED: &str = "Save not confirmed. The settings may have changed after saving. Re-read settings and check what was saved.";
 
 pub(super) struct Seeded<M> {
     pub model: M,
@@ -204,6 +199,13 @@ struct Origin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ViewRequest {
     pub profile: Option<String>,
+    confirms_save: bool,
+}
+
+impl ViewRequest {
+    fn profile_name(&self) -> &str {
+        self.profile.as_deref().unwrap_or(DEFAULT_ROLE_PROFILE)
+    }
 }
 
 /// Why a view was not read.
@@ -233,6 +235,9 @@ pub(super) struct Modal {
     reseed_to: Option<Option<String>>,
     /// The save that worked, until the view that follows it is in.
     awaiting: Option<Awaiting>,
+    /// A finished confirmation attempt, pending the user's review (not another confirmation).
+    unconfirmed: Option<ModalJob>,
+    review_refresh: Option<OperationId>,
 }
 
 /// A save the core accepted: what it was, and the revision of the file it wrote, which the view
@@ -266,6 +271,8 @@ impl Modal {
             in_flight: false,
             reseed_to: None,
             awaiting: None,
+            unconfirmed: None,
+            review_refresh: None,
         }
     }
 
@@ -315,11 +322,20 @@ impl Modal {
         }
         let profile = self.wanted.take()?;
         self.in_flight = true;
-        Some(ViewRequest { profile })
+        Some(ViewRequest {
+            profile,
+            confirms_save: self.awaiting.is_some(),
+        })
     }
 
-    /// A reconnect drops what was asked: the view is asked for again.
+    /// A reconnect drops what was asked. It ends a confirmation attempt; an
+    /// ordinary read can be reissued.
     pub(super) fn view_lost(&mut self) {
+        if let Some(awaiting) = self.awaiting.take() {
+            self.in_flight = false;
+            self.unconfirm(awaiting.job, None);
+            return;
+        }
         if self.in_flight {
             self.in_flight = false;
             if self.wanted.is_none() {
@@ -338,20 +354,148 @@ impl Modal {
         });
     }
 
-    /// The core's answer to a [`ViewRequest`]. An answer that arrives after a newer need arose
-    /// is dropped: that need is asked for next.
+    /// The core's answer to a [`ViewRequest`]. Returns the final notice for a
+    /// confirmation attempt (empty when the modal instead shows the review warning).
     pub(super) fn view_arrived(
         &mut self,
         request: &ViewRequest,
         result: Result<BindingSettingsView, ViewError>,
-    ) {
+        save_pending: bool,
+    ) -> Option<String> {
         self.in_flight = false;
-        if self.wanted.is_some() {
-            return;
+        if save_pending {
+            // Do not even rebase unrelated drafts: a rename can change their references,
+            // and a newly created route can look like a conflict with its own draft.
+            self.wanted.get_or_insert_with(|| request.profile.clone());
+            return None;
+        }
+        if request.confirms_save
+            && let Some(awaiting) = self.awaiting.take()
+        {
+            let bindings = result
+                .ok()
+                .filter(|view| view.problem.is_none() && view.profile == request.profile_name())
+                .map(Bindings::new);
+            if let Some(bindings) = bindings
+                .as_ref()
+                .filter(|view| awaiting.wrote.as_ref() == Some(view.revision()))
+            {
+                if self.reseed_to.take().is_some() {
+                    self.reseed(bindings);
+                } else {
+                    self.adopt(Some(&awaiting.job), bindings.clone());
+                }
+                return Some(awaiting.job.notice());
+            }
+            self.unconfirm(awaiting.job, bindings);
+            return Some(String::new());
+        }
+        // Only a read issued after Ready can settle the save, even if a read
+        // from before Ready happens to carry the same revision.
+        if self.awaiting.is_some() || self.wanted.is_some() {
+            return None;
+        }
+        if self.unconfirmed.is_some() {
+            self.review(request, result);
+            return None;
         }
         match result {
             Ok(view) => self.accept(request, view),
             Err(error) => self.refused(&error),
+        }
+        None
+    }
+
+    fn unconfirm(&mut self, job: ModalJob, bindings: Option<Bindings>) {
+        self.reseed_to = None;
+        self.wanted = None;
+        if let Some(bindings) = bindings
+            && self.session_profile().as_deref() == Some(bindings.profile())
+        {
+            // Ordinary rebase only: not a save confirmation and no draft reference moves.
+            self.adopt(None, bindings);
+            self.mark_unconfirmed(&job);
+        }
+        self.unconfirmed = Some(job);
+    }
+
+    fn mark_unconfirmed(&mut self, job: &ModalJob) {
+        match job {
+            ModalJob::Route { key, .. } | ModalJob::RouteDeleted(key) => {
+                if let Some(routing) = &mut self.routing {
+                    if routing.model.route_is_dirty(key) {
+                        routing.model.conflicted.insert(key.clone());
+                    } else {
+                        // An identical new route can be clean after rebase. There is no
+                        // draft to discard; only the review warning should remain.
+                        routing.model.conflicted.remove(key);
+                        if routing.model.pending_new_route.as_ref() == Some(key) {
+                            routing.model.pending_new_route = None;
+                        }
+                    }
+                }
+            }
+            ModalJob::Role(address) => {
+                if let Some(roles) = &mut self.roles
+                    && role_named(address).is_some_and(|role| roles.model.role_is_dirty(role))
+                {
+                    roles.model.conflicted.insert(address);
+                }
+            }
+            ModalJob::Created(_) | ModalJob::Deleted(_) => {}
+        }
+    }
+
+    pub(super) fn needs_review(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
+    pub(super) fn can_reread(&self) -> bool {
+        self.needs_review()
+            && self.review_refresh.is_none()
+            && !self.in_flight
+            && self.wanted.is_none()
+    }
+
+    pub(super) fn refresh_started(&mut self, id: OperationId) {
+        self.review_refresh = Some(id);
+    }
+
+    pub(super) fn refresh_ended(&mut self, id: &OperationId, ready: bool) {
+        if self.review_refresh.as_ref() != Some(id) {
+            return;
+        }
+        self.review_refresh = None;
+        if ready {
+            self.want_current();
+        }
+    }
+
+    /// The user re-read the current view, not the old save. A readable view
+    /// allows editing again, leaving any conflicting drafts to Discard.
+    fn review(&mut self, request: &ViewRequest, result: Result<BindingSettingsView, ViewError>) {
+        match result {
+            Ok(view) if view.problem.is_none() && view.profile == request.profile_name() => {
+                let bindings = Bindings::new(view);
+                if self.session_profile().as_deref() == Some(bindings.profile()) {
+                    self.adopt(None, bindings);
+                    if let Some(job) = self.unconfirmed.take() {
+                        self.mark_unconfirmed(&job);
+                    }
+                } else if !self.dirty() && request.profile.is_none() {
+                    self.reseed(&bindings);
+                    self.unconfirmed = None;
+                }
+            }
+            Err(error) if error.code == Some(ErrorCode::NotFound) && request.profile.is_some() => {
+                if self.dirty() {
+                    self.refused(&error);
+                } else {
+                    // The old profile is gone; show the default once it can be read.
+                    self.wanted = Some(None);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -365,33 +509,21 @@ impl Modal {
         }
         if let Some(problem) = view.problem {
             self.reseed_to = None;
-            self.awaiting = None;
             self.unreadable(&view.revision, problem);
             return;
         }
         let bindings = Bindings::new(view);
         if self.reseed_to.take().is_some() || self.routing.is_none() {
-            self.awaiting = None;
             self.unavailable = None;
             self.reseed(&bindings);
             return;
         }
         if self.session_profile().as_deref() != Some(bindings.profile()) {
-            // A view of a profile the screens do not show (they were reseeded since): the save
-            // still waits for the view of its own profile.
+            // A view of a profile the screens do not show (they were reseeded since).
             self.want_current();
             return;
         }
-        let awaiting = self.awaiting.take();
-        // The saved item stops being a draft only when the view holds what was sent: it is the
-        // file the save wrote, or another revision that has the same value. A view of a file
-        // someone else changed since leaves the draft, which is then compared with that file
-        // like any other draft and shown as changed elsewhere when it differs.
-        let confirmed = awaiting
-            .as_ref()
-            .filter(|awaiting| self.confirms(awaiting, &bindings))
-            .map(|awaiting| &awaiting.job);
-        self.adopt(confirmed, bindings);
+        self.adopt(None, bindings);
     }
 
     /// The file cannot be edited here: nothing is seeded, or the screens keep their drafts
@@ -416,7 +548,6 @@ impl Modal {
 
     fn refused(&mut self, error: &ViewError) {
         let reseeding = self.reseed_to.take().is_some();
-        let awaiting = self.awaiting.take();
         if self.routing.is_none() {
             self.unavailable = Some(Unavailable {
                 at: self.known.clone(),
@@ -438,14 +569,6 @@ impl Modal {
                 self.wanted = Some(None);
             }
             return;
-        }
-        if awaiting.is_some() {
-            // The write is in the file but its view is not here: the drafts wait for a view of
-            // the next snapshot instead of being saved over a revision they cannot quote.
-            if let Some(routing) = &mut self.routing {
-                routing.model.conflict = Some(STALE_DRAFT.to_owned());
-            }
-            self.roles_stale = Some(STALE_DRAFT.to_owned());
         }
         if let Some(routing) = &mut self.routing {
             routing.model.validation_error = Some(error.message.clone());
@@ -486,7 +609,7 @@ impl Modal {
         let moved = |held: &Bindings| held.revision() != &snapshot.revision;
         let routing_moved = self.routing.as_ref().is_some_and(|r| moved(&r.bindings));
         let roles_moved = self.roles.as_ref().is_some_and(|r| moved(&r.bindings));
-        if routing_moved || roles_moved {
+        if !self.needs_review() && (routing_moved || roles_moved) {
             self.want_current();
         }
     }
@@ -516,7 +639,7 @@ impl Modal {
         }
     }
 
-    /// A save worked: the screens hold still until the view that holds it is in.
+    /// A save reached Ready: the screens hold still until the first read asked after it.
     /// `wrote`: the revision of the file the save wrote, when the core said which.
     pub(super) fn saved(&mut self, job: &ModalJob, wrote: Option<SettingsRevision>) {
         match job {
@@ -529,26 +652,6 @@ impl Modal {
             wrote,
         });
         self.want_current();
-    }
-
-    /// Whether `bindings` holds the item `awaiting` saved. The screens do not change while a
-    /// save waits, so the draft is what was sent.
-    fn confirms(&self, awaiting: &Awaiting, bindings: &Bindings) -> bool {
-        if awaiting.wrote.as_ref() == Some(bindings.revision()) {
-            return true;
-        }
-        match &awaiting.job {
-            ModalJob::Route { key, name, .. } => self
-                .routing
-                .as_ref()
-                .is_some_and(|routing| bindings.holds_route(&routing.model, key, name)),
-            ModalJob::RouteDeleted(key) => !bindings.has_route(key),
-            ModalJob::Role(address) => self
-                .roles
-                .as_ref()
-                .is_some_and(|roles| bindings.holds_role(&roles.model, address)),
-            ModalJob::Created(_) | ModalJob::Deleted(_) => true,
-        }
     }
 
     fn adopt(&mut self, job: Option<&ModalJob>, bindings: Bindings) {
@@ -610,7 +713,7 @@ impl Modal {
             }
             return None;
         }
-        let busy = busy || self.syncing();
+        let busy = busy || self.syncing() || self.needs_review();
         match self.tab {
             SettingsTab::Providers => None,
             SettingsTab::Routing => {
@@ -651,7 +754,7 @@ impl Modal {
     /// Agent Roles edit the same profile (a change reseeds both), and Providers shows it muted,
     /// since a provider does not belong to a profile.
     pub(super) fn header_profile(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<ModalSave> {
-        let locked = self.dirty() || self.syncing();
+        let locked = self.dirty() || self.syncing() || self.needs_review();
         let fallback = self.session_profile();
         let picker = match self.tab {
             SettingsTab::Routing => self
@@ -707,10 +810,11 @@ impl Modal {
                 let syncing = self.syncing();
                 Some(FooterState {
                     save_label: "Save routing",
-                    can_save: selected_dirty && !blocked && !syncing,
+                    can_save: selected_dirty && !blocked && !syncing && !self.needs_review(),
                     can_discard: selected_dirty && !syncing,
-                    why_not: (selected_dirty && syncing)
-                        .then_some(SYNCING)
+                    why_not: (selected_dirty && self.needs_review())
+                        .then_some(UNCONFIRMED)
+                        .or((selected_dirty && syncing).then_some(SYNCING))
                         .or((selected_dirty && blocked).then_some(
                             "Changed elsewhere: discard these edits to use the saved route",
                         ))
@@ -739,10 +843,11 @@ impl Modal {
                 let syncing = self.syncing();
                 Some(FooterState {
                     save_label: "Save role",
-                    can_save: selected_dirty && !blocked && !syncing,
+                    can_save: selected_dirty && !blocked && !syncing && !self.needs_review(),
                     can_discard: selected_dirty && !syncing,
-                    why_not: (selected_dirty && syncing)
-                        .then_some(SYNCING)
+                    why_not: (selected_dirty && self.needs_review())
+                        .then_some(UNCONFIRMED)
+                        .or((selected_dirty && syncing).then_some(SYNCING))
                         .or((selected_dirty && blocked).then_some(
                             "Changed elsewhere: discard these edits to use the saved role",
                         ))
@@ -796,7 +901,7 @@ impl Modal {
     }
 
     fn save_route(&mut self) -> Option<ModalSave> {
-        if self.syncing() {
+        if self.syncing() || self.needs_review() {
             return None;
         }
         let routing = self.routing.as_mut()?;
@@ -839,7 +944,7 @@ impl Modal {
     }
 
     fn save_role(&mut self) -> Option<ModalSave> {
-        if self.roles_stale.is_some() || self.syncing() {
+        if self.roles_stale.is_some() || self.syncing() || self.needs_review() {
             return None;
         }
         let roles = self.roles.as_mut()?;
@@ -870,7 +975,7 @@ impl Modal {
     }
 
     fn delete_route(&mut self, key: &str) -> Option<ModalSave> {
-        if self.syncing() {
+        if self.syncing() || self.needs_review() {
             return None;
         }
         let routing = self.routing.as_mut()?;

@@ -35,24 +35,6 @@ impl Bindings {
         RoleProfilePicker::new(self.view.profiles.clone(), Some(&self.view.profile), None)
     }
 
-    /// Whether the file has a route named `name`.
-    pub fn has_route(&self, name: &str) -> bool {
-        self.view.routes.iter().any(|route| route.name == name)
-    }
-
-    /// Whether the file holds, as route `name`, the candidates the draft of route `key` has.
-    pub fn holds_route(&self, model: &RoutingSettingsModel, key: &str, name: &str) -> bool {
-        let fresh = RoutingSettingsModel::seed_from_view(&self.view).routes;
-        model.routes.contains_key(key) && model.routes.get(key) == fresh.get(name)
-    }
-
-    /// Whether the file holds the binding, categories included, that the draft has for the role
-    /// at `address`: the values compare as the numbers and lists they are.
-    pub fn holds_role(&self, model: &RoleSettingsModel, address: &str) -> bool {
-        let fresh = RoleSettingsModel::seed_from_view(&self.view).agents;
-        role_eq(&model.agents, &fresh, address)
-    }
-
     pub fn seed_routing(&self) -> RoutingSettingsModel {
         let mut model = RoutingSettingsModel::seed_from_view(&self.view);
         model.profiles = self.picker();
@@ -147,6 +129,7 @@ impl Bindings {
         model.agents.rename_routes(renames);
         model.base_agents.rename_routes(renames);
         if let Some(address) = saved {
+            copy_role(&mut model.agents, &fresh, address);
             copy_role(&mut model.base_agents, &fresh, address);
         }
         let dirty = model.dirty_roles();

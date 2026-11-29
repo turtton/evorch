@@ -139,6 +139,10 @@ fn click(window: &mut Window, label: &str) {
 /// and the profile control, which is held while the view is awaited, is enabled again.
 async fn settled(window: &mut Window) {
     until(window, |w| {
+        assert!(
+            !shows(w, "Save not confirmed"),
+            "with no other writer, the view must confirm the Ready revision"
+        );
         !shows(w, "Working")
             && !shows(w, "Unsaved")
             && w.query_by_label("Profile menu")
