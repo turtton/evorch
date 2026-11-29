@@ -236,6 +236,12 @@ fn decode_output(
         match item["type"].as_str() {
             Some("web_search_call") => {
                 if item["status"] != "completed" || !dialect.valid_call_id(item["id"].as_str()) {
+                    // The probing dialect needs one eligible call, so another call that is
+                    // unfinished or unnamed is left out (with its sources) and cannot be
+                    // the basis of a success. Codex rejects the whole output.
+                    if dialect.probe_compatibility {
+                        continue;
+                    }
                     return Err(dialect.invalid("call is not completed"));
                 }
                 searched = true;

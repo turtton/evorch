@@ -866,3 +866,103 @@ async fn a_timeout_while_reading_a_400_body_is_a_timeout() {
         "{result:?}"
     );
 }
+
+// Given: 2xx responses that declare no Content-Type, with SSE-looking lines inside markup or
+//        a JSON value that the SSE parser would otherwise find frames in
+// When: the search reads them
+// Then: a document is refused before any frame is judged (a provider error, no fallback),
+//       while a real stream without the header is still read, whatever blank lines or
+//       comments come first
+#[tokio::test]
+async fn a_body_without_a_content_type_is_refused_only_when_it_is_a_document() {
+    let text_only = completed(json!([plain_message()]));
+    let sse_lines = format!("data: {text_only}\n\n");
+    let documents = [
+        (
+            "HTML with an example in <pre>",
+            format!("<html><body><pre>\n{sse_lines}</pre></body></html>"),
+        ),
+        (
+            "doctype after blank lines",
+            format!("\r\n \n<!doctype html>\n<pre>\n{sse_lines}</pre>"),
+        ),
+        ("JSON object", format!("{{\"note\":\"x\"}}\n{sse_lines}")),
+        ("JSON array", format!("[\n\"x\"\n]\n{sse_lines}")),
+    ];
+    for (name, body) in documents {
+        let (base, server) = serve_once(http_reply("200 OK", &[], &body), false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(HostedWebSearchError::Provider(_))),
+            "{name}: {result:?}"
+        );
+    }
+
+    let compatible = completed(json!([search_call(), message()]));
+    let streams = [
+        ("plain stream", format!("data: {compatible}\n\n")),
+        (
+            "leading blank lines",
+            format!("\n\r\ndata: {compatible}\n\n"),
+        ),
+        (
+            "leading comment",
+            format!(": keep-alive\n\ndata: {compatible}\n\n"),
+        ),
+        (
+            "event field first",
+            format!("event: response.completed\ndata: {compatible}\n\n"),
+        ),
+    ];
+    for (name, body) in streams {
+        let (base, server) = serve_once(http_reply("200 OK", &[], &body), false, None).await;
+        let result = search_at(&base).await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().citations.len(), 2, "{name}");
+    }
+}
+
+// Given: a response with a completed, named call and a safe citation, next to a call that
+//        is unfinished or unnamed
+// When: the search is judged
+// Then: the unqualified call and its sources are left out and the search succeeds on the
+//       qualified one; with no qualified call at all the search is unconfirmed
+#[tokio::test]
+async fn a_call_that_does_not_qualify_is_left_out_of_a_success() {
+    let unfinished = json!({"type":"web_search_call","id":"ws-2","status":"in_progress",
+        "action":{"type":"search","sources":[{"type":"url","url":"https://unfinished.example/x"}]}});
+    let unnamed = json!({"type":"web_search_call","id":" ","status":"completed",
+        "action":{"type":"search","sources":[{"type":"url","url":"https://unnamed.example/x"}]}});
+    for (name, other) in [
+        ("unfinished", unfinished.clone()),
+        ("unnamed", unnamed.clone()),
+    ] {
+        for order in [0, 1] {
+            let output = if order == 0 {
+                json!([search_call(), other.clone(), message()])
+            } else {
+                json!([other.clone(), search_call(), message()])
+            };
+            let (result, _) = search(stream(sse([completed(output)])), None).await;
+            let response = result.unwrap_or_else(|e| panic!("{name} {order}: {e:?}"));
+            let urls: Vec<_> = response.citations.iter().map(|c| c.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                ["https://docs.rs", "https://rust-lang.org/release"],
+                "{name}"
+            );
+        }
+    }
+
+    let (result, server) = search(
+        stream(sse([completed(json!([unfinished, unnamed, message()]))])),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(HostedWebSearchError::Unsupported)),
+        "{result:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

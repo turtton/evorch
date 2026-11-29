@@ -168,6 +168,14 @@ fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
     })
 }
 
+/// The first non-blank byte of a body with no Content-Type. An event stream starts with a
+/// field name or a comment, never with markup or a JSON value, so a body that does is a
+/// document and is refused before the SSE parser (which skips lines it cannot read) can
+/// find frames inside it.
+fn looks_like_document(first: u8) -> bool {
+    matches!(first, b'<' | b'{' | b'[')
+}
+
 fn wire_request(request: &HostedWebSearchRequest) -> Value {
     json!({
         "model": request.model,
@@ -230,10 +238,15 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             }
             // Only an event stream is judged as one: a JSON or HTML body (even one that
             // contains SSE-looking lines) is not a search response. A response without a
-            // Content-Type is read as a stream, as the endpoint's own streams may omit it.
+            // Content-Type is not refused for that, as the endpoint's own streams may omit
+            // it, but its body is looked at before any frame is read (see `looks_like_document`).
             if !is_event_stream(response.headers()) {
                 return Err(DIALECT.incompatible("response is not an event stream"));
             }
+            let mut undeclared = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_none();
             let mut stream = response.bytes_stream();
             let mut parser = SseParser::new();
             let mut search = SearchStream::new(request.max_results, DIALECT);
@@ -252,6 +265,12 @@ impl HostedWebSearch for OpenAiCompatibleClient {
             // response, is a provider error and never a request for the fallback.
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(map_request_error).map_err(sanitize)?;
+                if undeclared && let Some(first) = chunk.iter().find(|b| !b.is_ascii_whitespace()) {
+                    if looks_like_document(*first) {
+                        return Err(DIALECT.incompatible("response is not an event stream"));
+                    }
+                    undeclared = false;
+                }
                 // Dispatch complete frames before looking at later bytes so a corrupt
                 // trailing frame in the same chunk cannot hide completed usage.
                 for line in chunk.split_inclusive(|byte| *byte == b'\n') {
