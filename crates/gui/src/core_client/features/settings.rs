@@ -48,15 +48,17 @@ mod modal;
 mod model_fetch;
 mod model_shell;
 mod provider_form;
+mod provider_policy;
 mod providers;
 mod roles;
 mod routing;
 mod rows;
-use self::providers::{LoginAfterSave, ProviderAction, form_edited};
+use self::providers::{LoginAfterSave, ProviderAction};
 use feature_options::FeatureOptions;
 use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
 use provider_form::{FormAction, FormKind, ProviderForm};
+use provider_policy::Operation as ProviderOperation;
 
 /// What a menu or a button elsewhere asks of the settings screens. It is applied by the
 /// window (`apply_effect`); nothing of it is a protocol message.
@@ -97,6 +99,13 @@ struct Draft {
     based_on: SettingsRevision,
 }
 
+struct PendingProviderSave {
+    id: OperationId,
+    serial: u64,
+    name: String,
+    observed_gone: bool,
+}
+
 /// A provider save that worked while the snapshot held may still be the one from before it.
 /// Until a snapshot asked after the save is in, no provider form is made from that snapshot and
 /// the saved form (if it is still open) is read-only; then the provider is opened from the
@@ -134,10 +143,7 @@ pub struct SettingsFeature {
     snapshot_in_flight: bool,
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
-    provider_saving: Option<OperationId>,
-    /// The form the running provider save was made from: only that form is kept as saved when it
-    /// ends.
-    saving_form: Option<u64>,
+    provider_saving: Option<PendingProviderSave>,
     /// A provider save that worked, until a snapshot asked after it arrives.
     saved_write: Option<SavedWrite>,
     form_serial: u64,
@@ -145,8 +151,6 @@ pub struct SettingsFeature {
     features: FeatureOptions,
     /// The provider selected in the Providers list (the form edits it), when one is.
     selected: Option<String>,
-    /// The name the running provider save writes: it is selected when the save worked.
-    saving_name: Option<String>,
     login_after_save: Option<LoginAfterSave>,
     /// The model fetch of the provider being edited, and the fetches whose result is to be read.
     fetch: Option<Fetch>,
@@ -183,12 +187,10 @@ impl Default for SettingsFeature {
             snapshot_in_flight: false,
             form: None,
             provider_saving: None,
-            saving_form: None,
             saved_write: None,
             form_serial: 0,
             features: FeatureOptions::default(),
             selected: None,
-            saving_name: None,
             login_after_save: None,
             fetch: None,
             read_models: Vec::new(),
@@ -327,14 +329,13 @@ impl SettingsFeature {
     /// Roles draft, or a provider form that differs from what it was opened as.
     fn modal_dirty(&self) -> bool {
         self.modal.as_ref().is_some_and(Modal::dirty)
-            || self.form.as_ref().is_some_and(|form| {
-                // Without a snapshot (a reconnect) the edits cannot be measured: keep them.
-                form.deleted
-                    || self
-                        .snapshot
-                        .as_ref()
-                        .map_or(!form.saved, |snapshot| form_edited(snapshot, form))
-            })
+            || !self
+                .provider_decision(
+                    &self.provider_state(self.snapshot.as_ref()),
+                    ProviderOperation::CloseWithoutConfirmation,
+                    self.form.as_ref(),
+                )
+                .allowed()
     }
 
     /// The × icon, Esc or the backdrop: closes at once, or asks first when edits are unsaved. A
@@ -380,10 +381,7 @@ impl SettingsFeature {
             id,
             "The result of the fetch could not be confirmed. Fetch again.",
         );
-        if self.provider_saving.as_ref() == Some(id) {
-            self.provider_saving = None;
-            self.saving_name = None;
-        }
+        self.finish_provider_save(id, false, None);
         self.stale = true;
         self.status =
             "The result of the operation could not be confirmed (the core may have restarted). Check what was saved; your edits are kept."
@@ -474,33 +472,8 @@ impl SettingsFeature {
         {
             modal.refresh_ended(&id, state == OperationState::Ready);
         }
-        if state.is_final() && self.provider_saving.as_ref() == Some(&id) {
-            self.provider_saving = None;
-            // A refused save keeps what was typed. So does a saved one: the snapshot may still
-            // be the one from before the save, and a form opened from it would look edited
-            // against the newer snapshot and never follow it. The saved form stays as it is,
-            // read-only and not counted as edited, and nothing is opened from the snapshot
-            // held now; the provider is opened from the first snapshot asked after the save.
-            let saved_form = self.saving_form.take();
-            let saved_name = self.saving_name.take();
-            let worked = matches!(state, OperationState::Ready);
-            if worked {
-                let mut kept = None;
-                if let Some(form) = &mut self.form
-                    && Some(form.serial) == saved_form
-                {
-                    form.saved = true;
-                    form.original.clone_from(&saved_name);
-                    form.based_on.clone_from(&revision);
-                    self.selected.clone_from(&saved_name);
-                    kept = Some(form.serial);
-                }
-                self.saved_write = Some(SavedWrite {
-                    name: saved_name,
-                    form: kept,
-                });
-            }
-            self.provider_save_ended(&id, worked);
+        if state.is_final() {
+            self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
         }
         match state {
             OperationState::Pending => {}
@@ -619,39 +592,8 @@ impl SettingsFeature {
         if let Some(modal) = &mut self.modal {
             modal.follow(&snapshot);
         }
-        self.mark_deleted_form(&snapshot);
+        self.ensure_selection(Some(&snapshot), true);
         self.snapshot = Some(snapshot);
-    }
-
-    /// Marks the open form as deleted when its provider is gone from `snapshot` and the form has
-    /// edits (against the snapshot it was opened from; with none, after a reconnect, it is
-    /// kept). An unedited form is dropped by `ensure_selection`. A list that did not load says
-    /// nothing about deletion. The mark stays when a provider of that name is created again:
-    /// that is not the provider the edits were made on. The form is then selected by no
-    /// provider and ends with Discard or Keep as a new provider.
-    fn mark_deleted_form(&mut self, snapshot: &SettingsSnapshot) {
-        if snapshot.problem.is_some() {
-            return;
-        }
-        let Some(form) = self
-            .form
-            .as_mut()
-            .filter(|form| !form.saved && !form.deleted)
-        else {
-            return;
-        };
-        let Some(name) = &form.original else {
-            return;
-        };
-        if !snapshot.providers.iter().any(|p| &p.name == name)
-            && self
-                .snapshot
-                .as_ref()
-                .is_none_or(|old| form_edited(old, form))
-        {
-            form.deleted = true;
-            self.selected = None;
-        }
     }
 
     fn send(&mut self, ctx: &mut FeatureContext<'_>, command: SettingsCommand) {
@@ -872,10 +814,7 @@ impl Feature for SettingsFeature {
                         if let Some(modal) = &mut self.modal {
                             modal.refresh_ended(&id, false);
                         }
-                        if self.provider_saving.as_ref() == Some(&id) {
-                            self.provider_saving = None;
-                            self.saving_name = None;
-                        }
+                        self.finish_provider_save(&id, false, None);
                     }
                 }
             },
@@ -887,6 +826,8 @@ impl Feature for SettingsFeature {
         if !visibility.available {
             return;
         }
+        // Synchronize the auth projection independently of the form, just like the settings
+        // snapshot below. This does not use a draft name or authorize a credential action.
         self.auth
             .maintain(ctx, self.modal_tab() == Some(SettingsTab::Providers));
         self.start_login_after_save(ctx);
@@ -952,5 +893,7 @@ impl Feature for SettingsFeature {
 
 #[cfg(test)]
 mod modal_tests;
+#[cfg(test)]
+mod provider_policy_tests;
 #[cfg(test)]
 pub(in crate::core_client::features) mod tests;

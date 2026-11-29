@@ -70,12 +70,9 @@ impl SettingsFeature {
                 }
             }
             ModalPart::NavFooter => reload = nav_footer(ui, snapshot.as_ref(), busy),
-            ModalPart::Body { height } => match (tab, &snapshot) {
-                (SettingsTab::Providers, Some(snapshot)) => {
-                    provider_action = self.providers_body(ui, ctx, snapshot, busy, height);
-                }
-                (SettingsTab::Providers, None) => {
-                    ui.label("Loading settings…");
+            ModalPart::Body { height } => match tab {
+                SettingsTab::Providers => {
+                    provider_action = self.providers_body(ui, ctx, snapshot.as_ref(), height);
                 }
                 _ => {
                     if let Some(modal) = &mut self.modal {
@@ -124,8 +121,8 @@ impl SettingsFeature {
             Some(CloseAnswer::KeepEditing) => self.confirm_close = false,
             None => {}
         }
-        if let (Some(action), Some(snapshot)) = (provider_action, &snapshot) {
-            self.apply_provider_action(ctx, snapshot, action);
+        if let Some(action) = provider_action.filter(|_| self.modal.is_some()) {
+            self.apply_provider_action(ctx, action);
             egui_ctx.request_repaint();
         }
         if let Some(save) = save {
@@ -219,7 +216,7 @@ impl SettingsFeature {
         let mut provider = None;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if providers {
-                provider = self.provider_buttons(ui, busy);
+                provider = self.provider_buttons(ui);
             }
             if let Some(section) = &section {
                 let save = ui

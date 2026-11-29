@@ -32,15 +32,9 @@ impl SettingsFeature {
     pub(super) fn start_fetch(
         &mut self,
         ctx: &mut FeatureContext<'_>,
-        snapshot: &SettingsSnapshot,
+        revision: &SettingsRevision,
         provider: String,
     ) {
-        if matches!(
-            self.fetch.as_ref().map(|fetch| &fetch.phase),
-            Some(FetchPhase::Running)
-        ) {
-            return;
-        }
         let operation_id = new_operation();
         self.fetch = Some(Fetch {
             provider: provider.clone(),
@@ -51,7 +45,7 @@ impl SettingsFeature {
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
                 operation_id,
-                expected_revision: snapshot.revision.clone(),
+                expected_revision: revision.clone(),
                 provider,
             }),
         );
@@ -131,30 +125,24 @@ impl SettingsFeature {
         &self,
         ui: &mut egui::Ui,
         name: Option<&str>,
-        busy: bool,
+        can_fetch: bool,
     ) -> Option<ProviderAction> {
         let mut action = None;
-        let running = matches!(
-            self.fetch.as_ref().map(|fetch| &fetch.phase),
-            Some(FetchPhase::Running)
-        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let button = ui.add_enabled(
-                name.is_some() && !busy && !running,
+                can_fetch,
                 egui::Button::new(icons::with_icon(icons::CLOUD_ARROW_DOWN, "Fetch models")),
             );
             accessible(&button, "Fetch models");
             let button = if name.is_none() {
                 button.on_disabled_hover_text(
-                    "Save the provider first: models are fetched with its saved settings.",
+                    "Models are fetched only for a provider with current saved settings.",
                 )
             } else {
                 button
             };
-            if button.clicked()
-                && let Some(name) = name
-            {
-                action = Some(ProviderAction::FetchModels(name.to_owned()));
+            if button.clicked() {
+                action = Some(ProviderAction::FetchModels);
             }
             if let Some(Fetch {
                 provider,

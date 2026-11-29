@@ -1404,6 +1404,127 @@ fn a_list_that_did_not_load_is_not_a_deletion() {
     );
 }
 
+// Given: an existing draft and a snapshot with a newer revision but no trustworthy list
+// Then: no operation can send a command or replace it, but it can still be discarded
+#[test]
+fn an_unavailable_provider_list_does_not_look_empty_or_allow_reopening() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    read_snapshot(
+        &mut screen,
+        'b',
+        vec![],
+        Some(SettingsProblem::InvalidConfig),
+    );
+    screen.get_by_label_contains("Provider list unavailable");
+    assert!(screen.query_by_label("0 PROVIDERS").is_none());
+    for label in [
+        "Save",
+        "Add",
+        "Reopen with the latest settings",
+        "Fetch models",
+    ] {
+        assert!(
+            screen.get_by_label(label).accesskit_node().is_disabled(),
+            "{label}"
+        );
+    }
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    assert!(settings_asked(&mut screen).is_empty());
+    assert!(
+        !screen
+            .get_by_label("Discard")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.get_by_label("Discard").click();
+    screen.run_steps(4);
+    assert!(
+        screen
+            .query_by_role_and_label(Role::MultilineTextInput, "Excluded models")
+            .is_none()
+    );
+}
+
+// Given: a Fetch from the original provider, whose reply arrives after that provider is deleted
+// Then: the fetch cannot follow the draft through recreation, Keep as new or a subsequent save
+#[test]
+fn a_fetch_result_cannot_follow_a_deleted_draft_to_another_provider() {
+    let mut screen = loaded('a');
+    open_modal(&mut screen, "Providers");
+    edit_provider(&mut screen);
+    let fetch = start_fetch(&mut screen);
+    screen.state_mut().feature.event(&completed(view(
+        &fetch.operation_id,
+        SettingsOperationKind::FetchProviderModels,
+        OperationState::Ready,
+    )));
+    let read = settings_asked(&mut screen);
+    let read = read
+        .iter()
+        .find(|a| {
+            matches!(
+                query_of_or_none(a),
+                Some(Query::Settings(SettingsQuery::GetProviderModels { .. }))
+            )
+        })
+        .expect("fetch result was requested")
+        .tag;
+    read_snapshot_without_providers(&mut screen);
+    read_snapshot(&mut screen, 'c', vec![provider("local")], None);
+    answer(
+        &mut screen,
+        read,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
+            candidates(&fetch.operation_id, &["old-candidate"], false),
+        )))),
+    );
+    assert!(
+        screen
+            .get_by_label("Fetch models")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(screen.query_by_label("old-candidate").is_none());
+
+    // Keep the orphan, remove the recreated profile, then save the draft under its original name.
+    screen.get_by_label("Keep as a new provider").scroll_to_me();
+    screen.run();
+    screen.get_by_label("Keep as a new provider").click();
+    screen.run_steps(4);
+    read_snapshot(&mut screen, 'd', vec![], None);
+    // A stale new draft can only save once explicitly reopened against the readable list.
+    assert!(screen.get_by_label("Save").accesskit_node().is_disabled());
+    screen
+        .get_by_label("Reopen with the latest settings")
+        .scroll_to_me();
+    screen.run();
+    screen
+        .get_by_label("Reopen with the latest settings")
+        .click();
+    screen.run_steps(4);
+    assert_eq!(excluded_models_shown(&screen).as_deref(), Some("x"));
+    screen.get_by_label("Save").click();
+    let request = settings_asked(&mut screen);
+    let save = provider_save(&request[0]);
+    assert_eq!(save.original_name, None);
+    assert_eq!(save.expected_revision, revision('d'));
+    let mut ready = saved_provider_view(&save);
+    ready.revision = Some(revision('e'));
+    screen.state_mut().feature.event(&completed(ready));
+    let read = settings_asked(&mut screen);
+    answer_read_with(&mut screen, &read[0], 'e', "x");
+    assert!(
+        !screen
+            .get_by_label("Fetch models")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(screen.query_by_label("old-candidate").is_none());
+    assert!(screen.query_by_label_contains("Fetched").is_none());
+}
+
 // Given: unsaved edits, whether of a deleted provider or of one that is still there
 // When: the connection is lost (the snapshot is dropped) and the modal is asked to close
 // Then: closing asks first instead of dropping the edits
@@ -1906,10 +2027,7 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
         .event(&completed(saved_provider_view(&save)));
     screen.run_steps(4);
     assert!(
-        screen
-            .get_by_label("Add selected (1)")
-            .accesskit_node()
-            .is_disabled(),
-        "the snapshot that holds the write is not in yet"
+        screen.query_by_label("Add selected (1)").is_none(),
+        "the result no longer belongs to an editable saved provider while the write is settling"
     );
 }
