@@ -53,6 +53,35 @@ fn configured_kimi_credential_is_redacted_without_a_recognizable_prefix() {
 }
 
 #[test]
+fn hosted_gateway_credentials_are_redacted_without_a_recognizable_prefix() {
+    for (name, key) in [
+        (
+            "OPENCODE_API_KEY",
+            "gateway-fixture-without-key-shape-551203",
+        ),
+        (
+            "NEURALWATT_API_KEY",
+            "gateway-fixture-without-key-shape-884417",
+        ),
+    ] {
+        let previous = std::env::var_os(name);
+        // SAFETY: These fixtures are unique and no other test uses these credential names.
+        unsafe { std::env::set_var(name, key) };
+        let redactor = SecretRedactor::from_env();
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert_eq!(
+            redactor.redact(key).text,
+            "[REDACTED:known-credential-value]"
+        );
+    }
+}
+
+#[test]
 fn private_key_scan_handles_unicode_at_its_window_boundary() {
     let source = format!("-----BEGIN {}日本語", "A".repeat(68));
     assert_eq!(SecretRedactor::from_env().redact(&source).text, source);

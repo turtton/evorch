@@ -296,6 +296,8 @@ impl ConfigStore {
                         OpenaiCompatibleKind::KimiSubscription => {
                             ProviderTypeConfig::KimiSubscription
                         }
+                        OpenaiCompatibleKind::OpencodeGo => ProviderTypeConfig::OpenCodeGo,
+                        OpenaiCompatibleKind::Neuralwatt => ProviderTypeConfig::Neuralwatt,
                     },
                     base_url: base_url.clone(),
                     credential: match credential {
@@ -682,6 +684,8 @@ pub(in crate::areas) fn provider_kind(kind: ProviderTypeConfig) -> ProviderKind 
         ProviderTypeConfig::OpenAiCompatible => ProviderKind::OpenaiCompatible,
         ProviderTypeConfig::KimiSubscription => ProviderKind::KimiSubscription,
         ProviderTypeConfig::Cursor => ProviderKind::Cursor,
+        ProviderTypeConfig::OpenCodeGo => ProviderKind::OpencodeGo,
+        ProviderTypeConfig::Neuralwatt => ProviderKind::Neuralwatt,
     }
 }
 
@@ -726,6 +730,80 @@ mod tests {
             workbench_protocol::namespaces::settings::IMAGE_GENERATION_MODEL_PREFIXES,
             config::types::provider::IMAGE_GENERATION_MODEL_PREFIXES
         );
+    }
+
+    // Given: a hosted gateway saved through the typed provider save, under another name
+    // When: the effective configuration is read back
+    // Then: its type, credential reference, models and quota switch are what was saved
+    #[test]
+    fn a_hosted_gateway_saved_under_any_name_keeps_its_type_credential_and_quota_switch() {
+        for (kind, expected, model) in [
+            (
+                OpenaiCompatibleKind::OpencodeGo,
+                ProviderTypeConfig::OpenCodeGo,
+                "kimi-k3",
+            ),
+            (
+                OpenaiCompatibleKind::Neuralwatt,
+                ProviderTypeConfig::Neuralwatt,
+                "nw-small",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let input = ProviderInput::OpenaiCompatible {
+                name: "my-gateway".into(),
+                kind,
+                base_url: "https://gateway.example/v1".into(),
+                credential: CredentialRef::Env {
+                    var: "MY_GATEWAY_KEY".into(),
+                },
+                models: vec![ModelInput {
+                    id: model.into(),
+                    enabled: true,
+                    kind: None,
+                    context_override: None,
+                }],
+                excluded_models: vec!["hidden".into()],
+                default_model: model.into(),
+                show_quota: Some(false),
+            };
+
+            store
+                .save_provider(&store.revision().unwrap(), None, &input)
+                .unwrap();
+
+            let (_, config) = store.effective().unwrap();
+            let profile = &config.providers["my-gateway"];
+            assert_eq!(profile.provider_type, expected);
+            assert_eq!(profile.base_url, "https://gateway.example/v1");
+            assert_eq!(
+                profile.credential,
+                CredentialRefConfig::Env {
+                    var: "MY_GATEWAY_KEY".into()
+                }
+            );
+            assert_eq!(profile.default_model, model);
+            assert_eq!(profile.excluded_models, ["hidden"]);
+            assert!(!profile.show_quota_enabled());
+            assert_eq!(
+                provider_kind(profile.provider_type),
+                match kind {
+                    OpenaiCompatibleKind::OpencodeGo => ProviderKind::OpencodeGo,
+                    _ => ProviderKind::Neuralwatt,
+                }
+            );
+            // The wire names are part of the contract of every client.
+            let wire = serde_json::to_value(provider_kind(profile.provider_type)).unwrap();
+            assert_eq!(
+                wire,
+                if expected == ProviderTypeConfig::OpenCodeGo {
+                    "opencode_go"
+                } else {
+                    "neuralwatt"
+                }
+            );
+        }
     }
 
     #[test]

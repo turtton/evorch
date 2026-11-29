@@ -1,13 +1,13 @@
 //! A search-only Responses exchange. Ordinary chat wire and parsing stay independent.
 
 mod errors;
-mod stream;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::{CodexClient, PROTOCOL, PROVIDER_LABEL, ResponseMode};
+use crate::hosted_search_stream::{SearchDialect, SearchStream};
 use crate::http::{UsageEmitter, map_request_error};
 use crate::observe::AttemptObserver;
 use crate::sse::SseParser;
@@ -15,8 +15,13 @@ use crate::{
     ChatRequest, FinishReason, HostedWebSearch, HostedWebSearchError, HostedWebSearchRequest,
     HostedWebSearchResponse, ProviderAuth,
 };
-use errors::{http_error, invalid, sanitize};
-use stream::SearchStream;
+use errors::{explicit_unsupported, http_error, invalid, sanitize};
+
+const DIALECT: SearchDialect = SearchDialect {
+    label: "Codex",
+    explicit_unsupported,
+    probe_compatibility: false,
+};
 
 #[async_trait]
 impl HostedWebSearch for CodexClient {
@@ -58,7 +63,7 @@ impl HostedWebSearch for CodexClient {
             }
             let mut stream = response.bytes_stream();
             let mut parser = SseParser::new();
-            let mut search = SearchStream::new(request.max_results);
+            let mut search = SearchStream::new(request.max_results, DIALECT);
             let mut on_usage = |usage| {
                 // No await between observing usage and recording it: cancellation
                 // or malformed final content cannot discard a completed call's cost.

@@ -243,7 +243,14 @@ fn the_providers_section_lists_providers_and_confirms_a_delete() {
 
     screen.harness.get_by_label("Add").click();
     screen.harness.run_steps(4);
-    for kind in ["Codex", "Claude", "Cursor", "Kimi"] {
+    for kind in [
+        "Codex",
+        "Claude",
+        "Cursor",
+        "Kimi",
+        "OpenCode Go",
+        "Neuralwatt",
+    ] {
         screen
             .harness
             .get_by_role_and_label(egui::accesskit::Role::Button, kind);
@@ -570,9 +577,7 @@ fn fetch_models_lists_what_the_core_found_and_the_quota_switch_names_its_default
         )
         .scroll_to_me();
     screen.harness.run_steps(8);
-    screen
-        .harness
-        .get_by_label("Default: on for subscription providers");
+    screen.harness.get_by_label("Default: on");
     screen.capture("quota-switch");
 }
 

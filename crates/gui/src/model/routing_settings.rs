@@ -112,7 +112,9 @@ impl RoutingSettingsModel {
                 | Provider::OpenAi
                 | Provider::GithubCopilot
                 | Provider::Openrouter
-                | Provider::OpenAiCompatible => 1,
+                | Provider::OpenAiCompatible
+                | Provider::OpenCodeGo
+                | Provider::Neuralwatt => 1,
             };
             (group, *name)
         });

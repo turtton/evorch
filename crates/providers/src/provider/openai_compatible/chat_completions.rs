@@ -15,6 +15,50 @@ use crate::stream::DeltaStream;
 use crate::wire::openai::{WireChatRequest, WireChatResponse, from_wire_response, to_wire_request};
 
 const CHAT_COMPLETIONS_PROTOCOL: &str = "openai-chat-completions";
+const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+const NEURALWATT_TOOLS_OPT_OUT_HEADER: &str = "x-nw-tools-opt-out";
+
+/// Provider-specific request headers added to ordinary chat requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatHeaders {
+    /// No extra headers.
+    Generic,
+    /// OpenCode Go: client identification and a per-run session.
+    OpenCodeGo,
+    /// Neuralwatt: keep account-side hosted tools out of ordinary chat.
+    Neuralwatt,
+}
+
+impl ChatHeaders {
+    fn apply(
+        self,
+        builder: reqwest::RequestBuilder,
+        observation: Option<&crate::message::ObservationContext>,
+    ) -> reqwest::RequestBuilder {
+        match self {
+            Self::Generic => builder,
+            Self::OpenCodeGo => {
+                let builder = builder.header(
+                    reqwest::header::USER_AGENT,
+                    concat!("evorch/", env!("CARGO_PKG_VERSION")),
+                );
+                // The session ID is derived from the run so every turn and retry of
+                // one run shares it. Without a run there is no session to name.
+                match observation
+                    .map(|context| context.run_id.as_str())
+                    .filter(|run_id| !run_id.is_empty())
+                {
+                    Some(run_id) => builder.header(
+                        OPENCODE_SESSION_HEADER,
+                        crate::provider::codex::run_cache_affinity(run_id),
+                    ),
+                    None => builder,
+                }
+            }
+            Self::Neuralwatt => builder.header(NEURALWATT_TOOLS_OPT_OUT_HEADER, "true"),
+        }
+    }
+}
 
 /// Output limit parameter supported by the selected provider client.
 pub(crate) enum OutputLimitField {
@@ -49,10 +93,13 @@ pub(crate) struct ChatCompletionsConfig {
     pub(crate) event_bus: Option<Arc<EventBus>>,
     /// 観測イベントへ記録する provider profile。
     pub(crate) profile: Option<String>,
+    /// 通常 Chat に付ける provider 固有ヘッダー。
+    pub(crate) headers: ChatHeaders,
 }
 
 /// OpenAI Chat Completions wire 形式の HTTP クライアント。
 pub(crate) struct ChatCompletionsClient {
+    headers: ChatHeaders,
     output_limit_field: OutputLimitField,
     http: reqwest::Client,
     endpoint: String,
@@ -76,6 +123,7 @@ impl ChatCompletionsClient {
             timeout: config.timeout,
             event_bus: config.event_bus,
             profile: config.profile,
+            headers: config.headers,
         })
     }
 
@@ -120,9 +168,11 @@ impl ChatCompletionsClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let request = self
-            .http
-            .post(&self.endpoint)
-            .bearer_auth(&auth.api_key)
+            .headers
+            .apply(
+                self.http.post(&self.endpoint).bearer_auth(&auth.api_key),
+                request.observation.as_ref(),
+            )
             .json(&wire_request)
             .timeout(self.timeout)
             .build()
@@ -197,9 +247,11 @@ impl ChatCompletionsClient {
         .with_cache_observation(&wire_request)
         .with_known_secret(&auth.api_key);
         let request = self
-            .http
-            .post(&self.endpoint)
-            .bearer_auth(&auth.api_key)
+            .headers
+            .apply(
+                self.http.post(&self.endpoint).bearer_auth(&auth.api_key),
+                request.observation.as_ref(),
+            )
             .json(&wire_request)
             .build()
             .map_err(map_request_error)?;

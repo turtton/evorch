@@ -265,6 +265,12 @@ impl SettingsFeature {
                         }
                         ui.separator();
                         ui.label(section("API"));
+                        for kind in [FormKind::OpencodeGo, FormKind::Neuralwatt] {
+                            if add_item(ui, kind) {
+                                action = Some(ProviderAction::Add(kind));
+                                ui.close();
+                            }
+                        }
                         if add_item(ui, FormKind::OpenaiCompatible) {
                             action = Some(ProviderAction::Add(FormKind::OpenaiCompatible));
                             ui.close();

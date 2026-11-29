@@ -1,46 +1,87 @@
+//! Responses-style hosted web search stream shared by the Codex and Neuralwatt clients.
+//!
+//! Only the SSE terminal handling, merging of finalized output items and citation
+//! validation are shared. Each provider supplies its own request, authentication and
+//! error classification through a [`SearchDialect`].
+
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::errors::{explicit_unsupported, invalid};
 use crate::sse::SseFrame;
 use crate::{
     HostedWebSearchCitation, HostedWebSearchError, HostedWebSearchResponse, ProviderError, Usage,
 };
 
+/// Provider-specific behavior of a search stream.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchDialect {
+    /// Provider name used in error details.
+    pub(crate) label: &'static str,
+    /// Whether a structured error object explicitly rejects the search tool.
+    pub(crate) explicit_unsupported: fn(&Value) -> bool,
+    /// Probe an endpoint that may not implement the completion format.
+    ///
+    /// A fully read response without a completed `web_search_call` and at least one
+    /// safe citation (or that cannot be interpreted) is reported as
+    /// [`HostedWebSearchError::Unsupported`] instead of a protocol error, and a missing
+    /// usage block is tolerated. Explicit provider errors are never reclassified.
+    pub(crate) probe_compatibility: bool,
+}
+
+impl SearchDialect {
+    pub(crate) fn invalid(self, detail: &str) -> ProviderError {
+        ProviderError::InvalidSse {
+            detail: format!("{} web search {detail}", self.label),
+        }
+    }
+
+    /// Classify a failure to understand an otherwise successful response.
+    pub(crate) fn incompatible(self, detail: &str) -> HostedWebSearchError {
+        if self.probe_compatibility {
+            HostedWebSearchError::Unsupported
+        } else {
+            self.invalid(detail).into()
+        }
+    }
+}
+
 /// Retain finalized items, not text deltas: completed output and done events
 /// often repeat identical messages and citations.
-pub(super) struct SearchStream {
+pub(crate) struct SearchStream {
     items: BTreeMap<u64, Value>,
     response_id: Option<String>,
     max_results: usize,
+    dialect: SearchDialect,
 }
 
 impl SearchStream {
-    pub(super) fn new(max_results: Option<u32>) -> Self {
+    pub(crate) fn new(max_results: Option<u32>, dialect: SearchDialect) -> Self {
         Self {
             items: BTreeMap::new(),
             response_id: None,
             max_results: max_results.unwrap_or(10).min(10) as usize,
+            dialect,
         }
     }
 
-    pub(super) fn interpret(
+    pub(crate) fn interpret(
         &mut self,
         frame: SseFrame,
         on_usage: &mut impl FnMut(Usage),
     ) -> Result<Option<HostedWebSearchResponse>, HostedWebSearchError> {
+        let dialect = self.dialect;
         if frame.data.trim() == "[DONE]" {
-            return Err(invalid("Codex web search ended without completion").into());
+            return Err(dialect.incompatible("ended without completion"));
         }
         let value: Value = serde_json::from_str(&frame.data)
-            .map_err(|_| invalid("Codex web search event JSON is invalid"))?;
+            .map_err(|_| dialect.incompatible("event JSON is invalid"))?;
         let event = frame
             .event
             .as_deref()
             .or_else(|| value["type"].as_str())
-            .ok_or_else(|| invalid("Codex web search event type is missing"))?;
+            .ok_or_else(|| dialect.incompatible("event type is missing"))?;
         match event {
             "response.created" => {
                 self.response_id = value["response"]["id"].as_str().map(str::to_owned);
@@ -48,21 +89,27 @@ impl SearchStream {
             "response.output_item.done" => {
                 let index = value["output_index"]
                     .as_u64()
-                    .ok_or_else(|| invalid("Codex web search output index is invalid"))?;
+                    .ok_or_else(|| dialect.incompatible("output index is invalid"))?;
                 self.items.insert(index, value["item"].clone());
             }
             "response.completed" => {
                 let response = &value["response"];
                 // Usage is independent of the content decoder and must survive
                 // missing calls, malformed output, or a downstream formatting error.
-                let usage: ResponseUsage = serde_json::from_value(response["usage"].clone())
-                    .map_err(|_| invalid("Codex web search usage is invalid"))?;
-                let usage = Usage::from(usage);
-                on_usage(usage);
+                let usage = match serde_json::from_value::<ResponseUsage>(response["usage"].clone())
+                {
+                    Ok(usage) => {
+                        let usage = Usage::from(usage);
+                        on_usage(usage);
+                        usage
+                    }
+                    Err(_) if dialect.probe_compatibility => Usage::default(),
+                    Err(_) => return Err(dialect.invalid("usage is invalid").into()),
+                };
                 if let Some(status) = response.get("status")
                     && status != "completed"
                 {
-                    return Err(invalid("Codex web search response is not completed").into());
+                    return Err(dialect.incompatible("response is not completed"));
                 }
                 // Some subscription responses omit streamed items from the
                 // terminal output. Preserve all done items, replacing matching
@@ -71,7 +118,7 @@ impl SearchStream {
                 if let Some(output) = response.get("output") {
                     for item in output
                         .as_array()
-                        .ok_or_else(|| invalid("Codex web search output is invalid"))?
+                        .ok_or_else(|| dialect.incompatible("output is invalid"))?
                     {
                         let matching = items.iter_mut().find(|existing| {
                             item["id"].as_str().is_some_and(|id| existing["id"] == id)
@@ -84,7 +131,14 @@ impl SearchStream {
                         }
                     }
                 }
-                let (text, citations) = decode_output(items, self.max_results)?;
+                let (text, citations) =
+                    decode_output(items, self.max_results, dialect).map_err(|error| {
+                        if dialect.probe_compatibility {
+                            HostedWebSearchError::Unsupported
+                        } else {
+                            error.into()
+                        }
+                    })?;
                 return Ok(Some(HostedWebSearchResponse {
                     response_id: response["id"]
                         .as_str()
@@ -105,13 +159,16 @@ impl SearchStream {
                     .get("status")
                     .or_else(|| value.get("status_code"))
                     .and_then(Value::as_u64);
-                if status.is_none_or(|status| status == 400) && explicit_unsupported(error) {
+                if status.is_none_or(|status| status == 400)
+                    && (dialect.explicit_unsupported)(error)
+                {
                     return Err(HostedWebSearchError::Unsupported);
                 }
-                return Err(invalid("Codex web search request failed").into());
+                // An explicit provider error is never a "format mismatch".
+                return Err(dialect.invalid("request failed").into());
             }
             "response.incomplete" => {
-                return Err(invalid("Codex web search response is incomplete").into());
+                return Err(dialect.incompatible("response is incomplete"));
             }
             // created/added/delta and reasoning events are not completed results.
             _ => {}
@@ -123,6 +180,7 @@ impl SearchStream {
 fn decode_output(
     items: Vec<&Value>,
     max_results: usize,
+    dialect: SearchDialect,
 ) -> Result<(String, Vec<HostedWebSearchCitation>), ProviderError> {
     let mut text = Vec::new();
     let mut citations = Vec::new();
@@ -132,17 +190,17 @@ fn decode_output(
         match item["type"].as_str() {
             Some("web_search_call") => {
                 if item["status"] != "completed" || item["id"].as_str().is_none_or(str::is_empty) {
-                    return Err(invalid("Codex web search call is not completed"));
+                    return Err(dialect.invalid("call is not completed"));
                 }
                 searched = true;
                 if let Some(value) = item["action"].get("sources") {
                     for source in value
                         .as_array()
-                        .ok_or_else(|| invalid("Codex web search sources are invalid"))?
+                        .ok_or_else(|| dialect.invalid("sources are invalid"))?
                     {
                         // Non-URL sources (e.g. provider feeds) cannot be link citations.
                         if source.get("url").is_some() {
-                            sources.push(citation(source)?);
+                            sources.push(citation(source, dialect)?);
                         }
                     }
                 }
@@ -150,27 +208,28 @@ fn decode_output(
             Some("message") => {
                 for content in item["content"]
                     .as_array()
-                    .ok_or_else(|| invalid("Codex web search message is invalid"))?
+                    .ok_or_else(|| dialect.invalid("message is invalid"))?
                 {
                     match content["type"].as_str() {
                         Some("output_text") => {
                             text.push(
                                 content["text"]
                                     .as_str()
-                                    .ok_or_else(|| invalid("Codex web search text is invalid"))?,
+                                    .ok_or_else(|| dialect.invalid("text is invalid"))?,
                             );
                             if let Some(annotations) = content.get("annotations") {
-                                for annotation in annotations.as_array().ok_or_else(|| {
-                                    invalid("Codex web search annotations are invalid")
-                                })? {
+                                for annotation in annotations
+                                    .as_array()
+                                    .ok_or_else(|| dialect.invalid("annotations are invalid"))?
+                                {
                                     if annotation["type"] == "url_citation" {
-                                        citations.push(citation(annotation)?);
+                                        citations.push(citation(annotation, dialect)?);
                                     }
                                 }
                             }
                         }
                         Some("refusal") => {
-                            return Err(invalid("Codex web search was refused"));
+                            return Err(dialect.invalid("was refused"));
                         }
                         _ => {}
                     }
@@ -178,11 +237,11 @@ fn decode_output(
             }
             Some("reasoning") => {}
             // Hosted search cannot silently succeed with an unrelated tool call.
-            _ => return Err(invalid("Codex web search output item is invalid")),
+            _ => return Err(dialect.invalid("output item is invalid")),
         }
     }
     if !searched {
-        return Err(invalid("Codex response did not perform web search"));
+        return Err(dialect.invalid("response did not perform a search"));
     }
     let mut deduplicated: Vec<HostedWebSearchCitation> = Vec::new();
     // Prefer final-message citation titles/order, then add consulted URLs.
@@ -195,22 +254,28 @@ fn decode_output(
             deduplicated.push(source);
         }
     }
+    if dialect.probe_compatibility && deduplicated.is_empty() {
+        return Err(dialect.invalid("response has no citations"));
+    }
     Ok((text.join("\n\n"), deduplicated))
 }
 
-fn citation(value: &Value) -> Result<HostedWebSearchCitation, ProviderError> {
+fn citation(
+    value: &Value,
+    dialect: SearchDialect,
+) -> Result<HostedWebSearchCitation, ProviderError> {
     let url = value["url"]
         .as_str()
         .filter(|url| !url.is_empty())
-        .ok_or_else(|| invalid("Codex web search citation URL is invalid"))?;
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|_| invalid("Codex web search citation URL is invalid"))?;
+        .ok_or_else(|| dialect.invalid("citation URL is invalid"))?;
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| dialect.invalid("citation URL is invalid"))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
-        return Err(invalid("Codex web search citation URL is invalid"));
+        return Err(dialect.invalid("citation URL is invalid"));
     }
     Ok(HostedWebSearchCitation {
         url: url.to_owned(),

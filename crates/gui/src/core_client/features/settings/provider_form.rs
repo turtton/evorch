@@ -21,6 +21,8 @@ use workbench_protocol::namespaces::settings::{
 pub(super) enum FormKind {
     OpenaiCompatible,
     Kimi,
+    OpencodeGo,
+    Neuralwatt,
     Codex,
     ClaudeSubscription,
     Cursor,
@@ -34,6 +36,8 @@ impl FormKind {
         match self {
             Self::OpenaiCompatible => "OpenAI-compatible",
             Self::Kimi => "Kimi",
+            Self::OpencodeGo => "OpenCode Go",
+            Self::Neuralwatt => "Neuralwatt",
             Self::Codex => "Codex",
             Self::ClaudeSubscription => "Claude",
             Self::Cursor => "Cursor",
@@ -45,6 +49,8 @@ impl FormKind {
         match self {
             Self::OpenaiCompatible => "Any /v1 endpoint with an API key",
             Self::Kimi => "Kimi subscription key",
+            Self::OpencodeGo => "Go plan API key",
+            Self::Neuralwatt => "Neuralwatt API key \u{b7} search",
             Self::Codex => "ChatGPT plan \u{b7} browser sign-in",
             Self::ClaudeSubscription => "Claude plan \u{b7} browser sign-in",
             Self::Cursor => "Browser sign-in or user API key",
@@ -57,7 +63,7 @@ impl FormKind {
             Self::Codex => Some(LoginMethod::Codex),
             Self::ClaudeSubscription => Some(LoginMethod::Claude),
             Self::Cursor => Some(LoginMethod::Cursor),
-            Self::OpenaiCompatible | Self::Kimi => None,
+            Self::OpenaiCompatible | Self::Kimi | Self::OpencodeGo | Self::Neuralwatt => None,
         }
     }
 
@@ -65,6 +71,8 @@ impl FormKind {
         match self {
             Self::OpenaiCompatible => NewProvider::OpenaiCompatible,
             Self::Kimi => NewProvider::Kimi,
+            Self::OpencodeGo => NewProvider::OpencodeGo,
+            Self::Neuralwatt => NewProvider::Neuralwatt,
             Self::Codex => NewProvider::Codex,
             Self::ClaudeSubscription => NewProvider::ClaudeSubscription,
             Self::Cursor => NewProvider::Cursor,
@@ -74,7 +82,10 @@ impl FormKind {
     /// Whether the credential is an environment variable or a keychain entry the user names
     /// (otherwise it is the keychain account that holds the login).
     const fn names_credential(self) -> bool {
-        matches!(self, Self::OpenaiCompatible | Self::Kimi)
+        matches!(
+            self,
+            Self::OpenaiCompatible | Self::Kimi | Self::OpencodeGo | Self::Neuralwatt
+        )
     }
 
     const fn has_excluded_models(self) -> bool {
@@ -220,8 +231,8 @@ impl ProviderForm {
             account: defaults.name.clone(),
             name: defaults.name,
             base_url: defaults.base_url,
-            env_credential: false,
-            env_var: String::new(),
+            env_credential: defaults.credential_env.is_some(),
+            env_var: defaults.credential_env.unwrap_or_default(),
             keyring_service: KEYRING_SERVICE.to_owned(),
             models: defaults.models.into_iter().map(ModelRow::new).collect(),
             new_model: String::new(),
@@ -444,7 +455,7 @@ impl ProviderForm {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label("Show quota in the status bar");
-                ui.label(muted("Default: on for subscription providers"));
+                ui.label(muted("Default: on"));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 switch(ui, &mut self.show_quota, "Show quota in the status bar");
@@ -458,6 +469,8 @@ impl ProviderForm {
         let kind = match view.kind {
             ProviderKind::OpenaiCompatible => FormKind::OpenaiCompatible,
             ProviderKind::KimiSubscription => FormKind::Kimi,
+            ProviderKind::OpencodeGo => FormKind::OpencodeGo,
+            ProviderKind::Neuralwatt => FormKind::Neuralwatt,
             ProviderKind::OpenaiCodex => FormKind::Codex,
             ProviderKind::AnthropicSubscription => FormKind::ClaudeSubscription,
             ProviderKind::Cursor => FormKind::Cursor,
@@ -473,6 +486,7 @@ impl ProviderForm {
                     base_url: view.base_url.clone(),
                     models: Vec::new(),
                     default_model: view.default_model.clone(),
+                    credential_env: None,
                 },
             )
         };
@@ -563,7 +577,10 @@ impl ProviderForm {
             return Err("Enter the credential account that holds the sign-in.".into());
         }
         Ok(match self.kind {
-            FormKind::OpenaiCompatible | FormKind::Kimi => {
+            FormKind::OpenaiCompatible
+            | FormKind::Kimi
+            | FormKind::OpencodeGo
+            | FormKind::Neuralwatt => {
                 let credential = if self.env_credential {
                     let var = self.env_var.trim().to_owned();
                     if var.is_empty() {
@@ -579,10 +596,11 @@ impl ProviderForm {
                 };
                 ProviderInput::OpenaiCompatible {
                     name,
-                    kind: if self.kind == FormKind::Kimi {
-                        OpenaiCompatibleKind::KimiSubscription
-                    } else {
-                        OpenaiCompatibleKind::OpenaiCompatible
+                    kind: match self.kind {
+                        FormKind::Kimi => OpenaiCompatibleKind::KimiSubscription,
+                        FormKind::OpencodeGo => OpenaiCompatibleKind::OpencodeGo,
+                        FormKind::Neuralwatt => OpenaiCompatibleKind::Neuralwatt,
+                        _ => OpenaiCompatibleKind::OpenaiCompatible,
                     },
                     base_url,
                     credential,
@@ -654,6 +672,7 @@ mod tests {
                 base_url: "https://x.test".into(),
                 models: vec!["chat-a".into(), "gpt-image-2".into()],
                 default_model: "chat-a".into(),
+                credential_env: None,
             },
         );
         form.env_credential = true;
@@ -781,6 +800,7 @@ mod tests {
                     base_url: "https://x.test".into(),
                     models: vec!["chat-a".into()],
                     default_model: "chat-a".into(),
+                    credential_env: None,
                 },
             )
         };
@@ -805,6 +825,8 @@ mod tests {
             (FormKind::ClaudeSubscription, true),
             (FormKind::Cursor, true),
             (FormKind::Kimi, true),
+            (FormKind::OpencodeGo, true),
+            (FormKind::Neuralwatt, true),
             (FormKind::OpenaiCompatible, false),
         ] {
             let mut form = form(kind);
@@ -816,6 +838,62 @@ mod tests {
             );
             form.show_quota = false;
             assert_eq!(form.quota_input(), supported.then_some(false), "{kind:?}");
+        }
+    }
+
+    // Given: an API-key gateway added from the form / When: it is saved and read back for editing
+    // Then: its kind, credential reference, models and quota switch survive under any profile name
+    #[test]
+    fn a_hosted_gateway_keeps_its_kind_credential_and_quota_switch_across_edit() {
+        for (kind, wire) in [
+            (FormKind::OpencodeGo, OpenaiCompatibleKind::OpencodeGo),
+            (FormKind::Neuralwatt, OpenaiCompatibleKind::Neuralwatt),
+        ] {
+            let mut added = form(kind);
+            added.name = "my-own-name".into();
+            added.show_quota = false;
+            let ProviderInput::OpenaiCompatible {
+                kind: sent,
+                credential,
+                default_model,
+                show_quota,
+                name,
+                ..
+            } = added.to_input().unwrap()
+            else {
+                panic!("a gateway is saved as an API-key provider");
+            };
+            assert_eq!(sent, wire);
+            assert_eq!(name, "my-own-name");
+            assert_eq!(show_quota, Some(false));
+
+            let provider_kind = match kind {
+                FormKind::OpencodeGo => ProviderKind::OpencodeGo,
+                _ => ProviderKind::Neuralwatt,
+            };
+            let reopened = ProviderForm::from_view(&ProviderView {
+                name,
+                kind: provider_kind,
+                base_url: "https://x.test".into(),
+                credential: credential.clone(),
+                models: Vec::new(),
+                excluded_models: Vec::new(),
+                default_model,
+                show_quota: false,
+                quota_supported: true,
+            })
+            .expect("a gateway is editable in the form");
+            assert_eq!(reopened.kind, kind);
+            assert!(!reopened.show_quota);
+            assert!(reopened.env_credential);
+            assert_eq!(reopened.env_var, "KEY");
+            assert_eq!(
+                reopened.to_input().map(|input| matches!(
+                    input,
+                    ProviderInput::OpenaiCompatible { kind, .. } if kind == wire
+                )),
+                Ok(true)
+            );
         }
     }
 }

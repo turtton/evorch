@@ -399,6 +399,8 @@ fn show_quota_defaults_follow_the_provider_kind() {
         ProviderTypeConfig::AnthropicSubscription,
         ProviderTypeConfig::Cursor,
         ProviderTypeConfig::KimiSubscription,
+        ProviderTypeConfig::OpenCodeGo,
+        ProviderTypeConfig::Neuralwatt,
     ] {
         assert_eq!(supported(kind, None), (true, true), "{kind:?}");
         assert_eq!(supported(kind, Some(false)), (true, false), "{kind:?}");
@@ -412,5 +414,36 @@ fn show_quota_defaults_follow_the_provider_kind() {
     ] {
         assert_eq!(supported(kind, None), (false, false), "{kind:?}");
         assert_eq!(supported(kind, Some(true)), (false, false), "{kind:?}");
+    }
+}
+
+#[test]
+fn hosted_gateway_profiles_round_trip_with_their_kind_credential_and_quota_switch() {
+    for (kind, name) in [
+        (ProviderTypeConfig::OpenCodeGo, "opencode-go"),
+        (ProviderTypeConfig::Neuralwatt, "neuralwatt"),
+    ] {
+        // Given: a profile of the kind under another name, saved with an env credential
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".evorch")).unwrap();
+        let path = tmp.path().join(".evorch/config.toml");
+        let mut candidate = input();
+        candidate.name = "my-gateway".into();
+        candidate.provider_type = kind;
+        candidate.base_url = "https://gateway.example.test/v1".into();
+        candidate.excluded_models = vec!["model-b".into()];
+        // When: it is saved and read back
+        save_openai_compatible_provider(&path, &candidate).unwrap();
+        // Then: the kind, the reference and the models survive, and no secret is written
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("type = \"{name}\"")), "{text}");
+        assert!(text.contains("api_key_env = \"LOCAL_API_KEY\""));
+        let profile = &load(tmp.path()).providers["my-gateway"];
+        assert_eq!(profile.provider_type, kind);
+        assert_eq!(profile.api_protocol, ApiProtocolConfig::OpenAiCompletions);
+        assert_eq!(profile.base_url, "https://gateway.example.test/v1");
+        assert_eq!(profile.default_model, "model-a");
+        assert_eq!(profile.excluded_models, ["model-b"]);
+        assert!(profile.show_quota_enabled());
     }
 }

@@ -19,6 +19,8 @@ pub const fn provider_type_label(kind: config::ProviderTypeConfig) -> &'static s
         config::ProviderTypeConfig::GithubCopilot => "GitHub Copilot",
         config::ProviderTypeConfig::Openrouter => "OpenRouter",
         config::ProviderTypeConfig::KimiSubscription => "Kimi subscription",
+        config::ProviderTypeConfig::OpenCodeGo => "OpenCode Go",
+        config::ProviderTypeConfig::Neuralwatt => "Neuralwatt",
     }
 }
 
@@ -36,6 +38,8 @@ pub const fn provider_kind_label(
         Kind::GithubCopilot => config::ProviderTypeConfig::GithubCopilot,
         Kind::Openrouter => config::ProviderTypeConfig::Openrouter,
         Kind::KimiSubscription => config::ProviderTypeConfig::KimiSubscription,
+        Kind::OpencodeGo => config::ProviderTypeConfig::OpenCodeGo,
+        Kind::Neuralwatt => config::ProviderTypeConfig::Neuralwatt,
     })
 }
 

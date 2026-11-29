@@ -332,6 +332,8 @@ pub enum NewProvider {
     ClaudeSubscription,
     Cursor,
     Kimi,
+    OpencodeGo,
+    Neuralwatt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +342,9 @@ pub struct NewProviderDefaults {
     pub base_url: String,
     pub models: Vec<String>,
     pub default_model: String,
+    /// The environment variable a new provider of the kind reads its key from, when the
+    /// kind has a documented one.
+    pub credential_env: Option<String>,
 }
 
 const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -375,6 +380,18 @@ pub fn new_provider_defaults(
             defaults::KIMI_DEFAULT_MODELS,
             defaults::KIMI_DEFAULT_MODEL,
         ),
+        NewProvider::OpencodeGo => (
+            "opencode-go",
+            defaults::OPENCODE_GO_DEFAULT_BASE_URL,
+            &[defaults::OPENCODE_GO_DEFAULT_MODEL],
+            defaults::OPENCODE_GO_DEFAULT_MODEL,
+        ),
+        NewProvider::Neuralwatt => (
+            "neuralwatt",
+            defaults::NEURALWATT_DEFAULT_BASE_URL,
+            &[defaults::NEURALWATT_DEFAULT_MODEL],
+            defaults::NEURALWATT_DEFAULT_MODEL,
+        ),
     };
     let mut name = prefix.to_owned();
     let mut suffix = 2;
@@ -387,6 +404,11 @@ pub fn new_provider_defaults(
         base_url: base_url.to_owned(),
         models: models.iter().map(|id| (*id).to_owned()).collect(),
         default_model: default_model.to_owned(),
+        credential_env: match kind {
+            NewProvider::OpencodeGo => Some(defaults::OPENCODE_GO_API_KEY_ENV.to_owned()),
+            NewProvider::Neuralwatt => Some(defaults::NEURALWATT_API_KEY_ENV.to_owned()),
+            _ => None,
+        },
     }
 }
 

@@ -35,6 +35,11 @@ pub enum ProviderTypeConfig {
     KimiSubscription,
     /// Cursor subscription through the native agent protocol.
     Cursor,
+    /// OpenCode Go (OpenAI Chat Completions 互換の gateway)。
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
+    /// Neuralwatt (OpenAI 互換 API)。
+    Neuralwatt,
 }
 
 impl ProviderTypeConfig {
@@ -50,6 +55,8 @@ impl ProviderTypeConfig {
             Self::OpenAiCompatible => "openai-compatible",
             Self::KimiSubscription => "kimi-subscription",
             Self::Cursor => "cursor",
+            Self::OpenCodeGo => "opencode-go",
+            Self::Neuralwatt => "neuralwatt",
         }
     }
 
@@ -58,11 +65,17 @@ impl ProviderTypeConfig {
         matches!(self, Self::OpenAi | Self::OpenAiCodex)
     }
 
-    /// 残量 (quota) を取得できる種別か (Codex / Claude subscription / Cursor / Kimi)。
+    /// 残量 (quota) を取得できる種別か (Codex / Claude subscription / Cursor / Kimi /
+    /// OpenCode Go / Neuralwatt)。
     pub const fn quota_supported(self) -> bool {
         matches!(
             self,
-            Self::OpenAiCodex | Self::AnthropicSubscription | Self::Cursor | Self::KimiSubscription
+            Self::OpenAiCodex
+                | Self::AnthropicSubscription
+                | Self::Cursor
+                | Self::KimiSubscription
+                | Self::OpenCodeGo
+                | Self::Neuralwatt
         )
     }
 
@@ -74,6 +87,8 @@ impl ProviderTypeConfig {
             Self::KimiSubscription => &["kimi-code-plan-global", "kimi-code-plan-cn"],
             Self::OpenAi | Self::OpenAiCodex => &["openai"],
             Self::Cursor => &["cursor"],
+            Self::OpenCodeGo => &["opencode-go"],
+            Self::Neuralwatt => &["neuralwatt"],
             Self::Anthropic
             | Self::AnthropicSubscription
             | Self::GithubCopilot
@@ -594,7 +609,8 @@ pub struct ProviderProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_tool: Option<EditToolConfig>,
     /// フッターに残量 (quota) を表示するか。省略時は quota を取得できる種別
-    /// (Codex / Claude subscription / Cursor / Kimi) がオン、それ以外はオフ。
+    /// (Codex / Claude subscription / Cursor / Kimi / OpenCode Go / Neuralwatt) がオン、
+    /// それ以外はオフ。
     /// 取得できない種別では値によらず表示しない。表示と取得の判断は
     /// [`Self::show_quota_enabled`] だけが行う。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -719,6 +735,27 @@ pub const KIMI_DEFAULT_MODELS: &[&str] = &["kimi-for-coding", "kimi-k2-thinking"
 /// Kimi サブスクリプションで既定選択するモデル。
 pub const KIMI_DEFAULT_MODEL: &str = "kimi-for-coding";
 
+/// OpenCode Go gateway の既定ベース URL (gateway ルート)。
+///
+/// Chat は `{base}/openai/v1/chat/completions`、モデル一覧は `{base}/v1/models`、
+/// quota は `{base}/v1/usage` を使う。
+pub const OPENCODE_GO_DEFAULT_BASE_URL: &str = "https://opencode.ai/inference/go";
+
+/// OpenCode Go の初期モデル (保存時に有効な既定が必要なため一件だけ置く)。
+pub const OPENCODE_GO_DEFAULT_MODEL: &str = "kimi-k3";
+
+/// OpenCode Go の credential 省略時に使う環境変数名。
+pub const OPENCODE_GO_API_KEY_ENV: &str = "OPENCODE_API_KEY";
+
+/// Neuralwatt の既定ベース URL (v1 ルート)。
+pub const NEURALWATT_DEFAULT_BASE_URL: &str = "https://api.neuralwatt.com/v1";
+
+/// Neuralwatt の初期モデル (保存時に有効な既定が必要なため一件だけ置く)。
+pub const NEURALWATT_DEFAULT_MODEL: &str = "nw-small";
+
+/// Neuralwatt の credential 省略時に使う環境変数名。
+pub const NEURALWATT_API_KEY_ENV: &str = "NEURALWATT_API_KEY";
+
 /// Codexの対応モデルにだけ生成するfast variantの識別用suffix。
 pub const FAST_MODEL_SUFFIX: &str = "+fast";
 
@@ -824,6 +861,12 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
                     ProviderTypeConfig::OpenAi => CredentialRefConfig::Env {
                         var: "OPENAI_API_KEY".to_owned(),
                     },
+                    ProviderTypeConfig::OpenCodeGo => CredentialRefConfig::Env {
+                        var: OPENCODE_GO_API_KEY_ENV.to_owned(),
+                    },
+                    ProviderTypeConfig::Neuralwatt => CredentialRefConfig::Env {
+                        var: NEURALWATT_API_KEY_ENV.to_owned(),
+                    },
                     _ => CredentialRefConfig::default(),
                 }),
         };
@@ -831,9 +874,10 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
         // 明示指定は常に優先される。
         let api_protocol = value.api_protocol.unwrap_or(match value.provider_type {
             ProviderTypeConfig::OpenAi => ApiProtocolConfig::OpenAiResponses,
-            ProviderTypeConfig::OpenAiCompatible | ProviderTypeConfig::KimiSubscription => {
-                ApiProtocolConfig::OpenAiCompletions
-            }
+            ProviderTypeConfig::OpenAiCompatible
+            | ProviderTypeConfig::KimiSubscription
+            | ProviderTypeConfig::OpenCodeGo
+            | ProviderTypeConfig::Neuralwatt => ApiProtocolConfig::OpenAiCompletions,
             ProviderTypeConfig::Cursor => ApiProtocolConfig::CursorAgent,
             _ => ApiProtocolConfig::default(),
         });
@@ -842,6 +886,12 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::OpenAiCodex => (CODEX_DEFAULT_MODELS, CODEX_DEFAULT_MODEL),
             ProviderTypeConfig::KimiSubscription => (KIMI_DEFAULT_MODELS, KIMI_DEFAULT_MODEL),
             ProviderTypeConfig::Cursor => (CURSOR_DEFAULT_MODELS, CURSOR_DEFAULT_MODEL),
+            ProviderTypeConfig::OpenCodeGo => {
+                (&[OPENCODE_GO_DEFAULT_MODEL], OPENCODE_GO_DEFAULT_MODEL)
+            }
+            ProviderTypeConfig::Neuralwatt => {
+                (&[NEURALWATT_DEFAULT_MODEL], NEURALWATT_DEFAULT_MODEL)
+            }
             ProviderTypeConfig::Anthropic
             | ProviderTypeConfig::AnthropicSubscription
             | ProviderTypeConfig::GithubCopilot
@@ -866,6 +916,8 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             ProviderTypeConfig::OpenAi => OPENAI_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::KimiSubscription => KIMI_DEFAULT_BASE_URL.to_owned(),
             ProviderTypeConfig::Cursor => CURSOR_DEFAULT_BASE_URL.to_owned(),
+            ProviderTypeConfig::OpenCodeGo => OPENCODE_GO_DEFAULT_BASE_URL.to_owned(),
+            ProviderTypeConfig::Neuralwatt => NEURALWATT_DEFAULT_BASE_URL.to_owned(),
             _ => "https://api.anthropic.com".to_owned(),
         });
         Ok(Self {
@@ -940,6 +992,18 @@ mod tests {
         let candidates = ProviderTypeConfig::KimiSubscription.models_dev_provider_candidates();
 
         assert_eq!(candidates, ["kimi-code-plan-global", "kimi-code-plan-cn"]);
+    }
+
+    #[test]
+    fn hosted_gateways_prefer_their_own_models_dev_slug() {
+        assert_eq!(
+            ProviderTypeConfig::OpenCodeGo.models_dev_provider_candidates(),
+            ["opencode-go"]
+        );
+        assert_eq!(
+            ProviderTypeConfig::Neuralwatt.models_dev_provider_candidates(),
+            ["neuralwatt"]
+        );
     }
 
     #[test]
@@ -1343,6 +1407,82 @@ api_key_env = "OPENAI_API_KEY"
             profile.credential,
             CredentialRefConfig::Env {
                 var: "OPENAI_API_KEY".to_string()
+            }
+        );
+    }
+
+    // Given: OpenCode Go / Neuralwatt で credential と api_key_env を両方省略 / When: パースする
+    // Then: 専用の環境変数・接続先・protocol・初期モデルが補完され、他社 (ANTHROPIC_API_KEY) の値を継承しない
+    #[test]
+    fn hosted_gateway_minimal_profiles_use_their_own_defaults() {
+        for (kind, name, env, base_url, model) in [
+            (
+                ProviderTypeConfig::OpenCodeGo,
+                "opencode-go",
+                "OPENCODE_API_KEY",
+                "https://opencode.ai/inference/go",
+                "kimi-k3",
+            ),
+            (
+                ProviderTypeConfig::Neuralwatt,
+                "neuralwatt",
+                "NEURALWATT_API_KEY",
+                "https://api.neuralwatt.com/v1",
+                "nw-small",
+            ),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            let profile: ProviderProfileConfig =
+                toml::from_str(&format!("type = \"{name}\"")).expect("最小構成を解析できる");
+
+            assert_eq!(profile.provider_type, kind);
+            assert_eq!(
+                profile.credential,
+                CredentialRefConfig::Env { var: env.into() }
+            );
+            assert_eq!(profile.api_protocol, ApiProtocolConfig::OpenAiCompletions);
+            assert_eq!(profile.base_url, base_url);
+            assert_eq!(profile.models, [model]);
+            assert_eq!(profile.default_model, model);
+            assert!(profile.quota_supported());
+            assert!(profile.show_quota_enabled());
+            assert_eq!(
+                serde_json::to_value(kind).expect("serializes"),
+                serde_json::json!(name)
+            );
+        }
+    }
+
+    // Given: 明示した credential / api_key_env / base_url / show_quota / When: パースする
+    // Then: 種別既定より明示指定が優先され、show_quota=false は取得も表示も止める
+    #[test]
+    fn hosted_gateway_explicit_fields_win_over_defaults() {
+        let profile: ProviderProfileConfig = toml::from_str(
+            r#"
+type = "neuralwatt"
+credential = { type = "keyring", service = "evorch", account = "nw-main" }
+base_url = "https://proxy.example.test/v1"
+show_quota = false
+"#,
+        )
+        .expect("解析できる");
+        assert_eq!(
+            profile.credential,
+            CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "nw-main".into()
+            }
+        );
+        assert_eq!(profile.base_url, "https://proxy.example.test/v1");
+        assert!(!profile.show_quota_enabled());
+
+        let profile: ProviderProfileConfig =
+            toml::from_str("type = \"opencode-go\"\napi_key_env = \"MY_GO_KEY\"")
+                .expect("解析できる");
+        assert_eq!(
+            profile.credential,
+            CredentialRefConfig::Env {
+                var: "MY_GO_KEY".into()
             }
         );
     }

@@ -28,6 +28,8 @@ pub fn profiles(catalog: &ProjectModelChoices) -> Vec<ProfileSummary> {
                 ProviderKind::OpenaiCompatible => model::ProviderType::OpenAiCompatible,
                 ProviderKind::KimiSubscription => model::ProviderType::KimiSubscription,
                 ProviderKind::Cursor => model::ProviderType::Cursor,
+                ProviderKind::OpencodeGo => model::ProviderType::OpenCodeGo,
+                ProviderKind::Neuralwatt => model::ProviderType::Neuralwatt,
             },
             models: p.models.clone(),
             default_model: p.default_model.clone(),

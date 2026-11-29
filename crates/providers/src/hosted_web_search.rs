@@ -35,7 +35,9 @@ pub struct HostedWebSearchResponse {
     pub usage: Usage,
 }
 
-/// Only explicit tool unavailability permits search-provider fallback.
+/// Only an unavailable hosted tool permits search-provider fallback: an explicit rejection,
+/// or, for an adapter whose success needs a verifiable completion (Neuralwatt), a fully read
+/// response that lacks it.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum HostedWebSearchError {
     #[error("hosted web_search is unsupported")]

@@ -155,6 +155,10 @@ pub enum ProviderKind {
     KimiSubscription,
     #[serde(rename = "cursor")]
     Cursor,
+    #[serde(rename = "opencode_go")]
+    OpencodeGo,
+    #[serde(rename = "neuralwatt")]
+    Neuralwatt,
 }
 
 /// Where a provider's credential comes from. A reference, never a secret.
@@ -238,7 +242,7 @@ pub struct ProviderView {
     /// the default of its kind. Always `false` when `quota_supported` is `false`.
     pub show_quota: bool,
     /// Whether the provider's kind has a quota to show (Codex, Claude
-    /// subscription, Cursor, Kimi).
+    /// subscription, Cursor, Kimi, OpenCode Go, Neuralwatt).
     pub quota_supported: bool,
 }
 
@@ -366,7 +370,7 @@ pub struct ModelInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderInput {
-    /// An OpenAI-compatible endpoint (or Kimi) with an environment variable or
+    /// An OpenAI-compatible endpoint (or Kimi, OpenCode Go, Neuralwatt) with an environment variable or
     /// keychain entry as credential.
     OpenaiCompatible {
         name: String,
@@ -408,6 +412,8 @@ pub enum ProviderInput {
 pub enum OpenaiCompatibleKind {
     OpenaiCompatible,
     KimiSubscription,
+    OpencodeGo,
+    Neuralwatt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

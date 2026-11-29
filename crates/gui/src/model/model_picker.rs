@@ -125,6 +125,8 @@ pub fn provider_label(provider_type: model::ProviderType) -> &'static str {
         model::ProviderType::OpenAiCompatible => "openai-compatible",
         model::ProviderType::KimiSubscription => "kimi-subscription",
         model::ProviderType::Cursor => "cursor",
+        model::ProviderType::OpenCodeGo => "opencode-go",
+        model::ProviderType::Neuralwatt => "neuralwatt",
     }
 }
 

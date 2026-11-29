@@ -7,9 +7,12 @@
 // once per old test file, exactly as when each file was its own binary.
 #![allow(clippy::duplicate_mod)]
 
+mod hosted_gateway_quota;
+mod hosted_gateways;
 mod kimi_quota;
 mod kimi_reasoning;
 mod list_models_contract;
+mod neuralwatt_web_search;
 mod openai_compatible_contract;
 mod openai_contract;
 mod openai_output_limits;
