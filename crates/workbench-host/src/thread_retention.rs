@@ -61,6 +61,8 @@ pub struct AutoArchiveCoordinator {
     send_slot: Arc<Mutex<()>>,
     #[cfg(feature = "test-support")]
     pub(crate) after_decision: Option<Box<dyn FnMut() + Send>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) before_archive_save: Option<Box<dyn FnOnce() + Send>>,
 }
 impl AutoArchiveCoordinator {
     pub fn new(config: storage::StorageConfig, root: PathBuf, policy: AutoArchivePolicy) -> Self {
@@ -84,6 +86,8 @@ impl AutoArchiveCoordinator {
             send_slot: Arc::new(Mutex::new(())),
             #[cfg(feature = "test-support")]
             after_decision: None,
+            #[cfg(feature = "test-support")]
+            before_archive_save: None,
         }
     }
     /// Runs between the family decision and the admission re-check (a test places an
@@ -281,11 +285,20 @@ impl AutoArchiveOwner {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn tick_for_test(&self, now_ns: i64) -> Result<RetentionReport, String> {
+        self.begin_tick_for_test(now_ns)?
+            .recv()
+            .map_err(|_| "archive tick reply lost".into())
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn begin_tick_for_test(
+        &self,
+        now_ns: i64,
+    ) -> Result<mpsc::Receiver<RetentionReport>, String> {
         let (reply, receive) = mpsc::channel();
         self.stop
             .send(OwnerCommand::Tick(now_ns, reply))
             .map_err(|_| "archive worker stopped")?;
-        receive.recv().map_err(|_| "archive tick reply lost".into())
+        Ok(receive)
     }
     pub fn producer_gate(&self) -> runtime::producer::ProducerGate {
         self.producer.clone()

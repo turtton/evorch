@@ -10,6 +10,10 @@ pub(super) fn busy() -> WorkbenchError {
     )
 }
 impl CommandHost {
+    pub fn sidebar_archive_reader(&self) -> Option<crate::areas::workspace::SidebarArchiveReader> {
+        self.areas.workspace.archive_reader()
+    }
+
     pub(super) fn chat_access(&self, thread: &str) -> CommandAccess {
         if self
             .service

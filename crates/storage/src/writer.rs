@@ -198,7 +198,11 @@ enum Command {
     ),
     UpdateHostInputReceipts(String, String, ReplyTx<Vec<String>>),
     HostInputReceipts(Vec<String>, ReplyTx<Vec<crate::HostInputReceipt>>),
-    RecordHostChatSubmission(crate::HostChatSubmission, ReplyTx<bool>),
+    RecordHostChatSubmission(
+        crate::HostChatSubmission,
+        Option<crate::HostChatSubmissionEdit>,
+        ReplyTx<bool>,
+    ),
     HostChatSubmissions(Vec<String>, ReplyTx<Vec<crate::HostChatSubmissionState>>),
     TombstonedRuns(Vec<String>, ReplyTx<Vec<String>>),
     HostInputReceiptsForRun(String, ReplyTx<Vec<crate::HostInputReceipt>>),
@@ -327,6 +331,8 @@ impl Storage {
         let temp_warned = temp_exceeded(temp_bytes, config.temp_warn_bytes);
         log_temp_state(temp_bytes, config.temp_warn_bytes, temp_warned);
         let (tx, rx) = mpsc::sync_channel(config.channel_capacity);
+        let ledger_clock = Arc::new(crate::thread_ledger_fence::ThreadLedgerClock::default());
+        let writer_clock = ledger_clock.clone();
         let max_event_bytes = config.hard_limits.max_event_bytes;
         let reader_config = Arc::new(config.clone());
         // Settings are applied (and versions recorded) before any command runs.
@@ -340,6 +346,7 @@ impl Storage {
                     rx,
                     config,
                     index,
+                    writer_clock,
                     StartState {
                         writes_suspended: false,
                         soft_warned,
@@ -356,6 +363,7 @@ impl Storage {
                 reader_config,
                 Default::default(),
                 Default::default(),
+                ledger_clock,
             ),
             Some(writer),
         ))
@@ -391,7 +399,16 @@ pub struct StorageHandle(
     Arc<StorageConfig>,
     Arc<CommitObservers>,
     Arc<RequestAdmissions>,
+    Arc<crate::thread_ledger_fence::ThreadLedgerClock>,
 );
+
+impl StorageHandle {
+    pub(crate) fn thread_ledger_clock(
+        &self,
+    ) -> &Arc<crate::thread_ledger_fence::ThreadLedgerClock> {
+        &self.5
+    }
+}
 
 /// A memory-only registration kept until the synchronous writer ACK.
 pub trait MutationAdmission: Send {
@@ -1104,16 +1121,20 @@ impl StorageHandle {
         self.request(|reply| Command::HostInputReceipts(prompt_ids.to_vec(), reply))
     }
 
-    /// Keep a fingerprint of an accepted chat message. The first record for an id stays;
-    /// returns whether this call stored it.
+    /// Keep a fingerprint of an accepted chat message, with the `edit` data that lets a
+    /// client edit or restore it. The first record for an id stays; returns whether this
+    /// call stored it.
     ///
     /// # Errors
     /// Rejects an invalid record, a tombstoned run, suspended writes or SQLite failure.
     pub fn record_host_chat_submission(
         &self,
         submission: &crate::HostChatSubmission,
+        edit: Option<&crate::HostChatSubmissionEdit>,
     ) -> Result<bool, StorageError> {
-        self.request(|reply| Command::RecordHostChatSubmission(submission.clone(), reply))
+        self.request(|reply| {
+            Command::RecordHostChatSubmission(submission.clone(), edit.cloned(), reply)
+        })
     }
 
     /// The recorded chat submissions among `submission_ids`, after all earlier writer requests.

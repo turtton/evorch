@@ -1,0 +1,178 @@
+//! The file, not its asynchronous SQLite projection, owns archive state.
+use super::*;
+
+#[derive(Clone, Debug)]
+pub struct SidebarArchiveReader(SidebarStore);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarThreadArchive {
+    Missing,
+    Unresolved,
+    Resolved {
+        family: String,
+        membership_epoch: u64,
+        archived: bool,
+        archive_revision: u64,
+        project_id: String,
+        project_root: Option<String>,
+    },
+}
+
+impl SidebarThreadArchive {
+    pub fn is_archived(&self) -> bool {
+        matches!(self, Self::Resolved { archived: true, .. })
+    }
+}
+
+impl WorkspaceArea {
+    pub fn archive_reader(&self) -> Option<SidebarArchiveReader> {
+        self.inner
+            .as_ref()
+            .map(|s| SidebarArchiveReader(s.store.clone()))
+    }
+}
+
+impl SidebarArchiveReader {
+    /// A missing thread produces no entry, distinct from a thread with an
+    /// unresolved family. The same normalization as `Service::read` is applied
+    /// to a private copy, without its lock, repair save, or projection.
+    pub fn observe(
+        &self,
+        db: &storage::Database,
+    ) -> Result<BTreeMap<String, SidebarThreadArchive>, String> {
+        let mut document = self.0.read_unlocked().map_err(|e| e.to_string())?;
+        let deleted = db.tombstones().map_err(|e| e.to_string())?;
+        document.prune_threads(&|id| deleted.contains_thread(id));
+        let sidebar = &mut document.sidebar;
+        let snapshot = db
+            .sidebar_projection_snapshot(sidebar.threads.iter().map(|t| t.id.to_string()).collect())
+            .map_err(|e| e.to_string())?;
+        Service::apply_membership(sidebar, &snapshot)?;
+        let states = sidebar.resolve_states();
+        let epochs: BTreeMap<_, _> = sidebar
+            .threads
+            .iter()
+            .filter_map(|thread| {
+                let lane = thread
+                    .lane
+                    .as_ref()
+                    .filter(|lane| !lane.policy.is_managed())?;
+                Some((&thread.id, lane.detached_since_management_revision?))
+            })
+            .collect();
+        let mut project_roots = BTreeMap::new();
+        Ok(sidebar
+            .threads
+            .iter()
+            .map(|thread| {
+                let resolved = states
+                    .get(&thread.id)
+                    .filter(|s| s.is_resolved())
+                    .and_then(|state| {
+                        let family = state.family.as_ref().ok()?;
+                        let project_root = project_roots
+                            .entry(thread.project_id.clone())
+                            .or_insert_with(|| {
+                                sidebar
+                                    .projects
+                                    .iter()
+                                    .find(|p| p.id == thread.project_id)
+                                    .and_then(|p| p.repo_root.canonicalize().ok())
+                                    .map(|root| path_text(&root))
+                            })
+                            .clone();
+                        Some(SidebarThreadArchive::Resolved {
+                            family: family.to_string(),
+                            membership_epoch: epochs.get(family).copied().unwrap_or_default(),
+                            archived: state.archived,
+                            archive_revision: state.archive_revision,
+                            project_id: thread.project_id.to_string(),
+                            project_root,
+                        })
+                    })
+                    .unwrap_or(SidebarThreadArchive::Unresolved);
+                (thread.id.to_string(), resolved)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workspace_state::ProjectId;
+
+    #[test]
+    fn archive_authority_read_matches_workspace_normalization_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let writer = storage.handle();
+        let store = SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        let project = ProjectId::new("p");
+        document
+            .sidebar
+            .add_project(project.clone(), "p", dir.path())
+            .unwrap();
+        let family = ThreadId::new("family");
+        let mut orphan = ThreadRecord::new(ThreadId::new("unresolved"), project.clone(), "orphan");
+        orphan.parent_thread_id = Some(ThreadId::new("no-parent"));
+        document.sidebar.threads = vec![
+            ThreadRecord::new(family.clone(), project.clone(), "family"),
+            ThreadRecord::new(ThreadId::new("deleted"), project, "deleted"),
+            orphan,
+        ];
+        document
+            .sidebar
+            .set_family_archived(&family, true, 7)
+            .unwrap();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "family".into(),
+                archived: Some(false),
+                archive_revision: 4,
+                ..Default::default()
+            }])
+            .unwrap();
+        rusqlite::Connection::open(&config.db_path).unwrap().execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES('deleted','deleted',1)",
+            [],
+        ).unwrap();
+        let area =
+            WorkspaceArea::with_store(store.clone(), None, vec![], None, |id| id == "deleted")
+                .with_mirror(writer.clone());
+        let db = storage::Database::open(&config).unwrap();
+        let file = std::fs::read(store.path()).unwrap();
+        let stamp = writer.observe_thread_ledger().unwrap();
+        // A writer holds the file lock: read-only observation must not wait for it.
+        let lock = store.lock().unwrap();
+        let observed = area.archive_reader().unwrap().observe(&db).unwrap();
+        drop(lock);
+        assert_eq!(std::fs::read(store.path()).unwrap(), file);
+        assert!(stamp.is_current());
+        assert!(!db.thread("family").unwrap().unwrap().archived);
+        assert!(!observed.contains_key("deleted"));
+        assert!(!observed.contains_key("no-parent"));
+        assert_eq!(observed["unresolved"], SidebarThreadArchive::Unresolved);
+        let saved = area.inner.as_ref().unwrap().read().unwrap();
+        let normal = &saved.sidebar.resolve_states()[&family];
+        assert_eq!(
+            observed["family"],
+            SidebarThreadArchive::Resolved {
+                family: family.to_string(),
+                membership_epoch: 0,
+                archived: normal.archived,
+                archive_revision: normal.archive_revision,
+                project_id: "p".into(),
+                project_root: Some(path_text(&dir.path().canonicalize().unwrap())),
+            }
+        );
+        assert!(normal.archived);
+        assert_eq!(normal.archive_revision, 5);
+    }
+}

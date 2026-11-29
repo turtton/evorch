@@ -23,6 +23,7 @@ use tracing_subscriber::{
 };
 
 const LOG_NAME: &str = "core";
+pub(crate) const RESTART_DIAGNOSTIC_TARGET: &str = "evorch_core::restart_diagnostic";
 
 static LOGGER: OnceLock<Logger<RotatingLog>> = OnceLock::new();
 
@@ -34,6 +35,7 @@ pub fn saved_targets() -> Targets {
         .with_target("evorch_core::connection_log", Level::INFO)
         .with_target("evorch_core::lifecycle", Level::INFO)
         .with_target("evorch_core::logging", Level::INFO)
+        .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
 }
 
 /// A layer that writes the saved targets, in plain text, to `writer`.

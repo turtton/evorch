@@ -248,6 +248,89 @@ impl Fixture {
         self.waiting(run).await;
         run
     }
+    async fn registered_chat(&mut self) -> RunId {
+        use workbench_protocol::{commands::*, ids::*, namespaces::ConversationCommand};
+        let message = SendChat {
+            project: ProjectId::new("fixture-project").unwrap(),
+            thread: ThreadId::new("plain").unwrap(),
+            submission_id: SubmissionId::new("registered-first").unwrap(),
+            composer_role: ComposerRole::Orchestrator,
+            text: "ordinary conversation".into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+        };
+        let run = {
+            let mut host = self.boot.host.lock().unwrap();
+            host.reserve_new_chat_thread(&message).unwrap();
+            host.handle_command(
+                Command::Conversation(ConversationCommand::SendChat(message)),
+                workbench_host::provenance::local_desktop(),
+            )
+            .unwrap()
+            .run_id
+            .unwrap()
+            .as_str()
+            .parse()
+            .unwrap()
+        };
+        self.waiting(run).await;
+        run
+    }
+
+    fn archive_command(
+        &self,
+        thread: &str,
+        archived: bool,
+    ) -> workbench_protocol::namespaces::WorkspaceCommand {
+        use workbench_protocol::{
+            ids::ThreadId as WireThread,
+            namespaces::workspace::{FamilyIdentity, SetFamilyArchived, WorkspaceCommand},
+            wire::Revision,
+        };
+        let store = workspace_state::SidebarStore::new(self._dir.path().join("sidebar.json"));
+        let family = store
+            .read_unlocked()
+            .unwrap()
+            .sidebar
+            .lane_family_revision(&workspace_state::ThreadId::new(thread))
+            .unwrap();
+        WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+            thread: WireThread::new(thread).unwrap(),
+            archived,
+            expected_family: FamilyIdentity {
+                key: WireThread::new(family.key.to_string()).unwrap(),
+                membership_epoch: family.membership_epoch,
+            },
+            expected_revision: Revision(family.archive_revision),
+        })
+    }
+
+    fn archive(&self, thread: &str, archived: bool) {
+        self.boot
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(
+                workbench_protocol::commands::Command::Workspace(
+                    self.archive_command(thread, archived),
+                ),
+                workbench_host::provenance::local_desktop(),
+            )
+            .map(assert_archive_applied)
+            .unwrap();
+    }
+
+    fn fail_archive_projection(&self) {
+        rusqlite::Connection::open(&self.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_archive BEFORE UPDATE ON threads
+              WHEN NEW.archived = 1 BEGIN SELECT RAISE(ABORT, 'projection fault'); END;",
+            )
+            .unwrap();
+    }
     async fn waiting(&mut self, run: RunId) {
         loop {
             if matches!(self.events.recv().await.unwrap().kind,
@@ -300,6 +383,7 @@ impl Fixture {
         assert!(db.restart_transactions().unwrap().is_empty());
         // Exercise the real public inspection boundary, not just collection.
         let core = RestartCoordinator::new(&self.boot);
+        let before = core.snapshot().revision;
         let epoch = InstanceEpoch(1);
         let targets = super::super::targets::build(
             self._dir.path().canonicalize().unwrap(),
@@ -341,7 +425,7 @@ impl Fixture {
         assert_eq!(failure.code, error.code);
         assert_eq!(failure.message, error.message);
         assert_eq!(core.snapshot().phase, RestartPhase::Running);
-        assert_eq!(core.snapshot().revision, 0);
+        assert_eq!(core.snapshot().revision, before);
         assert!(core.snapshot().id.is_none());
         assert!(db.restart_transactions().unwrap().is_empty());
         assert_eq!(self.calls(), calls);
@@ -363,6 +447,14 @@ impl Fixture {
     async fn shutdown(mut self) {
         self.boot.shutdown().await.unwrap();
     }
+}
+
+fn assert_archive_applied(reply: workbench_protocol::commands::CommandReply) {
+    use workbench_protocol::{commands::CommandResult, namespaces::workspace::WorkspaceResult};
+    assert!(matches!(
+        *reply.result.unwrap(),
+        CommandResult::Workspace(WorkspaceResult::Applied(_))
+    ));
 }
 
 #[tokio::test]
@@ -647,6 +739,8 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
             host: f.boot.host.clone(),
             storage: recovery_config.clone(),
             reader: f.source.reader.clone(),
+            writer: recovered_storage.handle(),
+            archive: f.source.archive.clone(),
         };
         let recollected = source.collect().await.unwrap();
         assert_eq!(recollected.recipes[&root].lane, scope);
@@ -958,6 +1052,493 @@ async fn cli_like_non_conversation_root_is_not_promoted_by_a_binding() {
 }
 
 #[tokio::test]
+async fn archived_thread_with_unfinished_child_refuses_before_gate_with_child_identity() {
+    assert_archive_during_preparation(false).await;
+}
+
+#[tokio::test]
+async fn admitted_archive_reports_child_after_cancel_even_with_an_unsettled_snapshot() {
+    assert_archive_during_preparation(true).await;
+}
+
+async fn assert_archive_during_preparation(snapshot_in_progress: bool) {
+    let mut f = Fixture::new().await;
+    let root = f.registered_chat().await;
+    let child = f
+        .boot
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "unfinished child",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.waiting(child).await;
+    let observed = f.source.collect().await.unwrap();
+    let preflight = f
+        .boot
+        .runtime
+        .prepare_restart_quiesce(&observed.recipes)
+        .unwrap();
+    let core = RestartCoordinator::new(&f.boot);
+    let (release, pending) = tokio::sync::oneshot::channel();
+    f.boot
+        .restart_preparing_services()
+        .evaluations
+        .spawn(async { pending.await.unwrap() })
+        .unwrap();
+    let operation = AdminId::new("archive-during-preparation").unwrap();
+    let attempt = core
+        .request_with_source(
+            Some(observed.recipes),
+            std::time::Duration::from_secs(300),
+            Some(Arc::new(crate::restart::public::RecipeSourceProof {
+                source: Arc::new(HostRecipeSource::new(&f.boot)),
+                bindings: observed.bindings,
+                ledgers: observed.ledgers,
+                preflight: Arc::new(preflight),
+            })),
+            Some(operation.clone()),
+            None,
+        )
+        .unwrap();
+    f.fail_archive_projection();
+    f.archive("plain", true);
+    let db = storage::Database::open(f.boot.storage_config()).unwrap();
+    assert!(!db.thread("plain").unwrap().unwrap().archived);
+    let pending = snapshot_in_progress.then(|| f.boot.runtime.hold_snapshot_commit_for_test());
+    if snapshot_in_progress {
+        assert!(matches!(
+            f.boot.runtime.restart_recipe_inventory(),
+            Err(runtime::RuntimeError::RestartObservationChanged)
+        ));
+    }
+    release.send(()).unwrap();
+    assert!(core.wait_sealed(attempt).await.is_err());
+    let diagnostic = core.operation_diagnostic(&operation).unwrap();
+    use crate::restart::{PreparationCauseReason, PreparationFailure, PreparationStage};
+    assert_eq!(diagnostic.attempt, attempt);
+    assert_eq!(diagnostic.stage, PreparationStage::RecipeObservation);
+    assert_eq!(
+        diagnostic.reason,
+        if snapshot_in_progress {
+            PreparationFailure::BindingChanged
+        } else {
+            PreparationFailure::RecipeUnavailable
+        }
+    );
+    assert_eq!(
+        core.preparation_diagnostic(attempt),
+        Some(diagnostic.clone())
+    );
+    assert_eq!((diagnostic.total, diagnostic.omitted), (1, 0));
+    let [cause] = diagnostic.causes.as_slice() else {
+        panic!("{diagnostic:?}")
+    };
+    assert_eq!(cause.run, child);
+    assert_eq!(cause.thread.as_deref(), Some("plain"));
+    let reason = cause.reason.unwrap();
+    assert_eq!(
+        reason,
+        PreparationCauseReason::ArchivedChildWithoutAuthority
+    );
+    assert!(reason.remediation().contains("unarchive"));
+    assert!(diagnostic.retryable);
+    assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    drop(pending);
+    drop(core);
+    let reason = format!(
+        "unfinished child {child} of archived thread plain has no current execution authority; unarchive the thread or wait for the child to finish"
+    );
+    // Inspecting again refuses before new admission and gives the same cause.
+    f.rejected(&reason).await;
+    f.shutdown().await;
+}
+
+fn request_observed(
+    f: &Fixture,
+    core: &RestartCoordinator,
+    observed: ObservedRecipes,
+    operation: &AdminId,
+) -> RestartId {
+    request_with_recipe_source(
+        f,
+        core,
+        observed,
+        operation,
+        Arc::new(HostRecipeSource::new(&f.boot)),
+    )
+}
+
+fn request_with_recipe_source(
+    f: &Fixture,
+    core: &RestartCoordinator,
+    observed: ObservedRecipes,
+    operation: &AdminId,
+    source: Arc<dyn RecipeSource>,
+) -> RestartId {
+    let preflight = f
+        .boot
+        .runtime
+        .prepare_restart_quiesce(&observed.recipes)
+        .unwrap();
+    core.request_with_source(
+        Some(observed.recipes),
+        std::time::Duration::from_secs(300),
+        Some(Arc::new(crate::restart::public::RecipeSourceProof {
+            source,
+            bindings: observed.bindings,
+            ledgers: observed.ledgers,
+            preflight: Arc::new(preflight),
+        })),
+        Some(operation.clone()),
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn admitted_archive_after_preparing_is_cancelled_after_host_drain_before_capture() {
+    exercise_archive_cancellation(false).await;
+}
+
+#[tokio::test]
+async fn writer_failure_leaves_archive_cancellation_failed_closed_and_stop_available() {
+    exercise_archive_cancellation(true).await;
+}
+
+#[derive(Clone, Default)]
+struct DiagnosticOutput(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for DiagnosticOutput {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn exercise_archive_cancellation(fail_writer: bool) {
+    use crate::restart::{PreparationFailure, PreparationStage};
+    use tracing_subscriber::layer::SubscriberExt;
+    use workbench_host::{areas::workspace::WorkspaceArea, bootstrap::restart::CommandAccess};
+    let output = DiagnosticOutput::default();
+    let sink = output.clone();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(crate::logging::file_layer(move || sink.clone())),
+    );
+    let mut f = Fixture::new().await;
+    let root = f.registered_chat().await;
+    let child = f
+        .boot
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "unfinished child",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.waiting(child).await;
+    let core = RestartCoordinator::new(&f.boot);
+    let gate = f.boot.host.lock().unwrap().service().restart_gate().clone();
+    let permit = gate.enter(CommandAccess::NewWork).unwrap();
+    let observed = f.source.collect().await.unwrap();
+    let operation = AdminId::new("accepted-before-preparing").unwrap();
+    let attempt = request_observed(&f, &core, observed, &operation);
+    let mut changed = core.subscribe();
+    while core.snapshot().phase != RestartPhase::Sealing {
+        changed.changed().await.unwrap();
+    }
+    assert!(gate.enter(CommandAccess::NewWork).is_err());
+    let area = WorkspaceArea::with_store(
+        workspace_state::SidebarStore::new(f._dir.path().join("sidebar.json")),
+        None,
+        vec![],
+        None,
+        |_| false,
+    )
+    .with_mirror(f.boot.storage_writer().clone());
+    f.fail_archive_projection();
+    assert_archive_applied(
+        area.command(
+            f.archive_command("plain", true),
+            &workbench_host::provenance::local_desktop(),
+        )
+        .unwrap(),
+    );
+
+    let barrier = queued_reader_barrier(f.source.reader.clone()).await;
+    barrier.entered.await.unwrap();
+    let mut gate_changes = gate.subscribe();
+    drop(permit);
+    while gate.phase() != runtime::quiesce::HostRestartPhase::Sealed {
+        gate_changes.changed().await.unwrap();
+    }
+    let mut sealed = Box::pin(core.wait_sealed(attempt));
+    std::future::poll_fn(|cx| {
+        use std::future::Future;
+        assert!(
+            sealed.as_mut().poll(cx).is_pending(),
+            "no proof before final validation"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
+    let intent = db.resume_intent(&root.to_string()).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&intent.payload).unwrap();
+    assert!(
+        intent.checkpoint.is_some(),
+        "cancel must invalidate a parked intent"
+    );
+    if fail_writer {
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_restart_cancellation BEFORE UPDATE ON resume_intents \
+                 BEGIN SELECT RAISE(ABORT, 'cancellation fault'); END;",
+            )
+            .unwrap();
+    }
+    assert!(
+        !String::from_utf8_lossy(&output.0.lock().unwrap())
+            .contains("restart preparation terminated"),
+        "terminal diagnostics must wait for the ledger check and cancellation"
+    );
+    barrier.release.send(()).unwrap();
+    barrier.job.await.unwrap();
+    assert!(sealed.await.is_err());
+    let diagnostic = core.operation_diagnostic(&operation).unwrap();
+    assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
+    assert_eq!(diagnostic.reason, PreparationFailure::BindingChanged);
+    assert_eq!(diagnostic.retryable, !fail_writer);
+    assert_eq!(diagnostic.causes[0].run, child);
+    assert_eq!(diagnostic.causes[0].thread.as_deref(), Some("plain"));
+    assert_eq!(
+        diagnostic.causes[0].reason,
+        Some(PreparationCauseReason::ArchivedChildWithoutAuthority)
+    );
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logged: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("restart preparation terminated"))
+        .collect();
+    assert_eq!(logged.len(), 1, "{text}");
+    let child = format!("{child}");
+    for expected in [
+        operation.as_str(),
+        attempt.public_id().as_str(),
+        "ArchivedChildWithoutAuthority",
+        &child,
+        "plain",
+        "unarchive the thread or wait for the child to finish before retrying",
+    ] {
+        assert!(
+            logged[0].contains(expected),
+            "missing {expected}: {logged:?}"
+        );
+    }
+    if fail_writer {
+        assert_eq!(core.snapshot().phase, RestartPhase::FailedClosed);
+        rusqlite::Connection::open(&f.boot.storage_config().db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_restart_cancellation")
+            .unwrap();
+    } else {
+        assert_eq!(core.snapshot().phase, RestartPhase::Running);
+    }
+    f.boot
+        .runtime
+        .stop(root, runtime::StopScope::Subtree)
+        .unwrap();
+    f.boot.runtime.wait(root).await.unwrap();
+    assert!(
+        storage::Database::open(f.boot.storage_config())
+            .unwrap()
+            .restart_transactions()
+            .unwrap()
+            .is_empty()
+    );
+    if fail_writer {
+        let error = f.boot.shutdown().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<runtime::RuntimeError>(),
+            Some(runtime::RuntimeError::RestartStorage { .. })
+        ));
+    } else {
+        f.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_projection_of_an_unrelated_archive_does_not_block_restart() {
+    let mut f = Fixture::new().await;
+    f.registered_chat().await;
+    create_unrelated_family(&f);
+    let core = RestartCoordinator::new(&f.boot);
+    let observed = f.source.collect().await.unwrap();
+    f.fail_archive_projection();
+    f.archive("unrelated", true);
+    let db = storage::Database::open(f.boot.storage_config()).unwrap();
+    assert!(!db.thread("unrelated").unwrap().unwrap().archived);
+    let id = request_observed(
+        &f,
+        &core,
+        observed,
+        &AdminId::new("unrelated-archive").unwrap(),
+    );
+    core.wait_sealed(id).await.unwrap();
+    core.cancel(id).unwrap();
+    f.shutdown().await;
+}
+
+fn create_unrelated_family(f: &Fixture) {
+    let store = workspace_state::SidebarStore::new(f._dir.path().join("sidebar.json"));
+    let lock = store.lock().unwrap();
+    let mut doc = store.read(&lock).unwrap();
+    doc.sidebar.threads.push(workspace_state::ThreadRecord::new(
+        workspace_state::ThreadId::new("unrelated"),
+        workspace_state::ProjectId::new("fixture-project"),
+        "unrelated",
+    ));
+    store.write(&lock, &doc).unwrap();
+    drop(lock);
+    f.boot
+        .storage_writer()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "unrelated".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+}
+
+type VerifiedPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+struct AfterVerification {
+    source: HostRecipeSource,
+    pause: Mutex<Option<VerifiedPause>>,
+}
+
+impl RecipeSource for AfterVerification {
+    fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
+        self.source.collect()
+    }
+    fn collect_for_preparation<'a>(
+        &'a self,
+        cause: &'a mut Option<PreparationCause>,
+    ) -> AdminIo<'a, ObservedRecipes> {
+        self.source.collect_for_preparation(cause)
+    }
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
+        Box::pin(async move {
+            let verified = self.source.verify_ledgers(expected).await?;
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((verified_ack, release)) = pause {
+                verified_ack.send(()).unwrap();
+                release.await.unwrap();
+            }
+            Ok(verified)
+        })
+    }
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
+        self.source.read_ledgers(keys)
+    }
+}
+
+#[tokio::test]
+async fn admitted_auto_archive_tick_of_idle_waiting_cancels_restart_after_drain() {
+    use crate::restart::{PreparationFailure, PreparationStage};
+    let mut f = Fixture::new().await;
+    let root = f.registered_chat().await;
+    f.boot.flush_retention_events_for_test().unwrap();
+    assert!(!f.boot.runtime.retention_run_protected(root));
+    let (decision, decided) = tokio::sync::oneshot::channel();
+    let (resume_tick, tick_resumed) = std::sync::mpsc::channel();
+    // Pause after the retention admission stamps have been checked. Checkpoint
+    // events from quiescing may themselves invalidate an earlier decision.
+    f.boot
+        .before_retention_archive_save_for_test(move || {
+            decision.send(()).unwrap();
+            tick_resumed.recv().unwrap();
+        })
+        .unwrap();
+    let producer = f.boot.restart_producers().last().unwrap().clone();
+    let core = RestartCoordinator::new(&f.boot);
+    let (verified, verification) = tokio::sync::oneshot::channel();
+    let (resume_begin, begin_resumed) = tokio::sync::oneshot::channel();
+    let operation = AdminId::new("auto-archive-during-begin").unwrap();
+    let attempt = request_with_recipe_source(
+        &f,
+        &core,
+        f.source.collect().await.unwrap(),
+        &operation,
+        Arc::new(AfterVerification {
+            source: HostRecipeSource::new(&f.boot),
+            pause: Mutex::new(Some((verified, begin_resumed))),
+        }),
+    );
+    verification.await.unwrap();
+    let tick = f.boot.begin_retention_tick_for_test(i64::MAX / 2).unwrap();
+    tokio::pin!(decided);
+    let tick = tokio::task::spawn_blocking(move || tick.recv().unwrap());
+    tokio::pin!(tick);
+    tokio::select! {
+        signal = &mut decided => signal.unwrap(),
+        report = &mut tick => panic!("no archive decision was reached: {:?}", report.unwrap()),
+    }
+    let mut changes = producer.subscribe();
+    resume_begin.send(()).unwrap();
+    while producer.is_open() {
+        changes.changed().await.unwrap();
+    }
+    assert_eq!(producer.active(), 1);
+    let mut sealed = Box::pin(core.wait_sealed(attempt));
+    std::future::poll_fn(|cx| {
+        use std::future::Future;
+        assert!(sealed.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    resume_tick.send(()).unwrap();
+    let report = tick.await.unwrap();
+    assert_eq!(report.published, 1, "{report:?}");
+    assert!(sealed.await.is_err());
+    assert_eq!(producer.active(), 0);
+    assert!(producer.is_open());
+    let db = storage::Database::open_read_only(&f.boot.storage_config().db_path).unwrap();
+    let archive = f.source.archive.as_ref().unwrap().observe(&db).unwrap();
+    assert!(archive["plain"].is_archived());
+    assert!(db.restart_transactions().unwrap().is_empty());
+    let diagnostic = core.operation_diagnostic(&operation).unwrap();
+    assert_eq!(diagnostic.stage, PreparationStage::SealedLedgerValidation);
+    assert_eq!(diagnostic.reason, PreparationFailure::BindingChanged);
+    assert!(diagnostic.retryable);
+    assert_eq!(diagnostic.causes[0].run, root);
+    assert_eq!(diagnostic.causes[0].thread.as_deref(), Some("plain"));
+    assert_eq!(
+        diagnostic.causes[0].reason,
+        Some(PreparationCauseReason::ThreadLedgerChanged)
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn one_special_child_rejects_the_whole_graph_without_partial_recipes() {
     let mut f = Fixture::new().await;
     let root = f.chat().await;
@@ -1117,6 +1698,64 @@ async fn lane_ledger_scope_and_snapshot_refusals_keep_the_cause_run() {
             && failure.message.contains("snapshot"),
         "{failure:?}"
     );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_commit_after_final_db_read_invalidates_the_memory_fence() {
+    let mut f = Fixture::new().await;
+    let run = f.chat().await;
+    let observed = f.source.collect().await.unwrap();
+    let LedgerVerification::Current(Some(stamp)) =
+        f.source.verify_ledgers(observed.ledgers).await.unwrap()
+    else {
+        panic!("expected current ledger stamp")
+    };
+    assert!(stamp.is_current());
+
+    // Use the same projection path as a workspace archive command, then wait
+    // for the writer ACK. Root, runtime proof and chat DB binding are unchanged.
+    let writer = f.boot.storage_writer();
+    let membership = writer
+        .sidebar_projection_snapshot(vec!["plain".into()])
+        .unwrap();
+    writer
+        .project_sidebar_threads(
+            vec![storage::threads::ThreadUpsert {
+                thread_id: "plain".into(),
+                root_run_id: Some(run.to_string()),
+                archived: Some(true),
+                archive_revision: 1,
+                ..Default::default()
+            }],
+            membership.fence,
+            false,
+        )
+        .unwrap();
+    assert!(!stamp.is_current());
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_round_trip_invalidates_commit_ledger_even_when_root_is_unchanged() {
+    let mut f = Fixture::new().await;
+    let run = f.registered_chat().await;
+    let observed = f.source.collect().await.unwrap();
+    for archived in [true, false] {
+        f.archive("plain", archived);
+    }
+    let LedgerVerification::Changed(actual) = f
+        .source
+        .verify_ledgers(observed.ledgers.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected saved archive revision change")
+    };
+    let error = crate::restart::public::compare_ledgers(&observed.ledgers, &actual).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("archive ledger changed"));
+    assert!(error.message.contains(&run.to_string()));
     f.shutdown().await;
 }
 

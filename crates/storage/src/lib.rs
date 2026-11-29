@@ -100,12 +100,14 @@ pub mod sidebar_projection;
 pub mod task_queue;
 pub mod team;
 pub mod thread_index;
+mod thread_ledger_fence;
 pub mod thread_retention;
 pub mod thread_search;
 pub mod thread_start;
 pub mod threads;
 pub mod usage;
 mod writer;
+pub use thread_ledger_fence::ThreadLedgerObservation;
 
 pub use config::{HardLimits, LimitKind, StorageConfig};
 pub use db::{Database, ns_to_system_time, system_time_to_ns, watch_exclusions};
@@ -113,8 +115,10 @@ pub use diagnostic::{DIAGNOSTIC_RETENTION_DAYS, DiagnosticCleanupScope, Diagnost
 pub use entity::CatalogUpdateRecord;
 pub use error::{FailureClass, ReplaySecretFinding, StorageError};
 pub use host_input::{
-    HostChatSubmission, HostChatSubmissionState, HostInputOrigin, HostInputProvenance,
-    HostInputReceipt, HostInputStatus, HostInputTransition, HostInputWrite,
+    HOST_INPUT_EDIT_TEXT_BYTES, HOST_INPUT_PREVIEW_BYTES, HostChatSubmission,
+    HostChatSubmissionEdit, HostChatSubmissionState, HostInputDraft, HostInputOrigin,
+    HostInputPreview, HostInputProvenance, HostInputReceipt, HostInputStatus, HostInputTransition,
+    HostInputWrite,
 };
 pub use maintenance::offline::{
     ExclusiveLeases, RecoveryStartupComplete, SharedLeases, improvement_lease, reclaim_lease,

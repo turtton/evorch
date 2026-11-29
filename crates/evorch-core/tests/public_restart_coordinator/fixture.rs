@@ -36,32 +36,131 @@ pub struct RecipesSource(
     pub Mutex<Recipes>,
     pub workbench_host::lane::BindingTable,
     pub Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+    pub Mutex<Option<ArchiveLedgerSource>>,
 );
+pub struct ArchiveLedgerSource {
+    pub thread: String,
+    pub reader: workbench_host::areas::workspace::SidebarArchiveReader,
+    pub storage: storage::StorageConfig,
+    pub writer: storage::StorageHandle,
+    pub runtime: runtime::AgentRuntime,
+    pub unsettled_collections: Arc<AtomicUsize>,
+    pub verifications: Arc<AtomicUsize>,
+}
+impl ArchiveLedgerSource {
+    fn read(&self) -> RecipeLedgers {
+        use workbench_host::areas::workspace::SidebarThreadArchive;
+        let db = storage::Database::open(&self.storage).unwrap();
+        let archive = self
+            .reader
+            .observe(&db)
+            .unwrap()
+            .remove(&self.thread)
+            .unwrap_or(SidebarThreadArchive::Missing);
+        std::collections::BTreeMap::from([(
+            self.thread.clone(),
+            RecipeThreadLedger {
+                inspected_root: None,
+                thread: None,
+                lane: None,
+                archive,
+            },
+        )])
+    }
+}
 impl RecipeSource for RecipesSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
         let bindings = self.1.observe();
         let recipes = self.0.lock().unwrap().clone();
         let pause = self.2.lock().unwrap().take();
+        let ledgers = self.3.lock().unwrap().as_ref().map(|source| {
+            // Like the host collector, require a settled inventory before
+            // reading the recipes, but not on a diagnostic-only ledger read.
+            source
+                .runtime
+                .restart_recipe_inventory()
+                .map_err(|error| match error {
+                    runtime::RuntimeError::RestartObservationChanged => {
+                        source.unsettled_collections.fetch_add(1, Ordering::SeqCst);
+                        WorkbenchError::new(
+                            ErrorCode::Conflict,
+                            "fixture snapshot still changing",
+                            RetryAdvice::AfterResync,
+                        )
+                    }
+                    error => panic!("unexpected fixture inventory error: {error}"),
+                })?;
+            Ok::<_, AdminFailure>(source.read())
+        });
         Box::pin(async move {
             if let Some((entered, release)) = pause {
                 entered.wait().await;
                 release.wait().await;
             }
-            Ok(ObservedRecipes { recipes, bindings })
+            Ok(ObservedRecipes {
+                recipes,
+                bindings,
+                ledgers: ledgers.transpose()?.unwrap_or_default(),
+            })
+        })
+    }
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
+        Box::pin(async move {
+            if let Some(source) = &*self.3.lock().unwrap() {
+                source.verifications.fetch_add(1, Ordering::SeqCst);
+                let actual = source.read();
+                if actual != expected {
+                    return Ok(LedgerVerification::Changed(actual));
+                }
+                return source
+                    .writer
+                    .observe_thread_ledger()
+                    .map(|stamp| LedgerVerification::Current(Some(stamp)))
+                    .ok_or_else(conflict);
+            }
+            assert!(expected.is_empty());
+            Ok(LedgerVerification::Current(None))
+        })
+    }
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
+        Box::pin(async move {
+            let mut observed = self
+                .3
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(ArchiveLedgerSource::read)
+                .unwrap_or_default();
+            assert_eq!(
+                keys.keys().collect::<Vec<_>>(),
+                observed.keys().collect::<Vec<_>>()
+            );
+            for (thread, root) in keys {
+                observed.get_mut(&thread).unwrap().inspected_root = root;
+            }
+            Ok(observed)
         })
     }
 }
 // The same lock covers the live revision and the supplied gate transition.
 pub struct Graphs {
     pub state: Mutex<(Revision, u64)>,
-    pub transition_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    transition_hooks: Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
 }
 impl Default for Graphs {
     fn default() -> Self {
         Self {
             state: Mutex::new((Revision(1), 0)),
-            transition_hook: Mutex::new(None),
+            transition_hooks: Mutex::new(Default::default()),
         }
+    }
+}
+impl Graphs {
+    pub fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        self.transition_hooks
+            .lock()
+            .unwrap()
+            .push_back(Box::new(hook));
     }
 }
 impl UndisposedAdmission for Graphs {
@@ -74,7 +173,8 @@ impl UndisposedAdmission for Graphs {
         if live.0 != revision || live.1 != 0 {
             return Err(conflict());
         }
-        if let Some(hook) = self.transition_hook.lock().unwrap().take() {
+        let hook = self.transition_hooks.lock().unwrap().pop_front();
+        if let Some(hook) = hook {
             hook();
         }
         let result = transition();

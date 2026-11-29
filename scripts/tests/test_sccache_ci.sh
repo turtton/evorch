@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Regression tests of scripts/sccache-ci.sh against a mock sccache, rustc and gh
+# (no network, no compiler): the key, the server settings, the statistics and
+# the decision whether a main push saves its archive.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/test-sccache-ci.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+script=$PWD/scripts/sccache-ci.sh
+mib=1048576
+
+mkdir -p "$work/bin"
+cat > "$work/bin/rustc" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "-vV" ]] || exit 2
+printf 'rustc 1.99.0 (mock)\nhost: x86_64-unknown-linux-gnu\n'
+EOF
+cat > "$work/bin/sccache" <<'EOF'
+#!/usr/bin/env bash
+# Mock sccache: --start-server remembers the directory and limit it was given
+# in its environment; --show-stats prints $MOCK_STATS merged with them (it fails
+# when $MOCK_STATS is absent); every call is logged in order.
+set -euo pipefail
+echo "sccache $*" >> "$MOCK_LOG"
+case "$1" in
+  --start-server)
+    echo "start dir=${SCCACHE_DIR:-} size=${SCCACHE_CACHE_SIZE:-}" >> "$MOCK_LOG"
+    jq -n --arg dir "${SCCACHE_DIR:-/default}" --arg size "${SCCACHE_CACHE_SIZE:-10G}" \
+      '{cache_location: "Local disk: \"\($dir)\"", max_cache_size: (if $size == "152M" then 159383552 else 10737418240 end)}' > "$MOCK_STATE" ;;
+  --show-stats)
+    [[ -f "${MOCK_STATS:-}" ]] || exit 1
+    jq -s '.[0] * .[1]' "$MOCK_STATE" "$MOCK_STATS" 2> /dev/null || cat "$MOCK_STATS" ;;
+  --stop-server) ;;
+  *) exit 2 ;;
+esac
+EOF
+cat > "$work/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >> "$MOCK_LOG"
+[[ -z "${MOCK_GH_FAILS:-}" ]] || exit 1
+cat "$MOCK_GH_LIST"
+EOF
+chmod +x "$work/bin/"*
+
+fails=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+
+env_base() { # <case dir>
+  local d=$1
+  mkdir -p "$d/tmp"
+  echo "RUNNER_TEMP=$d/tmp RUNNER_OS=Linux RUNNER_ARCH=X64 GITHUB_RUN_NUMBER=500 GITHUB_REPOSITORY=turtton/evorch"
+  echo "GITHUB_STEP_SUMMARY=$d/summary PATH=$work/bin:$PATH MOCK_LOG=$d/log MOCK_STATE=$d/state.json MOCK_STATS=$d/stats.json MOCK_GH_LIST=$d/list.json"
+}
+sc() { # <case dir> <args...>: runs the script with the case environment
+  local d=$1
+  shift
+  # shellcheck disable=SC2046
+  env $(env_base "$d") "$@"
+}
+
+stats_json() { # <hits> <misses> <writes> <not cacheable>
+  jq -cn --argjson h "$1" --argjson m "$2" --argjson w "$3" --argjson n "$4" '{stats: {
+    compile_requests: ($h + $m + $n), requests_not_compile: 2, requests_not_cacheable: $n, non_cacheable_compilations: 0,
+    cache_hits: {counts: {Rust: $h}}, cache_misses: {counts: {Rust: $m}}, cache_writes: $w,
+    cache_write_errors: 0, cache_read_errors: 0}}'
+}
+tool=$(printf 'rustc 1.99.0 (mock)\nhost: x86_64-unknown-linux-gnu\n' | sha256sum | cut -d' ' -f1)
+
+# plan: the key is the purpose, platform, toolchain, sccache version and the run number.
+d="$work/plan"
+mkdir -p "$d"
+out=$(sc "$d" "$script" plan product-release)
+prefix="evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g"
+[[ "$(sed -n 's/^prefix=//p' <<< "$out")" == "$prefix" ]] || fail "plan: prefix: $out"
+[[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan: key: $out"
+[[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/product-release" ]] || fail "plan: dir: $out"
+[[ "$(sed -n 's/^size=//p' <<< "$out")" == "152M" ]] || fail "plan: size: $out"
+[[ "$(sed -n 's/^version=//p' <<< "$out")" == "0.18.0" ]] || fail "plan: version: $out"
+sc "$d" "$script" plan nonsense > /dev/null 2>&1 && fail "plan: an unknown purpose was accepted"
+
+# start: the server gets the directory and the limit, and a server with others is refused.
+d="$work/start"
+mkdir -p "$d"
+echo '{"stats":{}}' > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=152M "$script" start product-release > /dev/null 2>&1 \
+  || fail "start: the server was not accepted"
+grep -qF "start dir=$d/tmp/evorch-sccache/product-release size=152M" "$d/log" || fail "start: the server did not receive its directory and limit: $(cat "$d/log")"
+[[ -d "$d/tmp/evorch-sccache/product-release" ]] || fail "start: the directory was not created"
+sc "$d" SCCACHE_DIR="$d/tmp/elsewhere" SCCACHE_CACHE_SIZE=152M "$script" start product-release > /dev/null 2>&1 \
+  && fail "start: another directory was accepted"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=10G "$script" start product-release > /dev/null 2>&1 \
+  && fail "start: a server with the default limit was accepted"
+
+# finish: statistics first, then the stop, then the size of the stopped directory.
+d="$work/finish"
+mkdir -p "$d/tmp/evorch-sccache/product-release"
+head -c 12345 /dev/zero > "$d/tmp/evorch-sccache/product-release/blob"
+stats_json 40 7 7 3 > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed"
+r="$d/tmp/sccache-product-release-result.json"
+jq -e '.known == true and .hits == 40 and .misses == 7 and .writes == 7 and .not_cacheable == 3 and .not_compile == 2
+  and .size_bytes >= 12345 and .limit_bytes == 159383552 and .reserve_bytes == 167772160' "$r" > /dev/null || fail "finish: result: $(cat "$r")"
+[[ "$(grep -c '' "$d/log")" == 2 && "$(sed -n 1p "$d/log")" == "sccache --show-stats --stats-format=json" && "$(sed -n 2p "$d/log")" == "sccache --stop-server" ]] \
+  || fail "finish: the statistics must be read, then the server stopped: $(cat "$d/log")"
+grep -q 'new entries written: 7' "$d/summary" || fail "finish: the summary lacks the writes"
+rm -f "$d/stats.json" "$d/log"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed without statistics"
+jq -e '.known == false' "$r" > /dev/null || fail "finish: unreadable statistics must be recorded as unknown"
+grep -q 'statistics: unavailable' "$d/summary" || fail "finish: the summary lacks the unknown statistics"
+
+# A directory that cannot be measured is not an empty one: no size, with the reason.
+d="$work/finish-du"
+mkdir -p "$d"
+stats_json 5 0 3 0 > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/does-not-exist" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed when the directory could not be measured"
+r="$d/tmp/sccache-product-release-result.json"
+jq -e '.known == true and .writes == 3 and .size_bytes == null and (.size_error | contains("does-not-exist"))' "$r" > /dev/null || fail "finish: an unmeasurable directory must have no size: $(cat "$r")"
+grep -q 'size could not be measured' "$d/summary" || fail "finish: the summary lacks the failed measurement"
+
+# gate: one case per condition. $1 case, $2 result JSON fields, $3 listing entries (JSON lines),
+# $4 expected save, $5 whether the listing may be read (the capacity checks come first).
+key_for() { echo "evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g$1"; }
+gate_case() { # <name> <result json> <list lines file> <want save> <want listing read> [gh fails]
+  local d="$work/gate-$1" out
+  mkdir -p "$d/tmp"
+  : > "$d/log"
+  echo "$2" > "$d/tmp/sccache-product-release-result.json"
+  jq -s '[{total_count: length, actions_caches: .}]' "$3" > "$d/list.json"
+  out=$(sc "$d" ${6:+MOCK_GH_FAILS=1} "$script" gate product-release 2> "$d/err") || fail "gate $1: failed: $(cat "$d/err")"
+  [[ "$(sed -n 's/^save=//p' <<< "$out")" == "$4" ]] || fail "gate $1: save=$(sed -n 's/^save=//p' <<< "$out"), expected $4 ($out)"
+  if [[ "$5" == yes ]]; then grep -q '^gh ' "$d/log" || fail "gate $1: the existing generations were not listed"
+  else ! grep -q '^gh ' "$d/log" || fail "gate $1: the listing was read although a capacity check failed first"; fi
+  [[ "$(sed -n 's/^reason=//p' <<< "$out")" != "" ]] || fail "gate $1: no reason"
+  echo "$out"
+}
+good='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}'
+entries() { # <id:gen ...>: JSON lines of main entries of the current toolchain
+  local e
+  for e in "$@"; do
+    jq -cn --argjson id "${e%%:*}" --arg key "$(key_for "${e##*:}")" '{id: $id, ref: "refs/heads/main", key: $key, size_in_bytes: 100}'
+  done
+}
+entries > "$work/none.lines"
+entries 1:300 > "$work/one.lines"
+entries 1:300 2:400 > "$work/two.lines"
+entries 1:600 > "$work/newer.lines"
+entries 1:500 > "$work/same.lines"
+{ entries 1:300; jq -cn --arg key "$(key_for 400)" '{id: 9, ref: "refs/heads/feature", key: $key, size_in_bytes: 1}'; } > "$work/other-ref.lines"
+entries 1:300 > "$work/one.lines"
+{ entries 1:300; jq -cn --arg key "evorch-ci-sccache-v1-product-release-macOS-ARM64-$tool-sc0.18.0-g400" '{id: 8, ref: "refs/heads/main", key: $key, size_in_bytes: 1}'; } > "$work/two-platforms.lines"
+{ jq -cn --arg key "evorch-ci-sccache-v1-product-release-macOS-ARM64-$tool-sc0.18.0-g400" '{id: 8, ref: "refs/heads/main", key: $key, size_in_bytes: 1}'; } > "$work/other-platform.lines"
+gate_case first "$good" "$work/none.lines" true yes > /dev/null
+gate_case second "$good" "$work/one.lines" true yes > /dev/null
+gate_case ignores-other-ref "$good" "$work/other-ref.lines" true yes > /dev/null
+gate_case third "$good" "$work/two.lines" false yes > /dev/null
+gate_case two-platforms "$good" "$work/two-platforms.lines" false yes > /dev/null
+gate_case one-other-platform "$good" "$work/other-platform.lines" true yes > /dev/null
+gate_case newer-exists "$good" "$work/newer.lines" false yes > /dev/null
+gate_case same-key "$good" "$work/same.lines" false yes > /dev/null
+gate_case no-writes "$(jq -c '.writes = 0' <<< "$good")" "$work/none.lines" false no > /dev/null
+gate_case unknown-stats '{"known":false,"size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}' "$work/none.lines" false no > /dev/null
+out=$(gate_case unmeasured "$(jq -c '.size_bytes = null | .size_error = "du of x failed: boom"' <<< "$good")" "$work/none.lines" false no)
+grep -q 'could not be measured.*boom' <<< "$out" || fail "gate: an unmeasured directory must say why it is not saved: $out"
+gate_case too-big "$(jq -c ".size_bytes = $((160 * mib + 1))" <<< "$good")" "$work/none.lines" false no > /dev/null
+gate_case exactly-reserved "$(jq -c ".size_bytes = $((160 * mib))" <<< "$good")" "$work/none.lines" true yes > /dev/null
+out=$(gate_case list-fails "$good" "$work/none.lines" false yes gh-fails)
+grep -q 'could not be listed' <<< "$out" || fail "gate: a failed listing must be the reason: $out"
+# The repository's total usage is never consulted: the only call is the cache listing.
+grep -h '^gh ' "$work"/gate-*/log | grep -v 'actions/caches' && fail "gate: a call other than the cache listing"
+
+if ((fails > 0)); then
+  echo "$fails failure(s)" >&2
+  exit 1
+fi
+echo "sccache ci: passed"

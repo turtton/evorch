@@ -107,8 +107,10 @@ references by path ([ADR 0038](../intents/evorch/decisions/0038-image-generation
 owner, thread, source path and inlined images. There is no size quota or
 cleanup yet.
 
-The conversation card shows the title and caption and a scaled preview for
-images.
+### Legacy embedded GUI cards
+
+In the legacy embedded GUI, the conversation card shows the title and caption
+and a scaled preview for images.
 
 - Images: clicking the preview opens an in-app viewer over the workbench. The
   wheel or a pinch zooms around the pointer, dragging pans, and double-click
@@ -127,6 +129,23 @@ A card whose stored file is missing shows "Artifact unavailable".
 Presentations are `ToolEvent::ArtifactsPresented` events. Restored
 conversations replay them and show the same cards; replay grants no tool
 authority.
+
+### Core-client conversation cards
+
+The new `core_client` GUI shows each artifact presentation as a separate
+transcript card, including presentations with no artifacts. The card contains
+the presentation title (or "Artifacts" when absent), its caption, and a row
+for each artifact with its title, media type and caption. It does not embed an
+image preview or read artifact contents while drawing the card. **Open** is
+disabled until the conversation's project is known.
+
+Opening uses the artifact reference recorded on that card, scoped to its
+conversation and project. An HTML artifact (`text/html`) opens in the
+core-client browser preview; other artifact types open through the Artifacts
+feature. The open request is handled on that feature's next pass and is
+dropped if its conversation is no longer selected or its scope was reset
+(including on disconnect or a new snapshot). A missing artifact is reported
+by the existing unavailable state.
 
 ## Not yet supported
 

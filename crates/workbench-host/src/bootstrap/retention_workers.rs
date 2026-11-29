@@ -23,10 +23,18 @@ impl BootstrappedHost {
             self.fixture_retention = Some(startup);
             return Ok(());
         }
-        self.spawn_retention_workers(startup)
+        self.spawn_retention_workers(
+            startup,
+            #[cfg(feature = "test-support")]
+            None,
+        )
     }
 
-    fn spawn_retention_workers(&mut self, startup: RetentionStartup) -> Result<(), BootstrapError> {
+    fn spawn_retention_workers(
+        &mut self,
+        startup: RetentionStartup,
+        #[cfg(feature = "test-support")] before_archive_save: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), BootstrapError> {
         let send_slot = Arc::new(std::sync::Mutex::new(()));
         let mut reclaim = runtime::thread_retention::ExecutorConfig::new(
             startup.writer.clone(),
@@ -39,30 +47,37 @@ impl BootstrappedHost {
             reclaim.manual = self.manual_retention_fixture;
         }
         // Root contention disables only automatic archive/root cleanup, not DB reclaim.
+        let archive = crate::thread_retention::AutoArchiveCoordinator::new(
+            startup.storage,
+            startup.ownership_root,
+            storage::thread_retention::AutoArchivePolicy {
+                after_days: self.config.storage.thread_retention.auto_archive_after_days,
+            },
+        )
+        .with_tool_body_policy(
+            self.config
+                .storage
+                .thread_retention
+                .tool_body_delete_after_days,
+        )
+        .with_send_slot(send_slot)
+        .with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
+            archived_delete_after_days: self
+                .config
+                .storage
+                .thread_retention
+                .archived_delete_after_days,
+            ..Default::default()
+        });
+        #[cfg(feature = "test-support")]
+        let archive = {
+            let mut archive = archive;
+            archive.before_archive_save = before_archive_save;
+            archive
+        };
         self.auto_archive = Some(crate::thread_retention::AutoArchiveOwner::start(
             Arc::downgrade(&self.host),
-            crate::thread_retention::AutoArchiveCoordinator::new(
-                startup.storage,
-                startup.ownership_root,
-                storage::thread_retention::AutoArchivePolicy {
-                    after_days: self.config.storage.thread_retention.auto_archive_after_days,
-                },
-            )
-            .with_tool_body_policy(
-                self.config
-                    .storage
-                    .thread_retention
-                    .tool_body_delete_after_days,
-            )
-            .with_send_slot(send_slot)
-            .with_delete_policy(storage::thread_retention::ThreadRetentionPolicy {
-                archived_delete_after_days: self
-                    .config
-                    .storage
-                    .thread_retention
-                    .archived_delete_after_days,
-                ..Default::default()
-            }),
+            archive,
             self.writer_leases.clone(),
             #[cfg(any(test, feature = "test-support"))]
             self.manual_retention_fixture,
@@ -117,8 +132,37 @@ impl BootstrappedHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn enable_retention_producers_for_test(&mut self) -> Result<(), BootstrapError> {
         if let Some(startup) = self.fixture_retention.take() {
-            self.spawn_retention_workers(startup)?;
+            self.spawn_retention_workers(
+                startup,
+                #[cfg(feature = "test-support")]
+                None,
+            )?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn before_retention_archive_save_for_test(
+        &mut self,
+        before_save: impl FnOnce() + Send + 'static,
+    ) -> Result<(), BootstrapError> {
+        let startup = self
+            .fixture_retention
+            .take()
+            .ok_or("retention producer already activated")?;
+        self.spawn_retention_workers(startup, Some(Box::new(before_save)))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn begin_retention_tick_for_test(
+        &self,
+        now_ns: i64,
+    ) -> Result<std::sync::mpsc::Receiver<crate::thread_retention::RetentionReport>, BootstrapError>
+    {
+        self.auto_archive
+            .as_ref()
+            .ok_or("retention producer not activated")?
+            .begin_tick_for_test(now_ns)
+            .map_err(Into::into)
     }
 }

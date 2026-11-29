@@ -7,6 +7,12 @@ pub struct TerminalTailLease {
 }
 pub(super) type TerminalProbe = Arc<dyn Fn(RunId, TerminalTailLease) + Send + Sync>;
 impl AgentRuntime {
+    /// Holds the real in-progress snapshot marker to exercise preflight
+    /// behavior without blocking the writer shared with host archive updates.
+    pub fn hold_snapshot_commit_for_test(&self) -> impl Drop + '_ {
+        self.shared.quiesce.begin_snapshot_commit()
+    }
+
     /// Observe successful terminal guard registration. The probe must only send an event.
     /// It runs with the dispatch guard held: never acquire runtime locks or re-enter runtime.
     /// Keep the opaque lease in the test to delay tail completion without blocking this callback.
