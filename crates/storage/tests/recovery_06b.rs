@@ -21,11 +21,16 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_config(|_| {})
+    }
+
+    fn with_config(configure: impl FnOnce(&mut StorageConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let config = StorageConfig {
+        let mut config = StorageConfig {
             db_path: dir.path().join("activation.db"),
             ..Default::default()
         };
+        configure(&mut config);
         let storage = Storage::open(config.clone()).unwrap();
         Self {
             _dir: dir,
@@ -485,6 +490,107 @@ fn manual_continue_after_release_fences_revision_and_snapshot_in_one_transaction
         f.db().run_context("run-a").unwrap().unwrap().messages_json,
         "[]"
     );
+}
+
+#[test]
+fn snapshot_admission_does_not_consume_records_when_pending_usage_cannot_flush() {
+    use event_bus::{BucketKey, UsageBucket, UsageSink as _};
+    use storage::thread_index::*;
+    use storage::{StorageError, resume_intent::IntentCommitError};
+
+    let f = Fixture::with_config(|config| {
+        config.flush_interval = std::time::Duration::from_secs(86_400);
+        config.flush_max_pending = usize::MAX;
+    });
+    let request = f.seed(false);
+    let db = f.db();
+    let before = db.run_context("run-a").unwrap().unwrap();
+    let intent_before = db.resume_intent("run-a").unwrap().unwrap();
+    let write = SnapshotWrite {
+        record: RunContextRecord {
+            messages_json: "[]".into(),
+            updated_at_ns: before.updated_at_ns + 1,
+            ..before.clone()
+        },
+        expected_snapshot_revision: None,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 0,
+            checkpoint_count: 0,
+            messages: vec![],
+        },
+    };
+    let usage = UsageBucket {
+        key: BucketKey {
+            window_start: 60,
+            provider: "test".into(),
+            model: "test".into(),
+        },
+        input_tokens: 19,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        request_count: 1,
+    };
+    let sql = f.sql();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_usage BEFORE INSERT ON downsampled_metrics
+         BEGIN SELECT RAISE(ABORT, 'injected usage flush failure'); END;",
+    )
+    .unwrap();
+    let handle = f.storage.handle();
+    let admit = |expected| {
+        handle.save_snapshot_bundle_with_resume_intent(
+            &write,
+            request.intents[0].clone(),
+            Some(expected),
+        )
+    };
+    handle.submit(vec![usage.clone()]);
+    assert!(matches!(
+        admit(intent_before.incarnation.clone()),
+        Err(IntentCommitError::FlushUsage(StorageError::Sqlite(error)))
+            if error.to_string().contains("injected usage flush failure")
+    ));
+    assert_eq!(db.run_context("run-a").unwrap(), Some(before.clone()));
+    assert_eq!(
+        db.resume_intent("run-a").unwrap(),
+        Some(intent_before.clone())
+    );
+    assert!(db.metrics_range(0, 120).unwrap().is_empty());
+
+    sql.execute_batch("DROP TRIGGER reject_usage").unwrap();
+    // The pending bucket survives the SQL error and commits once, even when
+    // the following intent CAS fails and rolls the staged snapshot back.
+    assert_eq!(
+        admit("stale-incarnation".into()),
+        Err(IntentCommitError::Write(SnapshotApiError::Storage(
+            StorageError::Io("stale resume intent incarnation".into())
+        )))
+    );
+    assert_eq!(db.run_context("run-a").unwrap(), Some(before));
+    assert_eq!(
+        db.resume_intent("run-a").unwrap(),
+        Some(intent_before.clone())
+    );
+    assert_eq!(
+        db.metrics_range(0, 120).unwrap(),
+        std::slice::from_ref(&usage)
+    );
+    admit(intent_before.incarnation).unwrap();
+    handle.barrier().unwrap();
+    assert_eq!(db.run_context("run-a").unwrap(), Some(write.record));
+    assert_eq!(
+        db.resume_intent("run-a").unwrap().as_ref(),
+        Some(&request.intents[0])
+    );
+    assert_eq!(db.metrics_range(0, 120).unwrap(), [usage]);
 }
 
 #[test]

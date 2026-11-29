@@ -14,11 +14,19 @@ use workbench_host::bootstrap::{
     restart::{HostRestartGate, HostRestartPhase, RestartStopHandler, SealedRestart},
 };
 
+mod diagnostic;
+use diagnostic::{FailureCause, classify_failure};
+pub use diagnostic::{
+    PreparationCause, PreparationCauseReason, PreparationDiagnostic, PreparationFailure,
+    PreparationStage,
+};
 mod finalization;
 #[cfg(target_os = "linux")]
 pub use finalization::FinalizationEnvironment;
 pub use finalization::FinalizationTarget;
 mod preparing;
+#[cfg(target_os = "linux")]
+mod resolution;
 mod stop;
 const PREPARATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -43,6 +51,17 @@ pub enum RestartCancelReason {
 impl RestartPhase {
     pub const fn retains_process(self) -> bool {
         !matches!(self, Self::Running)
+    }
+}
+
+enum PrepareError {
+    Runtime(RuntimeError),
+    #[cfg(target_os = "linux")]
+    Ledger(PreparationFailure, Option<FailureCause>),
+}
+impl From<RuntimeError> for PrepareError {
+    fn from(error: RuntimeError) -> Self {
+        Self::Runtime(error)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,10 +91,16 @@ pub struct RestartSnapshot {
     pub blockers: Vec<RestartBlocker>,
     pub active_producers: usize,
     pub cancel_reason: Option<RestartCancelReason>,
+    /// Pre-admission resolver reservation. Deliberately not projected to the wire.
+    #[cfg(target_os = "linux")]
+    pub resolving_target: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
 }
 struct State {
     #[cfg(target_os = "linux")]
     shutdown_watchdog: Option<crate::lifecycle::shutdown_watchdog::Observer>,
+    #[cfg(target_os = "linux")]
+    resolution: Option<Arc<resolution::Reservation>>,
+    idle_exit_claimed: bool,
     id: Option<RestartId>,
     phase: RestartPhase,
     revision: u64,
@@ -87,7 +112,7 @@ struct State {
     finalization:
         Option<Arc<tokio::sync::Mutex<workbench_host::bootstrap::planned_exit::PlannedExit>>>,
     #[cfg(target_os = "linux")]
-    recipe_source: Option<Arc<dyn public::RecipeSource>>,
+    recipe_source: Option<Arc<public::RecipeSourceProof>>,
     capture_started: bool,
     finalization_id: Option<RestartId>,
     finalization_done: bool,
@@ -98,6 +123,18 @@ struct State {
     evaluation_pause: Option<ProducerPause>,
     preparation_deadline: Option<tokio::time::Instant>,
     cancel_reason: Option<RestartCancelReason>,
+    preparation_stage: PreparationStage,
+    operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+    diagnostics: std::collections::VecDeque<PreparationDiagnostic>,
+}
+impl State {
+    fn retains_process(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.resolution.is_some() {
+            return true;
+        }
+        self.phase.retains_process()
+    }
 }
 #[cfg(test)]
 type PreflightHook = Arc<dyn Fn(RestartId) + Send + Sync>;
@@ -174,6 +211,9 @@ impl RestartCoordinator {
             state: Mutex::new(State {
                 #[cfg(target_os = "linux")]
                 shutdown_watchdog: None,
+                #[cfg(target_os = "linux")]
+                resolution: None,
+                idle_exit_claimed: false,
                 id: None,
                 phase: RestartPhase::Running,
                 revision: 0,
@@ -195,6 +235,9 @@ impl RestartCoordinator {
                 evaluation_pause: None,
                 preparation_deadline: None,
                 cancel_reason: None,
+                preparation_stage: PreparationStage::EvaluationDrain,
+                operation: None,
+                diagnostics: Default::default(),
             }),
             changed: watch::channel(0).0,
             #[cfg(test)]
@@ -233,6 +276,13 @@ impl RestartCoordinator {
         if phase == RestartPhase::FailedClosed {
             state.cancel_reason = None;
         }
+        if state.phase != phase
+            && matches!(phase, RestartPhase::FailedClosed | RestartPhase::Running)
+            && let Some(diagnostic) = state.diagnostics.back()
+            && diagnostic.attempt.generation == state.generation
+        {
+            diagnostic.log_terminal();
+        }
         state.phase = phase;
         state.revision = state.revision.wrapping_add(1);
         self.0.changed.send_replace(state.revision);
@@ -246,10 +296,21 @@ impl RestartCoordinator {
             blockers: self.0.runtime.restart_blockers(),
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
+            #[cfg(target_os = "linux")]
+            resolving_target: state.resolution.as_ref().map(|r| r.target.clone()),
         }
     }
     pub fn busy(&self) -> bool {
-        self.0.state.lock().unwrap().phase.retains_process()
+        self.0.state.lock().unwrap().retains_process()
+    }
+    /// Linearize idle exit against work that can start without the client.
+    pub(crate) fn try_claim_idle_exit(&self) -> bool {
+        let mut state = self.0.state.lock().unwrap();
+        if state.retains_process() {
+            return false;
+        }
+        state.idle_exit_claimed = true;
+        true
     }
     /// Joining or dropping a waiter never owns cancellation. The detached worker does.
     pub fn request(&self) -> Result<RestartId, RuntimeError> {
@@ -268,16 +329,47 @@ impl RestartCoordinator {
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         preparation_limit: std::time::Duration,
     ) -> Result<RestartId, RuntimeError> {
-        self.request_with_source(recipes, preparation_limit, None)
+        self.request_with_source(recipes, preparation_limit, None, None, None)
     }
-    fn request_with_source(
+    pub(crate) fn request_with_source(
         &self,
         recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
         preparation_limit: std::time::Duration,
-        #[cfg(target_os = "linux")] recipe_source: Option<Arc<dyn public::RecipeSource>>,
+        #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
+        #[cfg(not(target_os = "linux"))] recipe_source: Option<()>,
+        operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+        ledger: Option<&storage::ThreadLedgerObservation>,
+    ) -> Result<RestartId, RuntimeError> {
+        self.request_at_boundary(
+            recipes,
+            preparation_limit,
+            recipe_source,
+            operation,
+            ledger,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+    fn request_at_boundary(
+        &self,
+        recipes: Option<std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>>,
+        preparation_limit: std::time::Duration,
+        #[cfg(target_os = "linux")] recipe_source: Option<Arc<public::RecipeSourceProof>>,
         #[cfg(not(target_os = "linux"))] _: Option<()>,
+        operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+        ledger: Option<&storage::ThreadLedgerObservation>,
+        #[cfg(target_os = "linux")] reservation: Option<&resolution::ResolutionLease>,
     ) -> Result<RestartId, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        if state.idle_exit_claimed {
+            return Err(RuntimeError::RestartBusy);
+        }
+        #[cfg(target_os = "linux")]
+        match (&state.resolution, reservation) {
+            (None, None) => {}
+            (Some(active), Some(lease)) if lease.authorizes(active) => {}
+            _ => return Err(RuntimeError::RestartBusy),
+        }
         if matches!(
             state.phase,
             RestartPhase::Requested
@@ -313,6 +405,14 @@ impl RestartCoordinator {
             self.0.gate.release_restart_admission();
             return Err(error);
         }
+        if ledger.is_some_and(|ledger| !ledger.is_current()) {
+            self.0.gate.release_restart_admission();
+            return Err(RuntimeError::RestartLedgerChanged);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            state.resolution = None;
+        }
         state.cancel_reason = None;
         state.generation = state
             .generation
@@ -323,6 +423,8 @@ impl RestartCoordinator {
             generation: state.generation,
         };
         state.id = Some(id);
+        state.operation = operation;
+        state.preparation_stage = PreparationStage::EvaluationDrain;
         state.recipes = recipes;
         #[cfg(target_os = "linux")]
         {
@@ -345,10 +447,12 @@ impl RestartCoordinator {
         &self,
         id: RestartId,
         attempt: &RestartAttempt,
-    ) -> Result<SealedRestart, RuntimeError> {
+    ) -> Result<SealedRestart, PrepareError> {
+        self.preparation_stage(id, PreparationStage::ProducerDrain);
         for producer in &self.0.producers {
             producer.drained().await;
         }
+        self.preparation_stage(id, PreparationStage::SafePoints);
         let _ = self
             .0
             .runtime
@@ -357,7 +461,7 @@ impl RestartCoordinator {
         {
             let mut state = self.0.state.lock().unwrap();
             if state.id != Some(id) {
-                return Err(RuntimeError::RestartBusy);
+                return Err(RuntimeError::RestartBusy.into());
             }
             self.0.runtime.begin_restart_sealing(attempt)?;
             self.0
@@ -365,12 +469,14 @@ impl RestartCoordinator {
                 .transition(id.generation, HostRestartPhase::Sealing);
             self.publish(&mut state, RestartPhase::Sealing);
         }
+        self.preparation_stage(id, PreparationStage::HostDrain);
         self.0.gate.drained().await;
         #[cfg(test)]
         if let Some(hook) = self.0.after_host_drain.lock().unwrap().take() {
             hook();
         }
         // Accepted inputs may invalidate an ACK: re-evaluate after ingress drained.
+        self.preparation_stage(id, PreparationStage::SafePoints);
         let fence = self
             .0
             .runtime
@@ -379,10 +485,12 @@ impl RestartCoordinator {
         {
             let state = self.0.state.lock().unwrap();
             if state.id != Some(id) {
-                return Err(RuntimeError::RestartBusy);
+                return Err(RuntimeError::RestartBusy.into());
             }
         }
+        self.preparation_stage(id, PreparationStage::DispatchTailDrain);
         self.0.runtime.drain_dispatch_tails(&fence).await?;
+        self.preparation_stage(id, PreparationStage::LearningDrain);
         self.0
             .runtime
             .drain_learning_for_restart()
@@ -390,12 +498,43 @@ impl RestartCoordinator {
             .map_err(|reason| RuntimeError::Model { reason })?;
         let pending = self.0.runtime.pending_approvals().len();
         if pending > 0 {
-            return Err(RuntimeError::RestartRefusedByApprovals { pending });
+            return Err(RuntimeError::RestartRefusedByApprovals { pending }.into());
         }
-        self.0
+        self.preparation_stage(id, PreparationStage::StorageSeal);
+        let sealed = self
+            .0
             .gate
             .sealed(&self.0.runtime, id.generation, fence)
-            .await
+            .await?;
+        #[cfg(target_os = "linux")]
+        {
+            let source = self.0.state.lock().unwrap().recipe_source.clone();
+            if let Some(expected) = source {
+                self.preparation_stage(id, PreparationStage::SealedLedgerValidation);
+                match public::read_ledger_refusal(
+                    &self.0.runtime,
+                    &*expected.source,
+                    Some(&expected.ledgers),
+                )
+                .await
+                {
+                    Ok(None) if expected.bindings.is_current() => {}
+                    Ok(refusal) => {
+                        let cause = refusal
+                            .and_then(|refusal| refusal.cause)
+                            .map(FailureCause::Recipe);
+                        return Err(PrepareError::Ledger(
+                            PreparationFailure::BindingChanged,
+                            cause,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(PrepareError::Ledger(PreparationFailure::Storage, None));
+                    }
+                }
+            }
+        }
+        Ok(sealed)
     }
     // Called only in coordinator -> runtime order. Watch notifications are hints;
     // the opaque attempt is rechecked under runtime's lock on every observation.
@@ -423,6 +562,13 @@ impl RestartCoordinator {
                 self.reopened(state);
             }
             Status::Failed | Status::Superseded => {
+                let reason = self
+                    .0
+                    .runtime
+                    .restart_failure()
+                    .as_ref()
+                    .map_or(PreparationFailure::DrainFailed, classify_failure);
+                self.record_preparation_failure(state, reason, None);
                 state.worker = None;
                 state.sealed = None;
                 self.0
@@ -485,7 +631,7 @@ impl RestartCoordinator {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if !expired => {
                     expired = true;
-                    let _ = self.cancel(id);
+                    self.cancel_for_failure(id, PreparationFailure::Deadline, None);
                 }
                 pending = approval_raised(&self.0.runtime), if !refused => {
                     refused = true;
@@ -493,7 +639,7 @@ impl RestartCoordinator {
                 }
                 result = &mut prepare, if !prepared => {
                     prepared = true;
-                    let approvals = {
+                    let cancellation = {
                         let mut state = self.0.state.lock().unwrap();
                         if state.id != Some(id) { return; }
                         if self.synchronize_attempt(&mut state, &attempt) != runtime::quiesce::RestartAttemptState::Active {
@@ -505,20 +651,37 @@ impl RestartCoordinator {
                                     self.publish(&mut state, RestartPhase::Sealed);
                                     None
                                 }
-                                Err(RuntimeError::RestartRefusedByApprovals { pending }) => Some(pending),
-                                Err(error) => {
+                                #[cfg(target_os = "linux")]
+                                Err(PrepareError::Ledger(reason, cause)) => Some((None, reason, cause)),
+                                Err(PrepareError::Runtime(RuntimeError::RestartRefusedByApprovals { pending })) => {
+                                    Some((
+                                        Some(RestartCancelReason::ApprovalPending { pending }),
+                                        PreparationFailure::ApprovalPending,
+                                        None,
+                                    ))
+                                }
+                                Err(PrepareError::Runtime(error)) => {
                                     // A concurrent direct Stop may have invalidated prepare.
                                     // Atomically fail only an active attempt, then observe again.
-                                    let _ = self.0.runtime.fail_restart_attempt(&attempt, error);
+                                    let reason = classify_failure(&error);
+                                    // If Stop already won, synchronize without attributing
+                                    // the obsolete prepare result to a drain failure.
+                                    if self.0.runtime.fail_restart_attempt_with(&attempt, error).is_ok() {
+                                        let reason = self.0.runtime.restart_failure().as_ref()
+                                            .map_or(reason, classify_failure);
+                                        self.record_preparation_failure(&mut state, reason, None);
+                                    }
                                     self.synchronize_attempt(&mut state, &attempt);
                                     None
                                 }
                             }
                         }
                     };
-                    if let Some(pending) = approvals {
-                        refused = true;
-                        self.cancel_for_approvals(id, pending);
+                    if let Some((reason, diagnostic, cause)) = cancellation {
+                        // No capture proof was published. Serialize with Stop via
+                        // the same cancellation path as a raised approval.
+                        refused |= reason.is_some();
+                        let _ = self.cancel_with_diagnostic(id, None, reason, diagnostic, cause);
                     }
                 }
                 _ = producer_change(&mut producer_changes) => {
@@ -570,7 +733,8 @@ impl RestartCoordinator {
         state.sealed = None;
     }
     fn reopened(&self, state: &mut State) {
-        if self.0.runtime.check_restart_preparation().is_err() {
+        if let Err(error) = self.0.runtime.check_restart_preparation() {
+            self.record_preparation_failure(state, classify_failure(&error), None);
             state.pauses = self.0.producers.iter().map(ProducerGate::pause).collect();
             self.0
                 .gate
@@ -588,6 +752,8 @@ impl RestartCoordinator {
                 self.0.runtime.resume_learning(pause)
             };
             if !restored {
+                state.preparation_stage = PreparationStage::LearningDrain;
+                self.record_preparation_failure(state, PreparationFailure::DrainFailed, None);
                 state.pauses = self.0.producers.iter().map(ProducerGate::pause).collect();
                 self.0
                     .gate
@@ -602,7 +768,14 @@ impl RestartCoordinator {
         for (producer, pause) in self.0.producers.iter().zip(state.pauses.drain(..)) {
             producer.resume(pause);
         }
+        self.record_preparation_failure(state, PreparationFailure::Cancelled, None);
+        if let Some(diagnostic) = state.diagnostics.back_mut()
+            && Some(diagnostic.attempt) == state.id
+        {
+            diagnostic.retryable = true;
+        }
         state.id = None;
+        state.operation = None;
         state.attempt = None;
         state.recipes = None;
         #[cfg(target_os = "linux")]
@@ -631,6 +804,22 @@ impl RestartCoordinator {
         revision: Option<u64>,
         reason: Option<RestartCancelReason>,
     ) -> Result<(), RuntimeError> {
+        let diagnostic = match reason {
+            Some(RestartCancelReason::ApprovalPending { .. }) => {
+                PreparationFailure::ApprovalPending
+            }
+            None => PreparationFailure::Cancelled,
+        };
+        self.cancel_with_diagnostic(id, revision, reason, diagnostic, None)
+    }
+    fn cancel_with_diagnostic(
+        &self,
+        id: RestartId,
+        revision: Option<u64>,
+        reason: Option<RestartCancelReason>,
+        diagnostic: PreparationFailure,
+        cause: Option<FailureCause>,
+    ) -> Result<(), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.id != Some(id)
             || revision.is_some_and(|revision| revision != state.revision)
@@ -642,10 +831,11 @@ impl RestartCoordinator {
         {
             return Err(RuntimeError::RestartBusy);
         }
+        self.record_preparation_failure(&mut state, diagnostic, cause);
         if reason.is_some() {
             state.cancel_reason = reason;
         }
-        if state.attempt.is_none() {
+        let Some(attempt) = state.attempt.clone() else {
             Self::abort_worker(&mut state);
             self.reopened(&mut state);
             return if state.phase == RestartPhase::Running {
@@ -653,12 +843,11 @@ impl RestartCoordinator {
             } else {
                 Err(RuntimeError::RestartBusy)
             };
-        }
+        };
         self.0
             .gate
             .transition(id.generation, HostRestartPhase::Cancelling);
         self.publish(&mut state, RestartPhase::Cancelling);
-        let attempt = state.attempt.as_ref().unwrap().clone();
         let result = self.0.runtime.cancel_restart_quiesce(&attempt);
         self.synchronize_attempt(&mut state, &attempt);
         if state.phase == RestartPhase::FailedClosed {
@@ -672,6 +861,8 @@ impl RestartCoordinator {
         if !state.capture_started {
             Self::abort_worker(&mut state);
         }
+        #[cfg(target_os = "linux")]
+        state.cancel_resolution();
         state.id = None;
         for producer in &self.0.producers {
             producer.close();

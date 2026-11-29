@@ -197,7 +197,9 @@ impl AgentRuntime {
                     }
                 })
         {
-            self.shared.quiesce.fail(error);
+            self.shared
+                .quiesce
+                .fail_with(RuntimeError::RestartStorage { reason: error });
         }
         queued
     }
@@ -220,7 +222,9 @@ impl AgentRuntime {
             self.shared.run_store.get(),
             reason,
         ) {
-            self.shared.quiesce.fail(error);
+            self.shared
+                .quiesce
+                .fail_with(RuntimeError::RestartStorage { reason: error });
         }
         queued
     }
@@ -231,7 +235,9 @@ impl AgentRuntime {
                 .quiesce
                 .retire(run, incarnation, self.shared.run_store.get(), reason)
         {
-            self.shared.quiesce.fail(error);
+            self.shared
+                .quiesce
+                .fail_with(RuntimeError::RestartStorage { reason: error });
         }
     }
     /// Record provenance before the existing incarnation-fenced subtree stop.

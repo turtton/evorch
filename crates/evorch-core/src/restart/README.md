@@ -326,7 +326,73 @@ PTY paths. Owned-child/group termination is a separately reviewed B follow-up;
 the complete D-3a2 guarantee requires both A and B. The expiry tail deliberately
 does not call lock-taking ProcessGroup/ledger cleanup.
 
+## Linux: resolving a configured restart target
+
+`current` is the ELF recorded at startup, not a resolver. A locally configured
+target uses either a fixed absolute `path` or all three command fields:
+
+```toml
+[core.restart.targets.next]
+argv = ["/run/current-system/sw/bin/nix", "build", "--no-link", "--print-out-paths", "path:/absolute/trusted/source#evorch-core"]
+result_suffix = "bin/evorch-core"
+resolve_timeout_secs = 300
+```
+
+Use a dedicated source tree that contains no credentials or untracked private
+files: `path:` can copy it into the Nix store. Settings-save requests cannot
+modify the catalog. The client supplies only the opaque target ID and the
+existing confirmation. The absolute executable receives literal arguments,
+with cwd `/`, stdin `/dev/null`, `LANG=C`, and only `HOME`, `TMPDIR` and
+`NIX_SSL_CERT_FILE` copied if present in the **core's** environment. There is
+no shell interpretation, PATH lookup, or forwarding of `NIX_CONFIG`, `NIX_REMOTE`,
+loader variables, agent sockets or credentials.
+
+The command runs once after durable accept/start and before preparation closes
+business admission. Discovery and inspection do not run it. A matching request
+already resolving the same catalog revision joins; retries of the same
+operation read the audit row. The reservation retains the core when idle.
+Run Stop and core shutdown cancel the resolver and the owner waits for its
+process group to be reaped. That does not roll back external work (for example,
+work already delegated to a Nix daemon). The existing public Cancel is only
+available after preparation starts; PR5 will consider a public representation
+of the resolving stage.
+
+The resolver budget is `1..=3600` seconds, including guard startup, and does
+not run the safe-point clock. Cancel or expiry before guard Commit prevents
+the target from starting; after Commit it interrupts the guard and waits for
+reap. `argv` has at most 64 elements and 16 KiB of UTF-8 text in total.
+Exit 0 and a single absolute UTF-8 directory on stdout (at most 4096
+bytes plus an optional final LF) are required. Stderr over 256 KiB fails the
+resolver; none of its bytes are retained. The appended relative suffix must
+stay below the output directory, as must the ELF reported by the target.
+Admission checks run again after resolution and the target is revalidated
+before capture and exec. An invalid, changed or unavailable target is not
+resolved again and cannot fall back to `current`.
+
+Resolver output is trusted at the core's same-UID boundary, just like a fixed
+target. The capture re-probe launches the entrypoint in the core's environment,
+not the resolver's reduced environment. If the entrypoint or previously
+described ELF has changed before revalidation, the probe is not launched;
+these checks cannot prevent replacement racing with launch. Do not use
+locations writable by sandboxed agents for restart targets or resolver output;
+prefer immutable paths such as `/nix/store`.
+
+Smoke (NixOS x86_64, Nix 2.35.6, local daemon selected by system configuration):
+`git archive 6210b2f4` into a fresh tracked-files-only source, then
+`cd /; env -i LANG=C HOME="$HOME" TMPDIR="$TMPDIR" /run/current-system/sw/bin/nix build --no-link --print-out-paths "path:$source#evorch-core"`.
+The derivation was built, emitted one `/nix/store/...-evorch-core-0.1.0` line,
+and its `bin/evorch-core --describe-handoff` reported a Linux ELF below that
+same output. The optional CA override was absent; system CA configuration and
+the default daemon/store were sufficient. This does not test custom stores or
+remotes requiring credentials.
+
 ## Tests and observation
+
+When a restart preparation is cancelled, look up its operation ID in
+`<state dir>/evorch/logs/core-<pid>.log`. The `evorch_core::restart_diagnostic`
+record is emitted once after reopen or failed-closed is decided. It lists the
+attempt, stage, reason, bounded run/thread causes and their remedies when known.
+The admin operation outcome still uses the existing Cancelled/Failed values.
 
 `tests/finalization/later/last/composition.rs` reuses the real stages 9–11
 subprocess/lifecycle fixture. Its tracing observer holds independently owned

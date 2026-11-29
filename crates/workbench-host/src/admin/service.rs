@@ -53,12 +53,18 @@ pub struct AuthorizedAdminQuery {
 /// }
 /// ```
 pub struct CommitAdmission {
-    reply: oneshot::Sender<AdminContinuation>,
+    reply: oneshot::Sender<CommitRegistration>,
     receipt: AdminReceipt,
     binding: RestartAuditBinding,
     undisposed_revision: Option<workbench_protocol::wire::Revision>,
     connection: VerifiedConnection,
 }
+
+enum CommitRegistration {
+    Registered(AdminContinuation),
+    ObserveAgain(AdminIo<'static, ()>),
+}
+
 impl CommitAdmission {
     pub fn connection(&self) -> &VerifiedConnection {
         &self.connection
@@ -71,10 +77,21 @@ impl CommitAdmission {
         self.binding.clone()
     }
     pub fn register(self, continuation: AdminContinuation) -> AdminAccepted {
-        let _ = self.reply.send(continuation);
+        let _ = self
+            .reply
+            .send(CommitRegistration::Registered(continuation));
         AdminAccepted {
             receipt: self.receipt,
         }
+    }
+
+    /// Signal that nothing committed and only ordinary runtime progress
+    /// invalidated the final proof. The same audited request can try again.
+    /// `diagnose` is read-only and runs only if no count-based retry remains,
+    /// with whatever time is left in the original observation budget.
+    pub fn reobserve(self, failure: AdminFailure, diagnose: AdminIo<'static, ()>) -> AdminFailure {
+        let _ = self.reply.send(CommitRegistration::ObserveAgain(diagnose));
+        failure
     }
 }
 /// Registration state of the three management leaves.
@@ -252,7 +269,17 @@ impl AdminService {
         })?;
         let epoch=match &intent{LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Request(r))=>r.binding.expected_core_epoch,LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Cancel(r))=>r.expected_core_epoch,LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Interrupt(r))=>r.binding.core_epoch,LifecycleCommand::Quarantine(workbench_protocol::namespaces::lifecycle::quarantine::QuarantineCommand::Discard(r))=>r.binding.expected_core_epoch,LifecycleCommand::OwnedGraphs(workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Release(r)|workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Resume(r))=>r.binding.graph.expected_core_epoch};
         if epoch != self.epoch {
-            return Err(self.refusal(&context, intent.action(), conflict()));
+            let error = if intent.action() == AdminAction::Request {
+                failure(ErrorCode::Conflict, "restart refused: core epoch changed").with_details(
+                    workbench_protocol::errors::ErrorDetails::Epoch {
+                        expected: epoch,
+                        actual: self.epoch,
+                    },
+                )
+            } else {
+                conflict()
+            };
+            return Err(self.refusal(&context, intent.action(), error));
         }
         Ok(AuthorizedAdminRequest { intent, context })
     }
@@ -486,43 +513,99 @@ impl AdminService {
             let _ = reply.send(Err(self.refusal(&request.context, action, e)));
             return;
         }
-        if let Err(e) = self.authorize(&request.context, action) {
-            let _ = self
-                .audit
-                .finalize(&key, AuditOutcome::AbortedBeforeEffect)
-                .await;
-            let _ = reply.send(Err(self.refusal(&request.context, action, e)));
-            return;
-        }
         let binding = self.audit.binding(key.clone());
-        let (continuation_tx, mut continuation_rx) = oneshot::channel();
         let receipt = AdminReceipt {
             operation_id: request.intent.operation_id().clone(),
             state: AdminOperationState::Started,
             outcome: AdminOutcome::Pending,
             audit_warning: false,
         };
-        let admission = CommitAdmission {
-            reply: continuation_tx,
-            receipt: receipt.clone(),
-            binding: binding.clone(),
-            undisposed_revision,
-            connection: connection.clone(),
-        };
-        let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            facade.commit(request.intent, inspected, admission, &connection)
-        }))
-        .unwrap_or_else(|_| Err(unknown()));
-        drop(request.context);
-        // Registration is synchronous. A registered continuation remains ours even
-        // if the facade then returns an error or panics; never lose admitted work.
-        let continuation = match continuation_rx.try_recv() {
-            Ok(c) => c,
-            Err(_) => {
-                let (error, outcome) = match committed {
-                    Err(e) => (e, AuditOutcome::AbortedBeforeEffect),
-                    Ok(_) => (unknown(), AuditOutcome::Unknown),
+        // Keep both audit Start and the absolute I/O budget across a final
+        // stale-progress retry. Authorization is repeated on every commit.
+        const MAX_COMMIT_OBSERVATIONS: usize = 5;
+        let deadline = tokio::time::Instant::now() + audit::ADMIN_IO_ACK_BUDGET;
+        let continuation = 'commit: {
+            for attempt in 1..=MAX_COMMIT_OBSERVATIONS {
+                if action == AdminAction::Request {
+                    let proof = tokio::time::timeout_at(
+                        deadline,
+                        facade.recheck_before_commit(&request.intent),
+                    )
+                    .await;
+                    let error = match proof {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error),
+                        Err(_) => Some(failure(
+                            ErrorCode::Busy,
+                            "restart commit observation deadline exceeded",
+                        )),
+                    };
+                    if let Some(error) = error {
+                        break 'commit Err((
+                            self.refusal(&request.context, action, error),
+                            AuditOutcome::AbortedBeforeEffect,
+                        ));
+                    }
+                }
+                if let Err(error) = self.authorize(&request.context, action) {
+                    break 'commit Err((
+                        self.refusal(&request.context, action, error),
+                        AuditOutcome::AbortedBeforeEffect,
+                    ));
+                }
+                let (continuation_tx, mut continuation_rx) = oneshot::channel();
+                let admission = CommitAdmission {
+                    reply: continuation_tx,
+                    receipt: receipt.clone(),
+                    binding: binding.clone(),
+                    undisposed_revision,
+                    connection: connection.clone(),
                 };
+                let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    facade.commit(
+                        request.intent.clone(),
+                        inspected.clone(),
+                        admission,
+                        &connection,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(unknown()));
+                // Registration wins even if the facade subsequently panics.
+                match continuation_rx.try_recv() {
+                    Ok(CommitRegistration::Registered(continuation)) => {
+                        break 'commit Ok(continuation);
+                    }
+                    Ok(CommitRegistration::ObserveAgain(_))
+                        if action == AdminAction::Request
+                            && attempt < MAX_COMMIT_OBSERVATIONS
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Ok(CommitRegistration::ObserveAgain(diagnose))
+                        if action == AdminAction::Request
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, diagnose).await {
+                            break 'commit Err((
+                                self.refusal(&request.context, action, error),
+                                AuditOutcome::AbortedBeforeEffect,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                break 'commit Err(match committed {
+                    Err(error) => (error, AuditOutcome::AbortedBeforeEffect),
+                    Ok(_) => (unknown(), AuditOutcome::Unknown),
+                });
+            }
+            unreachable!("final observation must return a commit decision")
+        };
+        drop(request.context);
+        let continuation = match continuation {
+            Ok(continuation) => continuation,
+            Err((error, outcome)) => {
                 let _ = self.audit.finalize(&key, outcome).await;
                 let _ = reply.send(Err(error));
                 return;

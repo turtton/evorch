@@ -62,6 +62,31 @@ fn generated_schema_is_valid_json_schema() {
     jsonschema::meta::validate(&value).expect("生成 schema は meta-schema に対して有効");
 }
 
+#[test]
+fn restart_resolver_schema_allows_only_complete_exclusive_target_shapes() {
+    use serde_json::json;
+    let schema: serde_json::Value = serde_json::from_str(&config::json_schema()).unwrap();
+    let validate = jsonschema::validator_for(&schema["$defs"]["RestartTargetConfig"]).unwrap();
+    let fixed = json!({"path": "/bin/core"});
+    let mut command = json!({
+        "argv": ["/bin/nix", "build"],
+        "result_suffix": "bin/core",
+        "resolve_timeout_secs": 3600,
+    });
+    assert!(validate.is_valid(&fixed));
+    assert!(validate.is_valid(&command));
+    command["path"] = fixed["path"].clone();
+    assert!(!validate.is_valid(&command));
+    command.as_object_mut().unwrap().remove("path");
+    command["resolve_timeout_secs"] = json!(3601);
+    assert!(!validate.is_valid(&command));
+    command
+        .as_object_mut()
+        .unwrap()
+        .remove("resolve_timeout_secs");
+    assert!(!validate.is_valid(&command));
+}
+
 // Given: 生成した JSON Schema / When: 必須セクションの有無を確認する
 // Then: version/providers/routing/panel/diagnostics/permissions/metrics を含む
 #[test]

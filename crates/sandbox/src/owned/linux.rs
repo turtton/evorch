@@ -337,6 +337,24 @@ impl OwnedChild {
         owner.register(admission, kind, label);
         Self::from_owner(owner)
     }
+    pub(super) fn spawn_in_controlled(
+        admission: &Admission<'_>,
+        kind: ChildKind,
+        command: &mut OwnedCommand,
+        control: process_guard::LaunchControl<'_>,
+    ) -> io::Result<Self> {
+        let child = command.launch_with(Some(control)).inspect_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
+            {
+                admission.record_unconfirmed_owned_launch();
+            }
+        })?;
+        let mut owner = Owner::from_guard(child);
+        owner.register(admission, kind, None);
+        Self::from_owner(owner)
+    }
     pub fn id(&self) -> Option<u32> {
         self.owner.group.id()
     }
@@ -390,5 +408,84 @@ impl OwnedChild {
     pub fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
         self.kill()?;
         self.owner.wait().map(drop)
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::ledger::{ChildStats, SpawnLedger};
+    use process_guard::{LaunchCleanupUnconfirmed, LaunchControl};
+    use std::{os::unix::net::UnixStream, process::Stdio};
+
+    #[tokio::test]
+    async fn a_controlled_launch_without_a_cleanup_receipt_blocks_children_reaped() {
+        let ledger = SpawnLedger::new();
+        let (_notify, abort) = UnixStream::pair().unwrap();
+        let mut command = OwnedCommand::new("/bin/sh");
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let error = OwnedChild::spawn_in_controlled(
+            &ledger.admit().unwrap(),
+            ChildKind::RestartResolver,
+            &mut command,
+            LaunchControl {
+                abort: &abort,
+                commit: &|commit| {
+                    commit()?;
+                    // Lose the normal startup path after sending Commit. The
+                    // caller has neither ExecOk nor a reap receipt.
+                    Err(io::ErrorKind::ConnectionAborted.into())
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|source| source.is::<LaunchCleanupUnconfirmed>())
+        );
+        ledger.close_fence();
+        assert!(ledger.children().is_empty());
+        assert_eq!(
+            ledger.child_stats(),
+            ChildStats {
+                registered: 1,
+                reaped: 0,
+                unconfirmed: 1,
+            }
+        );
+        ledger.stop_all_children();
+        let uncertain = ledger.reap_all_children().await.unwrap_err();
+        assert_eq!(uncertain.0.len(), 1);
+        assert_eq!(
+            ledger.reap_child(uncertain.0[0]).await.unwrap_err(),
+            uncertain,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_controlled_launch_with_clean_exec_failure_leaves_the_ledger_reapable() {
+        let ledger = SpawnLedger::new();
+        let (_notify, abort) = UnixStream::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = OwnedCommand::new(dir.path().join("not-installed"));
+        let error = OwnedChild::spawn_in_controlled(
+            &ledger.admit().unwrap(),
+            ChildKind::RestartResolver,
+            &mut command,
+            LaunchControl {
+                abort: &abort,
+                commit: &|commit| commit(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(ledger.child_stats(), ChildStats::default());
+        ledger.close_fence();
+        ledger.reap_all_children().await.unwrap();
     }
 }

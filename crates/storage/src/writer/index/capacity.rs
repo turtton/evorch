@@ -14,7 +14,7 @@ use crate::db::FileSizes;
 use crate::thread_index::{
     CapacityState, IndexAccounting, IndexCapacityStatus, IndexPauseReason, PlannedGrowth,
 };
-use crate::{HardLimits, LimitKind, StorageError};
+use crate::{HardLimits, StorageError};
 
 /// WAL frame header bytes added to every page written to the WAL.
 const WAL_FRAME_HEADER: u64 = 24;
@@ -138,7 +138,6 @@ impl CapacityPolicy {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Measurement {
     pub sizes: FileSizes,
-    pub source_suspended: bool,
 }
 
 /// The shared `capacity_status` decision. `paused` selects the resume rule
@@ -168,9 +167,6 @@ pub(crate) fn evaluate(
     let paused_by = |reason| status(CapacityState::IndexPaused(reason));
     if !enabled {
         return paused_by(IndexPauseReason::Disabled);
-    }
-    if measured.source_suspended {
-        return status(CapacityState::SourceSuspended(LimitKind::DbSize));
     }
     if limits.max_db_bytes <= reserve {
         return paused_by(IndexPauseReason::ReserveInsufficient);

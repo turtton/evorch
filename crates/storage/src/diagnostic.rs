@@ -22,7 +22,6 @@ pub struct DiagnosticCleanupSummary {
     /// return them to the filesystem.
     pub requires_full_vacuum: bool,
     /// Current storage-limit state, reevaluated after an applied cleanup.
-    pub writes_suspended: bool,
     /// Some deletion batches committed, but later deletion, reclamation or size
     /// checking could not finish. A caller must report event_count as the exact
     /// successfully removed count; remaining diagnostics may need another cleanup.

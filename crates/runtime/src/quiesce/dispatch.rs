@@ -15,7 +15,7 @@ struct State {
     terminal_only: bool,
     count: usize,
     closed: bool,
-    failure: Option<String>,
+    failure: Option<RuntimeError>,
     drained: bool,
 }
 pub(crate) struct DispatchTails {
@@ -52,11 +52,11 @@ impl Drop for Lease {
         if std::thread::panicking() {
             state
                 .failure
-                .get_or_insert_with(|| "dispatch tail panicked".into());
+                .get_or_insert_with(|| error("dispatch tail panicked"));
         } else if self.unfinished.load(std::sync::atomic::Ordering::Acquire) {
             state
                 .failure
-                .get_or_insert_with(|| "dispatch tail aborted before completion".into());
+                .get_or_insert_with(|| error("dispatch tail aborted before completion"));
         }
         state.count -= 1;
         drop(state);
@@ -238,7 +238,7 @@ impl DispatchTails {
         if state.closed || (state.terminal_only && !terminal) {
             if required {
                 state.failure.get_or_insert_with(|| {
-                    "unregistered dispatch tail after producer fence".into()
+                    error("unregistered dispatch tail after producer fence")
                 });
                 drop(state);
                 self.changed();
@@ -290,8 +290,8 @@ impl DispatchTails {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failure
-            .as_ref()
-            .map_or(Ok(()), |reason| Err(error(reason)))
+            .clone()
+            .map_or(Ok(()), Err)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,18 +337,18 @@ impl AgentRuntime {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let crate::quiesce::QuiesceState::Failed { reason } = &inner.phase {
-            state.failure.get_or_insert_with(|| {
-                format!("required durable intent persistence failed: {reason}")
-            });
+        if let Some(error) = &inner.failure {
+            state.failure.get_or_insert_with(|| error.clone());
         }
         if !state.drained {
             if let Some(store) = self.shared.run_store.get()
-                && let Err(error) = store.handle.flush_resume_intents()
+                && let Err(error) = store.handle.barrier()
             {
-                state.failure.get_or_insert_with(|| {
-                    format!("required dispatch persistence failed: {error}")
-                });
+                state
+                    .failure
+                    .get_or_insert_with(|| RuntimeError::RestartStorage {
+                        reason: error.to_string(),
+                    });
             }
             state.drained = true;
         }

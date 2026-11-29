@@ -54,7 +54,6 @@ fn halt_cause(error: &StorageError) -> Option<&'static str> {
         StorageError::LimitExceeded { limit, .. } => match limit {
             LimitKind::DbSize => Some("db_size_limit"),
             LimitKind::SessionSize => Some("session_size_limit"),
-            LimitKind::DailyBytes => Some("daily_bytes_limit"),
             LimitKind::WalSize => Some("wal_size_limit"),
             LimitKind::EventSize => None,
         },

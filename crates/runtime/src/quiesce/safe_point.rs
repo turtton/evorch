@@ -102,7 +102,7 @@ impl LoopState {
                                 &self.task.publication.incarnation(),
                                 generation,
                             ),
-                            Err(error) => runtime.shared.quiesce.fail(error),
+                            Err(error) => runtime.shared.quiesce.fail_with(error),
                         }
                     }
                 }
@@ -241,13 +241,17 @@ impl LoopState {
         }
     }
 
-    fn capture_safe_point(&self, boundary: CheckpointBoundary) -> Result<(), String> {
-        let runtime = self.runtime().ok_or("runtime disappeared")?;
+    fn capture_safe_point(&self, boundary: CheckpointBoundary) -> Result<(), crate::RuntimeError> {
+        let storage = |reason| crate::RuntimeError::RestartStorage { reason };
+        let failure = |reason| super::runtime::error(reason);
+        let runtime = self
+            .runtime()
+            .ok_or_else(|| failure("runtime disappeared"))?;
         if !runtime.shared.quiesce.active(self.task.run_id) {
-            return Err("active run has no admitted durable intent".into());
+            return Err(failure("active run has no admitted durable intent"));
         }
         if runtime.shared.run_store.get().is_none() {
-            return Err("safe point requires a run store".into());
+            return Err(storage("safe point requires a run store".into()));
         }
         if self
             .shared
@@ -256,48 +260,58 @@ impl LoopState {
             || self.has_unstaged_shell_results()
             || self.run_js_unconfirmed_detail().is_some()
         {
-            return Err("unconfirmed external tool/job effects; cannot quiesce".into());
+            return Err(failure(
+                "unconfirmed external tool/job effects; cannot quiesce",
+            ));
         }
         if self.provider_request_started && self.last_provider_input.is_none() {
-            return Err("model did not expose its exact provider input".into());
+            return Err(failure("model did not expose its exact provider input"));
         }
-        runtime.shared.quiesce.storage_step(StorageStep::Snapshot)?;
+        runtime
+            .shared
+            .quiesce
+            .storage_step(StorageStep::Snapshot)
+            .map_err(storage)?;
         let snapshot = if boundary == CheckpointBoundary::ToolsWaiting {
             crate::restore::persist_tools_waiting(self)
         } else {
             crate::restore::persist_checkpoint(self)
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| storage(e.to_string()))?;
         if !matches!(snapshot, SnapshotReference::RunContext { .. }) {
-            return Err("safe point did not commit a checkpoint".into());
+            return Err(storage("safe point did not commit a checkpoint".into()));
         }
         let checkpointed_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
+            .map_err(super::runtime::error)?
             .as_millis()
             .try_into()
-            .map_err(|_| "checkpoint timestamp overflow")?;
-        runtime.shared.quiesce.update(
-            self.task.run_id,
-            &self.task.publication.incarnation(),
-            runtime.shared.run_store.get(),
-            |intent| {
-                intent.initial_input = None;
-                intent.wait = ResumeWait::Activity {
-                    activity: self.current_activity(),
-                };
-                intent.checkpoint = Some(RunCheckpoint {
-                    snapshot,
-                    boundary,
-                    checkpointed_at_ms,
-                });
-                intent.provider_input = self.last_provider_input.clone();
-                intent.boundary_pending = self.boundary_pending;
-                intent.responses_replay = self.context.responses_replay.clone();
-                intent.compactions = self.context.checkpoints().to_vec();
-                intent.route_pins = self.shared.model.route_pins(&self.task.run_id.to_string());
-            },
-        )
+            .map_err(|_| failure("checkpoint timestamp overflow"))?;
+        runtime
+            .shared
+            .quiesce
+            .update(
+                self.task.run_id,
+                &self.task.publication.incarnation(),
+                runtime.shared.run_store.get(),
+                |intent| {
+                    intent.initial_input = None;
+                    intent.wait = ResumeWait::Activity {
+                        activity: self.current_activity(),
+                    };
+                    intent.checkpoint = Some(RunCheckpoint {
+                        snapshot,
+                        boundary,
+                        checkpointed_at_ms,
+                    });
+                    intent.provider_input = self.last_provider_input.clone();
+                    intent.boundary_pending = self.boundary_pending;
+                    intent.responses_replay = self.context.responses_replay.clone();
+                    intent.compactions = self.context.checkpoints().to_vec();
+                    intent.route_pins = self.shared.model.route_pins(&self.task.run_id.to_string());
+                },
+            )
+            .map_err(storage)
     }
 
     pub(crate) fn record_intent_terminal(&self) {

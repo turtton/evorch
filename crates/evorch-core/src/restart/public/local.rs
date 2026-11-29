@@ -1,10 +1,27 @@
 //! Local-file allowlist and #710's three-stage target checks. No wire paths.
 use super::*;
+use config::RestartTargetConfig;
 use core_launcher::handoff::{
     ProbeLimits,
     targets::{RestartTarget, TargetRequirements, TargetSelection},
 };
-use std::path::PathBuf;
+use std::{
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub(super) enum TargetPlan {
+    Fixed(Box<RestartTarget>),
+    Resolve(CommandPlan),
+}
+pub(super) struct CommandPlan {
+    pub(super) argv: Vec<String>,
+    pub(super) suffix: PathBuf,
+    pub(super) budget: Duration,
+    preparation_timeout: Duration,
+}
 pub struct Requirements {
     pub handoff: u32,
     pub snapshot: u32,
@@ -42,13 +59,15 @@ impl LocalTargets {
             }),
         }
     }
-    async fn reload(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
-        let directory = self.directory.clone();
+    async fn reload(self: &Arc<Self>) -> Result<(config::RestartConfig, Revision), AdminFailure> {
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || owner.reload_sync())
+            .await
+            .map_err(|_| failed())?
+    }
+    fn reload_sync(&self) -> Result<(config::RestartConfig, Revision), AdminFailure> {
         let settings =
-            tokio::task::spawn_blocking(move || config::Config::load_restart_settings(&directory))
-                .await
-                .map_err(|_| failed())?
-                .map_err(|_| invalid())?;
+            config::Config::load_restart_settings(&self.directory).map_err(|_| invalid())?;
         let mut catalog = self.catalog.lock().unwrap();
         if catalog.settings.as_ref() != Some(&settings) {
             catalog.revision = Revision(catalog.revision.get().checked_add(1).ok_or_else(failed)?);
@@ -57,7 +76,7 @@ impl LocalTargets {
         Ok((settings, catalog.revision))
     }
     pub(super) async fn targets(
-        &self,
+        self: &Arc<Self>,
         epoch: InstanceEpoch,
     ) -> Result<RestartTargets, AdminFailure> {
         let (settings, revision) = self.reload().await?;
@@ -78,36 +97,101 @@ impl LocalTargets {
         })
     }
     pub(super) async fn prepare(
-        &self,
+        self: &Arc<Self>,
         binding: &RestartBinding,
-    ) -> Result<RestartTarget, AdminFailure> {
+    ) -> Result<TargetPlan, AdminFailure> {
         let (settings, revision) = self.reload().await?;
         if revision != binding.target_revision {
-            return Err(conflict());
+            return Err(refused("restart target catalog revision changed"));
         }
-        let path = settings
-            .target_path(binding.target_id.as_str())
-            .map_err(|_| conflict())?;
-        // ELF/build/catalog/format comparisons belong exclusively to #710.
+        let timeout = Duration::from_secs(settings.timeout_secs);
+        let path = match settings
+            .target(binding.target_id.as_str())
+            .map_err(|_| refused("restart target ID is no longer configured"))?
+        {
+            None => None,
+            Some(RestartTargetConfig::Fixed { path }) => Some(path.as_path()),
+            Some(RestartTargetConfig::Command {
+                argv,
+                result_suffix,
+                resolve_timeout_secs,
+            }) => {
+                return Ok(TargetPlan::Resolve(CommandPlan {
+                    argv: argv.clone(),
+                    suffix: result_suffix.clone(),
+                    budget: Duration::from_secs(*resolve_timeout_secs),
+                    preparation_timeout: timeout,
+                }));
+            }
+        };
         RestartTarget::preflight(
             TargetSelection {
                 id: binding.target_id.as_str(),
                 configured_path: path,
-                timeout: std::time::Duration::from_secs(settings.timeout_secs),
+                timeout,
             },
             &self.current,
-            TargetRequirements {
-                handoff: self.requirements.handoff,
-                snapshot: self.requirements.snapshot,
-                storage_schema: self.requirements.storage_schema,
-                protocol: self.requirements.protocol,
-                platform: &self.requirements.platform,
-            },
+            self.requirements(),
             self.limits,
             std::future::pending(),
         )
         .await
-        .map_err(|_| invalid())
+        .map(|target| TargetPlan::Fixed(Box::new(target)))
+        .map_err(|_| incompatible())
+    }
+
+    pub(super) async fn preflight_resolved(
+        &self,
+        binding: &RestartBinding,
+        plan: &CommandPlan,
+        output: &Path,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<RestartTarget, AdminFailure> {
+        let path = output.join(&plan.suffix);
+        RestartTarget::preflight_resolved(
+            TargetSelection {
+                id: binding.target_id.as_str(),
+                configured_path: Some(&path),
+                timeout: plan.preparation_timeout,
+            },
+            output,
+            &self.current,
+            self.requirements(),
+            self.limits,
+            cancel,
+        )
+        .await
+        .map_err(|_| incompatible())
+    }
+
+    fn requirements(&self) -> TargetRequirements<'_> {
+        TargetRequirements {
+            handoff: self.requirements.handoff,
+            snapshot: self.requirements.snapshot,
+            storage_schema: self.requirements.storage_schema,
+            protocol: self.requirements.protocol,
+            platform: &self.requirements.platform,
+        }
+    }
+    pub(super) async fn recheck_catalog(
+        self: &Arc<Self>,
+        binding: &RestartBinding,
+    ) -> Result<(), AdminFailure> {
+        let (_, revision) = self.reload().await?;
+        if revision != binding.target_revision || !self.matches(binding) {
+            return Err(refused("restart target catalog revision changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_at_exec(&self, binding: &RestartBinding) -> io::Result<()> {
+        let (_, revision) = self
+            .reload_sync()
+            .map_err(|_| io::Error::other("restart target catalog unavailable"))?;
+        if revision != binding.target_revision || !self.matches(binding) {
+            return Err(io::Error::other("restart target catalog revision changed"));
+        }
+        Ok(())
     }
     pub(super) fn matches(&self, binding: &RestartBinding) -> bool {
         let catalog = self.catalog.lock().unwrap();
@@ -115,6 +199,13 @@ impl LocalTargets {
             && catalog
                 .settings
                 .as_ref()
-                .is_some_and(|settings| settings.target_path(binding.target_id.as_str()).is_ok())
+                .is_some_and(|settings| settings.target(binding.target_id.as_str()).is_ok())
     }
+}
+
+fn incompatible() -> AdminFailure {
+    error(
+        ErrorCode::InvalidRequest,
+        "restart target executable or handoff format is incompatible",
+    )
 }

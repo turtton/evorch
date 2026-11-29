@@ -290,13 +290,13 @@ fn populated() -> Shared {
         }));
         cache.threads.insert(fixture.id.into(), thread);
     }
-    for (id, thread, phase) in [
-        ("run-1", "thr-1", "waiting_for_approval"),
-        ("run-6", "thr-6", "running"),
-        ("run-7", "thr-7", "failed"),
+    for (id, thread, role, phase) in [
+        ("run-1", "thr-1", "worker", "waiting_for_approval"),
+        ("run-6", "thr-6", "orchestrator", "running"),
+        ("run-7", "thr-7", "orchestrator", "failed"),
     ] {
         let run: RunSummary = view(json!({
-            "id": id, "thread": thread, "role": "orchestrator",
+            "id": id, "thread": thread, "role": role,
             "phase": phase, "revision": "4",
         }));
         cache.runs.insert(id.into(), run);
@@ -591,6 +591,154 @@ fn a_thread_click_selects_it_and_loads_history() {
         "no history request for thr-2"
     );
     assert_eq!(screen.harness.state().selected, Some(thr_2));
+}
+
+// Given: the Projects tab at a wide and a narrow window, whose roots offer a pin
+// When: the ☆ of the row "Migrate the lane table" is pressed
+// Then: no row offers Fork, a menu, Pause or Resume at either width, and the core is asked to
+//       pin the family of that row's thread, not of another row
+#[test]
+fn a_thread_row_pins_its_own_family_and_offers_no_fork_pause_or_resume() {
+    use workbench_protocol::commands::Command;
+    use workbench_protocol::namespaces::workspace::WorkspaceCommand;
+    for size in [egui::vec2(1440.0, 900.0), egui::vec2(1024.0, 768.0)] {
+        let mut screen = screen(size);
+        screen.settle();
+        for absent in ["Fork", "⋯", "Pause", "Resume"] {
+            assert!(screen.harness.query_by_label(absent).is_none(), "{absent}");
+        }
+        let title = screen.harness.get_by_label("Migrate the lane table").rect();
+        let pin = screen
+            .harness
+            .get_all_by_label("☆")
+            .find(|pin| {
+                pin.rect().center().y > title.top() && pin.rect().center().y < title.bottom()
+            })
+            .expect("the row offers a pin");
+        pin.click();
+        let mut pinned = Vec::new();
+        for _ in 0..16 {
+            screen.harness.run_steps(1);
+            while let Ok(action) = screen.actions.try_recv() {
+                match action {
+                    Action::Feature(FeatureAction {
+                        feature: FeatureId::Workspace,
+                        tag,
+                        request: FeatureRequest::Query(Query::Workspace(query)),
+                    }) => {
+                        let reply = FeatureReply::Query(Ok(QueryReply::Workspace(answer(&query))));
+                        let mut shared = screen.shared.lock().unwrap();
+                        shared.features.reply(FeatureId::Workspace, tag, reply);
+                    }
+                    Action::Feature(FeatureAction {
+                        request: FeatureRequest::Command(Command::Workspace(command)),
+                        ..
+                    }) => pinned.push(command),
+                    _ => {}
+                }
+            }
+            if !pinned.is_empty() {
+                break;
+            }
+        }
+        let [WorkspaceCommand::SetFamilyPinned(pin)] = pinned.as_slice() else {
+            panic!("one pin command: {pinned:?}");
+        };
+        assert_eq!(pin.thread.as_str(), "thr-7");
+        assert!(pin.pinned, "an unpinned root is pinned, not unpinned");
+    }
+}
+
+// Given: the Projects tab (a question on thr-1, approvals on thr-1 and its child thr-4), and
+//        the same tab when nothing waits for the person
+// Then: the question's label and the approval's label are each drawn once (not once per row of
+//       the family), and without any question or approval no attention label is drawn at all.
+//       Which row carries each label is not asserted here.
+#[test]
+fn an_attention_label_is_counted_once_per_waiting_item_and_absent_without_attention() {
+    let attention = |screen: &Screen, text: &str| {
+        screen
+            .harness
+            .query_all_by_label(&format!("Thread attention: {text}"))
+            .count()
+    };
+    let mut waiting = screen(egui::vec2(1440.0, 900.0));
+    waiting.settle();
+    assert_eq!(
+        attention(
+            &waiting,
+            "Answer needed: this thread has an unanswered question"
+        ),
+        1
+    );
+    assert_eq!(
+        attention(&waiting, "Approval needed: a tool call is waiting"),
+        1
+    );
+
+    let mut quiet = screen_from(
+        egui::vec2(1440.0, 900.0),
+        super::local::LocalPanes::new(Arc::new(crate::diff::FixtureDiffSource::empty()), None),
+        |shared| {
+            shared.cache.questions.clear();
+            shared.cache.approvals.clear();
+        },
+    );
+    quiet.settle();
+    assert_eq!(
+        quiet
+            .harness
+            .query_all_by_label_contains("Thread attention:")
+            .count(),
+        0
+    );
+}
+
+// Given: the conversation of thr-1 with an empty draft, then drafts of 3, 10, 40 and 80 lines
+// Then: the input is at least the minimum height when empty, grows with the draft up to the
+//       cap, and past it stays that tall (it scrolls) with Send beside it in the same place
+#[test]
+fn the_composer_input_has_a_minimum_height_and_stops_growing_at_the_cap() {
+    use crate::theme::tokens::{COMPOSER_MAX_HEIGHT, COMPOSER_MIN_HEIGHT, SP_2};
+    let viewport = |lines: usize| {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        screen.settle();
+        screen.shared.lock().unwrap().drafts.insert(
+            "thr-1".into(),
+            crate::core_client::Draft {
+                text: "line\n".repeat(lines),
+                revision: 1,
+                ..Default::default()
+            },
+        );
+        screen.harness.run_steps(6);
+        let harness = &screen.harness;
+        let input = harness.get_by_label("Message").rect();
+        let send = harness
+            .query_by_label("Queue")
+            .or_else(|| harness.query_by_label("Send"))
+            .expect("Queue or Send is drawn")
+            .rect();
+        (input, send)
+    };
+    let (empty, _) = viewport(0);
+    assert!(
+        empty.height() >= COMPOSER_MIN_HEIGHT - 2.0 * SP_2 - 1.0,
+        "{empty:?}"
+    );
+    let (three, _) = viewport(3);
+    let (ten, _) = viewport(10);
+    assert!(
+        three.min.y < empty.min.y && ten.min.y < three.min.y,
+        "{three:?} {ten:?}"
+    );
+    let (forty, send) = viewport(40);
+    let (eighty, _) = viewport(80);
+    assert_eq!(forty.min.y, eighty.min.y, "growth stops at the cap");
+    assert!(
+        send.max.y - forty.min.y <= COMPOSER_MAX_HEIGHT + 1.0,
+        "{forty:?} {send:?}"
+    );
 }
 
 // Given: a core with a pending question on thr-1 and pending approvals on thr-1 and thr-4,
@@ -1001,6 +1149,76 @@ mod progress_band {
         }
     }
 
+    // Given: a short window (a pane of about 400 px) with the goal's details open in the band
+    // When: the draft grows to six lines, and then shrinks back to one
+    // Then: the whole input and its Send button stay on screen above the status strip, and
+    //       the input is taller with the long draft than with the short one
+    #[test]
+    fn a_growing_draft_keeps_the_input_and_send_on_screen_under_open_goal_details() {
+        // The window's tab bar and header take about 120 px, so this leaves a pane of about
+        // 400 px, the height the embedded composer's equivalent test used.
+        let size = egui::vec2(800.0, 520.0);
+        let mut screen = teams_in_front_at(size);
+        let draft = |screen: &Screen, text: &str| {
+            screen.shared.lock().unwrap().drafts.insert(
+                "thr-1".into(),
+                crate::core_client::Draft {
+                    text: text.into(),
+                    revision: 1,
+                    ..Default::default()
+                },
+            );
+        };
+        draft(&screen, "first");
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Show goal details").click();
+        screen.harness.run_steps(4);
+        screen.harness.get_by_label("Hide goal details");
+        let on_screen = |screen: &Screen, context: &str| {
+            let harness = &screen.harness;
+            let goal = harness.get_by_label("Goal: ship it").rect();
+            let message = harness.get_by_label("Message").rect();
+            // A working root offers Queue where a finished one offers Send; either is the
+            // operation that must stay reachable.
+            let send = harness
+                .query_by_label("Queue")
+                .or_else(|| harness.query_by_label("Send"))
+                .expect("Queue or Send is drawn")
+                .rect();
+            let status = harness.get_by_label("Waiting for approval").rect();
+            assert!(
+                goal.max.y <= message.min.y,
+                "{context}: {goal:?} over {message:?}"
+            );
+            assert!(
+                message.max.y <= status.min.y && send.max.y <= status.min.y,
+                "{context}: {message:?} and {send:?} run under the status strip {status:?}"
+            );
+            assert!(
+                status.max.y <= size.y && send.min.y >= 0.0,
+                "{context}: {status:?} clipped in a {} high window",
+                size.y
+            );
+            message
+        };
+        let one_line = on_screen(&screen, "one line");
+        draft(&screen, "first\nsecond\nthird\nfourth\nfifth\nsixth");
+        screen.harness.run_steps(6);
+        screen.harness.get_by_label("Hide goal details");
+        let six_lines = on_screen(&screen, "six lines");
+        assert!(
+            six_lines.height() > one_line.height() * 3.0,
+            "{six_lines:?} vs {one_line:?}"
+        );
+        draft(&screen, "short");
+        screen.harness.run_steps(6);
+        let shrunk = on_screen(&screen, "after shrinking");
+        assert!(
+            shrunk.top() > six_lines.top(),
+            "{shrunk:?} vs {six_lines:?}"
+        );
+    }
+
     // Given: thr-1's goal details are open in the band
     // When: the session restarts, so the goal is read again and is missing
     //       until the answer arrives
@@ -1314,6 +1532,24 @@ mod run_tabs {
         // Conversation and the run tab are both on screen; only the run tab has it.
         assert_eq!(screen.harness.get_all_by_label(CHILD_TEXT).count(), 1);
         screen.harness.get_by_label("Copy run ID");
+        assert!(
+            screen.harness.query_by_label_contains("run-1a").is_none(),
+            "the run ID is not in the heading"
+        );
+        screen.harness.get_by_label("Copy run ID").click();
+        screen.harness.step();
+        let copied: Vec<_> = screen
+            .harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, ["run-1a"]);
     }
 
     // Given: thr-1's root run-1 has subagents that run, wait for an approval and are done
@@ -2778,7 +3014,7 @@ mod local_panes {
     }
 
     /// Answers with these project roots and thread active roots.
-    fn roots(
+    pub(super) fn roots(
         projects: Vec<(&'static str, PathBuf)>,
         threads: Vec<(&'static str, PathBuf)>,
     ) -> impl Fn(&WorkspaceQuery, &mut WorkspaceReply) {

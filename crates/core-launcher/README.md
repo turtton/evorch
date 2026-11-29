@@ -89,13 +89,17 @@ auto-reap dispositions are rejected before spawning.
 As with all SIGKILL/reap designs, cleanup ultimately relies on the kernel allowing
 processes to terminate (an uninterruptible kernel task cannot be forcibly reaped).
 
-The target is trusted at the same UID boundary as cold launch, not sandboxed as
-hostile code. Probing must enter self-description before DB/locks/MCP/producers.
-Symlinks are not enabled. The same-UID path-replacement race between final
-validation and exec is not a new trust model; immutable Nix store paths are
-recommended. Unsupported /proc/FD guarantees reject preflight rather than
-weakening inheritance. Local target configuration and entry helpers are provided
-by 4b-A; production coordinator/main/bootstrap wiring remains 4b-D.
+The target, including resolver output, is trusted at the same UID boundary as
+cold launch, not sandboxed as hostile code. Re-probing launches the entrypoint
+(including a wrapper) in the core's environment. An entrypoint or previously
+described ELF that has changed before revalidation is rejected without launching
+the probe; replacement racing with launch cannot be ruled out. The probe must
+enter self-description before DB/locks/MCP/producers. Symlink entrypoints are
+not enabled. Do not use locations writable by sandboxed agents for restart
+targets or resolver output; prefer immutable paths such as `/nix/store`.
+Unsupported /proc/FD guarantees reject preflight rather than weakening
+inheritance. Local target configuration and entry helpers are provided by 4b-A;
+production coordinator/main/bootstrap wiring remains 4b-D.
 
 Run the actual exec/wrapper fixtures explicitly:
 

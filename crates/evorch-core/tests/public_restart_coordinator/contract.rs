@@ -4,12 +4,15 @@ mod approvals;
 mod fixture;
 #[path = "invocation.rs"]
 mod invocation;
+#[path = "resolver.rs"]
+mod resolver;
 #[path = "shell.rs"]
 mod shell;
 use fixture::*;
 use std::sync::atomic::Ordering;
 use workbench_host::admin::*;
 use workbench_protocol::{
+    errors::{ErrorCode, RetryAdvice},
     namespaces::lifecycle::{restart::*, *},
     wire::Revision,
 };
@@ -28,11 +31,33 @@ async fn refusals_leave_gate_and_transaction_unchanged() {
     let mut unknown = base.clone();
     unknown.binding.target_id = id("not-allowlisted");
     unknown.binding.operation_id = id("unknown");
-    assert!(result(&f, unknown).await.is_err());
+    assert!(
+        result(&f, unknown)
+            .await
+            .unwrap_err()
+            .message
+            .contains("target")
+    );
+    let mut epoch = base.clone();
+    epoch.binding.expected_core_epoch = workbench_protocol::wire::InstanceEpoch(EPOCH.0 + 1);
+    epoch.binding.operation_id = id("old-epoch");
+    assert!(
+        result(&f, epoch)
+            .await
+            .unwrap_err()
+            .message
+            .contains("core epoch changed")
+    );
     let mut stale = base.clone();
     stale.binding.target_revision = Revision(999);
     stale.binding.operation_id = id("stale");
-    assert!(result(&f, stale).await.is_err());
+    assert!(
+        result(&f, stale)
+            .await
+            .unwrap_err()
+            .message
+            .contains("target")
+    );
     f.graphs.state.lock().unwrap().1 = 1;
     assert!(result(&f, base).await.is_err());
     f.assert_running_untouched();
@@ -54,6 +79,236 @@ async fn graph_change_between_inspection_and_commit_is_rejected_before_gate() {
 }
 
 #[tokio::test]
+async fn public_commit_reports_archived_child_when_a_saved_archive_has_not_projected() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::FinalCommit).await;
+}
+
+#[tokio::test]
+async fn public_commit_reports_archived_child_even_with_an_unsettled_snapshot() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::AfterAudit).await;
+}
+
+#[tokio::test]
+async fn public_inspect_reports_archived_child_without_a_prior_proof_during_snapshot_commit() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::FirstInspection).await;
+}
+
+#[tokio::test]
+async fn public_commit_exhaustion_checks_the_ledger_without_a_sixth_commit() {
+    assert_saved_archive_refuses_with_child(ArchiveRace::FinalCommitBudget).await;
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveRace {
+    FirstInspection,
+    AfterAudit,
+    FinalCommit,
+    FinalCommitBudget,
+}
+
+async fn assert_saved_archive_refuses_with_child(race: ArchiveRace) {
+    use workbench_host::areas::workspace::WorkspaceArea;
+    use workbench_protocol::{
+        commands::CommandResult,
+        ids::ThreadId as WireThread,
+        namespaces::workspace::{
+            FamilyIdentity, SetFamilyArchived, WorkspaceCommand, WorkspaceResult,
+        },
+    };
+    use workspace_state::{ProjectId, SidebarStore, ThreadId, ThreadRecord};
+    let mut f = Fixture::new().await;
+    let runtime = f.host.runtime.clone();
+    let mut events = runtime.event_bus().subscribe();
+    let config = runtime::RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    let root = runtime
+        .delegate_chat(
+            "archive-race",
+            runtime::Role::Orchestrator,
+            "parent".into(),
+            config.clone(),
+        )
+        .unwrap();
+    let child = runtime
+        .delegate_background_as_child(root, runtime::Role::Worker, "unfinished child", config)
+        .unwrap();
+    let mut waiting = std::collections::BTreeSet::from([root.to_string(), child.to_string()]);
+    while !waiting.is_empty() {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: event_bus::AgentRunPhase::Waiting,
+            ..
+        }) = events.recv().await.unwrap().kind
+        {
+            waiting.remove(&run_id);
+        }
+    }
+    for run in [root, child] {
+        f.recipes.0.lock().unwrap().insert(
+            run,
+            runtime::quiesce::RecoveryRecipe {
+                settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: runtime::quiesce::ResumePolicy::CoreOwned,
+                goal_id: None,
+                team: None,
+                lane: None,
+                descriptor: None,
+            },
+        );
+    }
+    let writer = f.host.storage_writer().clone();
+    let config = f.host.storage_config().clone();
+    let sidebar_path = f.root().join("archive-fixture-sidebar.json");
+    let store = SidebarStore::new(sidebar_path.clone());
+    let mut document = workspace_state::SidebarDocument::default();
+    let project = ProjectId::new("p");
+    let thread = ThreadId::new("archive-race");
+    document
+        .sidebar
+        .add_project(project.clone(), "p", f.root())
+        .unwrap();
+    document
+        .sidebar
+        .threads
+        .push(ThreadRecord::new(thread.clone(), project, "thread"));
+    document.sidebar.refresh_derived();
+    let family = document.sidebar.lane_family_revision(&thread).unwrap();
+    store.write(&store.lock().unwrap(), &document).unwrap();
+    let area =
+        WorkspaceArea::with_store(store, None, vec![], None, |_| false).with_mirror(writer.clone());
+    area.declare_saved().unwrap();
+    let unsettled_collections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let verifications = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *f.recipes.3.lock().unwrap() = Some(ArchiveLedgerSource {
+        thread: "archive-race".into(),
+        reader: area.archive_reader().unwrap(),
+        storage: config.clone(),
+        writer: writer.clone(),
+        runtime: runtime.clone(),
+        unsettled_collections: unsettled_collections.clone(),
+        verifications: verifications.clone(),
+    });
+
+    let db = rusqlite::Connection::open(&config.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_archive BEFORE UPDATE ON threads \
+        WHEN NEW.archived = 1 BEGIN SELECT RAISE(ABORT, 'projection fault'); END;",
+    )
+    .unwrap();
+    let operation = "pending-projection";
+    let request = f.request(operation).await;
+    let command_context = workbench_host::provenance::local_desktop();
+    let commit_writer = writer.clone();
+    let archive = move || {
+        let stamp = commit_writer.observe_thread_ledger().unwrap();
+        let reply = area
+            .command(
+                WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                    thread: WireThread::new("archive-race").unwrap(),
+                    archived: true,
+                    expected_family: FamilyIdentity {
+                        key: WireThread::new(family.key.to_string()).unwrap(),
+                        membership_epoch: family.membership_epoch,
+                    },
+                    expected_revision: Revision(family.archive_revision),
+                }),
+                &command_context,
+            )
+            .unwrap();
+        assert!(matches!(
+            *reply.result.unwrap(),
+            CommandResult::Workspace(WorkspaceResult::Applied(_))
+        ));
+        let store = SidebarStore::new(sidebar_path);
+        let saved = store.read(&store.lock().unwrap()).unwrap();
+        assert!(saved.sidebar.resolve_states()[&thread].archived);
+        assert!(
+            !stamp.is_current() && commit_writer.observe_thread_ledger().is_some(),
+            "the failed projection may invalidate a stamp, but cannot poison later reads"
+        );
+    };
+    let error = match race {
+        ArchiveRace::FirstInspection => {
+            let _pending = runtime.hold_snapshot_commit_for_test();
+            archive();
+            let error = result(&f, request).await.unwrap_err();
+            assert!(f.core.operation_diagnostic(&id(operation)).is_none());
+            error
+        }
+        ArchiveRace::AfterAudit => {
+            f.port.hold.store(2, Ordering::SeqCst);
+            let reply = f.submit(command(request)).unwrap();
+            f.event(2, operation).await;
+            let _pending = runtime.hold_snapshot_commit_for_test();
+            archive();
+            assert!(matches!(
+                runtime.restart_recipe_inventory(),
+                Err(runtime::RuntimeError::RestartObservationChanged)
+            ));
+            f.port.release();
+            reply.await.unwrap().unwrap_err()
+        }
+        ArchiveRace::FinalCommit | ArchiveRace::FinalCommitBudget => {
+            if matches!(race, ArchiveRace::FinalCommitBudget) {
+                let fence = writer
+                    .sidebar_projection_snapshot(vec!["archive-race".to_owned()])
+                    .unwrap()
+                    .fence;
+                // The fifth commit is the last allowed. The first four lose
+                // only the writer stamp, without changing any observed value.
+                for _ in 0..4 {
+                    let writer = writer.clone();
+                    let fence = fence.clone();
+                    f.graphs.before_commit(move || {
+                        writer
+                            .project_sidebar_threads(Vec::new(), fence, false)
+                            .unwrap();
+                    });
+                }
+            }
+            f.graphs.before_commit(archive);
+            result(&f, request).await.unwrap_err()
+        }
+    };
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.retry, RetryAdvice::Never);
+    for expected in [
+        &format!("unfinished child {child}"),
+        "archived thread archive-race",
+        "has no current execution authority",
+        "unarchive the thread or wait for the child to finish",
+    ] {
+        assert!(error.message.contains(expected), "{error:?}");
+    }
+    assert_eq!(
+        unsettled_collections.load(Ordering::SeqCst),
+        usize::from(matches!(race, ArchiveRace::FirstInspection)),
+        "diagnose on the first stale observation, without retrying stale recipes"
+    );
+    if matches!(race, ArchiveRace::FinalCommitBudget) {
+        assert_eq!(
+            verifications.load(Ordering::SeqCst),
+            5,
+            "the final diagnostic does not refresh the admission proof a sixth time"
+        );
+    }
+    let mirrored: bool = db
+        .query_row(
+            "SELECT archived FROM threads WHERE thread_id='archive-race'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!mirrored);
+    f.assert_running_untouched();
+    db.execute_batch("DROP TRIGGER deny_archive").unwrap();
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn graph_revision_lock_covers_gate_transition_against_a_competing_collector() {
     let f = Fixture::new().await;
     let graphs = f.graphs.clone();
@@ -67,10 +322,10 @@ async fn graph_revision_lock_covers_gate_transition_against_a_competing_collecto
         );
         checked.send(()).unwrap();
     });
-    *f.graphs.transition_hook.lock().unwrap() = Some(Box::new(move || {
+    f.graphs.before_commit(move || {
         enter.send(()).unwrap();
         check.recv().unwrap();
-    }));
+    });
     let request = f.request("atomic").await;
     result(&f, request).await.unwrap();
     competitor.join().unwrap();
@@ -374,12 +629,109 @@ async fn recipe_binding_aba_after_inspect_refuses_before_gate_and_transaction() 
     f.port.hold.store(2, Ordering::SeqCst);
     let response = f.submit(command(request)).unwrap();
     f.event(2, "recipe-binding-race").await;
-    // Equal contents do not restore an older binding observation.
-    f.recipes.1.replace(Default::default());
+    // A real change followed by a return to the original contents does not
+    // restore an older proof. A no-op publication is tested separately.
+    f.recipes.1.replace(std::collections::BTreeMap::from([(
+        "changed".into(),
+        workbench_host::lane::ThreadBinding {
+            root: runtime::RunId::new(1),
+            project_root: None,
+            goal_project: None,
+        },
+    )]));
     f.recipes.1.replace(Default::default());
     f.port.release();
-    assert!(response.await.unwrap().is_err());
+    let error = response.await.unwrap().unwrap_err();
+    assert!(error.message.contains("authority changed"));
     f.assert_running_untouched();
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn unchanged_publish_and_turn_completion_during_audit_can_commit() {
+    ordinary_progress_can_commit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_after_refresh_retries_final_commit_under_the_same_audit() {
+    ordinary_progress_can_commit(true).await;
+}
+
+async fn ordinary_progress_can_commit(at_final_compare: bool) {
+    let mut f = Fixture::new().await;
+    let mut events = f.host.runtime.event_bus().subscribe();
+    let run = f
+        .host
+        .runtime
+        .delegate_chat(
+            "progress",
+            runtime::Role::Worker,
+            "first".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let waiting = move |event| {
+        matches!(event, event_bus::EventKind::Lifecycle(
+        event_bus::LifecycleEvent::AgentRunStateChanged { run_id, to: event_bus::AgentRunPhase::Waiting, .. }
+    ) if run_id == run.to_string())
+    };
+    while !waiting(events.recv().await.unwrap().kind) {}
+    f.recipes.0.lock().unwrap().insert(
+        run,
+        runtime::quiesce::RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: runtime::quiesce::ResumePolicy::CoreOwned,
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    );
+    let request = f.request("normal-progress").await;
+    let runtime = f.host.runtime.clone();
+    let table = f.recipes.1.clone();
+    let progress = async move {
+        table.replace(Default::default());
+        runtime.send_message(run, "another turn".into()).unwrap();
+        while !waiting(events.recv().await.unwrap().kind) {}
+    };
+    let response = if at_final_compare {
+        let (release, start) = tokio::sync::oneshot::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let progress = tokio::spawn(async move {
+            start.await.unwrap();
+            progress.await;
+            done.send(()).unwrap();
+        });
+        f.graphs.before_commit(move || {
+            tokio::task::block_in_place(|| {
+                release.send(()).unwrap();
+                finished.recv().unwrap();
+            });
+        });
+        let response = f.submit(command(request)).unwrap();
+        progress.await.unwrap();
+        response
+    } else {
+        f.port.hold.store(2, Ordering::SeqCst);
+        let response = f.submit(command(request)).unwrap();
+        f.event(2, "normal-progress").await;
+        progress.await;
+        f.port.release();
+        response
+    };
+    response.await.unwrap().unwrap();
+    let attempt = f.core.snapshot().id.unwrap();
+    f.core.wait_sealed(attempt).await.unwrap();
+    assert_eq!(
+        attempt.generation(),
+        1,
+        "re-observation did not allocate an attempt"
+    );
     f.shutdown().await;
 }
 

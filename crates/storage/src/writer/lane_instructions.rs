@@ -8,9 +8,9 @@ impl crate::StorageHandle {
     /// outbox row is delivered by the runtime at a safe boundary.
     ///
     /// # Errors
-    /// `NotCurrentLead`, `StaleManagementRevision`, `OperationIdConflict`, `LaneNotStarted`,
-    /// `InvalidInput`, `StaleRevision { kind: "brief" }`, an invalid brief, suspended writes
-    /// or a closed writer.
+    /// `NotCurrentLead`, `StaleManagementRevision`, `OperationIdConflict`,
+    /// `LaneNotStarted`, `InvalidInput`, `StaleRevision { kind: "brief" }`, an invalid brief or a
+    /// closed writer.
     pub fn apply_lane_instruction(
         &self,
         request: LaneInstructionRequest,

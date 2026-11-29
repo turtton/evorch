@@ -62,6 +62,7 @@ pub(crate) struct Coordinator {
 #[derive(Default)]
 struct Inner {
     phase: QuiesceState,
+    failure: Option<crate::RuntimeError>,
     // Storage health is sticky, but only an explicit request gates normal turns.
     requested: bool,
     planned: bool,
@@ -81,6 +82,25 @@ struct Inner {
     intents: BTreeMap<RunId, ResumeIntent>,
     persisted: BTreeSet<RunId>,
     snapshot_commits: SnapshotCommits,
+}
+impl Inner {
+    fn set_failure(&mut self, error: crate::RuntimeError) {
+        if !matches!(self.phase, QuiesceState::Failed { .. }) {
+            let reason = match &error {
+                crate::RuntimeError::Model { reason }
+                | crate::RuntimeError::RestartStorage { reason } => reason.clone(),
+                other => other.to_string(),
+            };
+            self.phase = QuiesceState::Failed { reason };
+            self.failure = Some(error);
+        }
+    }
+
+    fn set_storage_failure(&mut self, reason: impl ToString) {
+        self.set_failure(crate::RuntimeError::RestartStorage {
+            reason: reason.to_string(),
+        });
+    }
 }
 /// A run commits a snapshot first and names it in its live intent after. In
 /// between, the stored snapshot and the intent disagree. Restart observation
@@ -109,7 +129,7 @@ impl Drop for SnapshotCommit<'_> {
 pub(crate) enum StorageStep {
     Snapshot,
     Save,
-    Flush,
+    Barrier,
 }
 
 /// Keep storage failure classes intact for answered-child retry policy.
@@ -213,12 +233,14 @@ impl Coordinator {
         !self.lock().requested
     }
     pub(crate) fn fail(&self, reason: impl ToString) {
+        self.fail_with(crate::RuntimeError::Model {
+            reason: reason.to_string(),
+        });
+    }
+
+    pub(crate) fn fail_with(&self, error: crate::RuntimeError) {
         let mut inner = self.lock();
-        if !matches!(inner.phase, QuiesceState::Failed { .. }) {
-            inner.phase = QuiesceState::Failed {
-                reason: reason.to_string(),
-            };
-        }
+        inner.set_failure(error);
         drop(inner);
         self.changed();
     }
@@ -248,24 +270,25 @@ impl Coordinator {
                 .map_err(|e| AdmissionError::Invalid(e.to_string()))?,
         };
         if let Some(snapshot) = snapshot {
-            // All fallible flush work precedes consumption. The following writer
-            // transaction durably commits both records, or neither of them.
-            step(StorageStep::Flush)?;
-            store.handle.flush_resume_intents()?;
             step(StorageStep::Snapshot)?;
             return store
                 .handle
                 .save_snapshot_bundle_with_resume_intent(snapshot, record, expected)
                 .map(Some)
-                .map_err(AdmissionError::Snapshot);
+                .map_err(|error| match error {
+                    storage::resume_intent::IntentCommitError::NotSent => {
+                        AdmissionError::Storage(storage::StorageError::WriterClosed)
+                    }
+                    storage::resume_intent::IntentCommitError::FlushUsage(error) => {
+                        AdmissionError::Storage(error)
+                    }
+                    storage::resume_intent::IntentCommitError::Write(error) => {
+                        AdmissionError::Snapshot(error)
+                    }
+                });
         }
         store.handle.save_resume_intent(record, expected)?;
-        step(StorageStep::Flush)?;
-        store
-            .handle
-            .flush_resume_intents()
-            .map(|()| None)
-            .map_err(AdmissionError::Storage)
+        Ok(None)
     }
     /// Serialized with quiesce. Same incarnation or another live incarnation is
     /// never admitted twice. New input during quiesce remains a durable intent.
@@ -302,9 +325,7 @@ impl Coordinator {
             match read {
                 Ok(previous) => previous,
                 Err(reason) => {
-                    inner.phase = QuiesceState::Failed {
-                        reason: reason.to_string(),
-                    };
+                    inner.set_storage_failure(&reason);
                     self.changed();
                     return Err(reason);
                 }
@@ -342,9 +363,7 @@ impl Coordinator {
         let receipt = match self.save(store, &intent, expected, snapshot) {
             Ok(receipt) => receipt,
             Err(error) => {
-                inner.phase = QuiesceState::Failed {
-                    reason: error.to_string(),
-                };
+                inner.set_storage_failure(&error);
                 self.changed();
                 return Err(error);
             }
@@ -429,9 +448,7 @@ impl Coordinator {
             .contains(&run)
             .then(|| incarnation.to_string());
         if let Err(error) = self.save(store, &intent, expected, None) {
-            inner.phase = QuiesceState::Failed {
-                reason: error.to_string(),
-            };
+            inner.set_storage_failure(&error);
             self.changed();
             return Err(error.to_string());
         }
@@ -517,18 +534,12 @@ impl Coordinator {
                     incarnation: incarnation.into(),
                     payload: serde_json::to_string(&intent).map_err(|error| error.to_string())?,
                 };
-                let outcome = if completed {
+                if completed {
                     store.handle.retire_resume_intent(record)
                 } else {
                     store.handle.stop_unregistered_resume_intent(record)
                 }
-                .map_err(|error| error.to_string())?;
-                self.storage_step(StorageStep::Flush)?;
-                store
-                    .handle
-                    .flush_resume_intents()
-                    .map_err(|error| error.to_string())?;
-                Ok(outcome)
+                .map_err(|error| error.to_string())
             } else {
                 // With no run store this is local-only. A newly attached store
                 // still uses the strict initial-insert CAS until first persisted.
@@ -552,9 +563,7 @@ impl Coordinator {
                 inner.intents.insert(run, intent);
             }
             Err(error) => {
-                inner.phase = QuiesceState::Failed {
-                    reason: error.clone(),
-                };
+                inner.set_storage_failure(&error);
                 self.changed();
                 return Err(error);
             }
@@ -563,17 +572,17 @@ impl Coordinator {
         Ok(())
     }
 
-    pub(crate) fn begin(&self) -> Result<u64, String> {
+    pub(crate) fn begin(&self) -> Result<u64, crate::RuntimeError> {
         self.begin_mode(false)
     }
-    pub(crate) fn begin_mode(&self, planned: bool) -> Result<u64, String> {
+    pub(crate) fn begin_mode(&self, planned: bool) -> Result<u64, crate::RuntimeError> {
         // Manual restoration is synchronous. Finish or reject it before the
         // attempt can close admission, rather than retaining it as queued work.
         let _manual = self
             .manual_launch_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.begin_mode_guarded(planned, &_manual)
+        self.begin_mode_guarded(planned, &_manual, None)
     }
     /// The caller retains this coordinator's manual_launch_gate across its
     /// final observation comparison and admission close. Never reacquire it.
@@ -581,19 +590,25 @@ impl Coordinator {
         &self,
         planned: bool,
         _manual: &std::sync::MutexGuard<'_, ()>,
-    ) -> Result<u64, String> {
+        ledger: Option<&storage::ThreadLedgerObservation>,
+    ) -> Result<u64, crate::RuntimeError> {
         let mut inner = self.lock();
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(reason.clone());
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         if inner.shutting_down || inner.cancelling {
-            return Err("runtime is not accepting restart requests".into());
+            return Err(crate::RuntimeError::RestartBusy);
+        }
+        // Acquire the ledger last. Its check never holds the ledger while
+        // acquiring this mutex, which other callers hold across writer ACKs.
+        if ledger.is_some_and(|ledger| !ledger.is_current()) {
+            return Err(crate::RuntimeError::RestartLedgerChanged);
         }
         if !inner.requested {
             inner.generation = inner
                 .generation
                 .checked_add(1)
-                .ok_or("restart generation exhausted")?;
+                .ok_or_else(|| runtime::error("restart generation exhausted"))?;
             inner.acks.clear();
             inner.blockers.clear();
             inner.requested = true;
@@ -608,10 +623,12 @@ impl Coordinator {
         store: Option<&RunStore>,
         unstarted: &BTreeSet<RunId>,
         accepted_resume_pending: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, crate::RuntimeError> {
         let mut inner = self.lock();
         match &inner.phase {
-            QuiesceState::Failed { reason } => return Err(reason.clone()),
+            QuiesceState::Failed { .. } => {
+                return Err(inner.failure.clone().expect("quiesce failure has a cause"));
+            }
             QuiesceState::Checkpointed if !accepted_resume_pending => return Ok(true),
             QuiesceState::Checkpointed => {}
             QuiesceState::WaitingForSafePoints => {}
@@ -635,20 +652,14 @@ impl Coordinator {
         }) {
             return Ok(false);
         }
-        let flushed = self.storage_step(StorageStep::Flush).and_then(|()| {
+        let barrier = self.storage_step(StorageStep::Barrier).and_then(|()| {
             store
                 .ok_or_else(|| "safe-point quiesce requires a run store".to_string())
-                .and_then(|store| {
-                    store
-                        .handle
-                        .flush_resume_intents()
-                        .map_err(|e| e.to_string())
-                })
+                .and_then(|store| store.handle.barrier().map_err(|e| e.to_string()))
         });
-        if let Err(error) = flushed {
-            inner.phase = QuiesceState::Failed {
-                reason: error.to_string(),
-            };
+        if let Err(error) = barrier {
+            let error = crate::RuntimeError::RestartStorage { reason: error };
+            inner.set_failure(error.clone());
             self.changed();
             return Err(error);
         }

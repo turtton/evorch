@@ -140,6 +140,7 @@
           "input_summary": "cargo test",
           "parent_call_id": "call-0",
           "run": "run-1",
+          "shell_poll_handle": "job-7",
           "thread": "thr-1",
           "tool_name": "shell"
         }

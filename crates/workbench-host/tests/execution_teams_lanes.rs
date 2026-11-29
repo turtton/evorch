@@ -741,6 +741,17 @@ async fn children_of_a_lead_page_across_the_boundary_and_a_stopped_child_stays_a
         .collect();
     let expected: BTreeSet<_> = children.iter().map(ToString::to_string).collect();
     assert_eq!(seen, expected, "every child exactly once");
+    let ordered: Vec<_> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .map(|run| run.summary.id.as_str().to_owned())
+        .collect();
+    let expected_order: Vec<_> = children.iter().rev().map(ToString::to_string).collect();
+    assert_eq!(
+        ordered, expected_order,
+        "newest children come first across pages"
+    );
     assert!(
         first
             .items

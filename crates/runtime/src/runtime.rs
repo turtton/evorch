@@ -47,7 +47,7 @@ pub use recovery_activation::{
 pub use restart_handoff::PlannedToolSchemaBoundary;
 pub use restart_transaction::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
-    RestartRecipeMember, RestartRecipeObservation,
+    RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
 };
 mod nested_orchestrator;
 mod output;
@@ -3152,7 +3152,7 @@ impl AgentRuntime {
     /// found at startup through the owner registry).
     ///
     /// # Errors
-    /// Storage that is suspended, closed or failing.
+    /// A closed or failing storage writer.
     pub fn mark_unreachable_host_inputs(
         &self,
         run_id: &str,

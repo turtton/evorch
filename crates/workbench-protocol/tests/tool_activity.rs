@@ -15,6 +15,7 @@ fn activity_uses_the_existing_id_summary_and_inline_body_limits() {
     tool.parent_call_id = Some("p".repeat(MAX_NAME_BYTES));
     tool.tool_name = "t".repeat(MAX_NAME_BYTES);
     tool.input_summary = Some("s".repeat(MAX_TITLE_BYTES));
+    tool.shell_poll_handle = Some("h".repeat(MAX_NAME_BYTES));
     tool.input = Some(MessageContent::Inline {
         text: "i".repeat(MAX_INLINE_MESSAGE_BYTES),
     });
@@ -31,10 +32,36 @@ fn activity_uses_the_existing_id_summary_and_inline_body_limits() {
     let mut invalid = tool.clone();
     invalid.input_summary.as_mut().unwrap().push('s');
     assert!(invalid.validate().is_err());
+    let mut invalid = tool.clone();
+    invalid.shell_poll_handle.as_mut().unwrap().push('h');
+    assert!(invalid.validate().is_err());
+    let mut invalid = tool.clone();
+    invalid.shell_poll_handle = Some(String::new());
+    assert!(invalid.validate().is_err());
     tool.input = Some(MessageContent::Inline {
         text: "i".repeat(MAX_INLINE_MESSAGE_BYTES + 1),
     });
     assert!(tool.validate().is_err());
+}
+
+#[test]
+fn the_poll_handle_is_one_optional_wire_key_and_is_omitted_when_absent() {
+    let mut tool = common::tool_activity();
+    let wire = serde_json::to_value(&tool).unwrap();
+    assert_eq!(wire["shell_poll_handle"], "job-7");
+    assert_eq!(
+        serde_json::from_value::<workbench_protocol::namespaces::execution::ToolActivityView>(wire)
+            .unwrap(),
+        tool
+    );
+    tool.shell_poll_handle = None;
+    let wire = serde_json::to_value(&tool).unwrap();
+    assert!(wire.get("shell_poll_handle").is_none());
+    assert_eq!(
+        serde_json::from_value::<workbench_protocol::namespaces::execution::ToolActivityView>(wire)
+            .unwrap(),
+        tool
+    );
 }
 
 #[test]

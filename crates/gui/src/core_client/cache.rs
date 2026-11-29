@@ -19,6 +19,8 @@ pub struct Cache {
     pub threads: BTreeMap<String, ThreadSummary>,
     pub runs: BTreeMap<String, RunSummary>,
     pub shell_jobs: super::shell_jobs::JobCatalog,
+    /// The output of the jobs the conversation's cards asked for.
+    pub shell_tails: super::transcript_shell_output::ShellTails,
     pub questions: BTreeMap<String, QuestionView>,
     pub approvals: BTreeMap<String, ApprovalView>,
     pub receipts: BTreeMap<String, InputReceipt>,
@@ -101,6 +103,19 @@ impl Cache {
         self.receipt_reads.get(thread)
     }
 
+    fn observe_shell_job(
+        &mut self,
+        job: workbench_protocol::namespaces::execution::shell::ShellJobView,
+    ) {
+        self.shell_jobs.insert(job);
+        self.shell_tails.retain(&self.shell_jobs);
+    }
+
+    /// The read of a job's output is about to be sent; false when it was asked already.
+    pub fn shell_output_begin(&mut self, key: &super::transcript_shell_output::TailKey) -> bool {
+        self.shell_tails.begin(&self.shell_jobs, key)
+    }
+
     pub fn want_history(&self, thread: &str) -> bool {
         !self.history_asked.contains(thread)
     }
@@ -140,7 +155,7 @@ impl Cache {
         match item {
             SnapshotItem::CoreStatus(_) => (),
             SnapshotItem::ToolActivity(tool) => self.live_tools.start_from_snapshot(tool),
-            SnapshotItem::ShellJob(job) => self.shell_jobs.insert(job),
+            SnapshotItem::ShellJob(job) => self.observe_shell_job(job),
             SnapshotItem::Project(p) => {
                 self.projects.insert(p.id.to_string(), p);
             }
@@ -197,8 +212,17 @@ impl Cache {
                 self.threads.insert(thread.id.to_string(), thread);
             }
             UiEvent::Execution(ExecutionEvent::ShellJobChanged { job }) => {
-                self.shell_jobs.insert(job)
+                self.observe_shell_job(job)
             }
+            UiEvent::Execution(ExecutionEvent::ShellJobOutput {
+                thread,
+                run,
+                job_uid,
+                offset,
+                chunk,
+            }) => self
+                .shell_tails
+                .append(&(thread, run, job_uid), offset, &chunk),
             UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
                 self.runs.insert(run.id.to_string(), run);
             }

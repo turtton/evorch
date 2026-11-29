@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{FeatureContext, FeatureReply};
 use crate::format::token_expiry;
 use crate::panes::provider_widgets::{API_KEY_EMPTY_HINT, API_KEY_STORED_HINT};
+use crate::panes::web_link::{is_web_url, open_web_url};
 use crate::theme::{
     icons,
     text::{medium, muted},
@@ -730,11 +731,16 @@ impl AuthFeature {
                 if let Some(url) = &view.authorize_url {
                     ui.label("Waiting for browser sign-in…");
                     ui.horizontal(|ui| {
-                        let open =
-                            ui.button(icons::with_icon(icons::ARROW_SQUARE_OUT, "Open login page"));
+                        let open = ui.add_enabled(
+                            is_web_url(url),
+                            egui::Button::new(icons::with_icon(
+                                icons::ARROW_SQUARE_OUT,
+                                "Open login page",
+                            )),
+                        );
                         accessible(&open, "Open login page");
                         if open.clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                            open_web_url(ui.ctx(), egui::OpenUrl::new_tab(url.clone()));
                         }
                         let copy = ui.button(icons::with_icon(icons::COPY, "Copy link"));
                         accessible(&copy, "Copy link");

@@ -676,6 +676,14 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     #[test]
+    fn closing_says_it_is_a_ledger_entry_only_and_discarding_does_not_claim_completion() {
+        assert!(MEANING.contains("does not stop its run"));
+        assert!(CloseChoice::Complete.recorded_as().contains("unverified"));
+        assert!(!CloseChoice::Discard.recorded_as().contains("completed"));
+        assert!(CloseChoice::Discard.discards() && !CloseChoice::Complete.discards());
+    }
+
+    #[test]
     fn artifact_lines_count_the_references_the_source_did_not_list() {
         let refs: Vec<String> = (0..7).map(|n| format!("ref-{n}")).collect();
         let lines = artifact_lines(Some(("commit", "abc")), &refs, 12);
@@ -687,6 +695,22 @@ mod tests {
         assert!(artifact_lines(None, &[], 0).is_empty());
         assert_eq!(held_line(0), LEAD_STOPPED);
         assert!(held_line(2).contains("2 notice(s) are held"));
+    }
+
+    #[test]
+    fn a_long_reference_or_revision_is_clipped_with_an_ellipsis_and_a_short_one_is_not() {
+        let long = "x".repeat(ARTIFACT_REF_CHARS * 2 + 100);
+        let lines = artifact_lines(Some(("sha256", &long)), std::slice::from_ref(&long), 1);
+        let prefix = "revision (sha256): ".chars().count();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].chars().count(), prefix + ARTIFACT_REF_CHARS + 1);
+        assert_eq!(lines[1].chars().count(), ARTIFACT_REF_CHARS + 1);
+        assert!(lines.iter().all(|line| line.ends_with('…')));
+        let exact = "y".repeat(ARTIFACT_REF_CHARS);
+        assert_eq!(
+            artifact_lines(None, std::slice::from_ref(&exact), 1),
+            [exact]
+        );
     }
 
     #[test]
@@ -728,5 +752,51 @@ mod tests {
         let confirm = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Discard lane");
         assert!(confirm.accesskit_node().is_disabled());
         harness.get_by_label(MEANING);
+    }
+
+    // Given: the report statuses, the management policies and the lane attention tags
+    // Then: a ready report is only a claim, the routing line never promises a notification the
+    // window cannot deliver, each policy reads differently, and each tag has its own words
+    #[test]
+    fn a_ready_report_is_unverified_and_the_routing_words_promise_no_more_than_they_do() {
+        assert_eq!(status_label(LaneReportStatus::Ready), "ready (unverified)");
+        let statuses = [
+            LaneReportStatus::Working,
+            LaneReportStatus::Waiting,
+            LaneReportStatus::Blocked,
+            LaneReportStatus::Failed,
+        ];
+        assert!(
+            statuses
+                .iter()
+                .all(|status| !status_label(*status).contains("ready"))
+        );
+
+        let policies = [
+            LaneManagementPolicy::Attached,
+            LaneManagementPolicy::Summary,
+            LaneManagementPolicy::Detached,
+        ];
+        let without_delivery: Vec<_> = policies
+            .iter()
+            .map(|policy| routing_notice(*policy, false))
+            .collect();
+        assert!(
+            without_delivery
+                .iter()
+                .all(|line| *line == without_delivery[0])
+        );
+        assert!(without_delivery[0].contains("neither notified nor woken"));
+        let with_delivery: Vec<_> = policies
+            .iter()
+            .map(|policy| routing_notice(*policy, true))
+            .collect();
+        assert_ne!(with_delivery[0], with_delivery[1]);
+        assert_ne!(with_delivery[1], with_delivery[2]);
+        assert!(with_delivery[2].contains("never woken"));
+
+        assert_eq!(open_questions_line(0), None);
+        assert!(open_questions_line(1).unwrap().starts_with("1 question "));
+        assert!(open_questions_line(3).unwrap().starts_with("3 questions "));
     }
 }

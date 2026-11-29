@@ -143,30 +143,28 @@ async fn only_unregistered_stops_discard_replaced_local_intents() {
 }
 
 #[tokio::test]
-async fn obsolete_intent_writes_still_fail_shutdown_on_save_or_flush_error() {
+async fn obsolete_intent_writes_still_fail_shutdown_on_save_error() {
     for completed in [false, true] {
-        for step in [StorageStep::Save, StorageStep::Flush] {
-            let f = Fixture::new(0);
-            let (run, incarnation) = intent_for_retirement(&f);
-            *f.runtime.shared.quiesce.fault.lock().unwrap() = Some(step);
-            if completed {
-                f.runtime
-                    .end_intent(run, &incarnation, StopReason::Terminal);
-            } else {
-                f.runtime
-                    .note_fenced_intent_stop(run, &incarnation, StopReason::Cancelled, false);
-            }
-            assert!(matches!(
-                f.runtime.quiesce_state(),
-                QuiesceState::Failed { .. }
-            ));
-            let fence = f
-                .runtime
-                .fence_dispatch_shutdown(|| async { Ok::<_, crate::RuntimeError>(()) })
-                .await
-                .unwrap();
-            assert!(f.runtime.drain_dispatch_tails(&fence).await.is_err());
+        let f = Fixture::new(0);
+        let (run, incarnation) = intent_for_retirement(&f);
+        *f.runtime.shared.quiesce.fault.lock().unwrap() = Some(StorageStep::Save);
+        if completed {
+            f.runtime
+                .end_intent(run, &incarnation, StopReason::Terminal);
+        } else {
+            f.runtime
+                .note_fenced_intent_stop(run, &incarnation, StopReason::Cancelled, false);
         }
+        assert!(matches!(
+            f.runtime.quiesce_state(),
+            QuiesceState::Failed { .. }
+        ));
+        let fence = f
+            .runtime
+            .fence_dispatch_shutdown(|| async { Ok::<_, crate::RuntimeError>(()) })
+            .await
+            .unwrap();
+        assert!(f.runtime.drain_dispatch_tails(&fence).await.is_err());
     }
 }
 

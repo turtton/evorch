@@ -3,8 +3,7 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, Ui};
 
-use crate::theme::icons::{self, with_icon};
-use crate::theme::text::medium;
+use crate::theme::icons::{self};
 use crate::theme::tokens::*;
 use crate::theme::widgets::soft_frame;
 
@@ -65,16 +64,6 @@ pub fn event_line(ui: &mut egui::Ui, icon: &str, text: &str, color: Color32, hov
             response.on_hover_text(hover);
         }
     });
-}
-
-pub fn role_label(ui: &mut egui::Ui, role: &str) {
-    let response = ui.label(
-        medium(with_icon(icons::ROBOT, role))
-            .size(FONT_SMALL)
-            .color(palette().TEXT_MUTED),
-    );
-    let label = format!("[{role}]");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
 }
 
 pub fn request_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
@@ -165,11 +154,6 @@ pub fn ime_composing(ui: &egui::Ui, id: egui::Id) -> bool {
         }
     });
     composing
-}
-
-/// The heading of one run's transcript; the run ID itself stays behind a copy button.
-pub fn run_transcript_title(ui: &mut Ui, run_id: &str, agent_name: Option<&str>) {
-    run_transcript_header(ui, run_id, agent_name, None, |_| {});
 }
 
 /// The heading with `status` on its row and, under it in small type, the model and
@@ -280,5 +264,37 @@ mod tests {
             "status on the title row: {title:?} {status:?}"
         );
         assert!(model.top() >= title.bottom() - 1.0, "model below the title");
+    }
+
+    // Given: a run that works, and a stopped one with one and with three subagents left
+    // When: the stop button is hovered
+    // Then: the first says what Stop stops and what it leaves; the others name the subagents
+    // they stop, in the singular or the plural
+    #[test]
+    fn stop_tooltips_name_what_each_press_stops() {
+        for (stopped, children, button, hover) in [
+            (
+                false,
+                0,
+                "Stop",
+                "Stop the run (Esc). Its subagents keep running until stopped separately.",
+            ),
+            (true, 1, "Stop subagents", "Stop the running subagent (Esc)"),
+            (
+                true,
+                3,
+                "Stop subagents",
+                "Stop all 3 running subagents (Esc)",
+            ),
+        ] {
+            let mut harness = egui_kittest::Harness::new_ui(move |ui| {
+                crate::theme::install(ui.ctx());
+                stop_button(ui, stopped, children);
+            });
+            harness.run();
+            harness.get_by_label(button).hover();
+            harness.run_steps(6);
+            harness.get_by_label(hover);
+        }
     }
 }

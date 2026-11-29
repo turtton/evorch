@@ -1,7 +1,11 @@
 //! Current read-only recipe evidence. Installation belongs to V1b-2b.
 //! No binding or execution authority is restored from a saved recipe.
 #![cfg(target_os = "linux")]
-use crate::restart::public::{ObservedRecipes, RecipeSource, Recipes};
+use crate::restart::public::{
+    LedgerVerification, ObservedRecipes, RecipeLedgerKeys, RecipeLedgers, RecipeSource,
+    RecipeThreadLedger, RecipeThreadState, Recipes, ledger_keys,
+};
+use crate::restart::{PreparationCause, PreparationCauseReason};
 use runtime::{
     AgentRuntime, RestartRecipeMember, RunId,
     quiesce::{CORE_RECOVERY_SETTINGS_REFERENCE, RecoveryRecipe, ResumePolicy},
@@ -13,6 +17,7 @@ use std::{
 };
 use workbench_host::{
     admin::{AdminFailure, AdminIo, AdminReader},
+    areas::workspace::{SidebarArchiveReader, SidebarThreadArchive},
     bootstrap::BootstrappedHost,
     ingress::CommandHost,
     lane::BindingObservation,
@@ -25,13 +30,15 @@ pub struct HostRecipeSource {
     host: Arc<Mutex<CommandHost>>,
     storage: storage::StorageConfig,
     reader: Arc<AdminReader>,
+    writer: storage::StorageHandle,
+    archive: Option<SidebarArchiveReader>,
 }
 struct Bindings {
     observed: BindingObservation,
     chats: BTreeMap<String, RunId>,
     goals: BTreeMap<String, RunId>,
     projects: BTreeMap<String, String>,
-    lanes: BTreeMap<String, (String, u64)>,
+    ledgers: RecipeLedgers,
 }
 impl HostRecipeSource {
     pub fn new(host: &BootstrappedHost) -> Self {
@@ -40,6 +47,12 @@ impl HostRecipeSource {
             host: host.host.clone(),
             storage: host.storage_config().clone(),
             reader: host.admin.reader().clone(),
+            writer: host.storage_writer().clone(),
+            archive: host
+                .host
+                .lock()
+                .ok()
+                .and_then(|h| h.sidebar_archive_reader()),
         }
     }
     fn bindings(&self) -> Result<Bindings, AdminFailure> {
@@ -52,7 +65,7 @@ impl HostRecipeSource {
             chats: service.bindings.chat_runs.clone(),
             goals: service.bindings.goal_runs.clone(),
             projects: service.bindings.goal_projects.clone(),
-            lanes: BTreeMap::new(),
+            ledgers: BTreeMap::new(),
         })
     }
     fn check_inventory(&self, expected: &[RestartRecipeMember]) -> Result<(), AdminFailure> {
@@ -65,7 +78,10 @@ impl HostRecipeSource {
             })?;
         inventory_unchanged(expected, &current)
     }
-    async fn collect_current(&self) -> Result<ObservedRecipes, AdminFailure> {
+    async fn collect_current(
+        &self,
+        cause: &mut Option<PreparationCause>,
+    ) -> Result<ObservedRecipes, AdminFailure> {
         let bindings = self.bindings()?;
         let initial = self
             .runtime
@@ -74,12 +90,14 @@ impl HostRecipeSource {
         // Lanes need not have a GUI/chat binding. Validate the canonical
         // root/generation ledger outside CommandHost.
         let storage = self.storage.clone();
+        let archive = self.archive.clone();
         let checked = initial.clone();
         let bindings = self
             .reader
             .read(move || {
                 let mut bindings = bindings;
                 let db = open_database(&storage)?;
+                let archives = observe_archives(&db, archive.as_ref())?;
                 for member in checked.iter().filter(|m| m.parent.is_none()) {
                     let thread = member
                         .thread
@@ -89,12 +107,10 @@ impl HostRecipeSource {
                         .lane_by_thread(thread)
                         .map_err(|_| unavailable_for(member.run))?;
                     check_lane(member, lane.as_ref())?;
-                    if let Some(lane) = lane {
-                        bindings.lanes.insert(
-                            thread.to_owned(),
-                            (lane.root_run_id.unwrap(), lane.generation),
-                        );
-                    }
+                    bindings.ledgers.insert(
+                        thread.to_owned(),
+                        read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?,
+                    );
                 }
                 Ok(bindings)
             })
@@ -112,7 +128,22 @@ impl HostRecipeSource {
             .map_err(inventory_error)?;
         inventory_unchanged(&initial, &members)?;
         if !bindings.observed.is_current() {
-            return Err(conflict());
+            return Err(binding_changed());
+        }
+        // A captured parent must not accidentally grant its children fresh
+        // authority. Check children first so an archived root cannot mask the
+        // actual blocker with the generic missing-binding failure.
+        if let Some(child) =
+            PreparationCause::archived_child(members.iter().map(Into::into), |thread| {
+                bindings
+                    .ledgers
+                    .get(thread)
+                    .is_some_and(|l| l.archive.is_archived())
+            })
+        {
+            let failure = archived_child_without_authority(&child);
+            *cause = Some(child);
+            return Err(failure);
         }
         for member in &members {
             if member.team {
@@ -128,6 +159,18 @@ impl HostRecipeSource {
                 .thread
                 .as_ref()
                 .ok_or_else(|| unsupported(member.run, "unbound root"))?;
+            if bindings
+                .ledgers
+                .get(thread)
+                .is_some_and(|l| l.archive == SidebarThreadArchive::Unresolved)
+            {
+                *cause = Some(PreparationCause::new(
+                    member.root,
+                    Some(thread),
+                    Some(PreparationCauseReason::ThreadLedgerChanged),
+                ));
+                return Err(unsupported(member.root, "unresolved thread family"));
+            }
             if bindings.goals.contains_key(thread)
                 || (!member.lane && bindings.projects.contains_key(thread))
                 || bindings
@@ -154,12 +197,17 @@ impl HostRecipeSource {
         }
         let storage = self.storage.clone();
         let checked = members.clone();
+        let archive = self.archive.clone();
         let recipes = self
             .reader
-            .read(move || read_recipes(&storage, &bindings, &checked))
+            .read(move || read_recipes(&storage, &bindings, &checked, archive.as_ref()))
             .await;
         let recipes = match recipes {
-            Ok(recipes) => recipes,
+            Ok(Ok(recipes)) => recipes,
+            Ok(Err((failure, diagnostic))) => {
+                *cause = Some(diagnostic);
+                return Err(failure);
+            }
             // A run that finished a turn between the inventory and the read has a
             // newer snapshot than the one the inventory carries. That is a change
             // of the observation (observe again), not an unsupported run: only an
@@ -173,26 +221,91 @@ impl HostRecipeSource {
         // binds this inventory to its opaque runtime observation.
         self.check_inventory(&members)?;
         if !recipes.bindings.is_current() {
-            return Err(conflict());
+            return Err(binding_changed());
         }
         Ok(recipes)
     }
 }
 impl RecipeSource for HostRecipeSource {
     fn collect(&self) -> AdminIo<'_, ObservedRecipes> {
-        Box::pin(self.collect_current())
+        Box::pin(async { self.collect_current(&mut None).await })
+    }
+
+    fn collect_for_preparation<'a>(
+        &'a self,
+        cause: &'a mut Option<PreparationCause>,
+    ) -> AdminIo<'a, ObservedRecipes> {
+        Box::pin(self.collect_current(cause))
+    }
+
+    fn verify_ledgers(&self, expected: RecipeLedgers) -> AdminIo<'_, LedgerVerification> {
+        Box::pin(async move {
+            if expected.is_empty() {
+                return Ok(LedgerVerification::Current(None));
+            }
+            let changed = crate::restart::public::ledger_changed;
+            let observed = self.writer.observe_thread_ledger();
+            let actual = self.read_ledgers(ledger_keys(&expected)).await?;
+            if actual != expected {
+                return Ok(LedgerVerification::Changed(actual));
+            }
+            observed
+                .filter(|stamp| stamp.is_current())
+                .map(|stamp| LedgerVerification::Current(Some(stamp)))
+                .ok_or_else(changed)
+        })
+    }
+
+    fn read_ledgers(&self, keys: RecipeLedgerKeys) -> AdminIo<'_, RecipeLedgers> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(RecipeLedgers::new());
+            }
+            let storage = self.storage.clone();
+            let archive = self.archive.clone();
+            self.reader
+                .read(move || {
+                    let db = open_database(&storage)?;
+                    let archives = observe_archives(&db, archive.as_ref())?;
+                    keys.into_iter()
+                        .map(|(thread, inspected_root)| {
+                            let lane = db.lane_by_thread(&thread).map_err(|_| unavailable())?;
+                            let ledger = read_ledger(
+                                &db,
+                                &thread,
+                                lane.as_ref(),
+                                &archives,
+                                inspected_root,
+                            )?;
+                            Ok((thread, ledger))
+                        })
+                        .collect()
+                })
+                .await
+        })
     }
 }
 fn inventory_unchanged(
     expected: &[RestartRecipeMember],
     current: &[RestartRecipeMember],
 ) -> Result<(), AdminFailure> {
-    if let Some((member, _)) = expected.iter().zip(current).find(|(a, b)| a != b) {
-        return Err(conflict_for(member.run));
-    }
     let common = expected.len().min(current.len());
     if let Some(member) = expected.get(common).or_else(|| current.get(common)) {
-        return Err(conflict_for(member.run));
+        return Err(member_changed(member.run));
+    }
+    for (before, after) in expected.iter().zip(current) {
+        if before != after {
+            let mut prior = before.clone();
+            prior.snapshots.clone_from(&after.snapshots);
+            prior
+                .context_fingerprint
+                .clone_from(&after.context_fingerprint);
+            return Err(if prior == *after {
+                conflict_for(before.run)
+            } else {
+                member_changed(before.run)
+            });
+        }
     }
     Ok(())
 }
@@ -209,7 +322,7 @@ fn open_database(storage: &storage::StorageConfig) -> Result<storage::Database, 
     if !storage.db_path.is_file() {
         return Err(unavailable());
     }
-    storage::Database::open(storage).map_err(|_| unavailable())
+    storage::Database::open_read_only(&storage.db_path).map_err(|_| unavailable())
 }
 fn check_lane(
     member: &RestartRecipeMember,
@@ -231,13 +344,17 @@ fn check_lane(
 fn unavailable_for(run: RunId) -> AdminFailure {
     unsupported(run, "source unavailable")
 }
+type RecipeRead = Result<ObservedRecipes, (AdminFailure, PreparationCause)>;
+
 fn read_recipes(
     storage: &storage::StorageConfig,
     bindings: &Bindings,
     members: &[RestartRecipeMember],
-) -> Result<ObservedRecipes, AdminFailure> {
+    archive: Option<&SidebarArchiveReader>,
+) -> Result<RecipeRead, AdminFailure> {
     // Do not create an empty DB and mistake a missing source for no runs.
     let db = open_database(storage)?;
+    let archives = observe_archives(&db, archive)?;
     let mut recipes = Recipes::new();
     for member in members {
         let thread = member
@@ -247,14 +364,22 @@ fn read_recipes(
         let lane = db
             .lane_by_thread(thread)
             .map_err(|_| unavailable_for(member.run))?;
-        let current_lane = lane.as_ref().map(|lane| {
-            (
-                lane.root_run_id.clone().unwrap_or_default(),
-                lane.generation,
-            )
-        });
-        if current_lane.as_ref() != bindings.lanes.get(thread) {
-            return Err(conflict_for(member.run));
+        let expected = bindings.ledgers.get(thread).ok_or_else(binding_changed)?;
+        let actual = read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?;
+        if let Err(failure) = check_ledger(thread, Some(member.root), expected, &actual) {
+            if let Some(child) =
+                PreparationCause::archived_child(members.iter().map(Into::into), |t| {
+                    t == thread && actual.archive.is_archived()
+                })
+            {
+                return Ok(Err((archived_child_without_authority(&child), child)));
+            }
+            let diagnostic = PreparationCause::new(
+                member.root,
+                Some(thread),
+                Some(PreparationCauseReason::ThreadLedgerChanged),
+            );
+            return Ok(Err((failure, diagnostic)));
         }
         check_lane(member, lane.as_ref())?;
         let record = db
@@ -320,17 +445,112 @@ fn read_recipes(
         );
     }
     if !bindings.observed.is_current() {
-        return Err(conflict());
+        return Err(binding_changed());
     }
-    Ok(ObservedRecipes {
+    Ok(Ok(ObservedRecipes {
         recipes,
         bindings: bindings.observed.clone(),
+        ledgers: bindings.ledgers.clone(),
+    }))
+}
+fn read_ledger(
+    db: &storage::Database,
+    thread: &str,
+    lane: Option<&storage::lanes::LaneRecord>,
+    archives: &BTreeMap<String, SidebarThreadArchive>,
+    inspected_root: Option<RunId>,
+) -> Result<RecipeThreadLedger, AdminFailure> {
+    let archive = archives
+        .get(thread)
+        .cloned()
+        .unwrap_or(SidebarThreadArchive::Missing);
+    // Once a sidebar registration exists, compare its project authority, not
+    // whether the asynchronous projection has caught up to it.
+    let database_owns_project = archive == SidebarThreadArchive::Missing;
+    let thread = db
+        .thread(thread)
+        .map_err(|_| unavailable())?
+        .map(|row| RecipeThreadState {
+            root: row.root_run_id,
+            project_id: row.project_id.filter(|_| database_owns_project),
+            project_root: row.project_root.filter(|_| database_owns_project),
+            superseded: row.superseded,
+        });
+    let lane = lane.map(|row| {
+        (
+            row.lane_id.clone(),
+            row.root_run_id.clone().unwrap_or_default(),
+            row.generation,
+            row.management_revision,
+        )
+    });
+    Ok(RecipeThreadLedger {
+        inspected_root,
+        thread,
+        lane,
+        archive,
     })
+}
+
+fn observe_archives(
+    db: &storage::Database,
+    archive: Option<&SidebarArchiveReader>,
+) -> Result<BTreeMap<String, SidebarThreadArchive>, AdminFailure> {
+    archive
+        .ok_or_else(unavailable)?
+        .observe(db)
+        .map_err(|_| unavailable())
+}
+fn check_ledger(
+    thread: &str,
+    run: Option<RunId>,
+    expected: &RecipeThreadLedger,
+    actual: &RecipeThreadLedger,
+) -> Result<(), AdminFailure> {
+    let reason = if expected.lane != actual.lane {
+        "lane identity, management revision or generation changed"
+    } else if expected.thread != actual.thread || expected.archive != actual.archive {
+        "thread root, project or archive ledger changed"
+    } else {
+        return Ok(());
+    };
+    let thread: String = thread
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let subject = run.map(|run| format!("{thread}/{run}")).unwrap_or(thread);
+    Err(WorkbenchError::new(
+        ErrorCode::Conflict,
+        format!("restart refused: {reason}: {subject}"),
+        RetryAdvice::Never,
+    ))
+}
+fn binding_changed() -> AdminFailure {
+    WorkbenchError::new(
+        ErrorCode::Conflict,
+        "restart chat, goal or project binding changed",
+        RetryAdvice::Never,
+    )
+}
+fn member_changed(run: RunId) -> AdminFailure {
+    WorkbenchError::new(
+        ErrorCode::Conflict,
+        format!("restart authority or membership changed: {run}"),
+        RetryAdvice::Never,
+    )
 }
 fn conflict_for(run: RunId) -> AdminFailure {
     WorkbenchError::new(
         ErrorCode::Conflict,
         format!("restart recipe inventory changed: {run}; inspect again"),
+        RetryAdvice::AfterResync,
+    )
+}
+fn archived_child_without_authority(cause: &PreparationCause) -> AdminFailure {
+    WorkbenchError::new(
+        ErrorCode::UnsupportedCapability,
+        format!("restart refused: {}", cause.archived_child_message()),
         RetryAdvice::Never,
     )
 }
@@ -354,7 +574,7 @@ fn conflict() -> AdminFailure {
     WorkbenchError::new(
         ErrorCode::Conflict,
         "restart recipe inventory changed; inspect again",
-        RetryAdvice::Never,
+        RetryAdvice::AfterResync,
     )
 }
 

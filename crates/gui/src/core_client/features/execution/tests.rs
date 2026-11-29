@@ -227,6 +227,29 @@ fn a_run_refresh_keeps_loaded_pages_visible_until_the_whole_prefix_is_replaced()
 }
 
 #[test]
+fn newest_subagents_are_drawn_at_the_top_of_the_list() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(
+            vec![
+                run("run-c", Some("root"), "active", "live", 0),
+                run("run-b", Some("root"), "active", "live", 0),
+                run("run-a", Some("root"), "active", "live", 0),
+            ],
+            false,
+        ),
+    );
+
+    let newest = screen.get_by_label("name-run-c").rect().min.y;
+    let middle = screen.get_by_label("name-run-b").rect().min.y;
+    let oldest = screen.get_by_label("name-run-a").rect().min.y;
+    assert!(newest < middle && middle < oldest);
+}
+
+#[test]
 fn a_run_change_during_load_more_waits_for_its_reply_then_refreshes_both_pages() {
     let mut screen = rooted();
     let first = asked(&mut screen);

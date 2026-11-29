@@ -22,6 +22,8 @@ pub enum ChildKind {
     Eval,
     /// A target probe.
     Probe,
+    /// A local restart target resolver.
+    RestartResolver,
     /// The core-owned offline renderer helper.
     Renderer,
     Other,
@@ -36,6 +38,7 @@ impl ChildKind {
             Self::ShellJob => "shell-job",
             Self::Eval => "eval",
             Self::Probe => "probe",
+            Self::RestartResolver => "restart-resolver",
             Self::Renderer => "renderer",
             Self::Other => "other",
         }
@@ -177,6 +180,18 @@ pub(super) fn register(
         inner: Some(inner.clone()),
         id,
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record_unconfirmed_launch(inner: &Inner) {
+    let mut table = locked(&inner.children);
+    let id = ChildId(table.next);
+    table.next += 1;
+    table.unconfirmed.insert(id);
+    table.stats.registered += 1;
+    table.stats.unconfirmed += 1;
+    table.epoch += 1;
+    inner.children_activity.send_replace(table.activity());
 }
 
 fn depart(inner: &Inner, id: ChildId, reaped: bool) {

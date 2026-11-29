@@ -23,6 +23,7 @@ pub mod theme;
 mod thread_search;
 pub mod tool_activity;
 mod transcript;
+pub mod transcript_shell_output;
 use features::{FeatureFrame, FeatureView, Navigation, Selection};
 
 use connection::Action;
@@ -867,6 +868,17 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             image.uploading = true;
         }
         Action::Receipts(thread) => shared.cache.receipts_loading(thread.as_str()),
+        // One read per job and projection: with no session to answer it, the next
+        // projection is asked when a card shows the job again.
+        Action::ShellOutput { request, .. } => {
+            if !shared.connected
+                || !shared
+                    .cache
+                    .shell_output_begin(&transcript_shell_output::key_of_request(request))
+            {
+                return;
+            }
+        }
         Action::History(thread, None, false) => {
             // No session can consume this read. The selected thread is asked for
             // after the next projection, even when selection happened offline.
@@ -922,6 +934,11 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             Action::Receipts(thread) => shared
                 .cache
                 .receipts_read(thread.as_str(), Err(QUEUE_FULL.into())),
+            // Not asked again in this projection: the card says the output is unavailable.
+            Action::ShellOutput { request, .. } => shared.cache.shell_tails.failed(
+                &transcript_shell_output::key_of_request(&request),
+                QUEUE_FULL.into(),
+            ),
             Action::History(thread, None, false) => shared.cache.history_not_asked(thread.as_str()),
             // The run's first page was not asked for: the next frame asks again.
             Action::History(_, Some(run), false) => shared.cache.forget_run(run.as_str()),
@@ -1383,6 +1400,13 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::ShellOutput(key) => {
+                let action = Action::ShellOutput {
+                    projection: shared.projection,
+                    request: transcript_shell_output::read_request(&key),
+                };
+                enqueue(actions, shared, action);
+            }
             shell::Effect::ModelChoice(thread, choice) => {
                 if let Some(workspace) = shared.features.workspace_mut() {
                     workspace.ask(
@@ -1552,7 +1576,7 @@ mod upload_regressions {
             thread: ThreadId::new("t").unwrap(),
             file: crate::attachments::AttachmentFile {
                 bytes: b"local bytes".to_vec(),
-                ..crate::fixture::attachment_draft().file
+                ..crate::attachments::fixture_file()
             },
         }
     }

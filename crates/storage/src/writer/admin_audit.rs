@@ -8,9 +8,7 @@ use rusqlite::Connection;
 
 use super::{Command, StorageHandle};
 use crate::StorageError;
-use crate::admin_audit::{
-    AuditCapacity, AuditError, AuditReply, AuditReplyCallback, AuditWrite, store,
-};
+use crate::admin_audit::{AuditError, AuditReply, AuditReplyCallback, AuditWrite, store};
 
 impl StorageHandle {
     /// Queues an audit command without ever waiting for room. On `Ok` the callback is
@@ -78,19 +76,11 @@ pub(crate) fn execute(
 }
 
 /// Runs one command on the writer thread and hands its result to the callback.
-pub(super) fn run(
-    conn: &Connection,
-    writes_suspended: bool,
-    write: AuditWrite,
-    reply: AuditReplyCallback,
-) {
+pub(super) fn run(conn: &Connection, write: AuditWrite, reply: AuditReplyCallback) {
+    #[cfg(feature = "admin-audit-fault")]
     let mutating = !matches!(write, AuditWrite::Read { .. } | AuditWrite::Stats);
     #[cfg_attr(not(feature = "admin-audit-fault"), allow(unused_mut))]
-    let mut result = if writes_suspended && mutating {
-        Err(AuditError::Capacity(AuditCapacity::WritesSuspended).into())
-    } else {
-        store::execute(conn, write)
-    };
+    let mut result = store::execute(conn, write);
     #[cfg(feature = "admin-audit-fault")]
     if mutating && result.is_ok() {
         use crate::admin_audit::fault::{AfterCommit, after_commit};

@@ -309,6 +309,72 @@ fn a_present_report_shows_its_cut_text() {
     screen.get_by_label("Showing the start of report.md (28 of 9000 bytes).");
 }
 
+fn opened_urls(screen: &Harness<'static, Screen>) -> Vec<String> {
+    screen
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: a report whose markdown links a web page, a remote-host file, a mail address
+//        and a custom scheme
+// When: each link is clicked
+// Then: only the web page is handed to the desktop
+#[test]
+fn a_report_link_opens_externally_only_when_it_is_a_web_page() {
+    let (mut screen, tag, get) = screen_with_group_asked();
+    answer(
+        &mut screen,
+        tag,
+        group_answer(
+            &get.operation_id,
+            detail(
+                EvaluationGroupPhase::Finished,
+                vec![member("g-ok", "member-a", ArtifactPresence::Present)],
+            ),
+        ),
+    );
+    screen.get_by_label("member-a · thread-1").click();
+    let report_ask = asked(&mut screen);
+    let Query::Evaluation(EvaluationQuery::GetEvaluationReport(report)) = query_of(&report_ask[0])
+    else {
+        panic!("a report was expected");
+    };
+    answer(
+        &mut screen,
+        report_ask[0].tag,
+        report_answer(
+            &report.operation_id,
+            "[Web](https://example.com/page)\n\n[Remote](file://otherhost/etc/hosts)\n\n\
+             [Mail](mailto:me@example.com)\n\n[Custom](evil-scheme://run)",
+        ),
+    );
+
+    for (label, url, handed) in [
+        ("Remote", "file://otherhost/etc/hosts", false),
+        ("Mail", "mailto:me@example.com", false),
+        ("Custom", "evil-scheme://run", false),
+        ("Web", "https://example.com/page", true),
+    ] {
+        screen.get_by_label(label).click();
+        screen.step();
+        let opened = opened_urls(&screen);
+        assert_eq!(opened.iter().any(|opened| opened == url), handed, "{label}");
+        assert!(
+            opened
+                .iter()
+                .all(|opened| opened == "https://example.com/page"),
+            "{label}: {opened:?}"
+        );
+    }
+}
+
 #[test]
 fn the_groups_link_goes_back_and_a_late_group_answer_is_dropped() {
     let (mut screen, tag, get) = screen_with_group_asked();

@@ -17,12 +17,32 @@
 
 以下の `$DB` は対象を確認した DB の絶対パスに置き換える。既定パスはユーザー設定ディレクトリ内の `evorch-events.db`。
 
+## resume intent の確定と WAL 復旧
+
+resume intent の ACK は、単一 writer が `synchronous=FULL` で **WAL に commit した**
+ことを意味する。snapshot 付き admission は snapshot と intent を同じ transaction で
+確定する。ACK 時点で DB 本体への反映は保証しない。古い snapshot を保持した reader が
+いても個別の ACK は返せるが、DB 本体への反映は quiesce 完了・dispatch drain・終了時の
+`StorageHandle::barrier()` が FULL checkpoint を要求し、完了を確認して保証する。
+barrier は先行する buffered usage も保存し、checkpoint が busy または未完了なら失敗を
+返す。
+
+**WAL (`$DB-wal`) を手で消してはいけない。** 異常終了後は、DB 本体と対応する WAL を
+揃えたまま SQLite で開く。checkpoint 前の commit は WAL にしかないことがある。
+`-shm` は SQLite が再構築できる索引であり、commit の正本ではない。
+
+この保証は SQLite VFS・OS・ストレージが同期要求を正しく履行することが前提で、媒体故障、
+WAL の削除、DB 本体だけのコピー、稼働中に個別にファイルをコピーした不整合な組み合わせは
+対象外。run store のない local-only 経路にも耐久性の保証はない。ACK を受け取れなかった
+場合に未 commit だとは限らないため、再試行前は既存の readback と incarnation/revision
+の判定に従う。復旧できた intent は、それだけでは run の実行許可にならない。
+
 ## 本文の保存方式（概要）
 
 - **本文の正本は `run_messages` と `content_blobs`。** run の会話は `run_contexts`（header）と、メッセージ 1 件ごとの `run_messages` 行に保存する。UTF-8 で 2 KiB（2,048 バイト）以上の文字列は、内容アドレスの `content_blobs` に置いて骨組みには token だけを残す。blob は zstd レベル 3 で圧縮し、縮む場合だけ圧縮形式を採用する（しきい値は `body_ref.rs` の `TOKEN_THRESHOLD_BYTES`、圧縮は `body_store.rs` の `ZSTD_LEVEL`）。保存は変更のあったメッセージだけを書き（差分保存）、保存直後の全量読み戻しは行わない。詳細は[会話の保存形式](#会話の保存形式run_messages)。
 - **provenance は 1 メッセージ 1 行。** 以前は run ごとに `run_context_provenance.map_json` の 1 列へ全体を保存していた。現在は header と `run_message_provenance` の行に分割する。
 - **events の大きな本文も token 化されている。** Tool / Message / compaction の events の payload のうち、2 KiB 以上の文字列を同じ `content_blobs` に置く（`events.body_format`）。読み出しは token を本文に戻す。`evorch inspect events --bodies refs` は blob を読まずに token の hash と長さだけを示す。
-- **GUI は本文を遅延して読み込む。** 保存済みの本文はペインに表示されるまで参照のまま保持する。読み込み中はスピナーとサイズ、失敗時は "Couldn't load content" と Retry / Copy details を出す。busy や一時的な失敗は自動で再試行する（最大 3 回。`AUTO_RETRIES`）。missing / corrupt の整合性エラーは自動では再試行せず、1 回だけ報告する。読めない stored event は transcript 上で前後の位置に gap として表示する。読み出しは専用スレッドで行い、1 バッチは最大 256 本・16 MiB、キャッシュ（LRU）は 64 MiB（`crates/gui/src/body/resolver.rs`）。
+- **GUI は本文を自分では開かない。** 以前の GUI が持っていたローカルの本文 resolver（`crates/gui/src/body/`）は削除した。core client は本文を core の protocol 経由で受け取る。
 - **旧形式は開かない。** schema 44 未満の DB は、`Database::open`・GUI の起動・`evorch inspect`・保守コマンドのいずれでも `ConversionRequired` で拒否され、DB は変更されない（[回復手順](#回復手順)）。
 
 ## Tool 本文の保持期限とオンライン回収

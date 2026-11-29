@@ -400,6 +400,36 @@ pub(super) struct Activity {
     /// stops them.
     pub stopped: bool,
     pub running_children: usize,
+    /// The thread has a root run (one without a parent) in the cache, whichever of
+    /// them is current: the core took the role when it started the conversation, and
+    /// the composer's role is no longer to choose.
+    pub started: bool,
+    /// The role of the current root run, when it is known (a thread with several roots
+    /// has none before its detail names the current one).
+    pub root_role: Option<RunRole>,
+}
+
+impl Activity {
+    /// What the composer needs of a thread's roots, without its runs' activity.
+    pub(super) fn roots_of(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -> Self {
+        Self {
+            started: cache
+                .runs
+                .values()
+                .any(|run| &run.thread == thread && run.parent_run.is_none()),
+            root_role: current_root(cache, thread, root).map(|run| run.role),
+            ..Self::default()
+        }
+    }
+
+    /// The role messages of the thread go to: the root run's, else `chosen`.
+    pub(super) fn role(self, chosen: ComposerRole) -> ComposerRole {
+        match self.root_role {
+            Some(RunRole::Worker) => ComposerRole::Worker,
+            Some(RunRole::Orchestrator) => ComposerRole::Orchestrator,
+            _ => chosen,
+        }
+    }
 }
 
 fn is_active(phase: RunPhase) -> bool {
@@ -433,6 +463,7 @@ pub(super) fn activity(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -
             && running_children > 0
             && current.is_some_and(|run| run.phase == RunPhase::Cancelled),
         running_children,
+        ..Activity::roots_of(cache, thread, root)
     }
 }
 
@@ -1035,7 +1066,9 @@ mod tests {
             Activity {
                 root_active: false,
                 stopped: true,
-                running_children: 1
+                running_children: 1,
+                started: true,
+                root_role: Some(RunRole::Worker),
             }
         );
     }

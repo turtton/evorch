@@ -65,15 +65,23 @@ pub(crate) enum FlightOutcome {
 
 /// A fetch under way. Held in the service state while it runs.
 pub(crate) struct Flight {
-    interests: Mutex<Vec<Interest>>,
+    interests: Mutex<FlightInterests>,
     outcome: watch::Sender<Option<FlightOutcome>>,
     refresh_requested: AtomicBool,
+}
+
+struct FlightInterests {
+    targets: Vec<Interest>,
+    sealed: bool,
 }
 
 impl Flight {
     pub(crate) fn new(interests: Vec<Interest>) -> Self {
         Self {
-            interests: Mutex::new(interests),
+            interests: Mutex::new(FlightInterests {
+                targets: interests,
+                sealed: false,
+            }),
             outcome: watch::channel(None).0,
             refresh_requested: AtomicBool::new(false),
         }
@@ -89,18 +97,32 @@ impl Flight {
             .interests
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for interest in more {
-            if !interests.contains(&interest) {
-                interests.push(interest);
+        if !interests.sealed {
+            for interest in more {
+                if !interests.targets.contains(&interest) {
+                    interests.targets.push(interest);
+                }
             }
         }
     }
 
-    fn interests(&self) -> Vec<Interest> {
+    /// Whether this exact link will be served; joins after the delivery set was sealed
+    /// cannot turn a different link into a covered one.
+    pub(crate) fn covers(&self, target: Target) -> bool {
         self.interests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .targets
+            .contains(&Interest::Thread(target))
+    }
+
+    fn seal_interests(&self) -> Vec<Interest> {
+        let mut interests = self
+            .interests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        interests.sealed = true;
+        interests.targets.clone()
     }
 
     /// Waits for the end of the fetch. Never cancels it.
@@ -176,7 +198,7 @@ impl Inner {
         if !self.config().enabled {
             return FlightOutcome::Discarded;
         }
-        let interests = flight.interests();
+        let interests = flight.seal_interests();
         if interests.is_empty() {
             return FlightOutcome::Discarded;
         }

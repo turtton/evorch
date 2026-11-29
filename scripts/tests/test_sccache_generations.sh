@@ -246,12 +246,33 @@ listing "$d/list.json" "$(entry 1 $main "$(pk 9)" 10)" "$(entry 2 $main "$(key p
   "$(entry 3 refs/heads/feature "$(pk 99)" 10)" "$(entry 4 $main "$(key product-release macOS ARM64 "$tool_a" 0.18.0 77)" 10)"
 jq '[.[0].actions_caches[]]' "$d/list.json" > "$d/entries.json"
 [[ "$("$script" count "$d/entries.json" product-release)" == "3 77" ]] || { echo "FAIL: the purpose counts every OS, architecture and toolchain" >&2; fails=$((fails + 1)); }
-[[ "$("$script" count "$d/entries.json" expiry)" == "0 0" ]] || { echo "FAIL: count of a purpose that is not introduced" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" expiry)" == "0 0" ]] || { echo "FAIL: count of a purpose with no entry" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" runtime-debug)" == "0 0" ]] || { echo "FAIL: count of a purpose with no entry" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" nix-check)" == "0 0" ]] || { echo "FAIL: count of a purpose that is not introduced" >&2; fails=$((fails + 1)); }
 # The retention unit stays the purpose, OS and architecture: the macOS entry is its own newest.
 d=$(case_dir platform-units)
 listing "$d/list.json" "$(entry 1 $main "$(pk 9)" 10)" "$(entry 2 $main "$(key product-release macOS ARM64 "$tool_a" 0.18.0 3)" 10)" "$(entry 3 $main "$(pk 12)" 10)"
 run_prune "$d"
 expect_deletes "each OS and architecture keeps its own newest" "$d" "1" 0
+# The expiry and runtime-debug purposes are retired like product-release, each keeping
+# its own newest; a purpose that is not introduced is never touched.
+ek() { key expiry Linux X64 "$tool_a" 0.18.0 "$1"; }
+d=$(case_dir expiry)
+listing "$d/list.json" "$(entry 1 $main "$(ek 20)" 100)" "$(entry 2 $main "$(ek 31)" 200)" "$(entry 3 $main "$(ek 9)" 50)" \
+  "$(entry 4 $main "$(pk 40)" 10)" "$(entry 5 $main "$(pk 41)" 10)" \
+  "$(entry 6 $main "$(key runtime-debug Linux X64 "$tool_a" 0.18.0 1)" 10)" "$(entry 7 $main "$(key runtime-debug Linux X64 "$tool_a" 0.18.0 2)" 10)" \
+  "$(entry 8 refs/heads/feature "$(ek 99)" 10)" \
+  "$(entry 9 $main "$(key nix-check Linux X64 "$tool_a" 0.18.0 1)" 10)" "$(entry 10 $main "$(key nix-check Linux X64 "$tool_a" 0.18.0 2)" 10)"
+run_prune "$d"
+expect_deletes "expiry, product-release and runtime-debug each keep their newest, a purpose not introduced is not touched" "$d" "1 3 4 6" 0
+expect_summary "the expiry generation kept is named" "$d" "2 (g31, 200)"
+expect_summary "the runtime-debug generation kept is named" "$d" "7 (g2, 10)"
+expect_summary "the deleted bytes are reported" "$d" "deleted 4 cache(s), 170 bytes; 0 deletion(s) failed."
+d=$(case_dir expiry-count)
+listing "$d/list.json" "$(entry 1 $main "$(ek 20)" 100)" "$(entry 2 $main "$(ek 31)" 200)" "$(entry 3 $main "$(pk 40)" 10)"
+jq '[.[0].actions_caches[]]' "$d/list.json" > "$d/entries.json"
+[[ "$("$script" count "$d/entries.json" expiry)" == "2 31" ]] || { echo "FAIL: expiry counts its own generations only" >&2; fails=$((fails + 1)); }
+[[ "$("$script" count "$d/entries.json" product-release)" == "1 40" ]] || { echo "FAIL: product-release does not count expiry generations" >&2; fails=$((fails + 1)); }
 
 if ((fails > 0)); then
   echo "$fails failure(s)" >&2

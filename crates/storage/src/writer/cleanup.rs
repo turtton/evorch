@@ -11,13 +11,11 @@ pub(super) struct CleanupStatus {
     pub total_bytes: u64,
     pub freelist_pages: u64,
     pub requires_full_vacuum: bool,
-    pub writes_suspended: bool,
 }
 
 pub(super) struct ReclaimStep {
     pub pages_attempted: u64,
     pub total_bytes: u64,
-    pub writes_suspended: bool,
     pub maintenance_error: Option<String>,
 }
 
@@ -50,7 +48,6 @@ impl StorageHandle {
         let before = self.request(|reply| Command::DiagnosticCleanupStatus(scope, reply))?;
         let mut summary = DiagnosticCleanupSummary {
             requires_full_vacuum: before.requires_full_vacuum,
-            writes_suspended: before.writes_suspended,
             ..Default::default()
         };
         if let Some(through) = before.through {
@@ -94,7 +91,6 @@ impl StorageHandle {
             match self.request(|reply| Command::ReclaimDiagnosticSpace(pages, reply)) {
                 Ok(step) => {
                     summary.reclaimed_bytes = before.total_bytes.saturating_sub(step.total_bytes);
-                    summary.writes_suspended = step.writes_suspended;
                     if let Some(error) = step.maintenance_error {
                         add_issue(&mut summary, error);
                         break;

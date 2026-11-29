@@ -172,7 +172,11 @@ fn ready_line(line: &str) -> Option<Value> {
 
 /// Starts the product, runs the whole scenario and takes the product back.
 pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
-    drive(artifact, in_flight, false)
+    drive(artifact, in_flight, false, false)
+}
+
+pub fn drive_resolved(artifact: &ProductArtifact) -> Evidence {
+    drive(artifact, false, false, true)
 }
 
 /// [`drive_with`] for a run held at the provider with a follow-up queued behind it and then
@@ -180,10 +184,10 @@ pub fn drive_with(artifact: &ProductArtifact, in_flight: bool) -> Evidence {
 /// follow-up is read from the successor, over its own wire, after the restart. The follow-up
 /// carries an image and a text file.
 pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
-    drive(artifact, true, true)
+    drive(artifact, true, true, false)
 }
 
-fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence {
+fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bool) -> Evidence {
     let env = IsolatedEnv::new();
     let (gate, arrivals) = ResponseGate::new();
     let first = ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]);
@@ -206,6 +210,32 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
     let provider = MockProvider::scripted(scripts);
     let _release = ReleaseOnDrop(gate.clone());
     env.write_product_config(&provider.base_url(), KEY_ENV);
+    let resolver_marker = env.config_dir().join("resolver-count");
+    let selector = if resolved {
+        use std::io::Write as _;
+        let output = artifact.path.parent().unwrap().canonicalize().unwrap();
+        let suffix = artifact.path.file_name().unwrap().to_str().unwrap();
+        let argv = [
+            "/bin/sh",
+            "-c",
+            r#"printf 'once\n' >> "$1"; printf '%s\n' "$2""#,
+            "local-resolver",
+            resolver_marker.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ];
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(env.config_dir().join("config.toml"))
+            .unwrap();
+        writeln!(
+            config,
+            "\n[core.restart.targets.resolved]\nargv = {argv:?}\nresult_suffix = {suffix:?}\nresolve_timeout_secs = 300"
+        )
+        .unwrap();
+        TargetSelector::parse("resolved").unwrap()
+    } else {
+        TargetSelector::Current
+    };
     let mut product = ProductLaunch::new(artifact, &env)
         .env(
             "RUST_LOG",
@@ -214,6 +244,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         .start()
         .unwrap();
     let ready = product.wait_ready().expect("the product reports Ready");
+    eprintln!("public restart: predecessor ready");
     let pid_before = product.pid();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -241,6 +272,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         } else {
             until_waiting(&desktop, &mut events, &run).await;
         }
+        eprintln!("public restart: first turn observed (in_flight={in_flight})");
         if queued {
             // Uploads are conversation commands, which a client asks for explicitly.
             let mut config = client_config("scenario-uploader", LocalSurface::Desktop);
@@ -300,18 +332,19 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         let epoch_before = admin_client.server_hello().instance_epoch.0;
         let targets = admin.targets().await.unwrap();
         let operation = AdminId::new("scenario-restart-1").unwrap();
-        let binding = plan_restart(&targets, &TargetSelector::Current, operation.clone()).unwrap();
+        let binding = plan_restart(&targets, &selector, operation.clone()).unwrap();
         let proof = confirm(false, true, false).unwrap();
         let receipt = admin
             .send(request_restart(binding, proof))
             .await
             .expect("the request is accepted");
         assert_eq!(receipt.operation_id, operation);
+        eprintln!("public restart: operation accepted");
         // The run is in flight: the restart is under way but still before capture,
         // waiting for the safe point instead of cutting the turn.
         // A run that was stopped has no turn for the restart to wait for, so the old core
         // is not asked how far the restart got.
-        if !queued {
+        if !queued && !resolved {
             let status = admin.status().await.unwrap();
             assert!(
                 workbench_client::restart::intent::cancellable(status.status.phase),
@@ -320,6 +353,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
             );
         }
         gate.release();
+        eprintln!("public restart: waiting for successor Ready");
         let state = receipt.state;
         (run, epoch_before, state, (admin_client, events, desktop))
     });
@@ -344,6 +378,10 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
                 product.process.stderr()
             )
         });
+    if resolved {
+        assert_eq!(std::fs::read_to_string(&resolver_marker).unwrap(), "once\n");
+    }
+    eprintln!("public restart: successor ready");
     drop(keep_open);
     let socket = std::path::PathBuf::from(line["socket"].as_str().unwrap());
     assert_eq!(
@@ -384,6 +422,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         if !waiting_in_snapshot(&events, &run) {
             until_waiting(&desktop, &mut events, &run).await;
         }
+        eprintln!("public restart: restored run is waiting");
         for (submission, text) in [("second", "continue"), ("third", "continue again")] {
             let reply = desktop
                 .command(chat(submission, text))
@@ -395,6 +434,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
                 "the follow-up continues the captured run, not a cold conversation"
             );
             until_waiting(&desktop, &mut events, &run).await;
+            eprintln!("public restart: observed follow-up {submission}");
         }
         (epoch_after, None)
     });
@@ -404,9 +444,32 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool) -> Evidence 
         .map(|r| r.body)
         .collect();
     let remaining_scripts = provider.remaining_scripts();
+    eprintln!("public restart: stopping successor");
     let (report, footprint) = product.stop();
     assert!(report.success(), "{:?} {}", report.status, report.stderr);
     assert!(report.orphans.is_empty());
+    if resolved {
+        // Read only the stopped fixture DB: cache usage is what the provider
+        // reported, separate from the test's append-only HTTP assertions.
+        let db = rusqlite::Connection::open_with_flags(
+            env.config_dir().join("evorch-events.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let usage = db.prepare(
+            "SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid"
+        ).unwrap().query_map([&run], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(usage.len(), 3);
+        assert_eq!(usage[0].1, 0);
+        for pair in usage.windows(2) {
+            assert!(pair[0].0 > 0);
+            assert_eq!(
+                pair[1].1, pair[0].0,
+                "the mock reused the entire previous request"
+            );
+        }
+    }
     drop(env);
     assert!(footprint.remains().is_empty());
     Evidence {

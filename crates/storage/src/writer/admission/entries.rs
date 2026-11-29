@@ -62,7 +62,7 @@ fn actual_writer_ack_releases_admission_but_failed_persistence_retains_it() {
     assert_eq!(state.lock().unwrap().pending, 0);
 
     handle
-        .activity_job(true, |conn| {
+        .activity_job(|conn| {
             conn.execute_batch(
                 "CREATE TEMP TRIGGER reject_ack_fixture BEFORE INSERT ON events \
                  BEGIN SELECT RAISE(ABORT,'fixture persistence failure'); END",

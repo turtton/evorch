@@ -28,6 +28,7 @@ pub struct RestartRecipeMember {
     pub thread: Option<String>,
     pub role: String,
     pub conversation: bool,
+    pub active: bool,
     pub lane: bool,
     pub team: bool,
     pub goal: bool,
@@ -35,6 +36,29 @@ pub struct RestartRecipeMember {
     /// Project/model selector and interaction flags, without exposing settings.
     pub context_fingerprint: String,
     pub snapshots: Vec<crate::checkpoint::SnapshotReference>,
+}
+
+/// Current member identity for explaining a refusal, never evidence of
+/// eligibility for restart, recipe collection, or recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRecipeDiagnosticMember {
+    pub run: RunId,
+    pub parent: Option<RunId>,
+    pub thread: Option<String>,
+    pub active: bool,
+    pub lane: bool,
+}
+
+impl From<&RestartRecipeMember> for RestartRecipeDiagnosticMember {
+    fn from(member: &RestartRecipeMember) -> Self {
+        Self {
+            run: member.run,
+            parent: member.parent,
+            thread: member.thread.clone(),
+            active: member.active,
+            lane: member.lane,
+        }
+    }
 }
 
 /// Memory-only recipe-collection observation; never admission or capture authority.
@@ -48,6 +72,7 @@ pub struct RestartRecipeObservation {
 /// Consuming it performs memory checks only; it is not capture/exec authority.
 pub struct RestartPreflight {
     runtime: Weak<Shared>,
+    commits: SnapshotCommits,
     intents: BTreeMap<RunId, ResumeIntent>,
     metadata: BTreeMap<RunId, String>,
     recipes: String,
@@ -272,6 +297,7 @@ impl AgentRuntime {
         checked?;
         Ok(RestartPreflight {
             runtime: Arc::downgrade(&self.shared),
+            commits,
             intents,
             metadata,
             recipes: serde_json::to_string(recipes).map_err(error)?,
@@ -283,18 +309,43 @@ impl AgentRuntime {
     /// the runtime observation before any planned admission transition.
     pub fn restart_recipe_inventory(&self) -> Result<Vec<RestartRecipeMember>, RuntimeError> {
         let observed = self.observe_restart_recipes();
-        let mut members = Vec::with_capacity(observed.intents.len());
+        let members = self.build_restart_recipe_members(&observed.intents)?;
+        self.validate_restart_recipe_observation(&observed)?;
+        Ok(members)
+    }
+
+    /// Best-effort member identities for explaining an independently established
+    /// restart refusal. This skips the snapshot commit stability check. Never use
+    /// it for admission or capture.
+    pub fn restart_recipe_diagnostic_members(
+        &self,
+    ) -> Result<Vec<RestartRecipeDiagnosticMember>, RuntimeError> {
+        let intents = self.shared.quiesce.live_capture_intents();
+        let members = self.build_restart_recipe_members(&intents)?;
+        Ok(members
+            .iter()
+            .map(RestartRecipeDiagnosticMember::from)
+            .collect())
+    }
+
+    fn build_restart_recipe_members(
+        &self,
+        intents: &BTreeMap<RunId, ResumeIntent>,
+    ) -> Result<Vec<RestartRecipeMember>, RuntimeError> {
+        let mut members = Vec::with_capacity(intents.len());
         {
             let runs = self
                 .shared
                 .runs
                 .lock()
                 .map_err(|_| error("recipe inventory unavailable"))?;
-            for intent in observed.intents.values() {
-                let root = super::recovery_graph::root_of(intent.run_id, &observed.intents)
-                    .map_err(|_| RuntimeError::RestartRunUnavailable {
-                        run_id: intent.run_id,
-                        reason: "invalid recovery parent graph".into(),
+            for intent in intents.values() {
+                let root =
+                    super::recovery_graph::root_of(intent.run_id, intents).map_err(|_| {
+                        RuntimeError::RestartRunUnavailable {
+                            run_id: intent.run_id,
+                            reason: "invalid recovery parent graph".into(),
+                        }
                     })?;
                 // A missing live member is never silently filtered out. Queued
                 // launches without a registered config remain unsupported.
@@ -319,6 +370,7 @@ impl AgentRuntime {
                     thread: None,
                     role: intent.role.clone(),
                     conversation: config.conversation,
+                    active: intent.active,
                     lane: config.lane_scope.is_some(),
                     team: config.team.is_some()
                         || config.team_task.is_some()
@@ -348,7 +400,6 @@ impl AgentRuntime {
             member.goal = self.goal_for_root(member.root).is_some()
                 || self.goal_for_root(member.run).is_some();
         }
-        self.validate_restart_recipe_observation(&observed)?;
         Ok(members)
     }
 
@@ -361,6 +412,51 @@ impl AgentRuntime {
             metadata: self.restart_recipe_metadata(),
         }
     }
+    pub fn check_restart_recipe_authority(
+        &self,
+        observed: &RestartRecipeObservation,
+    ) -> Result<(), RuntimeError> {
+        if !Weak::ptr_eq(&observed.runtime, &Arc::downgrade(&self.shared)) {
+            return Err(error("foreign restart observation"));
+        }
+        self.check_recipe_members(&observed.intents, &observed.metadata)
+    }
+
+    fn check_recipe_members(
+        &self,
+        intents: &BTreeMap<RunId, ResumeIntent>,
+        metadata: &BTreeMap<RunId, String>,
+    ) -> Result<(), RuntimeError> {
+        let current = self.shared.quiesce.live_capture_intents();
+        let current_metadata = self.restart_recipe_metadata();
+        // A retained endpoint can also acquire a different root/goal binding
+        // without appearing in live_capture_intents. Metadata changes on
+        // such endpoints are not ordinary snapshot progress either.
+        if let Some(run_id) = metadata.iter().find_map(|(run, old)| {
+            current_metadata
+                .get(run)
+                .filter(|now| *now != old)
+                .map(|_| *run)
+        }) {
+            return Err(RuntimeError::RestartAuthorityChanged { run_id });
+        }
+        for (run_id, previous) in intents {
+            if !current.get(run_id).is_some_and(|now| {
+                previous.incarnation == now.incarnation
+                    && previous.parent_run_id == now.parent_run_id
+                    && previous.role == now.role
+                    && previous.stop_reason == now.stop_reason
+            }) || metadata.get(run_id) != current_metadata.get(run_id)
+            {
+                return Err(RuntimeError::RestartAuthorityChanged { run_id: *run_id });
+            }
+        }
+        if let Some(run_id) = current.keys().find(|run| !intents.contains_key(run)) {
+            return Err(RuntimeError::RestartAuthorityChanged { run_id: *run_id });
+        }
+        Ok(())
+    }
+
     fn validate_restart_recipe_observation(
         &self,
         observed: &RestartRecipeObservation,
@@ -406,6 +502,7 @@ impl AgentRuntime {
                         (
                             &entry.parent,
                             c.conversation,
+                            &c.project_root,
                             &c.lane_scope,
                             &c.team,
                             &c.team_task,
@@ -436,21 +533,51 @@ impl AgentRuntime {
         recipes: &BTreeMap<RunId, RecoveryRecipe>,
     ) -> Result<(), RuntimeError> {
         if !Weak::ptr_eq(&proof.runtime, &Arc::downgrade(&self.shared))
-            || proof.intents != self.shared.quiesce.live_capture_intents()
-            || proof.metadata != self.restart_recipe_metadata()
             || proof.recipes != serde_json::to_string(recipes).map_err(error)?
-            || self
-                .shared
-                .admissions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .any(|a| a.queued.is_some())
-            || !self.accepted_chat_resumes().is_empty()
         {
-            return Err(error("stale or foreign restart preflight"));
+            return Err(RuntimeError::RestartBusy);
+        }
+        let queued = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(run, a)| a.queued.is_some().then_some(*run))
+            .min();
+        if let Some(run_id) = queued {
+            return Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "RAM-only launch queued since inspection".into(),
+            });
+        }
+        if let Some((&run_id, _)) = self.accepted_chat_resumes().first_key_value() {
+            return Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "chat resume accepted since inspection".into(),
+            });
+        }
+        self.check_restart_preflight_authority(proof)?;
+        if proof.intents != self.shared.quiesce.live_capture_intents()
+            || proof.metadata != self.restart_recipe_metadata()
+            || !self
+                .shared
+                .quiesce
+                .snapshot_commits()
+                .settled_since(proof.commits)
+        {
+            return Err(RuntimeError::RestartObservationChanged);
         }
         self.check_restart_preparation()
+    }
+    pub fn check_restart_preflight_authority(
+        &self,
+        preflight: &RestartPreflight,
+    ) -> Result<(), RuntimeError> {
+        if !Weak::ptr_eq(&preflight.runtime, &Arc::downgrade(&self.shared)) {
+            return Err(error("foreign restart preflight"));
+        }
+        self.check_recipe_members(&preflight.intents, &preflight.metadata)
     }
     /// Synchronous memory-only boundary. DB preflight is never run under the
     /// host coordinator mutex. Capture independently repeats durable validation.
@@ -458,22 +585,32 @@ impl AgentRuntime {
         &self,
         preflight: RestartPreflight,
     ) -> Result<RestartAttempt, RuntimeError> {
+        self.begin_preflighted_restart_quiesce_with_ledger(preflight, None)
+    }
+
+    pub fn begin_preflighted_restart_quiesce_with_ledger(
+        &self,
+        preflight: RestartPreflight,
+        ledger: Option<&storage::ThreadLedgerObservation>,
+    ) -> Result<RestartAttempt, RuntimeError> {
         // Same external registration exclusion as ordinary planned admission.
         let _registration = self.external_admission_guard()?;
-        if !Weak::ptr_eq(&preflight.runtime, &Arc::downgrade(&self.shared))
-            || preflight.intents != self.shared.quiesce.live_capture_intents()
+        if !Weak::ptr_eq(&preflight.runtime, &Arc::downgrade(&self.shared)) {
+            return Err(error("foreign restart preflight"));
+        }
+        self.check_recipe_members(&preflight.intents, &preflight.metadata)?;
+        if preflight.intents != self.shared.quiesce.live_capture_intents()
             || preflight.metadata != self.restart_recipe_metadata()
+            || !self
+                .shared
+                .quiesce
+                .snapshot_commits()
+                .settled_since(preflight.commits)
         {
-            return Err(
-                if Weak::ptr_eq(&preflight.runtime, &Arc::downgrade(&self.shared)) {
-                    RuntimeError::RestartObservationChanged
-                } else {
-                    error("stale or foreign restart preflight")
-                },
-            );
+            return Err(RuntimeError::RestartObservationChanged);
         }
         self.check_restart_preparation()?;
-        self.begin_restart_quiesce_guarded(true, &_registration)
+        self.begin_restart_quiesce_guarded(true, &_registration, ledger)
     }
     /// Production capture consumes the capability minted by the host drain gate.
     /// A raw dispatch fence cannot manufacture host admission evidence:
@@ -890,6 +1027,7 @@ fn validate_complete_graph(records: &[RunRecoveryRecord]) -> Result<(), RuntimeE
 #[cfg(test)]
 mod admission_observation_tests {
     use super::*;
+    use crate::runtime::admission::QueuedLaunch;
     struct Never;
     #[async_trait::async_trait]
     impl AgentModel for Never {
@@ -914,6 +1052,46 @@ mod admission_observation_tests {
             Arc::new(Never),
         )
     }
+
+    #[test]
+    fn a_queued_ram_only_launch_invalidates_preflight_with_run_identity() {
+        let rt = runtime();
+        let recipes = BTreeMap::new();
+        let proof = RestartPreflight {
+            runtime: Arc::downgrade(&rt.shared),
+            commits: rt.shared.quiesce.snapshot_commits(),
+            intents: rt.shared.quiesce.live_capture_intents(),
+            metadata: rt.restart_recipe_metadata(),
+            recipes: serde_json::to_string(&recipes).unwrap(),
+        };
+        rt.validate_restart_preflight(&proof, &recipes).unwrap();
+
+        let run_id = RunId::new(41);
+        let _execution = rt.reserve_admission(run_id, None);
+        rt.shared
+            .admissions
+            .lock()
+            .unwrap()
+            .get_mut(&run_id)
+            .unwrap()
+            .queued = Some(QueuedLaunch {
+            parent: None,
+            role: Role::Worker,
+            prompt: String::new(),
+            config: RunConfig::default(),
+            continuation: RunContinuation::Fresh,
+            review_seed: None,
+        });
+
+        assert_eq!(
+            rt.validate_restart_preflight(&proof, &recipes),
+            Err(RuntimeError::RestartRunUnavailable {
+                run_id,
+                reason: "RAM-only launch queued since inspection".into(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn commit_memory_proof_does_not_reopen_db_and_rejects_foreign_or_changed_recipes() {
         let root = tempfile::tempdir().unwrap();
@@ -970,6 +1148,7 @@ mod admission_observation_tests {
         let recipes = BTreeMap::new();
         let proof = RestartPreflight {
             runtime: Arc::downgrade(&rt.shared),
+            commits: rt.shared.quiesce.snapshot_commits(),
             intents: rt.shared.quiesce.live_capture_intents(),
             metadata: rt.restart_recipe_metadata(),
             recipes: serde_json::to_string(&recipes).unwrap(),
@@ -981,7 +1160,10 @@ mod admission_observation_tests {
             config.conversation = !config.conversation;
         }
         assert_eq!(proof.intents, rt.shared.quiesce.live_capture_intents());
-        assert!(rt.validate_restart_preflight(&proof, &recipes).is_err());
+        assert_eq!(
+            rt.validate_restart_preflight(&proof, &recipes),
+            Err(RuntimeError::RestartAuthorityChanged { run_id: run })
+        );
         rt.cancel(run).unwrap();
         rt.wait(run).await.unwrap();
     }

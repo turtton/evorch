@@ -14,7 +14,6 @@ fn fixture() -> WriterState {
         statistics: Default::default(),
         config: StorageConfig::default(),
         pending: HashMap::new(),
-        writes_suspended: false,
         soft_warned: false,
         over_limit_warned: false,
         temp_warned: false,

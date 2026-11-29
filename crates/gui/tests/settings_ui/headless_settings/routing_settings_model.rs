@@ -128,64 +128,6 @@ mixed = [{ profile = "claude" }, { profile = "claude", model = "claude-sonnet-5-
 }
 
 #[test]
-fn seed_preserves_all_routes_and_candidates() {
-    // Given: 複数ルートと任意モデル。
-    let config = fixture();
-    // When: 設定を編集モデルへ取り込む。
-    let model = RoutingSettingsModel::seed_from_config(&config);
-    // Then: 全データと候補順を維持する。
-    assert_eq!(model.routes, config.routing.routes);
-    assert_eq!(model.profile_names, ["local"]);
-    assert_eq!(model.validated_routing().expect("valid"), config.routing);
-}
-
-#[test]
-fn validation_rejects_invalid_routes() {
-    // Given: 空論理名、候補なし、未知または空プロファイル。
-    for (name, candidates) in [
-        (
-            " ",
-            vec![RouteCandidateConfig {
-                profile: "local".into(),
-                model: None,
-                auto: false,
-            }],
-        ),
-        ("worker", vec![]),
-        (
-            "worker",
-            vec![RouteCandidateConfig {
-                profile: "unknown".into(),
-                model: None,
-                auto: false,
-            }],
-        ),
-        ("worker", vec![RouteCandidateConfig::default()]),
-    ] {
-        let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-        model.routes = [(name.into(), candidates)].into();
-        // When: 保存用設定を検証する。
-        let result = model.validated_routing();
-        // Then: 不正入力は拒否する。
-        assert!(result.is_err(), "{name}");
-    }
-}
-
-#[test]
-fn reorder_and_blank_override_are_preserved_for_save() {
-    // Given: 優先度を入れ替え空白 override を入力する。
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-    let candidates = model.routes.get_mut("worker").expect("worker");
-    candidates.swap(0, 1);
-    candidates[0].model = Some("  ".into());
-    // When: 保存用設定へ変換する。
-    let routing = model.validated_routing().expect("valid");
-    // Then: 空白は None、自由入力モデルはそのまま維持する。
-    assert_eq!(routing.routes["worker"][0].model, None);
-    assert_eq!(routing.routes["worker"][1].model.as_deref(), Some("custom"));
-}
-
-#[test]
 fn duplicate_add_and_rename_never_overwrite_candidates() {
     // Given: 既存の異なるルート。
     let mut model = RoutingSettingsModel::seed_from_config(&fixture());
@@ -196,95 +138,6 @@ fn duplicate_add_and_rename_never_overwrite_candidates() {
     assert!(model.add_route("  ").is_err());
     // Then: 既存データを上書きしない。
     assert_eq!(model.routes, before);
-}
-
-#[test]
-fn draft_rename_preserves_candidates_and_rejects_collisions() {
-    // Given: フォーカス保持用バッファで論理名を編集する。
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-    model
-        .route_name_edits
-        .insert("worker".into(), "renamed".into());
-    // When: 編集済みの保存内容を構築する。
-    let saved = model.validated_routing().expect("valid rename");
-    // Then: 元の候補順を保持して新しい名前へ移す。
-    assert_eq!(saved.routes["renamed"], fixture().routing.routes["worker"]);
-    assert!(!saved.routes.contains_key("worker"));
-}
-
-#[test]
-fn route_renames_is_empty_without_edits() {
-    let model = RoutingSettingsModel::seed_from_config(&fixture());
-    assert!(model.route_renames().is_empty());
-}
-
-#[test]
-fn route_renames_skips_identity_edits() {
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-    model.route_name_edits = model
-        .routes
-        .keys()
-        .map(|name| (name.clone(), name.clone()))
-        .collect();
-    assert!(model.route_renames().is_empty());
-}
-
-#[test]
-fn route_renames_includes_only_real_renames() {
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-    model.route_name_edits = [
-        ("worker".into(), "renamed".into()),
-        ("other".into(), "other".into()),
-    ]
-    .into();
-    assert_eq!(
-        model.route_renames(),
-        [("worker".into(), "renamed".into())].into()
-    );
-    assert_eq!(model.routes, fixture().routing.routes);
-}
-
-#[test]
-fn rename_route_records_draft_without_rekeying_routes_or_expansion() {
-    // Given: the original route is expanded and has ordered candidates.
-    let config = fixture();
-    let mut model = RoutingSettingsModel::seed_from_config(&config);
-    model.expanded.insert("worker".into());
-    let expanded = model.expanded.clone();
-    // When: renaming via the model API.
-    model.rename_route("worker", "renamed").expect("rename");
-    // Then: only the draft changes until save.
-    assert_eq!(
-        model.route_renames(),
-        [("worker".into(), "renamed".into())].into()
-    );
-    assert_eq!(model.routes, config.routing.routes);
-    assert_eq!(model.expanded, expanded);
-    let saved = model.validated_routing().expect("valid");
-    assert_eq!(saved.routes["renamed"], config.routing.routes["worker"]);
-    assert!(!saved.routes.contains_key("worker"));
-}
-
-#[test]
-fn renaming_same_original_twice_replaces_draft_and_rejects_duplicate_target() {
-    // Given: an original route already has a pending rename.
-    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-    model.rename_route("worker", "first").expect("first");
-    // When: editing the same original again.
-    model.rename_route("worker", "latest").expect("latest");
-    // Then: there is one rename with the latest name; other routes cannot reuse it.
-    assert_eq!(
-        model.route_renames(),
-        [("worker".into(), "latest".into())].into()
-    );
-    assert_eq!(model.route_name_edits.len(), 1);
-    assert!(model.rename_route("other", "latest").is_err());
-    assert_eq!(model.route_name_edits.len(), 1);
-    assert!(model.rename_route("worker", "worker").is_ok());
-    assert_eq!(
-        model.route_renames(),
-        [("worker".into(), "latest".into())].into()
-    );
 }
 
 #[test]
@@ -303,30 +156,177 @@ fn seed_tracks_implicit_users_only_for_role_name_fallbacks() {
     assert_eq!(explicit.route_users["worker"], ["worker"]);
 }
 
-#[test]
-fn prefill_seeds_implicit_users_for_new_role_named_route() {
-    // Given: a missing web_researcher route with an implicit web_researcher binding.
-    let config = fixture();
-    // When: prefilling a route from role settings.
-    let model = RoutingSettingsModel::seed_from_config_prefill(&config, "web_researcher");
-    // Then: the new route and existing routes both retain their fallback users.
-    assert_eq!(
-        model.implicit_route_users["web_researcher"],
-        ["roles.web_researcher"]
-    );
-    assert_eq!(model.implicit_route_users["worker"], ["worker"]);
-    assert!(model.route_users["web_researcher"].is_empty());
+fn candidate(profile: &str) -> RouteCandidateConfig {
+    RouteCandidateConfig {
+        profile: profile.into(),
+        model: None,
+        auto: false,
+    }
 }
 
+// Given: route drafts with a blank name, no candidate, an unknown profile or an empty one
+// When: a draft is validated for saving
+// Then: each is refused, a valid one is saved as it stands, and an invalid draft elsewhere does
+// not stop another route
 #[test]
-fn draft_rename_rejects_blank_and_duplicate_names() {
-    // Given: 空白または他ルートと衝突する編集中の名前。
-    for name in [" ", "other"] {
+fn a_route_draft_is_refused_when_it_cannot_be_saved() {
+    let saved = fixture().routing.routes;
+    for (name, candidates) in [
+        (" ", vec![candidate("local")]),
+        ("worker", vec![]),
+        ("worker", vec![candidate("unknown")]),
+        ("worker", vec![RouteCandidateConfig::default()]),
+    ] {
         let mut model = RoutingSettingsModel::seed_from_config(&fixture());
-        model.route_name_edits.insert("worker".into(), name.into());
-        // When: 保存内容を構築する。
-        let result = model.validated_routing();
-        // Then: 上書き保存を拒否する。
-        assert!(result.is_err());
+        model.routes = [(name.into(), candidates)].into();
+        assert!(model.validated_route(name, &saved).is_err(), "{name:?}");
     }
+
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    assert_eq!(
+        model.validated_route("worker", &saved).expect("valid"),
+        ("worker".to_owned(), saved["worker"].clone())
+    );
+    model.routes.get_mut("other").unwrap().clear();
+    assert!(model.validated_route("other", &saved).is_err());
+    assert!(model.validated_route("worker", &saved).is_ok());
+}
+
+// Given: a saved route whose candidates are reordered and whose model override is blank
+// When: it is validated for saving
+// Then: the order is kept, the blank override becomes none and a typed model stays
+#[test]
+fn reordered_candidates_and_a_blank_override_are_saved_as_typed() {
+    let saved = fixture().routing.routes;
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    let candidates = model.routes.get_mut("worker").expect("worker");
+    candidates.swap(0, 1);
+    candidates[0].model = Some("  ".into());
+    let (_, candidates) = model.validated_route("worker", &saved).expect("valid");
+    assert_eq!(candidates[0].model, None);
+    assert_eq!(candidates[1].model.as_deref(), Some("custom"));
+}
+
+// Given: a rename typed for a route, to a new name and to the name of another route
+// When: the draft is validated
+// Then: the new name keeps the candidates in their order, the old name is not used, and a name
+// another route holds, saved or drafted, is refused; renaming twice keeps only the latest
+#[test]
+fn a_renamed_route_keeps_its_candidates_and_cannot_take_another_routes_name() {
+    let saved = fixture().routing.routes;
+    let mut model = RoutingSettingsModel::seed_from_config(&fixture());
+    model.expanded.insert("worker".into());
+    let expanded = model.expanded.clone();
+    model.rename_route("worker", "first").expect("first");
+    model.rename_route("worker", "latest").expect("latest");
+    assert_eq!(model.routes, saved, "a rename is a draft until it is saved");
+    let (name, candidates) = model.validated_route("worker", &saved).expect("valid");
+    assert_eq!((name.as_str(), &candidates), ("latest", &saved["worker"]));
+    assert_eq!(model.shown_name("worker"), "latest");
+    assert_eq!(
+        model.expanded, expanded,
+        "a rename does not move the open card"
+    );
+
+    assert!(model.rename_route("worker", " ").is_err());
+    assert!(model.rename_route("worker", "other").is_err());
+    assert!(
+        model.rename_route("other", "latest").is_err(),
+        "another route cannot take a name that is only drafted"
+    );
+    assert!(model.rename_route("worker", "worker").is_ok());
+    assert_eq!(model.shown_name("worker"), "latest");
+    assert!(model.validated_route("worker", &saved).is_ok());
+}
+
+// Given: a model that is seeded from a file with two routes and one profile
+// When: nothing is edited
+// Then: every route and its candidate order are held as read and nothing is marked as edited
+#[test]
+fn seeding_keeps_every_route_and_candidate_unedited() {
+    let config = fixture();
+    let model = RoutingSettingsModel::seed_from_config(&config);
+    assert_eq!(model.routes, config.routing.routes);
+    assert_eq!(model.profile_names, ["local"]);
+    assert!(model.dirty_routes().is_empty());
+    assert!(!model.route_is_dirty("worker"));
+}
+
+// Given: a role binding that names a route which does not exist yet, and a first provider profile
+// When: role settings open routing settings with that name through `add_prefill_route`
+// Then: the route is added with one candidate on the first profile and the default model, it is
+// the pending new route, the role that names it is its user, and it validates as it stands
+#[test]
+fn a_prefilled_route_starts_on_the_first_profile_and_names_the_roles_that_use_it() {
+    let mut config = Config::default();
+    config
+        .providers
+        .insert("first".into(), config::ProviderProfileConfig::default());
+    config.agents.explorer.models = vec![config::ChainEntryConfig::route("role-model")];
+    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    model.add_prefill_route("role-model", &config.agents);
+    let expected = vec![RouteCandidateConfig {
+        profile: "first".into(),
+        model: None,
+        auto: false,
+    }];
+    assert_eq!(model.routes["role-model"], expected);
+    assert_eq!(model.pending_new_route.as_deref(), Some("role-model"));
+    assert_eq!(model.route_users["role-model"], ["explorer"]);
+    assert!(model.validation_error.is_none());
+    assert_eq!(
+        model
+            .validated_route("role-model", &config.routing.routes)
+            .expect("the prefilled route can be saved"),
+        ("role-model".to_owned(), expected)
+    );
+}
+
+// Given: a route that already exists and a role binding that names it, and a blank name
+// When: each is prefilled through `add_prefill_route`
+// Then: the existing route is shown opened and keeps its candidates, no new route is pending,
+// and a blank name adds nothing and says why
+#[test]
+fn a_prefill_keeps_an_existing_route_and_refuses_a_blank_name() {
+    let mut config = Config::default();
+    config
+        .providers
+        .insert("original".into(), Default::default());
+    let existing = vec![RouteCandidateConfig {
+        profile: "original".into(),
+        model: Some("custom".into()),
+        auto: false,
+    }];
+    config
+        .routing
+        .routes
+        .insert("worker".into(), existing.clone());
+    let mut model = RoutingSettingsModel::seed_from_config(&config);
+    let implicit_users = model.implicit_route_users.clone();
+    assert_eq!(implicit_users["worker"], ["worker"]);
+    model.add_prefill_route("worker", &config.agents);
+    assert_eq!(
+        model.implicit_route_users, implicit_users,
+        "a prefill keeps the users a route has by its role name"
+    );
+    assert_eq!(model.routes, config.routing.routes);
+    assert_eq!(model.routes["worker"], existing);
+    assert!(model.expanded.contains("worker"));
+    assert_eq!(model.pending_new_route, None);
+    assert!(model.validation_error.is_none());
+
+    model.add_prefill_route("  ", &config.agents);
+    assert_eq!(
+        model.routes, config.routing.routes,
+        "a blank name adds no route"
+    );
+    assert_eq!(model.pending_new_route, None);
+    assert!(
+        model
+            .validation_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Enter a non-blank, unique logical model name")),
+        "{:?}",
+        model.validation_error
+    );
 }

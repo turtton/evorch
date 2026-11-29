@@ -12,10 +12,12 @@ pub(super) fn controller() -> bool {
         process::set_child_subreaper(Some(process::getpid())).unwrap();
         return true;
     }
+    let thread = std::thread::current();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "restart::tests::finalization::m2::unconfirmed_reap_blocks_worker_join_and_storage_drain", "--test-threads=1"])
+        .args(["--exact", thread.name().unwrap(), "--test-threads=1"])
         .env("B3_05_GUARD_LOST_CONTROLLER", "1")
-        .output().unwrap();
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "controller: {:?}\n{}\n{}",

@@ -213,10 +213,21 @@ impl CurrentElf {
     }
 }
 
+fn check_containment(binary: &CoreBinary, root: Option<&Path>) -> io::Result<()> {
+    if root.is_some_and(|root| binary.0 == root || !binary.0.starts_with(root)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "restart executable escapes resolver output directory",
+        ));
+    }
+    Ok(())
+}
+
 /// A probe observation, not an exec authorization. 4b must compare compatibility
 /// and re-probe at the final reversible point, then perform durable readback.
 pub struct HandoffTarget {
     requested: PathBuf,
+    output_root: Option<PathBuf>,
     binary: CoreBinary,
     entry: Fingerprint,
     elf: Fingerprint,
@@ -231,16 +242,28 @@ impl HandoffTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<Self> {
+        Self::probe_within(path, None, limits, cancel).await
+    }
+    pub(super) async fn probe_within(
+        path: &Path,
+        output_root: Option<&Path>,
+        limits: ProbeLimits,
+        cancel: impl Future<Output = ()>,
+    ) -> io::Result<Self> {
         let limits = limits.validate()?;
         preflight_exec()?;
         let binary = CoreBinary::explicit(path)?;
+        check_containment(&binary, output_root)?;
         let entry = Fingerprint::read(&binary)?;
         let output = supervisor::probe(&binary.0, limits, cancel).await?;
         let description: HandoffDescription = serde_json::from_slice(&output)?;
         description.validate()?;
-        let elf = Fingerprint::read(&CoreBinary::explicit(&description.elf_path)?)?;
+        let elf = CoreBinary::explicit(&description.elf_path)?;
+        check_containment(&elf, output_root)?;
+        let elf = Fingerprint::read(&elf)?;
         let target = Self {
             requested: path.to_owned(),
+            output_root: output_root.map(Path::to_owned),
             binary,
             entry,
             elf,
@@ -266,7 +289,9 @@ impl HandoffTarget {
         limits: ProbeLimits,
         cancel: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        let next = Self::probe_cancellable(&self.requested, limits, cancel).await?;
+        self.revalidate()?;
+        let next = Self::probe_within(&self.requested, self.output_root.as_deref(), limits, cancel)
+            .await?;
         if next.description != self.description || next.entry != self.entry || next.elf != self.elf
         {
             return Err(changed());
@@ -275,9 +300,12 @@ impl HandoffTarget {
     }
     pub fn revalidate(&self) -> io::Result<()> {
         let binary = CoreBinary::explicit(&self.requested)?;
+        let elf = CoreBinary::explicit(&self.description.elf_path)?;
+        check_containment(&binary, self.output_root.as_deref())?;
+        check_containment(&elf, self.output_root.as_deref())?;
         if binary.0 != self.binary.0
             || Fingerprint::read(&binary)? != self.entry
-            || Fingerprint::read(&CoreBinary::explicit(&self.description.elf_path)?)? != self.elf
+            || Fingerprint::read(&elf)? != self.elf
         {
             return Err(changed());
         }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use egui_kittest::{Harness, kittest::Queryable};
 use workbench_protocol::namespaces::execution::ToolActivityStatus;
 
-use super::tests::{State, body, history, inline, tool_row};
+use super::tests::{State, body, committed, history, inline, tool_row};
 use super::*;
 use crate::core_client::tool_activity::{Clock, LiveTools};
 
@@ -224,7 +224,8 @@ fn a_committed_row_shows_its_duration_for_listed_tools_only() {
 }
 
 // Given: a call that is both running and committed (its start came late)
-// Then: only the committed card is drawn
+// Then: only the committed card is drawn, and a success has no mark of its own while the
+//       running call keeps its
 #[test]
 fn a_call_with_a_committed_row_has_no_live_card() {
     let row = tool_row("r", 0, serde_json::json!({}), inline("done"));
@@ -234,8 +235,99 @@ fn a_call_with_a_committed_row_has_no_live_card() {
     let mut harness = harness(cache);
     harness.run_steps(3);
     assert_eq!(harness.query_all_by_label("summary 0").count(), 1);
-    harness.get_by_label("Succeeded");
+    assert!(harness.query_by_label("Succeeded").is_none());
     harness.get_by_label("Running");
+}
+
+// Given: committed and live calls that succeeded, failed and were interrupted
+// Then: only a success has no mark; the others say how they ended
+#[test]
+fn only_a_call_that_did_not_succeed_is_marked() {
+    let failed = tool_row("r", 0, serde_json::json!({"status": "failed"}), inline("x"));
+    let mut cache = history(vec![
+        failed,
+        tool_row("r", 1, serde_json::json!({}), inline("x")),
+    ]);
+    for (call, status) in [
+        (2, ToolActivityStatus::Succeeded),
+        (3, ToolActivityStatus::Interrupted),
+        (4, ToolActivityStatus::Failed),
+    ] {
+        start(&mut cache, call, "run_js", None, 0);
+        cache
+            .live_tools
+            .finish("r", &format!("call-{call}"), status, None);
+    }
+    let mut harness = harness(cache);
+    harness.run_steps(3);
+    for call in 0..5 {
+        harness.get_by_label(&format!("summary {call}"));
+    }
+    assert!(harness.query_by_label("Succeeded").is_none());
+    assert!(harness.query_by_label("Running").is_none());
+    assert_eq!(harness.query_all_by_label("Failed").count(), 2);
+    assert_eq!(harness.query_all_by_label("Interrupted").count(), 1);
+}
+
+/// Whether a frame drawn now asks to be redrawn later. The ask is a delay shorter than the
+/// harness's frame time, which egui reports as zero.
+fn asks_to_redraw(harness: &mut Harness<'static, State>) -> bool {
+    let asked = Arc::new(AtomicU64::new(0));
+    harness.ctx.set_request_repaint_callback({
+        let asked = asked.clone();
+        move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    harness.step();
+    asked.load(Ordering::SeqCst) > 0
+}
+
+// Given: a running call of a tool whose time is not shown, in view
+// When: frames are drawn, and then the call finishes
+// Then: a frame asks to be redrawn while it runs and none does after
+#[test]
+fn a_running_card_is_redrawn_only_while_it_runs() {
+    let mut cache = Cache::default();
+    start(&mut cache, 0, "read", None, 0);
+    let mut harness = harness(cache);
+    harness.run_steps(3);
+    assert!(asks_to_redraw(&mut harness));
+
+    finish(&mut harness.state_mut().cache, 0, 100);
+    harness.run_steps(3);
+    assert!(!asks_to_redraw(&mut harness));
+}
+
+// Given: a running call far below what is in view
+// Then: no frame asks to be redrawn for it until it is scrolled to
+#[test]
+fn a_running_card_out_of_view_is_not_redrawn() {
+    let questions = (0..60)
+        .map(|index| committed("r", index, "user", &format!("Question {index}")))
+        .collect();
+    let mut cache = history(questions);
+    start(&mut cache, 0, "read", None, 0);
+    let mut harness = harness(cache);
+    harness.run_steps(3);
+    assert!(asks_to_redraw(&mut harness));
+
+    harness.get_by_label("You: Question 0").scroll_to_me();
+    harness.run_steps(3);
+    assert!(!asks_to_redraw(&mut harness));
+}
+
+// Given: a running call whose header is above the view while its input is in view
+// Then: no frame asks to be redrawn for it
+#[test]
+fn a_running_card_with_only_its_input_in_view_is_not_redrawn() {
+    let mut cache = Cache::default();
+    start(&mut cache, 0, "read", Some(&lines(300)), 0);
+    let mut harness = harness(cache);
+    harness.set_size(egui::vec2(800.0, 120.0));
+    harness.run_steps(3);
+    harness.get_by_label_contains("line 299");
+    assert!(!asks_to_redraw(&mut harness));
 }
 
 // Given: a finished card the person opened

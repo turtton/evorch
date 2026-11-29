@@ -114,8 +114,8 @@ impl AgentRuntime {
         if inner.requested || inner.cancelling || inner.shutting_down {
             return Err(RuntimeError::RestartBusy);
         }
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(runtime::error(reason));
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         Ok(())
     }
@@ -134,11 +134,7 @@ impl AgentRuntime {
         planned: bool,
     ) -> Result<RestartAttempt, RuntimeError> {
         self.shared.dispatch_tails.result()?;
-        let generation = self
-            .shared
-            .quiesce
-            .begin_mode(planned)
-            .map_err(runtime::error)?;
+        let generation = self.shared.quiesce.begin_mode(planned)?;
         Ok(RestartAttempt {
             owner: self.shared.dispatch_tails.clone(),
             generation,
@@ -151,13 +147,13 @@ impl AgentRuntime {
         &self,
         planned: bool,
         manual: &std::sync::MutexGuard<'_, ()>,
+        ledger: Option<&storage::ThreadLedgerObservation>,
     ) -> Result<RestartAttempt, RuntimeError> {
         self.shared.dispatch_tails.result()?;
         let generation = self
             .shared
             .quiesce
-            .begin_mode_guarded(planned, manual)
-            .map_err(runtime::error)?;
+            .begin_mode_guarded(planned, manual, ledger)?;
         Ok(RestartAttempt {
             owner: self.shared.dispatch_tails.clone(),
             generation,
@@ -177,8 +173,8 @@ impl AgentRuntime {
         {
             return Err(runtime::error("stale restart attempt"));
         }
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(runtime::error(reason));
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         Ok(())
     }
@@ -194,8 +190,8 @@ impl AgentRuntime {
         {
             return Err(runtime::error("stale restart sealer"));
         }
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(runtime::error(reason));
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         if !inner.sealing {
             inner.sealing = true;
@@ -210,6 +206,19 @@ impl AgentRuntime {
         attempt: &RestartAttempt,
         reason: impl ToString,
     ) -> Result<(), RuntimeError> {
+        self.fail_restart_attempt_with(
+            attempt,
+            RuntimeError::Model {
+                reason: reason.to_string(),
+            },
+        )
+    }
+
+    pub fn fail_restart_attempt_with(
+        &self,
+        attempt: &RestartAttempt,
+        reason: RuntimeError,
+    ) -> Result<(), RuntimeError> {
         let mut inner = self.shared.quiesce.lock();
         if !Arc::ptr_eq(&attempt.owner, &self.shared.dispatch_tails)
             || attempt.generation != inner.generation
@@ -219,11 +228,7 @@ impl AgentRuntime {
         {
             return Err(runtime::error("stale restart failure"));
         }
-        if !matches!(inner.phase, QuiesceState::Failed { .. }) {
-            inner.phase = QuiesceState::Failed {
-                reason: reason.to_string(),
-            };
-        }
+        inner.set_failure(reason);
         drop(inner);
         self.shared.quiesce.changed();
         Ok(())
@@ -288,6 +293,10 @@ impl AgentRuntime {
         Some(result)
     }
 
+    pub fn restart_failure(&self) -> Option<RuntimeError> {
+        self.shared.quiesce.lock().failure.clone()
+    }
+
     pub fn subscribe_restart_state(&self) -> watch::Receiver<u64> {
         self.shared.quiesce.subscribe()
     }
@@ -312,8 +321,8 @@ impl AgentRuntime {
         {
             return Err(runtime::error("stale restart attempt"));
         }
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(runtime::error(reason));
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         self.shared.dispatch_tails.result()?;
         self.shared.dispatch_tails.reopen()?;
@@ -362,8 +371,8 @@ impl AgentRuntime {
         {
             return Err(runtime::error("restart cancellation was superseded"));
         }
-        if let QuiesceState::Failed { reason } = &inner.phase {
-            return Err(runtime::error(reason));
+        if let Some(error) = &inner.failure {
+            return Err(error.clone());
         }
         for (run, old) in inner.intents.clone() {
             let queued = old.wait == ResumeWait::AdmissionQueued;
@@ -391,9 +400,7 @@ impl AgentRuntime {
             if let Err(error) =
                 coordinator.save(self.shared.run_store.get(), &intent, expected, None)
             {
-                inner.phase = QuiesceState::Failed {
-                    reason: error.to_string(),
-                };
+                inner.set_storage_failure(&error);
                 coordinator.changed();
                 return Err(runtime::error(error));
             }

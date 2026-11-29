@@ -9,6 +9,7 @@ use super::{Command, StorageStatistics};
 use crate::db::file_sizes;
 use crate::projection;
 use crate::repo::{catalog, event, metrics};
+use crate::resume_intent::IntentCommitError;
 use crate::{HardLimits, StorageConfig, StorageError};
 
 #[path = "tool_body_retention.rs"]
@@ -27,8 +28,6 @@ struct WriterState {
     statistics: StorageStatistics,
     config: StorageConfig,
     pending: HashMap<BucketKey, UsageBucket>,
-    /// Size limits only warn; nothing sets this in production, so it stays `false`.
-    writes_suspended: bool,
     soft_warned: bool,
     /// The database size is over `max_db_bytes` and has been logged, so it is not logged again.
     over_limit_warned: bool,
@@ -50,16 +49,11 @@ fn immediate_transaction(conn: &Connection) -> Result<rusqlite::Transaction<'_>,
     rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
-/// All review mutations share the same suspension gate and rollback boundary.
+/// All review mutations share the same rollback boundary.
 fn review_transaction<T>(
     state: &WriterState,
     operation: impl FnOnce(&Connection) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    if state.writes_suspended {
-        return Err(StorageError::Serialization(
-            "review writes suspended by storage limit".into(),
-        ));
-    }
     let transaction = immediate_transaction(&state.conn)?;
     let value = operation(&transaction)?;
     transaction.commit()?;
@@ -72,11 +66,6 @@ fn upsert_run_context_with_receipts(
     record: &crate::RunContextRecord,
     write: &crate::HostInputWrite,
 ) -> Result<(crate::RunContextReceipt, Vec<crate::HostInputTransition>), StorageError> {
-    if state.writes_suspended {
-        return Err(StorageError::Serialization(
-            "run context writes suspended by storage limit".into(),
-        ));
-    }
     let now_ns = crate::system_time_to_ns(std::time::SystemTime::now())?;
     let transaction = immediate_transaction(&state.conn)?;
     let receipt = crate::repo::run_context::upsert(&transaction, record)?;
@@ -90,15 +79,8 @@ fn upsert_run_context_with_receipts(
 /// only after commit (ADR 0041 R1).
 fn snapshot_transaction<T>(
     state: &WriterState,
-    kind: &str,
     operation: impl FnOnce(&Connection) -> Result<T, crate::thread_index::SnapshotApiError>,
 ) -> Result<T, crate::thread_index::SnapshotApiError> {
-    if state.writes_suspended {
-        return Err(StorageError::Serialization(format!(
-            "{kind} writes suspended by storage limit"
-        ))
-        .into());
-    }
     let transaction = immediate_transaction(&state.conn)?;
     let value = operation(&transaction)?;
     transaction.commit()?;
@@ -107,7 +89,6 @@ fn snapshot_transaction<T>(
 
 /// Size-state flags measured by `Storage::open` before the writer starts.
 pub(super) struct StartState {
-    pub writes_suspended: bool,
     pub soft_warned: bool,
     pub over_limit_warned: bool,
     pub temp_warned: bool,
@@ -119,7 +100,6 @@ pub(super) fn run_writer(
     conn: Connection,
     rx: Receiver<Command>,
     config: StorageConfig,
-    writes_suspended: bool,
     soft_warned: bool,
     over_limit_warned: bool,
     temp_warned: bool,
@@ -129,8 +109,8 @@ pub(super) fn run_writer(
         rx,
         config,
         super::index::IndexJob::inert(),
+        Default::default(),
         StartState {
-            writes_suspended,
             soft_warned,
             over_limit_warned,
             temp_warned,
@@ -143,10 +123,10 @@ pub(super) fn run_writer_with_index(
     rx: Receiver<Command>,
     config: StorageConfig,
     index: super::index::IndexJob,
+    ledger_clock: std::sync::Arc<crate::thread_ledger_fence::ThreadLedgerClock>,
     start: StartState,
 ) {
     let StartState {
-        writes_suspended,
         soft_warned,
         over_limit_warned,
         temp_warned,
@@ -160,7 +140,6 @@ pub(super) fn run_writer_with_index(
         next_checkpoint_at: now + config.checkpoint_interval,
         config,
         pending: HashMap::new(),
-        writes_suspended,
         soft_warned,
         over_limit_warned,
         temp_warned,
@@ -183,7 +162,7 @@ pub(super) fn run_writer_with_index(
         match received {
             Ok(Command::History(command)) => {
                 let started = Instant::now();
-                crate::history::background::write(&state.conn, state.writes_suspended, command);
+                crate::history::background::write(&state.conn, command);
                 let micros = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 state.statistics.history_build_commands += 1;
                 state.statistics.history_build_total_micros = state
@@ -193,32 +172,22 @@ pub(super) fn run_writer_with_index(
                 state.statistics.max_history_build_micros =
                     state.statistics.max_history_build_micros.max(micros);
             }
-            Ok(Command::Index(command)) => super::index::handle(
-                &mut state.index,
-                &state.conn,
-                &state.config,
-                state.writes_suspended,
-                command,
-            ),
+            Ok(Command::Index(command)) => {
+                super::index::handle(&mut state.index, &state.conn, &state.config, command)
+            }
             Ok(Command::UpsertThreadGoalUsage(id, thread, root, usage, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "goal usage writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::thread_goal_usage::upsert(&state.conn, &id, &thread, &root, &usage)
-                };
+                let result = crate::repo::thread_goal_usage::upsert(
+                    &state.conn,
+                    &id,
+                    &thread,
+                    &root,
+                    &usage,
+                );
                 let _ = reply.send(result);
             }
             Ok(Command::Usage(buckets)) => merge_usage(&mut state.pending, buckets),
             Ok(Command::RecordUsageRequests(records, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "usage writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::usage::insert_requests(&state.conn, &records)
-                };
+                let result = crate::repo::usage::insert_requests(&state.conn, &records);
                 let _ = reply.send(result);
             }
             Ok(Command::AttributeUsageRuns(attributions)) => {
@@ -227,13 +196,8 @@ pub(super) fn run_writer_with_index(
                 }
             }
             Ok(Command::UpsertThreads(writer, threads, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "thread writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::threads::upsert(&state.conn, writer, &threads)
-                };
+                let result = ledger_clock
+                    .write(|| crate::repo::threads::upsert(&state.conn, writer, &threads));
                 match reply {
                     Some(reply) => {
                         let _ = reply.send(result);
@@ -252,18 +216,12 @@ pub(super) fn run_writer_with_index(
             }
             Ok(Command::ConversationPlan(request, reply)) => {
                 let started = Instant::now();
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "conversation plan writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::conversation_plan::write(
-                        &state.conn,
-                        request,
-                        &state.config.hard_limits,
-                        &mut state.accounting,
-                    )
-                };
+                let result = crate::repo::conversation_plan::write(
+                    &state.conn,
+                    request,
+                    &state.config.hard_limits,
+                    &mut state.accounting,
+                );
                 let result = result.map(|(applied, count, bytes)| {
                     if count > 0 {
                         let elapsed =
@@ -284,18 +242,12 @@ pub(super) fn run_writer_with_index(
             }
             Ok(Command::AdvanceHandoff(change, reply)) => {
                 let started = Instant::now();
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "handoff writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::handoffs::advance(
-                        &state.conn,
-                        change,
-                        &state.config.hard_limits,
-                        &mut state.accounting,
-                    )
-                };
+                let result = crate::handoffs::advance(
+                    &state.conn,
+                    change,
+                    &state.config.hard_limits,
+                    &mut state.accounting,
+                );
                 let result = result.map(|(receipt, count, bytes)| {
                     if count > 0 {
                         let elapsed =
@@ -329,69 +281,35 @@ pub(super) fn run_writer_with_index(
                 let _ = reply.send(result);
             }
             Ok(Command::CreateUserQuestion(question, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "question writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::user_questions::create(&state.conn, &question)
-                };
+                let result = crate::repo::user_questions::create(&state.conn, &question);
                 let _ = reply.send(result);
             }
             Ok(Command::BindUserQuestions(source, target, ids, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "question writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::user_questions::bind(&state.conn, &source, &target, &ids)
-                };
+                let result = crate::repo::user_questions::bind(&state.conn, &source, &target, &ids);
                 let _ = reply.send(result);
             }
             Ok(Command::AnswerUserQuestion(id, answer, origin, mode, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "question writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::user_questions::answer(&state.conn, &id, &answer, &origin, mode)
-                };
+                let result =
+                    crate::repo::user_questions::answer(&state.conn, &id, &answer, &origin, mode);
                 let _ = reply.send(result);
             }
             Ok(Command::AppendRunLedger(run_id, body, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "run ledger writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::run_ledger::append(&state.conn, &run_id, &body)
-                };
+                let result = crate::repo::run_ledger::append(&state.conn, &run_id, &body);
                 let _ = reply.send(result);
             }
             Ok(Command::UpsertRunContext(record, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "run context writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    upsert_run_context(&state.conn, &record)
-                };
+                let result = upsert_run_context(&state.conn, &record);
                 let _ = reply.send(result);
             }
             Ok(Command::AppendIndexedNote(run_id, body, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "run ledger writes suspended by storage limit".into(),
-                    ))
-                } else {
+                let result =
                     crate::system_time_to_ns(std::time::SystemTime::now()).and_then(|now| {
                         crate::repo::thread_index::append_note(&state.conn, &run_id, &body, now)
-                    })
-                };
+                    });
                 let _ = reply.send(result);
             }
             Ok(Command::SaveSnapshotBundle(write, reply)) => {
-                let result = snapshot_transaction(&state, "run context", |conn| {
+                let result = snapshot_transaction(&state, |conn| {
                     crate::repo::thread_index::stage_snapshot(conn, &write)
                 });
                 let _ = reply.send(result);
@@ -403,13 +321,9 @@ pub(super) fn run_writer_with_index(
                 revision,
                 reply,
             )) => {
-                let result = (|| {
-                    let previous: i64 =
-                        state
-                            .conn
-                            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
-                    state.conn.pragma_update(None, "synchronous", "FULL")?;
-                    let result = snapshot_transaction(&state, "restore admission", |conn| {
+                // Fenced Continue already used an independent FULL commit.
+                let result = with_full_intent_commit(&mut state, revision.is_none(), |state| {
+                    snapshot_transaction(state, |conn| {
                         let receipt = crate::repo::thread_index::stage_snapshot(conn, &write)?;
                         crate::resume_intent::save_with_revision(
                             conn,
@@ -418,14 +332,8 @@ pub(super) fn run_writer_with_index(
                             revision,
                         )?;
                         Ok(receipt)
-                    });
-                    // Remaining at FULL is safe if restoring the performance
-                    // setting fails. Never report a committed admission as failed.
-                    if let Err(error) = state.conn.pragma_update(None, "synchronous", previous) {
-                        tracing::warn!(%error, "restore admission retained FULL synchronous mode");
-                    }
-                    result
-                })();
+                    })
+                });
                 let _ = reply.send(result);
             }
             Ok(Command::SaveSnapshotBundleWithEvidence(
@@ -446,7 +354,7 @@ pub(super) fn run_writer_with_index(
                     if full {
                         state.conn.pragma_update(None, "synchronous", "FULL")?;
                     }
-                    snapshot_transaction(&state, "review", |conn| {
+                    snapshot_transaction(&state, |conn| {
                         use crate::thread_index::SnapshotTransaction as _;
                         crate::repo::assistant_reference::consume(conn, reference_id.as_deref())?;
                         let receipt = crate::repo::thread_index::StagedSnapshot(conn)
@@ -492,53 +400,23 @@ pub(super) fn run_writer_with_index(
                 let _ = reply.send(result);
             }
             Ok(Command::ClaimLearning(task, roots, goal, limit, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "learning writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::learning::claim(&state.conn, &task, &roots, goal, limit)
-                };
+                let result = crate::learning::claim(&state.conn, &task, &roots, goal, limit);
                 let _ = reply.send(result);
             }
             Ok(Command::LearningJob(write, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "learning writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::learning_jobs::write(&state.conn, write)
-                };
+                let result = crate::learning_jobs::write(&state.conn, write);
                 let _ = reply.send(result);
             }
             Ok(Command::SaveThreadStartState(start, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "thread start writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    save_thread_start(&state.conn, &start)
-                };
+                let result = save_thread_start(&state.conn, &start);
                 let _ = reply.send(result);
             }
             Ok(Command::SaveEvalSample(sample, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "evaluation sample writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::eval_sample::save(&state.conn, &sample)
-                };
+                let result = crate::repo::eval_sample::save(&state.conn, &sample);
                 let _ = reply.send(result);
             }
             Ok(Command::DeleteEvalSample(thread_id, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "evaluation sample writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::eval_sample::delete(&state.conn, &thread_id)
-                };
+                let result = crate::repo::eval_sample::delete(&state.conn, &thread_id);
                 let _ = reply.send(result);
             }
             Ok(Command::AnswerUserQuestionWithEvidence(id, answer, origin, rows, mode, reply)) => {
@@ -663,32 +541,20 @@ pub(super) fn run_writer_with_index(
                 restorable,
                 reply,
             )) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "run context writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::run_context::compare_and_swap_restore_state(
-                        &state.conn,
-                        &run_id,
-                        &expected,
-                        &retry,
-                        restorable,
-                    )
-                };
+                let result = crate::repo::run_context::compare_and_swap_restore_state(
+                    &state.conn,
+                    &run_id,
+                    &expected,
+                    &retry,
+                    restorable,
+                );
                 let _ = reply.send(result);
             }
             Ok(Command::InvalidateRunContext(run_id, reply)) => {
                 let _ = reply.send(crate::repo::run_context::invalidate(&state.conn, &run_id));
             }
             Ok(Command::Memory(mutation, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "memory writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::memory::append(&state.conn, &mutation)
-                };
+                let result = crate::repo::memory::append(&state.conn, &mutation);
                 let _ = reply.send(result);
             }
             Ok(Command::RecordImprovementCandidate(
@@ -698,120 +564,65 @@ pub(super) fn run_writer_with_index(
                 observation,
                 reply,
             )) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "improvement writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    match observation {
-                        Some(key) => crate::improvement::record_observation(
-                            &state.conn,
-                            &project,
-                            &candidate,
-                            policy,
-                            &key,
-                        ),
-                        None => {
-                            crate::improvement::record(&state.conn, &project, &candidate, policy)
-                        }
-                    }
+                let result = match observation {
+                    Some(key) => crate::improvement::record_observation(
+                        &state.conn,
+                        &project,
+                        &candidate,
+                        policy,
+                        &key,
+                    ),
+                    None => crate::improvement::record(&state.conn, &project, &candidate, policy),
                 };
                 let _ = reply.send(result);
             }
             Ok(Command::SetImprovementStatus(id, status, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "improvement writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::improvement::set_status(&state.conn, &id, status)
-                };
+                let result = crate::improvement::set_status(&state.conn, &id, status);
                 let _ = reply.send(result);
             }
             Ok(Command::AttachImprovementDraft(id, draft_path, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "improvement writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::improvement::attach_draft(&state.conn, &id, &draft_path)
-                };
+                let result = crate::improvement::attach_draft(&state.conn, &id, &draft_path);
                 let _ = reply.send(result);
             }
             Ok(Command::UpdateMemory(id, expected, op, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "memory writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::management::update_memory(&state.conn, &id, expected, op)
-                };
+                let result = crate::management::update_memory(&state.conn, &id, expected, op);
                 let _ = reply.send(result);
             }
             Ok(Command::UpdateImprovement(id, expected, update, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "improvement writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::management::update_improvement(&state.conn, &id, expected, &update)
-                };
+                let result =
+                    crate::management::update_improvement(&state.conn, &id, expected, &update);
                 let _ = reply.send(result);
             }
             Ok(Command::TaskQueue(mutation, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "queue writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::task_queue::apply(&state.conn, &mutation)
-                };
+                let result = crate::task_queue::apply(&state.conn, &mutation);
                 let _ = reply.send(result);
             }
             Ok(Command::Reconcile(reply)) => {
                 let _ = reply.send(projection::reconcile(&state.conn));
             }
             Ok(Command::SaveResumeIntent(record, expected, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "resume intent writes suspended".into(),
-                    ))
-                } else {
+                let result = with_full_intent_commit(&mut state, true, |state| {
                     crate::resume_intent::save(&state.conn, &record, expected.as_deref())
-                };
+                });
                 let _ = reply.send(result);
             }
             Ok(Command::RetireResumeIntent(record, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "resume intent writes suspended".into(),
-                    ))
-                } else {
+                let result = with_full_intent_commit(&mut state, true, |state| {
                     crate::resume_intent::retire(&state.conn, &record)
-                };
+                });
                 let _ = reply.send(result);
             }
             Ok(Command::StopUnregisteredResumeIntent(record, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "resume intent writes suspended".into(),
-                    ))
-                } else {
+                let result = with_full_intent_commit(&mut state, true, |state| {
                     crate::resume_intent::stop_unregistered(&state.conn, &record)
-                };
+                });
                 let _ = reply.send(result);
             }
             Ok(Command::Recovery(command, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "recovery writes suspended".into(),
-                    ))
-                } else {
-                    crate::recovery::write(&state.conn, command)
-                };
+                let result = crate::recovery::write(&state.conn, command);
                 let _ = reply.send(result);
             }
-            Ok(Command::FlushResumeIntents(reply)) => {
+            Ok(Command::Barrier(reply)) => {
                 let result = flush_usage(&mut state).and_then(|()| {
                     let (busy, frames, synced): (i64, i64, i64) =
                         state
@@ -821,7 +632,7 @@ pub(super) fn run_writer_with_index(
                             })?;
                     if busy != 0 || frames != synced {
                         return Err(StorageError::Io(
-                            "resume intent WAL flush incomplete".into(),
+                            "writer barrier WAL flush incomplete".into(),
                         ));
                     }
                     Ok(())
@@ -837,29 +648,23 @@ pub(super) fn run_writer_with_index(
                 let _ = reply.send(result);
             }
             Ok(Command::Lane(job) | Command::PullRequest(job)) => {
-                job(&state.conn, state.writes_suspended);
+                job(&state.conn);
             }
             Ok(Command::Statistics(reply)) => {
                 let _ = reply.send(Ok(state.statistics.clone()));
             }
             Ok(Command::ReclaimStep(budget, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "retention reclaim suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::thread_retention::reclaim::reclaim_step_rotating(
-                        &state.conn,
-                        budget,
-                        state.reclaim_after.as_deref(),
-                    )
-                    .map(|(progress, cursor)| {
-                        if cursor.is_some() {
-                            state.reclaim_after = cursor;
-                        }
-                        progress
-                    })
-                };
+                let result = crate::repo::thread_retention::reclaim::reclaim_step_rotating(
+                    &state.conn,
+                    budget,
+                    state.reclaim_after.as_deref(),
+                )
+                .map(|(progress, cursor)| {
+                    if cursor.is_some() {
+                        state.reclaim_after = cursor;
+                    }
+                    progress
+                });
                 // Deleted rows invalidate the cached event totals.
                 state.accounting = state.accounting.invalidated();
                 let _ = reply.send(result);
@@ -872,13 +677,7 @@ pub(super) fn run_writer_with_index(
                 ));
             }
             Ok(Command::RecordArtifactRef(artifact_ref, reply)) => {
-                let result = if state.writes_suspended {
-                    Err(StorageError::Serialization(
-                        "artifact reference writes suspended by storage limit".into(),
-                    ))
-                } else {
-                    crate::repo::artifact_refs::insert_refs(&state.conn, &[artifact_ref])
-                };
+                let result = crate::repo::artifact_refs::insert_refs(&state.conn, &[artifact_ref]);
                 let _ = reply.send(result);
             }
             Ok(Command::RemoveArtifactRefs(artifact_ids, reply)) => {
@@ -896,17 +695,14 @@ pub(super) fn run_writer_with_index(
                         &state.config.db_path,
                         std::path::Path::new(&request.binding.ownership_root),
                     )?;
-                    if state.writes_suspended {
-                        return Err(StorageError::Serialization(
-                            "retention confirmation suspended by storage limit".into(),
-                        ));
-                    }
-                    crate::repo::thread_retention::online::confirm(
-                        &state.conn,
-                        &request,
-                        budget,
-                        fence.as_ref(),
-                    )
+                    ledger_clock.write(|| {
+                        crate::repo::thread_retention::online::confirm(
+                            &state.conn,
+                            &request,
+                            budget,
+                            fence.as_ref(),
+                        )
+                    })
                 })();
                 let _ = reply.send(result);
             }
@@ -949,7 +745,7 @@ pub(super) fn run_writer_with_index(
                 notify_index_capacity(&mut state);
             }
             Ok(Command::AdminAudit(write, reply)) => {
-                super::admin_audit::run(&state.conn, state.writes_suspended, write, reply);
+                super::admin_audit::run(&state.conn, write, reply);
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 super::index::shutdown(&mut state.index, &state.conn);
@@ -971,12 +767,7 @@ pub(super) fn run_writer_with_index(
 }
 
 fn notify_index_capacity(state: &mut WriterState) {
-    super::index::on_capacity_change(
-        &mut state.index,
-        &state.conn,
-        &state.config,
-        state.writes_suspended,
-    );
+    super::index::on_capacity_change(&mut state.index, &state.conn, &state.config);
 }
 
 fn save_thread_start(
@@ -1039,13 +830,7 @@ fn run_due_work(state: &mut WriterState, idle: bool) {
         }
         state.next_checkpoint_at = now + state.config.checkpoint_interval;
     }
-    super::index::run_due(
-        &mut state.index,
-        &state.conn,
-        &state.config,
-        state.writes_suspended,
-        idle,
-    );
+    super::index::run_due(&mut state.index, &state.conn, &state.config, idle);
 }
 
 /// Maintenance scans one bounded diagnostic batch, then reclaims a bounded
@@ -1074,11 +859,11 @@ fn maintenance(state: &mut WriterState) -> Result<(), StorageError> {
     removed += collect_content_blobs(state);
     roll_up_usage(state, now)?;
     let mut vacuum_config = state.config.clone();
-    if removed > 0 || state.writes_suspended || state.reclaim_wal_pending {
+    if removed > 0 || state.reclaim_wal_pending {
         vacuum_config.vacuum_freelist_threshold_pages = 1;
     }
     run_budgeted_vacuum(&state.conn, &vacuum_config)?;
-    if removed > 0 || state.writes_suspended || state.reclaim_wal_pending {
+    if removed > 0 || state.reclaim_wal_pending {
         diagnostic::reclaim_wal(state)?;
     }
     checkpoint(state)?;
@@ -1242,6 +1027,35 @@ pub(super) fn log_temp_state(temp_bytes: u64, threshold_bytes: u64, warned: bool
             "temp storage threshold exceeded"
         );
     }
+}
+
+/// The operation owns its transaction (or implicit commit). Both PRAGMA
+/// changes are outside that transaction, and no ACK is sent inside this scope.
+fn with_full_intent_commit<T, E: From<StorageError>>(
+    state: &mut WriterState,
+    flush_pending_usage: bool,
+    operation: impl FnOnce(&WriterState) -> Result<T, E>,
+) -> Result<T, IntentCommitError<E>> {
+    let previous: i64 = state
+        .conn
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .map_err(|error| IntentCommitError::Write(StorageError::from(error).into()))?;
+    state
+        .conn
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(|error| IntentCommitError::Write(StorageError::from(error).into()))?;
+    let result = (|| {
+        if flush_pending_usage {
+            flush_usage(state).map_err(IntentCommitError::FlushUsage)?;
+        }
+        operation(state).map_err(IntentCommitError::Write)
+    })();
+    // Staying at FULL is safe. A restore failure cannot undo a commit or make
+    // it safe to retry an already-consumed snapshot or intent.
+    if let Err(error) = state.conn.pragma_update(None, "synchronous", previous) {
+        tracing::warn!(%error, "resume intent writer retained FULL synchronous mode");
+    }
+    result
 }
 
 fn flush_usage(state: &mut WriterState) -> Result<(), StorageError> {
@@ -1515,7 +1329,6 @@ mod tests {
             next_checkpoint_at: now,
             config,
             pending: HashMap::new(),
-            writes_suspended: false,
             soft_warned: false,
             over_limit_warned: false,
             diagnostic_cursor: None,
@@ -1524,6 +1337,53 @@ mod tests {
             index: crate::writer::index::IndexJob::inert(),
             task_progress_cursor: Default::default(),
             event_retention_cursor: Default::default(),
+        }
+    }
+
+    #[test]
+    fn full_intent_commit_restores_normal_after_commit_and_rollback() {
+        let mut state = temp_state("unused.db".into(), 0);
+        state.conn = crate::Database::open_in_memory().unwrap().conn;
+        let synchronous = |conn: &Connection| -> i64 {
+            conn.pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(synchronous(&state.conn), 1);
+        for fail in [false, true] {
+            let row = crate::resume_intent::ResumeIntentRecord {
+                run_id: format!("run-{fail}"),
+                incarnation: "test".into(),
+                payload: "{}".into(),
+            };
+            let refusal = || StorageError::Serialization("test rollback".into());
+            let result = with_full_intent_commit(&mut state, true, |state| {
+                let tx = immediate_transaction(&state.conn)?;
+                assert_eq!(synchronous(&tx), 2);
+                crate::resume_intent::save(&tx, &row, None)?;
+                if fail {
+                    return Err(refusal());
+                }
+                tx.commit()?;
+                Ok(())
+            });
+            assert_eq!(
+                result,
+                if fail {
+                    Err(IntentCommitError::Write(refusal()))
+                } else {
+                    Ok(())
+                }
+            );
+            assert_eq!(synchronous(&state.conn), 1);
+            let exists: bool = state
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM resume_intents WHERE run_id = ?1)",
+                    [&row.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, !fail);
         }
     }
 
@@ -1573,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn size_check_warns_once_per_transition_and_never_suspends_writes() {
+    fn size_check_warns_once_per_transition() {
         // Given: a 1000-byte database limit
         let mut state = temp_state(std::path::PathBuf::from("unused.db"), 0);
         state.config.hard_limits.max_db_bytes = 1000;
@@ -1583,13 +1443,12 @@ mod tests {
             refresh_size_state(&mut state, 1500);
             refresh_size_state(&mut state, 2000);
         });
-        // Then: one warning is logged and writes are not suspended
+        // Then: one warning is logged
         assert_eq!(
             logs.matches("database size limit exceeded").count(),
             1,
             "{logs}"
         );
-        assert!(!state.writes_suspended);
 
         // When: it drops below the limit and exceeds it again
         refresh_size_state(&mut state, 100);
@@ -1600,7 +1459,6 @@ mod tests {
             1,
             "{logs}"
         );
-        assert!(!state.writes_suspended);
     }
 
     #[test]

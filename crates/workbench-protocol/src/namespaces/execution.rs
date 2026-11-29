@@ -479,6 +479,10 @@ pub struct ToolActivityView {
     pub input_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<MessageContent>,
+    /// Handle of the shell job a running `shell poll` call targets, taken from its structured
+    /// input by the host. Lets a client tie the poll to the job without parsing display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_poll_handle: Option<String>,
     /// Elapsed time at publication / snapshot cut, not at client receipt.
     pub elapsed_ms: u64,
 }
@@ -491,6 +495,9 @@ impl ToolActivityView {
         }
         if let Some(summary) = &self.input_summary {
             check_bytes("input_summary", summary, MAX_TITLE_BYTES, false)?;
+        }
+        if let Some(handle) = &self.shell_poll_handle {
+            check_bytes("shell_poll_handle", handle, MAX_NAME_BYTES, false)?;
         }
         self.input.as_ref().map_or(Ok(()), |v| v.validate("input"))
     }
