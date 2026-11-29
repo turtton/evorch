@@ -41,8 +41,8 @@ pub(super) struct TranscriptView<'a> {
     pub chips: Option<&'a PullRequestChips<'a>>,
 }
 
-/// How often a running call's time is redrawn while it is in view.
-const LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+/// How often a running call's time and mark are redrawn while its card is in view.
+const LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Height of the row above the first message that stands for the older ones.
 const OLDER_ROW_HEIGHT: f32 = 28.0;
@@ -255,10 +255,10 @@ pub(super) fn transcript(
     }
 }
 
-/// A run of one run's tool calls folds under one header once the run's next reply to the
-/// person is committed, as the embedded workbench folds a turn's tool calls; until then (the
-/// agent still works, or a person's message came next) each stays in sight. Reasoning,
-/// notices and errors between two calls belong to the run, and are not replies.
+/// A run of one run's tool calls folds under one header once the same run's next message, the
+/// agent's reply or the person's, is committed, as the embedded workbench folds a turn's tool
+/// calls; until then (the agent still works) each stays in sight. Reasoning, notices and
+/// errors between two calls belong to the run, and neither ends it.
 #[derive(Debug, PartialEq, Eq)]
 enum Item<'a> {
     Message(&'a CommittedMessage),
@@ -412,9 +412,9 @@ fn items<'a>(history: &[&'a CommittedMessage]) -> Vec<Item<'a>> {
                 });
             }
             _ if is_aside(message) && open_run => trailing.push(message),
-            MessageRole::Assistant => {
+            MessageRole::Assistant | MessageRole::User => {
                 // The cards its run showed between its calls do not end its turn: the groups
-                // on either side of them fold with the reply.
+                // on either side of them fold with the message.
                 let mut group = items.len();
                 while group > 0 {
                     match &items[group - 1] {
@@ -653,7 +653,7 @@ mod tests {
         assert!(cache.shows_in_thread(&message("gone")));
     }
 
-    fn committed(run: &str, index: u64, role: &str, text: &str) -> CommittedMessage {
+    pub(super) fn committed(run: &str, index: u64, role: &str, text: &str) -> CommittedMessage {
         serde_json::from_value(serde_json::json!({
             "thread": "thr", "run": run, "index": index.to_string(), "role": role,
             "content": {"type": "inline", "payload": {"text": text}},
@@ -706,8 +706,9 @@ mod tests {
     }
 
     // Given: tool calls followed by the same run's reply, by nothing, by the person's
-    //        message, and by another run's reply after another run's calls
-    // Then: only those the same run replied after fold; each run's calls are a group
+    //        message of the same run, and by another run's reply or message
+    // Then: only those the same run's reply or message followed fold, whichever of the two
+    //       comes first; each run's calls are a group
     #[test]
     fn tool_calls_fold_once_their_run_replies() {
         let replied = [
@@ -717,14 +718,34 @@ mod tests {
         ];
         assert_eq!(shapes(&replied), [(2, true)]);
         assert_eq!(shapes(&[call("r", 0), call("r", 1)]), [(2, false)]);
-        let interrupted = [call("r", 0), committed("r", 1, "user", "stop")];
-        assert_eq!(shapes(&interrupted), [(1, false)]);
+        let explained_then_asked = [
+            committed("r", 0, "assistant", "let me look"),
+            call("r", 1),
+            call("r", 2),
+            committed("r", 3, "user", "stop"),
+        ];
+        assert_eq!(shapes(&explained_then_asked), [(2, true)]);
+        let asked_then_explained = [
+            committed("r", 0, "user", "look"),
+            call("r", 1),
+            call("r", 2),
+            committed("r", 3, "assistant", "looked"),
+        ];
+        assert_eq!(shapes(&asked_then_explained), [(2, true)]);
         let mixed = [
             call("r", 0),
             call("s", 0),
             committed("r", 1, "assistant", "not s's reply"),
         ];
         assert_eq!(shapes(&mixed), [(1, false), (1, false)]);
+        let other_user = [call("r", 0), committed("s", 0, "user", "not r's message")];
+        assert_eq!(shapes(&other_user), [(1, false)]);
+        let after_user = [
+            call("r", 0),
+            committed("r", 1, "user", "stop"),
+            call("r", 2),
+        ];
+        assert_eq!(shapes(&after_user), [(1, true), (1, false)]);
     }
 
     fn card(run: &str, index: u64) -> CommittedMessage {
@@ -912,7 +933,7 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Input");
 
-        let status = harness.get_by_label("Succeeded").rect();
+        let status = harness.get_by_label("summary 0").rect();
         let padding = egui::pos2(status.right() + 3.0, status.center().y);
         harness.hover_at(padding);
         harness.run_steps(2);
@@ -1113,6 +1134,7 @@ mod tests {
     }
 
     // Given: thr's first messages, scrolled to the first, and an older page of opened tool calls
+    //        of another run (the questions of run r would fold those of r)
     // When: the page arrives, and the bodies of its calls arrive in a later frame
     // Then: the message stays where it was on screen after each
     #[test]
@@ -1127,7 +1149,7 @@ mod tests {
             .older
             .insert("thr".into(), Some(PageCursor::new("c1").unwrap()));
         let mut harness = harness(cache);
-        let run = RunId::new("r").unwrap();
+        let run = RunId::new("s").unwrap();
         harness.ctx.data_mut(|data| {
             for index in 0..20 {
                 data.insert_temp(cards::open_id(&run, &format!("call-{index}")), true);
@@ -1141,7 +1163,7 @@ mod tests {
         let calls = (0..20)
             .map(|index| {
                 tool_row(
-                    "r",
+                    "s",
                     index,
                     serde_json::json!({"input": body(&format!("in-{index}"))}),
                     body(&format!("out-{index}")),
