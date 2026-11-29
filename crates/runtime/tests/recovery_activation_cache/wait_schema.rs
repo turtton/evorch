@@ -36,7 +36,10 @@ impl PredecessorCatalog {
                     )
                 });
             patch.description = super::apply_patch_description::OLD_DESCRIPTION.into();
-            patch.description_overridden = true;
+            // This predecessor models the old snapshot format, which had no
+            // override-provenance field. The old Responses build always sent
+            // FREEFORM_DESCRIPTION for apply_patch.
+            patch.description_overridden = false;
             return old;
         }
         if self.wait_liveness {

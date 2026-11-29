@@ -28,6 +28,7 @@ enum SchemaCase {
     LaneSend,
     LaneSendUnchanged,
     ApplyPatchDescription,
+    ApplyPatchDescriptionUnchanged,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -239,7 +240,11 @@ async fn recover_case(
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
-    let apply_patch_description = matches!(schema_case, SchemaCase::ApplyPatchDescription);
+    let apply_patch_description = matches!(
+        schema_case,
+        SchemaCase::ApplyPatchDescription | SchemaCase::ApplyPatchDescriptionUnchanged
+    );
+    let apply_patch_description_change = matches!(schema_case, SchemaCase::ApplyPatchDescription);
     let plan_schema = matches!(
         schema_case,
         SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
@@ -250,7 +255,7 @@ async fn recover_case(
         || output_attachments
         || question_listing
         || lane_send
-        || apply_patch_description
+        || apply_patch_description_change
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
     // control must run as one too or it would not carry the tool at all.
@@ -333,14 +338,18 @@ async fn recover_case(
     );
     let mut current = settings(&h);
     if apply_patch_description {
-        apply_patch_description::configure(&mut current);
+        if apply_patch_description_change {
+            apply_patch_description::configure(&mut current);
+        } else {
+            apply_patch_description::configure_default(&mut current);
+        }
     }
     let config = storage::StorageConfig {
         db_path: h._directory.path().join("activation.db"),
         ..Default::default()
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
-    let predecessor = schema_change.then(|| {
+    let predecessor = (schema_change || apply_patch_description).then(|| {
         Arc::new(wait_schema::PredecessorCatalog {
             plan: plan_schema,
             output_attachments,
@@ -506,6 +515,19 @@ async fn recover_case(
                     && tool.get("format").is_none()),
             "the persisted predecessor must be the legacy ToolSpec, not its Responses projection"
         );
+        let patch = captured
+            .effective
+            .iter()
+            .find(|tool| tool["name"] == "apply_patch")
+            .unwrap();
+        assert_eq!(
+            patch["description"],
+            apply_patch_description::OLD_DESCRIPTION
+        );
+        assert!(
+            patch.get("description_overridden").is_none(),
+            "the predecessor snapshot must retain the old format without override provenance"
+        );
     }
     storage
         .handle()
@@ -525,7 +547,7 @@ async fn recover_case(
         .collect::<Vec<_>>();
     assert_eq!(
         before.len(),
-        if schema_change {
+        if schema_change || apply_patch_description {
             3
         } else if tools_case {
             2
@@ -617,10 +639,17 @@ async fn recover_case(
             plan_schema::assert_evidence(&evidence);
         }
         if apply_patch_description {
-            assert_ne!(
-                evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
-                "effective fingerprint must reflect the custom Responses tool text"
-            );
+            if apply_patch_description_change {
+                assert_ne!(
+                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
+                    "effective fingerprint must reflect the custom Responses tool text"
+                );
+            } else {
+                assert_eq!(
+                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
+                    "the legacy freeform tool projection is unchanged"
+                );
+            }
         }
         if changed_tool || schema_change {
             assert!(
@@ -997,7 +1026,11 @@ async fn recover_case(
         );
     }
     if apply_patch_description {
-        apply_patch_description::assert_transition(&requests, after_index);
+        if apply_patch_description_change {
+            apply_patch_description::assert_transition(&requests, after_index);
+        } else {
+            apply_patch_description::assert_unchanged(&requests, after_index);
+        }
     }
     for key in [
         "model",

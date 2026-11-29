@@ -5,7 +5,7 @@ use apply_patch::tool_contract::{FREEFORM_DESCRIPTION, LARK_GRAMMAR, NAME};
 use config::EditToolConfig;
 use providers::ToolSpec;
 
-pub(super) const OLD_DESCRIPTION: &str = "Original freeform patch instructions.";
+pub(super) const OLD_DESCRIPTION: &str = FREEFORM_DESCRIPTION;
 const NEW_DESCRIPTION: &str = "Updated freeform patch instructions.";
 
 pub(super) fn configure(config: &mut Config) {
@@ -24,7 +24,7 @@ pub(super) fn configure(config: &mut Config) {
     }
 }
 
-fn configure_default(config: &mut Config) {
+pub(super) fn configure_default(config: &mut Config) {
     for provider in config.providers.values_mut() {
         provider.edit_tool = Some(EditToolConfig::ApplyPatch);
         provider.models[0].edit_tool = Some(EditToolConfig::ApplyPatch);
@@ -107,6 +107,26 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
     assert_eq!(
         after["tools"], expected_tools,
         "only the apply_patch wire definition changes"
+    );
+}
+
+pub(super) fn assert_unchanged(requests: &[Value], boundary: usize) {
+    let before = &requests[boundary - 1];
+    let after = &requests[boundary];
+    let expected = expected_definition(FREEFORM_DESCRIPTION);
+    assert_eq!(
+        custom_definition(before),
+        expected,
+        "the predecessor must contain the legacy freeform definition"
+    );
+    assert_eq!(
+        custom_definition(after),
+        expected,
+        "the unchanged successor must retain the legacy freeform definition"
+    );
+    assert_eq!(
+        after["tools"], before["tools"],
+        "the unchanged handoff must not create a tool-schema boundary"
     );
 }
 
@@ -194,6 +214,22 @@ async fn planned_apply_patch_description_boundary_keeps_history_and_reuses_prefi
             false,
             wire,
             SchemaCase::ApplyPatchDescription,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn planned_default_apply_patch_description_keeps_history_and_reuses_prefix_without_boundary()
+{
+    for wire in [Wire::Responses, Wire::Codex] {
+        super::recover_case(
+            false,
+            true,
+            true,
+            false,
+            wire,
+            SchemaCase::ApplyPatchDescriptionUnchanged,
         )
         .await;
     }
