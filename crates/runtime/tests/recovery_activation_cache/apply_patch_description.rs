@@ -277,6 +277,7 @@ async fn non_handoff(wire: Wire) {
     let storage = storage::Storage::open(config.clone()).unwrap();
     let predecessor = Arc::new(wait_schema::PredecessorCatalog {
         apply_patch_description: true,
+        apply_patch_description_override: true,
         ..Default::default()
     });
     let tools = vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>];
