@@ -1,8 +1,9 @@
 //! Destination single flight, lease fencing and durable receipt/ACK repair.
 use super::*;
 pub(crate) const LIVE_NOTICE: &str = "n.source_kind='lane' AND (n.event_kind IN ('answer','instruction') OR n.source_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)) AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND EXISTS(SELECT 1 FROM lanes l WHERE l.lane_id=n.lane_id AND l.management_revision=n.management_revision AND l.thread_id NOT IN (SELECT thread_id FROM thread_tombstones))";
-/// Full durable inbox: every non-obsolete notice, acknowledged ones included.
-/// Receipt scans (`resume_forwarded_lane_answers`) rely on seeing acknowledged rows.
+/// Durable inbox of notices still live for the destination: not obsolete, not fenced by a
+/// tombstone or a newer management revision (`LIVE_NOTICE`). Acknowledged notices are
+/// included; receipt scans (`resume_forwarded_lane_answers`) rely on seeing them.
 pub(crate) fn inbox(
     conn: &Connection,
     destination: &str,
