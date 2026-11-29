@@ -11,8 +11,8 @@ pub const USAGE: &str = "usage: evorch benchmark record --spec <json> --output <
 pub struct BenchmarkArgs {
     pub command: BenchmarkCommand,
     pub user_config_dir: Option<PathBuf>,
-    /// models.dev cache directory; not a CLI option. `None` uses
-    /// [`catalog::default_cache_dir`].
+    /// models.dev cache directory; not a CLI option. `None` uses the catalog
+    /// crate's default cache directory.
     pub model_catalog_dir: Option<PathBuf>,
 }
 

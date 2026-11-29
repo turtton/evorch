@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 pub mod backfill;
 pub mod benchmark;
+pub mod config_dir;
 pub mod core_admin;
 pub mod core_client;
 pub mod eval;

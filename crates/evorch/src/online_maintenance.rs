@@ -19,7 +19,6 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use serde_json::json;
-use storage::EventBackfillSummary;
 use workbench_client::WorkbenchClient;
 use workbench_protocol::{
     commands::{Command as CoreCommand, CommandResult},
@@ -140,8 +139,9 @@ pub struct BackfillRequest {
     pub max_rows: Option<u64>,
 }
 
-/// The counters of the operations so far.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The counters of the operations so far, and the JSON the command prints:
+/// `{converted, undecodable, batches, reattributed, remaining}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 struct Totals {
     converted: u64,
     undecodable: u64,
@@ -181,16 +181,6 @@ impl Totals {
 
     fn handled(self) -> u64 {
         self.converted + self.reattributed
-    }
-
-    fn summary(self) -> EventBackfillSummary {
-        EventBackfillSummary {
-            converted: self.converted,
-            undecodable: self.undecodable,
-            batches: self.batches,
-            reattributed: self.reattributed,
-            remaining: self.remaining,
-        }
     }
 
     fn line(self) -> String {
@@ -320,7 +310,7 @@ pub async fn backfill(
             return Ok(Err(format!(
                 "{}\nbefore it ended: {}",
                 stopped("backfill-events", &view),
-                json!(totals.summary())
+                json!(totals)
             )));
         }
         let handled = totals.handled() - before.handled();
@@ -330,7 +320,7 @@ pub async fn backfill(
             break;
         }
     }
-    serde_json::to_string_pretty(&json!(totals.summary()))
+    serde_json::to_string_pretty(&json!(totals))
         .map(Ok)
         .map_err(|error| CliError::Failed(error.to_string()))
 }
@@ -496,6 +486,33 @@ mod tests {
             .collect();
         out.extend(lines.last(batches, || at(batches).line()));
         out
+    }
+
+    #[test]
+    fn the_summary_keeps_its_keys_and_both_renderings() {
+        // Given: totals with a different value in every counter.
+        let totals = Totals {
+            converted: 5,
+            undecodable: 1,
+            batches: 3,
+            reattributed: 2,
+            remaining: 4,
+        };
+
+        // When/Then: the success rendering (stdout) is the pretty JSON object with
+        // the five documented keys, and the one a failure embeds is its compact form.
+        assert_eq!(
+            serde_json::to_string_pretty(&json!(totals)).unwrap(),
+            "{\n  \"batches\": 3,\n  \"converted\": 5,\n  \"reattributed\": 2,\n  \"remaining\": 4,\n  \"undecodable\": 1\n}"
+        );
+        assert_eq!(
+            json!(totals).to_string(),
+            r#"{"batches":3,"converted":5,"reattributed":2,"remaining":4,"undecodable":1}"#
+        );
+        assert_eq!(
+            json!(Totals::default()).to_string(),
+            r#"{"batches":0,"converted":0,"reattributed":0,"remaining":0,"undecodable":0}"#
+        );
     }
 
     #[test]
