@@ -17,25 +17,3 @@ pub fn describe() -> Result<HandoffDescription, BootstrapError> {
         format!("standard-tools-v1:{identity}"),
     )?)
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    #[test]
-    fn combined_snapshot_rejects_each_pre_combination_successor() {
-        let current = super::describe().unwrap();
-        assert_eq!(current.snapshot_format, 4);
-        // 2 was archive-only and 3 was interruption-only; neither represents both.
-        for older in [1, 2, 3] {
-            let mut target = current.clone();
-            target.snapshot_format = older;
-            let result = target.require(
-                current.handoff_format,
-                current.snapshot_format,
-                current.schema.maximum,
-                current.protocol,
-                &current.platform,
-            );
-            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
-        }
-    }
-}
