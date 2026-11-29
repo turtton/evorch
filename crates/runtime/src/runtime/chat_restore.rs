@@ -802,6 +802,23 @@ impl AgentRuntime {
             .transpose()
     }
 
+    /// Test whether a new chat root of this role has a saved history candidate.
+    /// Unlike [`Self::latest_chat_run`], this uses the same names as root
+    /// delegation and never substitutes another role or the thread binding.
+    /// Delegation still validates the chosen snapshot before accepting input.
+    pub fn has_saved_chat_for_role(
+        &self,
+        thread_id: &str,
+        role: Role,
+    ) -> Result<bool, storage::StorageError> {
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(false);
+        };
+        Ok(store
+            .latest_terminal_chat_for_role(thread_id, role)?
+            .is_some())
+    }
+
     /// Start a chat run with the thread's latest terminal context, if one exists.
     /// Current configuration supplies fresh execution authority; only history is reused.
     /// `prompt` must be a new human submission from the host and supplies fresh review
@@ -888,21 +905,9 @@ impl AgentRuntime {
                     run_id: name.clone(),
                     reason,
                 };
-                let mut record = store
-                    .latest_terminal_named(&name)
+                let record = store
+                    .latest_terminal_chat_for_role(thread_id, role)
                     .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
-                if record.is_none() && role == Role::Advisor {
-                    for legacy in ["Oracle", "oracle"] {
-                        record = store
-                            .latest_terminal_named(&format!("chat:{legacy}:{thread_id}"))
-                            .map_err(|error| {
-                                fail(RunRestoreFailure::CorruptContext(error.to_string()))
-                            })?;
-                        if record.is_some() {
-                            break;
-                        }
-                    }
-                }
                 match record {
                     None => match seed.as_ref() {
                         None => None,

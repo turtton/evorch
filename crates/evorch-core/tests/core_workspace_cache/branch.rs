@@ -726,7 +726,9 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
         .lock()
         .unwrap()
         .handle_command(
-            Command::Execution(ExecutionCommand::StopChat(ThreadTarget { thread })),
+            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
+                thread: thread.clone(),
+            })),
             local_desktop(),
         )
         .unwrap();
@@ -739,6 +741,34 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
         core.runtime.latest_chat_run("child").unwrap(),
         Some(child_runtime)
     );
+
+    core.flush_retention_events_for_test().unwrap();
+    let before = db_counts(&core);
+    let before_history = history(&core, "child");
+    let before_requests = world.provider.requests().len();
+    for (name, role) in [
+        ("cold-orchestrator", InvocationRole::Orchestrator),
+        ("cold-explorer", InvocationRole::Explorer),
+        ("cold-reviewer", InvocationRole::Reviewer),
+        ("cold-web", InvocationRole::WebResearcher),
+        ("cold-planner", InvocationRole::Planner),
+        ("cold-advisor", InvocationRole::Advisor),
+    ] {
+        let rejected = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(invocation(name, role), cli.clone())
+            .unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::InvalidRequest, "{role:?}");
+        assert!(
+            rejected.message.contains("send a chat message"),
+            "{role:?}: {rejected:?}"
+        );
+    }
+    assert_eq!(db_counts(&core), before);
+    assert_eq!(history(&core, "child"), before_history);
+    assert_eq!(world.provider.requests().len(), before_requests);
 
     world.answer("CLI can continue after the branch has saved chat");
     let started = core
@@ -763,6 +793,14 @@ async fn only_chat_can_start_the_root_of_an_unopened_branch() {
         event_bus::AgentRunPhase::Done
     );
     world.provider.assert_drained();
+    let requests = world.provider.requests();
+    assert_eq!(requests.len(), before_requests + 1);
+    let messages = requests.last().unwrap()["messages"].to_string();
+    assert!(messages.contains("saved reply"), "{messages}");
+    assert!(
+        messages.contains("child began from inherited history"),
+        "{messages}"
+    );
     core.shutdown().await.unwrap();
 }
 
