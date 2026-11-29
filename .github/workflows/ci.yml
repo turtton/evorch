@@ -899,6 +899,51 @@ jobs:
         run: |
           # Build on PRs too so changes to the upload timeout patch are checked.
           nix build -L .#attic-client --out-link ./result-attic
+      - name: Prefetch dependency closures from the binary caches
+        run: |
+          # Nix substitutes the closures of one build at a time, so the CLI
+          # deps, the CEF deps, the CEF distribution and the Rust toolchain
+          # below would be fetched one after another. Realising their output
+          # paths together lets Nix fetch them in parallel from attic and
+          # cache.nixos.org. Only store paths go to --realise, never a .drv:
+          # an output that no cache has is a miss here and is built by the
+          # step that owns it below. Every failure only warns.
+          targets_file="$RUNNER_TEMP/prefetch-targets.txt"
+          : > "$targets_file"
+          prefetch() {
+            local name path
+            local -a out_paths=()
+            for name in evorch-deps evorch-gui-cef-deps cefDist ci-rust-toolchain; do
+              if path=$(nix eval --raw ".#${name}.outPath"); then
+                echo "prefetch target ${name}: ${path}"
+                echo "${name} ${path}" >> "$targets_file"
+                out_paths+=("$path")
+              else
+                echo "::warning::could not evaluate .#${name} for the prefetch"
+              fi
+            done
+            [ "${#out_paths[@]}" -gt 0 ] || return 1
+            nix-store --realise --keep-going "${out_paths[@]}"
+          }
+          export -f prefetch
+          export targets_file
+          start=$SECONDS
+          rc=0
+          timeout --kill-after=10s 420s bash -c prefetch || rc=$?
+          echo "prefetch finished after $((SECONDS - start))s (exit ${rc})"
+          if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            echo "::warning::dependency prefetch timed out; continuing with the regular builds"
+          elif [ "$rc" -ne 0 ]; then
+            echo "::warning::dependency prefetch did not fetch every closure (exit ${rc}); continuing with the regular builds"
+          fi
+          # Which targets are in the local store now, whatever the exit status.
+          while read -r name path; do
+            if nix-store --check-validity "$path" 2>/dev/null; then
+              echo "prefetch ${name}: present ${path}"
+            else
+              echo "::warning::prefetch ${name}: missing ${path}"
+            fi
+          done < "$targets_file"
       - name: Build CLI dependencies
         run: nix build -L .#evorch-deps --out-link ./result-deps
       - name: Cache PR CLI dependencies in attic

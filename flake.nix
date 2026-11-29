@@ -675,6 +675,9 @@
           attic-client = atticClient;
         } // pkgs.lib.optionalAttrs isCefSystem {
           inherit evorch-gui-cef evorch-with-cef cefDist;
+          # CI prefetch only: the toolchain crane builds with, as an output path
+          # that nix-store --realise can fetch from the binary caches.
+          ci-rust-toolchain = rustToolchain;
           # The default package, named for the GUI it launches.
           evorch-gui = defaultPackage;
           # The CEF build's cargoArtifacts, pushed to attic like evorch-deps.

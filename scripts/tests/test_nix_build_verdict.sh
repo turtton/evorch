@@ -68,7 +68,7 @@ job_block() { # <job>
   ' "$workflow"
 }
 require() { # <name> <job> <fixed string>
-  if job_block "$2" | grep -qF -- "$3"; then
+  if job_block "$2" | grep -F -- "$3" > /dev/null; then
     echo "ok   $1"
   else
     echo "FAIL $1: '$3' not found in job $2"
@@ -76,7 +76,7 @@ require() { # <name> <job> <fixed string>
   fi
 }
 forbid() { # <name> <job> <fixed string>
-  if job_block "$2" | grep -qF -- "$3"; then
+  if job_block "$2" | grep -F -- "$3" > /dev/null; then
     echo "FAIL $1: '$3' found in job $2"
     failures=$((failures + 1))
   else
@@ -102,14 +102,16 @@ done
 # What each job does and when: the release check of the scope job, the early PR
 # pushes, and the main uploads. A step is found by a fragment of its first line
 # (`- name:` or `- uses:`).
+# grep (no -q) and the awk below read their whole input: an early exit would
+# fail the producer with SIGPIPE under pipefail once a job block is long.
 step_block() { # <job> <first-line fragment>
   job_block "$1" | awk -v key="$2" '
-    /^      - / { if (printing) exit; printing = (index($0, key) > 0) }
+    /^      - / { if (printing) done = 1; printing = (!done && index($0, key) > 0) }
     printing { print }
   '
 }
 step_require() { # <name> <job> <first-line fragment> <fixed string>
-  if step_block "$2" "$3" | grep -qF -- "$4"; then
+  if step_block "$2" "$3" | grep -F -- "$4" > /dev/null; then
     echo "ok   $1"
   else
     echo "FAIL $1: '$4' not found in step '$3' of job $2"
@@ -120,7 +122,7 @@ step_forbid() { # <name> <job> <first-line fragment> <fixed string>
   if [ -z "$(step_block "$2" "$3")" ]; then
     echo "FAIL $1: step '$3' not found in job $2"
     failures=$((failures + 1))
-  elif step_block "$2" "$3" | grep -qF -- "$4"; then
+  elif step_block "$2" "$3" | grep -F -- "$4" > /dev/null; then
     echo "FAIL $1: '$4' found in step '$3' of job $2"
     failures=$((failures + 1))
   else
@@ -148,6 +150,16 @@ step_require "core uploads on success on main only" nix-full-core "Push to attic
 step_require "core uploads its result" nix-full-core "Push to attic" "scripts/push-attic.sh ./result-core"
 step_require "core builds the attic client on main only" nix-full-core "Build patched attic client" "if: github.ref == 'refs/heads/main'"
 step_require "default builds the attic client on every full run" nix-full-default "Build patched attic client" "nix build -L .#attic-client --out-link ./result-attic"
+# The prefetch realises the output paths of the four dependency closures in one
+# bounded call, only in the default job, and never fails the job.
+prefetch="Prefetch dependency closures"
+step_require "prefetch realises output paths in one call" nix-full-default "$prefetch" "nix-store --realise --keep-going"
+step_require "prefetch is time-bounded" nix-full-default "$prefetch" "timeout --kill-after=10s 420s"
+step_require "prefetch targets the four closures" nix-full-default "$prefetch" "evorch-deps evorch-gui-cef-deps cefDist ci-rust-toolchain"
+step_forbid "prefetch never copies from the cache" nix-full-default "$prefetch" "nix copy"
+step_forbid "prefetch never builds a derivation" nix-full-default "$prefetch" "nix build"
+step_forbid "prefetch does not use continue-on-error" nix-full-default "$prefetch" "continue-on-error"
+forbid "core job has no prefetch" nix-full-core "nix-store --realise"
 step_forbid "default attic client build is unconditional" nix-full-default "Build patched attic client" "if:"
 forbid "core pushes nothing on pull requests" nix-full-core "github.event_name == 'pull_request'"
 forbid "core does not upload the default results" nix-full-core "result-default"
