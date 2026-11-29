@@ -2971,7 +2971,7 @@ fn backward_history_pages_from_tail_are_frozen_chronological_and_metadata_only()
 }
 
 #[test]
-fn approval_input_is_chunked_as_written_and_accepts_exactly_one_mib() {
+fn approval_input_masks_before_chunking_and_accepts_exactly_one_mib() {
     let f = current_thread_fixture();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
     let secret = format!("sk-{}", "a".repeat(32));
@@ -2998,10 +2998,8 @@ fn approval_input_is_chunked_as_written_and_accepts_exactly_one_mib() {
         let Some(next) = chunk.next_offset else { break };
         request.offset = next;
     }
-    // The owner decides on the input as the agent wrote it (ADR 0045 §5), so
-    // a secret-shaped word that straddles a chunk boundary arrives whole.
-    assert!(complete.contains(&secret));
-    assert!(!complete.contains("[REDACTED"));
+    assert!(!complete.contains(&secret));
+    assert!(complete.contains("[REDACTED:openai-style-key]"));
     let largest = registry.register(
         ApprovalRequest {
             run_id: "run-1",

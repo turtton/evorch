@@ -1,4 +1,4 @@
-use super::{revision, text};
+use super::{protected_text, revision, text};
 use event_bus::{AgentRunPhase, UserQuestion};
 use runtime::AgentRuntime;
 use sandbox::approval::{ApprovalSnapshot, ApprovalState as RegistryState};
@@ -110,10 +110,7 @@ pub(crate) fn collect(
                         project: ProjectId::new(project_id).unwrap(),
                         // Masked: the Web client puts the title in `document.title`, which
                         // reaches the browser history, outside the owner's own display.
-                        title: text(
-                            &super::masked(row.title.as_deref().unwrap_or("Untitled")),
-                            1024,
-                        ),
+                        title: protected_text(row.title.as_deref().unwrap_or("Untitled"), 1024),
                         state: ThreadState::Idle,
                         lead_thread,
                         branch_origin,
@@ -255,7 +252,9 @@ pub(crate) fn collect(
     for (id, _) in projects {
         let mut project = ProjectSummary {
             id: id.clone(),
-            display_name: text(
+            // Masked: the Web client puts the name in `document.title`, and it can be
+            // taken from a directory name.
+            display_name: protected_text(
                 names.get(id.as_str()).map_or(id.as_str(), String::as_str),
                 256,
             ),
@@ -390,12 +389,12 @@ fn question_view(
         blocking: q.blocking,
         // Masked: the CLI `--no-wait` prints the title as a diagnostic, and an
         // option is sent back as the answer, so neither is a display-only text.
-        title: text(&super::masked(&q.title), 1024),
+        title: protected_text(&q.title, 1024),
         options: q
             .options
             .iter()
             .take(32)
-            .map(|o| text(&super::masked(o), 1024))
+            .map(|o| protected_text(o, 1024))
             .collect(),
         answer,
         cancelled: q.cancelled,
@@ -405,15 +404,18 @@ fn question_view(
 }
 pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
     use sandbox::approval::{ApprovalActor, ApprovalSurface};
-    let summary = text(&a.summary, 1024);
-    let summary_truncated = a.summary.len() < a.input_bytes || summary.len() < a.summary.len();
+    // Masked: the CLI prints the summary, the full input and the tool name on
+    // stderr, which is a log, not the owner's display.
+    let summary = protected_text(&a.summary, 1024);
+    let summary_truncated =
+        a.summary.len() < a.input_bytes || summary.len() < super::masked(&a.summary).len();
     Some(ApprovalView {
         id: ApprovalId::new(&a.id.value).ok()?,
         core_epoch: InstanceEpoch(a.id.core_epoch),
         revision: Revision(a.revision),
         thread: ThreadId::new(a.thread_id.as_ref()?).ok()?,
         run: RunId::new(&a.run_id).ok()?,
-        tool_name: text(&a.tool_name, 256),
+        tool_name: protected_text(&a.tool_name, 256),
         summary,
         summary_truncated,
         input_bytes: ByteOffset(a.input_bytes as u64),

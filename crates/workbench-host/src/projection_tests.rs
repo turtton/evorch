@@ -1056,6 +1056,47 @@ fn client_view_text_keeps_secret_shaped_words_but_is_still_cut() {
     assert_eq!(cut, "run sk-a");
 }
 
+// The display-only text carries the original, while the strings that leave the
+// owner's display (browser title, CLI stderr, a link target, an answer sent back)
+// are masked by the same cut.
+#[test]
+fn protected_text_masks_what_display_text_keeps() {
+    let secret = format!("sk-{}", "a".repeat(32));
+    let word = format!("run {secret} now");
+    assert!(queries::text(&word, 1024).contains(&secret));
+    let protected = queries::protected_text(&word, 1024);
+    assert!(!protected.contains(&secret));
+    assert!(protected.contains("[REDACTED:openai-style-key]"));
+    assert!(queries::protected_text("日本語", 4).len() <= 4);
+}
+
+#[test]
+fn an_approval_view_masks_its_summary_and_tool_name_for_the_cli_diagnostics() {
+    let (_rt, _dir, _store, p, _now, bus) = activity_fixture();
+    let _ = &p;
+    let secret = format!("sk-{}", "a".repeat(32));
+    let registry = sandbox::approval::ApprovalRegistry::for_bus(&bus);
+    let pending = registry.register(
+        sandbox::approval::ApprovalRequest {
+            run_id: "run",
+            thread_id: Some("thread"),
+            tool_name: &format!("mcp__{secret}"),
+            call_id: "call",
+            input: Some(serde_json::json!({"credential": secret})),
+        },
+        std::time::Duration::from_secs(3600),
+    );
+    let snapshot = registry.get(pending.id()).unwrap();
+    assert!(
+        snapshot.summary.contains(&secret),
+        "the registry holds the original"
+    );
+    let view = queries::approval_view(&snapshot).unwrap();
+    assert!(!view.summary.contains(&secret));
+    assert!(!view.tool_name.contains(&secret));
+    assert!(view.summary.contains("[REDACTED"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_age_and_epoch_expiry_require_resync_without_wall_clock_waits() {
     let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());

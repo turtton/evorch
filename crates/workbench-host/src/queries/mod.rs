@@ -67,6 +67,13 @@ pub(crate) fn masked(value: &str) -> String {
         .redact(value)
         .text
 }
+/// [`text`] for a view string that also leaves the owner's display: it reaches
+/// browser history (`document.title`), a CLI's stderr diagnostics, an external
+/// link target or an answer sent back to an agent. Those are leak paths, not
+/// display, so the string is masked before it is cut.
+pub(crate) fn protected_text(value: &str, max: usize) -> String {
+    text(&masked(value), max)
+}
 /// `value` cut to what one client view may carry, as written: no masking
 /// (ADR 0045 §5, the client is the owner's own).
 pub(crate) fn text(value: &str, max: usize) -> String {

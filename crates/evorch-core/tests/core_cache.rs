@@ -565,8 +565,9 @@ context_window_tokens = 1000000
     }
 
     // Both clients are the owner's own, so a diagnostic reaches them with its
-    // original text over Unix and over Web alike, and so does an approval
-    // summary.
+    // original text over Unix and over Web alike. The approval summary is
+    // masked inside workbench-host before the backend sees it; that masking is
+    // not part of the client output boundary and stays.
     let Command::Conversation(ConversationCommand::SendChat(mut unknown)) =
         send("unknown", "unknown-sub", "do not run")
     else {
@@ -621,7 +622,7 @@ context_window_tokens = 1000000
     loop {
         let event = subscription.next().await.unwrap();
         if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) = &event.event {
-            assert!(approval.summary.contains(&secret));
+            assert!(!approval.summary.contains(&secret));
             client
                 .command(Command::Approvals(ApprovalsCommand::DecideToolApproval(
                     DecideToolApproval {
@@ -644,7 +645,7 @@ context_window_tokens = 1000000
         if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) =
             sse_event(&mut sse, &mut buffer).await.event
         {
-            assert!(approval.summary.contains(&secret));
+            assert!(!approval.summary.contains(&secret));
             break;
         }
     }
