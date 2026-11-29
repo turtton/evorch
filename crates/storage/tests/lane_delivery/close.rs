@@ -862,3 +862,53 @@ fn a_blocked_lane_a_person_discarded_no_longer_asks_for_attention() {
         .unwrap();
     assert_eq!(listed(), 0);
 }
+
+fn lead_kinds(f: &Fixture) -> Vec<&'static str> {
+    let mut kinds = f
+        .h()
+        .lane_lead_inbox("lead".into(), String::new())
+        .unwrap()
+        .iter()
+        .map(|n| match n.kind {
+            LaneNotificationKind::Ready { .. } => "ready",
+            LaneNotificationKind::Closed { .. } => "closed",
+            _ => "other",
+        })
+        .collect::<Vec<_>>();
+    kinds.sort_unstable();
+    kinds
+}
+fn deliver(f: &Fixture, now: i64) {
+    let batch = claim(&f.h(), now);
+    f.h()
+        .accept_lane_delivery(batch.clone(), snapshot(), now + 1)
+        .unwrap();
+    f.h().ack_lane_delivery(batch, now + 2).unwrap();
+}
+
+#[test]
+fn closing_a_lane_drops_its_read_notices_from_the_leads_listing_but_never_an_unread_one() {
+    let f = Fixture::new();
+    started(&f);
+    f.h()
+        .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 3)
+        .unwrap();
+    deliver(&f, 10);
+    // An open lane keeps listing what was already read.
+    assert_eq!(lead_kinds(&f), ["ready"]);
+
+    f.h().close_lane(close_now(&f)).unwrap();
+    // The read Ready of the now closed lane leaves the listing; the unread Closed stays.
+    assert_eq!(lead_kinds(&f), ["closed"]);
+
+    deliver(&f, 20);
+    assert!(lead_kinds(&f).is_empty());
+    // The durable ledger itself is untouched: the full inbox still holds both.
+    assert_eq!(
+        f.h()
+            .lane_inbox("lead".into(), String::new())
+            .unwrap()
+            .len(),
+        2
+    );
+}
