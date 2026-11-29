@@ -100,6 +100,10 @@ enum Executed {
     Events(Vec<HostEvent>),
 }
 
+struct WireChat {
+    seed: Option<workbench_protocol::commands::ForkSeed>,
+}
+
 impl CommandHost {
     /// Startup reconciliation is also safe beside another live core: upload fds and
     /// per-thread archive locks are shared across processes.
@@ -877,7 +881,7 @@ impl CommandHost {
             Ok(permit) => permit,
             Err(refusal) => return vec![refusal],
         };
-        match self.execute(command, provenance, Some(restart.clone()), false) {
+        match self.execute(command, provenance, Some(restart.clone()), None) {
             Executed::Duplicate { thread_id, run_id } => vec![HostEvent::ChatAccepted {
                 thread_id,
                 run_id: run_id.unwrap_or_default(),
@@ -892,7 +896,7 @@ impl CommandHost {
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
     ) -> Result<Vec<HostEvent>, WorkbenchError> {
-        match self.execute(command, provenance, restart, false) {
+        match self.execute(command, provenance, restart, None) {
             Executed::Events(events) => Ok(events),
             Executed::Duplicate { .. } => unreachable!("only a chat can be a duplicate"),
         }
@@ -904,7 +908,7 @@ impl CommandHost {
         mut command: HostCommand,
         provenance: &Provenance,
         restart: Option<crate::bootstrap::restart::HostCommandPermit>,
-        resolve_wire_choice: bool,
+        wire_chat: Option<WireChat>,
     ) -> Executed {
         let submission = match &command {
             HostCommand::SendChat(chat) if !chat.submission_id.is_empty() => Some(chat.clone()),
@@ -928,7 +932,13 @@ impl CommandHost {
                 }
             }
         }
-        if resolve_wire_choice && let HostCommand::SendChat(chat) = &mut command {
+        if let Some(WireChat { seed }) = wire_chat
+            && let HostCommand::SendChat(chat) = &mut command
+        {
+            chat.fork_seed = seed.map(|seed| runtime::ChatForkSeed {
+                source_run_id: seed.source_run_id.to_string(),
+                context_len: seed.context_len.get(),
+            });
             let explicit = match &chat.model_preference {
                 runtime::ModelPreferenceUpdate::Explicit(p) => Some(p.as_ref()),
                 _ => None,
@@ -1189,8 +1199,9 @@ impl CommandHost {
         // Validate attachments before creating even a thread; the common
         // host gate has already accepted this command.
         let command = HostCommand::SendChat(self.chat_input(send)?);
+        let seed = self.seed_for_wire_send(send)?;
         self.reserve_chat_after_gate(send)?;
-        match self.execute(command, provenance, None, true) {
+        match self.execute(command, provenance, None, Some(WireChat { seed })) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
                 submission_id: Some(send.submission_id.clone()),
@@ -1338,6 +1349,7 @@ pub fn reject_error(kind: RejectKind, reason: &str) -> WorkbenchError {
         RejectKind::Unsupported => (ErrorCode::UnsupportedCapability, RetryAdvice::Never),
         RejectKind::Invalid => (ErrorCode::InvalidRequest, RetryAdvice::Never),
         RejectKind::Unavailable => (ErrorCode::StorageUnavailable, RetryAdvice::SameRequest),
+        RejectKind::RestoreBlocked => (ErrorCode::RestoreBlocked, RetryAdvice::Never),
         RejectKind::Failed => (ErrorCode::Internal, RetryAdvice::Never),
     };
     WorkbenchError::new(code, reason, retry)

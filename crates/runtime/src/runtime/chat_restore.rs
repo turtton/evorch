@@ -923,7 +923,7 @@ impl AgentRuntime {
                                 config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                                 config.spawn_credits = descriptor.spawn_credits.clone();
                             }
-                            Some(self.fork_seed_history(store, seed, role, &config)?)
+                            Some(self.fork_seed_history(store, seed, role)?)
                         }
                     },
                     Some(record) => {
@@ -1270,12 +1270,29 @@ impl AgentRuntime {
         Ok(review)
     }
 
+    /// Read-only check shared with seed application. This neither claims the
+    /// source snapshot nor admits a run.
+    pub fn validate_chat_fork_seed(
+        &self,
+        seed: &crate::restore::ChatForkSeed,
+        role: Role,
+    ) -> Result<(), RuntimeError> {
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| RuntimeError::RunRestoreFailed {
+                run_id: seed.source_run_id.clone(),
+                reason: RunRestoreFailure::StorageNotConfigured,
+            })?;
+        self.fork_seed_history(store, seed, role).map(|_| ())
+    }
+
     fn fork_seed_history(
         &self,
         store: &crate::run_store::RunStore,
         seed: &crate::restore::ChatForkSeed,
         role: Role,
-        _authority: &RunConfig,
     ) -> Result<RestoredState, RuntimeError> {
         let fail = |reason| RuntimeError::RunRestoreFailed {
             run_id: seed.source_run_id.clone(),

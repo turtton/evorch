@@ -422,6 +422,7 @@ impl CommandService {
         }
         let worker = submission.composer_role == ComposerRole::Worker;
         let _guard = self.handle.enter();
+        let seeded = submission.fork_seed.is_some();
         let run_id = self.runtime.delegate_chat_seeded(
             &thread_id,
             match submission.composer_role {
@@ -442,8 +443,20 @@ impl CommandService {
         let run_id = match run_id {
             Ok(run_id) => run_id,
             Err(error) => {
+                let kind = match &error {
+                    runtime::RuntimeError::RunRestoreFailed { reason, .. } if seeded => {
+                        match reason {
+                            runtime::RunRestoreFailure::ThreadDeleted(_) => RejectKind::NotFound,
+                            runtime::RunRestoreFailure::StorageNotConfigured => {
+                                RejectKind::Unavailable
+                            }
+                            _ => RejectKind::RestoreBlocked,
+                        }
+                    }
+                    _ => RejectKind::Failed,
+                };
                 return vec![HostEvent::ChatRejected {
-                    kind: RejectKind::Failed,
+                    kind,
                     thread_id,
                     reason: error.to_string(),
                 }];

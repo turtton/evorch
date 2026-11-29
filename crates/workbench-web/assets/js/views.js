@@ -816,7 +816,7 @@ export function threadView(ctx, threadId) {
 
   function renderMessages() {
     if (!history) return;
-    const messages = history.messages();
+    const messages = history.messages().filter((message) => message.role !== "turn_boundary");
     // An element is reused only within the snapshot it was made in: after a
     // snapshot the same run and index may name another message.
     const generation = ctx.store.snapshotMark();

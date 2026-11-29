@@ -1,0 +1,554 @@
+use super::*;
+use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+use workbench_protocol::{
+    commands::{CommandDisposition, CommandReply, ForkSeed},
+    envelope::{Provenance, Surface},
+    errors::{ErrorCode, WorkbenchError},
+    events::{SnapshotItem, Subscribe, SubscriptionScope, UiEvent},
+    namespaces::{
+        ConversationCommand, ConversationEvent, ConversationQuery, ConversationReply,
+        WorkspaceEvent,
+    },
+    queries::{HistoryDirection, ReadCommittedHistory},
+    views::{BranchOrigin, CommittedMessage, MessageRole},
+};
+
+struct BranchWorld {
+    project: cache::Project,
+    provider: cache::Provider,
+}
+
+impl BranchWorld {
+    async fn new() -> Self {
+        let project = cache::Project::new();
+        let user = project.root().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let store = SidebarStore::new(user.join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        document
+            .sidebar
+            .add_project(StateProject::new("p"), "repo", project.root())
+            .unwrap();
+        let other = project.root().join("another-project");
+        std::fs::create_dir(&other).unwrap();
+        document
+            .sidebar
+            .add_project(StateProject::new("other"), "other", &other)
+            .unwrap();
+        document
+            .sidebar
+            .create_thread(
+                StateThread::new("taken"),
+                StateProject::new("p"),
+                "ordinary thread",
+            )
+            .unwrap();
+        let lock = store.lock().unwrap();
+        store.write(&lock, &document).unwrap();
+        Self {
+            project,
+            provider: cache::Provider::new(false).await,
+        }
+    }
+
+    async fn open(&self, bus: Arc<event_bus::EventBus>) -> BootstrappedHost {
+        let root = self.project.root().canonicalize().unwrap();
+        let user = root.join("user");
+        let config = cache::configuration(&self.provider);
+        let model = workbench_host::bootstrap::models::compose_production_model(
+            &config,
+            &workbench_host::bootstrap::models::ProductionModel {
+                load_options: config::LoadOptions {
+                    user_config_dir: Some(user.clone()),
+                    ..Default::default()
+                },
+                credential_store: self.project.secrets.clone(),
+                bus,
+                env: Arc::new(routing::MapEnv::from_iter([(
+                    "MCP_CACHE_KEY",
+                    "fixture-key",
+                )])),
+                model_catalog_dir: Some(test_support::model_catalog_dir()),
+            },
+        )
+        .unwrap();
+        BootstrappedHost::open_with_test_seams(
+            BootstrapOptions {
+                config_dir: user,
+                project_root: root,
+                ownership_root: self.project.sockets().to_path_buf(),
+            },
+            TestSeams {
+                model,
+                sandbox: Arc::new(Unisolated),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn answer(&self, text: &str) {
+        self.provider.enqueue(vec![cache::Step::Text(text.into())]);
+    }
+}
+
+fn command(
+    core: &BootstrappedHost,
+    c: ConversationCommand,
+) -> Result<CommandReply, WorkbenchError> {
+    core.host
+        .lock()
+        .unwrap()
+        .handle_command(Command::Conversation(c), local_desktop())
+}
+
+fn branch_into(project: &str, thread: &str, point: &ForkSeed) -> ConversationCommand {
+    ConversationCommand::BranchThread {
+        project: ProjectId::new(project).unwrap(),
+        thread: ThreadId::new(thread).unwrap(),
+        fork_seed: point.clone(),
+    }
+}
+
+fn input(thread: &str, id: &str, text: &str) -> SendChat {
+    SendChat {
+        project: ProjectId::new("p").unwrap(),
+        thread: ThreadId::new(thread).unwrap(),
+        submission_id: SubmissionId::new(id).unwrap(),
+        composer_role: ComposerRole::Worker,
+        text: text.into(),
+        skills: vec![],
+        attachments: vec![],
+        model_preference: None,
+        fork_seed: None,
+    }
+}
+
+fn send(core: &BootstrappedHost, input: SendChat) -> workbench_protocol::ids::RunId {
+    let reply = command(core, ConversationCommand::SendChat(input)).unwrap();
+    assert_eq!(reply.disposition, CommandDisposition::Accepted);
+    reply.run_id.unwrap()
+}
+
+fn subscribe(core: &BootstrappedHost) -> workbench_host::subscriptions::Subscription {
+    core.host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap()
+}
+
+async fn boundary(
+    sub: &mut workbench_host::subscriptions::Subscription,
+    run: &workbench_protocol::ids::RunId,
+) -> CommittedMessage {
+    loop {
+        if let UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) =
+            sub.recv().await.unwrap().event
+            && message.run == *run
+            && message.role == MessageRole::TurnBoundary
+        {
+            return message;
+        }
+    }
+}
+
+fn history(core: &BootstrappedHost, thread: &str) -> Vec<CommittedMessage> {
+    let QueryReply::Conversation(ConversationReply::CommittedHistory(page)) = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_query(
+            &SessionId::new("read").unwrap(),
+            &Query::Conversation(ConversationQuery::ReadCommittedHistory(
+                ReadCommittedHistory {
+                    direction: HistoryDirection::Backward,
+                    thread: ThreadId::new(thread).unwrap(),
+                    run: None,
+                    page: PageRequest::default(),
+                },
+            )),
+            &local_desktop(),
+        )
+        .unwrap()
+    else {
+        panic!("expected committed history")
+    };
+    assert!(page.next_cursor.is_none());
+    page.items
+}
+
+fn db_counts(core: &BootstrappedHost) -> (u64, u64, u64, u64, u64) {
+    let db = rusqlite::Connection::open_with_flags(
+        &core.storage_config().db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM threads), (SELECT COUNT(*) FROM thread_runs), \
+        (SELECT COUNT(*) FROM run_contexts), (SELECT COUNT(*) FROM host_input_receipts), \
+        (SELECT COUNT(*) FROM host_chat_submissions)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .unwrap()
+}
+
+pub(super) fn assert_lane_cannot_be_branch_source(core: &BootstrappedHost, run: runtime::RunId) {
+    let point = ForkSeed {
+        source_run_id: workbench_protocol::ids::RunId::new(run.to_string()).unwrap(),
+        // Scope is rejected before a saved boundary is inspected.
+        context_len: workbench_protocol::wire::MessageCount(2),
+    };
+    let refused = command(core, branch_into("p", "not-a-lane-fork", &point)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("belongs to a lane"), "{refused:?}");
+    assert!(
+        core.runtime
+            .with_storage_reader(|db| db.thread("not-a-lane-fork"))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
+    let world = BranchWorld::new().await;
+    let bus = Arc::new(event_bus::EventBus::new(256));
+    let mut provider_events = bus.subscribe();
+    let mut core = world.open(bus).await;
+    let mut sub = subscribe(&core);
+    world.answer("S1 first source reply");
+    let source = send(&core, input("source", "s1", "S1 shared input"));
+    let first = boundary(&mut sub, &source).await;
+    world.answer("S2 source-only reply");
+    assert_eq!(
+        send(&core, input("source", "s2", "S2 source-only input")),
+        source
+    );
+    let second = boundary(&mut sub, &source).await;
+
+    let before = db_counts(&core);
+    let live_runs = core.runtime.list_agents().len();
+    let provider_count = world.provider.requests().len();
+    assert_eq!(provider_count, 2);
+    let rows = history(&core, "source");
+    let saved = rows
+        .iter()
+        .find(|row| row.role == MessageRole::TurnBoundary)
+        .unwrap();
+    assert_eq!(*saved, first);
+    let point = ForkSeed {
+        source_run_id: saved.run.clone(),
+        context_len: saved.context_len.unwrap(),
+    };
+    let branch = branch_into("p", "child", &point);
+    let reply = command(&core, branch.clone()).unwrap();
+    assert_eq!(reply, CommandReply::accepted());
+    assert_eq!(
+        command(&core, branch.clone()).unwrap().disposition,
+        CommandDisposition::AlreadyApplied
+    );
+    assert_eq!(
+        db_counts(&core),
+        (before.0 + 1, before.1, before.2, before.3, before.4)
+    );
+    assert_eq!(core.runtime.list_agents().len(), live_runs);
+    assert!(history(&core, "child").is_empty());
+    assert_eq!(world.provider.requests().len(), provider_count);
+    loop {
+        if let UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) =
+            sub.recv().await.unwrap().event
+            && thread.id.as_str() == "child"
+        {
+            assert_eq!(
+                thread.branch_origin,
+                Some(BranchOrigin {
+                    parent_thread: ThreadId::new("source").unwrap(),
+                    point: point.clone(),
+                })
+            );
+            assert!(thread.title.ends_with(" (fork)"));
+            break;
+        }
+    }
+
+    let different_point = ForkSeed {
+        context_len: second.context_len.unwrap(),
+        ..point.clone()
+    };
+    let unpublished = ForkSeed {
+        context_len: workbench_protocol::wire::MessageCount(point.context_len.get() + 1),
+        ..point.clone()
+    };
+    for (request, expected) in [
+        (
+            branch_into("p", "child", &different_point),
+            ErrorCode::Conflict,
+        ),
+        (branch_into("p", "taken", &point), ErrorCode::Conflict),
+        (branch_into("p", "source", &point), ErrorCode::Conflict),
+        (
+            branch_into("p", "bad", &unpublished),
+            ErrorCode::InvalidRequest,
+        ),
+        (branch_into("other", "bad", &point), ErrorCode::NotFound),
+        (
+            ConversationCommand::CreateExecution(SendChat {
+                fork_seed: Some(unpublished),
+                ..input("bad", "bad", "invalid")
+            }),
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            ConversationCommand::SendChat(SendChat {
+                fork_seed: Some(different_point),
+                ..input("child", "wrong-seed", "invalid")
+            }),
+            ErrorCode::Conflict,
+        ),
+        (
+            ConversationCommand::SendChat(SendChat {
+                composer_role: ComposerRole::Orchestrator,
+                ..input("child", "wrong-role", "invalid")
+            }),
+            ErrorCode::InvalidRequest,
+        ),
+    ] {
+        assert_eq!(command(&core, request).unwrap_err().code, expected);
+    }
+    assert_eq!(
+        db_counts(&core),
+        (before.0 + 1, before.1, before.2, before.3, before.4)
+    );
+    assert_eq!(world.provider.requests().len(), 2);
+
+    world.answer("F1 first branch reply");
+    let f1 = input("child", "f1", "F1 branch-only input");
+    let child = send(&core, f1.clone());
+    boundary(&mut sub, &child).await;
+    assert_eq!(
+        command(&core, branch).unwrap().disposition,
+        CommandDisposition::AlreadyApplied
+    );
+    let duplicate = command(&core, ConversationCommand::SendChat(f1)).unwrap();
+    assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
+    assert_eq!(duplicate.run_id, Some(child.clone()));
+    assert_eq!(world.provider.requests().len(), 3);
+    world.answer("F2 second branch reply");
+    assert_eq!(
+        send(&core, input("child", "f2", "F2 branch-only input")),
+        child
+    );
+    boundary(&mut sub, &child).await;
+    world.answer("S3 third source reply");
+    assert_eq!(
+        send(&core, input("source", "s3", "S3 source-only input")),
+        source
+    );
+    boundary(&mut sub, &source).await;
+
+    let requests = world.provider.requests();
+    assert_eq!(requests.len(), 5);
+    let [s1, s2, f1, f2, s3] = requests.as_slice() else {
+        unreachable!()
+    };
+    for (prior, next) in [(s1, s2), (s1, f1), (f1, f2), (s2, s3)] {
+        assert_append_only(CacheProtocol::OpenAi, prior, next).unwrap();
+    }
+    let mut through_boundary = s2.clone();
+    let messages = through_boundary["messages"].as_array_mut().unwrap();
+    let next = messages.pop().unwrap();
+    assert_eq!(next["role"], "user");
+    assert!(next.to_string().contains("S2 source-only input"));
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert!(last.to_string().contains("S1 first source reply"));
+    assert_append_only(CacheProtocol::OpenAi, &through_boundary, f1).unwrap();
+    assert!(!f2["messages"].to_string().contains("S2 source-only"));
+    assert!(!s3["messages"].to_string().contains("branch-only"));
+    assert!(f1["messages"].to_string().contains("F1 branch-only input"));
+    assert!(f2["messages"].to_string().contains("F2 branch-only input"));
+    assert!(s3["messages"].to_string().contains("S3 source-only input"));
+
+    let mut usage = vec![];
+    completed(&mut provider_events, &mut usage, source.as_str(), 3).await;
+    completed(&mut provider_events, &mut usage, child.as_str(), 2).await;
+    let by_run = |run: &str| {
+        usage
+            .iter()
+            .filter_map(|(id, input, cached)| {
+                (id.as_deref() == Some(run)).then_some((*input, *cached))
+            })
+            .collect::<Vec<_>>()
+    };
+    let s = by_run(source.as_str());
+    let f = by_run(child.as_str());
+    eprintln!("production (input, cached): source={s:?}; fork={f:?}");
+    assert!(f[0].1 > s[0].0 && s[0].0 > 0, "source={s:?}; fork={f:?}");
+    assert!(
+        s[1].1 >= s[0].0 && s[2].1 >= s[1].0 && f[1].1 >= f[0].0,
+        "source={s:?}; fork={f:?}"
+    );
+    world.provider.assert_drained();
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
+    let world = BranchWorld::new().await;
+    let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
+    let mut sub = subscribe(&core);
+    world.answer("original reply nevertheless stays on the source");
+    let root = send(&core, input("source", "start", "history before cold fork"));
+    let point = ForkSeed {
+        source_run_id: root.clone(),
+        context_len: boundary(&mut sub, &root).await.context_len.unwrap(),
+    };
+    let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
+    db.execute("INSERT INTO thread_runs(run_id, thread_id, root_run_id, depth) VALUES ('subagent', 'source', ?1, 1)", [root.as_str()]).unwrap();
+    let subagent = ForkSeed {
+        source_run_id: workbench_protocol::ids::RunId::new("subagent").unwrap(),
+        ..point.clone()
+    };
+    assert_eq!(
+        command(&core, branch_into("p", "not-a-subagent-fork", &subagent))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+    drop(db);
+    let request = branch_into("p", "unsent", &point);
+    command(&core, request.clone()).unwrap();
+    let db_path = core.storage_config().db_path.clone();
+    drop(sub);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    // Simulate a durable sidebar save whose lineage mirror never reached SQLite.
+    rusqlite::Connection::open(&db_path).unwrap().execute(
+        "UPDATE threads SET lineage_kind=NULL, parent_thread_id=NULL, fork_point_run_id=NULL, fork_point_context_len=NULL WHERE thread_id='unsent'",
+        [],
+    ).unwrap();
+    let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
+    let mut sub = subscribe(&core);
+    let child = sub
+        .started
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SnapshotItem::Thread(t) if t.id.as_str() == "unsent" => Some(t),
+            _ => None,
+        })
+        .expect("the unopened branch is in the cold snapshot");
+    assert_eq!(
+        child.branch_origin,
+        Some(BranchOrigin {
+            parent_thread: ThreadId::new("source").unwrap(),
+            point: point.clone(),
+        })
+    );
+    assert!(history(&core, "unsent").is_empty());
+    assert_eq!(world.provider.requests().len(), 1);
+    // A previous attempt may have installed the root binding and died before
+    // saving any context. The binding alone must not suppress the branch seed.
+    let stale_root = "00000000-0000-4000-8000-000000000041";
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE threads SET root_run_id=?1 WHERE thread_id='unsent'",
+            [stale_root],
+        )
+        .unwrap();
+    let initial = input("unsent", "new-client", "first input after boot");
+    world.answer("answer to the persisted branch");
+    let run = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(
+            Command::Conversation(ConversationCommand::SendChat(initial)),
+            Provenance::human(
+                Surface::Web,
+                workbench_protocol::ids::ClientId::new("new-client").unwrap(),
+            ),
+        )
+        .unwrap()
+        .run_id
+        .unwrap();
+    boundary(&mut sub, &run).await;
+    assert_eq!(
+        command(&core, request).unwrap().disposition,
+        CommandDisposition::AlreadyApplied
+    );
+    let requests = world.provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("original reply nevertheless")
+    );
+    core.runtime
+        .with_storage_reader(|db| {
+            assert!(db.run_context_meta(stale_root)?.is_none());
+            assert!(db.run_context_meta(run.as_str())?.is_some());
+            let runs = db.runs_of_thread("unsent")?;
+            assert_eq!(
+                runs.iter()
+                    .filter(|r| r.run_id != stale_root)
+                    .map(|r| r.run_id.as_str())
+                    .collect::<Vec<_>>(),
+                [run.as_str()],
+            );
+            Ok::<_, storage::StorageError>(())
+        })
+        .unwrap()
+        .unwrap();
+
+    command(
+        &core,
+        branch_into("p", "unstarted-with-deleted-source", &point),
+    )
+    .unwrap();
+    drop(sub);
+    core.shutdown().await.unwrap();
+    drop(core);
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute("INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('source','test-family',1)", []).unwrap();
+    db.execute("INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES (?1,'source','test-family')", [root.as_str()]).unwrap();
+    drop(db);
+    let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
+    assert_eq!(
+        command(&core, branch_into("p", "cannot-fork-deleted", &point))
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    let refused = command(
+        &core,
+        ConversationCommand::SendChat(input(
+            "unstarted-with-deleted-source",
+            "blocked",
+            "must not start unseeded",
+        )),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotFound);
+    let child = core
+        .runtime
+        .with_storage_reader(|db| db.thread("unstarted-with-deleted-source"))
+        .unwrap()
+        .flatten()
+        .unwrap();
+    assert!(child.root_run_id.is_none());
+    assert_eq!(world.provider.requests().len(), 2);
+    core.shutdown().await.unwrap();
+}
