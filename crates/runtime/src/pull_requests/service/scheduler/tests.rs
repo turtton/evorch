@@ -81,6 +81,34 @@ async fn explicit_refresh_survives_an_in_flight_failure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_link_already_covered_by_an_in_flight_poll_does_not_force_another() {
+    let world = World::new();
+    let process = world.process(enabled());
+    process.service.shutdown_and_drain().await.unwrap();
+    let inner = process.service.inner();
+    inner.shutdown.send_replace(false);
+    // Recreate the ordering where the scheduler has observed the persisted link
+    // and started its poll before the link command registers the fetch.
+    process.link_directly("t1", 1);
+    let answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let flight = inner.lock().flights[&key(1)].clone();
+    answer.arrived().await;
+    assert!(!process.link("t1", 1).await.changed);
+
+    answer.release_ok(open_passing(1));
+    assert!(matches!(
+        flight.wait().await,
+        FlightOutcome::Committed { stored: true, .. }
+    ));
+    inner.round().await;
+    assert!(
+        inner.lock().flights.is_empty(),
+        "completion before the next round must not turn the same link into a second fetch"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn repeated_producer_notifications_resume_one_pending_fetch_without_self_retriggering() {
     let world = World::new();
     let process = world.process(enabled());
