@@ -505,7 +505,7 @@ pub struct ThreadDetail {
 pub enum WorkspaceReply {
     Projects(Page<ProjectSummary>),
     Threads(Page<ThreadSummary>),
-    Thread(ThreadView),
+    Thread(Box<ThreadView>),
     ProjectAccess(Box<ProjectAccessView>),
     Families(Page<FamilyView>),
     Retention(Page<RetentionEntry>),

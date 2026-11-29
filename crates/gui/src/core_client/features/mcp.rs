@@ -15,16 +15,14 @@
 //! part of any state this feature keeps, and nothing it displays contains one.
 use super::{Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply};
 use crate::mcp_settings::{
-    DraftTransport, DraftValue, DraftValueKind, McpServerDraft, SecretTarget,
+    DraftTransport, DraftValue, DraftValueKind, MCP_ROLE_KEYS, McpServerDraft, SecretTarget,
 };
 use crate::theme::icons;
 use crate::theme::text::{muted, section};
 use crate::theme::tokens::palette;
 use crate::theme::widgets::{accessible, icon_button, primary_button, spinner, status_dot};
-use config::mcp::{MCP_ROLE_KEYS, McpServerEntry, McpSource};
 use egui::{Color32, RichText, Ui};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use workbench_host::areas::mcp::{config_definition, describe, wire_definition};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     errors::ErrorCode,
@@ -230,17 +228,54 @@ pub fn row_actions(view: &McpServerView) -> RowActions {
     }
 }
 
-/// The draft form's entry for `view` (the form works on the runtime's types).
-fn entry_of(view: &McpServerView) -> McpServerEntry {
-    McpServerEntry {
-        source: match view.origin {
-            McpOrigin::ImportedJson => McpSource::ImportedJson,
-            McpOrigin::ProjectToml => McpSource::ProjectToml,
-        },
-        imported_exists: view.imported_exists,
-        definition: view.definition.clone().map(config_definition),
-        tombstone: view.tombstone,
-        diagnostics: Vec::new(),
+/// Project, kind and server a command stands for, to find its operation again
+/// when the answer arrives.
+fn describe(command: &McpCommand) -> (Option<ProjectId>, McpOperationKind, Option<String>) {
+    use McpOperationKind as K;
+    match command {
+        McpCommand::Refresh(c) => (Some(c.project.clone()), K::Refresh, None),
+        McpCommand::SaveOverride(c) => (
+            Some(c.project.clone()),
+            K::SaveOverride,
+            Some(c.mutation.server_id().to_owned()),
+        ),
+        McpCommand::SetEnabled(c) => (
+            Some(c.scope.project.clone()),
+            K::SetEnabled,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::PreviewApproval(c) => (
+            Some(c.scope.project.clone()),
+            K::PreviewApproval,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::ConfirmApproval(c) => (
+            Some(c.scope.project.clone()),
+            K::ConfirmApproval,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::RevokeApproval(c) => (
+            Some(c.scope.project.clone()),
+            K::RevokeApproval,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::TestConnection(c) => (
+            Some(c.scope.project.clone()),
+            K::TestConnection,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::SaveSecret(c) => (
+            Some(c.scope.project.clone()),
+            K::SaveSecret,
+            Some(c.scope.server_id.clone()),
+        ),
+        McpCommand::DeleteSecret(c) => (
+            Some(c.scope.project.clone()),
+            K::DeleteSecret,
+            Some(c.scope.server_id.clone()),
+        ),
+        // Never started as an operation of its own.
+        McpCommand::CancelOperation(_) => (None, K::TestConnection, None),
     }
 }
 
@@ -1215,7 +1250,7 @@ impl McpFeature {
             self.editor = Some(Editor::new(
                 project.clone(),
                 settings.revision.clone(),
-                McpServerDraft::from_entry(&id, &entry_of(server)),
+                McpServerDraft::from_view(server),
             ));
         }
         if server.definition.is_some() {
@@ -1595,7 +1630,7 @@ impl McpFeature {
             .definition()
             .map(|(id, definition)| McpMutation::Upsert {
                 server_id: id.clone(),
-                definition: wire_definition(definition),
+                definition: definition.clone(),
             });
         if let Some((_, name, value)) = secret_request {
             editor.secret = None;
@@ -1725,7 +1760,7 @@ impl McpFeature {
                 expected_revision: revision,
                 mutation: McpMutation::Upsert {
                     server_id: server.clone(),
-                    definition: wire_definition(&definition),
+                    definition: definition.clone(),
                 },
             })),
             operation,

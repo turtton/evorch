@@ -5,7 +5,9 @@
 //! lookup in host declarations, not a trust declaration or a request to add
 //! project settings.
 use crate::{
-    commands::{AttachmentRef, ContinueChat, SendChat, SubmitGoal, ThreadTarget, WithdrawFollowUp},
+    commands::{
+        AttachmentRef, ContinueChat, ForkSeed, SendChat, SubmitGoal, ThreadTarget, WithdrawFollowUp,
+    },
     handshake::{Capability, WireLimits},
     ids::{AttachmentId, ProjectId, ThreadId},
     queries::{ReadCommittedHistory, ThreadQuery},
@@ -27,6 +29,7 @@ pub const MAX_PROJECT_ROOT_BYTES: usize = 4096;
 pub const COMMAND_OPERATIONS: &[&str] = &[
     "resolve_project",
     "create_execution",
+    "branch_thread",
     "create_goal",
     "begin_attachment",
     "append_attachment",
@@ -62,6 +65,12 @@ pub enum ConversationCommand {
     },
     /// Client-generated ids make the first human input correlatable by receipt.
     CreateExecution(SendChat),
+    /// Reserve a destination at an existing turn without submitting any input.
+    BranchThread {
+        project: ProjectId,
+        thread: ThreadId,
+        fork_seed: ForkSeed,
+    },
     /// Start the desktop team/goal entry point without a synthetic chat prompt.
     CreateGoal(SubmitGoal),
     BeginAttachment {
@@ -100,6 +109,7 @@ impl ConversationCommand {
         match self {
             Self::ResolveProject { .. }
             | Self::CreateExecution(_)
+            | Self::BranchThread { .. }
             | Self::CreateGoal(_)
             | Self::BeginAttachment { .. }
             | Self::AppendAttachment { .. }
@@ -119,6 +129,7 @@ impl ConversationCommand {
             }
             Self::CreateExecution(chat) | Self::SendChat(chat) => chat.validate(),
             Self::CreateGoal(goal) => goal.validate(),
+            Self::BranchThread { fork_seed, .. } => fork_seed.validate(),
             Self::ContinueChat(chat) => {
                 if chat.model_preference.is_some() {
                     Err(ValidationError::OutOfRange {

@@ -10,6 +10,8 @@ use workbench_protocol::{
     ids::ThreadId,
 };
 
+mod branch;
+
 use crate::commands::{ContinueInput, HostCommand};
 use crate::ingress::{CommandHost, composer_role};
 use workbench_protocol::namespaces::ExecutionCommand;
@@ -30,6 +32,13 @@ impl CommandHost {
     ) -> Result<CommandReply, WorkbenchError> {
         let result = match input {
             ConversationCommand::SendChat(send) => return self.send_chat(&send, provenance),
+            ConversationCommand::BranchThread {
+                project,
+                thread,
+                fork_seed,
+            } => {
+                return self.branch_thread(&project, &thread, &fork_seed);
+            }
             ConversationCommand::WithdrawFollowUp(withdraw) => {
                 return self.withdraw_follow_up(&withdraw);
             }

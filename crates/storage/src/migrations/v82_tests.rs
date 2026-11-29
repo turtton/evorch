@@ -33,10 +33,7 @@ fn a_ready_index_is_invalidated_and_presentations_are_watched() {
     .unwrap();
     let before = int(&c, "SELECT generation FROM history_control");
     apply_up_to(&c, 82).unwrap();
-    assert_eq!(
-        int(&c, "SELECT reducer_version FROM history_control"),
-        crate::history::index::REDUCER_VERSION
-    );
+    assert_eq!(int(&c, "SELECT reducer_version FROM history_control"), 5);
     assert_eq!(
         int(&c, "SELECT generation FROM history_control"),
         before + 1

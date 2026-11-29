@@ -45,7 +45,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-workbench-host = { path = "../workbench-host" }
 workbench-protocol = { path = "../workbench-protocol" }
 workbench-client = { path = "../workbench-client" }
 core-instance = { path = "../core-instance" }

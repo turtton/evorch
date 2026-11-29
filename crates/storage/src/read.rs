@@ -914,6 +914,26 @@ impl Database {
         crate::for_each_committed_event_of_run(&self.conn, run, through, visit)
     }
 
+    /// Whether this run published the requested completed turn. Only this run's
+    /// boundary payloads are decoded, without holding a read across other checks.
+    pub fn has_turn_boundary(&self, run: &str, count: u64) -> Result<bool, StorageError> {
+        use event_bus::{EventKind, LifecycleEvent};
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM events WHERE run_id=?1 AND +kind='Lifecycle' AND +subkind='TurnCompleted' ORDER BY id DESC",
+        )?;
+        let ids = stmt
+            .query_map(rusqlite::params![run], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            let (kind, _) = crate::history::index::source_kind(&self.conn, id)?;
+            if matches!(kind, EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, context_len }) if run_id == run && context_len == count)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// See [`crate::max_committed_id`].
     ///
     /// # Errors

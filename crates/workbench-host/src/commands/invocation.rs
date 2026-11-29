@@ -47,13 +47,9 @@ impl CommandService {
             ..RunConfig::default()
         };
         config.memory = self.capture_memory(config.project_root.as_deref());
-        let _guard = self.handle.enter();
         let run_id = self
-            .runtime
-            .delegate_chat_seeded(&run.thread, run.role, run.prompt, config, None)
-            .map_err(|error| {
-                crate::ingress::reject_error(RejectKind::Failed, &error.to_string())
-            })?;
+            .start_chat_root(&run.thread, run.role, run.prompt, config, None)
+            .map_err(|(kind, reason)| crate::ingress::reject_error(kind, &reason))?;
         self.bindings
             .thread_roots
             .insert(run.thread.clone(), run.project_root);

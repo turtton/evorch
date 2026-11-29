@@ -60,6 +60,7 @@ fn thread_summary() -> ThreadSummary {
         title: "t".to_owned(),
         state: ThreadState::Idle,
         lead_thread: None,
+        branch_origin: None,
         revision: 1.into(),
         updated_at: 1.into(),
     }

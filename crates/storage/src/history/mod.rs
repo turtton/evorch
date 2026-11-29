@@ -37,7 +37,7 @@ pub fn part_progress(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
     Assistant,
@@ -46,6 +46,7 @@ pub enum Role {
     Notice,
     Error,
     Artifacts,
+    TurnBoundary,
 }
 
 impl Role {
@@ -58,6 +59,7 @@ impl Role {
             Self::Notice => "notice",
             Self::Error => "error",
             Self::Artifacts => "artifacts",
+            Self::TurnBoundary => "turn_boundary",
         }
     }
 
@@ -70,6 +72,7 @@ impl Role {
             "notice" => Self::Notice,
             "error" => Self::Error,
             "artifacts" => Self::Artifacts,
+            "turn_boundary" => Self::TurnBoundary,
             _ => return None,
         })
     }
@@ -82,6 +85,7 @@ pub struct Message {
     pub parts: Vec<(String, bool)>,
     pub tool: Option<ToolRow>,
     pub presentation: Option<PresentationRow>,
+    pub context_len: Option<u64>,
 }
 
 /// Merge adjacent plain parts; a deferred body reference always stands alone.
@@ -104,6 +108,8 @@ pub struct Reducer {
     pub initial_receipt: bool,
     pub first_prompt: Option<Key>,
     pub last_assistant: Option<Key>,
+    #[serde(default)]
+    last_boundary: u64,
 }
 
 impl Reducer {
@@ -141,6 +147,9 @@ impl Reducer {
                 (Role::Assistant, parts)
             } else {
                 let committed = rows::committed(kind, tokenized, start)?;
+                if let Some(count) = committed.context_len {
+                    return self.turn_boundary(count);
+                }
                 tool = committed.tool;
                 presentation = committed.presentation;
                 (committed.role, committed.parts)
@@ -172,6 +181,9 @@ impl Reducer {
     }
     /// The message of a row restored from its sources, which is never a first prompt or a final result.
     pub fn assemble(&mut self, row: Committed<'_>) -> Option<Message> {
+        if let Some(count) = row.context_len {
+            return self.turn_boundary(count);
+        }
         self.build(
             row.role,
             row.parts,
@@ -180,6 +192,24 @@ impl Reducer {
             false,
             false,
         )
+    }
+    fn turn_boundary(&mut self, count: u64) -> Option<Message> {
+        // A run appends to its non-system context, even when the provider view
+        // is compacted. Reissuing a saved boundary must not allocate a row.
+        if count <= self.last_boundary {
+            return None;
+        }
+        self.last_boundary = count;
+        let index = self.next;
+        self.next += 1;
+        Some(Message {
+            index,
+            role: Role::TurnBoundary,
+            parts: vec![],
+            tool: None,
+            presentation: None,
+            context_len: Some(count),
+        })
     }
     fn build(
         &mut self,
@@ -236,6 +266,7 @@ impl Reducer {
             parts: normalized,
             tool,
             presentation,
+            context_len: None,
         };
         self.next += 1;
         Some(raw)

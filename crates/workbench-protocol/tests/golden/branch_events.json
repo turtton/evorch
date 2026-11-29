@@ -1,0 +1,46 @@
+{
+  "branch_summary": {
+    "payload": {
+      "payload": {
+        "thread": {
+          "branch_origin": {
+            "parent_thread": "thr-1",
+            "point": {
+              "context_len": "2",
+              "source_run_id": "run-1"
+            }
+          },
+          "id": "thr-fork",
+          "project": "proj-1",
+          "revision": "12",
+          "state": "waiting_for_user",
+          "title": "Fix login",
+          "updated_at": "1793799134000"
+        }
+      },
+      "type": "thread_changed"
+    },
+    "type": "workspace"
+  },
+  "turn_boundary": {
+    "payload": {
+      "payload": {
+        "message": {
+          "content": {
+            "payload": {
+              "text": ""
+            },
+            "type": "inline"
+          },
+          "context_len": "2",
+          "index": "18",
+          "role": "turn_boundary",
+          "run": "run-1",
+          "thread": "thr-1"
+        }
+      },
+      "type": "message_committed"
+    },
+    "type": "conversation"
+  }
+}

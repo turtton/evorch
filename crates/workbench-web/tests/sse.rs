@@ -311,6 +311,7 @@ async fn a_byte_budget_overflow_is_also_slow() {
                     title: "t".repeat(300 * 1024),
                     state: workbench_protocol::views::ThreadState::Idle,
                     lead_thread: None,
+                    branch_origin: None,
                     revision: 1.into(),
                     updated_at: 1.into(),
                 },

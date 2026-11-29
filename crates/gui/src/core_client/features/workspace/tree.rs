@@ -587,6 +587,7 @@ mod tests {
             title: format!("summary {id}"),
             state: ThreadState::Idle,
             lead_thread: None,
+            branch_origin: None,
             revision: Revision(1),
             updated_at: UnixMillis(updated),
         }

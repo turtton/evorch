@@ -1,4 +1,19 @@
 {
+  "branched_thread": {
+    "branch_origin": {
+      "parent_thread": "thr-1",
+      "point": {
+        "context_len": "2",
+        "source_run_id": "run-1"
+      }
+    },
+    "id": "thr-fork",
+    "project": "proj-1",
+    "revision": "12",
+    "state": "waiting_for_user",
+    "title": "Fix login",
+    "updated_at": "1793799134000"
+  },
   "thread_summary": {
     "id": "thr-1",
     "lead_thread": "thr-lead",
