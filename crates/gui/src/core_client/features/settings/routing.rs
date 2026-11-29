@@ -15,9 +15,9 @@ use crate::theme::{
 };
 use egui::{Margin, vec2};
 
-/// What a route's controls ask of Model Settings beyond editing the draft.
+/// What a route's controls ask of Model Settings.
 pub(super) enum RouteAction {
-    /// Delete the saved route `key` (after its confirmation).
+    /// Delete the saved route `key` (after confirmation) or drop the unsaved route.
     Delete(String),
 }
 
@@ -317,7 +317,7 @@ fn card(
                         if !editable {
                             ui.disable();
                         }
-                        row_right(ui, model, state, info, open);
+                        action = row_right(ui, model, state, info, open);
                     },
                 );
                 named_row(&response, &format!("Route {}", info.name));
@@ -372,16 +372,22 @@ fn closed_row_left(ui: &mut egui::Ui, info: &RouteInfo, open: bool) {
 /// one the rename and delete icons (drawn right to left, so these come first).
 fn row_right(
     ui: &mut egui::Ui,
-    model: &mut RoutingSettingsModel,
+    model: &RoutingSettingsModel,
     state: &mut RoutingUi,
     info: &RouteInfo,
     open: bool,
-) {
+) -> Option<RouteAction> {
+    let mut action = None;
     if open {
-        if icon_button(ui, icons::TRASH, &format!("Delete route {}", info.name)).clicked() {
+        let delete = ui
+            .add_enabled_ui(!model.route_is_unconfirmed(&info.key), |ui| {
+                icon_button(ui, icons::TRASH, &format!("Delete route {}", info.name))
+            })
+            .inner
+            .on_disabled_hover_text("Discard the unconfirmed edits before deleting this route.");
+        if delete.clicked() {
             if info.new {
-                model.discard_route(&info.key);
-                state.stop_editing(&info.key);
+                action = Some(RouteAction::Delete(info.key.clone()));
             } else {
                 state.confirm_delete = Some(info.key.clone());
             }
@@ -424,6 +430,7 @@ fn row_right(
             route_chip(ui, user);
         }
     }
+    action
 }
 
 fn card_body(
@@ -464,6 +471,11 @@ fn card_body(
                 info.implicit_users.join(", ")
             ),
         );
+    }
+    if state.confirm_delete.as_deref() == Some(info.key.as_str())
+        && model.route_is_unconfirmed(&info.key)
+    {
+        state.confirm_delete = None;
     }
     if state.confirm_delete.as_deref() == Some(info.key.as_str()) {
         ui.horizontal_wrapped(|ui| {

@@ -292,6 +292,10 @@ impl RoutingSettingsModel {
         }
     }
 
+    pub fn route_is_unconfirmed(&self, key: &str) -> bool {
+        self.unconfirmed.contains(key)
+    }
+
     /// Adds a route under a name that is free, to be renamed and saved. It is the open one.
     pub fn add_draft_route(&mut self) -> String {
         let taken = |name: &str| {

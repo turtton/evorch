@@ -1692,6 +1692,69 @@ fn recreating_the_old_name_does_not_confirm_a_rename_or_move_other_drafts() {
 }
 
 #[test]
+fn a_reread_does_not_allow_deleting_an_unconfirmed_route_draft() {
+    for new in [false, true] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        let key = if new {
+            add_route(&mut screen, "faster");
+            "new-route"
+        } else {
+            open_route(&mut screen, "fast");
+            click(&mut screen, "Delete route fast");
+            screen.get_by_label("Delete route");
+            click(&mut screen, "Rename route fast");
+            type_into(&mut screen, "Logical model name", "faster");
+            click(&mut screen, "Accept name");
+            "fast"
+        };
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+        answer(
+            &mut screen,
+            tag,
+            FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+        );
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+
+        assert!(disabled(&screen, "Delete route faster"));
+        assert!(screen.query_by_label("Delete route").is_none());
+        assert!(asked(&mut screen).is_empty());
+
+        let modal = settings(&mut screen).modal.as_mut().unwrap();
+        assert!(modal.delete_route(key).is_none());
+        assert_eq!(
+            modal.routing.as_ref().unwrap().model.shown_name(key),
+            "faster"
+        );
+        assert!(modal.dirty());
+
+        click(&mut screen, "Discard");
+        assert!(screen.query_by_label("Route faster").is_none());
+        if new {
+            add_route(&mut screen, "another");
+            assert!(!disabled(&screen, "Delete route another"));
+            click(&mut screen, "Delete route another");
+            assert!(screen.query_by_label("Route another").is_none());
+            assert!(asked(&mut screen).is_empty());
+        } else {
+            assert!(!disabled(&screen, "Delete route fast"));
+            click(&mut screen, "Delete route fast");
+            click(&mut screen, "Delete route");
+            let SettingsCommand::DeleteRoute(delete) = typed_save(&mut screen) else {
+                panic!("expected the intended delete after discarding the rename");
+            };
+            assert_eq!(delete.name, "fast");
+            assert_eq!(delete.expected_revision, revision('f'));
+        }
+    }
+}
+
+#[test]
 fn recreating_a_deleted_route_shows_the_route_and_an_unconfirmed_save() {
     let mut screen = loaded_with(DOCUMENT, None);
     let mut initial = bindings_view('a');

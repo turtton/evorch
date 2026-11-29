@@ -983,25 +983,24 @@ impl Modal {
         }
     }
 
-    fn delete_route(&mut self, key: &str) -> Option<ModalSave> {
+    pub(super) fn delete_route(&mut self, key: &str) -> Option<ModalSave> {
         if self.syncing() || self.needs_review() {
             return None;
         }
         let routing = self.routing.as_mut()?;
+        if routing.model.route_is_unconfirmed(key) {
+            return None;
+        }
+        if routing.model.route_is_new(key) {
+            // Not saved: there is nothing in the file to delete.
+            routing.model.discard_route(key);
+            self.routing_ui.stop_editing(key);
+            return None;
+        }
         if routing.model.conflict.is_some() {
             return None;
         }
         routing.model.validation_error = None;
-        if routing.model.route_is_new(key) {
-            // Not saved: there is nothing in the file to delete.
-            routing.model.routes.remove(key);
-            routing.model.route_name_edits.remove(key);
-            if routing.model.selected.as_deref() == Some(key) {
-                routing.model.selected = None;
-            }
-            self.routing_ui.stop_editing(key);
-            return None;
-        }
         Some(ModalSave {
             job: ModalJob::RouteDeleted(key.to_owned()),
             command: ModalCommand::DeleteRoute {
