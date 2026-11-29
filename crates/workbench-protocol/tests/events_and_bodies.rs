@@ -5,6 +5,8 @@ mod common;
 use common::*;
 use workbench_protocol::events::*;
 use workbench_protocol::ids::BodyId;
+use workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES;
+use workbench_protocol::namespaces::ConversationEvent;
 use workbench_protocol::validation::ValidationError;
 use workbench_protocol::views::*;
 use workbench_protocol::wire::*;
@@ -53,6 +55,37 @@ fn only_resync_and_close_end_a_subscription() {
         })
         .collect();
     assert_eq!(ending, expected);
+}
+
+#[test]
+fn composing_replacements_use_the_inline_utf8_byte_limit_and_round_trip() {
+    let exact = "🙂".repeat(MAX_INLINE_MESSAGE_BYTES / "🙂".len());
+    for text in [
+        None,
+        Some(String::new()),
+        Some("\n\u{1b}\0".into()),
+        Some(exact.clone()),
+    ] {
+        let update = ConversationEvent::ComposingChanged {
+            thread: thread(),
+            run: run(),
+            text,
+        };
+        update.validate().unwrap();
+        let event = UiEvent::Conversation(update);
+        let json = serde_json::to_vec(&event).unwrap();
+        assert_eq!(serde_json::from_slice::<UiEvent>(&json).unwrap(), event);
+        assert!(!event.ends_subscription());
+    }
+    assert!(
+        ConversationEvent::ComposingChanged {
+            thread: thread(),
+            run: run(),
+            text: Some(exact + "x"),
+        }
+        .validate()
+        .is_err()
+    );
 }
 
 const TEXT: &str = "aé日🙂z"; // 1 + 2 + 3 + 4 + 1 = 11 bytes

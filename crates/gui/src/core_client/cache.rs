@@ -6,10 +6,10 @@ use workbench_protocol::namespaces::{
     QuestionsEvent, WorkspaceEvent,
 };
 
-use super::tool_activity::LiveTools;
+use super::{composing::Composing, tool_activity::LiveTools};
 use workbench_protocol::{
     events::{CursorDecision, CursorTracker, EventCursor, EventEnvelope, SnapshotItem, UiEvent},
-    ids::PageCursor,
+    ids::{PageCursor, RunId, ThreadId},
     views::*,
 };
 
@@ -51,6 +51,7 @@ pub struct Cache {
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
     pub live_tools: LiveTools,
+    pub(super) composing: Composing,
     pub approval_inputs: BTreeMap<String, String>,
     cursor: Option<CursorTracker>,
 }
@@ -182,6 +183,15 @@ impl Cache {
         self.cursor.as_ref().map(CursorTracker::last)
     }
 
+    /// Replaces a run's display-only preview. Also used by the visual fixture.
+    pub fn replace_composing(&mut self, thread: ThreadId, run: RunId, text: Option<String>) {
+        self.composing.replace(thread, run, text);
+    }
+
+    pub fn composing_text(&self, thread: &ThreadId, run: &RunId) -> Option<&str> {
+        self.composing.text(thread, run)
+    }
+
     /// False means this projection cannot be continued and needs a fresh cut.
     pub fn event(&mut self, envelope: EventEnvelope) -> bool {
         self.event_delivering(envelope, |_| {})
@@ -196,15 +206,20 @@ impl Cache {
         deliver: impl FnOnce(&UiEvent),
     ) -> bool {
         if envelope.event.ends_subscription() {
+            self.composing.clear();
             return false;
         }
         let Some(cursor) = &mut self.cursor else {
+            self.composing.clear();
             return false;
         };
         match cursor.observe(envelope.cursor) {
             CursorDecision::Duplicate => return true,
             CursorDecision::Deliver => deliver(&envelope.event),
-            _ => return false,
+            CursorDecision::EpochMismatch => {
+                self.composing.clear();
+                return false;
+            }
         }
         match envelope.event {
             UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { .. }) => (),
@@ -252,7 +267,13 @@ impl Cache {
             UiEvent::Conversation(ConversationEvent::InputReceiptChanged { receipt }) => {
                 self.merge_receipt(receipt);
             }
+            UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, run, text }) => {
+                self.replace_composing(thread, run, text);
+            }
             UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                if message.role == MessageRole::Assistant {
+                    self.replace_composing(message.thread.clone(), message.run.clone(), None);
+                }
                 self.live_tools_committed(std::iter::once(&message));
                 if let Some(messages) = self.run_history.get_mut(message.run.as_str()) {
                     upsert(messages, message.clone());
