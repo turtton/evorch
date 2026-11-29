@@ -1,27 +1,165 @@
 //! Read-only shell jobs in the execution panel. Output lives only for the selection.
-use std::collections::{BTreeMap, VecDeque};
+use super::tool_activity::Clock;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
 use workbench_protocol::{
     ids::{RunId, ThreadId},
     namespaces::execution::{ExecutionEvent, shell::*},
 };
 
 pub(crate) type JobKey = (RunId, String);
+/// When this client saw a job run. The protocol carries no job timestamps, so the time shown
+/// is the one observed here; `started` is only set for a job first seen running.
+#[derive(Clone, Copy)]
+struct Observed {
+    started: Option<Instant>,
+    ended: Option<Instant>,
+}
 #[derive(Default, Clone)]
 pub struct JobCatalog {
     pub(crate) jobs: BTreeMap<JobKey, ShellJobView>,
     terminal: VecDeque<JobKey>,
+    observed: BTreeMap<JobKey, Observed>,
+    clock: Clock,
 }
 impl JobCatalog {
+    #[cfg(test)]
+    pub fn with_clock(clock: Clock) -> Self {
+        Self {
+            clock,
+            ..Self::default()
+        }
+    }
     pub fn insert(&mut self, job: ShellJobView) {
         let key = (job.run.clone(), job.job_uid.clone());
-        if job.state != ShellJobState::Running && !self.terminal.contains(&key) {
-            self.terminal.push_back(key.clone());
+        let running = job.state == ShellJobState::Running;
+        let now = self.clock.now();
+        let seen = self.observed.entry(key.clone()).or_insert(Observed {
+            started: running.then_some(now),
+            ended: None,
+        });
+        if !running {
+            seen.ended.get_or_insert(now);
+            if !self.terminal.contains(&key) {
+                self.terminal.push_back(key.clone());
+            }
         }
         self.jobs.insert(key, job);
         while self.terminal.len() > MAX_RETAINED_SHELL_JOBS {
-            self.jobs.remove(&self.terminal.pop_front().unwrap());
+            let old = self.terminal.pop_front().unwrap();
+            self.jobs.remove(&old);
+            self.observed.remove(&old);
         }
     }
+    /// Time a job ran as this client saw it: so far while running, the whole run once ended.
+    /// `None` for a job first seen already ended, whose start was never observed.
+    fn duration(&self, key: &JobKey) -> Option<Duration> {
+        let seen = self.observed.get(key)?;
+        let started = seen.started?;
+        let end = seen.ended.unwrap_or_else(|| self.clock.now());
+        Some(end.saturating_duration_since(started))
+    }
+}
+
+/// The longest command text a list row keeps before the row's own width cuts it.
+const SUMMARY_CHARS: usize = 120;
+/// One line of a command for the list: its first non-empty line, marked when more follows.
+fn summary(command: Option<&str>) -> String {
+    let Some(command) = command else {
+        return "command unavailable".into();
+    };
+    let mut lines = command.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let more = lines.next().is_some();
+    let mut out: String = first.chars().take(SUMMARY_CHARS).collect();
+    if more || first.chars().count() > SUMMARY_CHARS {
+        out.push('…');
+    }
+    out
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tone {
+    Running,
+    Success,
+    Failure,
+    Stopped,
+}
+/// How a job stands, in words and tone, from the state and exit code the core reported.
+fn status(job: &ShellJobView) -> (String, Tone) {
+    let code = job.exit_code;
+    match job.state {
+        ShellJobState::Running => ("running".into(), Tone::Running),
+        ShellJobState::Completed => match code {
+            Some(c) if c != 0 => (format!("exit {c}"), Tone::Failure),
+            _ => (format!("exit {}", code.unwrap_or(0)), Tone::Success),
+        },
+        ShellJobState::Failed => (
+            code.map_or("failed".into(), |c| format!("failed (exit {c})")),
+            Tone::Failure,
+        ),
+        ShellJobState::TimedOut => ("timed out".into(), Tone::Failure),
+        ShellJobState::Cancelled => ("cancelled".into(), Tone::Stopped),
+        ShellJobState::Interrupted => ("interrupted".into(), Tone::Stopped),
+    }
+}
+fn tone_color(visuals: &egui::Visuals, tone: Tone) -> egui::Color32 {
+    match tone {
+        Tone::Running => visuals.hyperlink_color,
+        Tone::Success => egui::Color32::from_rgb(80, 180, 100),
+        Tone::Failure => visuals.error_fg_color,
+        Tone::Stopped => visuals.warn_fg_color,
+    }
+}
+/// Hover text on every observed time: it is not the core's run time.
+const OBSERVED_NOTE: &str = "Time this connection observed the job running (not the core's run time). \
+     — means the start was not seen, e.g. the job was already finished when first received.";
+/// `seen 1m 5s`: the time is what this client observed, so it reads `seen`; `—` when the start
+/// was never seen. A row puts it right after the status, so a narrow row cuts the handle and
+/// the command before it.
+fn seen(duration: Option<Duration>) -> String {
+    let text = duration.map_or("—".into(), |d| {
+        if d < Duration::from_secs(60) {
+            crate::format::latency(d.as_secs_f64() * 1_000.0)
+        } else {
+            crate::format::duration(d)
+        }
+    });
+    format!("seen {text}")
+}
+/// A list row: the coloured status, then the time, handle and the command's first line.
+fn row_job(
+    font: egui::FontId,
+    visuals: &egui::Visuals,
+    text_color: egui::Color32,
+    job: &ShellJobView,
+    duration: Option<Duration>,
+) -> egui::text::LayoutJob {
+    let (status, tone) = status(job);
+    let mut text = egui::text::LayoutJob::default();
+    text.append(
+        &status,
+        0.0,
+        egui::TextFormat::simple(font.clone(), tone_color(visuals, tone)),
+    );
+    let rest = format!(
+        " · {} · {} · {}",
+        seen(duration),
+        job.handle,
+        summary(job.command.as_deref())
+    );
+    text.append(&rest, 0.0, egui::TextFormat::simple(font, text_color));
+    text
+}
+/// The fill behind a selected row. The theme's selection fill is the accent in Graphite and the
+/// warning colour in High Contrast, which the status colours there match. Row text is the
+/// palette's `TEXT`: the muted default falls under 3:1 on it in Tokyo Night.
+fn selected_fill(palette: &crate::theme::tokens::Palette) -> egui::Color32 {
+    palette.ACTIVE_ROW
+}
+fn selected_style(visuals: &mut egui::Visuals, palette: &crate::theme::tokens::Palette) {
+    visuals.selection.bg_fill = selected_fill(palette);
 }
 #[derive(Default, Clone)]
 pub(crate) struct Tail {
@@ -178,31 +316,78 @@ impl ShellJobsPanel {
                     ui.weak("No observed shell jobs");
                     return;
                 }
+                let mut running = false;
                 egui::ScrollArea::vertical()
                     .id_salt("shell-job-list")
                     .max_height(130.0)
                     .show(ui, |ui| {
                         for (key, job) in jobs {
-                            let code = job
-                                .exit_code
-                                .map(|v| format!(" · exit {v}"))
-                                .unwrap_or_default();
-                            let label = format!(
-                                "{} · {:?}{} · {}",
-                                job.handle,
-                                job.state,
-                                code,
-                                job.command.as_deref().unwrap_or("command unavailable")
+                            running |= job.state == ShellJobState::Running;
+                            let palette = crate::theme::tokens::palette();
+                            let text = row_job(
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                ui.visuals(),
+                                palette.TEXT,
+                                job,
+                                catalog.duration(key),
                             );
-                            if ui
-                                .selectable_label(self.selected.as_ref() == Some(key), label)
-                                .on_hover_text(format!("run {} · {}", job.run, job.job_uid))
+                            let selected = self.selected.as_ref() == Some(key);
+                            let row = ui
+                                .scope(|ui| {
+                                    let mut button =
+                                        egui::Button::selectable(selected, text).truncate();
+                                    if selected {
+                                        selected_style(ui.visuals_mut(), &palette);
+                                        button =
+                                            button.stroke(egui::Stroke::new(1.0, palette.ACCENT));
+                                    }
+                                    ui.add(button)
+                                })
+                                .inner;
+                            if row
+                                .on_hover_text(format!(
+                                    "run {} · {}\n{OBSERVED_NOTE}",
+                                    job.run, job.job_uid
+                                ))
                                 .clicked()
                             {
                                 self.select(key.clone());
                             }
                         }
                     });
+                if running {
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+                if let Some((key, job)) = self
+                    .selected
+                    .as_ref()
+                    .and_then(|k| catalog.jobs.get(k).map(|j| (k, j)))
+                {
+                    let (status, tone) = status(job);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(tone_color(ui.visuals(), tone), status);
+                        ui.label(seen(catalog.duration(key)))
+                            .on_hover_text(OBSERVED_NOTE);
+                        ui.label(&job.handle);
+                    });
+                    match job.command.as_deref() {
+                        Some(command) => {
+                            egui::ScrollArea::both()
+                                .id_salt(("shell-job-command", key))
+                                .max_height(100.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(command).monospace())
+                                            .selectable(true)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                });
+                        }
+                        None => {
+                            ui.weak("command unavailable");
+                        }
+                    }
+                }
                 if self.selected.is_some() {
                     if self.tail.gap {
                         ui.weak("[Earlier output omitted / output gap]");
