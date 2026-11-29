@@ -42,7 +42,7 @@ namespace=evorch-ci-sccache-v1
 ref=refs/heads/main
 # The purposes whose writers exist in ci.yml. A later purpose is added here by
 # the change that introduces its writer.
-installed_purposes=(product-release)
+installed_purposes=(product-release expiry)
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sccache-generations.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT

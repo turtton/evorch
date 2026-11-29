@@ -26,18 +26,25 @@ case "$1" in
   --start-server)
     echo "start dir=${SCCACHE_DIR:-} size=${SCCACHE_CACHE_SIZE:-}" >> "$MOCK_LOG"
     jq -n --arg dir "${SCCACHE_DIR:-/default}" --arg size "${SCCACHE_CACHE_SIZE:-10G}" \
-      '{cache_location: "Local disk: \"\($dir)\"", max_cache_size: (if $size == "152M" then 159383552 else 10737418240 end)}' > "$MOCK_STATE" ;;
+      '{cache_location: "Local disk: \"\($dir)\"", max_cache_size: (if $size | endswith("M") then (($size | rtrimstr("M") | tonumber) * 1048576) else 10737418240 end)}' > "$MOCK_STATE" ;;
   --show-stats)
     [[ -f "${MOCK_STATS:-}" ]] || exit 1
     jq -s '.[0] * .[1]' "$MOCK_STATE" "$MOCK_STATS" 2> /dev/null || cat "$MOCK_STATS" ;;
-  --stop-server) ;;
+  --stop-server)
+    if [[ -n "${MOCK_STOP_FAILS:-}" ]]; then
+      printf 'sccache: error: stop failed\nsecond line\n' >&2
+      exit 1
+    fi ;;
   *) exit 2 ;;
 esac
 EOF
 cat > "$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >> "$MOCK_LOG"
-[[ -z "${MOCK_GH_FAILS:-}" ]] || exit 1
+if [[ -n "${MOCK_GH_FAILS:-}" ]]; then
+  printf 'gh: HTTP 502\nsecond line of the error\n' >&2
+  exit 1
+fi
 cat "$MOCK_GH_LIST"
 EOF
 chmod +x "$work/bin/"*
@@ -77,6 +84,13 @@ prefix="evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g"
 [[ "$(sed -n 's/^size=//p' <<< "$out")" == "152M" ]] || fail "plan: size: $out"
 [[ "$(sed -n 's/^version=//p' <<< "$out")" == "0.18.0" ]] || fail "plan: version: $out"
 sc "$d" "$script" plan nonsense > /dev/null 2>&1 && fail "plan: an unknown purpose was accepted"
+# The expiry purpose has its own key, directory and limit.
+out=$(sc "$d" "$script" plan expiry)
+prefix="evorch-ci-sccache-v1-expiry-Linux-X64-$tool-sc0.18.0-g"
+[[ "$(sed -n 's/^prefix=//p' <<< "$out")" == "$prefix" ]] || fail "plan expiry: prefix: $out"
+[[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan expiry: key: $out"
+[[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/expiry" ]] || fail "plan expiry: dir: $out"
+[[ "$(sed -n 's/^size=//p' <<< "$out")" == "184M" ]] || fail "plan expiry: size: $out"
 
 # start: the server gets the directory and the limit, and a server with others is refused.
 d="$work/start"
@@ -91,6 +105,13 @@ sc "$d" SCCACHE_DIR="$d/tmp/elsewhere" SCCACHE_CACHE_SIZE=152M "$script" start p
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" SCCACHE_CACHE_SIZE=10G "$script" start product-release > /dev/null 2>&1 \
   && fail "start: a server with the default limit was accepted"
 
+mkdir -p "$d/tmp"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" SCCACHE_CACHE_SIZE=184M "$script" start expiry > /dev/null 2>&1 \
+  || fail "start expiry: the server was not accepted"
+grep -qF "start dir=$d/tmp/evorch-sccache/expiry size=184M" "$d/log" || fail "start expiry: the server did not receive its directory and limit"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" SCCACHE_CACHE_SIZE=152M "$script" start expiry > /dev/null 2>&1 \
+  && fail "start expiry: the limit of the other purpose was accepted"
+
 # finish: statistics first, then the stop, then the size of the stopped directory.
 d="$work/finish"
 mkdir -p "$d/tmp/evorch-sccache/product-release"
@@ -99,7 +120,7 @@ stats_json 40 7 7 3 > "$d/stats.json"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed"
 r="$d/tmp/sccache-product-release-result.json"
 jq -e '.known == true and .hits == 40 and .misses == 7 and .writes == 7 and .not_cacheable == 3 and .not_compile == 2
-  and .size_bytes >= 12345 and .limit_bytes == 159383552 and .reserve_bytes == 167772160' "$r" > /dev/null || fail "finish: result: $(cat "$r")"
+  and .stopped == true and .stop_error == "" and .size_bytes >= 12345 and .limit_bytes == 159383552 and .reserve_bytes == 167772160' "$r" > /dev/null || fail "finish: result: $(cat "$r")"
 [[ "$(grep -c '' "$d/log")" == 2 && "$(sed -n 1p "$d/log")" == "sccache --show-stats --stats-format=json" && "$(sed -n 2p "$d/log")" == "sccache --stop-server" ]] \
   || fail "finish: the statistics must be read, then the server stopped: $(cat "$d/log")"
 grep -q 'new entries written: 7' "$d/summary" || fail "finish: the summary lacks the writes"
@@ -107,6 +128,33 @@ rm -f "$d/stats.json" "$d/log"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2>&1 || fail "finish: failed without statistics"
 jq -e '.known == false' "$r" > /dev/null || fail "finish: unreadable statistics must be recorded as unknown"
 grep -q 'statistics: unavailable' "$d/summary" || fail "finish: the summary lacks the unknown statistics"
+
+d="$work/finish-expiry"
+mkdir -p "$d/tmp/evorch-sccache/expiry"
+head -c 4321 /dev/zero > "$d/tmp/evorch-sccache/expiry/blob"
+stats_json 12 3 3 0 > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" "$script" finish expiry > /dev/null 2>&1 || fail "finish expiry: failed"
+jq -e '.known == true and .writes == 3 and .size_bytes >= 4321 and .limit_bytes == 192937984 and .reserve_bytes == 201326592' \
+  "$d/tmp/sccache-expiry-result.json" > /dev/null || fail "finish expiry: result: $(cat "$d/tmp/sccache-expiry-result.json")"
+
+# A stop that failed is not a stopped directory: the statistics are known, the size was
+# measured, and the gate still must not save (end to end, finish then gate).
+d="$work/finish-stop-fails"
+mkdir -p "$d/tmp/evorch-sccache/product-release" "$d/tmp"
+head -c 2000 /dev/zero > "$d/tmp/evorch-sccache/product-release/blob"
+stats_json 5 4 4 0 > "$d/stats.json"
+jq -cn '{total_count: 0, actions_caches: []}' | jq -s . > "$d/list.json"
+sc "$d" MOCK_STOP_FAILS=1 SCCACHE_DIR="$d/tmp/evorch-sccache/product-release" "$script" finish product-release > /dev/null 2> "$d/err" \
+  || fail "finish: failed when the stop failed (it records, the gate decides)"
+jq -e '.known == true and .writes == 4 and .size_bytes >= 2000 and .stopped == false and (.stop_error | contains("stop failed"))' \
+  "$d/tmp/sccache-product-release-result.json" > /dev/null || fail "finish: a failed stop must be recorded: $(cat "$d/tmp/sccache-product-release-result.json")"
+grep -q 'server stop: not confirmed' "$d/summary" || fail "finish: the summary lacks the unconfirmed stop"
+: > "$d/log"
+out=$(sc "$d" "$script" gate product-release 2> "$d/gate-err")
+[[ "$out" == "save=false" ]] || fail "gate: statistics known and size fine but the stop failed must not save: [$out]"
+grep -q 'not confirmed stopped.*stop failed second line' "$d/gate-err" || fail "gate: the failed stop must be the reason in one line: $(cat "$d/gate-err")"
+grep -q 'not confirmed stopped' "$d/summary" || fail "gate: the failed stop must be in the summary"
+! grep -q '^gh ' "$d/log" || fail "gate: the listing was read although the stop was not confirmed"
 
 # A directory that cannot be measured is not an empty one: no size, with the reason.
 d="$work/finish-du"
@@ -119,21 +167,24 @@ grep -q 'size could not be measured' "$d/summary" || fail "finish: the summary l
 
 # gate: one case per condition. $1 case, $2 result JSON fields, $3 listing entries (JSON lines),
 # $4 expected save, $5 whether the listing may be read (the capacity checks come first).
-key_for() { echo "evorch-ci-sccache-v1-product-release-Linux-X64-$tool-sc0.18.0-g$1"; }
+gp=product-release # the purpose the gate cases run for
+key_for() { echo "evorch-ci-sccache-v1-$gp-Linux-X64-$tool-sc0.18.0-g$1"; }
 gate_case() { # <name> <result json> <list lines file> <want save> <want listing read> [gh fails]
   local d="$work/gate-$1" out
   mkdir -p "$d/tmp"
   : > "$d/log"
-  echo "$2" > "$d/tmp/sccache-product-release-result.json"
+  echo "$2" > "$d/tmp/sccache-$gp-result.json"
   jq -s '[{total_count: length, actions_caches: .}]' "$3" > "$d/list.json"
-  out=$(sc "$d" ${6:+MOCK_GH_FAILS=1} "$script" gate product-release 2> "$d/err") || fail "gate $1: failed: $(cat "$d/err")"
-  [[ "$(sed -n 's/^save=//p' <<< "$out")" == "$4" ]] || fail "gate $1: save=$(sed -n 's/^save=//p' <<< "$out"), expected $4 ($out)"
+  out=$(sc "$d" ${6:+MOCK_GH_FAILS=1} "$script" gate "$gp" 2> "$d/err") || fail "gate $1: failed: $(cat "$d/err")"
+  # stdout is appended to GITHUB_OUTPUT: exactly the one line of the decision.
+  [[ "$out" == "save=$4" ]] || fail "gate $1: stdout is [$out], expected only save=$4"
+  grep -q 'not a save candidate' "$d/err" "$d/summary" || [[ "$4" == true ]] || fail "gate $1: the reason is in neither the log nor the summary"
   if [[ "$5" == yes ]]; then grep -q '^gh ' "$d/log" || fail "gate $1: the existing generations were not listed"
   else ! grep -q '^gh ' "$d/log" || fail "gate $1: the listing was read although a capacity check failed first"; fi
-  [[ "$(sed -n 's/^reason=//p' <<< "$out")" != "" ]] || fail "gate $1: no reason"
-  echo "$out"
+  cat "$d/err" "$d/summary" > "$d/diag"
+  gate_diag="$d/diag"
 }
-good='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}'
+good='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}'
 entries() { # <id:gen ...>: JSON lines of main entries of the current toolchain
   local e
   for e in "$@"; do
@@ -157,14 +208,41 @@ gate_case two-platforms "$good" "$work/two-platforms.lines" false yes > /dev/nul
 gate_case one-other-platform "$good" "$work/other-platform.lines" true yes > /dev/null
 gate_case newer-exists "$good" "$work/newer.lines" false yes > /dev/null
 gate_case same-key "$good" "$work/same.lines" false yes > /dev/null
+gate_case stop-unconfirmed "$(jq -c '.stopped = false | .stop_error = "sccache --stop-server failed: x"' <<< "$good")" "$work/none.lines" false no
 gate_case no-writes "$(jq -c '.writes = 0' <<< "$good")" "$work/none.lines" false no > /dev/null
-gate_case unknown-stats '{"known":false,"size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}' "$work/none.lines" false no > /dev/null
-out=$(gate_case unmeasured "$(jq -c '.size_bytes = null | .size_error = "du of x failed: boom"' <<< "$good")" "$work/none.lines" false no)
+gate_case unknown-stats '{"known":false,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":159383552,"reserve_bytes":167772160}' "$work/none.lines" false no > /dev/null
+gate_case unmeasured "$(jq -c '.size_bytes = null | .size_error = "du of x failed: boom"' <<< "$good")" "$work/none.lines" false no
+out=$(cat "$gate_diag")
 grep -q 'could not be measured.*boom' <<< "$out" || fail "gate: an unmeasured directory must say why it is not saved: $out"
+# A reason of several lines (the error of du) reaches neither GITHUB_OUTPUT nor a broken log line.
+multi=$(jq -c '.size_bytes = null | .size_error = "du of x failed: first\nsecond\r\nthird"' <<< "$good")
+gate_case unmeasured-multiline "$multi" "$work/none.lines" false no
+out=$(cat "$gate_diag")
+grep -qxF 'sccache-ci: not a save candidate: the size of the directory could not be measured: du of x failed: first second third' <<< "$out" \
+  || fail "gate: a multi-line reason must be one line in the log: $out"
 gate_case too-big "$(jq -c ".size_bytes = $((160 * mib + 1))" <<< "$good")" "$work/none.lines" false no > /dev/null
 gate_case exactly-reserved "$(jq -c ".size_bytes = $((160 * mib))" <<< "$good")" "$work/none.lines" true yes > /dev/null
-out=$(gate_case list-fails "$good" "$work/none.lines" false yes gh-fails)
+gate_case list-fails "$good" "$work/none.lines" false yes gh-fails
+out=$(cat "$gate_diag")
 grep -q 'could not be listed' <<< "$out" || fail "gate: a failed listing must be the reason: $out"
+gate_case list-fails-multiline "$good" "$work/none.lines" false yes gh-fails-multiline
+out=$(cat "$gate_diag")
+grep -q 'could not be listed' <<< "$out" || fail "gate: a failed multi-line listing must be the reason: $out"
+
+# The expiry purpose: its own reservation (192 MiB), and only its own generations count.
+gp=expiry
+good_x='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":192937984,"reserve_bytes":201326592}'
+entries > "$work/x-none.lines"
+entries 1:300 > "$work/x-one.lines"
+entries 1:300 2:400 > "$work/x-two.lines"
+gate_case x-first "$good_x" "$work/x-none.lines" true yes > /dev/null
+gate_case x-second "$good_x" "$work/x-one.lines" true yes > /dev/null
+gate_case x-third "$good_x" "$work/x-two.lines" false yes > /dev/null
+gate_case x-exactly-reserved "$(jq -c ".size_bytes = $((192 * mib))" <<< "$good_x")" "$work/x-none.lines" true yes > /dev/null
+gate_case x-too-big "$(jq -c ".size_bytes = $((192 * mib + 1))" <<< "$good_x")" "$work/x-none.lines" false no > /dev/null
+# Two generations of the other purpose do not count against expiry.
+( gp=product-release; entries 1:300 2:400 ) > "$work/other-purpose.lines"
+gate_case x-other-purpose "$good_x" "$work/other-purpose.lines" true yes > /dev/null
 # The repository's total usage is never consulted: the only call is the cache listing.
 grep -h '^gh ' "$work"/gate-*/log | grep -v 'actions/caches' && fail "gate: a call other than the cache listing"
 
