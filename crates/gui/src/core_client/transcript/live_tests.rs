@@ -317,6 +317,19 @@ fn a_running_card_out_of_view_is_not_redrawn() {
     assert!(!asks_to_redraw(&mut harness));
 }
 
+// Given: a running call whose header is above the view while its input is in view
+// Then: no frame asks to be redrawn for it
+#[test]
+fn a_running_card_with_only_its_input_in_view_is_not_redrawn() {
+    let mut cache = Cache::default();
+    start(&mut cache, 0, "read", Some(&lines(300)), 0);
+    let mut harness = harness(cache);
+    harness.set_size(egui::vec2(800.0, 120.0));
+    harness.run_steps(3);
+    harness.get_by_label_contains("line 299");
+    assert!(!asks_to_redraw(&mut harness));
+}
+
 // Given: a finished card the person opened
 // When: its committed row replaces it
 // Then: the card is still open, now with the result

@@ -170,9 +170,10 @@ fn card(ui: &mut Ui, env: &mut Env<'_, '_>, view: &mut ViewAnchor, tree: &Tree<'
     });
 }
 
-fn header(ui: &mut Ui, open: bool, head: &Head<'_>) {
+/// Draws the header, and says whether it is in view.
+fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
     let failed = head.outcome == Outcome::Finished(ToolActivityStatus::Failed);
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         let caret = if open {
             icons::CARET_DOWN
         } else {
@@ -208,6 +209,7 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) {
             }
         });
     });
+    ui.is_rect_visible(row.response.rect)
 }
 
 fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
@@ -239,7 +241,7 @@ fn running_mark(ui: &mut Ui) {
 /// here yet), after the committed ones. A running card is open until it is pressed, a
 /// finished one closed; a card the person pressed keeps its state either way, and the same
 /// state carries over to the committed card that replaces it. True while a running call's
-/// card is in view and has to be redrawn as its time and mark advance.
+/// header is in view and has to be redrawn as its time and mark advance.
 pub(super) fn live(
     ui: &mut Ui,
     env: &mut Env<'_, '_>,
@@ -269,6 +271,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
     let tool = &live.tool;
     let time = live.time(now);
     let mut ticking = false;
+    let mut header_in_view = false;
     ui.push_id(("tool-card", tool.run.as_str(), &tool.call_id), |ui| {
         let id = open_id(&tool.run, &tool.call_id);
         let open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(live.running()));
@@ -281,7 +284,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
                     outcome: live.outcome(),
                     time,
                 };
-                header(ui, open, &head);
+                header_in_view = header(ui, open, &head);
                 if open && let Some(input) = &tool.input {
                     ui.add_space(SP_1);
                     // Read only once the line standing for the unread input is in view.
@@ -292,7 +295,7 @@ fn live_card(ui: &mut Ui, env: &mut Env<'_, '_>, live: &LiveTool, now: Instant) 
         if scope.response.clicked() {
             ui.data_mut(|data| data.insert_temp(id, !open));
         }
-        ticking = live.running() && ui.is_rect_visible(scope.response.rect);
+        ticking = live.running() && header_in_view;
     });
     ticking
 }
