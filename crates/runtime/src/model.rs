@@ -453,6 +453,12 @@ pub trait AgentModel: Send + Sync {
         None
     }
 
+    /// Whether the applied configuration itself defines `category` for `role`, rather
+    /// than the role's own binding standing in for it. Fixed models define none.
+    fn category_configured(&self, _role: Role, _category: &str) -> bool {
+        false
+    }
+
     /// Chain pins the run holds, for its snapshot. Fixed models do not route.
     fn route_pins(&self, _run_id: &str) -> Vec<RoutePinRecord> {
         Vec::new()

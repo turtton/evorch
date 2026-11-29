@@ -76,10 +76,14 @@ fn options(root: &Path, sockets: &Path) -> BootstrapOptions {
 }
 
 async fn open(root: &Path, sockets: &Path) -> BootstrappedHost {
+    open_with(root, sockets, Arc::new(Idle)).await
+}
+
+async fn open_with(root: &Path, sockets: &Path, model: Arc<dyn AgentModel>) -> BootstrappedHost {
     BootstrappedHost::open_with_test_seams(
         options(root, sockets),
         TestSeams {
-            model: Arc::new(Idle),
+            model,
             sandbox: Arc::new(Unisolated),
         },
     )
@@ -89,6 +93,24 @@ async fn open(root: &Path, sockets: &Path) -> BootstrappedHost {
 
 /// A sidebar that lists project `p` at `repo`, with the threads named.
 async fn world(threads: &[&str]) -> World {
+    world_with(threads, Arc::new(Idle)).await
+}
+
+/// [`world`] with another model.
+async fn world_with(threads: &[&str], model: Arc<dyn AgentModel>) -> World {
+    world_marked(threads, &[], model).await
+}
+
+/// [`world_with`] where the named threads are saved as placeholders.
+async fn world_placeholders(placeholders: &[&str], model: Arc<dyn AgentModel>) -> World {
+    world_marked(&[], placeholders, model).await
+}
+
+async fn world_marked(
+    threads: &[&str],
+    placeholders: &[&str],
+    model: Arc<dyn AgentModel>,
+) -> World {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("repo")).unwrap();
@@ -100,19 +122,17 @@ async fn world(threads: &[&str]) -> World {
         .sidebar
         .add_project(StateProject::new("p"), "Saved repo", &repo)
         .unwrap();
-    for id in threads {
-        document.sidebar.threads.push(ThreadRecord::new(
-            StateThread::new(*id),
-            StateProject::new("p"),
-            *id,
-        ));
+    for id in threads.iter().chain(placeholders) {
+        let mut record = ThreadRecord::new(StateThread::new(*id), StateProject::new("p"), *id);
+        record.title_is_placeholder = placeholders.contains(id);
+        document.sidebar.threads.push(record);
     }
     document.sidebar.refresh_derived();
     {
         let lock = store.lock().unwrap();
         store.write(&lock, &document).unwrap();
     }
-    let core = open(&root, dir.sockets()).await;
+    let core = open_with(&root, dir.sockets(), model).await;
     World { dir, root, core }
 }
 
@@ -343,4 +363,285 @@ async fn what_a_user_granted_is_declared_again_after_the_core_restarts() {
         "the saved read-only directory is declared before any run starts"
     );
     again.shutdown().await.unwrap();
+}
+
+/// Answers a title request with `answer` and any other request with "idle",
+/// remembering both so a test can see what each was asked. It defines the
+/// `quick` category when `configured`; a title request waits for `release`
+/// when a test holds it back, after saying it `entered`.
+struct Titler {
+    answer: &'static str,
+    configured: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: Option<tokio::sync::Notify>,
+    titles: std::sync::Mutex<Vec<(Option<String>, bool, String)>>,
+    conversations: std::sync::Mutex<Vec<String>>,
+}
+
+impl Titler {
+    fn new(answer: &'static str, configured: bool, held: bool) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            configured: configured.into(),
+            entered: Default::default(),
+            release: held.then(Default::default),
+            titles: Default::default(),
+            conversations: Default::default(),
+        })
+    }
+}
+
+fn text_of(messages: &[Message]) -> String {
+    format!("{messages:?}")
+}
+
+#[async_trait::async_trait]
+impl AgentModel for Titler {
+    async fn complete(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        _: &[ToolSpec],
+    ) -> Result<ChatResponse, RuntimeError> {
+        let answer = if invocation.purpose == event_bus::RequestPurpose::Title {
+            self.titles.lock().unwrap().push((
+                invocation.category.clone(),
+                matches!(role, Role::Worker),
+                text_of(messages),
+            ));
+            self.entered.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            self.answer
+        } else {
+            self.conversations.lock().unwrap().push(text_of(messages));
+            "idle"
+        };
+        Ok(ChatResponse {
+            usage_reported: true,
+            message: Message {
+                role: providers::Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: answer.into(),
+                }],
+            },
+            usage: Default::default(),
+            finish_reason: FinishReason::Stop,
+        })
+    }
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "core-workspace-titler".into()
+    }
+    fn category_configured(&self, role: Role, category: &str) -> bool {
+        self.configured.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(role, Role::Worker)
+            && category == "quick"
+    }
+}
+
+fn thread_record(w: &World, thread: &str) -> ThreadRecord {
+    w.saved()
+        .sidebar
+        .threads
+        .into_iter()
+        .find(|t| t.id.to_string() == thread)
+        .unwrap()
+}
+
+// Given: a core whose applied model defines `quick`, and a new conversation
+// When: its first message is accepted, then a follow-up is sent
+// Then: the quick Worker is asked once, in a request of its own, and its title
+//       replaces the first line; the conversation never carried the request
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
+    let titler = Titler::new("Release planning", true, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let mut events = w
+        .core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&workbench_protocol::events::Subscribe {
+            scope: workbench_protocol::events::SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+
+    w.start_conversation("p", "fresh", "Plan the release\nwith details");
+    titler.entered.notified().await;
+    assert!(thread_record(&w, "fresh").title_is_placeholder);
+    titler.release.as_ref().unwrap().notify_one();
+    loop {
+        let envelope = events.recv().await.expect("the subscription is open");
+        if matches!(
+            envelope.event,
+            workbench_protocol::events::UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
+        ) && thread_record(&w, "fresh").title == "Release planning"
+        {
+            break;
+        }
+    }
+    assert!(!thread_record(&w, "fresh").title_is_placeholder);
+
+    w.start_conversation("p", "fresh", "and more");
+    w.core.shutdown().await.unwrap();
+
+    let titles = titler.titles.lock().unwrap();
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    let (category, worker, request) = &titles[0];
+    assert_eq!(category.as_deref(), Some("quick"));
+    assert!(worker);
+    assert!(request.contains("Plan the release"));
+    assert!(
+        titler
+            .conversations
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|sent| !sent.contains("concise thread title")),
+        "the title request must not reach the conversation"
+    );
+}
+
+// Given: a title request that is still waiting for its answer
+// When: the user renames the thread, and only then is the answer given
+// Then: the rename stands
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_made_while_the_title_is_generated_is_kept() {
+    let titler = Titler::new("Generated title", true, true);
+    let mut w = world_with(&[], titler.clone()).await;
+    let work = w.core.area_work_notify();
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    titler.entered.notified().await;
+    let detail = w.detail("fresh");
+    w.applied(WorkspaceCommand::RenameThread(RenameThread {
+        thread: ThreadId::new("fresh").unwrap(),
+        title: "My own name".into(),
+        expected_revision: detail.revision,
+    }));
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    let record = thread_record(&w, "fresh");
+    assert_eq!(
+        (record.title.as_str(), record.title_is_placeholder),
+        ("My own name", false)
+    );
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a thread saved as a placeholder, as after a first message that was
+//        refused and a core that restarted
+// When: a message of it is accepted
+// Then: it is titled, though this core never registered it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_placeholder_is_titled_by_the_next_accepted_message() {
+    let titler = Titler::new("Release planning", true, true);
+    let mut w = world_placeholders(&["fresh"], titler.clone()).await;
+    let work = w.core.area_work_notify();
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    titler.entered.notified().await;
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    assert_eq!(thread_record(&w, "fresh").title, "Release planning");
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: an applied model without the `quick` category
+// When: a conversation starts
+// Then: no model is ever asked for a title and the first line stays
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_quick_category_the_first_line_stays_the_title() {
+    let titler = Titler::new("Never used", false, false);
+    let mut w = world_with(&[], titler.clone()).await;
+
+    w.start_conversation("p", "fresh", "Plan the release");
+
+    assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
+    assert!(titler.titles.lock().unwrap().is_empty());
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a thread reserved while the applied model had no `quick`, its first
+//        message refused, and `quick` defined by the time a message is accepted
+// When: that message is accepted
+// Then: it is the first, and titles the thread
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_accepted_after_quick_appears_titles_a_reserved_thread() {
+    let titler = Titler::new("Release planning", false, true);
+    let mut w = world_placeholders(&["fresh"], titler.clone()).await;
+    let work = w.core.area_work_notify();
+    titler
+        .configured
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    titler.entered.notified().await;
+    titler.release.as_ref().unwrap().notify_one();
+    work.notified().await;
+
+    assert_eq!(thread_record(&w, "fresh").title, "Release planning");
+    w.core.shutdown().await.unwrap();
+}
+
+// Given: a conversation whose first message was accepted while its title was
+//        still being generated, and a core that stopped then
+// When: the core restarts and the conversation continues
+// Then: the follow-up begins nothing: no title is asked for, the first line stays
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_after_a_restart_does_not_title_the_conversation() {
+    let first = Titler::new("Release planning", true, true);
+    let w = world_with(&[], first.clone()).await;
+    let mut runs = w.core.runtime.event_bus().subscribe();
+    w.start_conversation("p", "fresh", "Plan the release");
+    first.entered.notified().await;
+    loop {
+        let event = runs.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Waiting,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    let World {
+        dir,
+        root,
+        mut core,
+    } = w;
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let second = Titler::new("From the follow-up", true, false);
+    let core = open_with(&root, dir.sockets(), second.clone()).await;
+    let mut w = World { dir, root, core };
+    let mut runs = w.core.runtime.event_bus().subscribe();
+    w.start_conversation("p", "fresh", "and more");
+    // The follow-up is answered before the core stops, so a title task it wrongly
+    // started has been given the chance to ask.
+    loop {
+        let event = runs.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Waiting,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    w.core.shutdown().await.unwrap();
+
+    assert!(second.titles.lock().unwrap().is_empty());
+    assert_eq!(thread_record(&w, "fresh").title, "Plan the release");
 }
