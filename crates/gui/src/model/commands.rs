@@ -47,10 +47,10 @@ pub struct ChatSubmission {
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
-    pub model_preference: Option<runtime::ModelPreference>,
+    pub model_preference: Option<workbench_protocol::commands::ModelPreference>,
     /// Completed-turn boundary a forked thread starts from until it saves its own history.
     #[serde(default)]
-    pub fork_seed: Option<runtime::ChatForkSeed>,
+    pub fork_seed: Option<workbench_protocol::commands::ForkSeed>,
 }
 
 /// A host continuation request, not a new user message or a new conversation.
@@ -61,7 +61,7 @@ pub struct ChatContinuation {
     pub project_root: Option<std::path::PathBuf>,
     pub thread_id: String,
     pub composer_role: super::composer::ComposerRole,
-    pub model_preference: Option<runtime::ModelPreference>,
+    pub model_preference: Option<workbench_protocol::commands::ModelPreference>,
     /// The runtime asked to resume the root for held subagent reports; this is
     /// not user input and does not renew the automatic-continuation budget.
     #[serde(default)]

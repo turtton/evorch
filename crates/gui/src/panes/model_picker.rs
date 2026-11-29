@@ -2,12 +2,11 @@
 //! and model names, then the reasoning effort of the model picked.
 
 use egui::{Key, Modifiers};
-use runtime::compose::ProfileSummary;
-use workspace_ui::ModelPreference;
+use workbench_protocol::commands::ModelPreference;
 
 use crate::model::model_picker::{
-    ModelPickerState, PickerRow, PickerStage, effort_rows, picker_rows, preference_label,
-    same_model,
+    ModelPickerState, PickerRow, PickerStage, ProfileSummary, effort_rows, picker_rows,
+    preference_label, same_model,
 };
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;

@@ -6,31 +6,12 @@ use egui::{
 
 use super::tokens::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
     Graphite,
     HighContrast,
     TokyoNight,
-}
-
-impl From<workspace_ui::ThemePresetName> for ThemePreset {
-    fn from(value: workspace_ui::ThemePresetName) -> Self {
-        match value {
-            workspace_ui::ThemePresetName::Graphite => Self::Graphite,
-            workspace_ui::ThemePresetName::TokyoNight => Self::TokyoNight,
-            workspace_ui::ThemePresetName::HighContrast => Self::HighContrast,
-        }
-    }
-}
-
-impl From<ThemePreset> for workspace_ui::ThemePresetName {
-    fn from(value: ThemePreset) -> Self {
-        match value {
-            ThemePreset::Graphite => Self::Graphite,
-            ThemePreset::TokyoNight => Self::TokyoNight,
-            ThemePreset::HighContrast => Self::HighContrast,
-        }
-    }
 }
 
 impl ThemePreset {

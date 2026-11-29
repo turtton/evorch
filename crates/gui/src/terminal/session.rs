@@ -282,7 +282,7 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc};
 
     use portable_pty::CommandBuilder;
-    use workspace_ui::ProjectId;
+    use workbench_protocol::ids::ProjectId;
 
     use super::{TerminalSessionsOf, TerminalStatus};
 
@@ -388,8 +388,8 @@ mod tests {
     fn removed_projects_drop_their_sessions() {
         // Given: sessions for two projects and the home session
         let mut sessions = TerminalSessions::default();
-        let kept = Some(ProjectId::new("kept"));
-        let removed = Some(ProjectId::new("removed"));
+        let kept = Some(ProjectId::new("kept").unwrap());
+        let removed = Some(ProjectId::new("removed").unwrap());
         for key in [&kept, &removed, &None] {
             sessions.session_mut(key, Path::new("/tmp"));
         }

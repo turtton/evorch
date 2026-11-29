@@ -9,28 +9,12 @@ publish = false
 [lib]
 name = "gui"
 
-[features]
-# The CEF GUI is the only supported GUI build, so `cef` is a default feature:
-# cargo builds need the CEF distribution (cef-dll-sys downloads it into
-# `CEF_PATH` on the first build; docs/browser.md). lib.rs refuses a build without
-# `cef`; the feature exists so that the CEF dependencies stay optional for
-# `cargo` tooling that selects packages individually.
-default = ["cef"]
-# The agent browser tab. Runtime and tools link `browser` regardless, so
-# enabling it costs no extra dependency.
-browser = ["dep:browser"]
-# In-app HTML artifact preview on CEF (docs/browser.md).
-cef = ["browser", "dep:browser-cef", "browser-cef/cef"]
-
 [dependencies]
 sha2 = { workspace = true }
 arboard = "3.6"
 raw-window-handle = "0.6"
 rustix = { version = "1", features = ["event", "pipe"] }
-browser = { path = "../browser", optional = true }
-browser-cef = { path = "../browser-cef", optional = true }
 base64 = { workspace = true }
-agents = { path = "../agents" }
 alacritty_terminal = { workspace = true }
 ashpd = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -43,18 +27,12 @@ egui_commonmark = { version = "0.25", default-features = false, features = ["pul
 egui_dock = { workspace = true }
 egui-phosphor = { version = "0.14", default-features = false, features = ["regular", "fill"] }
 egui_kittest = { workspace = true }
-event-bus = { path = "../event-bus" }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # evorch-gui's Rust heap; see the global allocator in src/bin/evorch-gui.rs.
 mimalloc = { version = "0.1.52", default-features = false }
-model = { path = "../model" }
 portable-pty = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 providers = { path = "../providers" }
-secret-guard = { path = "../secret-guard" }
-routing = { path = "../routing" }
-runtime = { path = "../runtime" }
-sandbox = { path = "../sandbox", features = ["keychain"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # CPU / memory / disk readings for the footer; the other components stay off.
@@ -67,7 +45,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-workspace-ui = { path = "../workspace-ui" }
 workbench-host = { path = "../workbench-host" }
 workbench-protocol = { path = "../workbench-protocol" }
 workbench-client = { path = "../workbench-client" }
@@ -81,7 +58,5 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 test-socket-dir = { path = "../test-socket-dir" }
 # Leaves a descriptor without O_CLOEXEC open to check child launches.
 rustix = "1"
-test-support = { path = "../test-support" }
 sha2 = { workspace = true }
-mock-openai = { path = "../mock-openai" }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

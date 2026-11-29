@@ -903,11 +903,11 @@ soak の間は記録を最新 4096 件だけにし（回数は別の counter で
 # build（sandbox、release）
 .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo build --release --offline -p evorch-renderer
 .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo build --release --offline -p browser-cef --features cef --bin evorch-cef-helper
-.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run --release --offline -p core-client-e2e --features gui/cef --test display_measure --no-run
+.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run --release --offline -p core-client-e2e --test display_measure --no-run
 
 # 実行は、/dev/dri と Vulkan driver が要るので sandbox の外で、1 test 1 process、同時に 2 つ流さない
 EVORCH_RENDERER_EXE=$PWD/target/release/evorch-renderer EVORCH_MEASURE_OUT=out.jsonl \
-  cargo nextest run -P measure --release --offline -p core-client-e2e --features gui/cef \
+  cargo nextest run -P measure --release --offline -p core-client-e2e \
   --test display_measure --run-ignored only --no-capture -E 'test(s720_one_tab)'
 ```
 

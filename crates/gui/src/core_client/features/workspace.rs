@@ -26,6 +26,7 @@ use super::{
     Selection, Visibility,
 };
 use crate::core_client::cache::Cache;
+use crate::panes::sidebar_widgets::ProjectSort;
 use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::{
     commands::{Command, CommandResult},
@@ -44,7 +45,6 @@ use workbench_protocol::{
     queries::{PageRequest, Query, QueryReply},
     views::ProjectSummary,
 };
-use workspace_ui::ProjectSort;
 
 fn family_identity(family: &FamilyView) -> FamilyIdentity {
     FamilyIdentity {

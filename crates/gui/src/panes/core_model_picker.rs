@@ -1,8 +1,8 @@
 //! Protocol-only surface around the unchanged embedded model picker.
 use crate::model::model_picker::ModelPickerState;
-use runtime::compose::ProfileSummary;
+use crate::model::model_picker::ProfileSummary;
 use workbench_protocol::commands::{ModelChoice, ModelPreference};
-use workbench_protocol::namespaces::settings::{ProjectModelChoices, ProviderKind};
+use workbench_protocol::namespaces::settings::ProjectModelChoices;
 
 /// Widest the model button grows in the composer; a longer model name is elided.
 pub const MAX_BUTTON_WIDTH: f32 = 260.0;
@@ -18,19 +18,7 @@ pub fn profiles(catalog: &ProjectModelChoices) -> Vec<ProfileSummary> {
         .iter()
         .map(|p| ProfileSummary {
             name: p.name.clone(),
-            provider_type: match p.provider_type {
-                ProviderKind::Anthropic => model::ProviderType::Anthropic,
-                ProviderKind::AnthropicSubscription => model::ProviderType::AnthropicSubscription,
-                ProviderKind::Openai => model::ProviderType::OpenAi,
-                ProviderKind::OpenaiCodex => model::ProviderType::OpenAiCodex,
-                ProviderKind::GithubCopilot => model::ProviderType::GithubCopilot,
-                ProviderKind::Openrouter => model::ProviderType::Openrouter,
-                ProviderKind::OpenaiCompatible => model::ProviderType::OpenAiCompatible,
-                ProviderKind::KimiSubscription => model::ProviderType::KimiSubscription,
-                ProviderKind::Cursor => model::ProviderType::Cursor,
-                ProviderKind::OpencodeGo => model::ProviderType::OpenCodeGo,
-                ProviderKind::Neuralwatt => model::ProviderType::Neuralwatt,
-            },
+            provider_type: p.provider_type,
             models: p.models.clone(),
             default_model: p.default_model.clone(),
             effort_levels: p.effort_levels.clone(),
@@ -38,25 +26,15 @@ pub fn profiles(catalog: &ProjectModelChoices) -> Vec<ProfileSummary> {
         .collect()
 }
 
-fn preference(choice: &ModelChoice) -> Option<workspace_ui::ModelPreference> {
+fn preference(choice: &ModelChoice) -> Option<ModelPreference> {
     match choice {
         ModelChoice::RoleDefault => None,
-        ModelChoice::Explicit(p) => Some(workspace_ui::ModelPreference {
-            profile: p.profile.clone(),
-            model: p.model.clone(),
-            reasoning_effort: p.reasoning_effort.clone(),
-        }),
+        ModelChoice::Explicit(p) => Some(p.clone()),
     }
 }
 
-fn choice(preference: Option<workspace_ui::ModelPreference>) -> ModelChoice {
-    preference.map_or(ModelChoice::RoleDefault, |p| {
-        ModelChoice::Explicit(ModelPreference {
-            profile: p.profile,
-            model: p.model,
-            reasoning_effort: p.reasoning_effort,
-        })
-    })
+fn choice(preference: Option<ModelPreference>) -> ModelChoice {
+    preference.map_or(ModelChoice::RoleDefault, ModelChoice::Explicit)
 }
 
 impl CoreModelPicker {

@@ -12,7 +12,6 @@ use egui::{
     Align, Button, Color32, Layout, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,
     WidgetInfo, WidgetType,
 };
-use workspace_ui::ProjectSort;
 
 use crate::theme::icons;
 use crate::theme::text::medium;
@@ -923,6 +922,18 @@ const ICON_BUTTON: f32 = ROW_DENSE - SP_1;
 const ADD_LABEL: &str = "Add project";
 const SORT_LABEL: &str = "Sort projects";
 
+/// The order the sidebar lists projects in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectSort {
+    /// The order projects were registered in.
+    #[default]
+    Registration,
+    /// Case-insensitive name, ascending.
+    Name,
+    /// Latest activity of a project's threads, newest first.
+    RecentActivity,
+}
+
 /// The embedded workbench's project orders, in menu order.
 pub const LEGACY_SORT_CHOICES: [(ProjectSort, &str); 3] = [
     (ProjectSort::Registration, "Registration order"),
@@ -1060,11 +1071,10 @@ fn sort_button(ui: &mut Ui, view: ToolbarView<'_>, action: &mut Option<ToolbarAc
 #[cfg(test)]
 mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
-    use workspace_ui::ProjectSort;
 
     use super::{
-        Attention, Hidden, RowAttention, RowStatus, ToolbarAction, ToolbarView, TrailingView,
-        TreeRails, attention_note, family_gap_before, limit_families, nest, roll_up,
+        Attention, Hidden, ProjectSort, RowAttention, RowStatus, ToolbarAction, ToolbarView,
+        TrailingView, TreeRails, attention_note, family_gap_before, limit_families, nest, roll_up,
         sidebar_toolbar, trailing_controls,
     };
 

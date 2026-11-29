@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};
 use workbench_protocol::namespaces::diagnostics::ThreadUsage;
 use workbench_protocol::namespaces::execution::{GoalPhase, GoalView};
@@ -11,7 +12,6 @@ use workbench_protocol::namespaces::{
     ApprovalsCommand, ConversationCommand, ExecutionCommand, QuestionsCommand,
 };
 use workbench_protocol::{commands::*, ids::*, views::*};
-use workspace_ui::ThreadRunPhase;
 
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;

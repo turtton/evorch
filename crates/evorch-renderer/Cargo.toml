@@ -1,6 +1,6 @@
 [package]
 name = "evorch-renderer"
-description = "Out-of-process CEF renderer helper for the evorch core (ADR 0045); the only crate besides browser-cef and gui that links CEF"
+description = "Out-of-process CEF renderer helper for the evorch core (ADR 0045); the only crate besides browser-cef that links CEF"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

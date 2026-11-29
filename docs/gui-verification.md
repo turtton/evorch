@@ -15,7 +15,7 @@ gui group のテストは、PR でも main push でも同じものを実行す�
 
 | 検証 | PR | main push |
 | --- | --- | --- |
-| gui の通常テスト（ライブラリ、`settings_ui`、`workbench_shell`、`runtime_threads`、`default_core_client`、`guard_entry`、gui の bin テスト）、`workspace-ui`、`workspace-state`、`core-client-e2e` | 実行する | 実行する |
+| gui の通常テスト（ライブラリ、`settings_ui`、`workbench_shell`、`runtime_threads`、`default_core_client`、gui の bin テスト）、`workspace-state`、`core-client-e2e` | 実行する | 実行する |
 | cache 契約（`core-client-e2e::default_gui_cache`、`evorch-core::core_renderer_cache` ほか。`scripts/contract-test-filters.sh`） | 実行する | 実行する |
 | I/O 契約（`recorder::storage_bridge`、`workbench-host` の起動・flush テスト ほか。gui group 自体の I/O 契約は無い） | 実行する | 実行する |
 | browser E2E (5 invocation)、CEF E2E (6 invocation) | 実行する | 実行する |
@@ -65,8 +65,8 @@ gui group のテストは、PR でも main push でも同じものを実行す�
 
 - 役割: Chromium を起動せず、注入したフェイクビューで Agent browser タブの描画・操作履歴の重ね表示・
   スレッドごとのタブ表示を検証する（`crates/gui/src/core_client/features/browser/tests.rs` と `browser/observation/tests.rs`）。
-- `cef` と `browser` は `gui` の既定 feature。`gui` は CEF なしのビルドを `compile_error!` で拒否し、
-  `lint` ジョブは `--no-default-features` が拒否されることを確認する。
+- `gui` は CEF にも `browser` crate にも依存しない（feature は持たない）。CEF を必要とするのは
+  `browser-cef`（`cef` feature）と `evorch-renderer` で、CEF の実 E2E は `cef-e2e` ジョブが担う。
 
 ### L5: 実 Chromium / CEF E2E
 

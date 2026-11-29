@@ -1,5 +1,18 @@
-use runtime::compose::ProfileSummary;
-use workspace_ui::ModelPreference;
+use std::collections::BTreeMap;
+
+use workbench_protocol::commands::ModelPreference;
+use workbench_protocol::namespaces::settings::ProviderKind;
+
+/// Credential-free provider metadata the picker lists, from the core's model choices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub provider_type: ProviderKind,
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    /// Configured effort choices by model ID; absent models use the common defaults.
+    pub effort_levels: BTreeMap<String, Vec<String>>,
+}
 
 /// Which step of the picker modal is showing.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -114,19 +127,19 @@ pub enum PickerRow {
 }
 
 /// Provider type as written in the configuration, for display and search.
-pub fn provider_label(provider_type: model::ProviderType) -> &'static str {
+pub fn provider_label(provider_type: ProviderKind) -> &'static str {
     match provider_type {
-        model::ProviderType::Anthropic => "anthropic",
-        model::ProviderType::AnthropicSubscription => "anthropic-subscription",
-        model::ProviderType::OpenAi => "openai",
-        model::ProviderType::OpenAiCodex => "openai-codex",
-        model::ProviderType::GithubCopilot => "github-copilot",
-        model::ProviderType::Openrouter => "openrouter",
-        model::ProviderType::OpenAiCompatible => "openai-compatible",
-        model::ProviderType::KimiSubscription => "kimi-subscription",
-        model::ProviderType::Cursor => "cursor",
-        model::ProviderType::OpenCodeGo => "opencode-go",
-        model::ProviderType::Neuralwatt => "neuralwatt",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::AnthropicSubscription => "anthropic-subscription",
+        ProviderKind::Openai => "openai",
+        ProviderKind::OpenaiCodex => "openai-codex",
+        ProviderKind::GithubCopilot => "github-copilot",
+        ProviderKind::Openrouter => "openrouter",
+        ProviderKind::OpenaiCompatible => "openai-compatible",
+        ProviderKind::KimiSubscription => "kimi-subscription",
+        ProviderKind::Cursor => "cursor",
+        ProviderKind::OpencodeGo => "opencode-go",
+        ProviderKind::Neuralwatt => "neuralwatt",
     }
 }
 
@@ -236,7 +249,7 @@ pub fn effort_choices(preference: &ModelPreference, profiles: &[ProfileSummary])
         .iter()
         .find(|profile| profile.name == preference.profile);
     // Cursor encodes effort in sibling model IDs; the picker does not resolve those.
-    if profile.is_some_and(|profile| profile.provider_type == model::ProviderType::Cursor) {
+    if profile.is_some_and(|profile| profile.provider_type == ProviderKind::Cursor) {
         return Vec::new();
     }
     let selected_model = preference
@@ -246,12 +259,10 @@ pub fn effort_choices(preference: &ModelPreference, profiles: &[ProfileSummary])
     let levels = profile.and_then(|profile| profile.effort_levels.get(selected_model?));
     // Only the levels a model lists explicitly are offered, never the common defaults:
     // the Anthropic API client sends an effort only for models with a known mapping.
-    if profile.is_some_and(|profile| profile.provider_type == model::ProviderType::Anthropic) {
+    if profile.is_some_and(|profile| profile.provider_type == ProviderKind::Anthropic) {
         return levels.cloned().unwrap_or_default();
     }
-    if profile
-        .is_some_and(|profile| profile.provider_type == model::ProviderType::AnthropicSubscription)
-    {
+    if profile.is_some_and(|profile| profile.provider_type == ProviderKind::AnthropicSubscription) {
         return super::effort::claude_effort_choices(
             selected_model.map_or("", String::as_str),
             levels.map(Vec::as_slice),
@@ -278,7 +289,7 @@ mod tests {
 
     fn profile(
         name: &str,
-        provider_type: model::ProviderType,
+        provider_type: ProviderKind,
         models: &[&str],
         effort_levels: &[(&str, &[&str])],
     ) -> ProfileSummary {
@@ -319,24 +330,14 @@ mod tests {
     #[test]
     fn rows_rank_prefix_before_contains_and_search_provider_fields() {
         let profiles = [
-            profile(
-                "work",
-                model::ProviderType::Anthropic,
-                &["claude-opus"],
-                &[],
-            ),
+            profile("work", ProviderKind::Anthropic, &["claude-opus"], &[]),
             profile(
                 "claude-max",
-                model::ProviderType::AnthropicSubscription,
+                ProviderKind::AnthropicSubscription,
                 &["haiku"],
                 &[],
             ),
-            profile(
-                "gw",
-                model::ProviderType::OpenAiCompatible,
-                &["opus-like"],
-                &[],
-            ),
+            profile("gw", ProviderKind::OpenaiCompatible, &["opus-like"], &[]),
         ];
         // (query, expected rows in order)
         for (query, expected) in [
@@ -372,15 +373,11 @@ mod tests {
         let levels: &[(&str, &[&str])] = &[("m", &["low", "high"])];
         let cases = [
             // Anthropic API: explicit levels only, never the common defaults.
-            (model::ProviderType::Anthropic, "m", vec!["low", "high"]),
-            (model::ProviderType::Anthropic, "unlisted", vec![]),
+            (ProviderKind::Anthropic, "m", vec!["low", "high"]),
+            (ProviderKind::Anthropic, "unlisted", vec![]),
             // Cursor never offers effort: it would need sibling-ID resolution.
-            (model::ProviderType::Cursor, "m", vec![]),
-            (
-                model::ProviderType::OpenAiCompatible,
-                "m",
-                vec!["low", "high"],
-            ),
+            (ProviderKind::Cursor, "m", vec![]),
+            (ProviderKind::OpenaiCompatible, "m", vec!["low", "high"]),
         ];
         for (provider_type, model_id, expected) in cases {
             let profiles = [profile("p", provider_type, &["m", "unlisted"], levels)];
@@ -397,11 +394,11 @@ mod tests {
         let profiles = [
             profile(
                 "p",
-                model::ProviderType::OpenAiCompatible,
+                ProviderKind::OpenaiCompatible,
                 &["plain", "deep"],
                 &[("deep", &["low", "high"])],
             ),
-            profile("c", model::ProviderType::Cursor, &["composer-2.5"], &[]),
+            profile("c", ProviderKind::Cursor, &["composer-2.5"], &[]),
         ];
         let row = |profile: &str, model: &str| {
             PickerRow::Model(ModelOption {
@@ -455,7 +452,7 @@ mod tests {
     fn opening_highlights_the_current_model() {
         let profiles = [profile(
             "p",
-            model::ProviderType::OpenAiCompatible,
+            ProviderKind::OpenaiCompatible,
             &["a", "b"],
             &[],
         )];
@@ -470,7 +467,7 @@ mod tests {
     fn claude_effort_choices_resolve_default_and_restrict_model_overrides() {
         let profiles = [ProfileSummary {
             name: "claude".into(),
-            provider_type: model::ProviderType::AnthropicSubscription,
+            provider_type: ProviderKind::AnthropicSubscription,
             models: vec![],
             default_model: Some("claude-sonnet-5-5".into()),
             effort_levels: [

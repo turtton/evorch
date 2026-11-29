@@ -316,7 +316,7 @@ mod tests {
 
     use egui::epaint::Shape;
 
-    use workspace_ui::ProjectId;
+    use workbench_protocol::ids::ProjectId;
 
     use super::*;
 

@@ -55,6 +55,7 @@ tempfile = { workspace = true }
 mock-openai = { path = "../mock-openai" }
 config = { path = "../config" }
 routing = { path = "../routing" }
+model = { path = "../model" }
 egui = { workspace = true }
 egui-wgpu = "0.36"
 base64 = { workspace = true }

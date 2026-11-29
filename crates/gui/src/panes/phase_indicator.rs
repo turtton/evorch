@@ -1,5 +1,5 @@
+use crate::theme::tokens::ThreadRunPhase;
 use egui::Ui;
-use workspace_ui::ThreadRunPhase;
 
 use crate::theme::tokens::{
     FONT_BADGE, FONT_SMALL, R_SM, SP_1, STATUS_STROKE, palette, phase_color, phase_hint,

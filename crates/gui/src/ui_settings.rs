@@ -1,0 +1,641 @@
+//! The window's own settings file, `ui.toml` in the configuration directory: the theme
+//! preset and the keybinds. The GUI reads it on start and writes only the theme preset
+//! back (`core_client::theme`), keeping every other key of the file as it is.
+//!
+//! The keybinds of `config.toml`'s `[panel.keybinds]`, its `config.d/*.toml` drop-ins and
+//! the `EVORCH_PANEL__KEYBINDS__<ACTION>` environment variables are laid over those of
+//! `ui.toml` by [`configured_panel_keybinds`], in that order (the environment last); they
+//! are read here as plain TOML, so the GUI needs no configuration type of the core.
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::theme::style::ThemePreset;
+
+pub const UI_SETTINGS_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsError {
+    #[error("invalid key chord '{0}'")]
+    InvalidKeyChord(String),
+    #[error("settings serialization failed: {0}")]
+    Serialization(String),
+    #[error("settings I/O failed: {0}")]
+    Io(String),
+    #[error("unsupported settings version {found}; supported version is {supported}")]
+    UnsupportedVersion { found: u32, supported: u32 },
+}
+
+/// What a chord of keys can be bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    FocusAgentPane,
+    FocusTerminalPane,
+    SaveLayout,
+    ResetLayout,
+    CycleAgentRole,
+}
+
+impl KeyAction {
+    /// The action a key of `[panel.keybinds]` names.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "focus_agent_pane" => Self::FocusAgentPane,
+            "focus_terminal_pane" => Self::FocusTerminalPane,
+            "save_layout" => Self::SaveLayout,
+            "reset_layout" => Self::ResetLayout,
+            "cycle_agent_role" => Self::CycleAgentRole,
+            _ => return None,
+        })
+    }
+}
+
+/// A key with its modifiers, written `Ctrl+Shift+S`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct KeyChord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: String,
+}
+
+impl FromStr for KeyChord {
+    type Err = SettingsError;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = source.split('+').collect();
+        let Some((key, modifiers)) = parts.split_last() else {
+            return Err(SettingsError::InvalidKeyChord(source.to_owned()));
+        };
+        if key.trim().is_empty() {
+            return Err(SettingsError::InvalidKeyChord(source.to_owned()));
+        }
+
+        let mut chord = Self {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: key.trim().to_owned(),
+        };
+        for modifier in modifiers {
+            if modifier.eq_ignore_ascii_case("ctrl") && !chord.ctrl {
+                chord.ctrl = true;
+            } else if modifier.eq_ignore_ascii_case("shift") && !chord.shift {
+                chord.shift = true;
+            } else if modifier.eq_ignore_ascii_case("alt") && !chord.alt {
+                chord.alt = true;
+            } else {
+                return Err(SettingsError::InvalidKeyChord(source.to_owned()));
+            }
+        }
+        Ok(chord)
+    }
+}
+
+impl fmt::Display for KeyChord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ctrl {
+            formatter.write_str("Ctrl+")?;
+        }
+        if self.shift {
+            formatter.write_str("Shift+")?;
+        }
+        if self.alt {
+            formatter.write_str("Alt+")?;
+        }
+        formatter.write_str(&self.key)
+    }
+}
+
+impl From<KeyChord> for String {
+    fn from(chord: KeyChord) -> Self {
+        chord.to_string()
+    }
+}
+
+impl TryFrom<String> for KeyChord {
+    type Error = SettingsError;
+
+    fn try_from(source: String) -> Result<Self, Self::Error> {
+        Self::from_str(&source)
+    }
+}
+
+/// The chord of each action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindSettings {
+    pub bindings: BTreeMap<KeyAction, KeyChord>,
+}
+
+impl Default for KeybindSettings {
+    fn default() -> Self {
+        let chord = |ctrl, shift, key: &str| KeyChord {
+            ctrl,
+            shift,
+            alt: false,
+            key: key.to_owned(),
+        };
+        let bindings = [
+            (KeyAction::FocusAgentPane, chord(true, false, "1")),
+            (KeyAction::FocusTerminalPane, chord(true, false, "2")),
+            (KeyAction::SaveLayout, chord(true, false, "S")),
+            (KeyAction::ResetLayout, chord(true, true, "R")),
+        ]
+        .into_iter()
+        .collect();
+        Self { bindings }
+    }
+}
+
+/// The root of `ui.toml`. Keys this build does not know are ignored on load and kept on
+/// a theme save.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub version: u32,
+    pub keybinds: KeybindSettings,
+    pub theme_preset: ThemePreset,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            version: UI_SETTINGS_VERSION,
+            keybinds: KeybindSettings::default(),
+            theme_preset: ThemePreset::Graphite,
+        }
+    }
+}
+
+fn read_table(path: &Path) -> Result<toml::Table, SettingsError> {
+    let document =
+        std::fs::read_to_string(path).map_err(|error| SettingsError::Io(error.to_string()))?;
+    let table: toml::Table = toml::from_str(&document)
+        .map_err(|error| SettingsError::Serialization(error.to_string()))?;
+    let version = match table.get("version") {
+        None => UI_SETTINGS_VERSION,
+        Some(value) => value
+            .as_integer()
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| SettingsError::Serialization("version must be a number".into()))?,
+    };
+    if version != UI_SETTINGS_VERSION {
+        return Err(SettingsError::UnsupportedVersion {
+            found: version,
+            supported: UI_SETTINGS_VERSION,
+        });
+    }
+    Ok(table)
+}
+
+/// Reads `path`.
+///
+/// # Errors
+/// The file cannot be read, is not TOML this build understands, or is of another version.
+pub fn load_settings(path: &Path) -> Result<UiSettings, SettingsError> {
+    toml::Value::Table(read_table(path)?)
+        .try_into()
+        .map_err(|error: toml::de::Error| SettingsError::Serialization(error.to_string()))
+}
+
+/// Sets the theme preset of `path` (created when missing), keeping every other key. A file
+/// that exists but does not load is left as it is: it may be a newer version's.
+///
+/// # Errors
+/// The existing file does not load, or the write fails.
+pub fn save_theme_preset(path: &Path, preset: ThemePreset) -> Result<(), SettingsError> {
+    let mut table = if path.exists() {
+        read_table(path)?
+    } else {
+        toml::Table::new()
+    };
+    table.insert(
+        "version".into(),
+        toml::Value::Integer(i64::from(UI_SETTINGS_VERSION)),
+    );
+    let preset = toml::Value::try_from(preset)
+        .map_err(|error| SettingsError::Serialization(error.to_string()))?;
+    table.insert("theme_preset".into(), preset);
+    let document = toml::to_string_pretty(&table)
+        .map_err(|error| SettingsError::Serialization(error.to_string()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| SettingsError::Io(error.to_string()))?;
+    }
+    std::fs::write(path, document).map_err(|error| SettingsError::Io(error.to_string()))
+}
+
+/// The directory of the user's configuration: `$XDG_CONFIG_HOME/evorch`, else
+/// `$HOME/.config/evorch`.
+#[must_use]
+pub fn user_config_dir() -> Option<PathBuf> {
+    config_dir_from(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+fn config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(xdg).join("evorch"));
+    }
+    let home = home.filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(home).join(".config").join("evorch"))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PanelKeybindError {
+    #[error("unknown panel key action: {0}")]
+    Action(String),
+    #[error("invalid panel key chord: {0}")]
+    Chord(String),
+}
+
+/// `base` with the `[panel.keybinds]` chords laid over it.
+///
+/// # Errors
+/// A name is no action, or a value no chord of a key egui knows.
+pub fn panel_keybinds(
+    base: &KeybindSettings,
+    panel: &BTreeMap<String, String>,
+) -> Result<KeybindSettings, PanelKeybindError> {
+    let mut settings = base.clone();
+    for (name, value) in panel {
+        let action =
+            KeyAction::from_name(name).ok_or_else(|| PanelKeybindError::Action(name.clone()))?;
+        let chord: KeyChord = value
+            .parse()
+            .map_err(|_| PanelKeybindError::Chord(value.clone()))?;
+        if egui::Key::from_name(&chord.key).is_none() {
+            return Err(PanelKeybindError::Chord(value.clone()));
+        }
+        settings.bindings.insert(action, chord);
+    }
+    Ok(settings)
+}
+
+const ENV_PREFIX: &str = "EVORCH_";
+const ENV_KEYBINDS: &str = "panel__keybinds__";
+
+/// The `EVORCH_PANEL__KEYBINDS__<ACTION>` variables of `vars`, as the configuration
+/// layer of the environment reads them: the prefix goes, the rest is lower-cased, and the
+/// value is a TOML string, written with or without its quotes.
+fn env_keybinds(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut keybinds = BTreeMap::new();
+    for (key, raw) in vars {
+        let Some(rest) = key.strip_prefix(ENV_PREFIX) else {
+            continue;
+        };
+        let Some(name) = rest
+            .to_lowercase()
+            .strip_prefix(ENV_KEYBINDS)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let value = match raw.parse::<toml::Value>() {
+            Ok(toml::Value::String(value)) => value,
+            Ok(_) => return Err(format!("{key} must be a string")),
+            Err(_) => raw,
+        };
+        keybinds.insert(name, value);
+    }
+    Ok(keybinds)
+}
+
+/// `[panel.keybinds]` of the main file, then of `config.d/*.toml` in name order, then of
+/// `env`, a later layer winning per action. A file that does not read is an error:
+/// nothing is applied.
+fn panel_table(
+    config_dir: &Path,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut paths = vec![config_dir.join("config.toml")];
+    match std::fs::read_dir(config_dir.join("config.d")) {
+        Ok(entries) => {
+            let mut dropins: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension == "toml")
+                })
+                .collect();
+            dropins.sort();
+            paths.extend(dropins);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut keybinds = BTreeMap::new();
+    for path in paths {
+        let document = match std::fs::read_to_string(&path) {
+            Ok(document) => document,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let table: toml::Table =
+            toml::from_str(&document).map_err(|error| format!("{}: {error}", path.display()))?;
+        let Some(layer) = table
+            .get("panel")
+            .and_then(toml::Value::as_table)
+            .and_then(|panel| panel.get("keybinds"))
+            .and_then(toml::Value::as_table)
+        else {
+            continue;
+        };
+        for (name, value) in layer {
+            let value = value.as_str().ok_or_else(|| {
+                format!("{}: panel.keybinds.{name} must be a string", path.display())
+            })?;
+            keybinds.insert(name.clone(), value.to_owned());
+        }
+    }
+    keybinds.extend(env_keybinds(env)?);
+    Ok(keybinds)
+}
+
+/// `base` with the `[panel.keybinds]` of the configuration in `config_dir` and of the
+/// process environment over it. A configuration that does not read leaves `base`, and so
+/// does a binding that does not resolve, each with a warning.
+#[must_use]
+pub fn configured_panel_keybinds(base: &KeybindSettings, config_dir: &Path) -> KeybindSettings {
+    configured_panel_keybinds_with(base, config_dir, std::env::vars())
+}
+
+fn configured_panel_keybinds_with(
+    base: &KeybindSettings,
+    config_dir: &Path,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> KeybindSettings {
+    let panel = match panel_table(config_dir, env) {
+        Ok(panel) => panel,
+        Err(error) => {
+            tracing::warn!(%error, "configuration load failed; panel keybinds not applied");
+            return base.clone();
+        }
+    };
+    panel_keybinds(base, &panel).unwrap_or_else(|error| {
+        tracing::warn!(%error, "panel keybinds not applied");
+        base.clone()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_role_is_unbound_by_default_but_parses_from_config() {
+        let source = "[keybinds.bindings]\ncycle_agent_role = 'Alt+R'";
+        let settings: UiSettings = toml::from_str(source).expect("role config");
+        let expected: KeyChord = "Alt+R".parse().expect("Alt+R chord");
+        assert_eq!(
+            settings.keybinds.bindings[&KeyAction::CycleAgentRole],
+            expected
+        );
+        assert!(
+            !KeybindSettings::default()
+                .bindings
+                .contains_key(&KeyAction::CycleAgentRole)
+        );
+    }
+
+    #[test]
+    fn chords_round_trip_and_reject_what_they_cannot_read() {
+        for source in ["Ctrl+S", "Ctrl+Shift+R", "Alt+F9", "1"] {
+            let parsed = KeyChord::from_str(source).expect("valid chord must parse");
+            assert_eq!(KeyChord::from_str(&parsed.to_string()), Ok(parsed));
+        }
+        for source in ["Ctrl+", "Meta+S", "Ctrl+Ctrl+S", ""] {
+            assert_eq!(
+                KeyChord::from_str(source),
+                Err(SettingsError::InvalidKeyChord(source.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_theme_save_keeps_the_rest_of_the_file_and_creates_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("ui.toml");
+        save_theme_preset(&path, ThemePreset::TokyoNight).unwrap();
+        assert_eq!(
+            load_settings(&path).unwrap().theme_preset,
+            ThemePreset::TokyoNight
+        );
+
+        std::fs::write(
+            &path,
+            "version = 1\n[keybinds.bindings]\nsave_layout = 'Alt+S'\n[sidebar_view]\nproject_sort = 'name'\n",
+        )
+        .unwrap();
+        save_theme_preset(&path, ThemePreset::HighContrast).unwrap();
+        let settings = load_settings(&path).unwrap();
+        assert_eq!(settings.theme_preset, ThemePreset::HighContrast);
+        assert_eq!(
+            settings.keybinds.bindings[&KeyAction::SaveLayout].to_string(),
+            "Alt+S"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("project_sort"),
+            "unknown keys survive: {text}"
+        );
+    }
+
+    #[test]
+    fn a_file_of_another_version_is_neither_loaded_nor_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.toml");
+        std::fs::write(&path, "version = 2\n").unwrap();
+        assert_eq!(
+            load_settings(&path),
+            Err(SettingsError::UnsupportedVersion {
+                found: 2,
+                supported: 1
+            })
+        );
+        assert!(save_theme_preset(&path, ThemePreset::TokyoNight).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 2\n");
+    }
+
+    #[test]
+    fn panel_keybinds_of_the_main_file_and_dropins_override_ui_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("config.d")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d").join("10-keys.toml"),
+            "[panel.keybinds]\nreset_layout = 'Alt+Shift+R'\n",
+        )
+        .unwrap();
+        let settings = configured_panel_keybinds_with(&KeybindSettings::default(), dir.path(), []);
+        assert_eq!(
+            settings.bindings[&KeyAction::SaveLayout].to_string(),
+            "Alt+S"
+        );
+        assert_eq!(
+            settings.bindings[&KeyAction::ResetLayout].to_string(),
+            "Shift+Alt+R"
+        );
+    }
+
+    #[test]
+    fn a_binding_that_does_not_resolve_leaves_the_base() {
+        let base = KeybindSettings::default();
+        for table in [
+            [("unknown_action", "Alt+S")],
+            [("save_layout", "Meta+S")],
+            [("save_layout", "Alt+NoSuchKey")],
+        ] {
+            let panel = table
+                .into_iter()
+                .map(|(name, chord)| (name.to_owned(), chord.to_owned()))
+                .collect();
+            assert!(panel_keybinds(&base, &panel).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+NoSuchKey'\n",
+        )
+        .unwrap();
+        assert_eq!(configured_panel_keybinds_with(&base, dir.path(), []), base);
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_environment_overrides_the_files_and_ui_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("config.d")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d").join("10-keys.toml"),
+            "[panel.keybinds]\nreset_layout = 'Alt+Shift+R'\n",
+        )
+        .unwrap();
+        let settings = configured_panel_keybinds_with(
+            &KeybindSettings::default(),
+            dir.path(),
+            env(&[
+                ("EVORCH_PANEL__KEYBINDS__RESET_LAYOUT", "Alt+T"),
+                ("EVORCH_PANEL__KEYBINDS__FOCUS_TERMINAL_PANE", "\"Alt+Y\""),
+                ("OTHER_PANEL__KEYBINDS__SAVE_LAYOUT", "Alt+Q"),
+                ("EVORCH_THEME", "x"),
+            ]),
+        );
+        let chord = |action: KeyAction| settings.bindings[&action].to_string();
+        assert_eq!(chord(KeyAction::ResetLayout), "Alt+T", "env beats drop-in");
+        assert_eq!(chord(KeyAction::FocusTerminalPane), "Alt+Y", "quoted value");
+        assert_eq!(
+            chord(KeyAction::SaveLayout),
+            "Alt+S",
+            "file kept when env is silent"
+        );
+    }
+
+    #[test]
+    fn a_custom_ui_toml_stays_under_the_files_and_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\n",
+        )
+        .unwrap();
+        let mut base = KeybindSettings::default();
+        let custom = |text: &str| text.parse::<KeyChord>().unwrap();
+        base.bindings.insert(KeyAction::SaveLayout, custom("Alt+1"));
+        base.bindings
+            .insert(KeyAction::ResetLayout, custom("Alt+2"));
+        base.bindings
+            .insert(KeyAction::FocusAgentPane, custom("Alt+3"));
+        let settings = configured_panel_keybinds_with(
+            &base,
+            dir.path(),
+            env(&[("EVORCH_PANEL__KEYBINDS__RESET_LAYOUT", "Alt+T")]),
+        );
+        let chord = |action: KeyAction| settings.bindings[&action].to_string();
+        assert_eq!(
+            chord(KeyAction::SaveLayout),
+            "Alt+S",
+            "the file beats ui.toml"
+        );
+        assert_eq!(
+            chord(KeyAction::ResetLayout),
+            "Alt+T",
+            "the environment beats ui.toml"
+        );
+        assert_eq!(
+            chord(KeyAction::FocusAgentPane),
+            "Alt+3",
+            "ui.toml stays where nothing overrides it"
+        );
+    }
+
+    #[test]
+    fn an_environment_binding_that_does_not_resolve_leaves_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = KeybindSettings::default();
+        for bad in [
+            env(&[("EVORCH_PANEL__KEYBINDS__SAVE_LAYOUT", "Alt+NoSuchKey")]),
+            env(&[("EVORCH_PANEL__KEYBINDS__SAVE_LAYOUT", "3")]),
+            env(&[("EVORCH_PANEL__KEYBINDS__NOT_AN_ACTION", "Alt+S")]),
+        ] {
+            assert_eq!(configured_panel_keybinds_with(&base, dir.path(), bad), base);
+        }
+    }
+
+    #[test]
+    fn a_directory_named_like_a_dropin_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config.d").join("00-dir.toml")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d").join("10-keys.toml"),
+            "[panel.keybinds]\nsave_layout = 'Alt+S'\n",
+        )
+        .unwrap();
+        let settings = configured_panel_keybinds_with(&KeybindSettings::default(), dir.path(), []);
+        assert_eq!(
+            settings.bindings[&KeyAction::SaveLayout].to_string(),
+            "Alt+S"
+        );
+    }
+
+    #[test]
+    fn the_config_directory_follows_xdg_then_home() {
+        assert_eq!(
+            config_dir_from(Some("/x"), Some("/h")),
+            Some(PathBuf::from("/x/evorch"))
+        );
+        assert_eq!(
+            config_dir_from(Some(""), Some("/h")),
+            Some(PathBuf::from("/h/.config/evorch"))
+        );
+        assert_eq!(config_dir_from(None, None), None);
+    }
+}
