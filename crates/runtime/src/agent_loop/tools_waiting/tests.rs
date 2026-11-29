@@ -203,8 +203,9 @@ async fn bounded_wait_keeps_the_live_preview_but_protects_the_saved_result_and_a
         "agent preview is not the fully redacted text with the same artifact"
     );
     agent["runs"][0]["output"] = json!(preview);
+    let expected_live = serde_json::to_vec(&agent).expect("expected live JSON bytes");
     assert!(
-        live == agent.to_string(),
+        live.as_bytes() == expected_live,
         "live wait bytes differ outside the preview"
     );
 
