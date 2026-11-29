@@ -106,6 +106,52 @@ fn external_link_menu_opens_in_browser_and_copies_url() {
 }
 
 #[test]
+fn a_link_with_another_scheme_is_never_handed_to_the_desktop() {
+    // Given: links whose schemes are not http or https, one of them in a table cell.
+    let (_dir, root) = project();
+    let mut harness = harness(
+        "[mail](mailto:me@example.com)\n\n[remote](file://otherhost/etc/hosts)\n\n\
+         [custom](evil-scheme://run)\n\n| Link |\n| --- |\n| [cell](vscode://open) |\n",
+        &root,
+    );
+
+    for label in ["mail", "remote", "custom", "cell"] {
+        // When: it is clicked, or its menu is opened.
+        harness.get_by_label(label).click();
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, OutputCommand::OpenUrl(_))),
+            "{label} left click: {commands:?}"
+        );
+        harness.get_by_label(label).click_secondary();
+        harness.run();
+
+        // Then: the menu cannot open it, and no OpenUrl command is emitted.
+        assert!(
+            harness
+                .get_by_label("Open in browser")
+                .accesskit_node()
+                .is_disabled(),
+            "{label}"
+        );
+        harness.get_by_label("Open in browser").click();
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, OutputCommand::OpenUrl(_))),
+            "{label}: {commands:?}"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+    }
+}
+
+#[test]
 fn table_cell_links_share_the_link_menu() {
     // Given: a file link inside a rendered table cell.
     let (_dir, root) = project();

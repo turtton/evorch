@@ -105,27 +105,28 @@ fn a_file_uri_and_an_absolute_path_open_the_same_tab() {
     screen.harness.get_by_label("// line 5");
 }
 
-// Given: a web link and a mail link in an assistant message
+// Given: a web link, a mail link and a custom-scheme link in an assistant message
 // When: each is clicked
-// Then: each is left for the desktop to open, and no File tab opens
+// Then: only the web link is left for the desktop to open, and no File tab opens
 #[test]
-fn other_urls_pass_through_to_the_desktop() {
+fn only_web_urls_pass_through_to_the_desktop() {
     let project = tempfile::tempdir().unwrap();
     let mut screen = screen_on(
         project.path(),
-        "[Docs](https://example.com/docs)\n\n[Mail](mailto:me@example.com)",
+        "[Docs](https://example.com/docs)\n\n[Mail](mailto:me@example.com)\n\n[Custom](evil-scheme://run)",
     );
 
-    for (label, url) in [
-        ("Docs", "https://example.com/docs"),
-        ("Mail", "mailto:me@example.com"),
+    for (label, url, handed) in [
+        ("Docs", "https://example.com/docs", true),
+        ("Mail", "mailto:me@example.com", false),
+        ("Custom", "evil-scheme://run", false),
     ] {
         screen.harness.get_by_label(label).click();
         screen.harness.step();
         let opened = screen.harness.output().platform_output.commands.iter().any(
             |command| matches!(command, egui::OutputCommand::OpenUrl(open) if open.url == url),
         );
-        assert!(opened, "{label} was not handed to the desktop");
+        assert_eq!(opened, handed, "{label}");
     }
     assert!(screen.file_tabs().is_empty());
 }
@@ -258,7 +259,7 @@ fn a_relative_link_menu_without_a_workspace_says_it_cannot_open() {
 //       sibling directory by its absolute path, and a file on another host
 // Then: as in the embedded workbench, no link is held to proj-1: outside.rs opens at its
 //       line; the directory opens but is refused as not a regular file; the other
-//       host's file is not read here and is left for the desktop
+//       host's file is not read here and is not handed to the desktop either
 #[test]
 fn links_outside_the_project_follow_the_embedded_workbench_rules() {
     let dir = tempfile::tempdir().unwrap();
@@ -290,8 +291,9 @@ fn links_outside_the_project_follow_the_embedded_workbench_rules() {
     screen.harness.step();
     let commands = &screen.harness.output().platform_output.commands;
     assert!(
-        commands.iter().any(|command| matches!(command,
-            egui::OutputCommand::OpenUrl(open) if open.url == "file://otherhost/etc/hosts")),
+        !commands
+            .iter()
+            .any(|command| matches!(command, egui::OutputCommand::OpenUrl(_))),
         "{commands:?}"
     );
     screen.harness.run_steps(2);

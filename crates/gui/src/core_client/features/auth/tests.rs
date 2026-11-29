@@ -285,6 +285,11 @@ fn loaded_key() -> Harness<'static, Screen> {
 
 /// A screen whose Claude login has been started and is waiting for a person.
 fn waiting_login(input: bool) -> (Harness<'static, Screen>, OperationId) {
+    waiting_login_at(input, "https://login.example.invalid/authorize?state=s")
+}
+
+/// As [`waiting_login`], with the core announcing `authorize_url`.
+fn waiting_login_at(input: bool, authorize_url: &str) -> (Harness<'static, Screen>, OperationId) {
     let mut screen = loaded();
     screen.get_by_label("Sign in to Claude").click();
     let sent = asked(&mut screen);
@@ -309,7 +314,10 @@ fn waiting_login(input: bool) -> (Harness<'static, Screen>, OperationId) {
     answer(
         &mut screen,
         queries[0].tag,
-        login_reply(login_view(&start.operation_id, LoginPhase::Waiting, input)),
+        login_reply(LoginView {
+            authorize_url: Some(authorize_url.into()),
+            ..login_view(&start.operation_id, LoginPhase::Waiting, input)
+        }),
     );
     (screen, start.operation_id)
 }
@@ -348,6 +356,34 @@ fn every_provider_shows_its_state_and_only_what_can_be_done_with_it() {
     screen.get_by_label("Read from environment variable ENV_KEY.");
     screen.get_by_label("Environment variable ENV_KEY is not set");
     assert_eq!(screen.query_all_by_role(Role::PasswordInput).count(), 0);
+}
+
+// Given: a login whose announced link is a web page, and ones whose links are not
+// When: Open login page is clicked
+// Then: only the web page is handed to the desktop
+#[test]
+fn the_login_page_opens_externally_only_when_it_is_a_web_page() {
+    for (url, handed) in [
+        ("https://login.example.invalid/authorize?state=s", true),
+        ("file:///etc/passwd", false),
+        ("mailto:me@example.com", false),
+        ("evil-scheme://run", false),
+    ] {
+        let (mut screen, _) = waiting_login_at(true, url);
+        screen.get_by_label("Open login page").click();
+        screen.step();
+        let opened: Vec<_> = screen
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened, if handed { vec![url] } else { vec![] }, "{url}");
+    }
 }
 
 #[test]

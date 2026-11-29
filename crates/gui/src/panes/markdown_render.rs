@@ -148,6 +148,7 @@ fn render(
     missing_workspace: bool,
 ) {
     super::file_viewer::install_image_loader(ui.ctx());
+    let commands_before = ui.ctx().output(|output| output.commands.len());
     let (link_base, link_root) = (base.map(Path::to_path_buf), root.map(Path::to_path_buf));
     let link_menu = move |ui: &mut Ui, destination: &str| {
         show_link_menu(
@@ -236,6 +237,9 @@ fn render(
             super::agent::async_layout::observe_image(ui.ctx(), uri);
         }
     });
+    // The viewer's hyperlinks open whatever scheme the text names; only web and
+    // local-file links may stay.
+    super::web_link::retain_openable(ui.ctx(), commands_before);
 }
 
 /// Cached [`prepare`] result for `source`, which must be rendered every frame.
@@ -368,8 +372,16 @@ fn show_link_menu(
         }
         return;
     }
-    if ui.button("Open in browser").clicked() {
-        ui.ctx().open_url(egui::OpenUrl::same_tab(destination));
+    let web = super::web_link::is_web_url(destination);
+    let open = ui.add_enabled(web, egui::Button::new("Open in browser"));
+    let open = if web {
+        open
+    } else {
+        open.on_disabled_hover_text("Only http and https links open in the browser.")
+    };
+    if open.clicked()
+        && super::web_link::open_web_url(ui.ctx(), egui::OpenUrl::same_tab(destination))
+    {
         ui.close();
     }
     if ui.button("Copy URL").clicked() {
