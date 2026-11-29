@@ -220,9 +220,10 @@ pub(super) fn composer(
                     && !io.sending.contains(thread.as_str())
                     && io.connected;
                 // The core takes the role when the root run starts and no switch after
-                // it, so the button shows that run's role and waits for a new one.
+                // it, so the button shows that run's role (the composer's own while
+                // the current root is not known) and waits for a new conversation.
                 let role = activity.role(pane.composer_role);
-                let can_switch_role = activity.root_role.is_none();
+                let can_switch_role = !activity.started;
                 if let Some(choice) = selectors(ui, pane, (role, can_switch_role), can_choose) {
                     if io.cache.threads.contains_key(thread.as_str()) {
                         pane.model_saving = true;

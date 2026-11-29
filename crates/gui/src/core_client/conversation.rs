@@ -269,12 +269,19 @@ pub fn show(
             return;
         }
         let activity = activity(io.cache, &thread, root);
-        let role = activity.role(pane.composer_role);
         pane.btw_asking = btw.as_ref().is_some_and(BtwCardView::asking);
         ui.add_enabled_ui(io.connected, |ui| {
-            header(ui, io, &project, &thread, activity, role, effects);
+            header(
+                ui,
+                io,
+                &project,
+                &thread,
+                activity,
+                pane.composer_role,
+                effects,
+            );
             if let Some((_, card)) = lane.filter(|(lane_thread, _)| *lane_thread == &thread) {
-                lane_card(ui, io.cache, &card, role, effects);
+                lane_card(ui, io.cache, &card, pane.composer_role, effects);
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
@@ -393,13 +400,28 @@ pub(super) struct Activity {
     /// stops them.
     pub stopped: bool,
     pub running_children: usize,
-    /// The role of the current root run, which the core took when it started the
-    /// conversation; none while the thread has no root run and the role is still
-    /// the composer's to choose.
+    /// The thread has a root run (one without a parent) in the cache, whichever of
+    /// them is current: the core took the role when it started the conversation, and
+    /// the composer's role is no longer to choose.
+    pub started: bool,
+    /// The role of the current root run, when it is known (a thread with several roots
+    /// has none before its detail names the current one).
     pub root_role: Option<RunRole>,
 }
 
 impl Activity {
+    /// What the composer needs of a thread's roots, without its runs' activity.
+    pub(super) fn roots_of(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -> Self {
+        Self {
+            started: cache
+                .runs
+                .values()
+                .any(|run| &run.thread == thread && run.parent_run.is_none()),
+            root_role: current_root(cache, thread, root).map(|run| run.role),
+            ..Self::default()
+        }
+    }
+
     /// The role messages of the thread go to: the root run's, else `chosen`.
     pub(super) fn role(self, chosen: ComposerRole) -> ComposerRole {
         match self.root_role {
@@ -441,7 +463,7 @@ pub(super) fn activity(cache: &Cache, thread: &ThreadId, root: Option<&RunId>) -
             && running_children > 0
             && current.is_some_and(|run| run.phase == RunPhase::Cancelled),
         running_children,
-        root_role: current.map(|run| run.role),
+        ..Activity::roots_of(cache, thread, root)
     }
 }
 
@@ -1045,6 +1067,7 @@ mod tests {
                 root_active: false,
                 stopped: true,
                 running_children: 1,
+                started: true,
                 root_role: Some(RunRole::Worker),
             }
         );

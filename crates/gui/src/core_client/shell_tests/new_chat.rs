@@ -376,3 +376,58 @@ fn the_role_stays_switchable_while_the_thread_has_no_root_run() {
     screen.harness.run_steps(2);
     screen.harness.get_by_label("Role: Worker");
 }
+
+impl Screen {
+    fn observe_root_run(&mut self, id: &str, thread: &str, role: &str) {
+        let run: RunSummary = view(json!({
+            "id": id, "thread": thread, "role": role, "phase": "running", "revision": "4",
+        }));
+        self.shared
+            .lock()
+            .unwrap()
+            .cache
+            .runs
+            .insert(id.into(), run);
+    }
+}
+
+// Given: a new conversation still open in this window
+// When: its thread's root run is observed (another client started the conversation)
+// Then: the new conversation's role button shows that run's role and is disabled
+#[test]
+fn a_root_run_observed_for_the_new_conversations_thread_locks_its_role() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.open_new_conversation("evorch");
+    let thread = screen.new_thread_of("proj-1");
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(!button.accesskit_node().is_disabled());
+
+    screen.observe_root_run("run-elsewhere", &thread, "orchestrator");
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label(HEADING);
+    let button = screen.harness.get_by_label("Role: Orchestrator");
+    assert!(button.accesskit_node().is_disabled());
+}
+
+// Given: thr-2, which has two root runs while its detail names none of them
+// When: it is selected
+// Then: the role button is disabled, with the composer's own role shown as the current
+//       root is unknown, and the choice for new conversations is not touched
+#[test]
+fn several_root_runs_lock_the_role_before_the_current_one_is_known() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.observe_root_run("run-2a", "thr-2", "orchestrator");
+    screen.observe_root_run("run-2b", "thr-2", "worker");
+    screen.select_thread("Refactor storage writer");
+    let button = screen.harness.get_by_label("Role: Worker");
+    assert!(button.accesskit_node().is_disabled());
+    button.click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Role: Worker");
+
+    screen.open_new_conversation("evorch");
+    let fresh = screen.harness.get_by_label("Role: Worker");
+    assert!(!fresh.accesskit_node().is_disabled());
+}
