@@ -174,6 +174,13 @@ impl RetainedChat {
                     ));
                 }
             }
+            if send.fork_seed.is_some() {
+                // Validate new explicit seeds before publishing a binding or
+                // adopting input. A reserved fork only seeds a new root.
+                CommandHost::validate_wire_fork_with(&self.workspace, runtime, send, || {
+                    Ok(self.project.clone())
+                })?;
+            }
         }
         let revision = self
             .needs_binding

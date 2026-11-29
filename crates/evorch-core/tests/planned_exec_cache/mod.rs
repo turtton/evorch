@@ -647,6 +647,15 @@ pub(super) async fn check(scenario: Scenario) {
                 retained::save_unarchived_without_publication(root.path());
             }
             conn.execute_batch("DROP TRIGGER reject_wake").unwrap();
+            if matches!(
+                scenario,
+                Scenario::ExplicitRetained {
+                    send: true,
+                    missing_binding: true,
+                }
+            ) {
+                retained::reject_invalid_fork_seed(&client, &mock, &conn, run).await;
+            }
         } else if let Scenario::Retired {
             unarchive: restore, ..
         } = scenario

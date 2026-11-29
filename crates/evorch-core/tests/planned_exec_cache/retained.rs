@@ -246,6 +246,50 @@ pub(super) fn provider_requests(mock: &StreamingMockOpenAi) -> Vec<Value> {
         .collect()
 }
 
+pub(super) async fn reject_invalid_fork_seed(
+    client: &WorkbenchClient,
+    mock: &StreamingMockOpenAi,
+    db: &rusqlite::Connection,
+    retained_run: &str,
+) {
+    use workbench_client::ClientError;
+    use workbench_protocol::{ErrorCode, wire::MessageCount};
+    let submission = "unpublished-fork-boundary";
+    let Command::Conversation(ConversationCommand::SendChat(mut send)) = send_as(submission, true)
+    else {
+        unreachable!()
+    };
+    send.fork_seed = Some(ForkSeed {
+        source_run_id: RunId::new(retained_run).unwrap(),
+        context_len: MessageCount(i64::MAX as u64),
+    });
+    let incarnation = || {
+        db.query_row(
+            "SELECT incarnation FROM resume_intents WHERE run_id = ?1",
+            [retained_run],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let before = incarnation();
+    let provider_count = provider_requests(mock).len();
+    assert!(matches!(
+        client.command(Command::Conversation(ConversationCommand::SendChat(send))).await,
+        Err(ClientError::Server(error)) if error.code == ErrorCode::InvalidRequest
+            && error.message.contains("did not publish this turn boundary")
+    ));
+    assert_eq!(incarnation(), before);
+    let recorded: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM host_chat_submissions WHERE submission_id = ?1)",
+            [submission],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!recorded);
+    assert_eq!(provider_requests(mock).len(), provider_count);
+}
+
 pub(super) fn continue_chat() -> Command {
     Command::Conversation(ConversationCommand::ContinueChat(ContinueChat {
         project: ProjectId::new("p").unwrap(),

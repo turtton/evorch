@@ -69,13 +69,20 @@ async fn retained_ack_does_not_block_other_host_work_and_automatic_continue_cann
 
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_retained_binding_repairs_only_on_authorized_entry() {
-    for send in [true, false] {
-        check(Scenario::ExplicitRetained {
-            send,
-            missing_binding: true,
-        })
-        .await;
-    }
+    check(Scenario::ExplicitRetained {
+        send: false,
+        missing_binding: true,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_send_rejects_invalid_fork_seed_without_adopting_input() {
+    check(Scenario::ExplicitRetained {
+        send: true,
+        missing_binding: true,
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
