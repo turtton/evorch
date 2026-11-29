@@ -27,7 +27,7 @@ use super::{
 };
 use crate::core_client::cache::Cache;
 use crate::panes::sidebar_widgets::ProjectSort;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     events::UiEvent,
@@ -245,6 +245,8 @@ pub struct WorkspaceFeature {
     unread: BTreeSet<String>,
     /// What the runs of each cached thread made of it at the last pass, to see a run end.
     last_state: BTreeMap<String, RunState>,
+    /// Threads with a working run at the last pass, to refuse archiving their family.
+    working: BTreeSet<String>,
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
@@ -413,7 +415,7 @@ impl WorkspaceFeature {
         self.notice = None;
         self.intents.insert(thread.to_owned(), intent);
         if self.current_detail(thread) {
-            self.send_intent(thread, None);
+            self.send_intent(thread);
         } else {
             self.want_detail(thread);
         }
@@ -534,12 +536,12 @@ impl WorkspaceFeature {
         true
     }
 
-    fn send_intent(&mut self, thread: &str, working: Option<&HashSet<&str>>) {
+    fn send_intent(&mut self, thread: &str) {
         // The intent stays until the detail it is decided on is known.
         let Some(detail) = self.model.details.get(thread).cloned() else {
             return;
         };
-        let Some(intent) = self.intents.get(thread).cloned() else {
+        let Some(intent) = self.intents.remove(thread) else {
             return;
         };
         let command = match intent {
@@ -557,28 +559,17 @@ impl WorkspaceFeature {
             }),
             Intent::Archive(archived) => {
                 let Some(family) = self.model.family_of(thread) else {
+                    self.intents
+                        .insert(thread.to_owned(), Intent::Archive(archived));
                     self.stale = true;
                     return;
                 };
-                // A pinned or working family cannot be archived. Restoring is always safe.
-                if archived {
-                    // A detail reply carries no run state. Only the sidebar pass can
-                    // decide an archive, using the current Cache.
-                    let Some(working) = working else {
-                        return;
-                    };
-                    if detail.pinned || family.pinned {
-                        self.intents.remove(thread);
-                        return;
-                    }
-                    match self.family_works(thread, family, working) {
-                        Some(true) => {
-                            self.intents.remove(thread);
-                            return;
-                        }
-                        None => return,
-                        Some(false) => {}
-                    }
+                // The same guards as the row's Archive button, on the newest detail: a
+                // pinned family or one with a working run is not archived. As in the
+                // embedded workbench, such a click is ignored. Restoring is always safe.
+                if archived && (detail.pinned || family.pinned || self.family_works(thread, family))
+                {
+                    return;
                 }
                 WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
                     thread: detail.thread.clone(),
@@ -589,6 +580,7 @@ impl WorkspaceFeature {
             }
             Intent::Pin(pinned) => {
                 let Some(family) = self.model.family_of(thread) else {
+                    self.intents.insert(thread.to_owned(), Intent::Pin(pinned));
                     self.stale = true;
                     return;
                 };
@@ -600,55 +592,22 @@ impl WorkspaceFeature {
                 })
             }
         };
-        self.intents.remove(thread);
         let tag = self.tag(Inflight::Command(thread.to_owned()));
         self.outbox
             .push(Outgoing::Command(tag, Command::Workspace(command)));
     }
 
-    /// `None` means no working member is confirmed, but some working thread's
-    /// membership is still unknown. A current NotFound confirms nonmembership.
-    fn family_works(
-        &self,
-        thread: &str,
-        family: &FamilyView,
-        working: &HashSet<&str>,
-    ) -> Option<bool> {
-        let mut all_known = true;
-        for &member in working {
-            if member == thread {
-                return Some(true);
-            }
-            if self.current_detail(member) {
-                if self.model.details[member].family.as_ref() == Some(&family.key) {
-                    return Some(true);
-                }
-            } else if !self.absent_details.contains(member) {
-                all_known = false;
-            }
-        }
-        all_known.then_some(false)
-    }
-
-    fn recheck_pending_archives(&mut self, cache: &Cache) {
-        let ready: Vec<_> = self
-            .intents
-            .iter()
-            .filter(|(thread, intent)| {
-                matches!(intent, Intent::Archive(true))
-                    && self.current_detail(thread)
-                    && self.model.family_of(thread).is_some()
-            })
-            .map(|(thread, _)| thread.clone())
-            .collect();
-        if !ready.is_empty() {
-            // Recheck with this frame's run states: a deferred member may have
-            // been reread (in the sidebar's round), or its run may have ended.
-            let working = tree::working_threads(cache);
-            for thread in ready {
-                self.send_intent(&thread, Some(&working));
-            }
-        }
+    /// Whether `thread` or a member of `family` had a working run at the last pass.
+    fn family_works(&self, thread: &str, family: &FamilyView) -> bool {
+        self.working.iter().any(|member| {
+            member == thread
+                || self
+                    .model
+                    .details
+                    .get(member)
+                    .and_then(|detail| detail.family.as_ref())
+                    .is_some_and(|key| *key == family.key)
+        })
     }
 
     /// Asks for the family list again when the core said something changed.
@@ -679,6 +638,10 @@ impl WorkspaceFeature {
     /// projection, is not unread any more.
     fn observe_threads(&mut self, cache: &Cache, selection: &Selection) {
         let selected = selection.thread.as_ref().map(ThreadId::as_str);
+        self.working = tree::working_threads(cache)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         for id in cache.threads.keys() {
             let state = tree::run_state(cache, &self.model, id);
             let before = self.last_state.insert(id.clone(), state);
@@ -874,7 +837,7 @@ impl WorkspaceFeature {
                 }
                 if self.intents.contains_key(&thread) {
                     if self.current_detail(&thread) {
-                        self.send_intent(&thread, None);
+                        self.send_intent(&thread);
                     } else {
                         self.want_detail(&thread);
                     }
@@ -1101,7 +1064,6 @@ impl Feature for WorkspaceFeature {
         for (thread, intent) in asks {
             self.ask(&thread, intent);
         }
-        self.recheck_pending_archives(ctx.cache());
         for (project, trust) in trust {
             self.ask_trust(&project, trust);
         }
@@ -1451,7 +1413,6 @@ mod tests {
             panic!()
         };
         feature.reply(detail_tag, detail_reply(detail("fork", 1, "root")));
-        feature.recheck_pending_archives(&Cache::default());
         let (_, command) = only_command(feature.take_outbox());
         let WorkspaceCommand::SetFamilyArchived(archive) = command else {
             panic!("{command:?}")
@@ -1530,7 +1491,7 @@ mod tests {
     fn an_intent_survives_until_its_detail_is_known() {
         let mut feature = WorkspaceFeature::default();
         feature.intents.insert("t1".into(), Intent::Pin(true));
-        feature.send_intent("t1", None);
+        feature.send_intent("t1");
         assert!(feature.take_outbox().is_empty());
         assert!(feature.intents.contains_key("t1"));
     }
@@ -2239,14 +2200,14 @@ mod tests {
             .collect()
     }
 
-    fn take_detail_read(feature: &mut WorkspaceFeature, id: &str) -> u64 {
+    fn take_t1_detail_read(feature: &mut WorkspaceFeature) -> u64 {
         let outbox = feature.take_outbox();
         let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(target)))] =
             outbox.as_slice()
         else {
             panic!("expected only a detail read, got {outbox:?}");
         };
-        assert_eq!(target.thread, thread(id));
+        assert_eq!(target.thread, thread("t1"));
         *tag
     }
 
@@ -2255,7 +2216,7 @@ mod tests {
         let mut feature = WorkspaceFeature::default();
         for pass in 1..=3 {
             feature.want_detail("t1");
-            let tag = take_detail_read(&mut feature, "t1");
+            let tag = take_t1_detail_read(&mut feature);
             for revision in [2 * pass - 1, 2 * pass] {
                 feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
                     revision: Revision(revision),
@@ -2273,7 +2234,7 @@ mod tests {
         }
 
         feature.want_detail("t1");
-        let tag = take_detail_read(&mut feature, "t1");
+        let tag = take_t1_detail_read(&mut feature);
         feature.reply(tag, detail_reply(detail("t1", 44, "t1")));
         assert_eq!(feature.model().details["t1"].revision, Revision(44));
         feature.want_detail("t1");
@@ -2284,12 +2245,12 @@ mod tests {
     fn a_detail_invalidated_while_reading_does_not_send_a_waiting_command() {
         let mut feature = WorkspaceFeature::default();
         feature.ask("t1", Intent::Rename("new".into()));
-        let tag = take_detail_read(&mut feature, "t1");
+        let tag = take_t1_detail_read(&mut feature);
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
-        let fresh = take_detail_read(&mut feature, "t1");
+        let fresh = take_t1_detail_read(&mut feature);
         feature.reply(fresh, detail_reply(detail("t1", 17, "t1")));
         let (_, command) = only_command(feature.take_outbox());
         assert!(
@@ -2301,142 +2262,140 @@ mod tests {
     fn a_not_found_reply_cannot_hide_a_change_during_the_read() {
         let mut feature = WorkspaceFeature::default();
         feature.want_detail("t1");
-        let tag = take_detail_read(&mut feature, "t1");
+        let tag = take_t1_detail_read(&mut feature);
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, not_found());
 
         feature.want_detail("t1");
-        let tag = take_detail_read(&mut feature, "t1");
+        let tag = take_t1_detail_read(&mut feature);
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
         assert!(feature.model().details.contains_key("t1"));
     }
 
     #[test]
-    fn archiving_waits_for_a_working_threads_fresh_family() {
-        use super::super::FeatureRequest;
-        let archive_commands = |screen: &Screen| {
-            screen
-                .frame
-                .actions
-                .iter()
-                .filter(|action| {
-                    matches!(
-                        &action.request,
-                        FeatureRequest::Command(Command::Workspace(
-                            WorkspaceCommand::SetFamilyArchived(a)
-                        )) if a.thread == thread("root") && a.archived
-                    )
-                })
-                .count()
-        };
-        for (old_family, fresh_family, archives) in [
-            ("root", Some("lane"), 1),
-            ("root", Some("root"), 0),
-            ("lane", Some("root"), 0),
-            ("root", None, 1),
-        ] {
-            let mut harness = screen(true);
-            let Screen {
-                feature,
-                cache,
-                selection,
-                frame,
-                ..
-            } = harness.state_mut();
-            *cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
-            frame.actions.clear();
-            pass(feature, cache, selection, false);
-            feature.want_detail("lane");
-            let old_lane = take_detail_read(feature, "lane");
-            feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
-                revision: Revision(2),
-            }));
-            list_families(feature, vec![family("root", 5, 7)]);
-            feature.ask("root", Intent::Archive(true));
-            let fresh_root = take_detail_read(feature, "root");
-            feature.reply(old_lane, detail_reply(detail("lane", 1, old_family)));
-            feature.reply(fresh_root, detail_reply(detail("root", 2, "root")));
-            assert!(
-                feature.take_outbox().is_empty(),
-                "membership is not confirmed"
-            );
+    fn invalidation_and_a_detail_reply_in_either_order_keep_detail_visible_but_stale() {
+        for notification_first in [false, true] {
+            // Exercise each follow-up separately: asking would otherwise take the
+            // in-flight slot the sidebar's next round needs to demonstrate a reread.
+            for ask_first in [false, true] {
+                let mut harness = screen(true);
+                let screen = harness.state_mut();
+                screen
+                    .cache
+                    .threads
+                    .insert("t1".into(), summary("t1", ThreadState::Idle));
+                screen.feature.want_detail("t1");
+                let tag = take_t1_detail_read(&mut screen.feature);
+                let shown = detail("t1", 42, "t1");
+                let changed = UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                    revision: Revision(1),
+                });
+                if notification_first {
+                    screen.feature.event(&changed);
+                    screen.feature.reply(tag, detail_reply(shown.clone()));
+                } else {
+                    screen.feature.reply(tag, detail_reply(shown.clone()));
+                    screen.feature.event(&changed);
+                }
+                assert_eq!(screen.feature.model().details.get("t1"), Some(&shown));
+                assert!(screen.feature.take_outbox().is_empty());
 
-            harness.run();
-            assert_eq!(archive_commands(harness.state()), 0, "reread still pending");
-            let asks = detail_asks(harness.state_mut());
-            let [(fresh_lane, lane)] = asks.as_slice() else {
-                panic!("expected the lane to be reread, got {asks:?}");
-            };
-            assert_eq!(lane, "lane");
-            let reply = fresh_family
-                .map(|id| detail_reply(detail("lane", 3, id)))
-                .unwrap_or_else(not_found);
-            harness.state_mut().feature.reply(*fresh_lane, reply);
-            harness.run();
-            assert_eq!(
-                archive_commands(harness.state()),
-                archives,
-                "the pending archive should be decided on the working lane's fresh membership"
-            );
+                if ask_first {
+                    screen.feature.ask("t1", Intent::Rename("new".into()));
+                    take_t1_detail_read(&mut screen.feature);
+                } else {
+                    harness.run();
+                    let reads = detail_asks(harness.state_mut());
+                    assert!(matches!(reads.as_slice(), [(_, id)] if id == "t1"));
+                }
+            }
         }
     }
 
-    fn archive_across_run_change(before: RunPhase, after: RunPhase) -> (WorkspaceFeature, Cache) {
+    #[test]
+    fn every_waiting_intent_sends_once_using_the_current_detail_not_the_late_reply() {
         use workbench_protocol::{
-            events::{EventCursor, EventEnvelope},
-            ids::SubscriptionId,
-            namespaces::ExecutionEvent,
-            wire::{InstanceEpoch, Sequence},
+            commands::{ModelChoice, ModelPreference},
+            namespaces::workspace::SetThreadModelChoice,
         };
-        let mut feature = WorkspaceFeature::default();
-        list_families(&mut feature, vec![family("root", 5, 7)]);
-        feature
-            .model
-            .details
-            .insert("lane".into(), detail("lane", 1, "root"));
-        let mut cache = cache_with(&[("root", RunPhase::Done), ("lane", before)]);
-        cache.at(EventCursor {
-            core_epoch: InstanceEpoch(1),
-            sequence: Sequence(1),
+        let choice = ModelChoice::Explicit(ModelPreference {
+            profile: "work".into(),
+            model: None,
+            reasoning_effort: None,
         });
-        pass(&mut feature, &cache, &showing(None), false);
-        feature.ask("root", Intent::Archive(true));
-        let pending = take_detail_read(&mut feature, "root");
-        assert!(cache.event(EventEnvelope {
-            subscription_id: SubscriptionId::new("sub").unwrap(),
-            caused_by_request_id: None,
-            cursor: EventCursor {
-                core_epoch: InstanceEpoch(1),
-                sequence: Sequence(2),
-            },
-            event: UiEvent::Execution(ExecutionEvent::RunChanged {
-                run: run("lane-root", "lane", after),
-            }),
-        }));
-        feature.reply(pending, detail_reply(detail("root", 2, "root")));
-        (feature, cache)
-    }
-
-    #[test]
-    fn a_run_starting_before_the_archive_detail_reply_blocks_archive() {
-        let (mut feature, cache) = archive_across_run_change(RunPhase::Done, RunPhase::Running);
-        assert!(
-            feature.take_outbox().is_empty(),
-            "a detail reply cannot send an archive before the run state is checked"
-        );
-        feature.recheck_pending_archives(&cache);
-        assert!(feature.take_outbox().is_empty(), "the lane is now running");
-    }
-
-    #[test]
-    fn a_run_ending_before_the_archive_detail_reply_allows_archive() {
-        let (mut feature, cache) = archive_across_run_change(RunPhase::Running, RunPhase::Done);
-        assert!(feature.take_outbox().is_empty(), "wait for the run check");
-        feature.recheck_pending_archives(&cache);
-        let (_, command) = only_command(feature.take_outbox());
-        assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
+        let current_family = FamilyIdentity {
+            key: thread("current"),
+            membership_epoch: 3,
+        };
+        let archive = |archived| {
+            (
+                Intent::Archive(archived),
+                WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                    thread: thread("t1"),
+                    archived,
+                    expected_family: current_family.clone(),
+                    expected_revision: Revision(13),
+                }),
+            )
+        };
+        for (intent, expected) in [
+            (
+                Intent::Rename("new".into()),
+                WorkspaceCommand::RenameThread(RenameThread {
+                    thread: thread("t1"),
+                    title: "new".into(),
+                    expected_revision: Revision(17),
+                }),
+            ),
+            (
+                Intent::ModelChoice(choice.clone()),
+                WorkspaceCommand::SetThreadModelChoice(SetThreadModelChoice {
+                    thread: thread("t1"),
+                    choice,
+                    expected_revision: Revision(17),
+                }),
+            ),
+            (
+                Intent::Pin(true),
+                WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+                    thread: thread("t1"),
+                    pinned: true,
+                    expected_family: current_family.clone(),
+                    expected_revision: Revision(19),
+                }),
+            ),
+            archive(true),
+            archive(false),
+        ] {
+            let mut feature = WorkspaceFeature::default();
+            // Family commands use the counters of the family named in the detail,
+            // not the detail's revision. Give the two families distinct counters.
+            list_families(
+                &mut feature,
+                vec![
+                    family("old", 5, 7),
+                    FamilyView {
+                        membership_epoch: 3,
+                        ..family("current", 13, 19)
+                    },
+                ],
+            );
+            feature.ask("t1", intent);
+            let old = take_t1_detail_read(&mut feature);
+            feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(1),
+            }));
+            feature.reply(old, detail_reply(detail("t1", 42, "old")));
+            let current = take_t1_detail_read(&mut feature);
+            let reply = detail_reply(detail("t1", 17, "current"));
+            feature.reply(current, reply.clone());
+            let (_, command) = only_command(feature.take_outbox());
+            assert_eq!(command, expected);
+            feature.reply(current, reply);
+            assert!(feature.take_outbox().is_empty(), "the intent already ran");
+        }
     }
 
     // Given: a pinned thread whose detail was read
@@ -2475,7 +2434,6 @@ mod tests {
                 ..detail("t1", 2, "t1")
             }),
         );
-        feature.recheck_pending_archives(&Cache::default());
         assert!(feature.take_outbox().is_empty(), "a pinned family stays");
         assert!(feature.intents.is_empty(), "the refused click is dropped");
     }
@@ -2496,20 +2454,15 @@ mod tests {
                 .details
                 .insert(id.into(), detail(id, 1, "root"));
         }
+        let selection = showing(None);
         let mut cache = cache_with(&[("root", RunPhase::Done), ("fork", RunPhase::Running)]);
+        pass(&mut feature, &cache, &selection, true);
         feature.ask("root", Intent::Archive(true));
-        feature.recheck_pending_archives(&cache);
         assert!(feature.take_outbox().is_empty());
 
         cache.runs.get_mut("fork-root").unwrap().phase = RunPhase::Done;
-        feature.recheck_pending_archives(&cache);
-        assert!(
-            feature.take_outbox().is_empty(),
-            "the first click was refused"
-        );
+        pass(&mut feature, &cache, &selection, false);
         feature.ask("root", Intent::Archive(true));
-        assert!(feature.take_outbox().is_empty(), "ask has no run state");
-        feature.recheck_pending_archives(&cache);
         let (_, command) = only_command(feature.take_outbox());
         assert!(matches!(command, WorkspaceCommand::SetFamilyArchived(a) if a.archived));
     }
