@@ -18,6 +18,7 @@ use super::notifications::{self, NotificationLog};
 use super::run_tabs::{RunPane, RunTabId, RunTabs};
 use crate::panes::conversation_plan::plan_panel;
 use crate::panes::goal_widgets::GoalAction;
+use crate::panes::markdown_render;
 use crate::panes::sidebar_widgets::{INDENT, ProjectRowView, project_row};
 use crate::panes::tab_attention::{self, PaneAttention};
 use crate::theme::icons;
@@ -329,6 +330,14 @@ pub fn selected_root(
 }
 
 impl Viewer<'_, '_> {
+    /// What the local links a tab opens resolve against (see `local::take_links`).
+    fn link_base(&self, tab: CoreTab) -> Option<&std::path::Path> {
+        match tab {
+            CoreTab::File(id) => self.local.file_base(id),
+            _ => self.io.link_base,
+        }
+    }
+
     fn title_of(&self, feature: FeatureId) -> &'static str {
         self.titles
             .iter()
@@ -474,6 +483,8 @@ impl TabViewer for Viewer<'_, '_> {
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut CoreTab) {
         let start = ui.ctx().output(|output| output.commands.len());
+        let link_base = self.link_base(*tab).map(std::path::Path::to_path_buf);
+        markdown_render::set_link_base(ui.ctx(), link_base.as_deref());
         let displayed = self.attention.displayed(*tab);
         let visible = ui.is_visible() && ui.clip_rect().intersects(ui.max_rect());
         match *tab {
@@ -579,10 +590,8 @@ impl TabViewer for Viewer<'_, '_> {
         {
             ui.ctx().request_repaint();
         }
-        let base = match *tab {
-            CoreTab::File(id) => self.local.file_base(id),
-            _ => self.io.link_base,
-        };
+        markdown_render::clear_link_base(ui.ctx());
+        let base = self.link_base(*tab);
         let links = local::take_links(ui.ctx(), start, base);
         if !links.is_empty() {
             ui.ctx().request_repaint();

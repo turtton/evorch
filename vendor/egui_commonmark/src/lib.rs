@@ -77,6 +77,7 @@ use egui::{self, Id};
 mod parsers;
 
 pub use egui_commonmark_backend::RenderHtmlFn;
+pub use egui_commonmark_backend::LinkFilterFn;
 pub use egui_commonmark_backend::RenderLinkMenuFn;
 pub use egui_commonmark_backend::RenderMathFn;
 pub use egui_commonmark_backend::alerts::{Alert, AlertBundle};
@@ -230,6 +231,13 @@ impl<'f> CommonMarkViewer<'f> {
     /// receives the menu ui and the link destination.
     pub fn link_menu_fn(mut self, func: Option<&'f RenderLinkMenuFn>) -> Self {
         self.options.link_menu_fn = func;
+        self
+    }
+
+    /// Draws a hyperlink whose destination `func` rejects as plain text: no
+    /// click, no menu and no `OpenUrl`.
+    pub fn link_filter_fn(mut self, func: Option<&'f LinkFilterFn>) -> Self {
+        self.options.link_filter_fn = func;
         self
     }
 

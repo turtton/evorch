@@ -34,3 +34,4 @@ pub mod theme_widgets;
 pub mod transcript_widgets;
 pub mod usage;
 pub mod usage_widgets;
+pub mod web_link;
