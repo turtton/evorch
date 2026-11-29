@@ -1124,8 +1124,7 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
     assert_eq!(ledger.child_stats().registered, 0, "nothing started yet");
     open_gate.send(()).unwrap();
 
-    // Then: the launch finished anyway; the server and its descendant run, held
-    // by the stopped session whose supervisor waits for the clock.
+    // Then: the server and its descendant start despite the abandoned launch.
     let mut alive = tokio::io::BufReader::new(
         tokio::net::unix::pipe::OpenOptions::new()
             .open_receiver(&fifo)
@@ -1134,8 +1133,17 @@ async fn a_launch_abandoned_mid_way_still_stops_its_server_descendant_and_releas
     let mut ready = String::new();
     alive.read_line(&mut ready).await.unwrap();
     assert_eq!(ready, "ready\n");
-    assert_eq!(ledger.children().len(), 1);
-    assert_eq!(ledger.children()[0].kind, sandbox::ChildKind::McpStdio);
+
+    // The server can write "ready" before the launch thread registers it.
+    // Wait for the ledger's own event while the clock still gates shutdown.
+    ledger
+        .watch_children()
+        .wait_for(|activity| activity.live > 0)
+        .await
+        .unwrap();
+    let children = ledger.children();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].kind, sandbox::ChildKind::McpStdio);
 
     // Releasing the clock lets the supervisor stop and reap them.
     release_clock.send(true).unwrap();
