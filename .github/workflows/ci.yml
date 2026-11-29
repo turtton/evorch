@@ -1068,8 +1068,9 @@ jobs:
           path: target/web-ui-screenshots
 
   # ADR 0034 B: the real CEF HTML preview. setup-cef installs the pinned
-  # distribution (scripts/setup-cef.sh) that every job's build now links; this
-  # job also starts it. The lint of the CEF feature is the workspace clippy in
+  # distribution (scripts/setup-cef.sh) that the builds linking `evorch-renderer`
+  # or `browser-cef`'s `cef` feature use (the lint, docs-schema and gui-group
+  # jobs, which link without starting it); this job also starts it. The lint of the CEF feature is the workspace clippy in
   # the lint job, which builds the whole workspace.
   cef-e2e:
     needs: scope-gate

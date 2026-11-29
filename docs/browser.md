@@ -353,8 +353,7 @@ refused.
 
 The pure parts (frame upload, input translation including IME, popup placement,
 the URL allowlist) run in the normal workspace suite. The end-to-end tests start
-CEF and are ignored by default; the `cef-e2e` CI job runs them, and the
-`offscreen-gate` job's ignored `gui` run leaves the `html_preview` ones to it.
+CEF and are ignored by default; the `cef-e2e` CI job runs them.
 
 ```sh
 nix develop -c cargo nextest run -p browser-cef --features cef --run-ignored all
@@ -376,24 +375,21 @@ It copies with `execCommand`, `navigator.clipboard.writeText` and Ctrl+C after
 `readText` is denied. It also checks that an agent page settles its dialogs and
 reports them.
 
-The ignored tests in `gui`'s `html_preview::tests` need the helper path. They
-are:
+The client side of the preview is tested against a production core and the real
+renderer helper in `core-client-e2e` (`--test preview_cef`, ignored by default). It
+needs `evorch-renderer` and the helper built, and `EVORCH_RENDERER_EXE` naming the
+renderer:
 
-- `card_snapshot_requests_render_through_cef`: drives a card's snapshot
-  request through CEF.
-- `logic_only_initializes_then_opens_again_without_any_gui_pass`: registers
-  agent pages without starting CEF, initializes it from a `logic` pass alone
-  (no `ui` pass), and opens a second page without another GUI pass.
-- `agent_operates_the_artifact_it_presented_through_cef`: runs a scripted
-  conversation root Worker. It captures and presents a counter mock, opens it
-  with `inspect_artifact`, clicks, types, chooses a `<select>` option and
-  hovers by ref, and takes a screenshot.
-  Throughout, no connection may reach a loopback listener.
+- `a_conversation_reaches_the_artifact_its_preview_and_its_inspection_after_resync`:
+  a conversation reaches an artifact's body, its preview (frames as a texture) and
+  the preview's inspection result by clicks.
+- `a_window_that_exits_or_is_killed_releases_only_its_own_tab`: a client window that
+  exits cleanly or is killed lets go of its own tab only.
 
 ```sh
 nix develop
+cargo build -p evorch-renderer
 cargo build -p browser-cef --features cef --bin evorch-cef-helper
-EVORCH_CEF_HELPER=$PWD/target/debug/evorch-cef-helper \
-  cargo nextest run -p gui --lib --run-ignored only \
-  -E 'test(/^html_preview::tests::/)'
+EVORCH_RENDERER_EXE=$PWD/target/debug/evorch-renderer \
+  cargo nextest run -p core-client-e2e --test preview_cef --run-ignored only
 ```
