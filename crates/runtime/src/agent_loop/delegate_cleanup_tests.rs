@@ -10,6 +10,7 @@ struct BlockedModel {
     interrupt_after_first_child: Mutex<Option<(watch::Sender<RunInterrupt>, RunInterrupt)>>,
     spawns: AtomicUsize,
     completion_started: Mutex<Option<oneshot::Sender<()>>>,
+    child_output: Mutex<Option<(oneshot::Receiver<()>, String)>>,
 }
 
 impl BlockedModel {
@@ -26,10 +27,20 @@ impl AgentModel for BlockedModel {
     async fn complete(
         &self,
         _: &AgentInvocationContext,
-        _: Role,
+        role: Role,
         _: &[providers::Message],
         _: &[ToolSpec],
     ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+        if role == Role::Worker {
+            let output = self.child_output.lock().unwrap().take();
+            if let Some((release, text)) = output {
+                release.await.expect("release child completion");
+                return Ok(crate::escalation_review::support::text_response(
+                    &text,
+                    providers::FinishReason::Stop,
+                ));
+            }
+        }
         if let Some(started) = self
             .completion_started
             .lock()
@@ -63,11 +74,19 @@ impl AgentModel for BlockedModel {
 pub(crate) async fn started_fixture(
     cancel_rx: watch::Receiver<RunInterrupt>,
 ) -> (AgentRuntime, LoopState) {
+    started_fixture_with_child(cancel_rx, None).await
+}
+
+pub(super) async fn started_fixture_with_child(
+    cancel_rx: watch::Receiver<RunInterrupt>,
+    child_output: Option<(oneshot::Receiver<()>, String)>,
+) -> (AgentRuntime, LoopState) {
     let (started, startup) = oneshot::channel();
     let fixture = fixture_with_model(
         cancel_rx,
         BlockedModel {
             completion_started: Mutex::new(Some(started)),
+            child_output: Mutex::new(child_output),
             ..Default::default()
         },
     );
@@ -291,6 +310,7 @@ async fn rejected_waiting_transition_drains_all_spawned_children() {
             Err(crate::meta::DispatchResult {
                 observations: Default::default(),
                 result: tools::ToolResult::error("invalid child"),
+                live_content: None,
                 terminal: crate::meta::Terminal::Continue,
             }),
             second,
@@ -506,6 +526,7 @@ async fn partial_delegate_wave_records_its_wait_then_the_skipped_tail_in_call_or
         .send(crate::meta::DispatchResult {
             result: tools::ToolResult::success("Done"),
             observations: Default::default(),
+            live_content: None,
             terminal: crate::meta::Terminal::Continue,
         })
         .ok()

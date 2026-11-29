@@ -193,24 +193,29 @@ async fn output_is_bounded_redacted_and_archived_once() {
     }
     let shell = shell();
     let key = format!("sk-{}", "A".repeat(30));
+    let first = ["AK", "IA", &"A".repeat(16)].concat();
+    let second = ["gh", "o_", &"b".repeat(36)].concat();
     let command = format!(
-        "printf '%s\\n' '{key}'; head -c 9000000 /dev/zero | tr '\\0' x; printf '\\ntail\\n'"
+        "printf '%s\\n' '{key}' '{first}{second}'; head -c 9000000 /dev/zero | tr '\\0' x; printf '\\ntail\\n'"
     );
     let start = invoke(&shell, "owner", json!({"command":command, "yield_ms":0})).await;
     let end = finish(&shell, "owner", &id(&start), 0).await;
-    assert_eq!(job(&end)["status"], "completed", "{end:?}");
-    assert_eq!(job(&end)["exit_code"], 0, "{end:?}");
+    assert_eq!(job(&end)["status"], "completed");
+    assert_eq!(job(&end)["exit_code"], 0);
     assert!(!end.content.contains(&key));
     assert!(end.content.len() < 16 * 1024);
     let detail = end.detail.as_ref().unwrap();
     assert_eq!(detail["output_artifact"]["complete"], false);
     let path = detail["output_artifact"]["path"]
         .as_str()
-        .unwrap_or_else(|| panic!("missing output artifact: {end:?}"));
+        .expect("missing poll output artifact");
     assert!(std::path::Path::new(path).starts_with(crate::output::output_root().unwrap()));
     let saved = std::fs::read_to_string(path).unwrap();
     assert!(!saved.contains(&key));
+    assert!(!saved.contains(&first) && !saved.contains(&second));
+    assert!(saved.contains("[REDACTED:github-token]"));
     assert!(saved.contains("[REDACTED:"));
+    assert_eq!(detail["output_artifact"]["saved_bytes"], saved.len());
     assert!(saved.len() <= crate::output::CAPTURE_BYTES);
     let again = invoke(
         &shell,
@@ -222,6 +227,21 @@ async fn output_is_bounded_redacted_and_archived_once() {
         again.detail.as_ref().unwrap()["output_artifact"]["path"],
         path
     );
+
+    let synchronous = invoke(
+        &shell,
+        "owner",
+        json!({"command": format!(
+            "printf '%s\\n' '{first}{second}'; head -c 20000 /dev/zero | tr '\\0' x"
+        )}),
+    )
+    .await;
+    assert!(!synchronous.is_error);
+    let artifact = &synchronous.detail.as_ref().unwrap()["output_artifact"];
+    let saved = std::fs::read_to_string(artifact["path"].as_str().unwrap()).unwrap();
+    assert!(!saved.contains(&first) && !saved.contains(&second));
+    assert!(saved.contains("[REDACTED:github-token]"));
+    assert_eq!(artifact["saved_bytes"], saved.len());
 }
 
 #[test]

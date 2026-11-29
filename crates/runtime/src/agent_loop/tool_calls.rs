@@ -1000,6 +1000,7 @@ impl LoopState {
                             Err(error) => Err(meta::DispatchResult {
                                 observations: Default::default(),
                                 result: ToolResult::error(error),
+                                live_content: None,
                                 terminal: meta::Terminal::Continue,
                             }),
                         };
@@ -1306,7 +1307,7 @@ impl LoopState {
                         self.meta_call_id = Some(id.clone());
                         let dispatch = meta::dispatch(self, &name, input).await;
                         self.meta_call_id = None;
-                        self.ledger_tool_completed(&name, &id, &dispatch.result);
+                        self.ledger_meta_completed(&name, &id, &dispatch);
                         let error_class = self.record_tool_outcome(&name, &dispatch.result, None);
                         if let Some(input) = progress_input
                             && self.observe_progress(&name, &input, &dispatch.result)
@@ -1317,8 +1318,9 @@ impl LoopState {
                         // A live wait may have projected recovery state while parked.
                         // Retire only this completed call, not other restored waits.
                         self.recovery_waits.retain(|wait| wait.tool_call_id != id);
-                        self.context.push_tool_result(id, dispatch.result);
-                        dispatch.observations.presented(self);
+                        dispatch
+                            .observations
+                            .present_result(self, id, dispatch.result);
                         self.publish_message_count();
                         match dispatch.terminal {
                             meta::Terminal::Continue => continue,
@@ -1335,10 +1337,18 @@ impl LoopState {
                     } else {
                         ToolResult::error("invalid prepared local call")
                     };
-                    let result = meta::bound_thread_result(&name, result);
+                    let mut result = meta::bound_thread_result(&name, result);
                     if !malformed_arguments {
                         self.ledger_tool_completed(&name, &id, &result);
                     }
+                    // Child provenance must be known before bounding the final body
+                    // used by the cut-off and budget checks below.
+                    let children = match (&js_host, name == tools::tools::run_js::NAME) {
+                        (Some(host), true) => host.take_records(&id),
+                        _ => Vec::new(),
+                    };
+                    result.note_agent_redactions(children.iter().any(|child| child.redacted));
+                    let result = result.prepare_for_agent();
                     let error_class = self.record_tool_outcome(&name, &result, typed_error_class);
                     if result.idle_wait_ms > 0 {
                         self.budget
@@ -1380,10 +1390,6 @@ impl LoopState {
                     // repeat guard too. They come from the host's own record, which the
                     // result's detail (owned by the interface, replaceable by the output
                     // limiter) cannot change.
-                    let children = match (&js_host, name == tools::tools::run_js::NAME) {
-                        (Some(host), true) => host.take_records(&id),
-                        _ => Vec::new(),
-                    };
                     let mut accounting = super::run_js_accounting::ChildAccounting::new();
                     for child in &children {
                         let accounted = accounting.observe(child);

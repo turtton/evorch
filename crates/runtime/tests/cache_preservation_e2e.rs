@@ -34,6 +34,8 @@ mod routing_health_cache;
 #[path = "run_js_cache/mod.rs"]
 mod run_js_cache;
 mod support;
+#[path = "cache_preservation_e2e/tool_result_redaction.rs"]
+mod tool_result_redaction;
 mod unauthorized_recovery_cache;
 #[path = "usage_missing_cache/mod.rs"]
 mod usage_missing_cache;

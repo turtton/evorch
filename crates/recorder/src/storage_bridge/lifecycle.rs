@@ -34,7 +34,7 @@ impl OwnedStorageBridge {
             .build()?;
         let bridge = configure(storage.handle());
         let monitor = bridge.monitor();
-        let subscriber = bus.subscribe();
+        let subscriber = bus.subscribe_for_storage();
         let lifetime = Arc::downgrade(&bus);
         drop(bus);
         let (shutdown, stop) = oneshot::channel();

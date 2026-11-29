@@ -173,6 +173,7 @@ pub(super) fn submit(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
     ) {
         Ok(_) => DispatchResult {
             observations: Default::default(),
+            live_content: None,
             result: tools::ToolResult::success(
                 json!({"submitted":true,"verification_ref":args.verification_ref}).to_string(),
             ),

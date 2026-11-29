@@ -54,6 +54,14 @@ pub(super) struct IdleTurn {
 }
 
 impl AgentRuntime {
+    #[cfg(test)]
+    pub(crate) fn seed_terminal_output_for_test(&self, run_id: RunId, output: String) {
+        let mut runs = lock_runs(&self.shared.runs);
+        let run = runs.get_mut(&run_id).expect("registered terminal fixture");
+        assert_eq!(*run.phase_rx.borrow(), AgentRunPhase::Done);
+        run.result_rx = tokio::sync::watch::channel(Some(output)).1;
+    }
+
     pub(crate) fn observe_queued_message(&self, queued: &crate::mailbox::QueuedMessage) {
         use crate::mailbox::completion::MessageOrigin;
         match &queued.origin {

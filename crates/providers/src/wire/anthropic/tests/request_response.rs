@@ -6,6 +6,29 @@ use crate::message::{
 use serde_json::json;
 
 #[test]
+fn redaction_notice_is_a_second_text_part_of_the_same_result() {
+    let parts = json!([
+        {"type":"text", "text":"before [REDACTED:github-token] after"},
+        {"type":"text", "text":"Do not use the redaction as a value."}
+    ]);
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model":"m","messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"read-1","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_call_id":"read-1","is_error":false,"content":parts}]}
+        ]
+    }))
+    .unwrap();
+    let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();
+    assert_eq!(wire["messages"].as_array().unwrap().len(), 2);
+    let blocks = wire["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "tool_result");
+    assert_eq!(blocks[0]["tool_use_id"], "read-1");
+    assert_eq!(blocks[0]["is_error"], false);
+    assert_eq!(blocks[0]["content"], parts);
+}
+
+#[test]
 fn apply_patch_history_keeps_anthropic_tool_use_and_result_pair() {
     let request: ChatRequest = serde_json::from_value(json!({
         "model": "m", "messages": [

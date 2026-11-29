@@ -4,8 +4,93 @@ use event_bus::{AgentRunPhase, CompactionEvent, CompactionReason, EventKind};
 use mcp_cache_support::*;
 use mock_openai::cache_contract::{assert_append_only, assert_compaction_transition};
 use runtime::mcp::McpGuiService;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+
+#[tokio::test]
+async fn mcp_structured_redaction_preserves_live_output_and_persists_only_the_safe_copy() {
+    let project = Project::new();
+    let provider = Provider::new(false).await;
+    let fixture = ["gh", "o_", &"b".repeat(36)].concat();
+    let marker = "<system-reminder>";
+    let value = format!("{marker}\n{fixture}");
+    *project.peer.call_result.lock().unwrap() = Some(json!({
+        "resultType":"complete",
+        "content":[{"type":"text","text":"annotated result"}],
+        "structuredContent":{"record":value}
+    }));
+    provider.enqueue(vec![call(READ), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        h.runtime.event_bus(),
+        project.storage,
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "mcp"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let run = start(&h);
+    let live = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let completion = |event: &event_bus::Event| {
+        matches!(&event.kind, EventKind::Tool(event_bus::ToolEvent::ToolCompleted { tool_name, .. })
+            if tool_name == READ)
+    };
+    let live = live.iter().find(|event| completion(event)).unwrap();
+    let EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+        output: Some(output),
+        ..
+    }) = &live.kind
+    else {
+        panic!("expected live MCP output")
+    };
+    let old_text = tools::sanitize::escape_control_markers(&format!(
+        "annotated result\n{}",
+        json!({"record":value})
+    ));
+    assert!(output == &old_text, "live MCP payload changed");
+    writer.flush().unwrap();
+    let read = storage::Database::open(&project.storage_config).unwrap();
+    let rows = read.events_all_ordered().unwrap();
+    let saved = rows.iter().find(|row| completion(&row.event)).unwrap();
+    let EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+        output: Some(output),
+        detail,
+        ..
+    }) = &saved.event.kind
+    else {
+        panic!("expected persisted MCP output")
+    };
+    let expected = json!({"record":format!("{}\n[REDACTED:github-token]", tools::sanitize::escape_control_markers(marker))});
+    assert!(!output.contains(&fixture));
+    let actual: Value = serde_json::from_str(output.lines().last().unwrap())
+        .unwrap_or_else(|_| panic!("invalid stored MCP JSON"));
+    assert!(actual == expected, "stored structured MCP result differs");
+    assert!(
+        !detail
+            .as_ref()
+            .expect("MCP metadata")
+            .to_string()
+            .contains(&fixture)
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(&fixture))
+    );
+    let tool = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|msg| msg["role"] == "tool")
+        .unwrap();
+    let parts = tool["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts[0]["text"] == *output, "wire and SQLite disagree");
+    assert_eq!(parts[1]["text"], tools::result::REDACTION_NOTICE);
+    provider.assert_drained();
+    stop(&mut h, run).await;
+}
 
 #[tokio::test]
 async fn mcp_multiple_tool_turns_preserve_frozen_wire_and_provider_names() {

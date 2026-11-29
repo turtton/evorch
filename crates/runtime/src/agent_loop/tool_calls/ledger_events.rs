@@ -36,16 +36,44 @@ impl LoopState {
         id: &str,
         result: &ToolResult,
     ) {
+        self.ledger_completed(name, id, result, None);
+    }
+
+    pub(in crate::agent_loop) fn ledger_meta_completed(
+        &self,
+        name: &str,
+        id: &str,
+        dispatch: &crate::meta::DispatchResult,
+    ) {
+        self.ledger_completed(name, id, &dispatch.result, dispatch.live_content.as_deref());
+    }
+
+    fn ledger_completed(
+        &self,
+        name: &str,
+        id: &str,
+        result: &ToolResult,
+        live_content: Option<&str>,
+    ) {
         if is_visible_op(name) {
-            self.shared.bus.emit(Event::new(ToolEvent::ToolCompleted {
+            let completion = |result: &ToolResult, content: &str| ToolEvent::ToolCompleted {
                 tool_name: name.into(),
                 call_id: id.into(),
                 is_error: result.is_error,
-                output: Some(result.content.clone()),
+                output: Some(content.to_owned()),
                 detail: result.detail.clone(),
                 run_id: Some(self.caller_run_id().to_string()),
                 parent_call_id: None,
-            }));
+            };
+            let live = Event::new(completion(result, live_content.unwrap_or(&result.content)));
+            let mut safe = result.clone();
+            safe.redact_for_agent();
+            let persisted = completion(&safe, &safe.content).into();
+            if live.kind == persisted {
+                self.shared.bus.emit(live);
+            } else {
+                self.shared.bus.emit_with_persistence_copy(live, persisted);
+            }
         }
     }
 }

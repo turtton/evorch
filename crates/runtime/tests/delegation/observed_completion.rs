@@ -3,7 +3,7 @@ use crate::support;
 
 use std::sync::Arc;
 
-use event_bus::{AgentRunPhase, EventBus};
+use event_bus::{AgentRunPhase, EventBus, EventKind, ToolEvent};
 use providers::{ContentBlock, FinishReason};
 use runtime::{AgentRuntime, Role, RunConfig, RunId};
 use serde_json::json;
@@ -49,6 +49,7 @@ async fn observed_output_stops(tool: &str, child_output: &str) {
         )
         .await;
     let bus = Arc::new(EventBus::new(128));
+    let mut events = bus.subscribe();
     let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
         .with_sequential_run_ids();
     let parent =
@@ -61,32 +62,61 @@ async fn observed_output_stops(tool: &str, child_output: &str) {
     assert_eq!(runtime.wait(RunId::new(2)).await, Ok(AgentRunPhase::Done));
     parent_gate.notify_one();
     let last = model.wait_for_request(3).await;
-    assert!(last.iter().flat_map(|message| &message.content).any(|block| {
-        matches!(block, ContentBlock::ToolResult { content, .. } if serde_json::to_string(content).unwrap().contains("child result"))
-    }));
+    let content = last
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                is_error: false,
+            } if tool_call_id == "observe" => Some(content),
+            _ => None,
+        })
+        .expect("successful observation");
+    assert_eq!(
+        content.len(),
+        1,
+        "no redaction notice for marker-only output"
+    );
+    let body = content[0].text_or_image_note();
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
     if tool == "wait" && child_output.len() > 4096 {
-        let result = last
-            .iter()
-            .flat_map(|message| &message.content)
-            .find_map(|block| {
-                if let ContentBlock::ToolResult {
-                    tool_call_id,
-                    content,
-                    ..
-                } = block
-                    && tool_call_id == "observe"
-                {
-                    return Some(
-                        serde_json::from_str::<serde_json::Value>(&content[0].text_or_image_note())
-                            .unwrap(),
-                    );
-                }
-                None
-            })
-            .unwrap();
         assert_eq!(result["runs"][0]["output_truncated"], true);
-        assert!(result["runs"][0]["output"].as_str().unwrap().len() <= 4096);
+        let output = result["runs"][0]["output"].as_str().unwrap();
+        assert!(output.starts_with("child result") && output.len() <= 4096);
+    } else {
+        let output = if tool == "wait" {
+            &result["runs"][0]["output"]
+        } else {
+            &result["output"]
+        };
+        assert_eq!(output, child_output, "{tool} changed the child report");
     }
+    // The owner gets the original runtime JSON. The exact same bytes must
+    // enter history when no secret matched, even when a report quotes a marker.
+    let parent_id = parent.to_string();
+    let live = events
+        .drain_pending_snapshot()
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::Tool(ToolEvent::ToolCompleted {
+                tool_name,
+                call_id,
+                run_id,
+                is_error: false,
+                output,
+                ..
+            }) if tool_name == tool
+                && call_id == "observe"
+                && run_id.as_deref() == Some(parent_id.as_str()) =>
+            {
+                output
+            }
+            _ => None,
+        })
+        .expect("live observation completion");
+    assert_eq!(body, live);
     parent_gate.notify_one();
     // Completion or a forbidden extra request are explicit signals; no wall clock.
     tokio::select! {
@@ -123,12 +153,16 @@ async fn observed_output_stops(tool: &str, child_output: &str) {
 
 #[tokio::test]
 async fn wait_output_then_natural_stop_needs_no_completion_turn() {
-    observed_output_stops("wait", "child result").await;
+    observed_output_stops("wait", &marker_report()).await;
 }
 
 #[tokio::test]
 async fn run_output_then_natural_stop_needs_no_completion_turn() {
-    observed_output_stops("run_output", "child result").await;
+    observed_output_stops("run_output", &marker_report()).await;
+}
+
+fn marker_report() -> String {
+    ["child result quotes <", "system-reminder> as text"].concat()
 }
 
 #[tokio::test]
