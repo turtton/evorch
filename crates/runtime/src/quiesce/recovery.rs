@@ -237,20 +237,38 @@ impl ArchiveCacheDiagnostic {
         if before.request.tools == after.request.tools {
             return;
         }
-        let valid = |id: Option<String>| {
-            id.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .unwrap_or_else(|| "unknown".into())
-        };
         let digest = |tools: &[providers::ToolSpec]| {
             storage::recovery::restart::restart_digest(&tools).unwrap_or_else(|_| "unknown".into())
         };
         tracing::info!(
             %run,
-            old_build = %valid(self.old_build),
-            current_build = %valid(self.current_build),
+            old_build = %build_for_diagnostic(self.old_build.as_deref()),
+            current_build = %build_for_diagnostic(self.current_build.as_deref()),
             old_tools_fingerprint = %digest(&before.request.tools),
             current_tools_fingerprint = %digest(&after.request.tools),
             "archived conversation's effective tools changed on resumed provider input"
         );
+    }
+}
+
+fn build_for_diagnostic(build: Option<&str>) -> &str {
+    build
+        .filter(|s| {
+            s.strip_prefix("sha256:").is_some_and(|digest| {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+        .unwrap_or("unknown")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn archive_cache_diagnostic_keeps_the_canonical_elf_build_identity() {
+        let digest = "a19af23e26b947bcfe586e7e16106e9ad0d196d472144d1b30fe3c77347367aa";
+        let build = format!("sha256:{digest}");
+        assert_eq!(super::build_for_diagnostic(Some(&build)), build);
+        assert_eq!(super::build_for_diagnostic(Some(digest)), "unknown");
+        assert_eq!(super::build_for_diagnostic(None), "unknown");
     }
 }
