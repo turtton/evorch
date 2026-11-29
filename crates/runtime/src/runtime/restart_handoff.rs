@@ -797,12 +797,10 @@ fn snapshot_tool_values(
             if matches!(
                 protocol,
                 model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
-            ) {
-                if let Some(definition) =
-                    providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
-                {
-                    return Ok(definition);
-                }
+            ) && let Some(definition) =
+                providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
+            {
+                return Ok(definition);
             }
             let mut value = serde_json::to_value(tool).map_err(error)?;
             value
