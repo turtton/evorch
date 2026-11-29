@@ -356,6 +356,7 @@ impl CommandHost {
             send.fork_seed
                 .as_ref()
                 .map(|seed| (seed.source_run_id.to_string(), seed.context_len.get())),
+            true,
         )
     }
 
@@ -366,6 +367,7 @@ impl CommandHost {
         title_hint: &str,
         orchestrator: bool,
         fork: Option<(String, u64)>,
+        title_by_model: bool,
     ) -> Result<(), WorkbenchError> {
         let root = self.project_root(project)?;
         crate::lane::current_thread_project(
@@ -384,6 +386,7 @@ impl CommandHost {
                 project,
                 thread,
                 title_hint,
+                title_by_model,
                 project_root: Some(root),
                 orchestrator,
                 fork,
@@ -1190,6 +1193,7 @@ impl CommandHost {
         // host gate has already accepted this command.
         let command = HostCommand::SendChat(self.chat_input(send)?);
         self.reserve_chat_after_gate(send)?;
+        let root = self.project_root(&send.project)?;
         match self.execute(command, provenance, None, true) {
             Executed::Duplicate { run_id, .. } => Ok(CommandReply {
                 disposition: CommandDisposition::AlreadyApplied,
@@ -1197,7 +1201,13 @@ impl CommandHost {
                 run_id: run_id.and_then(|run| workbench_protocol::ids::RunId::new(run).ok()),
                 ..CommandReply::accepted()
             }),
-            Executed::Events(events) => reply_from_events(events, Some(send.submission_id.clone())),
+            Executed::Events(events) => {
+                let reply = reply_from_events(events, Some(send.submission_id.clone()))?;
+                self.areas
+                    .workspace
+                    .title_by_model(send.thread.as_str(), &send.text, &root);
+                Ok(reply)
+            }
         }
     }
 

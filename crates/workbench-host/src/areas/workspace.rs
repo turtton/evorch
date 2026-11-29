@@ -20,6 +20,7 @@
 //! with [`WorkspaceRejection::Busy`] at once.
 mod online_retention;
 mod retention;
+mod title;
 use super::AreaHandles;
 use crate::areas::ProjectionSource;
 use crate::bootstrap::BootstrapError;
@@ -70,6 +71,13 @@ struct Service {
     /// Threads the core already registered (or found) in the sidebar, so that
     /// a follow-up message does not take the file lock again.
     registered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Threads this core created from a chat message that the quick model has
+    /// not been asked to title yet (see `title`).
+    untitled: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Where the title request runs; none for a service without a host.
+    tasks: Option<super::AreaTasks>,
+    /// Whether the `quick` category is configured, read from the saved file.
+    quick_configured: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Reproject all saved state at startup too: a failed mirror may have been
     /// followed by a crash, leaving no in-memory retry information.
     needs_projection: AtomicBool,
@@ -91,6 +99,9 @@ pub struct NewThread<'a> {
     pub thread: &'a WireThread,
     /// The first line of what the user said; empty keeps a placeholder title.
     pub title_hint: &'a str,
+    /// The title is provisional: the quick model replaces it after the first
+    /// message unless the user renames the thread first.
+    pub title_by_model: bool,
     /// The root directory the project directory knows, for a project that the
     /// sidebar does not list yet.
     pub project_root: Option<PathBuf>,
@@ -103,7 +114,7 @@ pub struct NewThread<'a> {
 /// `self.areas.workspace`. Unwired (`Default`) it answers nothing.
 #[derive(Default)]
 pub struct WorkspaceArea {
-    inner: Option<Service>,
+    inner: Option<Arc<Service>>,
 }
 
 fn unwired() -> WorkbenchError {
@@ -222,7 +233,7 @@ impl WorkspaceArea {
         let reader = runtime.clone();
         let source = handles.source("workspace").ok();
         Ok(Self {
-            inner: Some(Service {
+            inner: Some(Arc::new(Service {
                 store: SidebarStore::new(handles.config_dir.join("sidebar.json")),
                 runtime: Some(runtime),
                 mirror: Some(handles.storage.clone()),
@@ -243,12 +254,19 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
+                untitled: Default::default(),
+                tasks: Some(handles.tasks.clone()),
+                quick_configured: Some({
+                    let dir = handles.config_dir.clone();
+                    let startup = handles.config.clone();
+                    Arc::new(move || title::quick_configured(&dir, &startup))
+                }),
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: Some({
                     let archive = handles.scratch_archive.clone();
                     Arc::new(move |thread: &str| archive.hint(thread))
                 }),
-            }),
+            })),
         })
     }
 
@@ -256,7 +274,7 @@ impl WorkspaceArea {
     /// saved (the scratch owner of the production wiring, or a test probe).
     #[must_use]
     pub fn with_scratch_hint(mut self, hint: ScratchHint) -> Self {
-        if let Some(service) = self.inner.as_mut() {
+        if let Some(service) = self.inner.as_mut().and_then(Arc::get_mut) {
             service.scratch_hint = Some(hint);
         }
         self
@@ -272,7 +290,7 @@ impl WorkspaceArea {
         deleted: impl Fn(&str) -> bool + Send + Sync + Clone + 'static,
     ) -> Self {
         Self {
-            inner: Some(Service {
+            inner: Some(Arc::new(Service {
                 store,
                 runtime,
                 retention: None,
@@ -283,9 +301,12 @@ impl WorkspaceArea {
                 pager: Pager::default(),
                 changes: AtomicU64::new(0),
                 registered: Default::default(),
+                untitled: Default::default(),
+                tasks: None,
+                quick_configured: None,
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: None,
-            }),
+            })),
         }
     }
 
@@ -439,7 +460,7 @@ impl WorkspaceArea {
     /// `handle` (the `threads` table).
     #[must_use]
     pub fn with_mirror(mut self, handle: storage::StorageHandle) -> Self {
-        if let Some(service) = self.inner.as_mut() {
+        if let Some(service) = self.inner.as_mut().and_then(Arc::get_mut) {
             service.mirror = Some(handle);
         }
         self
@@ -656,7 +677,8 @@ impl Service {
             .map_or_else(now_seconds, |lane| lane.created_at);
         if let Some(record) = document.sidebar.threads.iter_mut().find(|t| t.id == id) {
             record.model_preference = parent_preference;
-            record.title_is_placeholder = title.is_empty();
+            record.title_is_placeholder =
+                lane.is_none() && (new.title_by_model || title.is_empty());
             record.created_at = now;
             record.chat_role = Some(if lane.is_some() || new.orchestrator {
                 ThreadChatRole::Orchestrator
@@ -681,6 +703,12 @@ impl Service {
             .map_err(|e| e.to_string())?;
         self.project_saved(&lock, &mut document, snapshot);
         drop(lock);
+        if new.title_by_model && lane.is_none() {
+            self.untitled
+                .lock()
+                .unwrap()
+                .insert(new.thread.as_str().to_owned());
+        }
         self.registered
             .lock()
             .unwrap()

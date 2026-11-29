@@ -76,10 +76,14 @@ fn options(root: &Path, sockets: &Path) -> BootstrapOptions {
 }
 
 async fn open(root: &Path, sockets: &Path) -> BootstrappedHost {
+    open_with(root, sockets, Arc::new(Idle)).await
+}
+
+async fn open_with(root: &Path, sockets: &Path, model: Arc<dyn AgentModel>) -> BootstrappedHost {
     BootstrappedHost::open_with_test_seams(
         options(root, sockets),
         TestSeams {
-            model: Arc::new(Idle),
+            model,
             sandbox: Arc::new(Unisolated),
         },
     )
@@ -89,10 +93,18 @@ async fn open(root: &Path, sockets: &Path) -> BootstrappedHost {
 
 /// A sidebar that lists project `p` at `repo`, with the threads named.
 async fn world(threads: &[&str]) -> World {
+    world_with(threads, Arc::new(Idle), "").await
+}
+
+/// [`world`] with another model and the text of the user's `config.toml`.
+async fn world_with(threads: &[&str], model: Arc<dyn AgentModel>, config: &str) -> World {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("repo")).unwrap();
     std::fs::create_dir_all(root.join("config")).unwrap();
+    if !config.is_empty() {
+        std::fs::write(root.join("config/config.toml"), config).unwrap();
+    }
     let repo = root.join("repo");
     let store = SidebarStore::new(root.join("config/sidebar.json"));
     let mut document = SidebarDocument::default();
@@ -112,7 +124,7 @@ async fn world(threads: &[&str]) -> World {
         let lock = store.lock().unwrap();
         store.write(&lock, &document).unwrap();
     }
-    let core = open(&root, dir.sockets()).await;
+    let core = open_with(&root, dir.sockets(), model).await;
     World { dir, root, core }
 }
 
@@ -343,4 +355,161 @@ async fn what_a_user_granted_is_declared_again_after_the_core_restarts() {
         "the saved read-only directory is declared before any run starts"
     );
     again.shutdown().await.unwrap();
+}
+
+/// Answers a title request with `answer` and any other request with "idle",
+/// remembering both so a test can see what each was asked.
+struct Titler {
+    answer: &'static str,
+    titles: std::sync::Mutex<Vec<(Option<String>, bool, String)>>,
+    conversations: std::sync::Mutex<Vec<String>>,
+}
+
+impl Titler {
+    fn new(answer: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            titles: Default::default(),
+            conversations: Default::default(),
+        })
+    }
+}
+
+fn text_of(messages: &[Message]) -> String {
+    format!("{messages:?}")
+}
+
+#[async_trait::async_trait]
+impl AgentModel for Titler {
+    async fn complete(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        messages: &[Message],
+        _: &[ToolSpec],
+    ) -> Result<ChatResponse, RuntimeError> {
+        let answer = if invocation.purpose == event_bus::RequestPurpose::Title {
+            self.titles.lock().unwrap().push((
+                invocation.category.clone(),
+                matches!(role, Role::Worker),
+                text_of(messages),
+            ));
+            self.answer
+        } else {
+            self.conversations.lock().unwrap().push(text_of(messages));
+            "idle"
+        };
+        Ok(ChatResponse {
+            usage_reported: true,
+            message: Message {
+                role: providers::Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: answer.into(),
+                }],
+            },
+            usage: Default::default(),
+            finish_reason: FinishReason::Stop,
+        })
+    }
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "core-workspace-titler".into()
+    }
+}
+
+const QUICK: &str = r#"
+[providers.local]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:9"
+models = ["local-model"]
+default_model = "local-model"
+[routing.routes]
+fixture = [{ profile = "local", model = "local-model" }]
+[agents.worker.categories.quick]
+models = [{ route = "fixture" }]
+"#;
+
+// Given: a core whose `quick` category is configured, and a new conversation
+// When: its first message is accepted, then a follow-up is sent
+// Then: the quick Worker is asked once, in a request of its own, and its title
+//       replaces the first line; the conversation never carried the request
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quick_model_titles_a_new_conversation_after_its_first_message() {
+    let titler = Titler::new("Release planning");
+    let mut w = world_with(&[], titler.clone(), QUICK).await;
+    let mut events = w
+        .core
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&workbench_protocol::events::Subscribe {
+            scope: workbench_protocol::events::SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+
+    w.start_conversation("p", "fresh", "Plan the release\nwith details");
+    loop {
+        let envelope = events.recv().await.expect("the subscription is open");
+        if matches!(
+            envelope.event,
+            workbench_protocol::events::UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
+        ) && w
+            .saved()
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.title == "Release planning")
+        {
+            break;
+        }
+    }
+    let saved = w.saved();
+    let record = saved
+        .sidebar
+        .threads
+        .iter()
+        .find(|t| t.id.to_string() == "fresh")
+        .unwrap();
+    assert!(!record.title_is_placeholder);
+
+    w.start_conversation("p", "fresh", "and more");
+    w.core.shutdown().await.unwrap();
+
+    let titles = titler.titles.lock().unwrap();
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    let (category, worker, request) = &titles[0];
+    assert_eq!(category.as_deref(), Some("quick"));
+    assert!(worker);
+    assert!(request.contains("Plan the release"));
+    assert!(
+        titler
+            .conversations
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|sent| !sent.contains("concise thread title")),
+        "the title request must not reach the conversation"
+    );
+}
+
+// Given: no `quick` category in the configuration
+// When: a conversation starts
+// Then: no model is asked for a title and the first line stays
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_quick_category_the_first_line_stays_the_title() {
+    let titler = Titler::new("Never used");
+    let mut w = world_with(&[], titler.clone(), "").await;
+
+    w.start_conversation("p", "fresh", "Plan the release");
+    w.core.shutdown().await.unwrap();
+
+    assert!(titler.titles.lock().unwrap().is_empty());
+    assert!(
+        w.saved()
+            .sidebar
+            .threads
+            .iter()
+            .any(|t| t.title == "Plan the release")
+    );
 }
