@@ -31,7 +31,13 @@
 #      (a warning; a failure when WORKBENCH_BOUNDARY_STALE_ALLOWLIST=fail).
 #      The walk from gui and evorch through crates outside the workspace is
 #      checked too: such a relay must not reach a workspace crate that the
-#      allowlist would refuse as a direct dependency.
+#      allowlist would refuse as a direct dependency. Every package in the
+#      metadata may declare a path dependency only from a workspace member to a
+#      member directory (optional, target-specific and unused-feature
+#      declarations included), so a local non-member crate cannot hide an
+#      internal one at any depth. Not guaranteed: an unused [patch] or
+#      [replace] target (not in the metadata, not in any build) and a git or
+#      registry copy of an internal crate (a separate package).
 #      Because those four are exempt, core-instance must reach no other workspace
 #      crate and core-launcher only core-instance, workbench-client and
 #      workbench-protocol (checked once the crates exist).
@@ -139,16 +145,19 @@ fi
 #                    D <from> <crate> <kind> <note>  (declared third-party deps of workspace crates)
 # "resolved" edges come from the resolve graph (package ids); "declared" edges
 # come from each manifest and so also cover optional and target-specific
-# dependencies that the resolved graph may leave out. A package outside the
-# workspace also gets its declared dependencies on workspace crates (an
-# optional one that no enabled feature turns on included), so a relay that
-# declares an internal crate is seen whether or not its feature is on.
+# dependencies that the resolved graph may leave out.
+#                    P <from> <dependency> <kind> <note> <path> <ok>
+#                      one line per path dependency (`source == null`) that any
+#                      package in the metadata declares; ok is 1 when the
+#                      declaring package is a workspace member and the path is a
+#                      member directory (path dependencies go member -> member).
 cat > "$work/edges.jq" <<'JQ'
 . as $m
 | if $m.resolve == null then error("metadata has no resolve graph; run cargo metadata without --no-deps") else . end
 | ($m.packages | map({key: .id, value: .}) | from_entries) as $byid
 | ($m.workspace_members | map({key: ., value: true}) | from_entries) as $wsid
 | ($m.workspace_members | map($byid[.].name)) as $ws
+| ($m.workspace_members | map($byid[.].manifest_path | sub("/Cargo.toml$"; ""))) as $memberdirs
 | def pkg_label($p): if $wsid[$p.id] then $p.name else "\($p.name)@\($p.version)" end;
   def note($optional; $target):
     ["declared", (if $optional then "optional" else empty end), (if $target then "target \($target)" else empty end)] | join(", ");
@@ -165,10 +174,10 @@ cat > "$work/edges.jq" <<'JQ'
       else
         "D\t\($p.name)\t\($d.name)\t\($kind)\t\(note($d.optional; $d.target))"
       end),
-  ($m.packages[] | select($wsid[.id] | not) | . as $p | .dependencies[]
+  ($m.packages[] | . as $p | .dependencies[] | select(.source == null)
     | . as $d
-    | select($d.source == null and ($ws | index($d.name)))
-    | "E\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))")
+    | (($wsid[$p.id] // false) and ($memberdirs | index($d.path // "")) != null) as $ok
+    | "P\t\(pkg_label($p))\t\($d.name)\t\($d.kind // "normal")\t\(note($d.optional; $d.target))\t\($d.path // "")\t\(if $ok then 1 else 0 end)")
 JQ
 jq -r -f "$work/edges.jq" "$work/metadata.json" > "$work/edges.tsv"
 
@@ -423,6 +432,24 @@ relay_violations() {
     }' "$work/edges.tsv"
 }
 relay_violations >> "$violations"
+
+# Rule 7, path dependencies. Whatever the walks above can reach, a path
+# dependency is how a local crate that is not a workspace member (a vendored
+# patch, a relay) could hide an internal crate. Every package in the metadata
+# is checked: a path dependency must be declared by a workspace member and name
+# a member directory, whatever its kind, optional flag, target or rename. A
+# declaration that no enabled feature turns on is checked too. The walks above
+# remain for a [patch] that points a third-party dependency at a member.
+# Not covered: the target of an unused [patch] or [replace] (it is not in the
+# metadata and not in any build), and a git or registry copy of an internal
+# crate (a separate package, outside this graph).
+path_violations() {
+  awk -F'\t' '
+    $1 == "P" && $7 == 0 {
+      print "VIOLATION: " $2 " declares path dependency " $3 " [" $4 "; " $5 "] at " $6 ", which is not a workspace member directory declared by a member (path dependencies go from a member to a member; a local crate outside the workspace could hide an internal crate)"
+    }' "$work/edges.tsv"
+}
+path_violations >> "$violations"
 
 closure_violations "$PROTOCOL" "" >> "$violations"
 closure_violations "$CLIENT" "$PROTOCOL $TEST_LEAF" >> "$violations"

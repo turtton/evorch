@@ -9,18 +9,27 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 checker=scripts/check-workbench-boundaries.sh
 
-# Spec on stdin: {"workspace": [names], "external": [names], "deps": [{from, to, kind?, optional?, target?, resolved?, features?, rename?}],
+# Spec on stdin: {"workspace": [names], "external": [names], "local": [names], "deps": [{from, to, kind?, optional?, target?, resolved?, features?, rename?, path?}],
 #                  "pkg_features": {crate: {feature: [entries]}}}
 # `resolved: false` models a declaration the resolved graph leaves out
 # (an optional dependency, or one for another target). `features` and `rename` are
 # what a declaration carries in `cargo metadata`; `pkg_features` is a package's
-# [features] table.
+# [features] table. `local` names packages that are path packages outside the
+# workspace (a vendored patch, a relay): source null, a manifest under vendor/. Only
+# a member or a local package can declare a path dependency, whose `path` is the
+# directory of its target unless the dep gives its own `path`. A dep with
+# `patched: true` is a registry declaration that a [patch] section sends to the local
+# package (the way vendor/ is reached), so it is no path dependency.
 make_metadata() {
   jq '
     . as $s
-    | ($s.workspace + $s.external) as $names
+    | ($s.workspace + $s.external + ($s.local // [])) as $names
     | def is_ws($n): $s.workspace | index($n) != null;
+      def is_local($n): ($s.local // []) | index($n) != null;
+      def is_path($n): is_ws($n) or is_local($n);
+      def dir($n): if is_ws($n) then "/fixture/crates/\($n)" else "/fixture/vendor/\($n)" end;
       def id($n): if is_ws($n) then "path+file:///fixture/crates/\($n)#0.1.0"
+                  elif is_local($n) then "path+file:///fixture/vendor/\($n)#1.0.0"
                   else "registry+https://example.invalid/index#\($n)@1.0.0" end;
       def kind($d): if ($d.kind // "normal") == "normal" then null else $d.kind end;
     {
@@ -28,10 +37,12 @@ make_metadata() {
       packages: [$names[] | . as $n | {
         id: id($n), name: $n, version: (if is_ws($n) then "0.1.0" else "1.0.0" end),
         features: (($s.pkg_features // {})[$n] // {}),
-        source: (if is_ws($n) then null else "registry+https://example.invalid/index" end),
+        source: (if is_path($n) then null else "registry+https://example.invalid/index" end),
+        manifest_path: "\(dir($n))/Cargo.toml",
         dependencies: [$s.deps[] | . as $d | select($d.from == $n) | {
           name: $d.to,
-          source: (if is_ws($d.to) then null else "registry+https://example.invalid/index" end),
+          source: (if is_path($n) and is_path($d.to) and ($d.patched | not) then null else "registry+https://example.invalid/index" end),
+          path: (if is_path($n) and is_path($d.to) and ($d.patched | not) then ($d.path // dir($d.to)) else null end),
           kind: kind($d), optional: ($d.optional // false), target: ($d.target // null),
           features: ($d.features // []), rename: ($d.rename // null) }]
       }],
@@ -222,12 +233,40 @@ run_case cli_reaches_storage_through_a_relay_outside_the_workspace fail "evorch 
 {$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"evorch","to":"relay"},{"from":"relay","to":"storage"}]}
 SPEC
 
-run_case gui_reaches_runtime_through_a_relay_optional_dependency_that_is_not_enabled fail "gui -> relay@1.0.0 [normal; resolved] -> runtime [normal; declared, optional]" <<SPEC
-{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"runtime","optional":true,"resolved":false}]}
+# Path dependencies: only a member may declare one, and only on a member
+# directory. "local" packages are path packages outside the workspace (a vendored
+# patch, a relay); none of the declarations below is enabled by a feature, so the
+# resolved graph never shows them.
+run_case a_local_crate_outside_the_workspace_without_path_dependencies_is_allowed ok "boundary check passed" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"serde"}]}
 SPEC
 
-run_case gui_reaches_runtime_through_a_relay_target_specific_optional_dependency fail "gui reaches workspace crate runtime through a crate outside the workspace" <<SPEC
-{$WS, $EXT_RELAY, "deps": [$GOOD, {"from":"gui","to":"relay"},{"from":"relay","to":"runtime","optional":true,"resolved":false,"target":"cfg(windows)"}]}
+run_case a_member_declaring_a_path_dependency_on_a_local_crate_outside_the_workspace_is_refused fail "gui declares path dependency relay [normal; declared] at /fixture/vendor/relay" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay"}]}
+SPEC
+
+run_case a_local_crate_with_an_unenabled_optional_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional] at /fixture/crates/runtime" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false}]}
+SPEC
+
+run_case a_local_crate_with_a_target_specific_path_dependency_is_refused fail "relay@1.0.0 declares path dependency runtime [normal; declared, optional, target cfg(windows)]" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"runtime","optional":true,"resolved":false,"target":"cfg(windows)"}]}
+SPEC
+
+run_case a_local_crate_reached_in_two_hops_hides_a_path_dependency_that_is_refused fail "relay-two@1.0.0 declares path dependency runtime [normal; declared, optional]" <<SPEC
+{$WS, $EXT, "local": ["relay","relay-two"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"relay-two","optional":true,"resolved":false},{"from":"relay-two","to":"runtime","optional":true,"resolved":false}]}
+SPEC
+
+run_case a_local_crate_with_a_dev_path_dependency_is_refused fail "relay@1.0.0 declares path dependency storage [dev; declared]" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"gui","to":"relay","patched":true},{"from":"relay","to":"storage","kind":"dev","resolved":false}]}
+SPEC
+
+run_case a_member_depending_on_a_local_crate_outside_the_workspace_that_has_path_dependencies_is_refused fail "relay@1.0.0 declares path dependency workbench-client" <<SPEC
+{$WS, $EXT, "local": ["relay"], "deps": [$GOOD, {"from":"workbench-host","to":"relay","patched":true},{"from":"relay","to":"workbench-client"}]}
+SPEC
+
+run_case a_path_dependency_that_names_a_crate_outside_the_member_directories_is_refused fail "gui declares path dependency runtime [normal; declared] at /elsewhere/runtime" <<SPEC
+{$WS, $EXT, "deps": [$GOOD, {"from":"gui","to":"runtime","path":"/elsewhere/runtime"}]}
 SPEC
 
 run_case a_relay_that_only_reaches_the_client_crates_is_allowed ok "boundary check passed" <<SPEC
