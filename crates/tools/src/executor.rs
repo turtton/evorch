@@ -1167,9 +1167,9 @@ impl ToolExecutor {
                 }
                 let live = self.completed_event(ctx, tool_name, call_id, Ok(&result), true);
                 let artifact_path = crate::output::artifact_path(&result).map(str::to_owned);
-                result = result.prepare_for_agent();
+                result = result.prepare_for_executor();
                 escape_completed(&mut result, ctx.parent_call_id.is_some());
-                result = result.prepare_for_agent();
+                result = result.prepare_for_executor();
                 if crate::output::artifact_path(&result) != artifact_path.as_deref()
                     && self.isolate_output_artifact(&mut result).is_err()
                 {

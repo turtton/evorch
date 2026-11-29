@@ -58,9 +58,19 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
         ..Default::default()
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
+    let bus = harness.runtime.event_bus();
+    let mut persistence_feed = bus.subscribe_for_storage();
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        bus,
+        storage,
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "read-redaction"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let handle = writer.handle();
     harness.runtime = harness
         .runtime
-        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+        .with_run_store(runtime::RunStore::open(&config, handle.clone()).unwrap());
     let project = RunConfig {
         project_root: Some(file_dir.path().to_owned()),
         ..RunConfig::default()
@@ -115,9 +125,7 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
     let mut invalid = intent.clone();
     invalid.payload = intent.payload.replace("[REDACTED:github-token]", &fixture);
     assert!(matches!(
-        storage
-            .handle()
-            .save_resume_intent(invalid, Some(intent.incarnation)),
+        handle.save_resume_intent(invalid, Some(intent.incarnation)),
         Err(storage::StorageError::ReplaySecretDetected { .. })
     ));
     next_tool.release.notify_one();
@@ -135,24 +143,23 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
     let snapshot_messages: Vec<Value> = serde_json::from_str(&snapshot.messages_json).unwrap();
     assert_eq!(canonical_read_parts(&snapshot_messages), replay_parts);
 
-    let live = events
-        .iter()
-        .find(|event| read_output(event).is_some())
-        .unwrap();
+    let completion = |event| tool_output(event, &run_id, "read", "read-call", false);
+    let live = events.iter().find_map(completion).unwrap();
+    assert!(live == file_text, "owner live output changed");
+    let expected = "before\n[REDACTED:github-token]\nafter\n";
+    let delivered = persistence_feed.drain_pending_snapshot();
+    let delivered = delivered.iter().find_map(completion);
     assert!(
-        read_output(live).unwrap() == file_text,
-        "owner live output changed"
+        delivered == Some(expected),
+        "storage subscriber did not receive the safe completion copy"
     );
-    recorder::storage_bridge::StorageBridge::new(storage.handle(), "read-redaction")
-        .handle_event(live)
-        .unwrap();
+    writer.flush().expect("flush subscribed storage bridge");
     let stored = db.events_all_ordered().unwrap();
-    let saved = stored
-        .iter()
-        .find_map(|row| read_output(&row.event))
-        .unwrap();
-    assert!(!saved.contains(&fixture), "raw bytes in event copy");
-    assert!(saved.contains("[REDACTED:github-token]"));
+    let saved = stored.iter().find_map(|row| completion(&row.event));
+    assert!(
+        saved == Some(expected),
+        "missing or incorrect read completion in SQLite"
+    );
 
     let requests = chat_requests(&harness);
     assert_eq!(requests.len(), 3);
@@ -173,7 +180,7 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
         .as_array()
         .unwrap();
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0]["text"], "before\n[REDACTED:github-token]\nafter\n");
+    assert_eq!(parts[0]["text"], expected);
     let notice = parts[1]["text"].as_str().unwrap();
     assert!(notice.contains("redacted") && notice.contains("strategy"));
     for (part, canonical) in parts.iter().zip(replay_parts) {
@@ -239,13 +246,114 @@ fn canonical_read_parts(messages: &[Value]) -> &[Value] {
         .unwrap()
 }
 
-fn read_output(event: &Event) -> Option<&str> {
+fn tool_output<'a>(
+    event: &'a Event,
+    run: &str,
+    tool: &str,
+    call: &str,
+    error: bool,
+) -> Option<&'a str> {
     match &event.kind {
         EventKind::Tool(ToolEvent::ToolCompleted {
-            call_id, output, ..
-        }) if call_id == "read-call" => output.as_deref(),
+            run_id,
+            tool_name,
+            call_id,
+            is_error,
+            output,
+            ..
+        }) if run_id.as_deref() == Some(run)
+            && tool_name == tool
+            && call_id == call
+            && *is_error == error =>
+        {
+            output.as_deref()
+        }
         _ => None,
     }
+}
+
+struct FailingRead(String);
+
+#[async_trait::async_trait]
+impl Tool for FailingRead {
+    fn name(&self) -> &'static str {
+        "read"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type":"object", "properties":{}})
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+        Err(ToolError::Io {
+            detail: self.0.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn tool_error_is_redacted_to_a_fixed_point_only_in_storage() {
+    let first = ["AK", "IA", &"A".repeat(16)].concat();
+    let second = ["gh", "o_", &"b".repeat(36)].concat();
+    let detail = format!("before {first}{second} after");
+    let live_expected = ToolError::Io {
+        detail: detail.clone(),
+    }
+    .to_string();
+    let harness = harness_with_read(
+        vec![
+            ScriptedResponse::tool_call("first", MODEL, 0, "failed-read", "read", ["{}"]),
+            text_response("The read failed."),
+        ],
+        1_000_000,
+        Arc::new(FailingRead(detail)),
+    );
+    let db_config = storage::StorageConfig {
+        db_path: harness._directory.path().join("tool-error.db"),
+        ..Default::default()
+    };
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        harness.runtime.event_bus(),
+        storage::Storage::open(db_config.clone()).unwrap(),
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "tool-error"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let run = harness
+        .runtime
+        .delegate_chat(
+            "tool-error",
+            Role::Worker,
+            "Read the fixture.".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(harness.runtime.wait(run).await, Ok(AgentRunPhase::Done));
+    let run_id = run.to_string();
+    let completion = |event| tool_output(event, &run_id, "read", "failed-read", true);
+    let mut receiver = harness.receiver;
+    let live_events = receiver.drain_pending_snapshot();
+    assert!(
+        live_events.iter().find_map(completion) == Some(live_expected.as_str()),
+        "owner live error changed"
+    );
+
+    writer.flush().expect("flush subscribed storage bridge");
+    let db = storage::Database::open(&db_config).unwrap();
+    let stored = db.events_all_ordered().unwrap();
+    let saved = stored.iter().find_map(|row| completion(&row.event));
+    let expected = ToolError::Io {
+        detail: "before [REDACTED:aws-access-key-id][REDACTED:github-token] after".into(),
+    }
+    .to_string();
+    assert!(
+        saved == Some(expected.as_str()),
+        "SQLite tool error was missing or not fully redacted"
+    );
 }
 
 #[tokio::test]

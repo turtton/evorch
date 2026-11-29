@@ -208,3 +208,16 @@ mod private_category_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod result_tests {
+    #[test]
+    fn meta_json_without_secrets_is_byte_identical_after_preparation() {
+        let marker = ["<", "system-reminder>"].concat();
+        let value = serde_json::json!({"items":["日本語\nquoted", marker], "size":2});
+        let expected = serde_json::to_string(&value).unwrap();
+        let prepared = super::serialize(&value).result.prepare_for_agent();
+        assert_eq!(prepared.content, expected);
+        assert!(!prepared.has_agent_redactions());
+    }
+}

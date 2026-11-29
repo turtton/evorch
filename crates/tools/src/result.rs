@@ -3,8 +3,12 @@
 use crate::origin::ContentOrigin;
 use secret_guard::SecretRedactor;
 
-mod redaction;
-pub use redaction::{REDACTION_NOTICE, redact_agent_json, redact_agent_text};
+pub use secret_guard::{
+    redact_json_to_fixed_point as redact_agent_json,
+    redact_text_to_fixed_point as redact_agent_text,
+};
+
+pub const REDACTION_NOTICE: &str = "This tool result may have contained information you should not read, so some of it was redacted. The redaction markers are not the original values; do not use them as valid values. Consider whether to change your exploration strategy.";
 
 /// ツール実行の結果。
 ///
@@ -157,7 +161,7 @@ impl ToolResult {
     pub(crate) fn redacted_structured_text(
         &self,
         redactor: &SecretRedactor,
-        escape_markers: bool,
+        escape_structured_markers: bool,
     ) -> Option<(String, usize, bool)> {
         let line = self.structured_line?;
         let Some(slice) = self.content.split('\n').nth(line) else {
@@ -166,7 +170,8 @@ impl ToolResult {
         let (serialized, replacements, omitted) = match serde_json::from_str(slice) {
             Ok(mut value) => {
                 let (mut replacements, mut omitted) = redact_agent_json(redactor, &mut value);
-                let escaped = escape_markers && redaction::escape_structured_body(&mut value);
+                let escaped = escape_structured_markers
+                    && crate::sanitize::escape_structured_body_markers(&mut value);
                 if escaped {
                     let (more, not_serializable) = redact_agent_json(redactor, &mut value);
                     replacements += more;
@@ -188,12 +193,12 @@ impl ToolResult {
     /// Prepare a new result for the agent after publishing its live event.
     /// The history ingress repeats this without adding further replacements.
     pub fn redact_for_agent(&mut self) {
-        self.redact_with(&SecretRedactor::from_env());
+        self.redact_with(&SecretRedactor::from_env(), false);
     }
 
-    fn redact_with(&mut self, redactor: &SecretRedactor) {
+    fn redact_with(&mut self, redactor: &SecretRedactor, escape_structured_markers: bool) {
         if let Some((content, replacements, omitted)) =
-            self.redacted_structured_text(redactor, true)
+            self.redacted_structured_text(redactor, escape_structured_markers)
         {
             self.content = content;
             self.agent_redacted |= replacements > 0 || omitted;
@@ -230,10 +235,21 @@ impl ToolResult {
 
     /// Fresh result only: bound the remapped body before a reader can account
     /// for it or add it to history.
-    pub fn prepare_for_agent(mut self) -> Self {
+    pub fn prepare_for_agent(self) -> Self {
+        self.prepare(false)
+    }
+
+    /// Executor display also escapes markers inside decoded structured bodies.
+    /// Runtime-owned tool results only use the redaction path above.
+    pub(crate) fn prepare_for_executor(self) -> Self {
+        self.prepare(true)
+    }
+
+    fn prepare(mut self, escape_structured_markers: bool) -> Self {
         let original_len = self.content.len();
         self.use_agent_capture();
-        self.redact_for_agent();
+        let redactor = SecretRedactor::from_env();
+        self.redact_with(&redactor, escape_structured_markers);
         if self.content.len() <= original_len && !self.has_agent_redactions() {
             return self;
         }
@@ -245,7 +261,10 @@ impl ToolResult {
         if oversized_body || oversized_detail {
             self.agent_body_bounded |= oversized_body;
             let original_detail = (!oversized_detail).then(|| self.detail.clone()).flatten();
-            self = crate::output::limit_result(self);
+            self = crate::output::limit_result_with_structured_escaping(
+                self,
+                escape_structured_markers,
+            );
             self.use_agent_capture();
             if oversized_body
                 && let Some(serde_json::Value::Object(original)) = original_detail
@@ -260,7 +279,7 @@ impl ToolResult {
                     self.detail = Some(merged);
                 }
             }
-            self.redact_for_agent();
+            self.redact_with(&redactor, escape_structured_markers);
         }
         self
     }
@@ -346,21 +365,21 @@ mod tests {
         let fixture = ["gh", "p_", &"a".repeat(36)].concat();
         let redactor = SecretRedactor::with_known_values([]);
         let mut file = ToolResult::success(format!("{{\n  \"z\": \"{fixture}\", \"a\": 3\n}}\n"));
-        file.redact_with(&redactor);
+        file.redact_with(&redactor, false);
         assert!(!file.content.contains(&fixture));
         assert_eq!(
             file.content,
             "{\n  \"z\": \"[REDACTED:github-token]\", \"a\": 3\n}\n"
         );
         let snapshot = file.clone();
-        file.redact_with(&redactor);
+        file.redact_with(&redactor, false);
         assert_eq!(file, snapshot);
 
         let payload = serde_json::json!({fixture.clone(): ["safe", format!("\n{fixture}")]});
         let mut structured = ToolResult::success(payload.to_string())
             .with_detail(payload)
             .with_structured_content(true);
-        structured.redact_with(&redactor);
+        structured.redact_with(&redactor, false);
         let body: serde_json::Value = serde_json::from_str(&structured.content).unwrap();
         assert!(
             !body.to_string().contains(&fixture)
@@ -375,7 +394,7 @@ mod tests {
 
         let unchanged = ToolResult::success("  [ \"no change\" ] ").with_structured_content(true);
         let mut result = unchanged.clone();
-        result.redact_with(&redactor);
+        result.redact_with(&redactor, false);
         assert_eq!(result, unchanged);
     }
 

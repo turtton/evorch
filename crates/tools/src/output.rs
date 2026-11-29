@@ -73,12 +73,13 @@ impl Capture {
         }
     }
     pub(crate) fn finish(self) -> ToolResult {
-        self.finish_with_agent_capture(None).0
+        self.finish_with_agent_capture(None, false).0
     }
 
     fn finish_with_agent_capture(
         self,
         source: Option<&ToolResult>,
+        escape_structured_markers: bool,
     ) -> (ToolResult, Option<ToolResult>) {
         let text = String::from_utf8_lossy(&self.prefix);
         let truncated = self.bytes > self.prefix.len() as u64;
@@ -114,6 +115,7 @@ impl Capture {
         // Control-marker escaping is for presentation, not a reason to change
         // the bytes or metadata of an otherwise unchanged artifact.
         let escaped = source
+            .filter(|_| escape_structured_markers)
             .and_then(|source| source.redacted_structured_text(&redactor, true))
             .filter(|(text, _, _)| text != input)
             .map(|(text, replacements, omitted)| {
@@ -280,7 +282,14 @@ fn marker_only_structured_capture_changes_presentation_not_artifact_bytes() {
 }
 
 /// Apply the same ceiling before any event, GUI, or model receives a tool result.
-pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
+pub(crate) fn limit_result(result: ToolResult) -> ToolResult {
+    limit_result_with_structured_escaping(result, true)
+}
+
+pub(crate) fn limit_result_with_structured_escaping(
+    mut result: ToolResult,
+    escape_structured_markers: bool,
+) -> ToolResult {
     // Two small facts outlive any replacement of the detail below: run_js's own
     // summary (the interface reads it), and whether a post-edit checker warned
     // (never its text), so a caller such as run_js can still report the warning.
@@ -338,7 +347,8 @@ pub(crate) fn limit_result(mut result: ToolResult) -> ToolResult {
         } else {
             let mut capture = Capture::default();
             capture.push(result.content.as_bytes());
-            let (limited, agent_capture) = capture.finish_with_agent_capture(Some(&result));
+            let (limited, agent_capture) =
+                capture.finish_with_agent_capture(Some(&result), escape_structured_markers);
             result.note_agent_redactions(limited.has_agent_redactions());
             if let Some(whole) = limited.whole_text() {
                 result.set_whole_text(whole.to_owned());
