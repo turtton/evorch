@@ -162,7 +162,8 @@ impl SettingsFeature {
     /// provider is always open as a form (what is not edited follows a newer snapshot), and the
     /// first one is selected when nothing is.
     fn ensure_selection(&mut self, snapshot: &SettingsSnapshot) {
-        if self.provider_saving.is_some() {
+        // The snapshot held while a save waits for its own may be the one from before the save.
+        if self.provider_saving.is_some() || self.waiting_for_saved_write() {
             return;
         }
         let Some(name) = self.selected.clone() else {
@@ -185,13 +186,7 @@ impl SettingsFeature {
             None => true,
             Some(form) => {
                 form.original.as_deref() != Some(name.as_str())
-                    || (form.saved
-                        && form
-                            .based_on
-                            .as_ref()
-                            .is_none_or(|written| written == &snapshot.revision))
-                    || (!form.saved
-                        && form.based_on.as_ref() != Some(&snapshot.revision)
+                    || (form.based_on.as_ref() != Some(&snapshot.revision)
                         && !form_edited(snapshot, form))
             }
         };

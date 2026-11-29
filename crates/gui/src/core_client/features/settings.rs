@@ -74,7 +74,10 @@ pub enum SettingsIntent {
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Snapshot,
+    /// `after_save`: it was asked after a provider save worked, so it holds that write.
+    Snapshot {
+        after_save: bool,
+    },
     Operation(OperationId),
     Command(OperationId),
     /// The Features modal's view of the settings.
@@ -90,6 +93,17 @@ struct Draft {
     base_text: String,
     /// The revision quoted when it is saved.
     based_on: SettingsRevision,
+}
+
+/// A provider save that worked while the snapshot held may still be the one from before it.
+/// Until a snapshot asked after the save is in, no provider form is made from that snapshot and
+/// the saved form (if it is still open) is read-only; then the provider is opened from the
+/// snapshot that arrived, whichever revision it is.
+struct SavedWrite {
+    /// The provider the save wrote.
+    name: Option<String>,
+    /// The form the save was made from, when it is still the open one.
+    form: Option<u64>,
 }
 
 impl Draft {
@@ -119,8 +133,11 @@ pub struct SettingsFeature {
     /// The provider form while one is open, and the save it is waiting on.
     form: Option<ProviderForm>,
     provider_saving: Option<OperationId>,
-    /// The form the running provider save was made from: only that form is closed when it ends.
+    /// The form the running provider save was made from: only that form is kept as saved when it
+    /// ends.
     saving_form: Option<u64>,
+    /// A provider save that worked, until a snapshot asked after it arrives.
+    saved_write: Option<SavedWrite>,
     form_serial: u64,
     /// The Features modal (its own draft, view and save).
     features: FeatureOptions,
@@ -163,6 +180,7 @@ impl Default for SettingsFeature {
             form: None,
             provider_saving: None,
             saving_form: None,
+            saved_write: None,
             form_serial: 0,
             features: FeatureOptions::default(),
             selected: None,
@@ -407,19 +425,27 @@ impl SettingsFeature {
             self.provider_saving = None;
             // A refused save keeps what was typed. So does a saved one: the snapshot may still
             // be the one from before the save, and a form opened from it would look edited
-            // against the newer snapshot and never follow it. The saved form stays as it is, is
-            // not counted as edited, and is opened again from the snapshot that holds the write.
+            // against the newer snapshot and never follow it. The saved form stays as it is,
+            // read-only and not counted as edited, and nothing is opened from the snapshot
+            // held now; the provider is opened from the first snapshot asked after the save.
             let saved_form = self.saving_form.take();
             let saved_name = self.saving_name.take();
             let worked = matches!(state, OperationState::Ready);
-            if worked
-                && let Some(form) = &mut self.form
-                && Some(form.serial) == saved_form
-            {
-                form.saved = true;
-                form.original.clone_from(&saved_name);
-                form.based_on.clone_from(&revision);
-                self.selected = saved_name;
+            if worked {
+                let mut kept = None;
+                if let Some(form) = &mut self.form
+                    && Some(form.serial) == saved_form
+                {
+                    form.saved = true;
+                    form.original.clone_from(&saved_name);
+                    form.based_on.clone_from(&revision);
+                    self.selected.clone_from(&saved_name);
+                    kept = Some(form.serial);
+                }
+                self.saved_write = Some(SavedWrite {
+                    name: saved_name,
+                    form: kept,
+                });
             }
             self.provider_save_ended(&id, worked);
         }
@@ -500,7 +526,26 @@ impl SettingsFeature {
         }
     }
 
-    fn snapshot_arrived(&mut self, snapshot: SettingsSnapshot) {
+    /// Whether the saved provider waits for the snapshot that holds the write.
+    fn waiting_for_saved_write(&self) -> bool {
+        self.saved_write.is_some()
+    }
+
+    fn snapshot_arrived(&mut self, snapshot: SettingsSnapshot, after_save: bool) {
+        // Only a snapshot asked after the save holds the write; one asked before it may arrive
+        // late and still be the one from before.
+        if after_save && let Some(written) = self.saved_write.take() {
+            if self
+                .form
+                .as_ref()
+                .is_some_and(|form| Some(form.serial) == written.form)
+            {
+                self.form = None;
+            }
+            if self.modal.is_some() && self.form.is_none() && self.selected.is_none() {
+                self.selected = written.name;
+            }
+        }
         let reload = match &self.draft {
             None => true,
             Some(draft) => !draft.dirty() && draft.based_on != snapshot.revision,
@@ -655,11 +700,11 @@ impl Feature for SettingsFeature {
             return;
         };
         match (pending, reply) {
-            (Pending::Snapshot, FeatureReply::Query(result)) => {
+            (Pending::Snapshot { after_save }, FeatureReply::Query(result)) => {
                 self.snapshot_in_flight = false;
                 match result {
                     Ok(QueryReply::Settings(SettingsReply::Settings(snapshot))) => {
-                        self.snapshot_arrived(*snapshot);
+                        self.snapshot_arrived(*snapshot, after_save);
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -747,7 +792,8 @@ impl Feature for SettingsFeature {
         if shown && self.stale && !self.snapshot_in_flight {
             self.stale = false;
             self.snapshot_in_flight = true;
-            let tag = self.tag(Pending::Snapshot);
+            let after_save = self.waiting_for_saved_write();
+            let tag = self.tag(Pending::Snapshot { after_save });
             ctx.query(tag, Query::Settings(SettingsQuery::GetSettingsSnapshot {}));
         }
         if std::mem::take(&mut self.refresh_after_stale) {

@@ -314,8 +314,8 @@ fn found_panel(
         return close;
     };
     let count = picked.len();
-    // Not while the provider is being saved: the save drops the form it was made from, and
-    // what was added meanwhile with it.
+    // Not while the provider is being saved or waits for the snapshot that holds the write:
+    // the form is opened again from that snapshot, and what was added meanwhile is lost.
     let add = ui.add_enabled(
         count > 0 && !busy,
         egui::Button::new(format!("Add selected ({count})")),
