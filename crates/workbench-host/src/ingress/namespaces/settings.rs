@@ -82,6 +82,9 @@ impl CommandHost {
             SettingsQuery::GetSettingsSnapshot {} => {
                 SettingsReply::Settings(Box::new(settings.snapshot()?))
             }
+            SettingsQuery::GetBindingSettings { profile } => SettingsReply::BindingSettings(
+                Box::new(settings.binding_settings(profile.as_deref())?),
+            ),
             SettingsQuery::GetFeatureSettings {} => {
                 SettingsReply::FeatureSettings(Box::new(settings.feature_settings()?))
             }

@@ -8522,6 +8522,7 @@ dependencies = [
  "test-socket-dir",
  "thiserror 2.0.18",
  "tokio",
+ "toml",
  "tools",
  "tracing",
  "uuid",

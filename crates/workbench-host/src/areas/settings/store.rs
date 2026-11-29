@@ -113,6 +113,22 @@ impl ConfigStore {
         Ok(revision_of(&self.read()?))
     }
 
+    /// The file's text, with the revision of the very bytes it was read from; why it cannot
+    /// be shown when it cannot.
+    pub(super) fn saved_text(&self) -> (SettingsRevision, Result<String, SettingsProblem>) {
+        let bytes = match std::fs::read(self.path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(_) => return (revision_of(&[]), Err(SettingsProblem::Unreadable)),
+        };
+        let revision = revision_of(&bytes);
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return (revision, Err(SettingsProblem::DocumentTooLarge));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| SettingsProblem::Unreadable);
+        (revision, text)
+    }
+
     /// What a client reads now. Never fails: a file that does not read or load
     /// is a `problem` of the snapshot.
     pub(super) fn snapshot(&self, applied: Option<&SettingsRevision>) -> SettingsSnapshot {

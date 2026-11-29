@@ -267,3 +267,642 @@ async fn a_rename_that_leaves_a_drop_in_reference_dangling_is_refused() {
             .contains("spare")
     );
 }
+
+// ---- the typed commands ---------------------------------------------------------
+
+use workbench_protocol::WorkbenchError;
+
+impl Fixture {
+    fn binding_view(&self, profile: Option<&str>) -> Result<BindingSettingsView, WorkbenchError> {
+        match self.host.handle_query(
+            &SessionId::new("session").unwrap(),
+            &Query::Settings(SettingsQuery::GetBindingSettings {
+                profile: profile.map(Into::into),
+            }),
+            &workbench_host::provenance::local_desktop(),
+        )? {
+            QueryReply::Settings(SettingsReply::BindingSettings(view)) => Ok(*view),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn revision(&self) -> SettingsRevision {
+        self.snapshot().revision
+    }
+
+    async fn save_route(
+        &mut self,
+        id: &str,
+        profile: &str,
+        original: Option<&str>,
+        name: &str,
+        candidates: Vec<RouteCandidate>,
+    ) -> (OperationState, String) {
+        let expected_revision = self.revision();
+        self.finish(
+            id,
+            SettingsCommand::SaveRoute(SaveRoute {
+                operation_id: op(id),
+                expected_revision,
+                profile: profile.into(),
+                original_name: original.map(Into::into),
+                name: name.into(),
+                candidates,
+            }),
+        )
+        .await
+    }
+
+    async fn delete_route(
+        &mut self,
+        id: &str,
+        profile: &str,
+        name: &str,
+    ) -> (OperationState, String) {
+        let expected_revision = self.revision();
+        self.finish(
+            id,
+            SettingsCommand::DeleteRoute(DeleteRoute {
+                operation_id: op(id),
+                expected_revision,
+                profile: profile.into(),
+                name: name.into(),
+            }),
+        )
+        .await
+    }
+
+    async fn save_role(
+        &mut self,
+        id: &str,
+        role: &str,
+        binding: BindingValue,
+        categories: Vec<CategoryBinding>,
+    ) -> (OperationState, String) {
+        let expected_revision = self.revision();
+        self.finish(
+            id,
+            SettingsCommand::SaveRoleBinding(Box::new(SaveRoleBinding {
+                operation_id: op(id),
+                expected_revision,
+                profile: "default".into(),
+                role: role.into(),
+                binding,
+                categories,
+            })),
+        )
+        .await
+    }
+
+    async fn create_profile(
+        &mut self,
+        id: &str,
+        source: &str,
+        name: &str,
+    ) -> (OperationState, String) {
+        let expected_revision = self.revision();
+        self.finish(
+            id,
+            SettingsCommand::CreateRoleProfile(CreateRoleProfile {
+                operation_id: op(id),
+                expected_revision,
+                source: source.into(),
+                name: name.into(),
+            }),
+        )
+        .await
+    }
+
+    async fn delete_profile(&mut self, id: &str, name: &str) -> (OperationState, String) {
+        let expected_revision = self.revision();
+        self.finish(
+            id,
+            SettingsCommand::DeleteRoleProfile(DeleteRoleProfile {
+                operation_id: op(id),
+                expected_revision,
+                name: name.into(),
+            }),
+        )
+        .await
+    }
+
+    /// The bytes of the file and the revision: what a refused command must leave alone.
+    fn state(&self) -> (String, SettingsRevision) {
+        (self.file(), self.revision())
+    }
+}
+
+fn candidate(profile: &str, model: Option<&str>) -> RouteCandidate {
+    RouteCandidate {
+        provider_profile: profile.into(),
+        model: model.map(Into::into),
+        auto: false,
+    }
+}
+
+fn chain(routes: &[&str]) -> BindingValue {
+    BindingValue {
+        models: routes
+            .iter()
+            .map(|route| ChainEntry {
+                route: (*route).into(),
+                reasoning_effort: None,
+            })
+            .collect(),
+        ..BindingValue::default()
+    }
+}
+
+fn saved(f: &Fixture) -> config::Config {
+    config::Config::load_standalone_text(&f.file()).unwrap()
+}
+
+fn role<'a>(view: &'a BindingSettingsView, address: &str) -> &'a RoleBinding {
+    view.roles.iter().find(|role| role.role == address).unwrap()
+}
+
+// Given: a saved file / When: the view is read / Then: it holds what the screens show, from the
+// very file the snapshot quotes, and an unknown profile is not found
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_shows_the_profile_of_the_saved_file() {
+    let f = Fixture::new(TWO_ROUTES);
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.revision, f.snapshot().revision);
+    assert_eq!(view.profile, "default");
+    assert_eq!(view.profiles, ["default"]);
+    assert_eq!(view.problem, None);
+    let names: Vec<_> = view
+        .routes
+        .iter()
+        .map(|route| route.name.as_str())
+        .collect();
+    assert_eq!(names, ["fast", "planner", "slow", "spare"]);
+    let fast = view
+        .routes
+        .iter()
+        .find(|route| route.name == "fast")
+        .unwrap();
+    assert_eq!(fast.explicit_users, ["explorer", "worker.categories.deep"]);
+    assert!(fast.fits_conversation && !fast.fits_image_generation);
+    assert_eq!(fast.candidates[0].kind, Some(ModelKind::Chat));
+    assert!(fast.efforts.contains(&"high".to_owned()));
+    let planner = view
+        .routes
+        .iter()
+        .find(|route| route.name == "planner")
+        .unwrap();
+    assert_eq!(planner.implicit_users, ["roles.planner"]);
+    assert_eq!(view.providers[0].name, "local");
+    assert_eq!(
+        role(&view, "worker")
+            .binding
+            .generation
+            .temperature
+            .as_deref(),
+        Some("0.2")
+    );
+    assert_eq!(
+        role(&view, "worker").binding.models[0]
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    let deep = role(&view, "worker")
+        .categories
+        .iter()
+        .find(|category| category.category == "deep")
+        .unwrap();
+    assert_eq!(deep.binding.preset.as_deref(), Some("careful"));
+    assert!(role(&view, "explorer").categories.is_empty());
+    assert_eq!(
+        f.binding_view(Some("gone")).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
+// Given: a file that does not load / When: the view is read / Then: it says why and has nothing
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_load_has_no_view_to_edit() {
+    let f = Fixture::new("version = [");
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.problem, Some(SettingsProblem::InvalidConfig));
+    assert!(view.routes.is_empty() && view.roles.is_empty() && view.providers.is_empty());
+}
+
+// Given: two routes / When: one is edited, another added, and a clashing add is tried
+// Then: only the edited route changes, the comment and the cooldown are kept, nothing is
+// applied, and a name that is taken is refused with the file untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_is_edited_and_added_without_touching_the_rest() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let applied = f.snapshot().applied_revision;
+    let (state, message) = f
+        .save_route(
+            "edit-fast",
+            "default",
+            Some("fast"),
+            "fast",
+            vec![candidate("local", Some("n"))],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let config = saved(&f);
+    assert_eq!(config.routing.routes["fast"][0].model.as_deref(), Some("n"));
+    assert_eq!(config.routing.routes["slow"][0].model.as_deref(), Some("n"));
+    assert_eq!(config.routing.cooldown.quota_secs, 7);
+    assert!(f.file().contains("# the person's note"));
+    assert_eq!(f.snapshot().applied_revision, applied);
+    assert!(f.snapshot().pending_apply());
+
+    let (state, message) = f
+        .save_route(
+            "add-extra",
+            "default",
+            None,
+            "extra",
+            vec![candidate("local", None)],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert!(saved(&f).routing.routes.contains_key("extra"));
+
+    let before = f.state();
+    for (id, original, name) in [
+        ("clash-add", None, "slow"),
+        ("clash-rename", Some("fast"), "slow"),
+    ] {
+        let (state, message) = f
+            .save_route(
+                id,
+                "default",
+                original,
+                name,
+                vec![candidate("local", None)],
+            )
+            .await;
+        assert_eq!(state, invalid(), "{message}");
+        assert!(message.contains("unique"), "{message}");
+        assert_eq!(f.state(), before);
+    }
+}
+
+// Given: a route with explicit users, an implicit user and an unrelated route
+// When: it is renamed
+// Then: the explicit role and category chains follow in the same write, the implicit user and
+// the other routes do not move, and the other drafts' values stay
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_moves_the_explicit_references_in_one_write() {
+    let mut f = Fixture::new(&format!(
+        "{TWO_ROUTES}\n[core.restart.targets.next]\npath = '/usr/bin/true'\n"
+    ));
+    let (state, message) = f
+        .save_route(
+            "rename-fast",
+            "default",
+            Some("fast"),
+            "quick",
+            vec![candidate("local", None)],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let config = saved(&f);
+    assert!(
+        config.routing.routes.contains_key("quick") && !config.routing.routes.contains_key("fast")
+    );
+    assert_eq!(config.agents.explorer.models[0].route, "quick");
+    assert_eq!(
+        config.agents.worker.categories["deep"].models[0].route,
+        "quick"
+    );
+    assert_eq!(config.agents.worker.base.models[0].route, "slow");
+    assert_eq!(
+        config.agents.worker.base.models[0]
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        config.agents.worker.categories["deep"]
+            .generation
+            .max_tokens,
+        Some(4000)
+    );
+    assert!(config.routing.routes.contains_key("planner"));
+    assert!(config.agents.roles.planner.models.is_empty());
+    assert!(f.file().contains("core.restart.targets.next"));
+    assert!(f.file().contains("# the person's note"));
+}
+
+// Given: routes with and without explicit users / When: each is deleted
+// Then: an unused one and an implicit-only one are deleted (no binding is made for the implicit
+// user), one that explicit chains name is refused as an unknown route with the file untouched,
+// and pointing the chains elsewhere first lets it go
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_route_leaves_the_references_and_the_core_refuses_dangling_ones() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    for (id, name) in [("del-spare", "spare"), ("del-planner", "planner")] {
+        let (state, message) = f.delete_route(id, "default", name).await;
+        assert_eq!(state, OperationState::Ready, "{message}");
+    }
+    let config = saved(&f);
+    assert!(
+        !config.routing.routes.contains_key("spare")
+            && !config.routing.routes.contains_key("planner")
+    );
+    assert!(config.agents.roles.planner.models.is_empty());
+
+    let before = f.state();
+    let (state, message) = f.delete_route("del-fast", "default", "fast").await;
+    assert_eq!(state, invalid());
+    assert!(message.contains("unknown route"), "{message}");
+    assert_eq!(f.state(), before);
+
+    let (state, message) = f.delete_route("del-gone", "default", "gone").await;
+    assert_eq!(state, invalid(), "{message}");
+    assert_eq!(f.state(), before);
+
+    let (state, message) = f
+        .save_role("repoint-explorer", "explorer", chain(&["slow"]), vec![])
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(None).unwrap();
+    let deep_users = &view
+        .routes
+        .iter()
+        .find(|route| route.name == "fast")
+        .unwrap()
+        .explicit_users;
+    assert_eq!(deep_users, &["worker.categories.deep".to_owned()]);
+}
+
+// Given: a worker with a category / When: the worker is saved with new values
+// Then: its chain, generation and category override are written, other roles are untouched, an
+// emptied category disappears, and zero and unset temperatures are different values
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_is_saved_with_its_categories_only() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let mut worker = chain(&["slow"]);
+    worker.models[0].reasoning_effort = Some("high".into());
+    worker.generation.temperature = Some("0".into());
+    let deep = CategoryBinding {
+        category: "deep".into(),
+        binding: BindingValue {
+            preset: None,
+            generation: GenerationOverrides {
+                temperature: None,
+                max_tokens: Some(4000),
+            },
+            ..chain(&["fast"])
+        },
+    };
+    let (state, message) = f
+        .save_role("save-worker", "worker", worker, vec![deep])
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let config = saved(&f);
+    assert_eq!(config.agents.worker.base.generation.temperature, Some(0.0));
+    assert_eq!(config.agents.worker.categories["deep"].preset, None);
+    assert_eq!(config.agents.explorer.models[0].route, "fast");
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(
+        role(&view, "worker")
+            .binding
+            .generation
+            .temperature
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(role(&view, "explorer").binding.generation.temperature, None);
+
+    let (state, message) = f
+        .save_role(
+            "clear-deep",
+            "worker",
+            chain(&["slow"]),
+            vec![CategoryBinding {
+                category: "deep".into(),
+                binding: BindingValue::default(),
+            }],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert!(!saved(&f).agents.worker.categories.contains_key("deep"));
+    assert_eq!(saved(&f).agents.worker.base.generation.temperature, None);
+}
+
+// Given: roles and chains that do not fit / When: they are saved
+// Then: each is refused with the file untouched: an unknown role, a category of another role, a
+// blank route, a chat route for the image generator; a temperature out of range does not get past the wire
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_save_that_does_not_fit_is_refused() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let before = f.state();
+    let category = |name: &str| CategoryBinding {
+        category: name.into(),
+        binding: chain(&["fast"]),
+    };
+    for (id, role, binding, categories) in [
+        ("unknown", "roles.nobody", chain(&["fast"]), vec![]),
+        (
+            "wrong-category",
+            "explorer",
+            chain(&["fast"]),
+            vec![category("deep")],
+        ),
+        (
+            "unknown-category",
+            "worker",
+            chain(&["fast"]),
+            vec![category("nope")],
+        ),
+        ("blank", "explorer", chain(&["  "]), vec![]),
+        ("image", "roles.image_generator", chain(&["fast"]), vec![]),
+    ] {
+        let (state, message) = f.save_role(id, role, binding, categories).await;
+        assert!(
+            matches!(state, OperationState::Failed { .. }),
+            "{id}: {message}"
+        );
+        assert_eq!(f.state(), before, "{id}");
+    }
+    let mut hot = chain(&["fast"]);
+    hot.generation.temperature = Some("2.5".into());
+    let refused = f.host.handle_command(
+        Command::Settings(SettingsCommand::SaveRoleBinding(Box::new(
+            SaveRoleBinding {
+                operation_id: op("hot"),
+                expected_revision: f.revision(),
+                profile: "default".into(),
+                role: "explorer".into(),
+                binding: hot,
+                categories: vec![],
+            },
+        ))),
+        common::web(),
+    );
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(f.state(), before);
+}
+
+// Given: a file with profiles / When: a profile is created, edited in, and deleted
+// Then: the copy is independent of its source, a reserved, bad or taken name, a missing source and
+// the default as a delete target are refused, and an edit of a named profile leaves the default alone
+#[tokio::test(flavor = "multi_thread")]
+async fn role_profiles_are_created_edited_and_deleted() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let (state, message) = f.create_profile("create-cheap", "default", "cheap").await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(Some("cheap")).unwrap();
+    assert_eq!(view.profiles, ["default", "cheap"]);
+    assert_eq!(view.routes.len(), 4);
+
+    let default_before = f.binding_view(None).unwrap().routes;
+    let (state, message) = f
+        .save_route(
+            "edit-cheap",
+            "cheap",
+            Some("slow"),
+            "slow",
+            vec![candidate("local", Some("m"))],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(f.binding_view(None).unwrap().routes, default_before);
+    let cheap = f.binding_view(Some("cheap")).unwrap();
+    assert_eq!(
+        cheap
+            .routes
+            .iter()
+            .find(|route| route.name == "slow")
+            .unwrap()
+            .candidates[0]
+            .model
+            .as_deref(),
+        Some("m")
+    );
+
+    let before = f.state();
+    for (id, source, name) in [
+        ("reserved", "default", "default"),
+        ("bad", "default", "Bad Name"),
+        ("taken", "default", "cheap"),
+        ("no-source", "gone", "other"),
+    ] {
+        let (state, message) = f.create_profile(id, source, name).await;
+        assert_eq!(state, invalid(), "{id}: {message}");
+        assert_eq!(f.state(), before, "{id}");
+    }
+    for (id, name) in [("delete-default", "default"), ("delete-gone", "gone")] {
+        let (state, message) = f.delete_profile(id, name).await;
+        assert_eq!(state, invalid(), "{id}: {message}");
+        assert_eq!(f.state(), before, "{id}");
+    }
+    let (state, message) = f.delete_profile("delete-cheap", "cheap").await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(
+        f.binding_view(Some("cheap")).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(f.binding_view(None).unwrap().routes, default_before);
+}
+
+// Given: a drop-in that overrides a role / When: another binding of it is saved through the typed
+// command, and a route a drop-in chain names is renamed
+// Then: the first is saved without the drop-in's value written into the file, the second is refused
+// as an unknown route with the file and the drop-in untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_in_override_neither_blocks_nor_is_baked_into_a_typed_save() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    f.drop_in(
+        "10-explorer.toml",
+        "[agents.explorer]\nmodels = [{ route = \"slow\" }]\n",
+    );
+    f.drop_in(
+        "20-reviewer.toml",
+        "[agents.reviewer]\nmodels = [{ route = \"spare\" }]\n",
+    );
+    f.refresh("refresh-drop-ins").await;
+    let mut explorer = chain(&["fast"]);
+    explorer.generation.max_tokens = Some(9);
+    let (state, message) = f
+        .save_role("edit-explorer", "explorer", explorer, vec![])
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(saved(&f).agents.explorer.generation.max_tokens, Some(9));
+    assert_eq!(saved(&f).agents.explorer.models[0].route, "fast");
+
+    let before = f.state();
+    let (state, message) = f
+        .save_route(
+            "rename-spare",
+            "default",
+            Some("spare"),
+            "renamed",
+            vec![candidate("local", None)],
+        )
+        .await;
+    assert_eq!(state, invalid());
+    assert!(message.contains("unknown route"), "{message}");
+    assert_eq!(f.state(), before);
+    assert!(
+        std::fs::read_to_string(f.dir.path().join("config.d/20-reviewer.toml"))
+            .unwrap()
+            .contains("spare")
+    );
+}
+
+// Given: a revision that was already used / When: two edits quote it / Then: one wins and the other is
+// stale, whatever the command
+#[tokio::test(flavor = "multi_thread")]
+async fn two_edits_of_one_revision_end_as_one_success_and_one_stale() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let revision = f.revision();
+    let first = SettingsCommand::DeleteRoute(DeleteRoute {
+        operation_id: op("first"),
+        expected_revision: revision.clone(),
+        profile: "default".into(),
+        name: "spare".into(),
+    });
+    let second = SettingsCommand::DeleteRoute(DeleteRoute {
+        operation_id: op("second"),
+        expected_revision: revision,
+        profile: "default".into(),
+        name: "planner".into(),
+    });
+    assert_eq!(f.finish("first", first).await.0, OperationState::Ready);
+    let (state, _) = f.finish("second", second).await;
+    assert_eq!(
+        state,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision
+        }
+    );
+    assert!(saved(&f).routing.routes.contains_key("planner"));
+}
+
+// Given: a file nearly at the size limit / When: an edit would take it past it
+// Then: the edit is refused as it is, and the file is untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_makes_the_file_too_large_is_refused() {
+    let padding = "# padding padding padding padding padding padding padding padding\n";
+    let mut text = TWO_ROUTES.to_owned();
+    while text.len() + padding.len() < MAX_DOCUMENT_BYTES - 40 {
+        text.push_str(padding);
+    }
+    let mut f = Fixture::new(&text);
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(view.problem, None);
+    let before = f.state();
+    let (state, message) = f
+        .save_route(
+            "grow",
+            "default",
+            None,
+            "grown",
+            vec![candidate("local", Some("m")); 8],
+        )
+        .await;
+    assert_eq!(state, invalid(), "{message}");
+    assert!(message.contains("too large"), "{message}");
+    assert_eq!(f.state(), before);
+}
