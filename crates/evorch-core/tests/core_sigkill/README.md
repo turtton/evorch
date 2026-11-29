@@ -130,6 +130,16 @@ from this source; its SHA256 is recorded separately from release core.
 
 Daemonized strace (-D -ff --decode-pids=pidns) is independent evidence and never kills tracees. -ff writes one log per TID, so the no-spawn check follows every thread of the worker (thread ids are mapped from the tracee namespace to the host by --decode-pids=pidns, followed through nested CLONE_THREAD clones, exited threads included): thread-creating clones are allowed, while fork, vfork and process-creating clone/clone3 are violations in any thread. An execve after the initial exec is also rejected in the leader and, best effort, in other threads. Detecting a *successful* exec in a non-leader thread is a follow-up: strace splits it into `execve(... <pid changed to ...>` and `<... execve resumed>) = 0`, which this check does not join. The acceptance criterion is that no new process is created. The negative control observer_trace_thread runs a real strace of a process whose only thread forks a short-lived child and requires rejection; a thread-only process is accepted.
 It records group SIGKILL before root wait4 and rejects later group signals.
+For `shell_pty`, after READY the controller duplicates the core's existing PTY
+master with `pidfd_getfd`, matching its slave to the live guard target's stdin
+by device/inode. It keeps that master until target pidfd death and tracer exit,
+then checks the reap order and the absence of forwarded SIGHUP. No terminal
+input or signal is injected. Closing the last master at core SIGKILL would
+otherwise send HUP/CONT to the guard, which forwards HUP to bwrap concurrently
+with KILL. strace can misclassify that signal-delivery stop after
+`PTRACE_GETSIGINFO` returns ESRCH, then abort tracing on `PTRACE_LISTEN` EIO,
+losing the final guard wait4. Retaining the master isolates owner-death cleanup
+from terminal hangup without weakening the death or reap assertions.
 CI installs strace/bubblewrap, checks ptrace and /dev/ptmx, enables Ubuntu
 user namespaces and explicitly builds the actual CLI. Missing support fails,
 never silently skips. EVORCH_B3_EVIDENCE_DIR retains JSON READY, death, argv
@@ -163,7 +173,7 @@ combines the representative mutation and B3-05's typed compile-fail boundary.
 Optional control-FD-keeper pidfd-isolation proof remains follow-up if not run.
 
 Normal/CI PTY cells execute real bwrap **directly**, without a bwrap wrapper.
-Only the disposable guard-bypass mutation wraps real bwrap with an ignored
-HUP disposition. Otherwise PTY master close kills the bwrap session leader
-and its parent-death chain can hide the absent guard, even when the peer
-ignores HUP. This mutation-only isolation is not a product-ELF claim.
+The retained master also prevents terminal hangup from killing bwrap and
+masking an absent guard in the guard-bypass mutation. The earlier mutation
+wrapped bwrap with ignored HUP for this isolation; that wrapper is no longer
+needed.
