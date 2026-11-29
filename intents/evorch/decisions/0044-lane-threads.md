@@ -319,6 +319,7 @@ artifact revision の有無・一致、clean な checkout、PR facts（[ADR 0043
 `close_id` は `(lane, kind, management_revision, request_revision, ready_seq)` から決まる。同じ引数の再送は同じ `close_id` と `already_closed` を返し、行も通知も増やさない（最初の close の記録が残る）。lane への新しい入力、新しい Report、brief／management の変更があれば現在の close は解除されて `request_revision` が進み、古い引数の再送は `stale_request` 等で拒否して現在の revision（`current`）を返す。
 
 新たに成立した明示 close は lane とその sidebar 子孫を archive し、PR 監視・auto-fix を停止する。一時 scratch と添付は利用中でないことを確認してから回収する。解除後は未着手の close 由来の回収を行わない。過去の close と maintenance の一括 close は対象外。
+回収の最終判定は core の writer fence に依拠する。[ストレージ保守の契約](../../../docs/storage-maintenance.md) に従い、writer lease を守らない書き込みは保証対象外とする。
 
 #### `lane_verify`（任意の補助）
 

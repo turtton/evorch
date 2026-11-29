@@ -144,6 +144,8 @@ impl Service {
 /// Both cleanup paths call this after proving writer/binding authority. Sample
 /// the writer before reading the current reason so a stale SQLite observation
 /// cannot get a fresh generation after an intervening commit.
+/// The final check relies on the core writer fence. Writes that bypass the
+/// writer lease are outside the contract in `docs/storage-maintenance.md`.
 pub(crate) fn observe_close_cleanup(
     sidebar: &workspace_state::SidebarState,
     id: &ThreadId,
