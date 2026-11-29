@@ -108,7 +108,12 @@ pub(crate) fn collect(
                     let mut summary = ThreadSummary {
                         id,
                         project: ProjectId::new(project_id).unwrap(),
-                        title: text(row.title.as_deref().unwrap_or("Untitled"), 1024),
+                        // Masked: the Web client puts the title in `document.title`, which
+                        // reaches the browser history, outside the owner's own display.
+                        title: text(
+                            &super::masked(row.title.as_deref().unwrap_or("Untitled")),
+                            1024,
+                        ),
                         state: ThreadState::Idle,
                         lead_thread,
                         branch_origin,
@@ -383,8 +388,15 @@ fn question_view(
         management_revision: Revision(q.management_revision.unwrap_or(0)),
         routing_revision: Revision(q.routing_revision),
         blocking: q.blocking,
-        title: text(&q.title, 1024),
-        options: q.options.iter().take(32).map(|o| text(o, 1024)).collect(),
+        // Masked: the CLI `--no-wait` prints the title as a diagnostic, and an
+        // option is sent back as the answer, so neither is a display-only text.
+        title: text(&super::masked(&q.title), 1024),
+        options: q
+            .options
+            .iter()
+            .take(32)
+            .map(|o| text(&super::masked(o), 1024))
+            .collect(),
         answer,
         cancelled: q.cancelled,
         revision: Revision(q.routing_revision),
