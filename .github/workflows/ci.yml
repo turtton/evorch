@@ -503,6 +503,17 @@ jobs:
         with:
           shared-key: ${{ runner.os }}-ci-workspace-v2
           save-if: false
+      # The runtime group alone (purpose runtime-debug): a runner-local sccache
+      # archive for the debug builds of its CLI and its test inventory, restored
+      # after the rust-cache restore above. The compiler wrapper is set in the env of
+      # those two build steps only; no other group and no test step sees it. Only a
+      # main push, on its first attempt, in shard 1 saves a new generation, at the
+      # end of the job (the decision step), after every step succeeded.
+      - id: sccache
+        if: matrix.group == 'runtime'
+        uses: ./.github/actions/sccache
+        with:
+          purpose: runtime-debug
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest
@@ -510,6 +521,9 @@ jobs:
         if: matrix.group == 'runtime'
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           timeout -k 5s 20s strace -f -qq -e trace=process -o "$RUNNER_TEMP/ptrace-check" true
@@ -519,19 +533,43 @@ jobs:
           echo "EVORCH_B3_CLI_EXE=$PWD/target/ci-shared/debug/evorch" >> "$GITHUB_ENV"
           echo "EVORCH_B3_BWRAP_EXE=$(command -v bwrap)" >> "$GITHUB_ENV"
           echo "EVORCH_B3_EVIDENCE_DIR=$RUNNER_TEMP/core-sigkill" >> "$GITHUB_ENV"
+      # The running totals after the CLI build; the statistics after the inventory
+      # build follow, and the difference is the share of the inventory.
+      - name: Record the sccache totals after the CLI build
+        if: matrix.group == 'runtime'
+        env:
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
+        run: scripts/sccache-ci.sh checkpoint runtime-debug cli
       # Builds the group's test binaries once and lists every test set; the
       # `ci` job merges these listings. The runs below reuse the binaries. Listing
       # starts no product, so it comes before the product artifact is awaited.
+      # Two steps with one command and mutually exclusive conditions: the runtime
+      # group's build is served by sccache, every other group's is not.
       - name: Build and list the test inventory
+        if: matrix.group != 'runtime'
         env:
           CARGO_TARGET_DIR: target/ci-shared
+        run: scripts/run-test-group.sh inventory "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" "$EVORCH_TEST_INVENTORY_DIR"
+      - name: Build and list the runtime test inventory
+        if: matrix.group == 'runtime'
+        env:
+          CARGO_TARGET_DIR: target/ci-shared
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
         run: |
           scripts/run-test-group.sh inventory "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" "$EVORCH_TEST_INVENTORY_DIR"
-          if [[ "${{ matrix.group }}" == runtime ]]; then
-            source scripts/contract-test-filters.sh
-            check_planned_shutdown_watchdog_inventory "$EVORCH_TEST_INVENTORY_DIR"
-            check_public_restart_contracts_inventory "$EVORCH_TEST_INVENTORY_DIR"
-          fi
+          source scripts/contract-test-filters.sh
+          check_planned_shutdown_watchdog_inventory "$EVORCH_TEST_INVENTORY_DIR"
+          check_public_restart_contracts_inventory "$EVORCH_TEST_INVENTORY_DIR"
+      # Right after the last build of the group: the statistics, then the server stops.
+      - name: Record the sccache statistics and stop the server
+        if: always() && matrix.group == 'runtime'
+        env:
+          SCCACHE_DIR: ${{ steps.sccache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: ${{ steps.sccache.outputs.size }}
+        run: scripts/sccache-ci.sh finish runtime-debug
       # Every group receives the sealed product closure: the helper bundle it carries
       # is what the test binaries are bound to (scripts/guard-cargo.sh), and the
       # groups that run product tests (the evorch-core placeholders and, later, the
@@ -599,6 +637,21 @@ jobs:
           name: test-inventory-${{ matrix.group }}-${{ matrix.shard }}
           if-no-files-found: error
           path: ${{ env.EVORCH_TEST_INVENTORY_DIR }}
+      # Only shard 1 of the runtime group on a main push's first attempt decides and
+      # saves, and only when every step above (evidence and inventory uploads
+      # included) succeeded. A pull request only restored the archive.
+      - name: Decide whether to save the sccache archive
+        id: sccache-gate
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && matrix.group == 'runtime' && matrix.shard == 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sccache-ci.sh gate runtime-debug >> "$GITHUB_OUTPUT"
+      - name: Save the sccache archive
+        if: ${{ steps.sccache-gate.outputs.save == 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.sccache.outputs.dir }}
+          key: ${{ steps.sccache.outputs.key }}
       # 削除省略の閾値を見直せるよう、ビルド後の使用量を残す。
       - name: Report disk usage
         if: always()

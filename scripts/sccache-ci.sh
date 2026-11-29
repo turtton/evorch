@@ -4,9 +4,12 @@
 # a main push is saved. The generations (the listing of saved archives and
 # their retirement) are scripts/sccache-generations.sh.
 #
-# Usage (purpose: product-release or expiry):
+# Usage (purpose: product-release, expiry or runtime-debug):
 #   sccache-ci.sh plan <purpose>      print the action outputs: version, dir, size, prefix, key
 #   sccache-ci.sh start <purpose>     start the sccache server with the purpose's directory and limit
+#   sccache-ci.sh checkpoint <purpose> <label>
+#                                     add the running totals after one build to the summary
+#                                     (an intermediate reading; it never fails the step)
 #   sccache-ci.sh finish <purpose>    record the statistics, stop the server, measure the directory
 #   sccache-ci.sh gate <purpose>      decide whether the archive is saved (main push only);
 #                                     stdout is only `save=true|false` (it is appended to
@@ -37,6 +40,7 @@ limit_mib() {
   case "$1" in
     product-release) echo 152 ;;
     expiry) echo 184 ;;
+    runtime-debug) echo 344 ;;
     *) return 1 ;;
   esac
 }
@@ -44,6 +48,7 @@ reserve_mib() {
   case "$1" in
     product-release) echo 160 ;;
     expiry) echo 192 ;;
+    runtime-debug) echo 352 ;;
     *) return 1 ;;
   esac
 }
@@ -51,7 +56,7 @@ reserve_mib() {
 die() { echo "sccache-ci: $*" >&2; exit 1; }
 
 purpose=${2:-}
-[[ -n "$purpose" ]] || die "usage: $0 plan|start|finish|gate <purpose>"
+[[ -n "$purpose" ]] || die "usage: $0 plan|start|checkpoint|finish|gate <purpose>"
 limit=$(limit_mib "$purpose") || die "unknown purpose: $purpose"
 reserve=$(reserve_mib "$purpose")
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
@@ -81,6 +86,24 @@ start() {
   sccache --show-stats --stats-format=json | jq -e --arg dir "$dir" --argjson max "$((limit * mib))" \
     '(.cache_location | contains($dir)) and .max_cache_size == $max' > /dev/null \
     || die "the sccache server does not use $dir with a $limit MiB limit"
+}
+
+# The running totals of the server after one build of a job that has several
+# (runtime-debug: the CLI, then the inventory), so that the difference between two
+# readings is the share of the later build. A reading that cannot be taken is
+# said so and never fails the job: the final statistics are the finish step's.
+checkpoint() {
+  local label=${3:-checkpoint} stats line
+  if command -v sccache > /dev/null && stats=$(sccache --show-stats --stats-format=json 2> /dev/null) \
+    && line=$(jq -r --arg label "$label" '
+      "after \($label): hits \([.stats.cache_hits.counts[]?] | add // 0), misses \([.stats.cache_misses.counts[]?] | add // 0), not cacheable \((.stats.requests_not_cacheable // 0) + (.stats.non_cacheable_compilations // 0)), new entries written \(.stats.cache_writes // 0)"' <<< "$stats" 2> /dev/null) \
+    && [[ -n "$line" ]]; then
+    :
+  else
+    line="after $label: statistics unavailable"
+  fi
+  echo "sccache-ci: ($purpose) $line" >&2
+  echo "sccache running totals ($purpose) $line" >> "$summary"
 }
 
 finish() {
@@ -195,7 +218,8 @@ gate() {
 case "${1:-}" in
   plan) plan ;;
   start) start ;;
+  checkpoint) checkpoint "$@" ;;
   finish) finish ;;
   gate) gate ;;
-  *) die "usage: $0 plan|start|finish|gate <purpose>" ;;
+  *) die "usage: $0 plan|start|checkpoint|finish|gate <purpose>" ;;
 esac

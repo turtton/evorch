@@ -91,6 +91,13 @@ prefix="evorch-ci-sccache-v1-expiry-Linux-X64-$tool-sc0.18.0-g"
 [[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan expiry: key: $out"
 [[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/expiry" ]] || fail "plan expiry: dir: $out"
 [[ "$(sed -n 's/^size=//p' <<< "$out")" == "184M" ]] || fail "plan expiry: size: $out"
+# The runtime-debug purpose likewise.
+out=$(sc "$d" "$script" plan runtime-debug)
+prefix="evorch-ci-sccache-v1-runtime-debug-Linux-X64-$tool-sc0.18.0-g"
+[[ "$(sed -n 's/^prefix=//p' <<< "$out")" == "$prefix" ]] || fail "plan runtime-debug: prefix: $out"
+[[ "$(sed -n 's/^key=//p' <<< "$out")" == "${prefix}500" ]] || fail "plan runtime-debug: key: $out"
+[[ "$(sed -n 's/^dir=//p' <<< "$out")" == "$d/tmp/evorch-sccache/runtime-debug" ]] || fail "plan runtime-debug: dir: $out"
+[[ "$(sed -n 's/^size=//p' <<< "$out")" == "344M" ]] || fail "plan runtime-debug: size: $out"
 
 # start: the server gets the directory and the limit, and a server with others is refused.
 d="$work/start"
@@ -111,6 +118,11 @@ sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" SCCACHE_CACHE_SIZE=184M "$scr
 grep -qF "start dir=$d/tmp/evorch-sccache/expiry size=184M" "$d/log" || fail "start expiry: the server did not receive its directory and limit"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" SCCACHE_CACHE_SIZE=152M "$script" start expiry > /dev/null 2>&1 \
   && fail "start expiry: the limit of the other purpose was accepted"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/runtime-debug" SCCACHE_CACHE_SIZE=344M "$script" start runtime-debug > /dev/null 2>&1 \
+  || fail "start runtime-debug: the server was not accepted"
+grep -qF "start dir=$d/tmp/evorch-sccache/runtime-debug size=344M" "$d/log" || fail "start runtime-debug: the server did not receive its directory and limit"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/runtime-debug" SCCACHE_CACHE_SIZE=184M "$script" start runtime-debug > /dev/null 2>&1 \
+  && fail "start runtime-debug: the limit of the other purpose was accepted"
 
 # finish: statistics first, then the stop, then the size of the stopped directory.
 d="$work/finish"
@@ -136,6 +148,27 @@ stats_json 12 3 3 0 > "$d/stats.json"
 sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/expiry" "$script" finish expiry > /dev/null 2>&1 || fail "finish expiry: failed"
 jq -e '.known == true and .writes == 3 and .size_bytes >= 4321 and .limit_bytes == 192937984 and .reserve_bytes == 201326592' \
   "$d/tmp/sccache-expiry-result.json" > /dev/null || fail "finish expiry: result: $(cat "$d/tmp/sccache-expiry-result.json")"
+
+d="$work/finish-runtime"
+mkdir -p "$d/tmp/evorch-sccache/runtime-debug"
+head -c 4321 /dev/zero > "$d/tmp/evorch-sccache/runtime-debug/blob"
+stats_json 40 5 5 3 > "$d/stats.json"
+sc "$d" SCCACHE_DIR="$d/tmp/evorch-sccache/runtime-debug" "$script" finish runtime-debug > /dev/null 2>&1 || fail "finish runtime-debug: failed"
+jq -e '.known == true and .hits == 40 and .writes == 5 and .size_bytes >= 4321 and .limit_bytes == 360710144 and .reserve_bytes == 369098752' \
+  "$d/tmp/sccache-runtime-debug-result.json" > /dev/null || fail "finish runtime-debug: result: $(cat "$d/tmp/sccache-runtime-debug-result.json")"
+
+# checkpoint: an intermediate reading reaches the summary and the log, leaves the
+# server running and never fails the step, whether or not the statistics can be read.
+d="$work/checkpoint"
+mkdir -p "$d"
+stats_json 7 2 2 1 > "$d/stats.json"
+sc "$d" "$script" checkpoint runtime-debug cli > /dev/null 2> "$d/err" || fail "checkpoint: failed with statistics"
+grep -qF 'after cli: hits 7, misses 2, not cacheable 1, new entries written 2' "$d/summary" || fail "checkpoint: the summary lacks the totals: $(cat "$d/summary")"
+grep -qF 'runtime-debug' "$d/err" || fail "checkpoint: the log lacks the totals"
+grep -q 'stop-server' "$d/log" && fail "checkpoint: it must not stop the server"
+rm -f "$d/stats.json" "$d/summary"
+sc "$d" "$script" checkpoint runtime-debug cli > /dev/null 2>&1 || fail "checkpoint: it must not fail when the statistics cannot be read"
+grep -qF 'after cli: statistics unavailable' "$d/summary" || fail "checkpoint: an unreadable reading must be said so: $(cat "$d/summary")"
 
 # A stop that failed is not a stopped directory: the statistics are known, the size was
 # measured, and the gate still must not save (end to end, finish then gate).
@@ -243,6 +276,18 @@ gate_case x-too-big "$(jq -c ".size_bytes = $((192 * mib + 1))" <<< "$good_x")" 
 # Two generations of the other purpose do not count against expiry.
 ( gp=product-release; entries 1:300 2:400 ) > "$work/other-purpose.lines"
 gate_case x-other-purpose "$good_x" "$work/other-purpose.lines" true yes > /dev/null
+# The runtime-debug purpose: its own reservation (352 MiB), and only its own generations count.
+gp=runtime-debug
+good_r='{"known":true,"hits":1,"misses":2,"not_cacheable":0,"not_compile":0,"writes":2,"write_errors":0,"read_errors":0,"stopped":true,"stop_error":"","size_bytes":1000,"limit_bytes":360710144,"reserve_bytes":369098752}'
+entries > "$work/r-none.lines"
+entries 1:300 > "$work/r-one.lines"
+entries 1:300 2:400 > "$work/r-two.lines"
+gate_case r-first "$good_r" "$work/r-none.lines" true yes > /dev/null
+gate_case r-second "$good_r" "$work/r-one.lines" true yes > /dev/null
+gate_case r-third "$good_r" "$work/r-two.lines" false yes > /dev/null
+gate_case r-exactly-reserved "$(jq -c ".size_bytes = $((352 * mib))" <<< "$good_r")" "$work/r-none.lines" true yes > /dev/null
+gate_case r-too-big "$(jq -c ".size_bytes = $((352 * mib + 1))" <<< "$good_r")" "$work/r-none.lines" false no > /dev/null
+gate_case r-other-purpose "$good_r" "$work/other-purpose.lines" true yes > /dev/null
 # The repository's total usage is never consulted: the only call is the cache listing.
 grep -h '^gh ' "$work"/gate-*/log | grep -v 'actions/caches' && fail "gate: a call other than the cache listing"
 
