@@ -86,6 +86,9 @@ pub struct Shared {
     /// Counts the projections [`Self::replace_projection`] installed, so what was
     /// asked of an earlier one (message bodies) is asked of the new one again.
     pub projection: u64,
+    /// Changes with the selected project/thread, even if the user returns to
+    /// the same conversation before the connection drains its queue.
+    pub conversation_selection_epoch: u64,
     /// What the window says until the first projection is in (see `launch_progress`).
     pub launch: launch_progress::LaunchProgress,
 }
@@ -745,6 +748,7 @@ fn apply_navigation(
     selected: &mut Option<ThreadId>,
     navigation: Navigation,
 ) -> bool {
+    let previous = (project.clone(), selected.clone());
     let opened = match navigation {
         Navigation::SelectProject(id) => {
             *project = Some(id);
@@ -772,6 +776,9 @@ fn apply_navigation(
             true
         }
     };
+    if previous.0 != *project || previous.1 != *selected {
+        shared.conversation_selection_epoch += 1;
+    }
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }
@@ -897,7 +904,8 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         }
         _ => (),
     }
-    if let Err(error) = tx.try_send(action) {
+    if let Err(error) = tx.try_send(action.scope_preview_open(shared.conversation_selection_epoch))
+    {
         match error.into_inner() {
             Action::Data(action) => {
                 if shared.features.data.current(&action) {
@@ -910,7 +918,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     );
                 }
             }
-            Action::Feature(action) => {
+            Action::Feature(action) | Action::PreviewOpen(action, _) => {
                 shared
                     .features
                     .refuse(&action, "client queue is full or closed");
