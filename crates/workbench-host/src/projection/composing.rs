@@ -85,15 +85,18 @@ impl Draft {
         if delta.is_empty() {
             return false;
         }
-        let delta = tail(delta, MAX_INLINE_MESSAGE_BYTES);
         if self.text.capacity() == 0 {
             self.text = String::with_capacity(WINDOW_BYTES);
         }
-        if self.text.len() + delta.len() > WINDOW_BYTES {
+        if delta.len() > MAX_INLINE_MESSAGE_BYTES {
+            // The cut may leave the tail a few bytes short of the limit; earlier
+            // text would then show as a fragment before it, not as a continuation.
+            self.text.clear();
+        } else if self.text.len() + delta.len() > WINDOW_BYTES {
             let keep = self.text.len() - tail(&self.text, MAX_INLINE_MESSAGE_BYTES).len();
             self.text.drain(..keep);
         }
-        self.text.push_str(delta);
+        self.text.push_str(tail(delta, MAX_INLINE_MESSAGE_BYTES));
         true
     }
 
@@ -282,20 +285,30 @@ mod tests {
     }
 
     #[test]
-    fn one_huge_delta_keeps_only_its_tail_and_never_grows_the_retained_capacity() {
-        let mut draft = Draft::default();
-        assert!(draft.append("before "));
-        let huge = format!("{}end🙂", "é".repeat(8 * 1024 * 1024));
-        assert!(draft.append(&huge));
-        assert_eq!(draft.text.capacity(), WINDOW_BYTES);
-        let shown = draft.replacement().unwrap();
-        assert!(shown.len() <= MAX_INLINE_MESSAGE_BYTES);
-        assert!(shown.len() > MAX_INLINE_MESSAGE_BYTES - 4);
-        assert!(shown.ends_with("éend🙂") && !shown.contains("before"));
-        draft.shown = Some(shown);
-        assert!(draft.append(" more"));
-        assert_eq!(draft.text.capacity(), WINDOW_BYTES);
-        assert!(draft.replacement().unwrap().ends_with("end🙂 more"));
+    fn a_huge_delta_shows_the_exact_tail_of_the_whole_response_at_fixed_capacity() {
+        let expected = |full: &str| {
+            full[full.ceil_char_boundary(full.len() - MAX_INLINE_MESSAGE_BYTES)..].to_owned()
+        };
+        // Each earlier prefix and tail shifts which byte of a 2-, 3- or 4-byte
+        // character the cut lands on.
+        for earlier in ["", "b", "be", "bef", "before ", "ééé", "🙂🙂🙂"] {
+            for (unit, end) in [("é", "end🙂"), ("🙂", "end"), ("€", "é"), ("a", "🙂")] {
+                let huge = format!("{}{end}", unit.repeat(8 * 1024 * 1024 / unit.len()));
+                let mut draft = Draft::default();
+                assert!(draft.append(earlier) || earlier.is_empty());
+                assert!(draft.append(&huge));
+                assert_eq!(draft.text.capacity(), WINDOW_BYTES);
+                let full = format!("{earlier}{huge}");
+                let shown = draft.replacement().unwrap();
+                assert_eq!(shown, expected(&full), "{earlier:?} {unit:?} {end:?}");
+                draft.shown = Some(shown);
+
+                assert!(draft.append(" more"));
+                assert_eq!(draft.text.capacity(), WINDOW_BYTES);
+                let full = format!("{full} more");
+                assert_eq!(draft.replacement().unwrap(), expected(&full));
+            }
+        }
     }
 
     #[test]
