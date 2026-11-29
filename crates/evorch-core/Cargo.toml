@@ -102,7 +102,7 @@ browser = { path = "../browser" }
 test-socket-dir = { path = "../test-socket-dir" }
 model = { path = "../model" }
 storage = { path = "../storage", features = ["test-support"] }
-runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support"] }
+runtime = { path = "../runtime", features = ["recovery-test-support", "idle-test-support", "test-support"] }
 rusqlite = { workspace = true }
 wiremock = { workspace = true }
 mock-openai = { path = "../mock-openai" }
