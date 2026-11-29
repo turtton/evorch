@@ -87,7 +87,12 @@ fn a_command_resolved_public_restart_preserves_the_sent_prefix_and_settings() {
 
 #[test]
 fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_close_authority() {
-    public_restart_lanes::drive(&ProductArtifact::require());
+    public_restart_lanes::drive(&ProductArtifact::require(), false);
+}
+
+#[test]
+fn a_lane_waiting_on_its_child_and_shell_resumes_once_in_the_same_public_restart() {
+    public_restart_lanes::drive(&ProductArtifact::require(), true);
 }
 
 #[test]

@@ -962,6 +962,7 @@ impl AgentRuntime {
                         // snapshot is revision 1; the source's revision is not carried.
                         restored.snapshot_revision =
                             crate::restore::revision::SnapshotRevision::fresh();
+                        let receipts = restored.take_lifecycle_receipts();
                         let source = crate::meta::parse_run_id(&record.run_id)
                             .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
                         if let Some(bundle) = store.restore_bundle(source).map_err(|error| {
@@ -993,6 +994,7 @@ impl AgentRuntime {
                                     crate::restore::provenance::ConversationProvenance::unknown();
                             }
                         }
+                        restored.retain_lifecycle_receipts(receipts);
                         Some(restored)
                     }
                 }
@@ -1300,6 +1302,7 @@ impl AgentRuntime {
             .restore_bundle(source)
             .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?
             .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
+        let receipts = restored.take_lifecycle_receipts();
         if bundle.record.messages_json == record.messages_json
             && bundle.record.checkpoints_json == record.checkpoints_json
         {
@@ -1307,6 +1310,7 @@ impl AgentRuntime {
                 crate::restore::provenance::ConversationProvenance::from_bundle(&bundle);
             restored.provenance.fork(&bundle, seed.context_len as usize);
         }
+        restored.retain_lifecycle_receipts(receipts);
         Ok(restored)
     }
 }

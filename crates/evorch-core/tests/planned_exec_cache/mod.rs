@@ -21,6 +21,7 @@ use workbench_protocol::{
 mod force;
 mod mcp;
 pub(super) mod natural_graph;
+mod skipped_handoff;
 pub(super) mod worker;
 
 struct Process(Child);

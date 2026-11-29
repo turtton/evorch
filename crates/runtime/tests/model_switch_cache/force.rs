@@ -1,3 +1,6 @@
+#[path = "../../shared-test-support/manual_clock.rs"]
+mod manual_clock;
+
 use super::*;
 use mock_openai::ResponseGate;
 use runtime::quiesce::{LifecycleInterrupt, QuiesceState, RecoveryRecipe, ResumePolicy};
@@ -49,6 +52,7 @@ impl HeldSummary {
                 descriptor: None,
             },
         )]);
+        let clock = manual_clock::ManualClock::pause().await;
         let attempt = runtime.begin_planned_restart_quiesce(&recipes).unwrap();
         runtime
             .begin_lifecycle_interrupt(
@@ -64,6 +68,7 @@ impl HeldSummary {
         runtime.wait_quiesced().await.unwrap();
         assert_eq!(runtime.quiesce_state(), QuiesceState::Checkpointed);
         runtime.cancel_restart_quiesce(&attempt).unwrap();
+        drop(clock);
     }
 }
 

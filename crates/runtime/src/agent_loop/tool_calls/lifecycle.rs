@@ -29,20 +29,37 @@ impl WaveInterrupts {
         state: &LoopState,
         pending: impl Iterator<Item = &'a CallIdentity>,
     ) {
-        if state.active_lifecycle_interrupt().is_none() {
+        let Some(runtime) = state.runtime() else {
+            return;
+        };
+        if runtime.shared.quiesce.running() {
             return;
         }
+        let forcing = state.active_lifecycle_interrupt().is_some();
         // Prefer a pending shell for the retained cause, otherwise pick the
         // first original call position rather than HashMap iteration order.
-        if let Some((_, id, name, _)) =
-            pending.min_by_key(|(position, _, name, _)| (name != "shell", *position))
-            && let Some(runtime) = state.runtime()
+        if let Some((_, id, name, _)) = pending
+            .filter(|(_, _, name, _)| forcing || name == "shell")
+            .min_by_key(|(position, _, name, _)| (name != "shell", *position))
         {
+            let job = (name == "shell")
+                .then(|| {
+                    state
+                        .shared
+                        .executor
+                        .shell_job_snapshots(&state.task.run_id.to_string())
+                })
+                .and_then(|jobs| {
+                    jobs.into_iter()
+                        .find(|job| job.call_id.as_ref() == Some(id))
+                });
             runtime.shared.quiesce.block_uninterruptible(
                 state.task.run_id,
                 &state.task.publication.incarnation(),
-                id,
+                crate::quiesce::RestartBlockerKind::UnfinishedToolBatch,
+                Some(id),
                 name,
+                job.as_ref().map(|job| job.identity.id()),
             );
         }
     }

@@ -41,7 +41,7 @@ pub(super) fn scripts(root: &Path) -> (Vec<ScriptedResponse>, force::Release) {
 }
 
 pub(super) fn predecessor_runtime() -> tokio::runtime::Builder {
-    if selected() {
+    if selected() || skipped_handoff::selected() {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()
@@ -187,7 +187,7 @@ pub(super) fn assert_checkpoints(
     );
 }
 
-fn results<'a>(request: &'a Value, call_id: &'a str) -> Vec<&'a Value> {
+pub(super) fn results<'a>(request: &'a Value, call_id: &'a str) -> Vec<&'a Value> {
     request["messages"]
         .as_array()
         .unwrap()
@@ -293,20 +293,8 @@ pub(super) fn assert_graph(
     force::assert_effect_once(root);
 
     let usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();
-    let conn = rusqlite::Connection::open(root.join("config/evorch-events.db")).unwrap();
-    let mut statement = conn.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 AND rowid>?2 ORDER BY at_ns, rowid").unwrap();
-    let mut cached = |id: &str| {
-        statement
-            .query_map(
-                rusqlite::params![id, before["usage_watermark"].as_i64().unwrap()],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-            )
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    let parent_usage = cached(parent);
-    let child_usage = cached(child);
+    let parent_usage = usage_after(root, before, parent);
+    let child_usage = usage_after(root, before, child);
     assert!(usage[0].0 > 0 && usage[1].0 > 0);
     assert_eq!(parent_usage.len(), 3);
     assert_eq!(child_usage.len(), 1);
@@ -316,10 +304,37 @@ pub(super) fn assert_graph(
     assert_eq!(parent_usage[2].1, parent_usage[1].0);
 }
 
+pub(super) fn usage_after(root: &Path, before: &Value, run: &str) -> Vec<(u64, u64)> {
+    let conn = rusqlite::Connection::open(root.join("config/evorch-events.db")).unwrap();
+    let mut statement = conn.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 AND rowid>?2 ORDER BY at_ns, rowid").unwrap();
+    statement
+        .query_map(
+            rusqlite::params![run, before["usage_watermark"].as_i64().unwrap()],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
 pub(crate) async fn check() {
+    check_case(false).await;
+}
+
+pub(crate) async fn check_skipped() {
+    check_case(true).await;
+}
+
+async fn check_case(skip_call: bool) {
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
-    let (mut scripts, release) = scripts(root.path());
+    let (mut scripts, held_call, release) = if skip_call {
+        let (scripts, call, release) = skipped_handoff::scripts(root.path());
+        (scripts, Some(call), release)
+    } else {
+        let (scripts, release) = scripts(root.path());
+        (scripts, None, release)
+    };
     scripts.push(ScriptedResponse::text_stream(
         "reuse",
         "mock-model",
@@ -336,8 +351,14 @@ pub(crate) async fn check() {
         &std::env::current_exe().unwrap(),
         &root.path().join("predecessor"),
     );
+    let mut command = OsCommand::new(&predecessor_path);
+    let command = if skip_call {
+        skipped_handoff::configure(&mut command)
+    } else {
+        configure(&mut command)
+    };
     let mut process = Process(
-        configure(&mut OsCommand::new(&predecessor_path))
+        command
             .args(["--ignored", "--exact", "cache_predecessor", "--nocapture"])
             .current_dir(root.path())
             .env("EVORCH_MASKED_TEST_CHILD", "1")
@@ -357,8 +378,13 @@ pub(crate) async fn check() {
     );
     // Drop/release before the mock joins its server, including on assertion failure.
     let release = release;
+    let held_call = held_call;
     let mut input = process.0.stdin.take().unwrap();
     let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    if let Some(gate) = held_call {
+        assert_eq!(checkpoint(&mut output, Some("CACHE-FORCED ")), true);
+        gate.release();
+    }
     let before = checkpoint(&mut output, Some("CACHE-BEFORE "));
     let predecessor = core_instance::handoff::elf_identity(&predecessor_path).unwrap();
     let successor = core_instance::handoff::elf_identity(&product).unwrap();
@@ -441,5 +467,9 @@ pub(crate) async fn check() {
         .map(|request| request.body)
         .collect::<Vec<_>>();
     assert_eq!(mock.remaining_scripts(), 0);
-    assert_graph(&db, &tx, &requests, &before, root.path());
+    if skip_call {
+        skipped_handoff::assert_preserved(&requests, &before, root.path());
+    } else {
+        assert_graph(&db, &tx, &requests, &before, root.path());
+    }
 }

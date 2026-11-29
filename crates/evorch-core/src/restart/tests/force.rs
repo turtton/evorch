@@ -302,6 +302,8 @@ struct HeldShell {
     second_release: Notify,
     third_entered: Notify,
     third_release: Notify,
+    fourth_entered: Notify,
+    fourth_release: Notify,
 }
 
 #[async_trait::async_trait]
@@ -331,17 +333,51 @@ impl runtime::AgentModel for HeldShell {
                 self.third_entered.notify_one();
                 self.third_release.notified().await;
             }
+            3 => {
+                self.fourth_entered.notify_one();
+                self.fourth_release.notified().await;
+            }
             _ => {}
         }
         let mut response = self
             .model
             .complete(invocation, role, messages, tools)
             .await?;
-        if self.model.0.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+        let turn = self.model.0.load(std::sync::atomic::Ordering::SeqCst);
+        if turn == 1 {
             response.message.content = vec![providers::ContentBlock::ToolUse {
                 id: "held-shell".into(),
                 name: "shell".into(),
                 input: serde_json::json!({"command":"printf 'launch\n' >> launches; printf 'entered\n' > entered; read value < held", "yield_ms":0}),
+            }];
+            response.finish_reason = providers::FinishReason::ToolUse;
+        } else if turn == 3 {
+            let job_id = messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|block| {
+                    let providers::ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } = block
+                    else {
+                        return None;
+                    };
+                    if tool_call_id != "held-shell" {
+                        return None;
+                    }
+                    content[0]
+                        .text_or_image_note()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("shell job: "))
+                        .map(str::to_owned)
+                })
+                .expect("the original shell result provides the manual stop handle");
+            response.message.content = vec![providers::ContentBlock::ToolUse {
+                id: "manual-stop".into(),
+                name: "shell".into(),
+                input: serde_json::json!({"action":"stop", "job_id": job_id, "yield_ms":60000}),
             }];
             response.finish_reason = providers::FinishReason::ToolUse;
         }
@@ -351,6 +387,15 @@ impl runtime::AgentModel for HeldShell {
 
 #[tokio::test]
 async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
+    expired_shell_then_retry(true).await;
+}
+
+#[tokio::test]
+async fn natural_shell_timeout_retains_the_blocker_and_manual_stop_allows_retry() {
+    expired_shell_then_retry(false).await;
+}
+
+async fn expired_shell_then_retry(force: bool) {
     use std::io::Read;
     let model = Arc::new(HeldShell::default());
     let (dir, mut host) = boot_composition(model.clone(), true).await;
@@ -405,14 +450,15 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
             recipes(run),
             PreparationPolicy {
                 natural_wait: NATURAL,
-                interrupt_on_timeout: true,
+                interrupt_on_timeout: force,
             },
         )
         .unwrap();
     wait_stage(&core, PreparationStage::SafePoints).await;
     let mut changed = host.runtime.subscribe_restart_state();
-    tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
-    model.second_release.notify_one();
+    if force {
+        model.second_release.notify_one();
+    }
     loop {
         if host.runtime.restart_blockers().iter().any(|blocker| {
             blocker.run == run
@@ -425,10 +471,21 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
         }
         changed.changed().await.unwrap();
     }
-    tokio::time::advance(FIXED_FORCE).await;
+    tokio::time::advance(NATURAL + Duration::from_millis(1)).await;
+    if force {
+        wait_stage(&core, PreparationStage::ForcedSafePoints).await;
+        tokio::time::advance(FIXED_FORCE).await;
+    }
     phase(&core, RestartPhase::Running).await;
     let diagnostic = core.preparation_diagnostic(id).unwrap();
-    assert_eq!(diagnostic.reason, PreparationFailure::InterruptDeadline);
+    assert_eq!(
+        diagnostic.reason,
+        if force {
+            PreparationFailure::InterruptDeadline
+        } else {
+            PreparationFailure::Deadline
+        }
+    );
     let cause = diagnostic
         .causes
         .iter()
@@ -439,25 +496,20 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
     assert!(tool.reason().contains("all shell descendants"));
 
     drop(clock);
+    if !force {
+        // At expiry the job was still running in the background while this
+        // response was in flight, with no chance for a safe-point callback.
+        model.second_release.notify_one();
+    }
     // The reopened loop resumed normally, not by replaying the shell call.
     model.third_entered.notified().await;
+    assert!(tool.job_id.as_ref().is_some_and(|job| !job.is_empty()));
+    model.third_release.notify_one();
+    model.fourth_entered.notified().await;
     let retry = core.request_planned(recipes(run)).unwrap();
     assert_ne!(retry, id);
     wait_stage(&core, PreparationStage::SafePoints).await;
-    let attempt = core.0.state.lock().unwrap().attempt.clone().unwrap();
-    let jobs = host
-        .runtime
-        .restart_shell_jobs(&attempt, "retry", "epoch")
-        .unwrap();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].snapshot().call_id.as_deref(), Some("held-shell"));
-    let terminal = host
-        .runtime
-        .interrupt_restart_shell_job(&attempt, "retry", "epoch", &jobs[0])
-        .await
-        .unwrap();
-    assert_eq!(terminal.state, tools::ShellJobState::Terminal);
-    model.third_release.notify_one();
+    model.fourth_release.notify_one();
     core.wait_sealed(retry).await.unwrap();
     let context = host.runtime.run_context_view(run).unwrap().unwrap();
     let shell_results = context
@@ -479,7 +531,7 @@ async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() 
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|b| matches!(b, providers::ContentBlock::Text { text } if text.contains("Shell job terminal result (original call: held-shell, job:")))
+            .filter(|b| matches!(b, providers::ContentBlock::ToolResult { tool_call_id, content, .. } if tool_call_id == "manual-stop" && content[0].text_or_image_note().contains("status: cancelled")))
             .count(),
         1
     );

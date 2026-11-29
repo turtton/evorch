@@ -78,8 +78,8 @@ impl LoopState {
                         // not a storage-health failure. Keep the identity and
                         // retry on a shell/coordinator change without re-inserting
                         // the body. Identical blockers do not notify/spin.
-                        runtime.shared.quiesce.block(
-                            self.task.run_id,
+                        self.record_restart_safety_blocker(
+                            &runtime,
                             &incarnation,
                             RestartBlockerKind::ShellResultUnobserved,
                         );
@@ -229,20 +229,26 @@ impl LoopState {
         kind: RestartBlockerKind,
     ) {
         let coordinator = &runtime.shared.quiesce;
-        if kind == RestartBlockerKind::ShellRunning
-            && self.active_lifecycle_interrupt().is_some()
-            && let Some(job) = self
-                .shared
-                .executor
-                .shell_job_snapshots(&self.task.run_id.to_string())
-                .into_iter()
-                .find(|job| job.state == tools::ShellJobState::Running)
+        if matches!(
+            kind,
+            RestartBlockerKind::ShellRunning | RestartBlockerKind::ShellResultUnobserved
+        ) && let Some(job) = self
+            .shared
+            .executor
+            .shell_job_snapshots(&self.task.run_id.to_string())
+            .into_iter()
+            .find(|job| match kind {
+                RestartBlockerKind::ShellRunning => job.state == tools::ShellJobState::Running,
+                _ => !job.teardown_confirmed || !job.observed,
+            })
         {
             coordinator.block_uninterruptible(
                 self.task.run_id,
                 incarnation,
-                job.call_id.as_deref().unwrap_or(job.identity.id()),
+                kind,
+                job.call_id.as_deref(),
                 "shell",
+                Some(job.identity.id()),
             );
         } else {
             coordinator.block(self.task.run_id, incarnation, kind);

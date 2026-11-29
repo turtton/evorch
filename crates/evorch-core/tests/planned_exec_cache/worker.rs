@@ -142,7 +142,10 @@ async fn run_async(root: PathBuf) {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let signals = OperatorSignals::new(signal_entry::mask()).unwrap();
-    let (run, usage, id) = if super::natural_graph::selected() {
+    let frozen_clock = super::skipped_handoff::selected().then(super::force::pause_for_predecessor);
+    let (run, usage, id) = if frozen_clock.is_some() {
+        super::skipped_handoff::prepare(&root, &host, &core, provider_events).await
+    } else if super::natural_graph::selected() {
         super::natural_graph::prepare(&root, &host, &core, provider_events).await
     } else {
         prepare_standard(&root, &host, &core, &mut provider_events).await
@@ -164,6 +167,7 @@ async fn run_async(root: PathBuf) {
         id,
     )
     .await;
+    drop(frozen_clock);
 }
 
 async fn prepare_standard(

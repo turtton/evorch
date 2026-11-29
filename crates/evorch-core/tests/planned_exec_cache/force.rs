@@ -9,7 +9,7 @@ const ENTERED: &str = "shell-entered.fifo";
 const NEVER: &str = "shell-held.fifo";
 pub(super) const CALL: &str = "original-shell";
 
-pub(super) struct Release(ResponseGate);
+pub(super) struct Release(pub(super) ResponseGate);
 pub(super) fn gated_text(id: &str, text: &'static str) -> (ScriptedResponse, Release) {
     let (gate, _observed) = ResponseGate::new();
     let response = ScriptedResponse::text_stream(id, "mock-model", [text]).with_gate(gate.clone());

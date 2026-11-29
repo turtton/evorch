@@ -150,6 +150,7 @@ impl PreparationDiagnostic {
                         (
                             tool.tool_name.as_str(),
                             tool.call_id.as_str(),
+                            tool.job_id.as_deref(),
                             tool.reason(),
                         )
                     }),

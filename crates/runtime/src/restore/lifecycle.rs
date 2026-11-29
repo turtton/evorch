@@ -94,6 +94,18 @@ pub struct LifecycleReceipt {
     pub(crate) reason: LifecycleInterrupt,
 }
 
+impl super::RestoredState {
+    /// Positional provenance may be replaced independently of execution
+    /// evidence. Keep only receipts still backed by an entire copied batch.
+    pub(crate) fn take_lifecycle_receipts(&mut self) -> Vec<LifecycleReceipt> {
+        std::mem::take(&mut self.provenance.lifecycle_receipts)
+    }
+
+    pub(crate) fn retain_lifecycle_receipts(&mut self, receipts: Vec<LifecycleReceipt>) {
+        self.provenance.lifecycle_receipts = recoverable_receipts(&self.messages, &receipts);
+    }
+}
+
 fn blocks(messages: &[Message]) -> impl Iterator<Item = &ContentBlock> {
     messages.iter().flat_map(|m| &m.content)
 }
