@@ -1,0 +1,17 @@
+DROP TABLE restart_excluded_members;
+ALTER TABLE restart_transactions DROP COLUMN adopted_build;
+ALTER TABLE restart_transactions DROP COLUMN seal_revision;
+ALTER TABLE restart_transactions DROP COLUMN seal_digest;
+ALTER TABLE restart_transactions DROP COLUMN inventory_digest;
+ALTER TABLE restart_transactions DROP COLUMN inventory_json;
+ALTER TABLE restart_transactions DROP COLUMN target_identity;
+ALTER TABLE restart_transactions DROP COLUMN successor_build;
+ALTER TABLE restart_transactions DROP COLUMN successor_epoch;
+ALTER TABLE restart_transactions DROP COLUMN storage_version;
+ALTER TABLE restart_transactions DROP COLUMN snapshot_version;
+ALTER TABLE restart_transactions DROP COLUMN handoff_version;
+ALTER TABLE restart_transactions DROP COLUMN old_build;
+ALTER TABLE restart_transactions DROP COLUMN old_epoch;
+ALTER TABLE restart_transactions DROP COLUMN db_identity;
+ALTER TABLE restart_transactions DROP COLUMN config_identity;
+ALTER TABLE restart_transactions DROP COLUMN purpose;

@@ -7,7 +7,7 @@ impl StorageHandle {
         &self,
         expected: RecoveryGraphHeader,
     ) -> Result<(), StorageError> {
-        self.recovery_write(Write::DiscardLegacy(expected))
+        self.recovery_write(Write::DiscardLegacy(Box::new(expected)))
             .map(|_| ())
     }
 
@@ -59,6 +59,15 @@ impl StorageHandle {
             expected_revision,
         })
         .map(|_| ())
+    }
+    /// Classify the entire ambiguous set before changing any seal.
+    pub fn quarantine_ambiguous_clean_stops(
+        &self,
+        boot: restart::clean_stop::ColdBoot,
+        candidates: Vec<(String, u64)>,
+    ) -> Result<(), StorageError> {
+        self.recovery_write(Write::AmbiguousCleanStopQuarantine { boot, candidates })
+            .map(|_| ())
     }
     /// Independent of manifest/member decoding and terminal intent persistence.
     pub fn invalidate_restart(

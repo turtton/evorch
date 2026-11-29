@@ -36,7 +36,8 @@ impl AgentRuntime {
                     |id| {
                         let mut metadata = fixture::fixture_restart_metadata(id);
                         metadata.old_build = old_build.into();
-                        metadata.successor_build = successor_build.into();
+                        metadata.planned_target_mut().unwrap().successor_build =
+                            successor_build.into();
                         metadata.old_builtin_tool_names = old_builtin_tool_names;
                         metadata
                     },

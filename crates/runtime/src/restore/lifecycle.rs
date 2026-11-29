@@ -1,5 +1,5 @@
-//! A result body is not a receipt. Runtime can prove only an undispatched
-//! call here; the same snapshot must contain the complete batch.
+//! A result body is not a receipt. Even joined-task evidence needs the
+//! complete wave and the exact normalized result in the same snapshot.
 use super::{InterruptedToolCall, cancelled_tool_calls};
 use crate::quiesce::LifecycleInterrupt;
 use providers::{ContentBlock, Message, Role, ToolResultContent};
@@ -32,6 +32,7 @@ mod tests {
         let receipt = LifecycleReceipt {
             call_id: "shell".into(),
             reason,
+            after_dispatch: None,
         };
         let wave = vec![
             Message {
@@ -85,6 +86,94 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn joined_shutdown_evidence_binds_operation_result_owner_and_complete_wave() {
+        let run_id = crate::RunId::new(1);
+        let call = call("eval", "eval_apply_config");
+        let result = result("eval", BEFORE_EFFECT);
+        let mut evidence = JoinedShutdownCall {
+            run_id,
+            incarnation: "old".into(),
+            execution_attempt: 1,
+            wave: 2,
+            joined_task: "dispatch/2/eval".into(),
+            outcome: JoinedShutdownOutcome::InterruptedBeforeEffect {
+                operation: ShutdownOperation::EvalApplyConfig,
+            },
+            result_digest: String::new(),
+        };
+        evidence.result_digest = evidence.digest(&call, &result).unwrap();
+        let receipt = LifecycleReceipt {
+            call_id: "eval".into(),
+            reason: LifecycleInterrupt::Shutdown,
+            after_dispatch: Some(Box::new(evidence.clone())),
+        };
+        let wave = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![call, self::call("other", "read")],
+            },
+            Message {
+                role: Role::User,
+                content: vec![result, self::result("other", "real result")],
+            },
+        ];
+        let id = run_id.to_string();
+        let verify = |messages: &[Message], receipt: &LifecycleReceipt| {
+            ensure_verified_on_recovery(messages, std::slice::from_ref(receipt), &id)
+        };
+        assert!(verify(&wave, &receipt).is_ok());
+        assert!(ensure_verified_on_recovery(&wave, &[], &id).is_err());
+        assert!(
+            ensure_verified_on_recovery(&wave, std::slice::from_ref(&receipt), "other-run")
+                .is_err()
+        );
+        let mut incomplete = wave.clone();
+        incomplete[1].content.pop();
+        assert!(verify(&incomplete, &receipt).is_err());
+        let mut modified = wave.clone();
+        modified[1].content[0] = self::result("eval", &format!("{BEFORE_EFFECT}\nchanged"));
+        assert!(verify(&modified, &receipt).is_err());
+        for wrong in [
+            JoinedShutdownCall {
+                execution_attempt: 2,
+                ..evidence.clone()
+            },
+            JoinedShutdownCall {
+                wave: 3,
+                ..evidence.clone()
+            },
+            JoinedShutdownCall {
+                joined_task: String::new(),
+                ..evidence.clone()
+            },
+            JoinedShutdownCall {
+                outcome: JoinedShutdownOutcome::InterruptedBeforeEffect {
+                    operation: ShutdownOperation::EvalStart,
+                },
+                ..evidence.clone()
+            },
+        ] {
+            let mut wrong = wrong;
+            // The result still cannot serve as evidence for a different operation.
+            if wrong.outcome != evidence.outcome {
+                wrong.result_digest = wrong
+                    .digest(&wave[0].content[0], &wave[1].content[0])
+                    .unwrap();
+            }
+            assert!(
+                verify(
+                    &wave,
+                    &LifecycleReceipt {
+                        after_dispatch: Some(Box::new(wrong)),
+                        ..receipt.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +181,110 @@ mod tests {
 pub struct LifecycleReceipt {
     pub(crate) call_id: String,
     pub(crate) reason: LifecycleInterrupt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after_dispatch: Option<Box<JoinedShutdownCall>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShutdownOperation {
+    ShellStart,
+    ShellStdinOrClose,
+    FileOperation,
+    ExecutorBody,
+    EvalStart,
+    EvalApplyConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JoinedShutdownOutcome {
+    InterruptedBeforeEffect { operation: ShutdownOperation },
+    FirstAttemptCompletedRetryInterrupted,
+}
+
+const BEFORE_EFFECT: &str = "Interrupted by shutdown before the protected operation ran.";
+const BEFORE_RETRY: &str =
+    "The first attempt ran; shutdown ended the wait for approval to retry. No retry ran.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinedShutdownCall {
+    run_id: crate::RunId,
+    incarnation: String,
+    execution_attempt: u64,
+    wave: u64,
+    /// Joined owner of the original dispatch, not an approval entry or token.
+    joined_task: String,
+    outcome: JoinedShutdownOutcome,
+    result_digest: String,
+}
+
+impl JoinedShutdownCall {
+    fn digest(&self, call: &ContentBlock, result: &ContentBlock) -> Option<String> {
+        storage::recovery::restart::restart_digest(&(
+            "joined-shutdown-call-v5",
+            self.run_id,
+            &self.incarnation,
+            self.execution_attempt,
+            self.wave,
+            &self.joined_task,
+            self.outcome,
+            call,
+            result,
+        ))
+        .ok()
+    }
+
+    fn matches(
+        &self,
+        call: &ContentBlock,
+        result: &ContentBlock,
+        parts: &[ToolResultContent],
+    ) -> bool {
+        let ContentBlock::ToolUse { name, input, .. } = call else {
+            return false;
+        };
+        let (operation_ok, marker) = match self.outcome {
+            JoinedShutdownOutcome::InterruptedBeforeEffect { operation } => {
+                let action = input.get("action");
+                let matches = match operation {
+                    ShutdownOperation::ShellStart => {
+                        name == "shell"
+                            && (action.is_none()
+                                || action.and_then(serde_json::Value::as_str) == Some("start"))
+                    }
+                    ShutdownOperation::ShellStdinOrClose => {
+                        name == "shell"
+                            && action.and_then(serde_json::Value::as_str) == Some("stdin")
+                    }
+                    ShutdownOperation::FileOperation => matches!(
+                        name.as_str(),
+                        "read" | "write" | "edit" | "grep" | "apply_patch"
+                    ),
+                    ShutdownOperation::ExecutorBody => true,
+                    ShutdownOperation::EvalStart => name == "eval_start",
+                    ShutdownOperation::EvalApplyConfig => name == "eval_apply_config",
+                };
+                (matches, BEFORE_EFFECT)
+            }
+            JoinedShutdownOutcome::FirstAttemptCompletedRetryInterrupted => (true, BEFORE_RETRY),
+        };
+        operation_ok
+            && !self.incarnation.is_empty()
+            && self.execution_attempt != 0
+            && self.wave != 0
+            && !self.joined_task.is_empty()
+            && contains_marker(parts, |line| line == marker)
+            && self.digest(call, result).as_deref() == Some(&self.result_digest)
+    }
+}
+
+fn contains_marker(parts: &[ToolResultContent], matches: impl Fn(&str) -> bool) -> bool {
+    parts.iter().any(|part| match part {
+        ToolResultContent::Text { text } => text.lines().any(&matches),
+        _ => false,
+    })
 }
 
 impl super::RestoredState {
@@ -110,11 +303,24 @@ fn blocks(messages: &[Message]) -> impl Iterator<Item = &ContentBlock> {
     messages.iter().flat_map(|m| &m.content)
 }
 
-fn matches_receipt(block: &ContentBlock, receipt: &LifecycleReceipt) -> bool {
-    matches!(block, ContentBlock::ToolResult { tool_call_id, content, is_error: true }
-        if tool_call_id == &receipt.call_id
-            && matches!(content.first(), Some(ToolResultContent::Text { text })
-                if text.lines().next() == Some(receipt.reason.result(false))))
+fn matches_receipt(call: &ContentBlock, result: &ContentBlock, receipt: &LifecycleReceipt) -> bool {
+    let ContentBlock::ToolResult {
+        tool_call_id,
+        content,
+        is_error: true,
+    } = result
+    else {
+        return false;
+    };
+    tool_call_id == &receipt.call_id
+        && match &receipt.after_dispatch {
+            Some(evidence) => {
+                receipt.reason == LifecycleInterrupt::Shutdown
+                    && evidence.matches(call, result, content)
+            }
+            None => matches!(content.first(), Some(ToolResultContent::Text { text })
+            if text.lines().next() == Some(receipt.reason.result(false))),
+        }
 }
 
 fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTreeSet<&'a str> {
@@ -149,7 +355,7 @@ fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTree
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, name, .. } => Some((id.as_str(), name.as_str())),
+                ContentBlock::ToolUse { id, .. } => Some((id.as_str(), block)),
                 _ => None,
             })
             .collect();
@@ -173,7 +379,7 @@ fn verified<'a>(messages: &[Message], receipts: &'a [LifecycleReceipt]) -> BTree
             let Some(Some(receipt)) = candidates.get(id) else {
                 continue;
             };
-            if matches_receipt(answers[id], receipt) {
+            if matches_receipt(batch[id], answers[id], receipt) {
                 verified.insert(receipt.call_id.as_str());
             }
         }
@@ -250,9 +456,15 @@ pub(super) fn ensure_verified_on_recovery(
     let validated = verified(messages, receipts);
     let unconfirmed = blocks(messages).any(|block| matches!(block,
         ContentBlock::ToolResult { tool_call_id, content, is_error: true }
-            if !validated.contains(tool_call_id.as_str()) && content.iter().any(|part| matches!(part,
-                ToolResultContent::Text { text } if text.lines().next().is_some_and(LifecycleInterrupt::matches_result)))));
-    if unconfirmed || validated.len() != receipts.len() {
+            if !validated.contains(tool_call_id.as_str()) && contains_marker(content, |line|
+                LifecycleInterrupt::matches_result(line) || matches!(line, BEFORE_EFFECT | BEFORE_RETRY))));
+    let wrong_run = receipts.iter().any(|receipt| {
+        receipt
+            .after_dispatch
+            .as_ref()
+            .is_some_and(|e| e.run_id.to_string() != run_id)
+    });
+    if unconfirmed || wrong_run || validated.len() != receipts.len() {
         return Err(crate::RuntimeError::RunRestoreFailed {
             run_id: run_id.into(),
             reason: crate::RunRestoreFailure::UnsupportedConfig(

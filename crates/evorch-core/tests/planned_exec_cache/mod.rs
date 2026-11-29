@@ -743,7 +743,8 @@ pub(super) async fn check(scenario: Scenario) {
             .unwrap();
             assert!(
                 db.restart_transactions().unwrap().iter().any(|tx| {
-                    tx.metadata.successor_epoch == client.server_hello().instance_epoch.0
+                    tx.metadata.planned_target().unwrap().successor_epoch
+                        == client.server_hello().instance_epoch.0
                         && tx.components.iter().any(|component| {
                             component.disposition
                                 == storage::recovery::restart::RestartDisposition::Activated
@@ -839,7 +840,10 @@ pub(super) async fn check(scenario: Scenario) {
         ));
         assert!(tx.ready_at_ms.is_some());
         assert_eq!(tx.metadata.old_build, predecessor);
-        assert_eq!(tx.metadata.successor_build, successor);
+        assert_eq!(
+            tx.metadata.planned_target().unwrap().successor_build,
+            successor
+        );
         db.validate_restart_capture_digest("exec-cache").unwrap();
         let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
         let evidence = db

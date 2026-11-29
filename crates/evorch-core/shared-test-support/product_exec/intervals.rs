@@ -84,6 +84,7 @@ pub async fn launcher_chain(
         current,
         TargetRequirements {
             handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
             snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: schema,
             protocol: description.protocol,

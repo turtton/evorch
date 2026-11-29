@@ -38,8 +38,10 @@ impl FinalizationTarget {
             .map_err(|e| e.to_string())?;
         let request = self.checked.request();
         let description = target.description();
-        if metadata.target_identity != request.id()
-            || metadata.successor_build != description.build_identity
+        let planned = metadata.planned_target().ok_or("not a planned exec")?;
+        if planned.target_identity != request.id()
+            || planned.successor_build != description.build_identity
+            || description.restart_format != storage::recovery::restart::RESTART_FORMAT_VERSION
             || metadata.handoff_version != description.handoff_format
             || metadata.snapshot_version != description.snapshot_format
             || metadata.storage_version < description.schema.minimum
@@ -169,7 +171,10 @@ impl RestartCoordinator {
                 environment.instance.config_identity(),
                 tx.metadata.restart_id.clone(),
                 tx.metadata.old_epoch,
-                tx.metadata.successor_epoch,
+                tx.metadata
+                    .planned_target()
+                    .ok_or("not a planned exec")?
+                    .successor_epoch,
             )
             .map_err(text)?;
             environment
@@ -233,6 +238,7 @@ impl RestartCoordinator {
             .as_ref()
             .ok_or("exec environment missing")?;
         let tx = &armed.armed;
+        let planned = tx.metadata.planned_target().ok_or("not a planned exec")?;
         self.finalization_checkpoint(id, Some(ExitStage::Armed))?;
         let checked = target.checked.before_exec(&target.current).map_err(text)?;
         // This object borrows Instance (the lifetime lock), while ArmedFinalization
@@ -250,9 +256,9 @@ impl RestartCoordinator {
                     restart_id: tx.metadata.restart_id.clone(),
                     config_identity: tx.metadata.config_identity.clone(),
                     predecessor_epoch: tx.metadata.old_epoch,
-                    successor_epoch: tx.metadata.successor_epoch,
+                    successor_epoch: planned.successor_epoch,
                     nonce_hash: tx.ticket_nonce_hash.clone().ok_or("armed nonce missing")?,
-                    successor_build: tx.metadata.successor_build.clone(),
+                    successor_build: planned.successor_build.clone(),
                     boot_deadline: deadline,
                 },
             )

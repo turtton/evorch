@@ -82,10 +82,14 @@ impl ProductFinalizationOwner {
             capture_id: uuid::Uuid::new_v4().to_string(),
             config_identity: self.config_identity.clone(),
             old_epoch: epoch,
-            successor_epoch,
             old_build: self.old_build.clone(),
-            successor_build: description.build_identity.clone(),
-            target_identity: target.request().id().into(),
+            purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+                storage::recovery::restart::PlannedTarget {
+                    successor_epoch,
+                    successor_build: description.build_identity.clone(),
+                    target_identity: target.request().id().into(),
+                },
+            ),
             handoff_version: description.handoff_format,
             snapshot_version: description.snapshot_format,
             storage_version: schema,

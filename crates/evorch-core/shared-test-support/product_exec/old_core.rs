@@ -158,6 +158,7 @@ pub fn run_worker() {
             &current,
             core_launcher::handoff::targets::TargetRequirements {
                 handoff: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+                restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
                 snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
                 storage_schema: schema,
                 protocol: description.protocol,
@@ -190,10 +191,12 @@ pub fn run_worker() {
             capture_id: "f4p-capture".into(),
             config_identity: instance.identity.clone(),
             old_epoch: backend.hello().instance_epoch.0,
-            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(),
             old_build,
+            purpose: storage::recovery::restart::RestartPurpose::PlannedExec(storage::recovery::restart::PlannedTarget {
+            successor_epoch: backend.hello().instance_epoch.0.checked_add(1).unwrap(),
             successor_build: build,
             target_identity: "target".into(),
+            }),
             handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
             snapshot_version: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_version: schema,

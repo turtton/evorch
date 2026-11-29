@@ -226,7 +226,10 @@ pub(super) fn resume(
 ) -> Result<(), StorageError> {
     if !matches!(tx.phase, RestartPhase::Adopted | RestartPhase::Completed)
         || tx.ready_at_ms.is_none()
-        || tx.adopted_epoch != Some(tx.metadata.successor_epoch)
+        || tx
+            .metadata
+            .planned_target()
+            .is_none_or(|target| tx.adopted_epoch != Some(target.successor_epoch))
         || to.kind != LearningOriginKind::Core
         || to.config_identity.as_deref() != Some(&tx.metadata.config_identity)
     {
@@ -330,10 +333,12 @@ pub(super) fn save_boot_progress(
     tx: &RestartTransaction,
     value: &RestartBootProgress,
 ) -> Result<(), StorageError> {
-    if !matches!(
-        tx.phase,
-        RestartPhase::Armed | RestartPhase::Adopted | RestartPhase::Completed
-    ) {
+    if tx.metadata.planned_target().is_none()
+        || !matches!(
+            tx.phase,
+            RestartPhase::Armed | RestartPhase::Adopted | RestartPhase::Completed
+        )
+    {
         return Err(invalid("boot progress requires armed restart"));
     }
     let raw: Option<String> = conn.query_row(

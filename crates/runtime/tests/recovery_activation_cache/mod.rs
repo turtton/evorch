@@ -430,7 +430,8 @@ async fn recover_case(
             .map(|t| t.name.clone())
             .collect();
         if different_build {
-            metadata.successor_build = "different-fixture-build".into();
+            metadata.planned_target_mut().unwrap().successor_build =
+                "different-fixture-build".into();
         }
     }
     let tx = storage

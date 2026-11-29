@@ -56,10 +56,14 @@ impl Fixture {
             capture_id: capture(id),
             config_identity: "config".into(),
             old_epoch: 1,
-            successor_epoch: 2,
             old_build: "old".into(),
-            successor_build: "new".into(),
-            target_identity: "target".into(),
+            purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+                storage::recovery::restart::PlannedTarget {
+                    successor_epoch: 2,
+                    successor_build: "new".into(),
+                    target_identity: "target".into(),
+                },
+            ),
             handoff_version: 1,
             snapshot_version: 1,
             storage_version: 72,
@@ -870,6 +874,7 @@ fn undoing_v72_then_opening_migrates_again() {
     drop(f.storage.take());
     let sql = f.sql();
     sql.execute_batch(concat!(
+        include_str!("../undo/undo_v85.sql"),
         include_str!("../undo/undo_v84.sql"),
         include_str!("../undo/undo_v83.sql"),
         include_str!("../undo/undo_v82.sql"),
@@ -898,7 +903,7 @@ fn undoing_v72_then_opening_migrates_again() {
         .sql()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 84);
+    assert_eq!(version, 85);
     assert_eq!(
         database
             .issue_cli_continuity(&binding("inv-a", "r1"), &token(1), 1)

@@ -3,11 +3,32 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod archive;
+pub mod clean_stop;
 pub mod handoff;
 pub mod tools;
 pub use archive::{ArchivedWaitingReceipt, ArchivedWaitingThread, ArchivedWaitingWake};
 
-pub const RESTART_FORMAT_VERSION: u32 = 3;
+pub const RESTART_FORMAT_VERSION: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "target",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum RestartPurpose {
+    PlannedExec(PlannedTarget),
+    CleanStop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTarget {
+    pub successor_epoch: u64,
+    pub successor_build: String,
+    pub target_identity: String,
+}
 
 pub const MAX_BUILTIN_TOOL_NAMES: usize = 4096;
 pub const MAX_BUILTIN_TOOL_NAME_BYTES: usize = 256;
@@ -18,10 +39,8 @@ pub struct RestartMetadata {
     pub capture_id: String,
     pub config_identity: String,
     pub old_epoch: u64,
-    pub successor_epoch: u64,
     pub old_build: String,
-    pub successor_build: String,
-    pub target_identity: String,
+    pub purpose: RestartPurpose,
     pub handoff_version: u32,
     pub snapshot_version: u32,
     pub storage_version: u32,
@@ -31,6 +50,28 @@ pub struct RestartMetadata {
     pub old_effective_tools_fingerprint: Option<String>,
     pub new_effective_tools_fingerprint: Option<String>,
 }
+impl RestartMetadata {
+    pub fn planned_target(&self) -> Option<&PlannedTarget> {
+        match &self.purpose {
+            RestartPurpose::PlannedExec(target) => Some(target),
+            RestartPurpose::CleanStop => None,
+        }
+    }
+
+    pub fn planned_target_mut(&mut self) -> Option<&mut PlannedTarget> {
+        match &mut self.purpose {
+            RestartPurpose::PlannedExec(target) => Some(target),
+            RestartPurpose::CleanStop => None,
+        }
+    }
+
+    fn purpose_tag(&self) -> &'static str {
+        match self.purpose {
+            RestartPurpose::PlannedExec(_) => "planned_exec",
+            RestartPurpose::CleanStop => "clean_stop",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartPhase {
@@ -38,6 +79,7 @@ pub enum RestartPhase {
     Capturing,
     Committed,
     Armed,
+    Sealed,
     Adopted,
     Completed,
     Aborted,
@@ -61,6 +103,7 @@ pub struct RestartExpectedMember {
     pub thread_id: Option<String>,
     pub intent_revision: u64,
     pub snapshot: Option<RunContextReceipt>,
+    pub pending_follow_up_ids: Vec<String>,
     pub lane_id: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +136,7 @@ pub struct RestartTransaction {
     pub components: Vec<RestartComponent>,
     pub ticket_nonce_hash: Option<String>,
     pub adopted_epoch: Option<u64>,
+    pub adopted_build: Option<String>,
     pub ready_at_ms: Option<u64>,
     pub failure_reason: Option<String>,
 }
@@ -108,6 +152,10 @@ impl RestartTransaction {
 pub enum RestartMutation {
     Create(Box<RestartMetadata>),
     BeginCapture(Vec<RestartExpectedMember>),
+    BeginCleanCapture {
+        expected: Vec<RestartExpectedMember>,
+        inventory: clean_stop::Inventory,
+    },
     SaveComponent(RecoveryManifestRecord),
     #[cfg(any(test, feature = "recovery-test-support"))]
     BindComponent {
@@ -141,6 +189,14 @@ pub enum RestartMutation {
         successor_epoch: u64,
         config_identity: String,
         successor_build: String,
+    },
+    SealCleanStop {
+        capture_digest: String,
+        commit: clean_stop::SealCommit,
+    },
+    AdoptCleanStop {
+        seal_digest: String,
+        boot: clean_stop::ColdBoot,
     },
     Dispose {
         manifest_id: String,
@@ -206,7 +262,9 @@ impl Database {
     }
     pub fn validate_restart_capture_digest(&self, id: &str) -> Result<(), StorageError> {
         let t = load(&self.conn, id)?.ok_or_else(|| invalid("missing restart"))?;
-        if t.manifest_digest.as_deref() != Some(&manifest_digest(&self.conn, &t)?) {
+        if t.manifest_digest.as_deref() != Some(&manifest_digest(&self.conn, &t)?)
+            || t.expected_digest.as_ref() != Some(&restart_digest(&t.expected)?)
+        {
             return Err(invalid("restart manifest digest changed"));
         }
         Ok(())
@@ -244,7 +302,7 @@ impl Database {
     }
     /// Relational identities remain available after a partial/corrupt capture or manifest deletion.
     pub fn restart_excluded_run_ids(&self) -> Result<BTreeSet<String>, StorageError> {
-        let mut q=self.conn.prepare("SELECT run_id FROM restart_expected_members UNION SELECT root_run_id FROM restart_expected_members")?;
+        let mut q=self.conn.prepare("SELECT run_id FROM restart_expected_members UNION SELECT root_run_id FROM restart_expected_members UNION SELECT run_id FROM restart_excluded_members UNION SELECT root_run_id FROM restart_excluded_members")?;
         Ok(q.query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?)
     }
@@ -268,19 +326,13 @@ pub(super) fn load(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<RestartTransaction>, StorageError> {
-    let version: Option<u32> = conn
-        .query_row(
-            "SELECT format_version FROM restart_transactions WHERE restart_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match version {
-        None => return Ok(None),
-        Some(RESTART_FORMAT_VERSION) => {}
-        Some(_) => return Err(invalid("unsupported restart format")),
+    let Some(header) = format::restart_header(conn, id)? else {
+        return Ok(None);
+    };
+    if header.format_version != RESTART_FORMAT_VERSION {
+        return Err(invalid("unsupported restart format"));
     }
-    let row=conn.query_row("SELECT metadata_json,revision,phase,expected_digest,manifest_digest,ticket_nonce_hash,adopted_epoch,ready_at_ms,failure_reason FROM restart_transactions WHERE restart_id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get::<_,String>(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
+    let row=conn.query_row("SELECT metadata_json,revision,phase,expected_digest,manifest_digest,ticket_nonce_hash,adopted_epoch,ready_at_ms,failure_reason,adopted_build FROM restart_transactions WHERE restart_id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get::<_,String>(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
     let Some((
         metadata,
         revision,
@@ -291,6 +343,7 @@ pub(super) fn load(
         adopted_epoch,
         ready_at_ms,
         failure_reason,
+        adopted_build,
     )) = row
     else {
         return Ok(None);
@@ -345,8 +398,24 @@ pub(super) fn load(
             })
         })
         .collect::<Result<Vec<_>, StorageError>>()?;
+    let metadata: RestartMetadata = decode(&metadata)?;
+    if header.authority.as_ref().is_none_or(|authority| {
+        header.restart_id != metadata.restart_id
+            || header.capture_id != metadata.capture_id
+            || authority.purpose != metadata.purpose
+            || authority.config_identity != metadata.config_identity
+            || authority.old_epoch != metadata.old_epoch
+            || authority.old_build != metadata.old_build
+            || authority.handoff_version != metadata.handoff_version
+            || authority.snapshot_version != metadata.snapshot_version
+            || authority.storage_version != metadata.storage_version
+    }) {
+        return Err(invalid(
+            "restart metadata does not match its relational header",
+        ));
+    }
     Ok(Some(RestartTransaction {
-        metadata: decode(&metadata)?,
+        metadata,
         revision,
         phase: decode(&format!("\"{p}\""))?,
         expected,
@@ -355,6 +424,7 @@ pub(super) fn load(
         components,
         ticket_nonce_hash,
         adopted_epoch,
+        adopted_build,
         ready_at_ms,
         failure_reason,
     }))
@@ -373,14 +443,16 @@ pub(super) fn mutate(
             || m.capture_id.is_empty()
             || m.config_identity.is_empty()
             || m.old_build.is_empty()
-            || m.successor_build.is_empty()
-            || m.target_identity.is_empty()
             || m.handoff_version == 0
             || m.snapshot_version == 0
             || m.storage_version == 0
             || m.old_epoch == 0
-            || m.successor_epoch == 0
-            || m.old_epoch == m.successor_epoch
+            || m.planned_target().is_some_and(|target| {
+                target.successor_build.is_empty()
+                    || target.target_identity.is_empty()
+                    || target.successor_epoch == 0
+                    || m.old_epoch == target.successor_epoch
+            })
             || m.old_builtin_tool_names.len() > MAX_BUILTIN_TOOL_NAMES
             || m.old_builtin_tool_names
                 .iter()
@@ -389,15 +461,33 @@ pub(super) fn mutate(
             return Err(invalid("invalid restart metadata"));
         }
         let pending: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE t.phase='adopted' AND c.disposition='retry_pending' AND json_extract(t.metadata_json,'$.config_identity')=?1)",
+            "SELECT EXISTS(SELECT 1 FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE t.phase='adopted' AND c.disposition='retry_pending' AND (t.config_identity=?1 OR t.config_identity IS NULL))",
             [&m.config_identity],
             |r| r.get(0),
         )?;
-        if pending {
+        if pending && m.planned_target().is_some() {
             return Err(invalid("previous adopted restart has pending components"));
         }
+        let database_identity = crate::repo::thread_retention::identity(conn)?;
+        let target = m.planned_target();
         exact_json(&encode(&m)?)?;
-        conn.execute("INSERT INTO restart_transactions(restart_id,capture_id,format_version,revision,phase,metadata_json,old_builtin_tool_names_json,old_compiled_catalog_fingerprint,new_compiled_catalog_fingerprint,old_effective_tools_fingerprint,new_effective_tools_fingerprint) VALUES(?1,?2,?3,0,'preparing',?4,?5,?6,?7,?8,?9)",params![id,m.capture_id,RESTART_FORMAT_VERSION,encode(&m)?,encode(&m.old_builtin_tool_names)?,m.old_compiled_catalog_fingerprint,m.new_compiled_catalog_fingerprint,m.old_effective_tools_fingerprint,m.new_effective_tools_fingerprint])?;
+        conn.execute(
+            "INSERT INTO restart_transactions(
+                restart_id,capture_id,format_version,revision,phase,metadata_json,
+                old_builtin_tool_names_json,old_compiled_catalog_fingerprint,new_compiled_catalog_fingerprint,
+                old_effective_tools_fingerprint,new_effective_tools_fingerprint,purpose,config_identity,db_identity,
+                old_epoch,old_build,handoff_version,snapshot_version,storage_version,
+                successor_epoch,successor_build,target_identity)
+             VALUES(?1,?2,?3,0,'preparing',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            params![
+                id, m.capture_id, RESTART_FORMAT_VERSION, encode(&m)?, encode(&m.old_builtin_tool_names)?,
+                m.old_compiled_catalog_fingerprint, m.new_compiled_catalog_fingerprint,
+                m.old_effective_tools_fingerprint, m.new_effective_tools_fingerprint, m.purpose_tag(),
+                m.config_identity, database_identity, m.old_epoch, m.old_build, m.handoff_version,
+                m.snapshot_version, m.storage_version, target.map(|t| t.successor_epoch),
+                target.map(|t| &t.successor_build), target.map(|t| &t.target_identity)
+            ],
+        )?;
         return load(conn, id)?.ok_or_else(|| invalid("restart create missing"));
     }
     let mut tx = load(conn, id)?.ok_or_else(|| invalid("missing restart transaction"))?;
@@ -426,24 +516,20 @@ pub(super) fn mutate(
         RestartMutation::BootProgress(progress) => {
             handoff::save_boot_progress(conn, &tx, &progress)?
         }
-        RestartMutation::BeginCapture(mut members) => {
+        RestartMutation::BeginCapture(members) => {
+            if tx.metadata.planned_target().is_none() {
+                return Err(invalid("clean stop requires a complete inventory"));
+            }
+            begin_capture(conn, &tx, members)?;
+            tx.phase = RestartPhase::Capturing;
+        }
+        RestartMutation::BeginCleanCapture {
+            expected,
+            inventory,
+        } => {
             phase(tx.phase, RestartPhase::Preparing)?;
-            members.sort_by(|a, b| a.run_id.cmp(&b.run_id));
-            exact_json(&encode(&members)?)?;
-            let ids: BTreeSet<_> = members.iter().map(|m| m.run_id.as_str()).collect();
-            if ids.len() != members.len() {
-                return Err(invalid("duplicate expected member"));
-            }
-            for m in &members {
-                if !ids.contains(m.root_run_id.as_str()) || m.incarnation.is_empty() {
-                    return Err(invalid("invalid expected member"));
-                }
-                conn.execute("INSERT INTO restart_expected_members(restart_id,run_id,root_run_id,member_json) VALUES(?1,?2,?3,?4)",params![id,m.run_id,m.root_run_id,encode(m)?])?;
-            }
-            conn.execute(
-                "UPDATE restart_transactions SET expected_digest=?2 WHERE restart_id=?1",
-                params![id, restart_digest(&members)?],
-            )?;
+            clean_stop::save_inventory(conn, &tx, &expected, inventory)?;
+            begin_capture(conn, &tx, expected)?;
             tx.phase = RestartPhase::Capturing;
         }
         RestartMutation::SaveComponent(record) => {
@@ -503,6 +589,9 @@ pub(super) fn mutate(
         RestartMutation::Commit => {
             phase(tx.phase, RestartPhase::Capturing)?;
             validate_capture(conn, &tx)?;
+            if tx.metadata.purpose == RestartPurpose::CleanStop {
+                clean_stop::validate_inventory(conn, &tx)?;
+            }
             let digest = manifest_digest(conn, &tx)?;
             conn.execute(
                 "UPDATE restart_transactions SET manifest_digest=?2 WHERE restart_id=?1",
@@ -512,6 +601,9 @@ pub(super) fn mutate(
         }
         RestartMutation::Arm { nonce_hash } => {
             phase(tx.phase, RestartPhase::Committed)?;
+            if tx.metadata.planned_target().is_none() {
+                return Err(invalid("only planned exec can arm a handoff ticket"));
+            }
             validate_capture(conn, &tx)?;
             if nonce_hash.is_empty() {
                 return Err(invalid("empty handoff nonce"));
@@ -529,10 +621,14 @@ pub(super) fn mutate(
             successor_build,
         } => {
             phase(tx.phase, RestartPhase::Armed)?;
+            let target = tx
+                .metadata
+                .planned_target()
+                .ok_or_else(|| invalid("not a planned exec"))?;
             if tx.ticket_nonce_hash.as_deref() != Some(&nonce_hash)
-                || tx.metadata.successor_epoch != successor_epoch
+                || target.successor_epoch != successor_epoch
                 || tx.metadata.config_identity != config_identity
-                || tx.metadata.successor_build != successor_build
+                || target.successor_build != successor_build
             {
                 return Err(invalid("handoff ticket mismatch"));
             }
@@ -541,9 +637,17 @@ pub(super) fn mutate(
                 return Err(invalid("restart manifest digest changed"));
             }
             conn.execute(
-                "UPDATE restart_transactions SET adopted_epoch=?2 WHERE restart_id=?1",
-                params![id, successor_epoch],
+                "UPDATE restart_transactions SET adopted_epoch=?2, adopted_build=?3 WHERE restart_id=?1",
+                params![id, successor_epoch, successor_build],
             )?;
+            tx.phase = RestartPhase::Adopted;
+        }
+        RestartMutation::SealCleanStop { capture_digest, .. } => {
+            clean_stop::seal(conn, &tx, &capture_digest)?;
+            tx.phase = RestartPhase::Sealed;
+        }
+        RestartMutation::AdoptCleanStop { seal_digest, boot } => {
+            clean_stop::adopt(conn, &tx, &seal_digest, &boot)?;
             tx.phase = RestartPhase::Adopted;
         }
         RestartMutation::Dispose {
@@ -657,6 +761,36 @@ pub(super) fn mutate(
     if conn.execute("UPDATE restart_transactions SET phase=?2,revision=revision+1 WHERE restart_id=?1 AND revision=?3",params![id,tag(&tx.phase)?,expected_revision])?!=1 {return Err(invalid("restart revision changed during mutation"))}
     load(conn, id)?.ok_or_else(|| invalid("restart update missing"))
 }
+
+fn begin_capture(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    mut members: Vec<RestartExpectedMember>,
+) -> Result<(), StorageError> {
+    phase(tx.phase, RestartPhase::Preparing)?;
+    members.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    exact_json(&encode(&members)?)?;
+    let ids: BTreeSet<_> = members.iter().map(|m| m.run_id.as_str()).collect();
+    if ids.len() != members.len() {
+        return Err(invalid("duplicate expected member"));
+    }
+    let id = &tx.metadata.restart_id;
+    for m in &members {
+        if m.run_id.is_empty() || !ids.contains(m.root_run_id.as_str()) || m.incarnation.is_empty()
+        {
+            return Err(invalid("invalid expected member"));
+        }
+        conn.execute(
+            "INSERT INTO restart_expected_members(restart_id,run_id,root_run_id,member_json) VALUES(?1,?2,?3,?4)",
+            params![id, m.run_id, m.root_run_id, encode(m)?],
+        )?;
+    }
+    conn.execute(
+        "UPDATE restart_transactions SET expected_digest=?2 WHERE restart_id=?1",
+        params![id, restart_digest(&members)?],
+    )?;
+    Ok(())
+}
 fn fail(conn: &Connection, id: &str, reason: &str) -> Result<(), StorageError> {
     if reason.len() > 2048 {
         return Err(invalid("restart reason too long"));
@@ -701,6 +835,9 @@ fn manifest_digest(conn: &Connection, tx: &RestartTransaction) -> Result<String,
     )
 }
 fn validate_capture(conn: &Connection, tx: &RestartTransaction) -> Result<(), StorageError> {
+    if tx.expected_digest.as_ref() != Some(&restart_digest(&tx.expected)?) {
+        return Err(invalid("restart expected digest changed"));
+    }
     let mut actual = BTreeSet::new();
     for c in &tx.components {
         let m =
@@ -722,10 +859,72 @@ fn validate_capture(conn: &Connection, tx: &RestartTransaction) -> Result<(), St
                 return Err(invalid("captured member differs from expected"));
             }
             super::evidence(conn, member, member.intent_revision)?;
+            validate_follow_up_cut(conn, expected)?;
         }
     }
     if actual != tx.expected.iter().map(|m| m.run_id.clone()).collect() {
         return Err(invalid("incomplete restart capture"));
+    }
+    Ok(())
+}
+
+fn validate_follow_up_cut(
+    conn: &Connection,
+    expected: &RestartExpectedMember,
+) -> Result<(), StorageError> {
+    let ids = &expected.pending_follow_up_ids;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let snapshot = crate::repo::run_context::get(conn, &expected.run_id)?
+        .ok_or_else(|| invalid("pending follow-up snapshot missing"))?;
+    let delivered: BTreeSet<String> = decode(&snapshot.host_inputs_json)?;
+    let receipts = crate::repo::host_input_receipt::for_ids(conn, ids)?;
+    if expected
+        .snapshot
+        .as_ref()
+        .is_none_or(|receipt| !receipt.matches(&snapshot))
+        || ids.iter().any(|id| id.is_empty() || delivered.contains(id))
+        || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        || receipts.len() != ids.len()
+        || receipts.iter().any(|receipt| {
+            receipt.run_id != expected.run_id
+                || receipt.root_run_id != expected.root_run_id
+                || receipt.status != crate::HostInputStatus::Accepted
+                || receipt.provenance != crate::HostInputProvenance::User
+        })
+    {
+        return Err(invalid("pending follow-up receipt changed"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_activation_follow_ups(
+    conn: &Connection,
+    manifest: &RecoveryManifestRecord,
+) -> Result<(), StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT run_id,member_json FROM restart_expected_members WHERE manifest_id=?1 ORDER BY run_id",
+    )?;
+    let rows = statement.query_map([&manifest.manifest_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, json) = row?;
+        let expected: RestartExpectedMember = decode(&json)?;
+        let member = manifest
+            .members
+            .iter()
+            .find(|m| m.run_id == id)
+            .ok_or_else(|| invalid("pending follow-up member missing"))?;
+        if expected.run_id != id
+            || expected.incarnation != member.incarnation
+            || expected.intent_revision != member.intent_revision
+            || expected.snapshot != member.snapshot
+        {
+            return Err(invalid("pending follow-up member changed"));
+        }
+        validate_follow_up_cut(conn, &expected)?;
     }
     Ok(())
 }

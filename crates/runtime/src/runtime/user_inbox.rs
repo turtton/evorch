@@ -349,6 +349,22 @@ impl UserInbox {
                 .contains(&seq)
     }
 
+    /// The drained old incarnation's pending IDs, ordered by enqueue, not by
+    /// receipt timestamp. Consumed and withdrawn prompts stay out of the cut.
+    pub(super) fn pending_prompt_ids(&self) -> Vec<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids: Vec<_> = state
+            .prompts
+            .iter()
+            .filter(|(_, seq)| state.pending.contains(seq))
+            .collect();
+        ids.sort_unstable_by_key(|(_, seq)| **seq);
+        ids.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// Serialize with sends/sealing and context adoption. If persistence fails,
     /// leave the input pending; callers must not remove its GUI row.
     pub(crate) fn withdraw(

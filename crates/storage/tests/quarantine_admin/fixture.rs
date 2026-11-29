@@ -146,10 +146,14 @@ impl Fixture {
             capture_id: CAPTURE.into(),
             config_identity: "config".into(),
             old_epoch: 1,
-            successor_epoch: 2,
             old_build: "old".into(),
-            successor_build: "new".into(),
-            target_identity: "target".into(),
+            purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+                storage::recovery::restart::PlannedTarget {
+                    successor_epoch: 2,
+                    successor_build: "new".into(),
+                    target_identity: "target".into(),
+                },
+            ),
             handoff_version: 1,
             snapshot_version: 1,
             storage_version: 71,
@@ -176,6 +180,7 @@ impl Fixture {
                 thread_id: threads.then(|| run.into()),
                 intent_revision: 0,
                 snapshot: None,
+                pending_follow_up_ids: Vec::new(),
                 lane_id: None,
             };
             sql.execute(

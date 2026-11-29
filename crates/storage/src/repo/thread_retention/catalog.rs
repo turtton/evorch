@@ -45,6 +45,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ),
     ("restart_components", Keep, "durable component dispositions"),
     (
+        "restart_excluded_members",
+        Keep,
+        "clean stop lane fallback exclusion",
+    ),
+    (
         "restart_learning_inventory",
         Keep,
         "restart learning ownership evidence",

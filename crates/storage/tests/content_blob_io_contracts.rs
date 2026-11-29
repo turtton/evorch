@@ -428,6 +428,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v85.sql"),
                     include_str!("../undo/undo_v84.sql"),
                     include_str!("../undo/undo_v83.sql"),
                     include_str!("../undo/undo_v82.sql"),
@@ -544,6 +545,7 @@ fn owner_free_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v85.sql"),
                 include_str!("../undo/undo_v84.sql"),
                 include_str!("../undo/undo_v83.sql"),
                 include_str!("../undo/undo_v82.sql"),

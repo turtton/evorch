@@ -168,7 +168,10 @@ fn product_success(
     })?;
     let tx = database.restart_transaction("predecessor")?.unwrap();
     assert!(tx.ready_at_ms.is_some());
-    assert_eq!(tx.adopted_epoch, Some(tx.metadata.successor_epoch));
+    assert_eq!(
+        tx.adopted_epoch,
+        Some(tx.metadata.planned_target().unwrap().successor_epoch)
+    );
     if case == "product_exec" {
         let artifact = test_support::product_artifact::require_from_env();
         assert_eq!(
@@ -176,7 +179,10 @@ fn product_success(
             artifact.exe.canonicalize()?
         );
         let record = identity.read_record()?.unwrap();
-        assert_eq!(record.epoch, tx.metadata.successor_epoch);
+        assert_eq!(
+            record.epoch,
+            tx.metadata.planned_target().unwrap().successor_epoch
+        );
         product::hello(&record.socket, Some(record.epoch), identity.identity());
         // No capture in the successor incarnation: TERM remains ordinary exit0.
         product::term(&child);

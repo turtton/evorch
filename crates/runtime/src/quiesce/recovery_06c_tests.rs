@@ -440,10 +440,14 @@ async fn storage_prepared_proof_does_not_authorize_a_corrupt_runtime_root() {
                 capture_id: "corrupt-runtime-root/capture".into(),
                 config_identity: "fixture-config".into(),
                 old_epoch: 1,
-                successor_epoch: 2,
                 old_build: "fixture-build".into(),
-                successor_build: "fixture-build".into(),
-                target_identity: "fixture-target".into(),
+                purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+                    storage::recovery::restart::PlannedTarget {
+                        successor_epoch: 2,
+                        successor_build: "fixture-build".into(),
+                        target_identity: "fixture-target".into(),
+                    },
+                ),
                 handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
                 snapshot_version: 1,
                 storage_version: 62,
@@ -466,6 +470,7 @@ async fn storage_prepared_proof_does_not_authorize_a_corrupt_runtime_root() {
                 thread_id: record.thread.clone(),
                 intent_revision: member.intent_revision,
                 snapshot: member.snapshot.clone(),
+                pending_follow_up_ids: Vec::new(),
                 lane_id: None,
             }]),
         )

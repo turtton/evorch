@@ -90,7 +90,7 @@ async fn probes_same_wrapper_and_rejects_invalid_limits_output_build_and_symlink
     let d = target.description();
     assert_eq!(d.tool_catalog, "fixture-catalog-v1");
     assert_eq!(d.elf_path, fixture());
-    d.require(1, 1, 62, 1, &format!("linux-{}", std::env::consts::ARCH))
+    d.require(1, 1, 1, 62, 1, &format!("linux-{}", std::env::consts::ARCH))
         .unwrap();
     target.reprobe(ProbeLimits::default()).await.unwrap();
     for behavior in ["invalid", "large", "wrong-build"] {
@@ -107,7 +107,7 @@ async fn probes_same_wrapper_and_rejects_invalid_limits_output_build_and_symlink
         .unwrap();
     assert!(
         old.description()
-            .require(1, 1, 62, 1, &old.description().platform)
+            .require(1, 1, 1, 62, 1, &old.description().platform)
             .is_err()
     );
     let link = dir.path().join("link");
@@ -399,6 +399,7 @@ async fn configured_target_freezes_selection_and_checks_all_three_boundaries() {
     let platform = format!("linux-{}", std::env::consts::ARCH);
     let requirements = || TargetRequirements {
         handoff: 1,
+        restart: 1,
         snapshot: 1,
         storage_schema: 63,
         protocol: 1,
@@ -490,6 +491,7 @@ async fn resolved_target_rejects_a_symlinked_parent_that_escapes_the_build_outpu
         &current,
         TargetRequirements {
             handoff: 1,
+            restart: 1,
             snapshot: 1,
             storage_schema: 63,
             protocol: 1,
@@ -538,6 +540,7 @@ async fn capture_reprobe_does_not_launch_after_an_entry_or_elf_was_replaced() {
                 &current,
                 TargetRequirements {
                     handoff: 1,
+                    restart: 1,
                     snapshot: 1,
                     storage_schema: 63,
                     protocol: 1,
@@ -600,6 +603,7 @@ async fn fixed_target_capture_reprobes_the_wrapper_and_rejects_a_changed_elf_sel
         &current,
         TargetRequirements {
             handoff: 1,
+            restart: 1,
             snapshot: 1,
             storage_schema: 63,
             protocol: 1,

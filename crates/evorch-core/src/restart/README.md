@@ -30,6 +30,29 @@ scratch retention. The header-scan fault tests supplement (do not replace) the
 real old-build cutover fixture required before merge. No owner removal is a
 provider-input cache boundary.
 
+## PR3a: persisted evidence is not permission to resume
+
+Restart format 4 separates `PlannedExec` (reserved target and successor,
+inherited lifetime lock and single-use ticket) from `CleanStop` (no target,
+ticket or reserved successor). Snapshot format 5 binds typed shutdown
+evidence to the completed tool wave; it does not persist approval tokens or
+approval authority. Planned handoff probes require both exact format versions
+before capture. Old records can be diagnosed and quarantined by their
+relational headers without interpreting an old execution recipe.
+
+Planned successors stage the captured pending follow-ups in the new inbox and
+channel before making the whole graph active. The cut records only ordered IDs;
+the intent contains the payload and the original receipt remains authoritative.
+It is not a replay of the submission ledger.
+
+The storage writer can persist and consume a clean seal in fixtures. A capture
+commit is not a seal: the same writer must acknowledge its Barrier before
+committing the seal, and consuming it is a separate CAS against a unique
+candidate and the boot identity. Partial captures and planned Armed rows
+cannot use this path. **No signal, shutdown or startup path emits or consumes
+a clean seal in this change.** Cold startup still quarantines captured
+work, including a complete clean seal, and does not invoke the provider.
+
 ---
 
 # D-3a2 B1/B2a: distribution and additive ownership API

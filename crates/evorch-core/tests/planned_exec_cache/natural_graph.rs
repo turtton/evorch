@@ -7,10 +7,29 @@ use runtime::quiesce::{RecoveryRecipe, ResumeIntent, ResumePolicy, RunRecoveryRe
 use std::collections::BTreeMap;
 
 const ENV: &str = "EVORCH_TEST_CACHE_NATURAL_GRAPH";
+const FOLLOW_UP: &str = "EVORCH_TEST_CACHE_NATURAL_GRAPH_FOLLOW_UP";
 const DELEGATE: &str = "original-delegate";
+const PENDING: [(&str, &str); 3] = [
+    (
+        "f0000000-0000-4000-8000-000000000001",
+        "pending follow-up: withdrawn",
+    ),
+    (
+        "f0000000-0000-4000-8000-000000000002",
+        "pending follow-up: first",
+    ),
+    (
+        "f0000000-0000-4000-8000-000000000003",
+        "pending follow-up: second",
+    ),
+];
 
 pub(super) fn selected() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
+}
+
+fn follow_ups_selected() -> bool {
+    std::env::var_os(FOLLOW_UP).is_some_and(|v| v == "1")
 }
 
 pub(super) fn configure(command: &mut OsCommand) -> &mut OsCommand {
@@ -54,11 +73,17 @@ pub(super) async fn prepare(
     core: &RestartCoordinator,
     mut provider_events: event_bus::EventReceiver,
 ) -> (runtime::RunId, Vec<(u64, u64)>, RestartId) {
+    let follow_ups = follow_ups_selected();
+    let role = if follow_ups {
+        runtime::Role::Worker
+    } else {
+        runtime::Role::Orchestrator
+    };
     let run = host
         .runtime
         .delegate_chat(
             "cache-thread",
-            runtime::Role::Orchestrator,
+            role,
             "Preserve this exact prefix and the tool result".into(),
             runtime::RunConfig {
                 project_root: Some(root.to_path_buf()),
@@ -80,13 +105,13 @@ pub(super) async fn prepare(
             thread_id: "cache-thread".into(),
             project_root: Some(root.to_string_lossy().into_owned()),
             root_run_id: Some(run.to_string()),
-            chat_role: Some(runtime::Role::Orchestrator.name().into()),
+            chat_role: Some(role.name().into()),
             ..Default::default()
         })
         .unwrap();
     force::shell_entered(root).await;
     let mut usage = Vec::new();
-    while usage.len() < 2 {
+    while usage.len() < if follow_ups { 1 } else { 2 } {
         if let event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
             input_tokens,
             cache_read_tokens,
@@ -102,10 +127,10 @@ pub(super) async fn prepare(
         .unwrap()
         .into_iter()
         .find(|intent| intent.parent_run_id == Some(run))
-        .unwrap()
-        .run_id;
-    let recipes = [run, child]
-        .into_iter()
+        .map(|intent| intent.run_id);
+    assert_eq!(child.is_none(), follow_ups);
+    let recipes = std::iter::once(run)
+        .chain(child)
         .map(|run| {
             (
                 run,
@@ -120,7 +145,7 @@ pub(super) async fn prepare(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    {
+    if let Some(child) = child {
         let _clock = force::pause_for_predecessor();
         let id = core
             .request_planned_with_policy(
@@ -149,7 +174,31 @@ pub(super) async fn prepare(
     while core.current_preparation_stage() != PreparationStage::SafePoints {
         changes.changed().await.unwrap();
     }
-    assert!(core.snapshot().blockers.iter().any(|b| b.run == child));
+    assert!(
+        core.snapshot()
+            .blockers
+            .iter()
+            .any(|b| b.run == child.unwrap_or(run))
+    );
+    if follow_ups {
+        for (id, text) in PENDING {
+            host.runtime
+                .send_user_input(run, text.into(), Some(id.into()))
+                .unwrap();
+        }
+        let ids = PENDING.map(|(id, _)| id.to_owned());
+        let receipts = host
+            .composition
+            .storage_writer
+            .host_input_receipts(&ids)
+            .unwrap();
+        assert_eq!(receipts.len(), ids.len());
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r.status == storage::HostInputStatus::Accepted)
+        );
+    }
     // The original shell exits and drains under its original call ID.
     force::release_shell(root).await;
     core.wait_sealed(id).await.unwrap();
@@ -160,7 +209,14 @@ pub(super) async fn prepare(
         .into_iter()
         .find(|intent| intent.run_id == run)
         .unwrap();
-    assert_checkpoints(&host.runtime, &intent, child);
+    if let Some(child) = child {
+        assert_checkpoints(&host.runtime, &intent, child);
+    } else {
+        assert_eq!(
+            intent.checkpoint.unwrap().boundary,
+            CheckpointBoundary::ToolsApplied
+        );
+    }
     (run, usage, id)
 }
 
@@ -318,19 +374,34 @@ pub(super) fn usage_after(root: &Path, before: &Value, run: &str) -> Vec<(u64, u
 }
 
 pub(crate) async fn check() {
-    check_case(false).await;
+    check_case(false, false).await;
 }
 
 pub(crate) async fn check_skipped() {
-    check_case(true).await;
+    check_case(true, false).await;
 }
 
-async fn check_case(skip_call: bool) {
+pub(crate) async fn check_follow_ups() {
+    check_case(false, true).await;
+}
+
+async fn check_case(skip_call: bool, follow_ups: bool) {
     let root = tempfile::tempdir().unwrap();
     let sockets = test_socket_dir::SocketDir::new();
     let (mut scripts, held_call, release) = if skip_call {
         let (scripts, call, release) = skipped_handoff::scripts(root.path());
         (scripts, Some(call), release)
+    } else if follow_ups {
+        let (shell, held, release) = force::scripts(root.path());
+        (
+            vec![
+                shell,
+                held,
+                ScriptedResponse::text_stream("follow-ups", "mock-model", ["received both inputs"]),
+            ],
+            None,
+            release,
+        )
     } else {
         let (scripts, release) = scripts(root.path());
         (scripts, None, release)
@@ -367,6 +438,7 @@ async fn check_case(skip_call: bool) {
             .env("EVORCH_EXEC_CACHE_OLD_CATALOG", "0")
             .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
             .env("EVORCH_EXEC_CACHE_MCP", "0")
+            .env(FOLLOW_UP, if follow_ups { "1" } else { "0" })
             .env("XDG_RUNTIME_DIR", sockets.path())
             .env("XDG_STATE_HOME", sockets.path().join("state"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
@@ -421,9 +493,22 @@ async fn check_case(skip_call: bool) {
         .await
         .unwrap();
     let run = before["run"].as_str().unwrap();
+    let withdraw = |id| {
+        Command::Conversation(ConversationCommand::WithdrawFollowUp(WithdrawFollowUp {
+            thread: ThreadId::new("cache-thread").unwrap(),
+            run: RunId::new(run).unwrap(),
+            submission_id: SubmissionId::new(id).unwrap(),
+        }))
+    };
+    if follow_ups {
+        client.command(withdraw(PENDING[0].0)).await.unwrap();
+    }
     release.release();
     waiting(&client, &mut subscription, run).await;
-    let reply = client.command(send("reuse")).await.unwrap();
+    if follow_ups {
+        assert!(client.command(withdraw(PENDING[1].0)).await.is_err());
+    }
+    let reply = client.command(send_as("reuse", follow_ups)).await.unwrap();
     assert_eq!(reply.run_id.unwrap().as_str(), run);
     waiting(&client, &mut subscription, run).await;
     subscription.unsubscribe().await.unwrap();
@@ -450,7 +535,10 @@ async fn check_case(skip_call: bool) {
     ));
     assert!(tx.ready_at_ms.is_some());
     assert_eq!(tx.metadata.old_build, predecessor);
-    assert_eq!(tx.metadata.successor_build, successor);
+    assert_eq!(
+        tx.metadata.planned_target().unwrap().successor_build,
+        successor
+    );
     db.validate_restart_capture_digest("exec-cache").unwrap();
     let member = tx.expected.iter().find(|m| m.run_id == run).unwrap();
     let (evidence, consumed) = db
@@ -469,6 +557,65 @@ async fn check_case(skip_call: bool) {
     assert_eq!(mock.remaining_scripts(), 0);
     if skip_call {
         skipped_handoff::assert_preserved(&requests, &before, root.path());
+    } else if follow_ups {
+        let [old, first, delivered, reuse] = &requests[..] else {
+            panic!("expected one source request and three successor requests");
+        };
+        for (previous, next) in [(old, first), (first, delivered), (delivered, reuse)] {
+            assert_append_only(CacheProtocol::OpenAi, previous, next).unwrap();
+        }
+        assert!(results(old, force::CALL).is_empty());
+        let result = results(first, force::CALL);
+        assert_eq!(result.len(), 1);
+        assert_eq!(results(delivered, force::CALL), result);
+        assert_eq!(results(reuse, force::CALL), result);
+        force::assert_effect_once(root.path());
+        let usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();
+        let after = usage_after(root.path(), &before, run);
+        assert_eq!(after.len(), 3);
+        assert!(usage[0].0 > 0);
+        assert_eq!(
+            [after[0].1, after[1].1, after[2].1],
+            [usage[0].0, after[0].0, after[1].0]
+        );
+        assert_eq!(member.pending_follow_up_ids, PENDING.map(|(id, _)| id));
+        let ids = PENDING.map(|(id, _)| id.to_owned());
+        let receipts = db.host_input_receipts(&ids).unwrap();
+        assert_eq!(receipts.len(), ids.len());
+        for (i, (id, text)) in PENDING.into_iter().enumerate() {
+            let receipt = receipts
+                .iter()
+                .find(|receipt| receipt.prompt_id == id)
+                .unwrap();
+            let expected = if i == 0 {
+                storage::HostInputStatus::Withdrawn
+            } else {
+                storage::HostInputStatus::Delivered
+            };
+            assert_eq!(receipt.status, expected);
+            let count = |request: &Value| {
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "user" && m["content"].to_string().contains(text))
+                    .count()
+            };
+            assert_eq!([count(old), count(first)], [0, 0]);
+            assert_eq!([count(delivered), count(reuse)], [usize::from(i != 0); 2]);
+        }
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let find = |i: usize| {
+            messages
+                .iter()
+                .position(|m| m["content"].to_string().contains(PENDING[i].1))
+                .unwrap()
+        };
+        assert!(find(1) <= find(2));
+        if find(1) == find(2) {
+            let content = messages[find(1)]["content"].to_string();
+            assert!(content.find(PENDING[1].1).unwrap() < content.find(PENDING[2].1).unwrap());
+        }
     } else {
         assert_graph(&db, &tx, &requests, &before, root.path());
     }

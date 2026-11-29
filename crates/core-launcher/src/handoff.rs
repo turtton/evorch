@@ -39,6 +39,7 @@ pub struct HandoffDescription {
     pub elf_path: PathBuf,
     pub build_identity: String,
     pub handoff_format: u32,
+    pub restart_format: u32,
     pub snapshot_format: u32,
     pub schema: SchemaRange,
     pub protocol: u32,
@@ -49,16 +50,18 @@ impl HandoffDescription {
     /// Used by a self-description entry *before* all ordinary initialization.
     pub fn for_running(
         handoff_format: u32,
+        restart_format: u32,
         snapshot_format: u32,
         schema: SchemaRange,
         protocol: u32,
         tool_catalog: String,
     ) -> io::Result<Self> {
         Ok(Self {
-            version: 1,
+            version: 2,
             elf_path: std::env::current_exe()?,
             build_identity: running_elf_identity()?,
             handoff_format,
+            restart_format,
             snapshot_format,
             schema,
             protocol,
@@ -69,12 +72,14 @@ impl HandoffDescription {
     pub fn require(
         &self,
         handoff: u32,
+        restart: u32,
         snapshot: u32,
         schema: u32,
         protocol: u32,
         platform: &str,
     ) -> io::Result<()> {
         if self.handoff_format != handoff
+            || self.restart_format != restart
             || self.snapshot_format != snapshot
             || schema < self.schema.minimum
             || schema > self.schema.maximum
@@ -89,8 +94,9 @@ impl HandoffDescription {
         Ok(())
     }
     fn validate(&self) -> io::Result<()> {
-        if self.version != 1
+        if self.version != 2
             || self.handoff_format == 0
+            || self.restart_format == 0
             || self.snapshot_format == 0
             || self.protocol == 0
             || self.schema.minimum > self.schema.maximum
@@ -352,6 +358,7 @@ mod tests {
     fn compatibility_checks_inclusive_schema_edges() {
         let d = HandoffDescription::for_running(
             1,
+            7,
             2,
             SchemaRange {
                 minimum: 3,
@@ -362,14 +369,15 @@ mod tests {
         )
         .unwrap();
         for schema in [3, 4, 5] {
-            d.require(1, 2, schema, 6, &d.platform).unwrap();
+            d.require(1, 7, 2, schema, 6, &d.platform).unwrap();
         }
         for schema in [2, 6] {
-            assert!(d.require(1, 2, schema, 6, &d.platform).is_err());
+            assert!(d.require(1, 7, 2, schema, 6, &d.platform).is_err());
         }
-        assert!(d.require(9, 2, 4, 6, &d.platform).is_err());
-        assert!(d.require(1, 9, 4, 6, &d.platform).is_err());
-        assert!(d.require(1, 2, 4, 9, &d.platform).is_err());
-        assert!(d.require(1, 2, 4, 6, "other").is_err());
+        assert!(d.require(9, 7, 2, 4, 6, &d.platform).is_err());
+        assert!(d.require(1, 8, 2, 4, 6, &d.platform).is_err());
+        assert!(d.require(1, 7, 9, 4, 6, &d.platform).is_err());
+        assert!(d.require(1, 7, 2, 4, 9, &d.platform).is_err());
+        assert!(d.require(1, 7, 2, 4, 6, "other").is_err());
     }
 }

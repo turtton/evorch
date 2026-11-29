@@ -190,6 +190,11 @@ impl AgentRuntime {
             .handle
             .validate_recovery_claim(paused.claim.claim_id.clone())
             .map_err(error)?;
+        let captured = if self.has_planned_restart_handoff() {
+            Some(self.read_adopted_restart(false)?)
+        } else {
+            None
+        };
         let mut candidates = Vec::new();
         let mut endpoints = Vec::new();
         let mut intents = Vec::new();
@@ -302,6 +307,37 @@ impl AgentRuntime {
                 return Err(error(
                     "recovery candidate failed startup or worker admission",
                 ));
+            }
+            if let Some(tx) = &captured {
+                let member = tx
+                    .expected
+                    .iter()
+                    .find(|member| member.run_id == id.to_string())
+                    .ok_or_else(|| error("pending follow-up capture member missing"))?;
+                if member.incarnation != source.intent.incarnation
+                    || member.intent_revision != source.record.intent_revision
+                    || member.snapshot != source.snapshot
+                    || member.root_run_id != source.record.root.to_string()
+                {
+                    return Err(error("pending follow-up capture member changed"));
+                }
+                let pending = store
+                    .with_database(|db| {
+                        super::super::follow_up_recovery::accepted(
+                            db,
+                            &source.intent,
+                            &member.root_run_id,
+                            source.bundle.as_ref().map(|b| &b.record),
+                        )
+                    })
+                    .map_err(error)?;
+                if !super::super::follow_up_recovery::matches(
+                    &member.pending_follow_up_ids,
+                    &pending,
+                ) {
+                    return Err(error("pending follow-up cut changed"));
+                }
+                super::super::follow_up_recovery::stage(&candidate, pending)?;
             }
             let model = models.current(self, id, &candidate.entry.config)?;
             if source

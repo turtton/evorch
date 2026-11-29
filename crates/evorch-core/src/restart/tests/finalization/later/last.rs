@@ -202,7 +202,8 @@ async fn cell_loaded(
     let (mut target, mut metadata) = target(dir.path()).await;
     metadata.config_identity = instance.identity.clone();
     metadata.old_epoch = backend.hello().instance_epoch.0;
-    metadata.successor_epoch = metadata.old_epoch.checked_add(1).unwrap();
+    metadata.planned_target_mut().unwrap().successor_epoch =
+        metadata.old_epoch.checked_add(1).unwrap();
     target = target.with_environment(FinalizationEnvironment::new(
         instance.clone(),
         crate::signal_test_entry::mask().clone(),

@@ -100,10 +100,14 @@ pub(crate) enum Write {
     RestartWriteFault {
         after_commit: bool,
     },
-    DiscardLegacy(RecoveryGraphHeader),
+    DiscardLegacy(Box<RecoveryGraphHeader>),
     RestartColdQuarantine {
         id: String,
         expected_revision: u64,
+    },
+    AmbiguousCleanStopQuarantine {
+        boot: restart::clean_stop::ColdBoot,
+        candidates: Vec<(String, u64)>,
     },
     RestartInvalidation {
         id: String,
@@ -383,7 +387,29 @@ fn graph_write_pause(after_commit: bool) {
     }
 }
 /// Every graph write is FULL-durable and atomic; no partial claim or consumption.
-pub(crate) fn write(conn: &Connection, command: Write) -> Result<Written, StorageError> {
+#[cfg(test)]
+fn write(conn: &Connection, command: Write) -> Result<Written, StorageError> {
+    write_after_barrier(conn, command, false)
+}
+
+pub(crate) fn write_after_barrier(
+    conn: &Connection,
+    command: Write,
+    barrier_acked: bool,
+) -> Result<Written, StorageError> {
+    let seal_commit = match &command {
+        Write::Restart {
+            mutation: restart::RestartMutation::SealCleanStop { commit, .. },
+            ..
+        } => {
+            if !barrier_acked {
+                return Err(invalid("clean stop seal requires same-writer Barrier ACK"));
+            }
+            commit.check()?;
+            Some(commit.clone())
+        }
+        _ => None,
+    };
     #[cfg(any(test, feature = "recovery-test-support"))]
     let restart_command = matches!(
         &command,
@@ -394,9 +420,10 @@ pub(crate) fn write(conn: &Connection, command: Write) -> Result<Written, Storag
             | Write::Restart { .. }
             | Write::RestartInvalidation { .. }
             | Write::RestartColdQuarantine { .. }
+            | Write::AmbiguousCleanStopQuarantine { .. }
     );
     #[cfg(any(test, feature = "recovery-test-support"))]
-    let graph_command = matches!(&command, Write::GraphControl(_));
+    let graph_command = matches!(&command, Write::GraphControl(_)) || seal_commit.is_some();
     let previous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     let result = (|| {
@@ -416,6 +443,10 @@ pub(crate) fn write(conn: &Connection, command: Write) -> Result<Written, Storag
                 expected_revision,
             } => {
                 restart::quarantine_cold(&tx, &id, expected_revision)?;
+                Written::Saved
+            }
+            Write::AmbiguousCleanStopQuarantine { boot, candidates } => {
+                restart::clean_stop::quarantine_ambiguous(&tx, &boot, &candidates)?;
                 Written::Saved
             }
             Write::RestartInvalidation {
@@ -482,7 +513,13 @@ pub(crate) fn write(conn: &Connection, command: Write) -> Result<Written, Storag
         if graph_command {
             graph_write_pause(false);
         }
+        if let Some(commit) = &seal_commit {
+            commit.acquire_commit()?;
+        }
         tx.commit()?;
+        if let Some(commit) = &seal_commit {
+            commit.mark_committed();
+        }
         #[cfg(any(test, feature = "recovery-test-support"))]
         if graph_command {
             graph_write_pause(true);

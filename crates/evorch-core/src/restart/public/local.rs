@@ -24,6 +24,7 @@ pub(super) struct CommandPlan {
 }
 pub struct Requirements {
     pub handoff: u32,
+    pub restart: u32,
     pub snapshot: u32,
     pub storage_schema: u32,
     pub protocol: u32,
@@ -167,6 +168,7 @@ impl LocalTargets {
     fn requirements(&self) -> TargetRequirements<'_> {
         TargetRequirements {
             handoff: self.requirements.handoff,
+            restart: self.requirements.restart,
             snapshot: self.requirements.snapshot,
             storage_schema: self.requirements.storage_schema,
             protocol: self.requirements.protocol,

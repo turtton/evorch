@@ -11,6 +11,23 @@ pub struct RestartHeader {
     pub format_version: u32,
     pub revision: u64,
     pub phase: RestartPhase,
+    pub authority: Option<RestartAuthorityHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartAuthorityHeader {
+    pub purpose: restart::RestartPurpose,
+    pub config_identity: String,
+    pub db_identity: String,
+    pub old_epoch: u64,
+    pub old_build: String,
+    pub handoff_version: u32,
+    pub snapshot_version: u32,
+    pub storage_version: u32,
+    pub seal_digest: Option<String>,
+    pub seal_revision: Option<u64>,
+    pub adopted_epoch: Option<u64>,
+    pub adopted_build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +91,10 @@ fn restart_headers(conn: &Connection) -> Result<Vec<RestartHeader>, StorageError
         .map(|id| restart_header(conn, id)?.ok_or_else(|| invalid("missing restart header")))
         .collect()
 }
-fn restart_header(conn: &Connection, id: &str) -> Result<Option<RestartHeader>, StorageError> {
+pub(super) fn restart_header(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RestartHeader>, StorageError> {
     let row = conn.query_row("SELECT capture_id,format_version,revision,phase FROM restart_transactions WHERE restart_id=?1", [id],
         |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?))).optional()?;
     row.map(|(capture_id, format_version, revision, phase)| {
@@ -85,9 +105,79 @@ fn restart_header(conn: &Connection, id: &str) -> Result<Option<RestartHeader>, 
             revision,
             phase: serde_json::from_value(serde_json::Value::String(phase))
                 .map_err(|_| invalid("invalid restart phase"))?,
+            authority: if format_version == RESTART_FORMAT_VERSION {
+                authority_header(conn, id)?
+            } else {
+                None
+            },
         })
     })
     .transpose()
+}
+
+fn authority_header(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RestartAuthorityHeader>, StorageError> {
+    let (purpose, epoch, build, target) = conn.query_row(
+        "SELECT purpose,successor_epoch,successor_build,target_identity FROM restart_transactions WHERE restart_id=?1",
+        [id],
+        |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let purpose = match (purpose.as_str(), epoch, build, target) {
+        ("planned_exec", Some(successor_epoch), Some(successor_build), Some(target_identity)) => {
+            restart::RestartPurpose::PlannedExec(restart::PlannedTarget {
+                successor_epoch,
+                successor_build,
+                target_identity,
+            })
+        }
+        ("clean_stop", None, None, None) => restart::RestartPurpose::CleanStop,
+        _ => return Ok(None),
+    };
+    let authority = conn.query_row(
+        "SELECT config_identity,db_identity,old_epoch,old_build,handoff_version,snapshot_version,
+                storage_version,seal_digest,seal_revision,adopted_epoch,adopted_build
+         FROM restart_transactions WHERE restart_id=?1",
+        [id],
+        |r| {
+            let (
+                Some(config_identity),
+                Some(db_identity),
+                Some(old_epoch),
+                Some(old_build),
+                Some(handoff_version),
+                Some(snapshot_version),
+                Some(storage_version),
+            ) = (
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            )
+            else {
+                return Ok(None);
+            };
+            Ok(Some(RestartAuthorityHeader {
+                purpose,
+                config_identity,
+                db_identity,
+                old_epoch,
+                old_build,
+                handoff_version,
+                snapshot_version,
+                storage_version,
+                seal_digest: r.get(7)?,
+                seal_revision: r.get(8)?,
+                adopted_epoch: r.get(9)?,
+                adopted_build: r.get(10)?,
+            }))
+        },
+    )?;
+    Ok(authority)
 }
 fn graph_header(conn: &Connection, id: &str) -> Result<RecoveryGraphHeader, StorageError> {
     let (schema_version, committed, superseded) = conn.query_row(
@@ -138,11 +228,12 @@ pub(super) fn discard_legacy(
 ) -> Result<(), StorageError> {
     let current = graph_header(conn, &expected.manifest_id)?;
     if current.is_current()
-        || current.schema_version != 1
+        || current.schema_version == 0
+        || current.schema_version > RECOVERY_SCHEMA_VERSION
         || current
             .restart
             .as_ref()
-            .is_some_and(|r| r.format_version != 1)
+            .is_some_and(|r| r.format_version == 0 || r.format_version > RESTART_FORMAT_VERSION)
     {
         return Err(invalid("not a legacy recovery graph"));
     }
@@ -242,7 +333,7 @@ mod tests {
         }
     }
     fn discard(db: &Database, header: &RecoveryGraphHeader) -> Result<(), StorageError> {
-        super::super::write(&db.conn, Write::DiscardLegacy(header.clone())).map(|_| ())
+        super::super::write(&db.conn, Write::DiscardLegacy(Box::new(header.clone()))).map(|_| ())
     }
     #[test]
     fn legacy_payload_is_row_local_and_explicit_discard_is_cas_idempotent() {

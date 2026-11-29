@@ -45,10 +45,14 @@ fn cohort(writer: &storage::StorageHandle, db: &Database, id: &str, origin: &Lea
                 capture_id: format!("capture/{id}"),
                 config_identity: origin.config_identity.clone().unwrap(),
                 old_epoch: 1,
-                successor_epoch: 2,
                 old_build: "old".into(),
-                successor_build: "new".into(),
-                target_identity: "target".into(),
+                purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+                    storage::recovery::restart::PlannedTarget {
+                        successor_epoch: 2,
+                        successor_build: "new".into(),
+                        target_identity: "target".into(),
+                    },
+                ),
                 handoff_version: 1,
                 snapshot_version: 1,
                 storage_version: 62,

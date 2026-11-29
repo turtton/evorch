@@ -210,6 +210,7 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
             thread_id: Some(thread.into()),
             intent_revision: 0,
             snapshot: None,
+            pending_follow_up_ids: Vec::new(),
             lane_id: None,
         });
     }
@@ -227,10 +228,14 @@ fn seed(root: &Path, identity: &ConfigIdentity, case: &str) {
         capture_id: CAPTURE.into(),
         config_identity: identity.identity().into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: build.clone(),
-        successor_build: build,
-        target_identity: "self".into(),
+        purpose: storage::recovery::restart::RestartPurpose::PlannedExec(
+            storage::recovery::restart::PlannedTarget {
+                successor_epoch: 2,
+                successor_build: build,
+                target_identity: "self".into(),
+            },
+        ),
         handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
         snapshot_version: 1,
         storage_version: schema,

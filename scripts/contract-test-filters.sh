@@ -29,6 +29,8 @@
 # with a pending child delivery, using the planned recovery fixture for that case.
 # Its cache scenarios include explicit retained delivery, retired history and
 # real exec with a still-undelivered child completion.
+# The same binary covers the restored host follow-up cut: successor withdrawal,
+# ordered delivery of the remaining inputs and reuse of the exact sent prefix.
 # Q2 recovery_disposal is an independent registration-only runtime/core leaf target.
 # Existing quiesce recovery_cache_tests and startup_recovery stay the input-derived
 # wire-prefix proof until the leaf adds its own scenarios.

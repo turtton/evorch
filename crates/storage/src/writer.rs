@@ -144,7 +144,10 @@ enum Command {
         crate::resume_intent::ResumeIntentRecord,
         IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,
     ),
-    Barrier(ReplyTx),
+    Barrier(
+        Option<crate::recovery::restart::clean_stop::SealCommit>,
+        ReplyTx,
+    ),
     Recovery(crate::recovery::Write, ReplyTx<crate::recovery::Written>),
     AppendIndexedNote(String, String, ReplyTx<crate::thread_index::NoteReceipt>),
     SaveSnapshotBundle(Box<crate::thread_index::SnapshotWrite>, SnapshotReplyTx),
@@ -1586,7 +1589,16 @@ impl StorageHandle {
     /// error. Stop/join business producers first so no command remains behind
     /// the ACK. The existing writer stays alive for Arm/readback/FailedClosed.
     pub fn barrier(&self) -> Result<(), StorageError> {
-        self.request(Command::Barrier)
+        self.request(|reply| Command::Barrier(None, reply))
+    }
+
+    /// The regular writer Barrier, qualified for one particular seal attempt.
+    /// Callers must observe this ACK before submitting that seal.
+    pub fn barrier_for_clean_stop(
+        &self,
+        permit: &crate::recovery::restart::clean_stop::SealCommit,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::Barrier(Some(permit.clone()), reply))
     }
 
     /// Run one maintenance tick: bounded 30-day diagnostic retention, thread start

@@ -222,7 +222,7 @@ pub(super) fn save(
 ) -> Result<(), StorageError> {
     phase(tx.phase, RestartPhase::Adopted)?;
     if e.old_build != tx.metadata.old_build
-        || e.new_build != tx.metadata.successor_build
+        || tx.adopted_build.as_ref() != Some(&e.new_build)
         || !tx
             .expected
             .iter()

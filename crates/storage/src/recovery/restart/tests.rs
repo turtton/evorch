@@ -1,6 +1,7 @@
 //! Synchronous failpoints distinguish rollback from lost acknowledgements.
 use super::*;
 use serde_json::json;
+mod clean_stop;
 mod handoff;
 mod waiting;
 fn metadata(id: &str) -> RestartMetadata {
@@ -9,10 +10,12 @@ fn metadata(id: &str) -> RestartMetadata {
         capture_id: format!("capture/{id}"),
         config_identity: "config".into(),
         old_epoch: 1,
-        successor_epoch: 2,
         old_build: "a".into(),
-        successor_build: "b".into(),
-        target_identity: "target".into(),
+        purpose: RestartPurpose::PlannedExec(PlannedTarget {
+            successor_epoch: 2,
+            successor_build: "b".into(),
+            target_identity: "target".into(),
+        }),
         handoff_version: 1,
         snapshot_version: 1,
         storage_version: 62,
@@ -59,6 +62,7 @@ fn expected(id: &str) -> RestartExpectedMember {
         thread_id: Some(format!("thread/{id}")),
         intent_revision: 0,
         snapshot: None,
+        pending_follow_up_ids: Vec::new(),
         lane_id: Some(id.into()),
     }
 }

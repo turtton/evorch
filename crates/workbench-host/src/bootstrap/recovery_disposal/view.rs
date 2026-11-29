@@ -145,7 +145,7 @@ fn phase(p: RestartPhase) -> RestartPhaseView {
     match p {
         RestartPhase::Preparing => RestartPhaseView::Preparing,
         RestartPhase::Capturing => RestartPhaseView::Capturing,
-        RestartPhase::Committed => RestartPhaseView::Committed,
+        RestartPhase::Committed | RestartPhase::Sealed => RestartPhaseView::Committed,
         RestartPhase::Armed => RestartPhaseView::Armed,
         RestartPhase::Adopted => RestartPhaseView::Adopted,
         RestartPhase::Completed => RestartPhaseView::Completed,
