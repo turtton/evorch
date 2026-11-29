@@ -94,7 +94,7 @@ fn seal_with(
 fn authority() -> SealCommit {
     let now = Instant::now();
     let mut permit = SealCommit::new(now + Duration::from_secs(75));
-    permit.clock = Some(Arc::new(move || now));
+    permit.clock = Some(std::sync::Arc::new(move || now));
     permit
 }
 
