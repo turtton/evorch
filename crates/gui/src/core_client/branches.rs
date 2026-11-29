@@ -19,7 +19,7 @@ use workbench_protocol::{
 
 use super::cache::Cache;
 use super::connection::{Action, NOT_SENT};
-use super::features::{Navigation, lanes::LanesFeature};
+use super::features::Navigation;
 use super::shell::Effect;
 
 /// A completed turn of a conversation, as the core names it: the run that completed it and
@@ -190,21 +190,17 @@ impl Branching {
 pub struct BranchView<'a> {
     pub project: &'a ProjectId,
     pub branching: &'a Branching,
-    /// The lanes the core listed or announced: a lane's thread offers no branching.
-    pub lanes: Option<&'a LanesFeature>,
 }
 
 impl BranchView<'_> {
-    /// Whether `thread` is a lane's thread as far as the projection says: an attached lane
-    /// names its lead in the thread's summary; a detached one has none and is told apart
-    /// only by the lanes the core listed or announced. The core refuses the rest by
-    /// itself (`BranchThread` of a lane's run), and the reason is shown.
+    /// Whether `thread` is a lane's thread, attached or detached: the core marks it in the
+    /// thread's summary (`ThreadSummary::lane`), so a lane opened cold, whose lead or
+    /// directory entry was never read, offers no branching either.
     pub fn is_lane(&self, cache: &Cache, thread: &ThreadId) -> bool {
         cache
             .threads
             .get(thread.as_str())
-            .is_some_and(|summary| summary.lead_thread.is_some())
-            || self.lanes.is_some_and(|lanes| lanes.is_lane_thread(thread))
+            .is_some_and(|summary| summary.lane)
     }
 }
 

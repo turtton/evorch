@@ -50,9 +50,12 @@ impl Pull {
 pub(in crate::core_client) enum Inheritance<'a> {
     /// Not a branch.
     None,
-    /// A branch whose own history is not all here: its rows come first, and what it
-    /// inherits is shown once they are.
+    /// A branch whose own first page is not here yet.
     Waiting,
+    /// A branch whose own history has older pages not read yet. What it inherits would sit
+    /// above the oldest of its own rows, so it is shown once those are read (scrolling up
+    /// reads them); the parent's pages are read meanwhile, apart from the scrolling.
+    OwnUnread,
     /// The rows of the ancestors through the branch point, and the thread whose older
     /// pages lie above them.
     Ready {
@@ -181,17 +184,12 @@ fn prefix<'a>(
     }
 }
 
-/// What `thread` inherits, and the page to read next for it.
-pub(in crate::core_client) fn inheritance<'a>(
-    cache: &'a Cache,
-    thread: &'a ThreadId,
-) -> Inheritance<'a> {
+/// What the ancestors of `thread` hold through its branch point, whether or not the
+/// thread's own history is all read.
+fn resolve<'a>(cache: &'a Cache, thread: &'a ThreadId) -> Inheritance<'a> {
     let Some(origin) = origin_of(cache, thread) else {
         return Inheritance::None;
     };
-    if cache.older.get(thread.as_str()) != Some(&None) {
-        return Inheritance::Waiting;
-    }
     match prefix(
         cache,
         &origin.parent_thread,
@@ -204,10 +202,27 @@ pub(in crate::core_client) fn inheritance<'a>(
     }
 }
 
+/// What `thread` shows above its own rows.
+pub(in crate::core_client) fn inheritance<'a>(
+    cache: &'a Cache,
+    thread: &'a ThreadId,
+) -> Inheritance<'a> {
+    if origin_of(cache, thread).is_none() {
+        return Inheritance::None;
+    }
+    match cache.older.get(thread.as_str()) {
+        None => Inheritance::Waiting,
+        Some(Some(_)) => Inheritance::OwnUnread,
+        Some(None) => resolve(cache, thread),
+    }
+}
+
 /// The page of an ancestor's history `thread`'s inherited rows wait for, to be asked for
-/// without the person's help.
+/// without the person's help: once the thread's own first page is in, however much of its
+/// own history is still unread.
 pub(in crate::core_client) fn pull(cache: &Cache, thread: &ThreadId) -> Option<Pull> {
-    match inheritance(cache, thread) {
+    cache.older.get(thread.as_str())?;
+    match resolve(cache, thread) {
         Inheritance::Reading(pull) => pull,
         _ => None,
     }
@@ -235,6 +250,11 @@ pub(super) fn inheritance_status(
                     effects.push(Effect::send(retry.clone().action()));
                 }
             });
+        }
+        Inheritance::OwnUnread => {
+            ui.label(muted(
+                "この会話の以前のメッセージは未読込です。上へスクロールすると読み込み、その上に継承した履歴を表示します",
+            ));
         }
         Inheritance::None | Inheritance::Waiting | Inheritance::Ready { .. } => {}
     }

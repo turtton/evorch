@@ -195,6 +195,7 @@ pub fn thread_changed(id: &str, cursor: EventCursor, title: &str) -> EventEnvelo
                 state: ThreadState::Idle,
                 lead_thread: None,
                 branch_origin: None,
+                lane: false,
                 revision: Revision(1),
                 updated_at: UnixMillis(0),
             },

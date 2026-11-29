@@ -2,10 +2,10 @@ use super::*;
 use crate::core_client::branches::Branching;
 use workbench_protocol::{ids::PageCursor, wire::Revision};
 
-fn thread(id: &str, origin: Option<(&str, &str, u64)>, lead: Option<&str>) -> ThreadSummary {
+fn thread(id: &str, origin: Option<(&str, &str, u64)>, lane: bool) -> ThreadSummary {
     serde_json::from_value(serde_json::json!({
         "id": id, "project": "p", "title": format!("title {id}"), "state": "idle",
-        "lead_thread": lead,
+        "lane": lane,
         "branch_origin": origin.map(|(parent, run, len)| serde_json::json!({
             "parent_thread": parent,
             "point": {"source_run_id": run, "context_len": len.to_string()},
@@ -56,7 +56,7 @@ fn cache_with_parent() -> Cache {
     let mut cache = Cache::default();
     cache
         .threads
-        .insert("parent".into(), thread("parent", None, None));
+        .insert("parent".into(), thread("parent", None, false));
     cache
         .runs
         .insert("run-p".into(), run("run-p", "parent", "worker", None));
@@ -67,7 +67,7 @@ fn cache_with_parent() -> Cache {
 fn add_branch(cache: &mut Cache, id: &str, parent: &str, run: &str, len: u64) {
     cache
         .threads
-        .insert(id.into(), thread(id, Some((parent, run, len)), None));
+        .insert(id.into(), thread(id, Some((parent, run, len)), false));
     cache.history_page(id, page(Vec::new(), None), false);
 }
 
@@ -131,7 +131,7 @@ fn an_old_branch_point_pulls_older_pages_until_it_is_found() {
     let mut cache = Cache::default();
     cache
         .threads
-        .insert("parent".into(), thread("parent", None, None));
+        .insert("parent".into(), thread("parent", None, false));
     cache
         .runs
         .insert("run-p".into(), run("run-p", "parent", "worker", None));
@@ -158,18 +158,48 @@ fn an_old_branch_point_pulls_older_pages_until_it_is_found() {
     assert_eq!(pull(&cache, &child), None);
 }
 
-// Given: a branch with older rows of its own that are not read
-// Then: it inherits nothing yet, so the inherited rows are not shown above a gap
+// Given: a branch whose own newest page fills the view and has older pages not read, and a
+//        parent whose pages are not read either
+// Then: nothing of the parent is shown above the gap, the gap is named, and the parent's
+//       pages are asked for one after another without any scrolling of the branch, until the
+//       branch point is found; once the branch's own older rows are read the rows appear
 #[test]
-fn a_branch_waits_for_its_own_history_before_showing_what_it_inherited() {
-    let mut cache = cache_with_parent();
+fn a_branch_with_unread_rows_of_its_own_still_reads_what_it_inherits() {
+    let mut cache = Cache::default();
+    cache
+        .threads
+        .insert("parent".into(), thread("parent", None, false));
+    cache
+        .runs
+        .insert("run-p".into(), run("run-p", "parent", "worker", None));
     add_branch(&mut cache, "child", "parent", "run-p", 2);
     cache.history_page(
         "child",
         page(vec![row("child", "run-c", 0, "user", None)], Some("older")),
         false,
     );
-    assert_eq!(inheritance(&cache, &id("child")), Inheritance::Waiting);
+    let (child, parent) = (id("child"), id("parent"));
+    assert_eq!(inheritance(&cache, &child), Inheritance::OwnUnread);
+    assert_eq!(pull(&cache, &child), Some(Pull::First(parent.clone())));
+    cache.history_requested("parent");
+    assert_eq!(pull(&cache, &child), None);
+    cache.history_page(
+        "parent",
+        page(parent_rows().split_off(3), Some("older")),
+        false,
+    );
+    assert_eq!(pull(&cache, &child), Some(Pull::Older(parent.clone())));
+    cache.older_asked("parent");
+    cache.history_page("parent", page(parent_rows()[..3].to_vec(), None), true);
+    assert_eq!(pull(&cache, &child), None);
+    assert_eq!(inheritance(&cache, &child), Inheritance::OwnUnread);
+    cache.history_page(
+        "child",
+        page(vec![row("child", "run-c", 0, "user", None)], None),
+        true,
+    );
+    let (rows, _) = ready(inheritance(&cache, &child));
+    assert_eq!(rows.last(), Some(&("run-p".to_string(), 2)));
 }
 
 fn with_child_turn(cache: &mut Cache, older: Option<&str>) {
@@ -239,10 +269,10 @@ fn an_unreadable_inheritance_is_reported_not_replaced() {
     add_branch(&mut cache, "orphan", "gone", "run-x", 2);
     cache
         .threads
-        .insert("a".into(), thread("a", Some(("b", "run-p", 2)), None));
+        .insert("a".into(), thread("a", Some(("b", "run-p", 2)), false));
     cache
         .threads
-        .insert("b".into(), thread("b", Some(("a", "run-p", 2)), None));
+        .insert("b".into(), thread("b", Some(("a", "run-p", 2)), false));
     cache.history_page("a", page(Vec::new(), None), false);
     cache.history_page("b", page(Vec::new(), None), false);
     for thread in ["elsewhere", "orphan", "a"] {
@@ -257,7 +287,7 @@ fn an_unreadable_inheritance_is_reported_not_replaced() {
     let mut cache = Cache::default();
     cache
         .threads
-        .insert("parent".into(), thread("parent", None, None));
+        .insert("parent".into(), thread("parent", None, false));
     add_branch(&mut cache, "child", "parent", "run-p", 2);
     cache.history_failed("parent");
     let retry = match inheritance(&cache, &id("child")) {
@@ -274,11 +304,7 @@ fn footers<'a>(
     project: &'a ProjectId,
     shown: &'a ThreadId,
 ) -> Footers<'a> {
-    let view = BranchView {
-        project,
-        branching,
-        lanes: None,
-    };
+    let view = BranchView { project, branching };
     Footers::new(cache, view, shown)
 }
 
@@ -302,7 +328,7 @@ fn the_versions_of_a_turn_are_its_owner_and_its_forks() {
     cache.threads.get_mut("foreign").unwrap().project = ProjectId::new("other").unwrap();
     cache
         .threads
-        .insert("rewind".into(), thread("rewind", None, None));
+        .insert("rewind".into(), thread("rewind", None, false));
     let (branching, project) = (Branching::default(), ProjectId::new("p").unwrap());
     let shown = id("parent");
     let footers = footers(&cache, &branching, &project, &shown);
@@ -336,7 +362,7 @@ fn only_a_completed_turn_of_a_root_chat_outside_a_lane_gets_a_footer() {
     }
     cache
         .threads
-        .insert("lane".into(), thread("lane", None, Some("lead")));
+        .insert("lane".into(), thread("lane", None, true));
     cache
         .runs
         .insert("run-lane".into(), run("run-lane", "lane", "worker", None));

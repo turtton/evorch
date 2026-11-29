@@ -534,7 +534,6 @@ impl TabViewer for Viewer<'_, '_> {
                 let branch = self.selection.project.as_ref().map(|project| BranchView {
                     project,
                     branching: self.io.branching,
-                    lanes: self.pass.lanes(),
                 });
                 conversation::show(
                     ui,

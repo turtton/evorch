@@ -686,60 +686,47 @@ fn a_rewind_thread_is_not_a_version() {
     assert!(screen.harness.query_by_label_contains("版 ").is_none());
 }
 
-// Given: a lane's thread (an attached one, then a detached one the core announced) with a
-//        completed turn of its own root run
-// Then: neither offers a branch
+// Given: the threads of an attached lane and of a detached one, each marked as a lane in its
+//        summary and holding a completed turn of its own root run; no lane was listed or
+//        announced to the lanes feature (a lane opened by a client that just connected)
+// Then: neither offers a branch, while the same thread without the mark does
 #[test]
-fn a_lane_thread_offers_no_branch() {
-    let lane_rows = turn("thr-4", "run-4", 0, "lane", 2);
+fn a_lane_thread_offers_no_branch_even_when_it_was_opened_cold() {
     let (mut screen, core) = world(
         &[],
-        &[("thr-4", lane_rows.clone()), ("thr-7", lane_rows)],
+        &[
+            ("thr-4", turn("thr-4", "run-4", 0, "lane", 2)),
+            ("thr-7", turn("thr-7", "run-7b", 0, "lane", 2)),
+        ],
         100,
     );
-    add_threads(&screen, &[], &[("run-4", "thr-4", "worker")]);
-    select(&mut screen, "thr-4");
+    add_threads(
+        &screen,
+        &[],
+        &[("run-4", "thr-4", "worker"), ("run-7b", "thr-7", "worker")],
+    );
+    let mark = |screen: &Screen, thread: &str, lane: bool| {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.threads.get_mut(thread).unwrap().lane = lane;
+    };
+    for thread in ["thr-4", "thr-7"] {
+        mark(&screen, thread, true);
+    }
     let mut ledger = Ledger::default();
-    drive(&mut screen, &core, &mut ledger);
-    assert!(shows(&screen, "lane reply"));
-    assert_eq!(footers(&screen), 0, "an attached lane's thread");
-
-    add_threads(&screen, &[], &[("run-7b", "thr-7", "worker")]);
-    {
-        let mut shared = screen.shared.lock().unwrap();
-        let lane = serde_json::from_value(json!({
-            "lane_id": "lane-7", "thread_id": "thr-7", "policy": "detached",
-            "management_revision": "5", "brief_revision": "2",
-            "objective_preview": "Migrate", "generation": "1", "start": "started",
-            "last_activity_at": "1", "revision": "1"}))
-        .unwrap();
-        shared
-            .features
-            .event(&workbench_protocol::events::UiEvent::Lanes(
-                workbench_protocol::namespaces::LanesEvent::LaneChanged {
-                    lane,
-                    also_for: vec![],
-                },
-            ));
+    for (thread, reply, kind) in [
+        ("thr-4", "lane reply", "an attached lane's thread"),
+        ("thr-7", "lane reply", "a detached lane's thread"),
+    ] {
+        select(&mut screen, thread);
+        drive(&mut screen, &core, &mut ledger);
+        assert!(shows(&screen, reply), "{kind}");
+        assert_eq!(footers(&screen), 0, "{kind}");
     }
-    // thr-7 holds a boundary of run-7b, which is a root Worker run.
-    {
-        let mut shared = screen.shared.lock().unwrap();
-        let rows = turn("thr-7", "run-7b", 0, "detached", 2);
-        shared.cache.history_page(
-            "thr-7",
-            Page {
-                items: rows,
-                next_cursor: None,
-                snapshot_revision: Revision(1),
-            },
-            false,
-        );
-    }
+    // Without the mark the same completed turn offers its branch.
+    mark(&screen, "thr-7", false);
     select(&mut screen, "thr-7");
     drive(&mut screen, &core, &mut ledger);
-    assert!(shows(&screen, "detached reply"));
-    assert_eq!(footers(&screen), 0, "a detached lane's thread");
+    assert_eq!(footers(&screen), 1, "an ordinary thread");
 }
 
 // Given: a root run's tab and a subagent's, each holding a boundary row, beside the conversation

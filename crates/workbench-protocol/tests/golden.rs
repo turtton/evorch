@@ -387,6 +387,7 @@ fn views_golden() {
         vec![
             ("thread_summary".into(), thread_summary()),
             ("branched_thread".into(), branched_thread()),
+            ("lane_thread".into(), lane_thread()),
         ],
     );
     check(

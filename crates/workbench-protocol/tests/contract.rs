@@ -535,6 +535,21 @@ fn branch_requires_a_positive_decimal_turn_count() {
     assert!(serde_json::from_value::<ConversationCommand>(zero).is_err());
 }
 
+#[test]
+fn a_lane_thread_is_marked_without_a_lead_and_an_ordinary_one_carries_no_marker() {
+    let lane = serde_json::to_value(lane_thread()).unwrap();
+    assert_eq!(lane["lane"], json!(true));
+    assert!(lane.get("lead_thread").is_none());
+    let ordinary = serde_json::to_value(thread_summary()).unwrap();
+    assert!(ordinary.get("lane").is_none(), "{ordinary}");
+    let decoded: ThreadSummary = serde_json::from_value(ordinary).unwrap();
+    assert!(!decoded.lane);
+    assert_eq!(
+        serde_json::from_value::<ThreadSummary>(lane).unwrap(),
+        lane_thread()
+    );
+}
+
 // --- capability gating ---------------------------------------------------
 
 #[test]

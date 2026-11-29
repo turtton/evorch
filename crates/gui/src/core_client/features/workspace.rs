@@ -1627,6 +1627,7 @@ mod tests {
             state,
             lead_thread: None,
             branch_origin: None,
+            lane: false,
             revision: Revision(1),
             updated_at: workbench_protocol::wire::UnixMillis(1),
         }

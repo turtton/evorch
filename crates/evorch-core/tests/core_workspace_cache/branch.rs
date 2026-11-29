@@ -284,7 +284,34 @@ fn db_counts(core: &BootstrappedHost) -> (u64, u64, u64, u64, u64) {
     .unwrap()
 }
 
-pub(super) fn assert_lane_cannot_be_branch_source(core: &BootstrappedHost, run: runtime::RunId) {
+pub(super) fn assert_lane_cannot_be_branch_source(
+    core: &BootstrappedHost,
+    run: runtime::RunId,
+    lane_thread: &str,
+) {
+    // A client that opens the lane's thread cold learns it is a lane from the summary itself.
+    let sub = subscribe(core);
+    let summary = sub
+        .started
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SnapshotItem::Thread(t) if t.id.as_str() == lane_thread => Some(t),
+            _ => None,
+        })
+        .expect("the lane's thread is in the cold snapshot");
+    assert!(summary.lane, "{summary:?}");
+    assert!(
+        sub.started.initial_page.as_ref().unwrap().items.iter().any(
+            |item| matches!(item, SnapshotItem::Thread(t) if t.id.as_str() == "lead" && !t.lane)
+        ),
+        "an ordinary thread is not marked as a lane"
+    );
+    drop(sub);
+
     let point = ForkSeed {
         source_run_id: workbench_protocol::ids::RunId::new(run.to_string()).unwrap(),
         // Scope is rejected before a saved boundary is inspected.

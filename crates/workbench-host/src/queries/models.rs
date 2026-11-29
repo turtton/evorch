@@ -112,6 +112,7 @@ pub(crate) fn collect(
                         state: ThreadState::Idle,
                         lead_thread,
                         branch_origin,
+                        lane: lane.is_some(),
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
