@@ -532,16 +532,23 @@ impl ConfigStore {
         let io = |_| SaveError::Io("the configuration could not be checked".into());
         write_private(&scratch.path().join(CONFIG_FILE), text.as_bytes()).map_err(io)?;
         let drop_ins = self.dir.join("config.d");
-        if let Ok(entries) = std::fs::read_dir(&drop_ins) {
-            let target = scratch.path().join("config.d");
-            create_private_dir(&target).map_err(io)?;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
-                    let bytes = std::fs::read(&path).map_err(io)?;
-                    write_private(&target.join(entry.file_name()), &bytes).map_err(io)?;
+        match std::fs::read_dir(&drop_ins) {
+            Ok(entries) => {
+                let target = scratch.path().join("config.d");
+                create_private_dir(&target).map_err(io)?;
+                for entry in entries {
+                    let path = entry.map_err(io)?.path();
+                    if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
+                        let bytes = std::fs::read(&path).map_err(io)?;
+                        let name = path.file_name().unwrap_or_default();
+                        write_private(&target.join(name), &bytes).map_err(io)?;
+                    }
                 }
             }
+            // Only a missing directory means no drop-ins: one that cannot be read would leave
+            // the check without layers the core loads.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
         }
         Ok(())
     }
@@ -599,28 +606,7 @@ impl ConfigStore {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path();
         let io = |_| SaveError::Io("the configuration file could not be written".into());
-        let mut attempts = 0;
-        let (mut file, temporary) = loop {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(format!(
-                ".{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let temporary = PathBuf::from(name);
-            // Never open an existing temporary file (including symlinks).
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => break (file, temporary),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 8 => {
-                    attempts += 1;
-                }
-                Err(error) => return Err(io(error)),
-            }
-        };
+        let (mut file, temporary) = create_temporary(&path, &NEXT).map_err(io)?;
         let remove = |error: SaveError| {
             let _ = std::fs::remove_file(&temporary);
             error
@@ -661,6 +647,36 @@ impl ConfigStore {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+}
+
+/// A new temporary file next to `path`, named after this process and the next number of
+/// `counter`. A name that is taken (left by a crash, or a reused process id) is skipped.
+fn create_temporary(
+    path: &Path,
+    counter: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let mut attempts = 0;
+    loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let temporary = PathBuf::from(name);
+        // Never open an existing temporary file (including symlinks).
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((file, temporary)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 8 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -1095,7 +1111,7 @@ mod tests {
 
     // Given: a typed save and a delete
     // When: nothing else touches the file
-    // Then: they write it once each, return the revision of what they wrote and leave no
+    // Then: the file holds what was saved, they return the revision of it and leave no
     //       temporary file
     #[test]
     fn typed_saves_write_the_file_and_report_its_revision() {
@@ -1119,23 +1135,69 @@ mod tests {
     // When: a save is made
     // Then: it succeeds and does not touch the leftovers
     #[test]
-    fn leftover_temporary_files_do_not_stop_a_save() {
+    fn a_leftover_temporary_file_does_not_stop_a_save() {
         let dir = tempfile::tempdir().unwrap();
         let temporary = format!("{CONFIG_FILE}.tmp");
-        let crashed = format!("{CONFIG_FILE}.{}-0.tmp", std::process::id());
         std::fs::write(dir.path().join(&temporary), "left").unwrap();
-        std::fs::write(dir.path().join(&crashed), "left").unwrap();
         let store = store(dir.path());
         let empty = store.revision().unwrap();
         store.save_document(&empty, "version = 2\n").unwrap();
         store
             .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
             .unwrap();
-        for name in [&temporary, &crashed] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&temporary)).unwrap(),
+            "left"
+        );
+    }
+
+    // Given: temporary files of the first two names a process would take
+    // When: a temporary file is made
+    // Then: the taken names are skipped and the leftovers are not opened
+    #[test]
+    fn a_taken_temporary_name_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let named = |n: u64| format!("{CONFIG_FILE}.{}-{n}.tmp", std::process::id());
+        for n in 0..2 {
+            std::fs::write(dir.path().join(named(n)), "left").unwrap();
+        }
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let (_file, temporary) = create_temporary(&path, &counter).unwrap();
+        assert_eq!(temporary, dir.path().join(named(2)));
+        for n in 0..2 {
             assert_eq!(
-                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                std::fs::read_to_string(dir.path().join(named(n))).unwrap(),
                 "left"
             );
         }
+    }
+
+    // Given: a drop-in directory that cannot be listed (it is not a directory)
+    // When: typed saves are made
+    // Then: they stop with an I/O error before writing, as the configuration crate's own
+    //       load does, instead of checking the file without the layers the core loads
+    #[test]
+    fn typed_saves_stop_when_the_drop_in_directory_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let saved = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        let before = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        std::fs::write(dir.path().join("config.d"), "not a directory").unwrap();
+        assert!(matches!(
+            store.save_provider(&saved.revision, None, &provider_input("other")),
+            Err(SaveError::Io(_))
+        ));
+        assert!(matches!(
+            store.delete_provider(&saved.revision, "local"),
+            Err(SaveError::Io(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+            before
+        );
+        assert_eq!(files_of(dir.path()), ["config.d", CONFIG_FILE]);
     }
 }

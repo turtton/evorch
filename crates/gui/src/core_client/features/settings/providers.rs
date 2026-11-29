@@ -50,6 +50,9 @@ pub(super) fn form_edited(snapshot: &SettingsSnapshot, form: &ProviderForm) -> b
     if form.saved {
         return false;
     }
+    if form.deleted {
+        return true;
+    }
     let source = match &form.original {
         Some(name) => snapshot
             .providers
@@ -179,8 +182,8 @@ impl SettingsFeature {
             return;
         };
         let Some(view) = snapshot.providers.iter().find(|p| p.name == name) else {
-            // Edits of a provider deleted elsewhere stay until they are discarded.
-            if self.form.as_ref().is_some_and(|form| form.deleted) {
+            // A list that did not load says nothing about the provider: it stays as it is.
+            if snapshot.problem.is_some() {
                 return;
             }
             // A save that renamed it is waiting for the snapshot that has the new name.
@@ -463,6 +466,7 @@ impl SettingsFeature {
         let saved = form
             .original
             .as_ref()
+            .filter(|_| !form.deleted)
             .and_then(|name| snapshot.providers.iter().find(|p| &p.name == name));
         let title = match &form.original {
             Some(name) => name.clone(),
@@ -487,8 +491,17 @@ impl SettingsFeature {
                 palette().WARNING_FG,
                 "This provider was deleted elsewhere. Your edits are kept until you discard them or save them as a new provider.",
             );
-            if ui.button("Keep as a new provider").clicked() {
+            let readable = snapshot.problem.is_none();
+            if ui
+                .add_enabled(readable, egui::Button::new("Keep as a new provider"))
+                .clicked()
+            {
                 action = Some(ProviderAction::KeepAsNew);
+            }
+            if !readable {
+                ui.label(crate::theme::text::muted(
+                    "The settings cannot be read now, so the edits cannot be kept as a new provider yet.",
+                ));
             }
         } else if !form.saved
             && form
@@ -738,6 +751,7 @@ impl SettingsFeature {
             }
             ProviderAction::KeepAsNew => {
                 if self.provider_saving.is_none()
+                    && snapshot.problem.is_none()
                     && let Some(form) = &mut self.form
                     && form.deleted
                 {
@@ -807,6 +821,16 @@ impl SettingsFeature {
             return;
         }
         match form.to_input() {
+            Ok(provider)
+                if form.original.is_none()
+                    && snapshot.providers.iter().any(|p| p.name == provider.name()) =>
+            {
+                // A save without an original name replaces the provider of that name.
+                form.error = Some(format!(
+                    "A provider named \"{}\" already exists. Choose another name.",
+                    provider.name()
+                ));
+            }
             Ok(provider) => {
                 form.error = None;
                 let operation_id = new_operation();

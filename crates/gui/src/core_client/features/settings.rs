@@ -327,11 +327,14 @@ impl SettingsFeature {
     /// Roles draft, or a provider form that differs from what it was opened as.
     fn modal_dirty(&self) -> bool {
         self.modal.as_ref().is_some_and(Modal::dirty)
-            || self
-                .form
-                .as_ref()
-                .zip(self.snapshot.as_ref())
-                .is_some_and(|(form, snapshot)| form_edited(snapshot, form))
+            || self.form.as_ref().is_some_and(|form| {
+                // Without a snapshot (a reconnect) the edits cannot be measured: keep them.
+                form.deleted
+                    || self
+                        .snapshot
+                        .as_ref()
+                        .map_or(!form.saved, |snapshot| form_edited(snapshot, form))
+            })
     }
 
     /// The × icon, Esc or the backdrop: closes at once, or asks first when edits are unsaved. A
@@ -620,26 +623,34 @@ impl SettingsFeature {
         self.snapshot = Some(snapshot);
     }
 
-    /// Whether the provider the open form edits is gone from `snapshot`. Only a form with edits
-    /// (against the snapshot it was opened from) is kept for it; an unedited one is dropped by
-    /// `ensure_selection`; with no earlier snapshot (after a reconnect) the form is kept. A
-    /// provider that is back clears the mark.
+    /// Marks the open form as deleted when its provider is gone from `snapshot` and the form has
+    /// edits (against the snapshot it was opened from; with none, after a reconnect, it is
+    /// kept). An unedited form is dropped by `ensure_selection`. A list that did not load says
+    /// nothing about deletion. The mark stays when a provider of that name is created again:
+    /// that is not the provider the edits were made on. The form is then selected by no
+    /// provider and ends with Discard or Keep as a new provider.
     fn mark_deleted_form(&mut self, snapshot: &SettingsSnapshot) {
-        let Some(form) = self.form.as_mut().filter(|form| !form.saved) else {
+        if snapshot.problem.is_some() {
+            return;
+        }
+        let Some(form) = self
+            .form
+            .as_mut()
+            .filter(|form| !form.saved && !form.deleted)
+        else {
             return;
         };
         let Some(name) = &form.original else {
             return;
         };
-        if snapshot.providers.iter().any(|p| &p.name == name) {
-            form.deleted = false;
-        } else if !form.deleted
+        if !snapshot.providers.iter().any(|p| &p.name == name)
             && self
                 .snapshot
                 .as_ref()
                 .is_none_or(|old| form_edited(old, form))
         {
             form.deleted = true;
+            self.selected = None;
         }
     }
 
