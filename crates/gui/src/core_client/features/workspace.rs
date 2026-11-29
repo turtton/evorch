@@ -564,12 +564,20 @@ impl WorkspaceFeature {
                     self.stale = true;
                     return;
                 };
-                // The same guards as the row's Archive button, on the newest detail: a
-                // pinned family or one with a working run is not archived. As in the
-                // embedded workbench, such a click is ignored. Restoring is always safe.
-                if archived && (detail.pinned || family.pinned || self.family_works(thread, family))
-                {
-                    return;
+                // A pinned or working family cannot be archived. Restoring is always safe.
+                if archived {
+                    if detail.pinned || family.pinned {
+                        return;
+                    }
+                    match self.family_works(thread, family) {
+                        Some(true) => return,
+                        None => {
+                            self.intents
+                                .insert(thread.to_owned(), Intent::Archive(true));
+                            return;
+                        }
+                        Some(false) => {}
+                    }
                 }
                 WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
                     thread: detail.thread.clone(),
@@ -597,17 +605,44 @@ impl WorkspaceFeature {
             .push(Outgoing::Command(tag, Command::Workspace(command)));
     }
 
-    /// Whether `thread` or a member of `family` had a working run at the last pass.
-    fn family_works(&self, thread: &str, family: &FamilyView) -> bool {
-        self.working.iter().any(|member| {
-            member == thread
-                || self
-                    .model
-                    .details
-                    .get(member)
-                    .and_then(|detail| detail.family.as_ref())
-                    .is_some_and(|key| *key == family.key)
-        })
+    /// `None` means no working member is confirmed, but some working thread's
+    /// membership is still unknown. A current NotFound confirms nonmembership.
+    fn family_works(&self, thread: &str, family: &FamilyView) -> Option<bool> {
+        let mut all_known = true;
+        for member in &self.working {
+            if member == thread {
+                return Some(true);
+            }
+            if self.current_detail(member) {
+                if self.model.details[member].family.as_ref() == Some(&family.key) {
+                    return Some(true);
+                }
+            } else if !self.absent_details.contains(member) {
+                all_known = false;
+            }
+        }
+        all_known.then_some(false)
+    }
+
+    fn recheck_pending_archives(&mut self, cache: &Cache) {
+        let ready: Vec<_> = self
+            .intents
+            .iter()
+            .filter(|(thread, intent)| {
+                matches!(intent, Intent::Archive(true))
+                    && self.current_detail(thread)
+                    && self.model.family_of(thread).is_some()
+            })
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        if !ready.is_empty() {
+            // Recheck with this frame's run states: a deferred member may have
+            // been reread (in the sidebar's round), or its run may have ended.
+            self.update_working(cache);
+            for thread in ready {
+                self.send_intent(&thread);
+            }
+        }
     }
 
     /// Asks for the family list again when the core said something changed.
@@ -632,16 +667,20 @@ impl WorkspaceFeature {
         ));
     }
 
+    fn update_working(&mut self, cache: &Cache) {
+        self.working = tree::working_threads(cache)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+
     /// Notes which threads stopped running while another one was shown, as the
     /// embedded workbench does: a run that finished, failed or waits for the user is
     /// unread, a cancelled one is not. A thread that runs again, or is gone from the
     /// projection, is not unread any more.
     fn observe_threads(&mut self, cache: &Cache, selection: &Selection) {
         let selected = selection.thread.as_ref().map(ThreadId::as_str);
-        self.working = tree::working_threads(cache)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        self.update_working(cache);
         for id in cache.threads.keys() {
             let state = tree::run_state(cache, &self.model, id);
             let before = self.last_state.insert(id.clone(), state);
@@ -1019,6 +1058,7 @@ impl Feature for WorkspaceFeature {
 
     fn render_selector(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) -> bool {
         self.refresh_if_stale();
+        self.recheck_pending_archives(ctx.cache());
         self.want_selection(ctx.selection(), ctx.cache());
         let threads: Vec<String> = ctx.cache().threads.keys().cloned().collect();
         let start = self
@@ -2200,14 +2240,14 @@ mod tests {
             .collect()
     }
 
-    fn take_t1_detail_read(feature: &mut WorkspaceFeature) -> u64 {
+    fn take_detail_read(feature: &mut WorkspaceFeature, id: &str) -> u64 {
         let outbox = feature.take_outbox();
         let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(target)))] =
             outbox.as_slice()
         else {
             panic!("expected only a detail read, got {outbox:?}");
         };
-        assert_eq!(target.thread, thread("t1"));
+        assert_eq!(target.thread, thread(id));
         *tag
     }
 
@@ -2216,7 +2256,7 @@ mod tests {
         let mut feature = WorkspaceFeature::default();
         for pass in 1..=3 {
             feature.want_detail("t1");
-            let tag = take_t1_detail_read(&mut feature);
+            let tag = take_detail_read(&mut feature, "t1");
             for revision in [2 * pass - 1, 2 * pass] {
                 feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
                     revision: Revision(revision),
@@ -2234,7 +2274,7 @@ mod tests {
         }
 
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.reply(tag, detail_reply(detail("t1", 44, "t1")));
         assert_eq!(feature.model().details["t1"].revision, Revision(44));
         feature.want_detail("t1");
@@ -2245,12 +2285,12 @@ mod tests {
     fn a_detail_invalidated_while_reading_does_not_send_a_waiting_command() {
         let mut feature = WorkspaceFeature::default();
         feature.ask("t1", Intent::Rename("new".into()));
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
-        let fresh = take_t1_detail_read(&mut feature);
+        let fresh = take_detail_read(&mut feature, "t1");
         feature.reply(fresh, detail_reply(detail("t1", 17, "t1")));
         let (_, command) = only_command(feature.take_outbox());
         assert!(
@@ -2262,16 +2302,86 @@ mod tests {
     fn a_not_found_reply_cannot_hide_a_change_during_the_read() {
         let mut feature = WorkspaceFeature::default();
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
             revision: Revision(1),
         }));
         feature.reply(tag, not_found());
 
         feature.want_detail("t1");
-        let tag = take_t1_detail_read(&mut feature);
+        let tag = take_detail_read(&mut feature, "t1");
         feature.reply(tag, detail_reply(detail("t1", 42, "t1")));
         assert!(feature.model().details.contains_key("t1"));
+    }
+
+    #[test]
+    fn archiving_waits_for_a_working_threads_fresh_family() {
+        use super::super::FeatureRequest;
+        let archive_commands = |screen: &Screen| {
+            screen
+                .frame
+                .actions
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        &action.request,
+                        FeatureRequest::Command(Command::Workspace(
+                            WorkspaceCommand::SetFamilyArchived(a)
+                        )) if a.thread == thread("root") && a.archived
+                    )
+                })
+                .count()
+        };
+        for (old_family, fresh_family, archives) in [
+            ("root", Some("lane"), 1),
+            ("root", Some("root"), 0),
+            ("lane", Some("root"), 0),
+            ("root", None, 1),
+        ] {
+            let mut harness = screen(true);
+            let Screen {
+                feature,
+                cache,
+                selection,
+                frame,
+                ..
+            } = harness.state_mut();
+            *cache = cache_with(&[("root", RunPhase::Done), ("lane", RunPhase::Running)]);
+            frame.actions.clear();
+            pass(feature, cache, selection, false);
+            feature.want_detail("lane");
+            let old_lane = take_detail_read(feature, "lane");
+            feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+            list_families(feature, vec![family("root", 5, 7)]);
+            feature.ask("root", Intent::Archive(true));
+            let fresh_root = take_detail_read(feature, "root");
+            feature.reply(old_lane, detail_reply(detail("lane", 1, old_family)));
+            feature.reply(fresh_root, detail_reply(detail("root", 2, "root")));
+            assert!(
+                feature.take_outbox().is_empty(),
+                "membership is not confirmed"
+            );
+
+            harness.run();
+            assert_eq!(archive_commands(harness.state()), 0, "reread still pending");
+            let asks = detail_asks(harness.state_mut());
+            let [(fresh_lane, lane)] = asks.as_slice() else {
+                panic!("expected the lane to be reread, got {asks:?}");
+            };
+            assert_eq!(lane, "lane");
+            let reply = fresh_family
+                .map(|id| detail_reply(detail("lane", 3, id)))
+                .unwrap_or_else(not_found);
+            harness.state_mut().feature.reply(*fresh_lane, reply);
+            harness.run();
+            assert_eq!(
+                archive_commands(harness.state()),
+                archives,
+                "the pending archive should be decided on the working lane's fresh membership"
+            );
+        }
     }
 
     // Given: a pinned thread whose detail was read
