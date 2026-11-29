@@ -909,16 +909,20 @@ jobs:
           # an output that no cache has is a miss here and is built by the
           # step that owns it below. Every failure only warns.
           targets_file="$RUNNER_TEMP/prefetch-targets.txt"
+          targets="evorch-deps evorch-gui-cef-deps cefDist ci-rust-toolchain"
           : > "$targets_file"
+          # The Nix build parallelism of this runner, for the record.
+          echo "nix max-jobs: $(nix config show max-jobs || echo unknown)"
           prefetch() {
             local name path
             local -a out_paths=()
-            for name in evorch-deps evorch-gui-cef-deps cefDist ci-rust-toolchain; do
+            for name in $targets; do
               if path=$(nix eval --raw ".#${name}.outPath"); then
                 echo "prefetch target ${name}: ${path}"
                 echo "${name} ${path}" >> "$targets_file"
                 out_paths+=("$path")
               else
+                echo "${name} eval-failed" >> "$targets_file"
                 echo "::warning::could not evaluate .#${name} for the prefetch"
               fi
             done
@@ -926,7 +930,7 @@ jobs:
             nix-store --realise --keep-going "${out_paths[@]}"
           }
           export -f prefetch
-          export targets_file
+          export targets_file targets
           start=$SECONDS
           rc=0
           timeout --kill-after=10s 420s bash -c prefetch || rc=$?
@@ -936,14 +940,21 @@ jobs:
           elif [ "$rc" -ne 0 ]; then
             echo "::warning::dependency prefetch did not fetch every closure (exit ${rc}); continuing with the regular builds"
           fi
-          # Which targets are in the local store now, whatever the exit status.
-          while read -r name path; do
-            if nix-store --check-validity "$path" 2>/dev/null; then
+          # Every target, whatever the exit status: its path and whether it is
+          # in the local store, or why it has no path (a timeout during the
+          # evaluation leaves the later targets without a line).
+          for name in $targets; do
+            path=$(awk -v n="$name" '$1 == n { print $2; exit }' "$targets_file")
+            if [ -z "$path" ]; then
+              echo "::warning::prefetch ${name}: not evaluated (the prefetch ended first)"
+            elif [ "$path" = eval-failed ]; then
+              echo "::warning::prefetch ${name}: evaluation failed"
+            elif nix-store --check-validity "$path" 2>/dev/null; then
               echo "prefetch ${name}: present ${path}"
             else
               echo "::warning::prefetch ${name}: missing ${path}"
             fi
-          done < "$targets_file"
+          done
       - name: Build CLI dependencies
         run: nix build -L .#evorch-deps --out-link ./result-deps
       - name: Cache PR CLI dependencies in attic

@@ -167,6 +167,84 @@ forbid "default does not upload the core result" nix-full-default "result-core"
 require "default builds the default package" nix-full-default "nix build -L .#default --out-link ./result-default"
 require "core builds the core package" nix-full-core "nix build -L .#evorch-core --out-link ./result-core"
 
+# Run the prefetch step itself against stub nix commands. The real timeout is
+# kept in the step; a stub `timeout` only shortens its 420 seconds for the test.
+prefetch_tmp=$(mktemp -d)
+trap 'rm -rf "$prefetch_tmp"' EXIT
+real_timeout=$(command -v timeout)
+mkdir -p "$prefetch_tmp/bin" "$prefetch_tmp/runner"
+step_block nix-full-default "$prefetch" | sed -e '1,/^        run: |/d' -e 's/^          //' > "$prefetch_tmp/step.sh"
+cat > "$prefetch_tmp/bin/timeout" <<STUB
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do args+=("\${a/420s/2s}"); done
+exec "$real_timeout" "\${args[@]}"
+STUB
+cat > "$prefetch_tmp/bin/nix" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "config show") echo 24 ;;
+  "eval --raw")
+    attr=${3#.#}; attr=${attr%.outPath}
+    n=$(($(cat "$STUB_DIR/evals" 2>/dev/null || echo 0) + 1)); echo "$n" > "$STUB_DIR/evals"
+    [ "$n" -eq "${STUB_HANG_AT:-0}" ] && sleep 30
+    [ "$n" -eq "${STUB_FAIL_AT:-0}" ] && exit 1
+    echo "/nix/store/stub-$attr" ;;
+  *) exit 2 ;;
+esac
+STUB
+cat > "$prefetch_tmp/bin/nix-store" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  --realise) echo "$*" >> "$STUB_DIR/realise" ;;
+  --check-validity) [ "$2" != /nix/store/stub-cefDist ] ;;
+esac
+STUB
+chmod +x "$prefetch_tmp/bin/"*
+run_prefetch() { # <hang at eval n> <fail at eval n>; the output goes to prefetch.out
+  rm -f "$prefetch_tmp/evals" "$prefetch_tmp/realise" "$prefetch_tmp/runner/prefetch-targets.txt"
+  STUB_DIR=$prefetch_tmp STUB_HANG_AT=$1 STUB_FAIL_AT=$2 RUNNER_TEMP=$prefetch_tmp/runner \
+    PATH="$prefetch_tmp/bin:$PATH" bash -e "$prefetch_tmp/step.sh" > "$prefetch_tmp/prefetch.out" 2>&1
+}
+prefetch_expect() { # <name> <fixed line fragment>
+  if grep -qF -- "$2" "$prefetch_tmp/prefetch.out"; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: '$2' not in the step output"
+    failures=$((failures + 1))
+  fi
+}
+status=0
+run_prefetch 0 0 || status=$?
+if [ "$status" -eq 0 ]; then echo "ok   prefetch succeeds when all is present"; else echo "FAIL prefetch exited $status"; failures=$((failures + 1)); fi
+prefetch_expect "prefetch logs max-jobs" "nix max-jobs: 24"
+prefetch_expect "prefetch reports a present target" "prefetch evorch-deps: present /nix/store/stub-evorch-deps"
+prefetch_expect "prefetch reports a missing target" "prefetch cefDist: missing /nix/store/stub-cefDist"
+if [ "$(wc -l < "$prefetch_tmp/realise")" -eq 1 ] && grep -qF "stub-ci-rust-toolchain" "$prefetch_tmp/realise"; then
+  echo "ok   prefetch realises the four paths in a single call"
+else
+  echo "FAIL prefetch did not call --realise once with every path"
+  failures=$((failures + 1))
+fi
+# The second evaluation hangs until the timeout: the first target has a path,
+# the three later ones must still be reported.
+status=0
+run_prefetch 2 0 || status=$?
+if [ "$status" -eq 0 ]; then echo "ok   prefetch survives a timeout during the evaluation"; else echo "FAIL prefetch exited $status on a timeout"; failures=$((failures + 1))
+fi
+prefetch_expect "timeout warns" "dependency prefetch timed out"
+prefetch_expect "timeout: evaluated target is reported" "prefetch evorch-deps: present /nix/store/stub-evorch-deps"
+for name in evorch-gui-cef-deps cefDist ci-rust-toolchain; do
+  prefetch_expect "timeout: $name is reported as not evaluated" "prefetch ${name}: not evaluated"
+done
+if [ ! -e "$prefetch_tmp/realise" ]; then echo "ok   timeout during the evaluation realises nothing"; else echo "FAIL realise ran after the timeout"; failures=$((failures + 1)); fi
+# An evaluation that fails is told apart from one that never ran.
+status=0
+run_prefetch 0 3 || status=$?
+if [ "$status" -eq 0 ]; then echo "ok   prefetch survives a failed evaluation"; else echo "FAIL prefetch exited $status on a failed evaluation"; failures=$((failures + 1)); fi
+prefetch_expect "failed evaluation is reported" "prefetch cefDist: evaluation failed"
+prefetch_expect "targets after a failed evaluation are still prefetched" "prefetch ci-rust-toolchain: present /nix/store/stub-ci-rust-toolchain"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures failure(s)"
   exit 1
