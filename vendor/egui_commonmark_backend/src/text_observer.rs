@@ -7,6 +7,7 @@
 //! laid out twice or drawn differently, and outside [`begin`]/[`finish`] the
 //! hooks only call the widget.
 
+use egui::text::CCursor;
 use egui::{Context, Galley, Id, LayerId, Pos2, Rect, Response, Ui};
 use std::sync::Arc;
 
@@ -24,6 +25,8 @@ pub struct Fragment {
     pub clip: Rect,
     /// The text of a code block, which is a read-only `TextEdit`.
     pub code: bool,
+    /// The end of the selection the person moves, which the `TextEdit` of a code block knows.
+    pub primary: Option<CCursor>,
 }
 
 #[derive(Clone, Default)]
@@ -65,7 +68,7 @@ pub fn owned_by(ui: &mut Ui, owner: Id, draw: impl FnOnce(&mut Ui)) {
 
 /// Draws a label, link or the like, and reports it.
 pub fn label(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> Response) -> Response {
-    observe(ui, false, draw, |response| response)
+    observe(ui, false, draw, |response| (response, None))
 }
 
 /// Draws the `TextEdit` of a code block, and reports it.
@@ -73,14 +76,19 @@ pub fn code(
     ui: &mut Ui,
     draw: impl FnOnce(&mut Ui) -> egui::text_edit::TextEditOutput,
 ) -> egui::text_edit::TextEditOutput {
-    observe(ui, true, draw, |output| &output.response)
+    observe(ui, true, draw, |output| {
+        (
+            &output.response,
+            output.cursor_range.map(|range| range.primary),
+        )
+    })
 }
 
 fn observe<R>(
     ui: &mut Ui,
     code: bool,
     draw: impl FnOnce(&mut Ui) -> R,
-    response: impl FnOnce(&R) -> &Response,
+    response: impl FnOnce(&R) -> (&Response, Option<CCursor>),
 ) -> R {
     let Some(owner) = ui.data(|d| d.get_temp::<Id>(owner_slot())) else {
         return draw(ui);
@@ -90,7 +98,7 @@ fn observe<R>(
         .ctx()
         .graphics(|layers| layers.get(layer).map_or(0, |list| list.next_idx().0));
     let drawn = draw(ui);
-    let response = response(&drawn);
+    let (response, primary) = response(&drawn);
     // Read the widget back from the paint list: the text shape it just added.
     let text = ui.ctx().graphics(|layers| {
         layers.get(layer)?.all_entries().skip(start).find_map(|entry| {
@@ -113,6 +121,7 @@ fn observe<R>(
             galley,
             clip: transform * clip,
             code,
+            primary,
         };
         ui.data_mut(|d| {
             d.get_temp_mut_or_default::<Observed>(state())
