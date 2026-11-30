@@ -3965,7 +3965,9 @@ impl AgentRuntime {
         run_id: RunId,
         incarnation: &str,
     ) -> Result<Option<(AgentRunPhase, Option<String>, Option<String>)>, RuntimeError> {
-        self.wait_admission(run_id).await?;
+        if !self.wait_admission_of(run_id, incarnation).await? {
+            return Ok(None);
+        }
         loop {
             let mut phase_rx = {
                 let entry = self.entry(run_id)?;
@@ -5399,6 +5401,41 @@ mod stop_cancel_tests {
         );
         assert_ne!(runtime.run_incarnation(run).unwrap(), first);
         assert_eq!(runtime.wait_incarnation(run, &first).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_execution_is_not_held_by_the_admission_of_a_resume_of_its_run_id() {
+        let (runtime, model) = fixture(true);
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("admission.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let runtime =
+            runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        let run = spawn(&runtime, None);
+        let first = runtime.run_incarnation(run).unwrap();
+        tokio::task::yield_now().await;
+        model.release.notify_waiters();
+        runtime.wait_admission(run).await.unwrap();
+        runtime.stop(run, StopScope::SelfOnly).unwrap();
+        assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
+
+        // The resume's admission is held: nothing releases it during the check.
+        assert_eq!(
+            runtime
+                .continue_goal(run, "again".into(), RunConfig::default())
+                .unwrap(),
+            run
+        );
+        assert!(
+            runtime
+                .admission_snapshot(run)
+                .is_some_and(|a| a.result.is_none())
+        );
+        assert_eq!(runtime.wait_incarnation(run, &first).await.unwrap(), None);
+        model.release.notify_waiters();
     }
 
     #[tokio::test]

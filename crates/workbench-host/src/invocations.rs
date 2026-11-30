@@ -533,12 +533,8 @@ impl InvocationRegistry {
             }
             None if ended => (InvocationState::Ended, None, None),
             // Not registered: provider admission is pending, or it refused the
-            // run and the watcher has not settled the record yet. Either way
-            // the runtime holds the answer; the watcher settles the rest.
-            None => match self.runtime.admission_failure(run) {
-                Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
-                None => (InvocationState::Running, None, None),
-            },
+            // run; the watcher reads which and settles the record.
+            None => (InvocationState::Running, None, None),
         }
     }
 

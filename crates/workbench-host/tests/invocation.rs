@@ -208,6 +208,17 @@ fn an_invocation_needs_a_live_connection() {
     assert!(host.service().runtime().list_agents().is_empty());
 }
 
+/// The state once the invocation has read its run's end (until then it is Running).
+fn settled_state(host: &CommandHost, id: &str) -> InvocationState {
+    loop {
+        let state = view(host, id, &cli()).unwrap().state;
+        if state != InvocationState::Running {
+            return state;
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn ending_an_invocation_stops_its_run_and_nothing_else() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -269,10 +280,7 @@ fn ending_an_invocation_stops_its_run_and_nothing_else() {
     // A repeat is not an error and stops nothing more.
     let again = ended(host.handle_command(end("inv-1"), cli()).unwrap());
     assert!(again.already_ended);
-    assert_eq!(
-        view(&host, "inv-1", &cli()).unwrap().state,
-        InvocationState::Stopped
-    );
+    assert_eq!(settled_state(&host, "inv-1"), InvocationState::Stopped);
 }
 
 #[test]
@@ -303,14 +311,7 @@ fn losing_the_connection_stops_what_that_client_started_and_nothing_else() {
     // The run can end before the disconnect operation finishes durable Stop.
     // Read the invocation's terminal observation before checking its lease: it
     // reports the end once the invocation has read it from the run.
-    let state = loop {
-        let state = view(&host, "inv-1", &cli()).unwrap().state;
-        if state != InvocationState::Running {
-            break state;
-        }
-        std::thread::yield_now();
-    };
-    assert_eq!(state, InvocationState::Stopped);
+    assert_eq!(settled_state(&host, "inv-1"), InvocationState::Stopped);
     assert!(is_live(&host, runtime_run(&kept.run)));
     assert_eq!(host.service().restart_gate().running_invocations(), 1);
 }
