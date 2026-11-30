@@ -249,6 +249,132 @@ fn busctl_stale_owner_api_and_connection_diagnostics_are_retriable() {
 }
 
 #[test]
+fn service_unknown_names_only_the_sent_unique_destination() {
+    let call = ["call", ":1.99", SERVICE, MANAGER, "GetUnit"];
+    let get = ["get-property", ":1.99", SERVICE, MANAGER, "ControlGroup"];
+    for (args, stderr) in [
+        (
+            &call[..],
+            "Call failed: The name :1.99 was not provided by any .service files",
+        ),
+        (
+            &get[..],
+            "Failed to get property ControlGroup on interface org.freedesktop.systemd1.Manager: The name :1.99 was not provided by any .service files",
+        ),
+    ] {
+        let error = manager_failure(args, stderr.as_bytes());
+        assert_eq!(stale_manager(&error), Some(StaleManager::Owner));
+        assert!(!absent_initial_manager(&error));
+        let different_owner = stderr.replace(":1.99", ":1.88");
+        assert_eq!(
+            stale_manager(&manager_failure(args, different_owner.as_bytes())),
+            None
+        );
+    }
+}
+
+#[test]
+fn initial_absence_disables_discovery_but_invalidation_keeps_recovery_retryable() {
+    let lookup = [
+        "call",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+    ];
+    for stderr in [
+        "Failed to connect to system scope bus via local transport: No such file or directory",
+        "Call failed: Could not get owner of name 'org.freedesktop.systemd1': no such name",
+    ] {
+        let absent = || manager_failure(&lookup, stderr.as_bytes());
+        let initial = Budget::new(
+            &"a".repeat(64),
+            cores(1),
+            Arc::new(|_| None),
+            SpawnLedger::new(),
+        );
+        // A transient connection error before discovery does not count as invalidating a verified backend.
+        let transient = manager_failure(&lookup, b"Call failed: Connection reset by peer");
+        assert!(
+            initial
+                .prepare_with(None, |_| Err(transient))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            initial
+                .prepare_with(None, |_| Err(absent()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            initial
+                .prepare_with(None, |_| panic!(
+                    "must not relaunch busctl after confirmed initial absence"
+                ))
+                .unwrap()
+                .is_none()
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeManager::new(directory.path()));
+        let recovering = budget(1, &fake, Arc::new(|_| None));
+        let old = recovering.prepare(None).unwrap().unwrap();
+        let stale = manager_failure(
+            &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
+            b"Call failed: The name :1.99 was not provided by any .service files",
+        );
+        old.finish(Err(stale), Instant::now()).unwrap();
+        assert!(
+            recovering
+                .prepare_with(None, |_| Err(absent()))
+                .unwrap()
+                .is_none()
+        );
+        let new = recovering
+            .prepare_with(None, |_| {
+                Ok(Backend {
+                    manager: Arc::new(FakeManager::new(directory.path())),
+                    ..old.backend.clone()
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(new.current());
+        assert!(!old.current());
+    }
+}
+
+#[test]
+fn placement_does_not_wait_for_a_contended_capability_even_on_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeManager::new(directory.path()));
+    let budget = budget(1, &fake, Arc::new(|_| None));
+    let placement = budget.prepare(None).unwrap().unwrap();
+    let held = lock_capability(&budget.capability);
+    let (done, completed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let current = placement.current();
+        let stale = manager_failure(
+            &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
+            b"Call failed: The name :1.99 was not provided by any .service files",
+        );
+        let denied = manager_failure(
+            &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
+            b"Call failed: Access denied",
+        );
+        let stale_open = placement.finish(Err(stale), Instant::now()).is_ok();
+        let denied_open = placement.finish(Err(denied), Instant::now()).is_ok();
+        done.send((current, stale_open, denied_open)).unwrap();
+    });
+    let outcome = completed.recv_timeout(PREPARE);
+    drop(held);
+    worker.join().unwrap();
+    assert_eq!(outcome.unwrap(), (false, true, true));
+    assert_eq!(fake.state.lock().unwrap().writes, 1);
+}
+
+#[test]
 fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_owner() {
     use std::sync::mpsc;
     let directory = tempfile::tempdir().unwrap();

@@ -138,11 +138,15 @@ impl Budget {
             }
             Err(error) if unconfirmed(&error) => Err(error),
             Err(error) => {
-                if let Some(reason) = stale_manager(&error) {
-                    invalidate(&self.capability, None, self.cores, reason, &error);
-                } else if permanent(&error) {
-                    disable(&self.capability, None, self.cores, &error);
+                let capability = lock_capability(&self.capability);
+                // Only failures of a previously verified backend populate this set.
+                let recovering = !capability.warned_stale.is_empty();
+                if permanent(&error) || (!recovering && absent_initial_manager(&error)) {
+                    disable(capability, None, self.cores, &error);
+                } else if let Some(reason) = stale_manager(&error).filter(|_| recovering) {
+                    invalidate(capability, None, self.cores, reason, &error);
                 } else {
+                    drop(capability);
                     tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota unavailable");
                 }
                 Ok(None)
@@ -202,9 +206,20 @@ impl Budget {
                 return Err(error);
             }
             if let Some(reason) = stale_manager(&error) {
-                invalidate(&self.capability, Some(&backend), self.cores, reason, &error);
+                invalidate(
+                    lock_capability(&self.capability),
+                    Some(&backend),
+                    self.cores,
+                    reason,
+                    &error,
+                );
             } else if permanent(&error) {
-                disable(&self.capability, Some(&backend), self.cores, &error);
+                disable(
+                    lock_capability(&self.capability),
+                    Some(&backend),
+                    self.cores,
+                    &error,
+                );
             } else if state.warned.insert(parent.name.clone()) {
                 tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota parent could not be verified");
             }
@@ -222,7 +237,7 @@ impl Budget {
                     Err(error) if unconfirmed(&error) => return Err(error),
                     Err(error) if stale_manager(&error).is_some() => {
                         invalidate(
-                            &self.capability,
+                            lock_capability(&self.capability),
                             Some(&backend),
                             self.cores,
                             stale_manager(&error).unwrap(),
@@ -232,7 +247,12 @@ impl Budget {
                     }
                     Err(error) => {
                         if access_denied(&error) {
-                            disable(&self.capability, Some(&backend), self.cores, &error);
+                            disable(
+                                lock_capability(&self.capability),
+                                Some(&backend),
+                                self.cores,
+                                &error,
+                            );
                             return Ok(None);
                         }
                         if permanent(&error) {
@@ -273,6 +293,14 @@ fn lock_capability(capability: &Capability) -> MutexGuard<'_, ManagerState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn try_lock_capability(capability: &Capability) -> Option<MutexGuard<'_, ManagerState>> {
+    match capability.try_lock() {
+        Ok(state) => Some(state),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl ManagerState {
     fn is_current(&self, backend: &Backend) -> bool {
         self.backend.as_ref().is_some_and(|current| {
@@ -288,12 +316,11 @@ fn is_current(capability: &Capability, backend: &Backend) -> bool {
 }
 
 fn disable(
-    capability: &Capability,
+    mut capability: MutexGuard<'_, ManagerState>,
     backend: Option<&Backend>,
     cores: NonZeroU32,
     error: &io::Error,
 ) {
-    let mut capability = lock_capability(capability);
     if backend.map_or(capability.backend.is_none(), |b| capability.is_current(b)) {
         capability.backend = Some(Err(()));
         drop(capability);
@@ -302,13 +329,12 @@ fn disable(
 }
 
 fn invalidate(
-    capability: &Capability,
+    mut capability: MutexGuard<'_, ManagerState>,
     backend: Option<&Backend>,
     cores: NonZeroU32,
     reason: StaleManager,
     error: &io::Error,
 ) {
-    let mut capability = lock_capability(capability);
     if backend.map_or(capability.backend.is_none(), |b| capability.is_current(b)) {
         capability.backend = None;
         let warn = capability.warned_stale.insert(reason);
@@ -320,13 +346,17 @@ fn invalidate(
 }
 
 impl Placement {
+    fn current(&self) -> bool {
+        try_lock_capability(&self.capability).is_some_and(|state| state.is_current(&self.backend))
+    }
+
     pub(crate) fn place(
         &self,
         helper: ReadyHelper<'_>,
         ready: Instant,
         h: Instant,
     ) -> io::Result<()> {
-        if !is_current(&self.capability, &self.backend) {
+        if !self.current() {
             return Ok(());
         }
         let pid = helper.live_pid()?;
@@ -342,20 +372,21 @@ impl Placement {
             ),
             Err(error) if unconfirmed(&error) => return manager_cleanup(Err(error), &self.ledger),
             Err(error) if stale_manager(&error).is_some() => {
-                invalidate(
-                    &self.capability,
-                    Some(&self.backend),
-                    self.parent.cores,
-                    stale_manager(&error).unwrap(),
-                    &error,
-                );
+                if let Some(state) = try_lock_capability(&self.capability) {
+                    invalidate(
+                        state,
+                        Some(&self.backend),
+                        self.parent.cores,
+                        stale_manager(&error).unwrap(),
+                        &error,
+                    );
+                }
             }
-            Err(error) if permanent(&error) => disable(
-                &self.capability,
-                Some(&self.backend),
-                self.parent.cores,
-                &error,
-            ),
+            Err(error) if permanent(&error) => {
+                if let Some(state) = try_lock_capability(&self.capability) {
+                    disable(state, Some(&self.backend), self.parent.cores, &error);
+                }
+            }
             Err(error) => tracing::warn!(%error, cores = %self.parent.cores,
                 "sandbox shell CPU placement unconfirmed; continuing launch"),
         }
@@ -372,7 +403,7 @@ impl Placement {
         // A different inherited cgroup (or a newly tightened ancestor) may
         // not bypass its outer limit on the strength of a cached preflight.
         check_outer(&self.backend.fs, &unified(&proc)?, &expected)?;
-        if !is_current(&self.capability, &self.backend) {
+        if !self.current() {
             return Err(io::Error::other(
                 "CPU quota manager changed before scope registration",
             ));
@@ -651,6 +682,10 @@ impl Manager for HostManager {
         reap_deadline: Instant,
     ) -> io::Result<String> {
         let bus_timeout = format!("--timeout={}us", remaining(deadline)?.as_micros().max(1));
+        let mut args = args.to_vec();
+        if args.get(1) == Some(&DEST) {
+            args[1] = &self.destination;
+        }
         let mut command = OwnedCommand::new(&self.busctl);
         command
             .env_clear()
@@ -662,16 +697,10 @@ impl Manager for HostManager {
                 "--allow-interactive-authorization=no",
                 &bus_timeout,
             ])
-            .args(args.iter().enumerate().map(|(i, arg)| {
-                if i == 1 && *arg == DEST {
-                    self.destination.as_str()
-                } else {
-                    *arg
-                }
-            }));
+            .args(&args);
         let output = command.bounded_output(deadline, reap_deadline)?;
         if !output.status.success() {
-            return Err(manager_failure(args, &output.stderr));
+            return Err(manager_failure(&args, &output.stderr));
         }
         String::from_utf8(output.stdout)
             .map(|s| s.trim().to_owned())
@@ -776,7 +805,7 @@ enum StaleManager {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{message}")]
+#[error("{}", .message.escape_debug())]
 struct StaleManagerError {
     reason: StaleManager,
     message: String,
@@ -784,6 +813,21 @@ struct StaleManagerError {
 
 fn stale_manager(error: &io::Error) -> Option<StaleManager> {
     Some(error.get_ref()?.downcast_ref::<StaleManagerError>()?.reason)
+}
+
+fn absent_initial_manager(error: &io::Error) -> bool {
+    let diagnostic = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<StaleManagerError>());
+    diagnostic.is_some_and(|diagnostic| match diagnostic.reason {
+        StaleManager::Connection => diagnostic.message.ends_with(": No such file or directory"),
+        StaleManager::Owner => matches!(
+            diagnostic.message.as_str(),
+            "Could not get owner of name 'org.freedesktop.systemd1': no such name"
+                | "The name org.freedesktop.systemd1 was not provided by any .service files"
+        ),
+        _ => false,
+    })
 }
 
 fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
@@ -805,6 +849,10 @@ fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
     .unwrap_or(stderr);
     let stale = if message == "The name is not activatable"
         || message == "The name org.freedesktop.systemd1 was not provided by any .service files"
+        || args.get(1).is_some_and(|name| {
+            name.starts_with(':')
+                && message == format!("The name {name} was not provided by any .service files")
+        })
         || message.starts_with("Name \"") && message.ends_with("\" does not exist")
         || (args.get(4) == Some(&"GetNameOwner")
             && message == "Could not get owner of name 'org.freedesktop.systemd1': no such name")
@@ -827,7 +875,7 @@ fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
     if let Some(reason) = stale {
         return io::Error::other(StaleManagerError {
             reason,
-            message: message.escape_debug().to_string(),
+            message: message.to_owned(),
         });
     }
     // Only diagnostics verified to mean AccessDenied disable future commands.
