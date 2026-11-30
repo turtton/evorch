@@ -89,13 +89,6 @@ impl Display {
     /// A physically capped capture may end in an unrecognized credential
     /// fragment. Don't trade space reclaimed by redaction for more raw input.
     fn capped_console(&mut self, output: &str, room: usize) -> (String, usize) {
-        // A configured spelling can be longer than the usual right-hand
-        // margin. Don't show a prefix we cannot check against the retained bytes.
-        let room = room.min(
-            output
-                .len()
-                .saturating_sub(self.redactor.max_credential_len()),
-        );
         let (raw_window, outside) = cut_to(output, room);
         let mut full = redact_text_to_fixed_point(&self.redactor, output);
         if full.omitted {
@@ -229,6 +222,13 @@ fn finish_with_redactor(
             output_room.saturating_sub(METADATA_SHRINK_MAX)
         } else {
             output_room
+        };
+        // A long configured spelling can require more right context than
+        // the existing display cut leaves in the retained text.
+        let raw_room = if raw_room < output_bytes {
+            raw_room.min(output_bytes.saturating_sub(display.redactor.max_credential_len()))
+        } else {
+            raw_room
         };
         display.capped_console(&output, raw_room)
     } else {
@@ -1560,16 +1560,15 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         let continuation = " continuing outside the window";
         let sample = [part, continuation].concat();
         let ordinary = "多言語の出力\n";
+        let output = [ordinary, &sample].concat();
         let mut display = Display {
-            redactor: SecretRedactor::with_known_values([sample.clone()]),
+            redactor: SecretRedactor::with_known_values([sample]),
             notes: ProducerRedactions::default(),
             metadata_changed: false,
         };
-        let padding = " ".repeat(display.redactor.max_credential_len());
-        let output = [ordinary, &sample, &padding].concat();
         let (kept, dropped) = display.capped_console(&output, ordinary.len() + part.len());
         assert!(
-            kept == ordinary && dropped == sample.len() + padding.len(),
+            kept == ordinary && dropped == part.len() + continuation.len(),
             "capped display failed to drop a match that crosses its raw window"
         );
     }
