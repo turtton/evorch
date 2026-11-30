@@ -192,6 +192,9 @@ jobs:
       - name: Clippy (workspace)
         env:
           CARGO_TARGET_DIR: target/ci-shared
+        # Workspace clippy unifies runtime/recovery-test-support through workspace
+        # consumers. A standalone runtime clippy run must enable it explicitly.
+        # Example: cargo clippy -p runtime --all-targets --features recovery-test-support
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy (core handoff fixtures)
         env:
