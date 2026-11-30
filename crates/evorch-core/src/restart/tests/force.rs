@@ -123,9 +123,9 @@ async fn wait_stage(core: &RestartCoordinator, stage: PreparationStage) {
 
 // A held blocking receive disables Tokio's idle auto-advance. Only explicit
 // advance() moves the test clock while this guard is alive.
-struct ManualClock(Option<std::sync::mpsc::Sender<()>>);
+pub(super) struct ManualClock(Option<std::sync::mpsc::Sender<()>>);
 impl ManualClock {
-    async fn pause() -> Self {
+    pub(super) async fn pause() -> Self {
         let (release, hold) = std::sync::mpsc::channel();
         let (entered, observed) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
@@ -303,9 +303,9 @@ fn a_pre_combination_snapshot_target_cannot_be_used_for_capture() {
 #[test]
 fn restart_transaction_format_rejects_both_directions_before_capture() {
     let current = crate::handoff_description::describe().unwrap();
-    assert_eq!(current.restart_format, 5);
+    assert_eq!(current.restart_format, 6);
     let mut previous = current.clone();
-    previous.restart_format = 4;
+    previous.restart_format = 5;
     for (source, target) in [(&current, &previous), (&previous, &current)] {
         assert_eq!(
             target

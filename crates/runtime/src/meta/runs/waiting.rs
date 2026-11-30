@@ -334,6 +334,12 @@ async fn wait_with(
         loop {
             tokio::select! {
                 biased;
+                () = AgentRuntime::wait_clean_stop_retirement(std::sync::Arc::downgrade(&runtime.shared)),
+                    if !state.channels.cancel_rx.borrow().is_interrupted() =>
+                {
+                    state.clean_retired = true;
+                    return error("wait suspended for core shutdown");
+                },
                 // Keep observation alive when discarding a withdrawn input;
                 // receiving a tombstone must not interrupt the wait.
                 result = &mut observation => break result,

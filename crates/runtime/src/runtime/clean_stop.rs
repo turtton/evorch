@@ -175,16 +175,25 @@ impl AgentRuntime {
                     reason.get_or_insert("safe point not acknowledged");
                 }
                 if let ResumePolicy::CoreOwnedArchivedWaiting { thread } = &record.recipe.policy
-                    && (!resume
-                        || record.parent.is_some()
-                        || !super::restart_transaction::archive_waiting_intent(intent)
-                        || store
-                            .with_database(|db| {
-                                db.archived_waiting_thread(&thread.thread_id, &thread.root_run_id)
-                            })
-                            .map_err(clean_error)?
-                            .as_ref()
-                            != Some(thread))
+                    && (if record.run_id == record.root {
+                        !resume
+                            || !super::restart_transaction::archive_waiting_intent(intent)
+                            || store
+                                .with_database(|db| {
+                                    db.archived_waiting_thread(
+                                        &thread.thread_id,
+                                        &thread.root_run_id,
+                                    )
+                                })
+                                .map_err(clean_error)?
+                                .as_ref()
+                                != Some(thread)
+                    } else {
+                        // Archive authority retains only the root, but terminal
+                        // descendants remain part of its durable graph.
+                        intent.active
+                            || intent.stop_reason != Some(crate::quiesce::StopReason::Terminal)
+                    })
                 {
                     reason.get_or_insert("archived Waiting receipt not current");
                 }
@@ -205,6 +214,14 @@ impl AgentRuntime {
                 if reason.is_none() {
                     match (&snapshot, bundle.as_ref()) {
                         (Some(receipt), Some(bundle)) if receipt.matches(&bundle.record) => {
+                            if !resume
+                                && !matches!(
+                                    bundle.record.terminal_phase.as_str(),
+                                    "Done" | "Error" | "Stopped"
+                                )
+                            {
+                                reason.get_or_insert("terminal snapshot not current");
+                            }
                             if crate::restore::RestoredState::from_recovery_bundle(
                                 bundle,
                                 &record.waits,
@@ -270,6 +287,7 @@ impl AgentRuntime {
                     thread_id: record.thread.clone(),
                     intent_revision: record.intent_revision,
                     snapshot: snapshot.clone(),
+                    clean_snapshot_header_revision: bundle.as_ref().map(|b| b.header_revision),
                     pending_follow_up_ids: pending,
                     lane_id,
                 });

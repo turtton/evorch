@@ -59,6 +59,8 @@ pub use continuity::*;
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
+    // Set at clean stop acceptance, before waiting for accepted manual writers.
+    clean_admission_closed: std::sync::atomic::AtomicBool,
     // A Stop intent can be updated before its cancellation is delivered.
     // General quiesce updates must not wake unrelated stream/admission owners.
     clean_retirement: watch::Sender<bool>,
@@ -188,6 +190,7 @@ impl Default for Coordinator {
         Self {
             inner: Mutex::default(),
             version: watch::channel(0).0,
+            clean_admission_closed: std::sync::atomic::AtomicBool::new(false),
             clean_retirement: watch::channel(false).0,
             checkpoint_gate: Mutex::new(()),
             manual_launch_gate: Mutex::new(()),
@@ -615,7 +618,11 @@ impl Coordinator {
         if let Some(error) = &inner.failure {
             return Err(error.clone());
         }
-        if inner.shutting_down || inner.cancelling || inner.clean_stop {
+        if inner.shutting_down
+            || inner.cancelling
+            || self.clean_admission_closed()
+            || inner.clean_stop
+        {
             return Err(crate::RuntimeError::RestartBusy);
         }
         // Acquire the ledger last. Its check never holds the ledger while

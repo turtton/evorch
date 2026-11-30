@@ -424,6 +424,7 @@ fn snapshot_save_fault_fixture_accepts_only_complete_old_or_new_bundle() {
                 updated_at_ns: 0,
                 host_inputs_json: "[]".into(),
             },
+            header_revision: 0,
             snapshot_revision: revision,
             source_revision,
             provenance: Some(provenance),

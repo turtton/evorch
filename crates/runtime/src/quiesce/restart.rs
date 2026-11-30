@@ -105,7 +105,10 @@ impl Coordinator {
 
     pub(crate) fn resume_permitted(&self, generation: u64) -> bool {
         let inner = self.lock();
-        !inner.requested && !inner.shutting_down && inner.resumed_through >= generation
+        !self.clean_admission_closed()
+            && !inner.requested
+            && !inner.shutting_down
+            && inner.resumed_through >= generation
     }
 }
 
@@ -115,7 +118,11 @@ impl AgentRuntime {
     pub fn check_restart_preparation(&self) -> Result<(), RuntimeError> {
         self.shared.dispatch_tails.result()?;
         let inner = self.shared.quiesce.lock();
-        if inner.requested || inner.cancelling || inner.shutting_down {
+        if self.shared.quiesce.clean_admission_closed()
+            || inner.requested
+            || inner.cancelling
+            || inner.shutting_down
+        {
             return Err(RuntimeError::RestartBusy);
         }
         if let Some(error) = &inner.failure {
@@ -125,7 +132,7 @@ impl AgentRuntime {
     }
 
     pub(crate) fn require_manual_resume_open(&self) -> Result<(), RuntimeError> {
-        if !self.shared.quiesce.running() {
+        if self.shared.quiesce.clean_admission_closed() || !self.shared.quiesce.running() {
             return Err(RuntimeError::RestartBusy);
         }
         Ok(())
@@ -322,6 +329,7 @@ impl AgentRuntime {
             || attempt.generation != inner.generation
             || !inner.requested
             || inner.shutting_down
+            || self.shared.quiesce.clean_admission_closed()
         {
             return Err(runtime::error("stale restart attempt"));
         }
@@ -371,6 +379,7 @@ impl AgentRuntime {
         let mut inner = coordinator.lock();
         if !inner.cancelling
             || inner.shutting_down
+            || coordinator.clean_admission_closed()
             || inner.generation != generation.saturating_add(1)
         {
             return Err(runtime::error("restart cancellation was superseded"));
@@ -448,6 +457,7 @@ impl AgentRuntime {
             return Err(RuntimeError::RestartBusy);
         }
         let terminal_only = self.shared.dispatch_tails.capture_started()
+            || self.shared.quiesce.clean_admission_closed()
             || (inner.requested
                 && (inner.shutting_down || matches!(inner.phase, QuiesceState::Failed { .. })))
             || self.shared.dispatch_tails.result().is_err();

@@ -18,6 +18,25 @@ async fn chat(host: &BootstrappedHost, thread: &str) -> RunId {
     run
 }
 
+async fn running_then_waiting(events: &mut event_bus::EventReceiver, run: RunId) {
+    let mut running = false;
+    loop {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            match to {
+                event_bus::AgentRunPhase::Running => running = true,
+                event_bus::AgentRunPhase::Waiting if running => return,
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(super) fn start_chat(host: &BootstrappedHost, thread: &str) -> RunId {
     use workbench_protocol::{commands::*, ids::*, namespaces::ConversationCommand};
     let message = SendChat {
@@ -99,7 +118,256 @@ async fn clean_stop_retires_parked_chat_without_terminal_intent() {
 }
 
 #[tokio::test]
+async fn unprovable_tools_wait_joins_without_observation_or_tool_results() {
+    use providers::{ContentBlock, FinishReason};
+
+    // The parked root only supplies a silent event source. Its child pairs a
+    // wait on that parent with a tool call that has no result yet, so the
+    // batch cannot be proven and no external event will ever arrive.
+    #[derive(Default)]
+    struct MixedWait {
+        inner: Model,
+        parent: std::sync::Mutex<Option<String>>,
+    }
+    #[async_trait::async_trait]
+    impl runtime::AgentModel for MixedWait {
+        fn requires_admission(&self) -> bool {
+            false
+        }
+
+        fn selected_model(&self, role: runtime::Role, hint: Option<&str>) -> String {
+            self.inner.selected_model(role, hint)
+        }
+
+        fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
+            self.inner.checkpoint_provider_input(run)
+        }
+
+        async fn complete(
+            &self,
+            invocation: &runtime::AgentInvocationContext,
+            role: runtime::Role,
+            messages: &[providers::Message],
+            tools: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, RuntimeError> {
+            let mut response = self
+                .inner
+                .complete(invocation, role, messages, tools)
+                .await?;
+            let Some(parent) = self.parent.lock().unwrap().clone() else {
+                return Ok(response);
+            };
+            response.message.content = vec![
+                ContentBlock::ToolUse {
+                    id: "unbounded-wait".into(),
+                    name: "wait".into(),
+                    input: serde_json::json!({"run_id": parent}),
+                },
+                ContentBlock::ToolUse {
+                    id: "after-wait".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path":"must-not-be-read"}),
+                },
+            ];
+            response.finish_reason = FinishReason::ToolUse;
+            Ok(response)
+        }
+    }
+
+    let model = Arc::new(MixedWait::default());
+    let (_dir, mut host) = boot_composition(model.clone(), true).await;
+    let core = RestartCoordinator::new(&host);
+    let parent = chat(&host, "mixed-wait").await;
+    *model.parent.lock().unwrap() = Some(parent.to_string());
+    let mut events = host.runtime.event_bus().subscribe();
+    let run = host
+        .runtime
+        .delegate_background_as_child(
+            parent,
+            runtime::Role::Worker,
+            "wait on the parent",
+            runtime::RunConfig::default(),
+        )
+        .unwrap();
+    running_then_waiting(&mut events, run).await;
+    // The paused clock proves the join does not rely on the 45 s natural cut.
+    let _clock = super::force::ManualClock::pause().await;
+    let meta = metadata(&host);
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    operation.observe_signals(1);
+    assert!(matches!(
+        operation.finished().await,
+        CleanStopProgress::Sealed { .. } | CleanStopProgress::Unsealed { .. }
+    ));
+    assert_eq!(model.inner.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let db = rusqlite::Connection::open(&host.storage_config().db_path).unwrap();
+    assert!(db.query_row(
+        "SELECT json_extract(payload,'$.active') = 1 AND json_extract(payload,'$.stop_reason') IS NULL
+         FROM resume_intents WHERE run_id=?1",
+        [run.to_string()], |row| row.get::<_, bool>(0)
+    ).unwrap());
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM restart_expected_members WHERE run_id=?1)",
+            [run.to_string()],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    let snapshot = storage::Database::open_read_only(&host.storage_config().db_path)
+        .unwrap()
+        .run_context(&run.to_string())
+        .unwrap();
+    if let Some(snapshot) = snapshot {
+        let messages: Vec<providers::Message> =
+            serde_json::from_str(&snapshot.messages_json).unwrap();
+        assert!(!messages.iter().flat_map(|m| &m.content).any(|b| matches!(b,
+            ContentBlock::ToolResult { tool_call_id, .. } if ["unbounded-wait", "after-wait"].contains(&tool_call_id.as_str()))));
+    }
+}
+
+#[tokio::test]
+async fn archived_waiting_seals_with_completed_child_as_nonexecuting_member() {
+    use runtime::quiesce::{CORE_RECOVERY_SETTINGS_REFERENCE, RecoveryRecipe, ResumePolicy};
+
+    let model = Arc::new(Model::default());
+    let (dir, mut host) = boot_composition(model.clone(), true).await;
+    let core = RestartCoordinator::new(&host);
+    let root = chat(&host, "archived-parent").await;
+    let mut events = host.runtime.event_bus().subscribe();
+    let project = dir.path().canonicalize().unwrap();
+    let child = host
+        .runtime
+        .delegate_background_as_child(
+            root,
+            runtime::Role::Worker,
+            "complete before archive",
+            runtime::RunConfig {
+                project_root: Some(project.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        host.runtime.wait(child).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    // The root is woken by the completed child; seal only after it parks again.
+    running_then_waiting(&mut events, root).await;
+    host.storage_writer()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "archived-parent".into(),
+            project_id: Some("p".into()),
+            project_root: Some(project.to_string_lossy().into_owned()),
+            root_run_id: Some(root.to_string()),
+            archived: Some(true),
+            archive_revision: 1,
+            ..Default::default()
+        }])
+        .unwrap();
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let thread = db
+        .archived_waiting_thread("archived-parent", &root.to_string())
+        .unwrap()
+        .unwrap();
+    let recipes = std::collections::BTreeMap::from([(
+        root,
+        RecoveryRecipe {
+            settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: ResumePolicy::CoreOwnedArchivedWaiting { thread },
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    )]);
+    let meta = metadata(&host);
+    let calls = model.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(calls >= 2);
+    let op = core
+        .request_clean_stop_with_recipes(
+            &mut host,
+            CleanStopOrigin::Internal,
+            0,
+            meta.clone(),
+            Box::pin(async { Ok(recipes) }),
+        )
+        .unwrap();
+    let result = op.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    let tx = db.restart_transaction(&meta.restart_id).unwrap().unwrap();
+    assert_eq!(tx.components.len(), 1, "expected {:?}", tx.expected);
+    let manifests = db.recovery_manifests().unwrap();
+    let graph = manifests
+        .iter()
+        .filter_map(|m| m.record.as_ref().ok())
+        .find(|m| m.manifest_id == tx.components[0].manifest_id)
+        .unwrap();
+    assert_eq!(graph.members.len(), 2);
+    assert!(
+        graph
+            .members
+            .iter()
+            .any(|m| m.run_id == root.to_string() && m.resume)
+    );
+    assert!(
+        graph
+            .members
+            .iter()
+            .any(|m| m.run_id == child.to_string() && !m.resume && m.snapshot.is_some())
+    );
+    assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn clean_stop_status_is_readable_while_an_accepted_manual_write_holds_the_gate() {
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let runtime = host.runtime.clone();
+    let writer = host.storage_writer().clone();
+    let (entered, held) = tokio::sync::oneshot::channel();
+    let (finish, finish_accepted) = std::sync::mpsc::channel::<()>();
+    // A manual operation already accepted: it holds the gate until its writer
+    // ACK, which the test withholds until the stop was observed.
+    let operation_in_flight = tokio::task::spawn_blocking(move || {
+        runtime.with_manual_launch_gate_for_test(|| {
+            entered.send(()).unwrap();
+            finish_accepted.recv().unwrap();
+            writer.barrier().unwrap();
+        })
+    });
+    held.await.unwrap();
+    let meta = metadata(&host);
+    let op = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    assert_eq!(core.snapshot().phase, RestartPhase::ShuttingDown);
+    assert_eq!(*op.subscribe().borrow(), CleanStopProgress::NaturalWait);
+    assert!(host.runtime.check_restart_preparation().is_err());
+    finish.send(()).unwrap();
+    operation_in_flight.await.unwrap();
+    assert!(matches!(
+        op.finished().await,
+        CleanStopProgress::Sealed { .. }
+    ));
+}
+
+#[tokio::test]
 async fn cold_validation_distinguishes_transaction_changes_from_component_authority() {
+    cold_validation_after_changed_cut(false).await;
+}
+
+#[tokio::test]
+async fn snapshot_header_only_invalidation_refuses_the_whole_clean_transaction() {
+    cold_validation_after_changed_cut(true).await;
+}
+
+async fn cold_validation_after_changed_cut(header_only: bool) {
     use storage::recovery::restart::clean_stop::{ColdBoot, ColdBootIdentity};
     let model = Arc::new(ColdModel::default());
     // Fixed completion still comes from ColdModel. A configured core (unlike
@@ -155,7 +423,7 @@ default_model = "restart-fixture"
         matches!(result, CleanStopProgress::Sealed { .. }),
         "{result:?}"
     );
-    let storage = host.storage_config();
+    let storage = host.storage_config().clone();
     let db = storage::Database::open_read_only(&storage.db_path).unwrap();
     let boot = ColdBoot::fixture(ColdBootIdentity {
         db_identity: db.retention_identity().unwrap(),
@@ -172,6 +440,7 @@ default_model = "restart-fixture"
         .unwrap()
         .try_into()
         .unwrap();
+    let runtime = host.runtime.clone();
     let verify = |run: RunId, mismatch: bool| {
         let manifest_id = format!("{}/{}", meta.capture_id, run);
         let saved: runtime::restore::RunRestoreDescriptor = serde_json::from_str(
@@ -196,9 +465,8 @@ default_model = "restart-fixture"
                 },
             )]),
         };
-        let models = host.runtime.pin_recovery_models(&authority);
-        host.runtime
-            .validate_clean_stop_component(&boot, &seal, &manifest_id, &authority, &models)
+        let models = runtime.pin_recovery_models(&authority);
+        runtime.validate_clean_stop_component(&boot, &seal, &manifest_id, &authority, &models)
     };
     assert!(matches!(
         verify(first, true),
@@ -210,6 +478,45 @@ default_model = "restart-fixture"
     let valid = verify(second, false).unwrap();
     assert!(matches!(valid.as_slice(), [tool] if !tool.boundary));
     let calls = model.0.0.load(std::sync::atomic::Ordering::SeqCst);
+    if header_only {
+        // The clean stop retired the host's writer, and the runtime holds the
+        // DB lease. A later core's real writer makes the header-only change.
+        assert!(!runtime.has_planned_restart_handoff());
+        drop((runtime, core, operation));
+        drop(host);
+        let later = storage::Storage::open(storage.clone()).unwrap();
+        let before = db.snapshot_bundle(&first.to_string()).unwrap().unwrap();
+        later
+            .handle()
+            .invalidate_run_context(&first.to_string())
+            .unwrap();
+        let after = db.snapshot_bundle(&first.to_string()).unwrap().unwrap();
+        assert_eq!(before.record.messages_json, after.record.messages_json);
+        assert_eq!(before.record.updated_at_ns, after.record.updated_at_ns);
+        assert_eq!(before.snapshot_revision, after.snapshot_revision);
+        assert_eq!(before.header_revision + 1, after.header_revision);
+        // One check covers the whole transaction, so the unchanged component
+        // cannot be validated on its own.
+        assert!(
+            db.validate_clean_stop_current(&boot, &seal)
+                .is_err_and(|e| e.to_string().contains("snapshot header changed"))
+        );
+        assert!(
+            later
+                .handle()
+                .mutate_restart(
+                    seal.id().into(),
+                    Some(seal.revision()),
+                    storage::recovery::restart::RestartMutation::AdoptCleanStop {
+                        seal_digest: seal.digest().into(),
+                        boot,
+                    },
+                )
+                .is_err_and(|e| e.to_string().contains("snapshot header changed"))
+        );
+        assert_eq!(model.0.0.load(std::sync::atomic::Ordering::SeqCst), calls);
+        return;
+    }
     let db_write = rusqlite::Connection::open(&storage.db_path).unwrap();
     db_write.execute(
         "UPDATE resume_intents SET payload=json_set(payload, '$.active', json('false'), '$.stop_reason', 'operator_stopped'), revision=revision+1
@@ -222,7 +529,7 @@ default_model = "restart-fixture"
     }
     assert_eq!(model.0.0.load(std::sync::atomic::Ordering::SeqCst), calls);
     assert_eq!(model.0.0.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert!(!host.runtime.has_planned_restart_handoff());
+    assert!(!runtime.has_planned_restart_handoff());
 }
 
 #[tokio::test]

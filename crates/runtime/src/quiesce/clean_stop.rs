@@ -2,6 +2,7 @@
 use super::*;
 use crate::{AgentRuntime, RuntimeError};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[derive(Clone)]
 pub struct CleanStopAttempt(RestartAttempt);
@@ -13,6 +14,20 @@ pub struct CleanStopCapture {
 }
 
 impl AgentRuntime {
+    /// Admission-only fence; never waits for the manual-launch or intent lock.
+    pub fn close_clean_stop_admission(&self) {
+        self.shared
+            .quiesce
+            .clean_admission_closed
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(feature = "recovery-test-support")]
+    pub fn with_manual_launch_gate_for_test<T>(&self, accepted: impl FnOnce() -> T) -> T {
+        let _guard = self.shared.quiesce.manual_launch_gate.lock().unwrap();
+        accepted()
+    }
+
     pub fn begin_clean_stop(&self) -> Result<CleanStopAttempt, RuntimeError> {
         if !cfg!(target_os = "linux") {
             return Err(RuntimeError::RestartBusy);
@@ -25,7 +40,7 @@ impl AgentRuntime {
                 inner.generation,
             )));
         }
-        if inner.shutting_down || inner.cancelling || self.shared.dispatch_tails.capture_started() {
+        if inner.shutting_down || self.shared.dispatch_tails.capture_started() {
             return Err(RuntimeError::RestartBusy);
         }
         inner.generation = inner
@@ -33,6 +48,7 @@ impl AgentRuntime {
             .checked_add(1)
             .ok_or(RuntimeError::RestartBusy)?;
         inner.requested = true;
+        self.close_clean_stop_admission();
         inner.clean_stop = true;
         inner.clean_initial_active = inner
             .intents
@@ -41,6 +57,7 @@ impl AgentRuntime {
             .map(|i| i.run_id)
             .collect();
         inner.planned = false;
+        inner.cancelling = false;
         inner.sealing = false;
         inner.force = None;
         inner.acks.clear();
@@ -265,6 +282,12 @@ impl AgentRuntime {
         let _lease = StopLease(&self.shared.quiesce);
         let result = call();
         result.and_then(|value| self.restart_failure().map_or(Ok(value), Err))
+    }
+}
+
+impl Coordinator {
+    pub(super) fn clean_admission_closed(&self) -> bool {
+        self.clean_admission_closed.load(Ordering::Acquire)
     }
 }
 

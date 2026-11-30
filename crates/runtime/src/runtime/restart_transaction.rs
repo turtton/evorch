@@ -819,6 +819,7 @@ impl AgentRuntime {
                         .or_else(|| self.goal_thread(root)),
                     intent_revision,
                     snapshot,
+                    clean_snapshot_header_revision: None,
                     pending_follow_up_ids,
                     lane_id: recipe
                         .and_then(|r| r.lane.as_ref())

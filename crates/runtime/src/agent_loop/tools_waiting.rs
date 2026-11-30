@@ -142,6 +142,12 @@ impl LoopState {
         let Some(runtime) = self.runtime() else {
             return;
         };
+        // Retirement is not an ACK. An unprovable batch still has to leave its
+        // observer without recording a result or waiting for an external event.
+        if self.interrupted().is_none() && runtime.clean_retiring() {
+            self.clean_retired = true;
+            return;
+        }
         if runtime.shared.quiesce.running() {
             return;
         }

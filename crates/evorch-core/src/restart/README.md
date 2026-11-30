@@ -75,8 +75,8 @@ someone able to rewrite the state DB.
 | Pending follow-up cut | Captured pending IDs in order, matching the snapshot, intent revision and original `Accepted` receipts | PR3a checks the cut during capture and stages matching inputs before planned activation; PR3b uses the same contract for clean capture and cold activation. |
 | Predecessor tools | Ordered `restart_run_tools` rows | PR3a requires the rows for captured provider input and binds them into the seal; this is not a comparison of their contents with the provider request. |
 | Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b (2/3) derives the capture with `tool_snapshot` from the persisted intent and compares the saved provider input with `old.effective` during cold validation. The stable context and builtins are checked against current runtime authority and catalog. |
-| Lane witness | Current durable lane root, thread, scope, generation and management revision | Clean captures bind the witness to the member JSON and seal digest. A missing or changed witness rejects only the affected lane component. Restart format is 5; planned member JSON omits this field. |
-| Current intent, terminal/Stop and snapshot state | Same DB's current rows and revisions, not the captured recipe | If persistent state in any sealed component changes after sealing, the entire transaction needs attention: no component is authorized to resume. The writer revalidates the same cut during the adoption CAS. A current capability, config or tool mismatch, by contrast, excludes only the affected weak component. |
+| Lane witness | Current durable lane root, thread, scope, generation and management revision | Clean captures bind the witness to the member JSON and seal digest. A missing or changed witness rejects only the affected lane component. Planned member JSON omits this field. |
+| Current intent, terminal/Stop and snapshot state | Same DB's current rows and revisions, not the captured recipe. For a clean snapshot, capture binds the header revision read with the snapshot bundle, in addition to the messages receipt. | A header-only invalidation can leave the messages receipt unchanged. Restart format 6 requires the header revision witness when a clean member has a snapshot. Read-only validation and the adoption CAS both revalidate the whole cut; either refuses the entire transaction if any sealed member changed. A current capability, config or tool mismatch, by contrast, excludes only the affected weak component. |
 
 ### PR3b (1/3): Approval settlement and join evidence
 
@@ -103,11 +103,16 @@ scenarios and product timing measurements follow in PR3b (3/3).
 ### PR3b (2/3): Stop ownership and cold validation
 
 An internal operation owns shutdown independent of the requesting task.
-It stops admitting business, waits for real safe points (up to 45 seconds),
+It closes new admission before waiting for already accepted manual writes.
+Status and progress remain readable while those writes finish.
+It waits for real safe points (up to 45 seconds),
 then fences dispatch and approval registration. An actual signal receipt
 can end the natural wait early; an internal replay cannot. Unjoined waves or
-unconfirmed process teardown are not interruption evidence. Runtime retirement
-does not synthesize an operator Stop or terminal intent. The same writer
+unconfirmed process teardown are not interruption evidence. An unprovable
+tool wait retires without recording a result or creating an ACK. Archive
+authority retains only the Waiting root; terminal children remain in the
+same component as non-executing evidence. Runtime retirement does not
+synthesize an operator Stop or terminal intent. The same writer
 supplies the Barrier and the final FULL seal. The 75-second seal budget does
 not bound process reaping or require abandoning a commit that already won.
 

@@ -100,6 +100,9 @@ impl BootstrappedHost {
             return Err("planned exit requires this host's sealed admission".into());
         }
         drop(command);
+        if let Some(mut history) = self.history_owner.take() {
+            history.stop();
+        }
         let resources = Arc::new(tokio::sync::Mutex::new(self.take_exit_resources()?));
         self.planned_exit = Some(resources.clone());
         Ok(resources)
@@ -114,7 +117,12 @@ impl BootstrappedHost {
             return Err("clean stop does not own host shutdown".into());
         }
         self.graph_collector.invalidate();
-        Ok(CleanStopExit(self.take_exit_resources()?))
+        let resources = self.take_exit_resources()?;
+        let history = self.history_owner.take();
+        if let Some(history) = &history {
+            history.request_stop();
+        }
+        Ok(CleanStopExit(resources, history))
     }
 
     pub fn check_clean_stop_exit_owner(
@@ -130,9 +138,6 @@ impl BootstrappedHost {
     }
 
     fn take_exit_resources(&mut self) -> Result<PlannedExit, String> {
-        if let Some(mut history) = self.history_owner.take() {
-            history.stop();
-        }
         let bridge = self
             .bridge
             .take()
@@ -173,7 +178,7 @@ impl BootstrappedHost {
     }
 }
 
-pub struct CleanStopExit(PlannedExit);
+pub struct CleanStopExit(PlannedExit, Option<storage::history::background::Owner>);
 
 impl CleanStopExit {
     pub fn writer(&self) -> storage::StorageHandle {
@@ -197,6 +202,13 @@ impl CleanStopExit {
     /// events before it stops. The qualified Barrier is the caller's next step.
     pub async fn drain(&mut self) -> Result<(), String> {
         let workers = self.0.run_stage(ExitStage::WorkersJoined, false).await;
+        let history = if let Some(mut history) = self.1.take() {
+            tokio::task::spawn_blocking(move || history.stop())
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
         let archive = self.0.scratch_archive();
         let cleanup = tokio::task::spawn_blocking(move || archive.stop_cleanup())
             .await
@@ -213,7 +225,7 @@ impl CleanStopExit {
         .map_err(|e| e.to_string())?;
         let (bridge, result) = subscriber;
         self.0.bridge = Some(bridge);
-        workers.and(cleanup).and(result)
+        workers.and(history).and(cleanup).and(result)
     }
 }
 impl PlannedExit {

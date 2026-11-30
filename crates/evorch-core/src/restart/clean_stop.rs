@@ -135,7 +135,7 @@ impl RestartCoordinator {
             .service()
             .invocations()
             .clone();
-        let (operation, attempt, prior) = {
+        let (operation, prior) = {
             let mut state = self.0.state.lock().unwrap();
             if state.capture_started
                 || matches!(
@@ -145,12 +145,8 @@ impl RestartCoordinator {
             {
                 return Err("planned capture or another shutdown already owns exit".into());
             }
-            let attempt = self
-                .0
-                .runtime
-                .begin_clean_stop()
-                .map_err(|e| e.to_string())?;
             let operation = CleanStop::new(accepted, signals);
+            self.0.runtime.close_clean_stop_admission();
             state.cancel_resolution();
             for producer in &self.0.producers {
                 producer.close();
@@ -166,12 +162,34 @@ impl RestartCoordinator {
             let prior = state.id.take();
             state.clean_stop = Some(operation.clone());
             self.publish(&mut state, RestartPhase::ShuttingDown);
-            (operation, attempt, prior)
+            (operation, prior)
         };
-        let exit = host.take_clean_stop_exit(&self.0.gate)?;
+        let mut exit = host.take_clean_stop_exit(&self.0.gate)?;
         let core = self.clone();
         let owner = operation.clone();
         let worker = tokio::spawn(async move {
+            // The runtime's manual-launch gate spans accepted writer ACKs.
+            // The owner and admission fence above must be visible while this waits.
+            let runtime = core.0.runtime.clone();
+            let attempt = match tokio::task::spawn_blocking(move || runtime.begin_clean_stop())
+                .await
+                .map_err(text)
+                .and_then(|result| result.map_err(text))
+            {
+                Ok(attempt) => attempt,
+                Err(reason) => {
+                    owner.stage(CleanStopProgress::Reaping);
+                    let _ = tokio::join!(
+                        exit.reap(),
+                        core.0.preparing.evaluations.shutdown(),
+                        core.0.gate.drained()
+                    );
+                    let _ = exit.drain().await;
+                    drop(exit);
+                    owner.stage(CleanStopProgress::Unconfirmed { id: None, reason });
+                    return;
+                }
+            };
             let exit = Finalizer {
                 core,
                 owner,
