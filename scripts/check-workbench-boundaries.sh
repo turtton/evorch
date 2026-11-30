@@ -126,25 +126,38 @@ RATCHET_CRATES="gui evorch"
 RATCHET_FREE_TARGETS="workbench-client workbench-protocol core-instance core-launcher test-socket-dir"
 # The one workspace crate the client crates may use as a dev-dependency (rule 8).
 TEST_LEAF=test-socket-dir
-ALLOWLIST="${WORKBENCH_BOUNDARY_ALLOWLIST:-scripts/workbench-boundary-allowlist.txt}"
-# WORKBENCH_BOUNDARY_ALLOWLIST lets the fixture tests supply their own list.
 STALE_ALLOWLIST="${WORKBENCH_BOUNDARY_STALE_ALLOWLIST:-warn}"
-# `zero` (the default, and what CI runs): the allowlist must have no entry at all. `ratchet`
-# is the former behaviour (entries are allowed and must not go stale), which only the fixture
-# tests of the mechanism itself select, and only for an allowlist that is not the repository's own.
-ALLOWLIST_LOCK="${WORKBENCH_BOUNDARY_ALLOWLIST_LOCK:-zero}"
+# One condition decides where the allowlist and its mode come from: whether a metadata file was
+# handed in. A run of the repository (no argument: this script runs `cargo metadata` itself)
+# reads the one allowlist of the repository, `scripts/workbench-boundary-allowlist.txt` under the
+# root (the directory entered above, so a relative `$0` and any working directory give the same
+# file), locked at zero (ADR 0045 19b-C): an entry is a violation by itself, so putting a
+# dependency back together with its entry cannot pass. In that run neither the path nor the mode
+# can be chosen: WORKBENCH_BOUNDARY_ALLOWLIST and WORKBENCH_BOUNDARY_ALLOWLIST_LOCK must not be
+# set (not even empty), and are an error when they are, not silently ignored. Only the fixture
+# tests of the mechanism itself (a metadata file as the argument) choose their own allowlist
+# (WORKBENCH_BOUNDARY_ALLOWLIST) and `ratchet` (entries allowed, and must not go stale).
+if [[ $# -ge 1 ]]; then
+  ALLOWLIST="${WORKBENCH_BOUNDARY_ALLOWLIST:-scripts/workbench-boundary-allowlist.txt}"
+  ALLOWLIST_LOCK="${WORKBENCH_BOUNDARY_ALLOWLIST_LOCK:-zero}"
+else
+  for override in WORKBENCH_BOUNDARY_ALLOWLIST WORKBENCH_BOUNDARY_ALLOWLIST_LOCK; do
+    if [[ -n ${!override+set} ]]; then
+      echo "check-workbench-boundaries: $override is set, which a run of the repository does not accept: its allowlist is fixed at scripts/workbench-boundary-allowlist.txt and locked at zero (only the fixture tests, which pass a metadata file, choose their own)" >&2
+      exit 2
+    fi
+  done
+  ALLOWLIST="$PWD/scripts/workbench-boundary-allowlist.txt"
+  ALLOWLIST_LOCK=zero
+  if [[ ! -f $ALLOWLIST ]]; then
+    echo "check-workbench-boundaries: $ALLOWLIST not found; the allowlist is part of the check" >&2
+    exit 2
+  fi
+fi
 case "$ALLOWLIST_LOCK" in
   zero | ratchet) ;;
   *) echo "check-workbench-boundaries: WORKBENCH_BOUNDARY_ALLOWLIST_LOCK must be zero or ratchet" >&2; exit 2 ;;
 esac
-# `ratchet` is for a synthetic allowlist only. The repository's own file, found beside this script
-# (by identity, so a link or another spelling of its path counts), is locked at zero whatever
-# the variable says.
-SELF_ALLOWLIST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/workbench-boundary-allowlist.txt"
-if [[ $ALLOWLIST_LOCK == ratchet && -e $ALLOWLIST && $ALLOWLIST -ef $SELF_ALLOWLIST ]]; then
-  echo "check-workbench-boundaries: $ALLOWLIST is the repository's allowlist, which is always locked at zero; WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=ratchet is ignored for it" >&2
-  ALLOWLIST_LOCK=zero
-fi
 
 command -v jq >/dev/null || { echo "check-workbench-boundaries: jq is required" >&2; exit 2; }
 

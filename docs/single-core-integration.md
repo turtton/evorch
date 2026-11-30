@@ -868,9 +868,12 @@ numbered migration PR waits to merge at a time.
 
 ADR 0045 §20 (19b-C, second half). The `evorch` CLI is a thin client of the core: its only workspace
 dependencies are `workbench-client`, `workbench-protocol`, `core-instance`, `core-launcher` and, for dev,
-`test-socket-dir`. `scripts/workbench-boundary-allowlist.txt` has **no entry** and the check
-(`WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=zero`, the default) fails if one comes back, together with its
-dependency or alone. The GUI has none either.
+`test-socket-dir`. `scripts/workbench-boundary-allowlist.txt` has **no entry** and the check fails if one comes back, together
+with its dependency or alone. A run of the repository (no metadata argument) reads only that file, found from
+the script's own root whatever the working directory, locked at zero; it does not accept
+`WORKBENCH_BOUNDARY_ALLOWLIST` or `WORKBENCH_BOUNDARY_ALLOWLIST_LOCK` (set, even empty, is an error with exit
+status 2). Only the fixture tests, which pass a metadata file, choose their own allowlist and `ratchet`. The
+GUI has none either.
 
 | Part | Where it runs now |
 |---|---|

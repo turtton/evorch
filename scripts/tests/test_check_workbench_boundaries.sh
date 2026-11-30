@@ -83,7 +83,7 @@ run_case() {
     WORKBENCH_BOUNDARY_ALLOWLIST="${CASE_ALLOWLIST_PATH:-$work/$name.allow}" \
     WORKBENCH_BOUNDARY_ALLOWLIST_LOCK="${CASE_ALLOWLIST_LOCK:-ratchet}" \
     WORKBENCH_BOUNDARY_STALE_ALLOWLIST="${CASE_STALE:-warn}" \
-    "${CASE_CHECKER:-$checker}" "$work/$name.json" > "$work/$name.out" 2>&1 || status=$?
+    "$checker" "$work/$name.json" > "$work/$name.out" 2>&1 || status=$?
   local ok=1
   if [[ $expect == ok && $status -ne 0 ]]; then ok=0; fi
   if [[ $expect == fail && $status -ne 1 ]]; then ok=0; fi
@@ -615,29 +615,6 @@ run_case zero_lock_a_malformed_row_is_an_entry_too fail "locked at zero" <<SPEC
 {$WS, $EXT, "deps": [$NO_GUI_HOST]}
 SPEC
 
-# The ratchet mode is for a synthetic allowlist only: the repository's own file (beside the
-# checker, in whatever spelling) is locked at zero even when the variable asks for `ratchet`.
-for spelling in direct link; do
-  repo="$work/self-$spelling"
-  mkdir -p "$repo/scripts"
-  cp "$checker" "$repo/scripts/check-workbench-boundaries.sh"
-  printf '%s\n' 'evorch runtime normal 19b' > "$repo/scripts/workbench-boundary-allowlist.txt"
-  if [[ $spelling == link ]]; then
-    ln -s "$repo/scripts/workbench-boundary-allowlist.txt" "$work/self-link.allow"
-    CASE_ALLOWLIST_PATH="$work/self-link.allow"
-  else
-    CASE_ALLOWLIST_PATH="$repo/scripts/workbench-boundary-allowlist.txt"
-  fi
-  CASE_CHECKER="$repo/scripts/check-workbench-boundaries.sh"
-  CASE_ALLOWLIST_LOCK=ratchet
-  run_case "ratchet_mode_does_not_unlock_the_repositorys_own_allowlist_$spelling" fail "the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused" <<SPEC
-{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"runtime"}]}
-SPEC
-done
-CASE_CHECKER=
-CASE_ALLOWLIST_PATH=
-CASE_ALLOWLIST_LOCK=zero
-
 CASE_ALLOWLIST='# no entries'
 # Case 4: the CLI depends on a new helper package, in every kind and form.
 for kind in normal dev build; do
@@ -1156,41 +1133,54 @@ if command -v cargo > /dev/null; then
   run_real_case real_core_instance_dev_dependency fail "core-instance must not depend on workspace crate runtime: core-instance -> runtime [dev; resolved]" \
     $'core-instance=[dev-dependencies]\nruntime = { path = "../runtime" }'
 
-  # The script's own `cargo metadata` call: it must resolve every feature, or an
-  # optional dependency that a [patch] section redirects to a workspace crate
-  # would have no resolved edge. run_case cannot be used because it passes a
-  # metadata file; the script gets the fixture workspace through its manifest
-  # override.
-  run_real_script_case() { # <name> <expect> <needle> [crate=toml-to-append ...]
-    local name=$1 expect=$2 needle=$3
-    shift 3
-    local dir="$work/ws-$name"
+  # A run of the repository, the way CI does it: no argument, the script runs `cargo metadata`
+  # itself. The workspace is a copy of the repository's layout: the script under scripts/ with the
+  # allowlist beside it, so that the script's own root is the fixture workspace. A run of the
+  # repository accepts no override of the allowlist or of its mode (see the script), so the
+  # allowlist here is the one beside the script, locked at zero; gui has no dependency, since
+  # none would be allowed. The script must resolve every feature, or an optional dependency that
+  # a [patch] section redirects to a workspace crate would have no resolved edge.
+  real_script_workspace() { # <dir> [allowlist content]
+    local dir=$1
     make_workspace "$dir" "${REAL_WORKSPACE_EXTRA:-}"
-    local spec
-    for spec in "$@"; do
-      add_to_crate "$dir" "${spec%%=*}" "${spec#*=}"
-    done
-    (cd "$dir" && cargo generate-lockfile --offline > /dev/null 2> "$work/$name.cargo.err") \
-      || { fail=$((fail + 1)); echo "FAIL - $name (cargo generate-lockfile failed)"; sed 's/^/       | /' "$work/$name.cargo.err"; return; }
-    printf '%s\n' "$CASE_ALLOWLIST" > "$work/$name.allow"
-    local status=0
-    WORKBENCH_BOUNDARY_SOURCE_ROOT="$dir" \
-      WORKBENCH_BOUNDARY_MANIFEST_PATH="$dir/Cargo.toml" WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
-      WORKBENCH_BOUNDARY_ALLOWLIST="$work/$name.allow" \
-      WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=ratchet \
-      "$checker" > "$work/$name.out" 2>&1 || status=$?
-    local ok=1
+    write_crate "$dir" gui ''
+    mkdir -p "$dir/scripts"
+    cp "$checker" "$dir/scripts/check-workbench-boundaries.sh"
+    printf '%s\n' "${2:-# no entries}" > "$dir/scripts/workbench-boundary-allowlist.txt"
+  }
+  lock_real_script_workspace() { # <name> <dir>: false (and a FAIL line) when cargo cannot
+    (cd "$2" && cargo generate-lockfile --offline > /dev/null 2> "$work/$1.cargo.err") \
+      || { fail=$((fail + 1)); echo "FAIL - $1 (cargo generate-lockfile failed)"; sed 's/^/       | /' "$work/$1.cargo.err"; return 1; }
+  }
+  expect_output() { # <name> <expect: ok|fail|usage> <needle> <status> <output file>
+    local name=$1 expect=$2 needle=$3 status=$4 out=$5 ok=1
     if [[ $expect == ok && $status -ne 0 ]]; then ok=0; fi
     if [[ $expect == fail && $status -ne 1 ]]; then ok=0; fi
-    if [[ -n $needle ]] && ! grep -qF -- "$needle" "$work/$name.out"; then ok=0; fi
+    if [[ $expect == usage && $status -ne 2 ]]; then ok=0; fi
+    if [[ -n $needle ]] && ! grep -qF -- "$needle" "$out"; then ok=0; fi
     if [[ $ok -eq 1 ]]; then
       pass=$((pass + 1))
       echo "ok   - $name"
     else
       fail=$((fail + 1))
       echo "FAIL - $name (expected $expect${needle:+ containing '$needle'}, exit $status)"
-      sed 's/^/       | /' "$work/$name.out"
+      sed 's/^/       | /' "$out"
     fi
+  }
+  run_real_script_case() { # <name> <expect> <needle> [crate=toml-to-append ...]
+    local name=$1 expect=$2 needle=$3
+    shift 3
+    local dir="$work/ws-$name"
+    real_script_workspace "$dir"
+    local spec
+    for spec in "$@"; do
+      add_to_crate "$dir" "${spec%%=*}" "${spec#*=}"
+    done
+    lock_real_script_workspace "$name" "$dir" || return 0
+    local status=0
+    WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
+      "$dir/scripts/check-workbench-boundaries.sh" > "$work/$name.out" 2>&1 || status=$?
+    expect_output "$name" "$expect" "$needle" "$status" "$work/$name.out"
   }
 
   run_real_script_case real_script_runs_cargo_metadata_itself ok "boundary check passed"
@@ -1205,6 +1195,55 @@ if command -v cargo > /dev/null; then
   run_real_script_case real_core_launcher_unselected_optional_target_dependency_patched fail "core-launcher must not depend on workspace crate runtime" \
     $'core-launcher=[target.\'cfg(unix)\'.dependencies]\nruntime = { version = "0.1", optional = true }'
   REAL_WORKSPACE_EXTRA=
+
+  # The allowlist of a run of the repository is the one file under its root, whatever the working
+  # directory and however the script is named; a clean workspace passes and an entry fails.
+  for entry in clean entry; do
+    name=real_script_allowlist_$entry
+    dir="$work/ws-$name"
+    if [[ $entry == clean ]]; then real_script_workspace "$dir"; else real_script_workspace "$dir" 'evorch runtime normal 19b'; fi
+    lock_real_script_workspace "$name" "$dir" || continue
+    if [[ $entry == clean ]]; then expected=ok needle="0 allowlisted gui/evorch dependencies"; else expected=fail needle="the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused"; fi
+    for from in root scripts parent; do
+      case $from in
+        root) cwd=$dir; invoke=scripts/check-workbench-boundaries.sh ;;
+        scripts) cwd=$dir/scripts; invoke=./check-workbench-boundaries.sh ;;
+        parent) cwd=$(dirname "$dir"); invoke=$(basename "$dir")/scripts/check-workbench-boundaries.sh ;;
+      esac
+      status=0
+      (cd "$cwd" && WORKBENCH_BOUNDARY_CORE_CRATES=runtime "$invoke") > "$work/$name-$from.out" 2>&1 || status=$?
+      expect_output "$name-run-from-$from-by-a-relative-path" "$expected" "$needle" "$status" "$work/$name-$from.out"
+    done
+  done
+
+  # No override of the allowlist or of its mode is accepted by a run of the repository: the
+  # canonical file itself, a copy, a link to it, and the mode, are each an error (exit 2) that
+  # names the variable, before anything is checked, whether the value is set to something or empty.
+  name=real_script_overrides
+  dir="$work/ws-$name"
+  real_script_workspace "$dir" 'evorch runtime normal 19b'
+  lock_real_script_workspace "$name" "$dir" || true
+  cp "$dir/scripts/workbench-boundary-allowlist.txt" "$work/$name.copy"
+  ln -s "$dir/scripts/workbench-boundary-allowlist.txt" "$work/$name.link"
+  : > "$work/$name.empty"
+  for variable in WORKBENCH_BOUNDARY_ALLOWLIST WORKBENCH_BOUNDARY_ALLOWLIST_LOCK; do
+    if [[ $variable == WORKBENCH_BOUNDARY_ALLOWLIST ]]; then
+      values=("$dir/scripts/workbench-boundary-allowlist.txt" "$work/$name.copy" "$work/$name.link" "$work/$name.empty" "")
+    else
+      values=(ratchet zero "")
+    fi
+    index=0
+    for value in "${values[@]}"; do
+      index=$((index + 1))
+      status=0
+      env "$variable=$value" WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
+        "$dir/scripts/check-workbench-boundaries.sh" > "$work/$name-$variable-$index.out" 2>&1 || status=$?
+      expect_output "real_script_refuses_$variable-$index" usage "$variable is set, which a run of the repository does not accept" "$status" "$work/$name-$variable-$index.out"
+      if grep -qF 'dependency edges inspected' "$work/$name-$variable-$index.out"; then
+        fail=$((fail + 1)); echo "FAIL - real_script_refuses_$variable-$index (the check ran)"
+      fi
+    done
+  done
 else
   echo "skip - real-manifest cases (cargo not found)"
 fi

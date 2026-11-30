@@ -1148,6 +1148,12 @@ fn maintenance_through_the_cli_is_refused_while_a_real_core_runs_and_inspect_sti
     let preview = install.through_cli(&["maintenance", "vacuum", "--db", db_arg]);
     assert_eq!(preview.status.code(), Some(1), "preview: {preview:?}");
     assert!(preview.stdout.is_empty(), "preview: {preview:?}");
+    // Refused for the core's lease, not for some other reason of a failing command.
+    let in_use = "database is in use; stop all evorch processes";
+    assert!(
+        String::from_utf8_lossy(&preview.stderr).contains(in_use),
+        "preview: {preview:?}"
+    );
     let apply = install.through_cli(&[
         "maintenance",
         "compact-events",
@@ -1159,6 +1165,10 @@ fn maintenance_through_the_cli_is_refused_while_a_real_core_runs_and_inspect_sti
     ]);
     assert_eq!(apply.status.code(), Some(1), "apply: {apply:?}");
     assert!(apply.stdout.is_empty(), "apply: {apply:?}");
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains(in_use),
+        "apply: {apply:?}"
+    );
     assert!(!backup.exists(), "a refused apply made a backup");
     let inspect = install.through_cli(&["inspect", "--db", db_arg, "storage"]);
     assert_eq!(inspect.status.code(), Some(0), "inspect: {inspect:?}");
