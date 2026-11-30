@@ -94,7 +94,7 @@ fn read_response(index: usize) -> ScriptedResponse {
 fn harness(scope: &str) -> Harness {
     let (directory, repo) = support::init_git_repo();
     let skills = match scope {
-        "repo" => repo.join(".evorch/skills"),
+        "repo" => repo.join(".agents/evorch/skills"),
         "home" => PathBuf::from(std::env::var_os("HOME").unwrap()).join(".agents/skills"),
         _ => panic!("unknown fixture scope: {scope}"),
     };

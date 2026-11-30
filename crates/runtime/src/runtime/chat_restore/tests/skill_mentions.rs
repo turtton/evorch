@@ -566,7 +566,7 @@ async fn the_runtime_reports_what_it_recorded_for_each_accepted_submission() {
 }
 
 fn write_repo_skill(project: &std::path::Path, name: &str, description: &str) {
-    let skill = project.join(".evorch/skills").join(name);
+    let skill = project.join(".agents/evorch/skills").join(name);
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(
         skill.join("SKILL.md"),

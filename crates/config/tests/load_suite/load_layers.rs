@@ -98,12 +98,12 @@ fn project_layer_only_selects_role_profile() {
          [role_profiles.fast.routing.routes]\nfast-model = [{ profile = \"local\" }]\n",
     );
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "role_profile = \"slow\"\n[permissions]\npreset = \"strict\"\n\
          [agents.worker]\nmodels = [{ route = \"project-model\" }]\n",
     );
     write_file(
-        &project.join(".evorch/config.d/20-select.toml"),
+        &project.join(".agents/evorch/config.d/20-select.toml"),
         "role_profile = \"fast\"\n[panel]\nlayout = \"compact\"\n",
     );
     let options = LoadOptions {
@@ -149,7 +149,7 @@ fn unknown_role_profile_falls_back_to_default() {
         "[agents.worker]\nmodels = [{ route = \"default-model\" }]\n[routing.routes]\ndefault-model = [{ profile = \"local\" }]\n",
     );
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "role_profile = \"missing\"\n",
     );
 
@@ -173,12 +173,12 @@ fn env_overrides_config_file() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "[diagnostics]\nlog_level = \"warn\"\nlog_dir = \"/tmp/from-file\"\n",
     );
 
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: true,
         env: Some(env_vars(&[(
             "EVORCH_DIAGNOSTICS__LOG_DIR",
@@ -198,7 +198,7 @@ fn env_overrides_config_file() {
     );
 
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         env: Some(env_vars(&[(
             "EVORCH_DIAGNOSTICS__LOG_DIR",
@@ -221,7 +221,7 @@ fn cli_overrides_env() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "[diagnostics]\nlog_dir = \"/tmp/from-file\"\n",
     );
     let cli_overrides = toml::from_str(
@@ -234,7 +234,7 @@ fn cli_overrides_env() {
 
     let config = Config::load(&LoadOptions {
         project_dir: None,
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         cli_overrides: Some(cli_overrides),
         file_overrides: BTreeMap::new(),
         read_env: true,
@@ -286,11 +286,11 @@ fn env_value_parsed_as_toml_literal_with_string_fallback() {
 fn parse_error_reports_offending_path() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
-    let broken = project.join(".evorch/config.toml");
+    let broken = project.join(".agents/evorch/config.toml");
     write_file(&broken, "= broken [metrics\n");
 
     let error = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -310,10 +310,13 @@ fn parse_error_reports_offending_path() {
 fn future_version_is_rejected() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
-    write_file(&project.join(".evorch/config.toml"), "version = 999\n");
+    write_file(
+        &project.join(".agents/evorch/config.toml"),
+        "version = 999\n",
+    );
 
     let error = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -334,10 +337,10 @@ fn future_version_is_rejected() {
 fn migrate_v1_file_gains_metrics_defaults() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
-    write_file(&project.join(".evorch/config.toml"), "version = 1\n");
+    write_file(&project.join(".agents/evorch/config.toml"), "version = 1\n");
 
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -354,12 +357,12 @@ fn v1_file_with_partial_metrics_keeps_user_values() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "version = 1\n\n[metrics]\nenabled = false\n",
     );
 
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -406,12 +409,12 @@ fn missing_version_treated_as_current() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
     let project = tmp.path().join("project");
     write_file(
-        &project.join(".evorch/config.toml"),
+        &project.join(".agents/evorch/config.toml"),
         "[metrics]\nenabled = false\n",
     );
 
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })

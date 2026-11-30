@@ -101,7 +101,7 @@ oh-my-pi（can1357/oh-my-pi）の参照は commit 51f0380 の調査に基づく�
 > 2026-10-14: この節の isolated mode、`MergeMode`、worktree manager、worktree 用の mount policy は [ADR 0031](../../decisions/0031-remove-isolated-workspaces.md) ③ で削除した。すべての run はプロジェクトルートで動く。`SandboxFactory` と mount の構造体（`WorkspaceMounts` に改名）は run ごとの sandbox の組み立てに残る。以下は当時の記録として残す。
 
 - `RunConfig.workspace_mode` は typed enum（`Shared` 既定で既存呼出し互換 / `Isolated`）。`MergeMode::Branch` 既定（branch が deliverable）で serde 未知値は fail-closed。
-- isolated run は runtime 所有の worktree manager（`crates/runtime/src/workspace.rs`）が `<repo>/.evorch/worktrees/<run-id>` に worktree + branch `evorch/task/<run-id>` を作成。branch・worktree path の pre-existing 衝突は fail-closed で拒否、作成途中失敗は自前作成物のみ stages rollback し、user の既存 branch / worktree は決して触らない。
+- isolated run は runtime 所有の worktree manager（`crates/runtime/src/workspace.rs`）が `<repo>/.agents/evorch/worktrees/<run-id>` に worktree + branch `evorch/task/<run-id>` を作成。branch・worktree path の pre-existing 衝突は fail-closed で拒否、作成途中失敗は自前作成物のみ stages rollback し、user の既存 branch / worktree は決して触らない。
 - mount policy は最小権限: worktree root が新 workspace_root、git common dir は ro overlay、`worktrees/<name>` / `objects` / `refs/heads` / `logs` のみ rw。`packed-refs` は rewrite を要するため意図的に writable にしない。承認拒否 / capability deny の tool call は process を起動せず、writable `.git` が権限昇格経路にならないことを test で固定。
 - runtime wiring は fail-closed `SandboxFactory` seam + run ごとの executor 差替で実装し、`run_agent` tail で worktree を決定的に cleanup。branch は merge deliverable として cleanup 後も保持する。`AgentInspection.workspace` で branch / path を観測可能。
 - panic 時の cleanup 抜け（Drop-guard 化）と refs/heads rw 範囲の絞込みは将来検討事項。
@@ -109,7 +109,7 @@ oh-my-pi（can1357/oh-my-pi）の参照は commit 51f0380 の調査に基づく�
 ## v0.2 skill loader の実装確定（issue #53、PR #54、2026-09-02）
 
 - agentskills 仕様準拠の skill loader が `crates/runtime/src/skill/`（frontmatter.rs 16-rule 検証 / resource.rs 一段相対参照制限 / discovery.rs repo・user 2 スコープ / registry.rs progressive disclosure）と `crates/runtime/src/meta/skills.rs`（skill_load meta op）に実装済み
-- 2 スコープ発見: repo scope `<repo_root>/.evorch/skills/`、user scope `<user_config_dir>/skills/`（`crates/config/src/load.rs` の `user_config_dir` を pub 化）。同名 skill は repo が user に shadow し、shadowing は `FaultEvent::SkillDiagnostic{kind: Shadowed}` で観測可能
+- 2 スコープ発見: repo scope `<repo_root>/.agents/evorch/skills/`、user scope `<user_config_dir>/skills/`（`crates/config/src/load.rs` の `user_config_dir` を pub 化）。同名 skill は repo が user に shadow し、shadowing は `FaultEvent::SkillDiagnostic{kind: Shadowed}` で観測可能
 - progressive disclosure: run 開始時は name+description metadata のみ prompt assembly に露出（本文非 materialize）。第 2 段は skill_load で SKILL.md 本文返却、第 3 段は resource 指定でのみ読み込み
 - skill-load surface は **meta op `skill_load`** として確定（ToolExecutor tool 案を却下: register が `&mut self` 要求 + Isolated 子 run が executor を再生成して custom tool が消失する 2 点の硬い根拠）
 - role gate は RoleCapabilities で Orchestrator / Worker のみ許可、Explorer / Reviewer は `CapabilityDenied`（authorize-before-dispatch で検証済み）

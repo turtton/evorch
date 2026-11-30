@@ -140,10 +140,10 @@ fn error(kind: McpErrorKind) -> McpError {
 }
 fn project(extra: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join(".evorch")).unwrap();
+    std::fs::create_dir_all(root.path().join(".agents/evorch")).unwrap();
     let command = std::env::current_exe().unwrap().canonicalize().unwrap();
     std::fs::write(
-        root.path().join(".evorch/mcp.toml"),
+        root.path().join(".agents/evorch/mcp.toml"),
         format!(
             "version = 1\n[servers.fixture]\ntype = \"stdio\"\ncommand = {command:?}\n{extra}\n"
         ),
@@ -252,7 +252,7 @@ IFS= read -r request
 printf 'call\n' >> calls
 "#;
     std::fs::write(
-        root.path().join(".evorch/mcp.toml"),
+        root.path().join(".agents/evorch/mcp.toml"),
         format!(
             "version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={shell:?}\nargs=[\"-c\",{}]\n",
             serde_json::to_string(script).unwrap()
@@ -366,7 +366,7 @@ async fn unapproved_stdio_never_spawns() {
 #[tokio::test]
 async fn unapproved_http_never_connects() {
     let root = project("");
-    std::fs::write(root.path().join(".evorch/mcp.toml"),
+    std::fs::write(root.path().join(".agents/evorch/mcp.toml"),
         "version=1\n[servers.remote]\ntype=\"http\"\nurl=\"https://must-not-resolve.invalid/mcp\"\ntoken={keychain=\"never-read\"}\n").unwrap();
     let factory = Arc::new(Factory::default());
     let lease = service(root.path(), factory.clone(), unavailable())
@@ -703,7 +703,7 @@ async fn approved_names_are_published_after_executor_rebuild_without_role_leakag
 #[tokio::test]
 async fn broken_toml_without_servers_is_reported_without_connection() {
     let root = project("");
-    std::fs::write(root.path().join(".evorch/mcp.toml"), "not = [valid").unwrap();
+    std::fs::write(root.path().join(".agents/evorch/mcp.toml"), "not = [valid").unwrap();
     let factory = Arc::new(Factory::default());
     let service = service(root.path(), factory.clone(), unavailable());
     assert_eq!(
@@ -819,7 +819,7 @@ async fn gui_approval_rejects_stale_preview_revision_and_fingerprint() {
         .preview_approval(scope(root.path()), revision)
         .await
         .unwrap();
-    let path = root.path().join(".evorch/mcp.toml");
+    let path = root.path().join(".agents/evorch/mcp.toml");
     let original = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{original}\n# edited externally\n")).unwrap();
     assert_eq!(
@@ -845,7 +845,7 @@ async fn gui_approval_rejects_stale_preview_revision_and_fingerprint() {
 #[tokio::test]
 async fn gui_http_preview_pins_only_the_checked_destination_without_connecting() {
     let root = project("");
-    std::fs::write(root.path().join(".evorch/mcp.toml"),"version=1\n[servers.fixture]\ntype=\"http\"\nurl=\"http://127.0.0.1:3000/mcp?token=private-query-value\"\n").unwrap();
+    std::fs::write(root.path().join(".agents/evorch/mcp.toml"),"version=1\n[servers.fixture]\ntype=\"http\"\nurl=\"http://127.0.0.1:3000/mcp?token=private-query-value\"\n").unwrap();
     let factory = Arc::new(Factory::default());
     let service = service(root.path(), factory.clone(), unavailable());
     let view = service.settings(root.path().into()).await.unwrap();
@@ -973,7 +973,7 @@ async fn gui_secret_write_persists_only_reference_and_rotation_preserves_consent
         .await
         .unwrap();
     assert_eq!(next.fingerprint, fingerprint);
-    let config = std::fs::read_to_string(root.path().join(".evorch/mcp.toml")).unwrap();
+    let config = std::fs::read_to_string(root.path().join(".agents/evorch/mcp.toml")).unwrap();
     assert!(config.contains("keychain"));
     assert!(!config.contains("first-value-never-in-config"));
     assert!(!config.contains("second-value-never-in-config"));
@@ -995,7 +995,7 @@ async fn gui_secret_write_persists_only_reference_and_rotation_preserves_consent
 #[tokio::test]
 async fn gui_secret_failure_never_writes_plaintext_or_falls_back() {
     let root = project("");
-    let before = std::fs::read(root.path().join(".evorch/mcp.toml")).unwrap();
+    let before = std::fs::read(root.path().join(".agents/evorch/mcp.toml")).unwrap();
     for (reason, kind) in [
         (
             SecretUnavailableReason::Unavailable,
@@ -1018,7 +1018,7 @@ async fn gui_secret_failure_never_writes_plaintext_or_falls_back() {
             kind
         );
         assert_eq!(
-            std::fs::read(root.path().join(".evorch/mcp.toml")).unwrap(),
+            std::fs::read(root.path().join(".agents/evorch/mcp.toml")).unwrap(),
             before
         );
         assert_eq!(factory.0.load(Ordering::SeqCst), 0);
@@ -1038,7 +1038,7 @@ async fn gui_failed_secret_save_cleans_only_new_unused_keys() {
                 .set(&key, &sandbox::Secret::from("old-value".to_owned()))
                 .unwrap();
         }
-        let path = root.path().join(".evorch/mcp.toml");
+        let path = root.path().join(".agents/evorch/mcp.toml");
         let original = std::fs::read_to_string(&path).unwrap();
         *store.after_set.lock().unwrap() = Some(Box::new(move || {
             std::fs::write(
@@ -1183,7 +1183,7 @@ async fn gui_cancelled_connection_test_releases_its_shared_process_permit() {
 async fn gui_public_https_without_credentials_does_not_require_approval() {
     let root = project("");
     std::fs::write(
-        root.path().join(".evorch/mcp.toml"),
+        root.path().join(".agents/evorch/mcp.toml"),
         "version=1\n[servers.fixture]\ntype=\"http\"\nurl=\"https://8.8.8.8/mcp\"\n",
     )
     .unwrap();
@@ -1235,7 +1235,7 @@ async fn restore_registers_snapshot_without_reading_config_or_connecting() {
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     first.shutdown(ShutdownReason::Completed).await;
     // A missing config cannot affect pure registration or the frozen schemas.
-    std::fs::remove_file(root.path().join(".evorch/mcp.toml")).unwrap();
+    std::fs::remove_file(root.path().join(".agents/evorch/mcp.toml")).unwrap();
     let restored = service
         .restore_snapshot(runtime::mcp::RestoreMcpRun {
             context: request(root.path(), Role::Worker),
@@ -1403,7 +1403,7 @@ async fn enabled_server_without_public_roles_is_not_off_and_calls_are_role_denie
         .prepare_new_run(request(root.path(), Role::Worker))
         .await
         .unwrap();
-    let path = root.path().join(".evorch/mcp.toml");
+    let path = root.path().join(".agents/evorch/mcp.toml");
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{raw}\nroles=[]\n")).unwrap();
     let view = service.settings(root.path().to_owned()).await.unwrap();
@@ -1435,7 +1435,7 @@ async fn enabled_server_does_not_keep_a_cached_off_status() {
         .await
         .unwrap();
     assert_eq!(disabled.statuses()[0].status, McpServerStatus::Disabled);
-    let path = root.path().join(".evorch/mcp.toml");
+    let path = root.path().join(".agents/evorch/mcp.toml");
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, raw.replace("enabled=false", "enabled=true")).unwrap();
     approve(root.path(), &ledger(root.path()));
@@ -1525,7 +1525,7 @@ async fn connection_test_distinguishes_unpublished_roles_from_disabled_settings(
 fn public_http_project() -> tempfile::TempDir {
     let root = project("");
     std::fs::write(
-        root.path().join(".evorch/mcp.toml"),
+        root.path().join(".agents/evorch/mcp.toml"),
         "version=1\n[servers.fixture]\ntype='http'\nurl='https://8.8.8.8/mcp'\n",
     )
     .unwrap();
@@ -1739,18 +1739,18 @@ async fn gui_stale_or_still_referenced_secret_delete_never_deletes_a_key() {
             name: "token".into(),
         },
     );
-    let before = std::fs::read(root.path().join(".evorch/mcp.toml")).unwrap();
+    let before = std::fs::read(root.path().join(".agents/evorch/mcp.toml")).unwrap();
     assert_eq!(
         service.delete_secret(invalid).await.unwrap_err(),
         McpErrorKind::Configuration
     );
     assert_eq!(
-        std::fs::read(root.path().join(".evorch/mcp.toml")).unwrap(),
+        std::fs::read(root.path().join(".agents/evorch/mcp.toml")).unwrap(),
         before
     );
     let stale = delete_request(root.path());
     std::fs::write(
-        root.path().join(".evorch/mcp.toml"),
+        root.path().join(".agents/evorch/mcp.toml"),
         [before, b"\n# external edit\n".to_vec()].concat(),
     )
     .unwrap();
@@ -1813,8 +1813,8 @@ async fn persisted_chat_restores_the_frozen_mcp_snapshot_without_discovery() {
             );
             assert!(descriptor["mcp_snapshot"].is_object());
         }
-        let raw = std::fs::read(root.path().join(".evorch/mcp.toml")).unwrap();
-        std::fs::remove_file(root.path().join(".evorch/mcp.toml")).unwrap();
+        let raw = std::fs::read(root.path().join(".agents/evorch/mcp.toml")).unwrap();
+        std::fs::remove_file(root.path().join(".agents/evorch/mcp.toml")).unwrap();
         factory.1.changed_schema.store(true, Ordering::SeqCst);
         let runtime = build().with_mcp_service(service);
         let continued = runtime
@@ -1845,7 +1845,7 @@ async fn persisted_chat_restores_the_frozen_mcp_snapshot_without_discovery() {
             assert_eq!(original, external(&observed[1]));
             original
         };
-        std::fs::write(root.path().join(".evorch/mcp.toml"), raw).unwrap();
+        std::fs::write(root.path().join(".agents/evorch/mcp.toml"), raw).unwrap();
         let fresh = runtime.delegate_background(
             Role::Worker,
             "fresh".into(),
@@ -1961,7 +1961,7 @@ async fn gui_secret_delete_reports_committed_success_even_if_a_later_config_relo
         .save_secret(secret_request(root.path(), "removed"))
         .await
         .unwrap();
-    let path = root.path().join(".evorch/mcp.toml");
+    let path = root.path().join(".agents/evorch/mcp.toml");
     *store.after_delete.lock().unwrap() = Some(Box::new(move || {
         std::fs::write(path, "broken external edit [").unwrap()
     }));

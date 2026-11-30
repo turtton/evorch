@@ -21,3 +21,11 @@
 !/.evorch/skills/evorch-builtin-skill-authoring/
 /.evorch/skills/evorch-builtin-skill-authoring/*
 !/.evorch/skills/evorch-builtin-skill-authoring/SKILL.md
+# Project config directory (`.agents/evorch/`): same policy. Only the checked-in
+# evorch development skill is shareable; everything else is local state.
+/.agents/evorch/*
+!/.agents/evorch/skills/
+/.agents/evorch/skills/*
+!/.agents/evorch/skills/evorch-builtin-skill-authoring/
+/.agents/evorch/skills/evorch-builtin-skill-authoring/*
+!/.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md
