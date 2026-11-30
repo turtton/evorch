@@ -192,6 +192,26 @@ impl RouteInfo {
     }
 }
 
+/// What the deletion confirmation says. The core refuses to delete a route a role names
+/// explicitly (an unknown route); a route only reached by a role's own name goes, and that role
+/// then has no route.
+fn delete_prompt(info: &RouteInfo) -> String {
+    let name = &info.name;
+    if !info.users.is_empty() {
+        format!(
+            "Delete route {name}? The core refuses to delete a route that roles name explicitly (unknown route): {}. Point them at another route first.",
+            info.users.join(", ")
+        )
+    } else if !info.implicit_users.is_empty() {
+        format!(
+            "Delete route {name}? No role names it explicitly, but {} reach it by their own name and will have no route.",
+            info.implicit_users.join(", ")
+        )
+    } else {
+        format!("Delete route {name}? Nothing uses it.")
+    }
+}
+
 /// Draws the section into the body of the modal, which is `height` tall: the bar stays where
 /// it is and the cards scroll under it.
 pub(super) fn routing_body(
@@ -479,18 +499,7 @@ fn card_body(
     }
     if state.confirm_delete.as_deref() == Some(info.key.as_str()) {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(
-                palette().WARNING_FG,
-                format!(
-                    "Delete route {}? {}",
-                    info.name,
-                    if info.users.is_empty() {
-                        "Nothing uses it."
-                    } else {
-                        "The roles that use it will have no route."
-                    }
-                ),
-            );
+            ui.colored_label(palette().WARNING_FG, delete_prompt(info));
             if ui.button("Delete route").clicked() {
                 state.confirm_delete = None;
                 action = Some(RouteAction::Delete(info.key.clone()));
@@ -675,4 +684,14 @@ fn candidates(ui: &mut egui::Ui, model: &mut RoutingSettingsModel, info: &RouteI
             ));
         }
     }
+}
+
+/// The deletion confirmation of the route `key`, as its card shows it.
+#[cfg(test)]
+pub(super) fn delete_prompt_of(model: &RoutingSettingsModel, key: &str) -> String {
+    let info = infos(model)
+        .into_iter()
+        .find(|info| info.key == key)
+        .expect("the route is listed");
+    delete_prompt(&info)
 }

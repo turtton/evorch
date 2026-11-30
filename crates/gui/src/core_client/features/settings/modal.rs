@@ -245,6 +245,9 @@ pub(super) struct Modal {
     /// A finished confirmation attempt, pending the user's review (not another confirmation).
     unconfirmed: bool,
     review_refresh: Option<OperationId>,
+    /// Why the last re-read of an unconfirmed save did not end the review: the refresh was
+    /// refused or lost, or the view that followed it could not be read.
+    review_failure: Option<String>,
 }
 
 /// A save the core accepted: what it was, and the revision of the file it wrote, which the view
@@ -280,6 +283,7 @@ impl Modal {
             awaiting: None,
             unconfirmed: false,
             review_refresh: None,
+            review_failure: None,
         }
     }
 
@@ -430,6 +434,7 @@ impl Modal {
             // Ordinary rebase only: not a save confirmation and no draft reference moves.
             self.adopt(None, bindings);
         }
+        self.review_failure = None;
         self.unconfirmed = true;
     }
 
@@ -462,15 +467,27 @@ impl Modal {
 
     pub(super) fn refresh_started(&mut self, id: OperationId) {
         self.review_refresh = Some(id);
+        self.review_failure = None;
     }
 
-    pub(super) fn refresh_ended(&mut self, id: &OperationId, ready: bool) {
+    /// The refresh asked for by a re-read ended: `failure` is why it did not work (`None`: it did).
+    pub(super) fn refresh_ended(&mut self, id: &OperationId, failure: Option<String>) {
         if self.review_refresh.as_ref() != Some(id) {
             return;
         }
         self.review_refresh = None;
-        if ready {
-            self.want_current();
+        match failure {
+            None => self.want_current(),
+            Some(reason) => self.review_failure = Some(reason),
+        }
+    }
+
+    /// What the footer says while a save is unconfirmed: the warning, led by why the last
+    /// re-read did not settle it, if it did not.
+    pub(super) fn review_notice(&self) -> String {
+        match &self.review_failure {
+            Some(reason) => format!("Re-read failed: {reason} {UNCONFIRMED}"),
+            None => UNCONFIRMED.to_owned(),
         }
     }
 
@@ -483,10 +500,24 @@ impl Modal {
                 if self.session_profile().as_deref() == Some(bindings.profile()) {
                     self.adopt(None, bindings);
                     self.unconfirmed = false;
+                    self.review_failure = None;
                 } else if !self.dirty() && request.profile.is_none() {
                     self.reseed(&bindings);
                     self.unconfirmed = false;
+                    self.review_failure = None;
+                } else {
+                    self.review_failure = Some(
+                        "The settings read belong to another profile than the one shown."
+                            .to_owned(),
+                    );
                 }
+            }
+            Ok(view) => {
+                self.review_failure = Some(match view.problem {
+                    Some(problem) => super::problem_label(problem).to_owned(),
+                    None => "The settings read belong to another profile than the one asked for."
+                        .to_owned(),
+                });
             }
             Err(error) if error.code == Some(ErrorCode::NotFound) && request.profile.is_some() => {
                 if self.dirty() {
@@ -496,7 +527,7 @@ impl Modal {
                     self.wanted = Some(None);
                 }
             }
-            _ => {}
+            Err(error) => self.review_failure = Some(error.message),
         }
     }
 

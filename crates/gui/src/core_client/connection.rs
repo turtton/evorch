@@ -1556,6 +1556,41 @@ mod tests {
         assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
     }
 
+    // Given: a core that never answers the binding reads
+    // When: more of them time out than the client has in-flight slots
+    // Then: every one still times out on its own, none is refused for want of a slot
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_binding_reads_do_not_use_up_the_in_flight_slots() {
+        let (client, mut core) = connect().await;
+        let slots = client.server_hello().limits.max_in_flight_requests;
+        let query = Query::Settings(
+            workbench_protocol::namespaces::settings::SettingsQuery::GetBindingSettings {
+                profile: None,
+            },
+        );
+        for _ in 0..=slots {
+            let mut read = tokio::spawn({
+                let client = client.clone();
+                let query = query.clone();
+                async move { feature_query(&client, query).await }
+            });
+            tokio::select! {
+                biased;
+                request = core.recv_request() => {
+                    request.unwrap();
+                }
+                outcome = &mut read => {
+                    panic!("the read ended before it was sent: {:?}", outcome.unwrap().unwrap_err().message);
+                }
+            }
+            tokio::time::advance(BINDING_VIEW_TIMEOUT).await;
+            assert_eq!(
+                read.await.unwrap().unwrap_err().message,
+                "The settings view request timed out."
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_probe_of_the_core_does_not_hold_back_a_reconnect_or_the_window_closing() {
         let (tx, mut rx) = mpsc::channel(4);

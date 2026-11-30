@@ -1821,6 +1821,185 @@ fn reread_settings(screen: &mut Harness<'static, Screen>) {
     end(screen, &refresh, OperationState::Ready);
 }
 
+// Given: a route saved on an unconfirmed save, then the unreadable post-save view
+// When: Re-read is pressed and the refresh fails, is cancelled, or the view that follows it
+//       times out or cannot be used
+// Then: the footer says why, Re-read is offered again, and a re-read that works ends the warning
+#[test]
+fn a_failed_reread_says_why_and_can_be_tried_again() {
+    enum Fail {
+        Refresh(OperationState, &'static str),
+        View(FeatureReply, &'static str),
+    }
+    let unusable = BindingSettingsView::unavailable(
+        revision('e'),
+        "default".into(),
+        SettingsProblem::InvalidConfig,
+    );
+    let cases = [
+        Fail::Refresh(
+            OperationState::Failed {
+                code: ErrorCode::StorageUnavailable,
+            },
+            "The settings file cannot be written.",
+        ),
+        Fail::Refresh(
+            OperationState::Cancelled {
+                reason: CancelReason::Restart,
+            },
+            "The operation did not run because of a restart or shutdown.",
+        ),
+        Fail::View(
+            FeatureReply::Query(Err(FeatureError::new(
+                "The settings view request timed out.",
+            ))),
+            "The settings view request timed out.",
+        ),
+        Fail::View(
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+                Box::new(unusable),
+            )))),
+            "The settings file is not a valid configuration.",
+        ),
+    ];
+    for case in cases {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        add_route(&mut screen, "slow");
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+        answer(
+            &mut screen,
+            tag,
+            FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+        );
+        screen.get_by_label(UNCONFIRMED);
+
+        click(&mut screen, "Re-read settings");
+        let refresh = typed_save(&mut screen);
+        let reason = match case {
+            Fail::Refresh(state, reason) => {
+                end(&mut screen, &refresh, state);
+                reason
+            }
+            Fail::View(reply, reason) => {
+                end(&mut screen, &refresh, OperationState::Ready);
+                let (tag, _) = view_query(&asked(&mut screen)).expect("the view is read");
+                answer(&mut screen, tag, reply);
+                reason
+            }
+        };
+        screen.run();
+        screen.get_by_label_contains(reason);
+        screen.get_by_label_contains(UNCONFIRMED);
+        assert!(!disabled(&screen, "Re-read settings"));
+
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label_contains("Re-read failed").is_none());
+        assert!(screen.query_by_label_contains(UNCONFIRMED).is_none());
+    }
+}
+
+// Given: a save whose operation the core no longer knows after a reconnect
+// When: the draft is re-read
+// Then: the draft stays a draft that cannot be deleted from its card, whether it is a route
+//       that was added or one that was renamed
+#[test]
+fn a_reread_after_losing_the_operation_on_reconnect_does_not_allow_deleting_the_route_draft() {
+    for new in [false, true] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        if new {
+            add_route(&mut screen, "faster");
+        } else {
+            open_route(&mut screen, "fast");
+            click(&mut screen, "Rename route fast");
+            type_into(&mut screen, "Logical model name", "faster");
+            click(&mut screen, "Accept name");
+        }
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        screen.state_mut().feature.reset();
+        for action in asked(&mut screen) {
+            match query_of(&action) {
+                Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                    answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+                }
+                Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                    assert_eq!(operation_id, save.operation_id());
+                    answer(
+                        &mut screen,
+                        action.tag,
+                        FeatureReply::Query(Err(
+                            FeatureError::new("operation not found").with_code(ErrorCode::NotFound)
+                        )),
+                    );
+                }
+                other => panic!("unexpected query {other:?}"),
+            }
+        }
+        screen.get_by_label(UNCONFIRMED);
+        assert!(disabled(&screen, "Delete route faster"));
+
+        assert!(view_query(&asked(&mut screen)).is_none());
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+        assert!(disabled(&screen, "Delete route faster"));
+        assert!(screen.query_by_label("Delete route").is_none());
+        assert!(asked(&mut screen).is_empty());
+        let modal = settings(&mut screen).modal.as_mut().unwrap();
+        assert!(
+            modal
+                .delete_route(if new { "new-route" } else { "fast" })
+                .is_none()
+        );
+        assert!(modal.dirty());
+    }
+}
+
+// Given: routes that a role names explicitly, that only a role's own name reaches, and that
+//        nothing uses
+// When: the deletion of each is asked for
+// Then: the confirmation says what the core will do: refuse the first as an unknown route, and
+//       delete the others (the second leaving that role without a route)
+#[test]
+fn the_delete_confirmation_matches_what_the_core_does() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let mut view = bindings_view('a');
+    let mut planner = view_route("planner", vec![candidate("local", None, ModelKind::Chat)]);
+    planner.implicit_users = vec!["roles.planner".into()];
+    view.routes.push(planner);
+    view.routes.push(slow_route());
+    open_with(&mut screen, "Routing", view);
+    for (route, said) in [
+        (
+            "fast",
+            "Delete route fast? The core refuses to delete a route that roles name explicitly (unknown route): Explorer. Point them at another route first.",
+        ),
+        (
+            "planner",
+            "Delete route planner? No role names it explicitly, but Planner reach it by their own name and will have no route.",
+        ),
+        ("slow", "Delete route slow? Nothing uses it."),
+    ] {
+        let model = &settings(&mut screen)
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.routing.as_ref())
+            .expect("seeded")
+            .model;
+        assert_eq!(super::routing::delete_prompt_of(model, route), said);
+        open_route(&mut screen, route);
+        click(&mut screen, &format!("Delete route {route}"));
+        screen.get_by_label("Delete route");
+        click(&mut screen, "Cancel");
+    }
+}
+
 #[test]
 fn losing_the_post_ready_read_ends_confirmation_without_retry() {
     let mut screen = loaded_with(DOCUMENT, None);
