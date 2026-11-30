@@ -1,4 +1,5 @@
 use super::*;
+use crate::quiesce::{AdmissionError, SnapshotAdmission};
 use crate::restore::{RestoredState, RunRestoreDescriptor};
 use crate::{RunConfig, RunRestoreFailure};
 use event_bus::{AgentMessage, AgentMessageKind};
@@ -67,6 +68,14 @@ fn save_failure(error: storage::thread_index::SnapshotApiError) -> ChildResumeEr
     }
 }
 
+fn admission_failure(error: AdmissionError) -> ChildResumeError {
+    match error {
+        AdmissionError::Snapshot(error) => save_failure(error),
+        AdmissionError::Storage(error) => read_failure(error),
+        AdmissionError::Invalid(reason) => ChildResumeError::Refused(reason),
+    }
+}
+
 struct FinalizingChild {
     phase: tokio::sync::watch::Receiver<AgentRunPhase>,
     caller_cancel: tokio::sync::watch::Receiver<crate::RunInterrupt>,
@@ -117,7 +126,7 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.validate_question_parent(caller, child)?;
-        let (registered_role, budget, terminal) = {
+        let (registered_role, budget, terminal, observed_incarnation) = {
             let runs = super::super::lock_runs(&self.shared.runs);
             let entry = runs.get(&child);
             let parent = &runs[&caller];
@@ -164,6 +173,7 @@ impl AgentRuntime {
                 entry.map(|entry| entry.role),
                 entry.map_or_else(Default::default, |entry| entry.config.budget.clone()),
                 terminal,
+                entry.map(|entry| entry.execution.publication().incarnation()),
             )
         };
         let bundle = store
@@ -239,13 +249,16 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut runs = super::super::lock_runs(&self.shared.runs);
+        let entry = runs.get(&child);
+        let predecessor = entry.map(|entry| entry.execution.publication().incarnation());
         if runs.get(&caller).is_none_or(|parent| {
             !matches!(
                 *parent.phase_rx.borrow(),
                 AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
             ) || parent.execution.cancel_tx.borrow().is_interrupted()
-        }) || runs.get(&child).map(|entry| *entry.phase_rx.borrow()) != terminal
-            || self.continuation_refusal(child, runs.get(&child)).is_some()
+        }) || entry.map(|entry| *entry.phase_rx.borrow()) != terminal
+            || predecessor != observed_incarnation
+            || self.continuation_refusal(child, entry).is_some()
         {
             return Err(
                 "answer saved, but the parent or child changed state before continuation".into(),
@@ -267,12 +280,14 @@ impl AgentRuntime {
             .write(record.clone(), expected)
             .map_err(|error| error.to_string())?;
         #[cfg(test)]
-        if let Some(entry) = runs.get(&child) {
+        if let Some(entry) = entry {
             self.execution_hook(
                 super::super::cancellation::HookPoint::ContinuationSnapshotPrepared,
                 &std::sync::Arc::clone(&entry.execution),
             );
         }
+        self.retry_published_retirement(child, entry, store)
+            .map_err(admission_failure)?;
         let (_, saved) = self
             .admit_intent_with_snapshot(
                 child,
@@ -283,15 +298,12 @@ impl AgentRuntime {
                 &config,
                 true,
                 false,
-                Some(&write),
+                Some(SnapshotAdmission {
+                    write: &write,
+                    predecessor,
+                }),
             )
-            .map_err(|error| match error {
-                crate::quiesce::AdmissionError::Snapshot(error) => save_failure(error),
-                crate::quiesce::AdmissionError::Storage(error) => read_failure(error),
-                crate::quiesce::AdmissionError::Invalid(reason) => {
-                    ChildResumeError::Refused(reason)
-                }
-            })?;
+            .map_err(admission_failure)?;
         let saved = saved.expect("atomic child continuation returns a snapshot receipt");
         restored.snapshot_revision.commit(saved.snapshot_revision);
         Self::install_restored_execution(

@@ -454,6 +454,162 @@ async fn failed_child_restore_reports_error_and_identical_answer_can_retry() {
     }
 }
 
+fn child_intent(fixture: &Fixture) -> runtime::quiesce::ResumeIntent {
+    fixture
+        .runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == fixture.child)
+        .unwrap()
+}
+
+async fn fixture_with_retirement_failure() -> (Fixture, rusqlite::Connection) {
+    let gate = Arc::new(FinalizationGate::default());
+    let fixture = fixture_with_hook(false, true, Some(gate.clone())).await;
+    let child = fixture.child;
+    gate.entered.notified().await;
+    let old_incarnation = child_intent(&fixture).incarnation;
+    let connection = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    // The final snapshot and answer persistence still succeed. Only the
+    // active-to-inactive write for this incarnation fails, including on retry.
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_retirement BEFORE UPDATE ON resume_intents
+             WHEN OLD.run_id = '{child}' AND OLD.incarnation = '{old_incarnation}'
+               AND NEW.incarnation = OLD.incarnation
+               AND json_extract(OLD.payload, '$.active') = 1
+               AND json_extract(NEW.payload, '$.active') = 0
+             BEGIN SELECT RAISE(ABORT, 'injected retirement failure'); END;"
+        ))
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(
+        fixture.runtime.wait(child).await.unwrap(),
+        AgentRunPhase::Done
+    );
+    assert!(child_intent(&fixture).active);
+    (fixture, connection)
+}
+
+#[tokio::test]
+async fn answered_child_retries_terminal_retirement_before_consuming_snapshot() {
+    let (fixture, connection) = fixture_with_retirement_failure().await;
+    let (runtime, parent, child) = (&fixture.runtime, fixture.parent, fixture.child);
+    let intent = || child_intent(&fixture);
+    let old_incarnation = intent().incarnation;
+    let snapshot = || {
+        storage::Database::open(&fixture.config)
+            .unwrap()
+            .snapshot_bundle(&child.to_string())
+            .unwrap()
+            .unwrap()
+    };
+    let saved = snapshot();
+    assert!(saved.record.restorable);
+    assert_eq!(saved.record.terminal_phase, "Done");
+    let question = runtime.user_answers(child).unwrap().remove(0);
+    let before = fixture.model.observed().await;
+    let mut events = fixture.bus.subscribe();
+    let answer = || runtime.answer_subagent_question(parent, &question.id, "Use A");
+    let error = answer().await.unwrap_err();
+    assert!(error.contains("injected retirement failure"), "{error}");
+    assert_eq!(
+        runtime
+            .user_question(&question.id)
+            .unwrap()
+            .unwrap()
+            .answer
+            .as_deref(),
+        Some("Use A")
+    );
+    let after_failure = snapshot();
+    assert_eq!(after_failure.record, saved.record);
+    assert_eq!(after_failure.snapshot_revision, saved.snapshot_revision);
+    assert_eq!(intent().incarnation, old_incarnation);
+    assert!(intent().active);
+    assert_eq!(fixture.model.observed().await.len(), before.len());
+
+    connection
+        .execute_batch("DROP TRIGGER reject_retirement")
+        .unwrap();
+    answer().await.unwrap();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+    let successor = intent().incarnation;
+    assert_ne!(successor, old_incarnation);
+    answer().await.unwrap();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+    assert_eq!(intent().incarnation, successor);
+    let observed = fixture.model.observed().await;
+    assert_eq!(observed.len(), before.len() + 1);
+    let history = serde_json::to_string(observed.last().unwrap()).unwrap();
+    assert_eq!(
+        history
+            .matches(&format!("[parent-answer id={} from={parent}]", question.id))
+            .count(),
+        1
+    );
+    assert!(history.contains("Use A"));
+    assert_eq!(
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter(|event| matches!(&event.kind,
+                EventKind::Lifecycle(LifecycleEvent::AgentRunRestored { run_id, .. })
+                if run_id == &child.to_string()))
+            .count(),
+        1
+    );
+    runtime.cancel(parent).unwrap();
+    runtime.wait(parent).await.unwrap();
+}
+
+#[tokio::test]
+async fn answered_child_refuses_superseded_terminal_retirement_on_repeated_answer() {
+    let (fixture, _connection) = fixture_with_retirement_failure().await;
+    let (runtime, parent, child) = (&fixture.runtime, fixture.parent, fixture.child);
+    let mut successor = child_intent(&fixture);
+    let old_incarnation = std::mem::replace(
+        &mut successor.incarnation,
+        runtime.reserve_run_id().to_string(),
+    );
+    fixture
+        .storage
+        .handle()
+        .save_resume_intent(
+            storage::resume_intent::ResumeIntentRecord {
+                run_id: child.to_string(),
+                incarnation: successor.incarnation.clone(),
+                payload: serde_json::to_string(&successor).unwrap(),
+            },
+            Some(old_incarnation),
+        )
+        .unwrap();
+
+    let question = runtime.user_answers(child).unwrap().remove(0);
+    let answer = || runtime.answer_subagent_question(parent, &question.id, "Use A");
+    assert!(
+        answer()
+            .await
+            .unwrap_err()
+            .contains("stale resume intent incarnation")
+    );
+    assert_eq!(child_intent(&fixture), successor);
+    let repeated = answer().await;
+    assert_eq!(
+        child_intent(&fixture).incarnation,
+        successor.incarnation,
+        "repeating the answer must not replace the durable successor"
+    );
+    assert!(
+        repeated.is_err(),
+        "the old terminal incarnation must still be refused"
+    );
+    assert_eq!(child_intent(&fixture), successor);
+    runtime.cancel(parent).unwrap();
+    runtime.wait(parent).await.unwrap();
+}
+
 #[tokio::test]
 async fn stopped_and_cancelled_children_are_not_restarted_by_answers() {
     for (stop, expected) in [

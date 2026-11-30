@@ -154,8 +154,7 @@ enum Command {
     SaveSnapshotBundleWithResumeIntent(
         Box<crate::thread_index::SnapshotWrite>,
         crate::resume_intent::ResumeIntentRecord,
-        Option<String>,
-        Option<u64>,
+        resume_intent::SnapshotIntentExpectation,
         IntentReplyTx<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError>,
     ),
     SaveSnapshotBundleWithEvidence(
