@@ -109,7 +109,7 @@ oh-my-pi（can1357/oh-my-pi）の参照は commit 51f0380 の調査に基づく�
 ## v0.2 skill loader の実装確定（issue #53、PR #54、2026-09-02）
 
 - agentskills 仕様準拠の skill loader が `crates/runtime/src/skill/`（frontmatter.rs 16-rule 検証 / resource.rs 一段相対参照制限 / discovery.rs repo・user 2 スコープ / registry.rs progressive disclosure）と `crates/runtime/src/meta/skills.rs`（skill_load meta op）に実装済み
-- 2 スコープ発見: repo scope `<repo_root>/.agents/evorch/skills/`、user scope `<user_config_dir>/skills/`（`crates/config/src/load.rs` の `user_config_dir` を pub 化）。同名 skill は repo が user に shadow し、shadowing は `FaultEvent::SkillDiagnostic{kind: Shadowed}` で観測可能
+- 2 スコープ発見: repo scope `<repo_root>/.evorch/skills/`、user scope `<user_config_dir>/skills/`（`crates/config/src/load.rs` の `user_config_dir` を pub 化）。同名 skill は repo が user に shadow し、shadowing は `FaultEvent::SkillDiagnostic{kind: Shadowed}` で観測可能
 - progressive disclosure: run 開始時は name+description metadata のみ prompt assembly に露出（本文非 materialize）。第 2 段は skill_load で SKILL.md 本文返却、第 3 段は resource 指定でのみ読み込み
 - skill-load surface は **meta op `skill_load`** として確定（ToolExecutor tool 案を却下: register が `&mut self` 要求 + Isolated 子 run が executor を再生成して custom tool が消失する 2 点の硬い根拠）
 - role gate は RoleCapabilities で Orchestrator / Worker のみ許可、Explorer / Reviewer は `CapabilityDenied`（authorize-before-dispatch で検証済み）

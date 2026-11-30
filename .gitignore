@@ -13,6 +13,9 @@
 /result-*
 # Local user config with provider credentials
 /evorch.toml
+# Previous project config directory. Not read any more; keep local leftovers
+# (they may hold plaintext tokens) out of commits.
+/.evorch/
 # Project config directory (`.agents/evorch/`). Only the checked-in evorch
 # development skill is shareable; keep other local state ignored.
 /.agents/evorch/*

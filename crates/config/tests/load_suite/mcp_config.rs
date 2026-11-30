@@ -133,6 +133,22 @@ fn json_import_defaults_and_unsupported_transports() {
 }
 
 #[test]
+fn previous_dot_evorch_mcp_toml_is_not_read() {
+    let server = |name: &str| {
+        format!("version = 1\n\n[servers.{name}]\ntype = \"stdio\"\ncommand = \"node\"\n")
+    };
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), ".evorch/mcp.toml", &server("old"));
+    let config = load(dir.path());
+    assert!(config.servers.is_empty() && config.diagnostics.is_empty());
+    assert!(!config.preparation_blocked);
+
+    write(dir.path(), ".agents/evorch/mcp.toml", &server("new"));
+    let config = load(dir.path());
+    assert_eq!(config.servers.keys().collect::<Vec<_>>(), ["new"]);
+}
+
+#[test]
 fn toml_replaces_whole_server() {
     let dir = TempDir::new().unwrap();
     write(dir.path(), ".mcp.json", JSON_FILES);
