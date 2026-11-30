@@ -86,8 +86,11 @@ outline cannot name, such as a canvas; refs stay the default.
     what its action did. The change list says that directly, and it costs
     a few lines. The agent loses nothing by it: refs it does not show keep
     working, and `browser_snapshot` reads the whole page at any time.
-- `browser_navigate` URLs go through the same per-call review as `web_fetch`.
-  Back and forward revisit history entries, which load under the same
+- `browser_navigate` and `web_fetch` follow `sandbox.escalation_approval` for
+  each URL. `auto` (default) asks the reviewer, `user` asks the user, `off`
+  refuses, and `yolo` skips review. In `off` you cannot open a URL with
+  `browser_navigate`, but click, back and forward on an already open page
+  still work. Back and forward revisit history entries, which load under the same
   request policy; the back/forward cache is disabled, so every entry loads
   again.
 - `browser_wait_for` waits until the active tab shows what the agent names:
@@ -118,14 +121,20 @@ outline cannot name, such as a canvas; refs stay the default.
   sandbox boundary. Files over 32 MiB and files the secret guard recognises as
   credentials (key blocks, API key shapes, configured credential values) are
   refused; other secrets such as an arbitrary `.env` are only kept out by the
-  boundary. Every upload is also reviewed, like a `browser_navigate` URL, by
-  the quick reviewer model: it sees the origin and URL of the document that
-  holds the file input (which receives the files), the page URL, and each
-  file's path (relative to the workspace when inside it) and size, and judges
-  whether handing these files to this site serves the user's request. Without
-  an approving verdict, including when review is unavailable, nothing is
-  uploaded. Chromium, outside the sandbox, reads the accepted files itself,
-  and the page can send them only through the proxy and Fetch rules above.
+  boundary. The ref must be a file input, and the files must be regular files.
+  Upload follows the same four modes as navigation. In `auto` the reviewer
+  checks the receiving document's URL and origin, the page URL, and the file
+  paths and sizes against the user's request. An ordinary denial or review
+  failure stops the upload. A critical approval goes to the user. In `user`
+  the confirmation shows the receiving frame's origin and filenames and sizes.
+  Chromium, outside the sandbox, reads the accepted files itself. The page
+  can send them only through the proxy and Fetch rules below.
+- **`yolo` skips the URL and upload reviews, not the technical checks.** The
+  proxy and NetworkGuard still permit loopback and RFC1918 addresses: review
+  no longer stops inappropriate requests to these addresses, sensitive data in
+  otherwise valid URLs, or unrequested uploads. WebResearcher has no shell, so
+  this opens unreviewed sending paths it did not have before. A role restriction, disabled Web tools,
+  and policy `Deny` still block calls. An explicit policy `Ask` still asks the user.
 - JavaScript dialogs never wait for an answer. Alerts are closed and
   `beforeunload` lets the page go. Confirm and prompt dialogs are dismissed
   unless `browser_handle_dialog` answered them for the action that opened

@@ -232,6 +232,9 @@ pub(crate) struct Shared {
     /// `[tools.run_js]` (ADR 0039): whether `run_js` is offered and its limits.
     pub(crate) run_js: Mutex<config::RunJsConfig>,
     pub(crate) sandbox_escalation: Arc<Mutex<(config::EscalationApproval, bool)>>,
+    /// Read and advanced under `sandbox_escalation` to detect intervening changes.
+    pub(crate) sandbox_escalation_revision: std::sync::atomic::AtomicU64,
+    pub(crate) thread_replay_web_fetch_review: OnceLock<()>,
     /// Variables added to every shell command, including run-built executors'.
     pub(crate) shell_environment: OnceLock<Vec<(String, String)>>,
     pub(crate) shell_cpu_budget: OnceLock<crate::sandbox_settings::ShellCpuBinding>,
@@ -908,6 +911,8 @@ impl AgentRuntime {
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
+                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),
@@ -1342,6 +1347,8 @@ impl AgentRuntime {
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
+                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),

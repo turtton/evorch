@@ -120,6 +120,14 @@ pub struct ToolExecutionContext {
     /// Told which files the built-in file tools read and changed. Internal to the
     /// runtime: it never changes a tool's schema, arguments or result.
     pub file_access_observer: Option<Arc<dyn crate::file_observation::FileAccessObserver>>,
+    pub browser_upload_approval: Option<Arc<BrowserUploadApproval>>,
+}
+
+/// Binds a reviewed upload to one open browser page and one document and file input.
+#[derive(Debug, Clone)]
+pub struct BrowserUploadApproval {
+    pub(crate) page: std::sync::Weak<browser::agent::PageAgent>,
+    pub(crate) target: browser::agent::UploadTarget,
 }
 
 impl PartialEq for ToolExecutionContext {
@@ -899,7 +907,7 @@ impl ToolExecutor {
         &self,
         run_id: &str,
         args: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<(serde_json::Value, BrowserUploadApproval), String> {
         self.enforce_upload_boundary(args)?;
         let provider = self
             .browser_provider

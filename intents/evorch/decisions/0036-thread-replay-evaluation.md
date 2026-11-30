@@ -125,7 +125,8 @@ arena と `evorch benchmark` はこの仕組みで置き換え、削除する。
 - Cargo は `CARGO_NET_OFFLINE=true` で動かす。registry のキャッシュは既存どおり読み取り専用で mount する。
   新しい依存を取得する必要がある作業は失敗し、その旨を report に残す。
 - 必要なら、両方の実行に同じビルドキャッシュ（target ディレクトリの複製）を事前に与える。片方だけを有利にしない。
-- web 系 tool は `web_search` / `web_fetch` に限って許可する（URL ごとの既存の審査は維持する）。
+- web 系 tool は `web_search` / `web_fetch` に限って許可する。runner 専用の内部指定で
+  `web_fetch` だけを URL ごとの自動審査へ送り、指定がなければ `Off` で拒否する。
   ページを操作できる agent browser tool は無効にする。
 - 以上で用意できない承認要求（`gh`、GitHub API、ホスト上のファイルの読み取りなど）は自動で拒否する。
   - agent には、評価環境なので外部にはアクセスできないと返す。

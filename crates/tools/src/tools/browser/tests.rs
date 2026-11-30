@@ -42,13 +42,18 @@ impl CdpTarget for FakePage {
                 "backendDOMNodeId": 5
             }]}),
             "Runtime.evaluate" => json!({"result": {"value": "https://example.test/"}}),
-            "Runtime.callFunctionOn"
-                if params["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|function| function.contains("ownerDocument")) =>
-            {
-                json!({"result": {"value": "https://forms.example.test/upload?step=2"}})
+            "DOM.describeNode" => {
+                json!({"node": {"nodeName": "INPUT", "localName": "input", "attributes": ["type", "file"]}})
             }
+            "DOMSnapshot.captureSnapshot" => json!({
+                "strings": ["form", "https://forms.example.test/upload?step=2"],
+                "documents": [{"frameId": 0, "documentURL": 1, "nodes": {"backendNodeId": [5]}}],
+            }),
+            "Page.getFrameTree" => json!({"frameTree": {
+                "frame": {"id":"main", "url":"https://example.test/"},
+                "childFrames": [{"frame": {"id":"form", "url":"https://forms.example.test/upload?step=2",
+                    "securityOrigin":"https://forms.example.test", "loaderId":"loader"}}],
+            }}),
             "DOM.getContentQuads" => json!({"quads": [[0, 0, 10, 0, 10, 10, 0, 10]]}),
             "DOM.resolveNode" => json!({"object": {"objectId": "obj-5"}}),
             "Page.getNavigationHistory" => json!({
@@ -489,7 +494,7 @@ async fn upload_review_names_the_receiving_site_and_workspace_relative_files() {
         .execute_with_context(&context("run-a"), json!({}))
         .await
         .unwrap();
-    let facts = upload_review(provider.as_ref(), "run-a", &args, Some(&root))
+    let (facts, _) = upload_review(provider.as_ref(), "run-a", &args, Some(&root))
         .await
         .unwrap();
 

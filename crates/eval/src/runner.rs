@@ -807,11 +807,17 @@ async fn drive_in(
                 &config,
             )
             .map_err(because("tool sandbox"))?,
-            Isolation::DirectUnchecked => Arc::new(ToolExecutor::with_standard_tools_in(
-                Arc::clone(&bus),
-                Arc::new(DirectSandbox::new_unchecked()),
-                Some(project.clone()),
-            )),
+            Isolation::DirectUnchecked => {
+                let executor = ToolExecutor::with_standard_tools_in(
+                    Arc::clone(&bus),
+                    Arc::new(DirectSandbox::new_unchecked()),
+                    Some(project.clone()),
+                )
+                .with_web_tools()
+                .map_err(because("web tools"))?;
+                executor.set_file_boundary(&sandbox::SandboxBoundary::new(project.clone()));
+                Arc::new(executor)
+            }
         };
         let model_source = match &context.deps.models {
             Some(models) => ModelSource::Fixed((models.agent)(&bus)),
@@ -837,6 +843,7 @@ async fn drive_in(
             Isolation::Production => runtime.with_sandbox_root(project.clone()),
             Isolation::DirectUnchecked => runtime,
         }
+        .with_thread_replay_web_fetch_review()
         .with_shell_environment(shell_environment())
         .with_system_prompt_preamble(format!("Run identifier: {nonce}"));
         let runtime = if let Some(placement) = context
