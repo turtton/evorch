@@ -34,8 +34,10 @@ The CI main job's `CARGO_PROFILE_DEV_DEBUG=0` is **not** measured here.
 `ProbeLimits::default()` (5 s), the 300 s target timeout, the 120 s boot
 deadline and the 5 s lease + 10 s grace (15 s) are the production values and
 are not changed. A probe that exceeds its limit is recorded as a failed sample,
-never retried with a longer limit. The watchdogs of the fixture itself (120 s
-to Ready, 60 s to exit) only turn a hang into a failure.
+never retried with a longer limit. The fixture's own watchdog (60 s to exit; 120 s
+to Ready for the old-core stand-in) only turns a hang into a failure. The product's own
+Ready wait (`cold_spawn_to_ready` included) has no deadline: a hang is ended by the
+runner's slow-timeout.
 
 ## Environment
 

@@ -17,7 +17,7 @@ use std::{
 /// meaningless; the mock provider does not check it.
 pub const KEY_ENV: &str = "EVORCH_F4P_PROVIDER_KEY";
 
-/// The deadline of the failure watchdog for a product to become ready.
+/// The deadline of the failure watchdog for a product to exit.
 pub const EXIT_WATCHDOG: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -141,6 +141,8 @@ impl ProductProcess<'_> {
     /// deadline; hang detection belongs to the runner. This also waits for a
     /// successor Ready after exec.
     pub fn wait_ready_event(&mut self) -> Result<Ready, LaunchError> {
+        // No deadline: the last line printed names what a hung test was waiting for.
+        eprintln!("waiting for the product's Ready line (or its exit)");
         let (value, at) = self
             .process
             .wait_for_event(Self::ready_line)

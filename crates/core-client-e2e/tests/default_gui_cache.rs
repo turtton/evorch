@@ -22,6 +22,7 @@ use gui::core_client::{
     Shared,
     connection::{Action, serve},
 };
+use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -62,31 +63,56 @@ fn chat(submission: &str, text: &str) -> SendChat {
     }
 }
 
-async fn turn_completed(events: &mut event_bus::EventReceiver) {
-    loop {
-        match events.recv().await.unwrap().kind {
-            EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => return,
-            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                to: event_bus::AgentRunPhase::Error,
-                reason,
-                ..
-            }) => panic!("run failed: {reason:?}"),
-            _ => (),
+/// There is no per-wait deadline, so a hung test is ended by the runner without a message of
+/// its own. Each wait therefore announces what it is about to wait for and where in the test
+/// it is (the caller's line tells repeated waits, turns and windows apart); the last such line
+/// in the captured output names the wait that hung.
+#[track_caller]
+fn waiting_for(what: &str) {
+    let at = std::panic::Location::caller();
+    eprintln!("waiting for {what} (default_gui_cache.rs:{})", at.line());
+}
+
+#[track_caller]
+fn turn_completed(events: &mut event_bus::EventReceiver) -> impl Future<Output = ()> + '_ {
+    waiting_for("a turn to complete");
+    async move {
+        loop {
+            match events.recv().await.unwrap().kind {
+                EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => return,
+                EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                    to: event_bus::AgentRunPhase::Error,
+                    reason,
+                    ..
+                }) => panic!("run failed: {reason:?}"),
+                _ => (),
+            }
         }
     }
 }
 
-async fn connected(shared: &Arc<Mutex<Shared>>) {
-    let changed = shared.lock().unwrap().changed.clone();
-    loop {
-        let notification = changed.notified();
-        tokio::pin!(notification);
-        notification.as_mut().enable();
-        if shared.lock().unwrap().connected {
-            return;
+#[track_caller]
+fn connected(shared: &Arc<Mutex<Shared>>) -> impl Future<Output = ()> + '_ {
+    waiting_for("the client to connect to the core");
+    async move {
+        let changed = shared.lock().unwrap().changed.clone();
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if shared.lock().unwrap().connected {
+                return;
+            }
+            notification.await;
         }
-        notification.await;
     }
+}
+
+/// Waits for the window's actor to end after `Action::Shutdown`; its end is what is awaited.
+#[track_caller]
+fn window_ended(window: tokio::task::JoinHandle<()>) -> impl Future<Output = ()> {
+    waiting_for("the window's actor to end");
+    async move { window.await.expect("the actor does not panic") }
 }
 
 /// A core over a real runtime and the offline mock, listening on a Unix socket.
@@ -308,7 +334,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
             delta: PREVIEW.into(),
         },
     ));
-    await_state(&shared, |s| {
+    until(&shared, "the draft preview", |s| {
         s.cache.composing_text(&thread, &run) == Some(PREVIEW)
     })
     .await;
@@ -323,7 +349,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     );
     release.0.release();
     turn_completed(&mut core.turns).await;
-    await_state(&shared, |s| {
+    until(&shared, "the finished turn in the history", |s| {
         s.cache.composing_text(&thread, &run).is_none()
             && s.cache.history.get(thread.as_str()).is_some_and(|rows| {
                 rows.iter().any(|message| {
@@ -368,7 +394,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     // The window is closed. The core, its runtime and the conversation stay; a new window
     // connects and continues the same thread.
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     let (actions, rx) = tokio::sync::mpsc::channel(64);
     let shared = Arc::new(Mutex::new(Shared::default()));
     let window = tokio::spawn(serve(
@@ -453,7 +479,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     }
 
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
 
@@ -690,7 +716,7 @@ async fn a_skill_mentioned_in_the_default_window_joins_only_its_own_turn() {
 
     // The actor ends on Shutdown; its end is what is awaited, not a duration.
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
 
@@ -863,7 +889,7 @@ async fn a_side_question_between_two_turns_leaves_the_model_prefix_alone() {
     );
 
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
 
@@ -1043,7 +1069,7 @@ async fn a_side_question_held_at_the_provider_joins_conflicts_and_cancels() {
     drop(release);
 
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
 
@@ -1072,10 +1098,14 @@ async fn window(
 }
 
 /// Waits for the client's state to satisfy `ready`; the wait is for its change notices.
-async fn until(shared: &Arc<Mutex<Shared>>, what: &str, ready: impl Fn(&Shared) -> bool) {
-    // No deadline here; the last line printed names what a hung run was waiting for.
-    eprintln!("waiting for the client's state to show {what}");
-    await_state(shared, ready).await;
+#[track_caller]
+fn until<'a>(
+    shared: &'a Arc<Mutex<Shared>>,
+    what: &str,
+    ready: impl Fn(&Shared) -> bool + 'a,
+) -> impl Future<Output = ()> + 'a {
+    waiting_for(&format!("the client's state to show {what}"));
+    await_state(shared, ready)
 }
 
 async fn await_state(shared: &Arc<Mutex<Shared>>, ready: impl Fn(&Shared) -> bool) {
@@ -1245,7 +1275,7 @@ async fn an_edited_queued_input_adds_only_its_new_text_to_the_model_prefix() {
         .await
         .unwrap();
     actions.send(Action::Shutdown).await.unwrap();
-    first_window.await.expect("the actor does not panic");
+    window_ended(first_window).await;
 
     // A window built afterwards knows nothing of the input but what the core tells it.
     let (actions, shared, window) = window(&core).await;
@@ -1322,7 +1352,7 @@ async fn an_edited_queued_input_adds_only_its_new_text_to_the_model_prefix() {
     assert!(texts(&requests[1]).contains("edited follow-up"));
 
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
 
@@ -1368,7 +1398,7 @@ async fn an_unknown_input_is_restorable_by_a_new_window_with_its_attachment_coun
     assert_eq!(accepted.disposition, CommandDisposition::Accepted);
     let run = accepted.run_id.unwrap();
     actions.send(Action::Shutdown).await.unwrap();
-    first_window.await.expect("the actor does not panic");
+    window_ended(first_window).await;
     core._bridge
         .handle()
         .mark_host_inputs_unknown(run.as_str(), "the core restarted")
@@ -1407,6 +1437,6 @@ async fn an_unknown_input_is_restorable_by_a_new_window_with_its_attachment_coun
 
     drop(release);
     actions.send(Action::Shutdown).await.unwrap();
-    window.await.expect("the actor does not panic");
+    window_ended(window).await;
     core.finish();
 }
