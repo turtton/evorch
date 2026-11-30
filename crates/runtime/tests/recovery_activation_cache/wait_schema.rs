@@ -21,10 +21,14 @@ pub(super) struct PredecessorCatalog {
     pub wait_liveness: bool,
     pub apply_patch_description: bool,
     pub apply_patch_description_override: bool,
+    pub shell_poll: bool,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
+        if self.shell_poll {
+            return super::shell_poll_schema::old_tools(successor);
+        }
         if self.apply_patch_description {
             let mut old = successor.to_vec();
             let patch = old
