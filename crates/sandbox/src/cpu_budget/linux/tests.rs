@@ -4,6 +4,7 @@ use std::{
     sync::{
         Barrier,
         atomic::{AtomicU32, Ordering},
+        mpsc,
     },
 };
 
@@ -17,43 +18,291 @@ fn cores(count: u32) -> NonZeroU32 {
 }
 
 #[test]
-fn slow_project_resolution_neither_holds_the_shared_lock_nor_repeats_per_root() {
-    use std::sync::mpsc;
+fn resolver_starts_only_after_the_common_parent_is_verified() {
     let dir = tempfile::tempdir().unwrap();
-    let manager = Arc::new(FakeManager {
-        fs: dir.path().into(),
-        state: Mutex::default(),
-    });
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let quota = dir
+        .path()
+        .join("app.slice")
+        .join(format!("app-evorch{}.slice", "a".repeat(64)))
+        .join("cpu.max");
     let budget = budget(
         2,
         &manager,
-        Arc::new(move |root| {
-            assert_eq!(root, Path::new("/slow"));
-            entered_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+        Arc::new(move |_| {
+            observed_tx.send(fs::read_to_string(&quota)).unwrap();
             Some(cores(1))
         }),
     );
-    std::thread::scope(|scope| {
-        let resolve = scope.spawn(|| budget.prepare(Some(Path::new("/slow"))));
-        entered_rx.recv().unwrap();
-        let free = budget.state.try_lock().is_ok();
-        let plain = free.then(|| budget.prepare(None));
-        release_tx.send(()).unwrap();
-        drop(release_tx);
-        assert!(free);
-        assert!(plain.unwrap().unwrap().is_some());
-        let placed = resolve.join().unwrap().unwrap().unwrap();
-        assert_eq!(placed.project.unwrap().cores, cores(1));
-        assert!(budget.prepare(Some(Path::new("/slow"))).unwrap().is_some());
-    });
-    assert!(
-        entered_rx.try_recv().is_err(),
-        "only one project resolution"
+    let placement = prepare_project(&budget, "/project").unwrap();
+    assert_eq!(
+        observed_rx
+            .recv()
+            .unwrap()
+            .expect("verified parent before resolver starts"),
+        "200000 100000\n"
     );
+    assert_eq!(placement.project.unwrap().cores, cores(1));
+}
+
+fn prepare_project(budget: &Budget, root: &str) -> Option<Placement> {
+    prepare_before(budget, Some(root), far_deadline())
+}
+
+fn far_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(86_400)
+}
+
+fn prepare_before(budget: &Budget, root: Option<&str>, deadline: Instant) -> Option<Placement> {
+    budget
+        .prepare_until(root.map(Path::new), deadline, |_| {
+            unreachable!("test provides a backend")
+        })
+        .unwrap()
+}
+
+fn assert_parent_only(placement: Option<Placement>, manager: &FakeManager, count: u32) {
+    let placement = placement.expect("placement with verified common quota");
+    assert!(placement.project.is_none());
+    assert_eq!(
+        fs::read_to_string(under(&manager.fs, &placement.parent.cg).join("cpu.max")).unwrap(),
+        format!("{} 100000\n", u64::from(count) * PERIOD)
+    );
+}
+
+fn expired_project_wait(cell: &Resolution, _: Instant) -> (Option<NonZeroU32>, Instant) {
+    let expired = Instant::now();
+    (cell.wait_until(expired), expired)
+}
+
+#[test]
+fn slow_project_resolution_falls_back_without_blocking_other_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut budget = budget(
+        2,
+        &manager,
+        Arc::new(move |root| {
+            if root == Path::new("/slow") {
+                entered_tx.send(()).ok()?;
+                release_rx.lock().unwrap().recv().ok()?;
+            }
+            Some(cores(1))
+        }),
+    );
+    let first = far_deadline();
+    let second = first + Duration::from_secs(1);
+    let waiting = Arc::new(Barrier::new(3));
+    let expire = Arc::new(Barrier::new(3));
+    budget.wait_project = Some(Box::new({
+        let (waiting, expire) = (waiting.clone(), expire.clone());
+        move |cell, deadline| {
+            if deadline == first || deadline == second {
+                waiting.wait();
+                expire.wait();
+                expired_project_wait(cell, deadline)
+            } else {
+                (cell.wait_until(deadline), deadline)
+            }
+        }
+    }));
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| prepare_before(&budget, Some("/slow"), first));
+        entered_rx.recv().unwrap();
+        let b = scope.spawn(|| prepare_before(&budget, Some("/slow"), second));
+        waiting.wait();
+        let active = budget.state.lock().unwrap().projects.active();
+        let plain = prepare_before(&budget, None, far_deadline());
+        let other = prepare_project(&budget, "/other");
+        let ready = prepare_project(&budget, "/other");
+        let before = manager.state.lock().unwrap().commands;
+        expire.wait();
+        let a = a.join().unwrap();
+        let b = b.join().unwrap();
+        let after = manager.state.lock().unwrap().commands;
+        let single_flight = entered_rx.try_recv().is_err();
+        release_tx.send(()).unwrap();
+        let late = prepare_project(&budget, "/slow");
+
+        assert_eq!(active, 1);
+        assert!(single_flight);
+        assert_eq!(before, after, "no commands after waiting expires");
+        for placement in [a, b, plain] {
+            assert_parent_only(placement, &manager, 2);
+        }
+        for placement in [other, ready, late] {
+            assert_eq!(placement.unwrap().project.unwrap().cores, cores(1));
+        }
+    });
+    assert!(entered_rx.try_recv().is_err(), "reuse the late result");
+}
+
+#[test]
+fn resolver_capacity_has_no_queue_and_is_reusable_after_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let (a_tx, a_rx) = mpsc::channel();
+    let (b_tx, b_rx) = mpsc::channel();
+    let (a_rx, b_rx) = (Mutex::new(a_rx), Mutex::new(b_rx));
+    let mut budget = budget(
+        2,
+        &manager,
+        Arc::new(move |root| {
+            match root.to_str().unwrap() {
+                "/a" => a_rx.lock().unwrap().recv().ok()?,
+                "/b" => b_rx.lock().unwrap().recv().ok()?,
+                "/overflow" => (),
+                _ => unreachable!(),
+            }
+            Some(cores(1))
+        }),
+    );
+    budget.wait_project = Some(Box::new(expired_project_wait));
+    for root in ["/a", "/b", "/overflow"] {
+        assert_parent_only(prepare_project(&budget, root), &manager, 2);
+    }
+    let (a, b) = {
+        let state = budget.state.lock().unwrap();
+        assert_eq!(state.projects.active(), 2);
+        assert!(state.projects.get(Path::new("/overflow")).is_none());
+        (
+            state.projects.get(Path::new("/a")).unwrap(),
+            state.projects.get(Path::new("/b")).unwrap(),
+        )
+    };
+    a_tx.send(()).unwrap();
+    assert_eq!(a.wait_until(far_deadline()), Some(cores(1)));
+    budget.wait_project = None;
+    let retried = prepare_project(&budget, "/overflow").unwrap();
+    b_tx.send(()).unwrap();
+    assert_eq!(b.wait_until(far_deadline()), Some(cores(1)));
+    assert_eq!(retried.project.unwrap().cores, cores(1));
+}
+
+#[test]
+fn failed_thread_start_and_resolver_panic_release_the_slot_for_retry() {
+    for fail_spawn in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(FakeManager::new(dir.path()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut budget = budget(
+            2,
+            &manager,
+            Arc::new({
+                let calls = calls.clone();
+                move |_| {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        assert!(fail_spawn, "injected resolver panic");
+                    }
+                    Some(cores(1))
+                }
+            }),
+        );
+        if fail_spawn {
+            budget.start_project = |worker, root, resolve, cap| {
+                drop(worker.task(root, resolve, cap));
+            };
+        }
+        assert_parent_only(prepare_project(&budget, "/retry"), &manager, 2);
+        assert_eq!(u32::from(!fail_spawn), calls.load(Ordering::Relaxed));
+        assert_eq!(budget.state.lock().unwrap().projects.active(), 0);
+        budget.start_project = ResolverWorker::start;
+        let retried = prepare_project(&budget, "/retry").unwrap();
+        assert_eq!(retried.project.unwrap().cores, cores(1));
+    }
+}
+
+#[test]
+fn dropping_the_budget_does_not_join_or_register_a_resolver() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let mut budget = budget(
+        2,
+        &manager,
+        Arc::new(move |_| {
+            entered_tx.send(()).ok()?;
+            release_rx.lock().unwrap().recv().ok()?;
+            Some(cores(1))
+        }),
+    );
+    budget.wait_project = Some(Box::new(expired_project_wait));
+    assert_parent_only(prepare_project(&budget, "/blocked"), &manager, 2);
+    entered_rx.recv().unwrap();
+    let cell = budget
+        .state
+        .lock()
+        .unwrap()
+        .projects
+        .get(Path::new("/blocked"))
+        .unwrap();
+    let ledger = budget.ledger.clone();
+    let before = manager.state.lock().unwrap().commands;
+    drop(budget);
+    assert!(ledger.workers().is_empty());
+    release_tx.send(()).unwrap();
+    assert_eq!(cell.wait_until(far_deadline()), Some(cores(1)));
+    assert_eq!(manager.state.lock().unwrap().commands, before);
+}
+
+#[test]
+fn project_timeout_after_resolution_or_during_leaf_setup_keeps_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let mut budget = budget(2, &manager, Arc::new(|_| Some(cores(1))));
+    assert_parent_only(prepare_before(&budget, None, far_deadline()), &manager, 2);
+    let commands = manager.state.lock().unwrap().commands;
+    budget.wait_project = Some(Box::new(|cell, deadline| {
+        let result = cell.wait_until(deadline);
+        assert_eq!(result, Some(cores(1)));
+        (result, Instant::now())
+    }));
+    assert_parent_only(prepare_project(&budget, "/leaf"), &manager, 2);
+    assert_eq!(manager.state.lock().unwrap().commands, commands);
+
+    budget.wait_project = None;
+    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::TimedOut.into());
+    let end = far_deadline();
+    assert_parent_only(prepare_before(&budget, Some("/leaf"), end), &manager, 2);
+    let state = manager.state.lock().unwrap();
+    assert_eq!(state.commands - commands, 2, "lookup then timed-out create");
+    assert!(
+        state.deadlines[commands..]
+            .iter()
+            .all(|&(command, reap)| command == end - REAP && reap == end)
+    );
+}
+
+#[test]
+fn resolution_does_not_authorize_a_leaf_after_parent_or_manager_invalidation() {
+    for invalidate_parent in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(FakeManager::new(dir.path()));
+        let mut budget = budget(2, &manager, Arc::new(|_| Some(cores(1))));
+        let parent = prepare_before(&budget, None, far_deadline())
+            .unwrap()
+            .parent;
+        let quota = under(&manager.fs, &parent.cg).join("cpu.max");
+        let capability = budget.capability.clone();
+        budget.wait_project = Some(Box::new(move |cell, deadline| {
+            let result = cell.wait_until(deadline);
+            if invalidate_parent {
+                fs::write(&quota, "max 100000\n").unwrap();
+            } else {
+                lock_capability(&capability).backend = None;
+            }
+            (result, deadline)
+        }));
+        let before = manager.state.lock().unwrap().commands;
+        assert!(prepare_project(&budget, "/leaf").is_none());
+        assert_eq!(manager.state.lock().unwrap().commands, before);
+    }
 }
 
 #[test]
@@ -132,13 +381,14 @@ fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
         fs: dir.path().into(),
         state: Mutex::default(),
     });
-    let budget = budget(
-        1,
-        &manager,
-        Arc::new(|_| panic!("must skip resolver on known non-support")),
-    );
+    let budget = budget(1, &manager, Arc::new(|_| None));
     manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::TimedOut.into());
-    assert!(budget.prepare(None).unwrap().is_none());
+    assert!(prepare_project(&budget, "/no-parent").is_none());
+    {
+        let state = budget.state.lock().unwrap();
+        assert!(state.projects.get(Path::new("/no-parent")).is_none());
+        assert_eq!(state.projects.active(), 0);
+    }
     assert!(
         lock_capability(&budget.capability)
             .backend
@@ -175,6 +425,9 @@ fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
     );
     assert_eq!(manager.state.lock().unwrap().writes, 4);
     assert_eq!(manager.state.lock().unwrap().commands, commands);
+    let state = budget.state.lock().unwrap();
+    assert!(state.projects.get(Path::new("/unused")).is_none());
+    assert_eq!(state.projects.active(), 0);
 }
 
 #[test]
@@ -588,6 +841,7 @@ struct FakeState {
     updates: usize,
     deny_project: bool,
     commands: usize,
+    deadlines: Vec<(Instant, Instant)>,
     writes: usize,
     fail_next_write: Option<io::Error>,
 }
@@ -601,11 +855,12 @@ impl Manager for FakeManager {
     fn busctl(
         &self,
         args: &[&str],
-        _deadline: Instant,
-        _reap_deadline: Instant,
+        deadline: Instant,
+        reap_deadline: Instant,
     ) -> io::Result<String> {
         let mut state = self.state.lock().unwrap();
         state.commands += 1;
+        state.deadlines.push((deadline, reap_deadline));
         let to_object = |unit: &str| {
             format!(
                 "/org/freedesktop/systemd1/unit/{}",
@@ -801,22 +1056,15 @@ fn concurrent_preparations_share_parent_and_project_policy_is_frozen() {
     std::thread::scope(|scope| {
         let a = scope.spawn(|| {
             gate.wait();
-            budget.prepare(Some(Path::new("/p"))).unwrap().unwrap()
+            prepare_project(&budget, "/p").unwrap()
         });
         gate.wait();
-        assert!(
-            budget
-                .prepare(Some(Path::new("/q")))
-                .unwrap()
-                .unwrap()
-                .project
-                .is_none()
-        );
+        assert!(prepare_project(&budget, "/q").unwrap().project.is_none());
         assert_eq!(a.join().unwrap().project.unwrap().cores, cores(2));
     });
     assert_eq!(manager.state.lock().unwrap().creates, 2);
     changing.store(4, Ordering::Relaxed);
-    let p = budget.prepare(Some(Path::new("/p"))).unwrap().unwrap();
+    let p = prepare_project(&budget, "/p").unwrap();
     assert_eq!(p.project.unwrap().cores, cores(2));
     assert_eq!(manager.state.lock().unwrap().updates, 0);
 }
@@ -832,7 +1080,7 @@ fn restart_updates_owned_slice_and_an_implicit_unlimited_slice_is_not_reused() {
     let parent = old.prepare(None).unwrap().unwrap().parent;
     let next = budget(2, &manager, Arc::new(|_| Some(cores(1))));
     manager.state.lock().unwrap().deny_project = true;
-    let fallback = next.prepare(Some(Path::new("/denied"))).unwrap().unwrap();
+    let fallback = prepare_project(&next, "/denied").unwrap();
     assert!(fallback.project.is_none());
     assert_eq!(fallback.parent.cores, cores(2));
     {
