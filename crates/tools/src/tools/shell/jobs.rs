@@ -36,6 +36,9 @@ const MAX_INPUT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_WAIT_YIELD_MS: u64 = 30 * 60 * 1000;
 pub(super) const MAX_CONTROL_YIELD_MS: u64 = 60_000;
 pub(super) const AUTO_YIELD_MS: u64 = 10_000;
+/// How long one poll waits for the job or input unless `max_wait_ms` says
+/// otherwise. It never limits the job itself.
+pub(super) const DEFAULT_POLL_MAX_WAIT_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 // A poll that blocked at least this long waited for the job rather than
 // immediately re-reading an unchanged result.
@@ -53,6 +56,8 @@ pub(super) struct ControlArgs {
     // Omitted continues after the output already returned; explicit re-reads.
     pub cursor: Option<u64>,
     pub yield_ms: Option<u64>,
+    // Poll only: the longest this one poll blocks.
+    pub max_wait_ms: Option<u64>,
     #[serde(default)]
     pub return_on: ReturnOn,
     pub input: Option<String>,
@@ -66,6 +71,9 @@ impl ControlArgs {
     fn validate_poll(&self) -> Result<(), ToolError> {
         if self.input.is_some() || self.close_stdin {
             return Err(invalid("poll does not accept input or close_stdin"));
+        }
+        if self.max_wait_ms == Some(0) {
+            return Err(invalid("max_wait_ms must be at least 1"));
         }
         Ok(())
     }
@@ -132,6 +140,17 @@ impl Drop for JobRegistry {
             job.cancel_now();
         }
     }
+}
+
+/// What ended one poll's wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollEnd {
+    /// The job finished, or retained output reached the cursor.
+    Reached,
+    /// New input arrived for the run.
+    Input,
+    /// `max_wait_ms` elapsed first.
+    Limit,
 }
 
 struct Input {
@@ -437,6 +456,9 @@ impl JobRegistry {
         if args.action != "poll" && args.return_on != ReturnOn::Completion {
             return Err(invalid("return_on is only supported for poll"));
         }
+        if args.action != "poll" && args.max_wait_ms.is_some() {
+            return Err(invalid("max_wait_ms is only supported for poll"));
+        }
         let _ = args.cwd; // Existing jobs retain their original wrapped command.
         let job = self.owned_job(ctx, &args.job_id)?;
         match args.action.as_str() {
@@ -515,24 +537,34 @@ impl JobRegistry {
         let cursor = args.cursor.unwrap_or_else(|| job.delivered_cursor());
         let output_cursor =
             (args.action == "stdin" || args.return_on == ReturnOn::Output).then_some(cursor);
-        let (waited, interrupted) = match yield_ms {
-            Some(ms) => (job.wait(ms, output_cursor).await, false),
+        let (waited, end) = match yield_ms {
+            Some(ms) => (job.wait(ms, output_cursor).await, PollEnd::Reached),
             None => {
-                job.wait_for_event(output_cursor, ctx.shell_input.as_deref())
+                let limit =
+                    Duration::from_millis(args.max_wait_ms.unwrap_or(DEFAULT_POLL_MAX_WAIT_MS));
+                job.wait_for_event(output_cursor, ctx.shell_input.as_deref(), limit)
                     .await
             }
         };
+        let interrupted = end == PollEnd::Input;
+        let limit_reached = end == PollEnd::Limit && job.running();
         let (mut result, changed) = job.snapshot_preview(
             cursor,
             args.action == "poll"
                 && args.cursor.is_none()
                 && args.return_on == ReturnOn::Completion
-                && interrupted
+                && (interrupted || limit_reached)
                 && job.running(),
         );
         if args.action == "poll" {
             if interrupted && job.running() {
                 result.content.push_str("\nNew input arrived; control returned while the command continues. Poll again to keep waiting.\n");
+            }
+            if limit_reached {
+                result.content.push_str(&format!(
+                    "\nPoll wait limit reached after {} ms; the command is still running and was not stopped. The latest output is above. Poll again to keep waiting, or action:stop to cancel.\n",
+                    waited.as_millis()
+                ));
             }
             result.progress = Some(if changed || interrupted || waited >= MEANINGFUL_WAIT {
                 Progress::Advanced
@@ -1091,30 +1123,40 @@ impl Job {
             .await;
         started.elapsed()
     }
-    /// Waits without a deadline for [`Self::reached`] or for pending input.
-    /// The job wins a tie with input. Returns how long the call blocked and
-    /// whether input ended it.
+    /// Waits at most `limit` for [`Self::reached`] or for pending input. The
+    /// job wins a tie with input. Returns how long the call blocked and what
+    /// ended it. The limit only ends the wait; the job keeps running.
     async fn wait_for_event(
         &self,
         output_cursor: Option<u64>,
         input: Option<&dyn crate::executor::ShellInputControl>,
-    ) -> (Duration, bool) {
+        limit: Duration,
+    ) -> (Duration, PollEnd) {
         let started = tokio::time::Instant::now();
-        let interrupted = match input {
-            Some(input) => {
-                let input = input.wait_for_input();
-                tokio::select! {
-                    biased;
-                    () = self.until_reached(output_cursor) => false,
-                    () = input => !self.reached(output_cursor),
+        let waiting = async {
+            match input {
+                Some(input) => {
+                    let input = input.wait_for_input();
+                    tokio::select! {
+                        biased;
+                        () = self.until_reached(output_cursor) => PollEnd::Reached,
+                        () = input => if self.reached(output_cursor) {
+                            PollEnd::Reached
+                        } else {
+                            PollEnd::Input
+                        },
+                    }
+                }
+                None => {
+                    self.until_reached(output_cursor).await;
+                    PollEnd::Reached
                 }
             }
-            None => {
-                self.until_reached(output_cursor).await;
-                false
-            }
         };
-        (started.elapsed(), interrupted)
+        let end = tokio::time::timeout(limit, waiting)
+            .await
+            .unwrap_or(PollEnd::Limit);
+        (started.elapsed(), end)
     }
     /// Retained output from `cursor` (or the oldest retained byte), bounded to
     /// one event, with the completion observed under the same lock.
