@@ -23,6 +23,7 @@ use workbench_host::provenance::local_desktop;
 use workbench_protocol::commands::{Command, ComposerRole, SendChat};
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::{OperationId, ProjectId, SessionId, SubmissionId, ThreadId};
+use workbench_protocol::namespaces::ProjectionEvent;
 use workbench_protocol::namespaces::settings::{
     CredentialRef, ModelInput, OpenaiCompatibleKind, ProviderInput, ReloadModels, SaveProvider,
     SettingsCommand, SettingsEvent, SettingsQuery, SettingsReply,
@@ -232,26 +233,63 @@ fn provider_input(base_url: &str) -> ProviderInput {
     }
 }
 
-/// Runs one settings command through the production command path and returns
-/// how its operation ended, as the core announces it.
+/// Runs one settings command through the production command path and waits for
+/// its authoritative result without keeping a subscription across model turns.
 async fn settle(
     core: &BootstrappedHost,
-    events: &mut workbench_host::subscriptions::Subscription,
     id: &OperationId,
     command: SettingsCommand,
 ) -> OperationState {
+    let projection = core.host.lock().unwrap().projection().clone();
+    let subscribe = || {
+        projection
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::All,
+                after: None,
+            })
+            .unwrap()
+    };
+    let mut events = subscribe();
     core.host
         .lock()
         .unwrap()
         .handle_command(Command::Settings(command), local_desktop())
         .unwrap();
     loop {
-        let envelope = events.recv().await.expect("the subscription is open");
-        if let UiEvent::Settings(SettingsEvent::SettingsOperationCompleted { operation }) =
-            envelope.event
-            && &operation.operation.operation_id == id
-        {
-            return operation.operation.state;
+        let envelope = events.recv().await.expect("settings subscription ended");
+        match envelope.event {
+            UiEvent::Settings(SettingsEvent::SettingsOperationCompleted { operation })
+                if &operation.operation.operation_id == id =>
+            {
+                return operation.operation.state;
+            }
+            UiEvent::Projection(ProjectionEvent::ResyncRequired { .. }) => {
+                // Register before reading: if the operation is still pending,
+                // the new subscription must see its completion.
+                events = subscribe();
+                let reply = core
+                    .host
+                    .lock()
+                    .unwrap()
+                    .handle_query(
+                        &SessionId::new("settings-cache").unwrap(),
+                        &Query::Settings(SettingsQuery::GetSettingsOperation {
+                            operation_id: id.clone(),
+                        }),
+                        &local_desktop(),
+                    )
+                    .unwrap();
+                let QueryReply::Settings(SettingsReply::Operation(operation)) = reply else {
+                    panic!("expected settings operation {id}, got {reply:?}");
+                };
+                if operation.operation.state.is_final() {
+                    return operation.operation.state;
+                }
+            }
+            other => assert!(
+                !other.ends_subscription(),
+                "settings subscription ended: {other:?}"
+            ),
         }
     }
 }
@@ -331,16 +369,6 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
         receiver: core.runtime.event_bus().subscribe(),
     };
     let mut provider_events = core.runtime.event_bus().subscribe();
-    let mut settings_events = core
-        .host
-        .lock()
-        .unwrap()
-        .projection()
-        .subscribe_with_snapshot(&Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .unwrap();
 
     first.enqueue(vec![cache::answer()]);
     let run: runtime::RunId = {
@@ -397,7 +425,6 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &save,
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
                 operation_id: save.clone(),
@@ -415,7 +442,6 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &reload,
             SettingsCommand::ReloadModels(ReloadModels {
                 operation_id: reload.clone(),
@@ -557,16 +583,6 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
         runtime: core.runtime.clone(),
         receiver: core.runtime.event_bus().subscribe(),
     };
-    let mut settings_events = core
-        .host
-        .lock()
-        .unwrap()
-        .projection()
-        .subscribe_with_snapshot(&Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .unwrap();
 
     provider.enqueue(vec![cache::answer()]);
     let run: runtime::RunId = {
@@ -630,7 +646,6 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &save,
             SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
                 operation_id: save.clone(),
@@ -798,16 +813,6 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         runtime: core.runtime.clone(),
         receiver: core.runtime.event_bus().subscribe(),
     };
-    let mut settings_events = core
-        .host
-        .lock()
-        .unwrap()
-        .projection()
-        .subscribe_with_snapshot(&Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .unwrap();
 
     // A harmless tool runs first, so the conversation holds a ToolResult before anything is saved.
     let answer = |id: &str| {
@@ -913,7 +918,6 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &route,
             SettingsCommand::SaveRoute(SaveRoute {
                 operation_id: route.clone(),
@@ -938,7 +942,6 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &role,
             SettingsCommand::SaveRoleBinding(Box::new(SaveRoleBinding {
                 operation_id: role.clone(),
@@ -986,7 +989,6 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
     assert_eq!(
         settle(
             &core,
-            &mut settings_events,
             &reload,
             SettingsCommand::ReloadModels(ReloadModels {
                 operation_id: reload.clone(),
