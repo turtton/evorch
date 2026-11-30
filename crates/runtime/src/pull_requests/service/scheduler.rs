@@ -218,6 +218,8 @@ impl Inner {
             }
         };
         self.run_stage_hook(Stage::Planned);
+        #[cfg(test)]
+        self.wait_at_stage(Stage::Planned).await;
         // Planning waited on the database: tracking may have been switched off meanwhile, and then nothing is started from this plan.
         if !self.config().enabled {
             return None;
@@ -242,6 +244,9 @@ impl Inner {
                 let forced = targets
                     .iter()
                     .any(|target| state.forced.contains(&target.thread_id));
+                // A request counts only when this plan holds the very link it was made for; a
+                // plan read before a relink says nothing about the new one.
+                let requested = state.requested(&targets);
                 let (stored_seq, terminal) = plan.stored.get(&key).copied().unwrap_or((0, false));
                 let entry = state
                     .keys
@@ -262,11 +267,13 @@ impl Inner {
                 }
                 let next_due = entry.next_due;
                 let interests: Vec<Interest> = targets.into_iter().map(Interest::Thread).collect();
-                if let Some(flight) = state.flights.get(&key) {
+                if let Some(flight) = state.flights.get(&key).cloned() {
                     flight.join(interests);
+                    state.settle_requests(&key, &flight);
                     continue;
                 }
                 match next_due {
+                    _ if requested => start.push((key, interests)),
                     Some(due) if due <= now => start.push((key, interests)),
                     Some(due) => earliest = earlier(earliest, due),
                     None => {}

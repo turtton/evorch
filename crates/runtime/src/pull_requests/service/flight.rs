@@ -14,7 +14,7 @@ use storage::pull_requests::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{Inner, KeyState, PullRequestError, Stage};
+use super::{Inner, KeyState, PullRequestError, RequestReason, Stage};
 use crate::pull_requests::checkout::{CheckoutMiss, CheckoutResolution};
 use crate::pull_requests::diff::{self, FactsChange};
 use crate::pull_requests::{FetchError, FetchedPullRequest};
@@ -23,12 +23,23 @@ use crate::pull_requests::{FetchError, FetchedPullRequest};
 const CHECKOUT_BUDGET: Duration = Duration::from_secs(5);
 
 /// A thread that tracks the pull request, as it was when the fetch was asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Target {
     pub(crate) thread_id: String,
     pub(crate) key: PullRequestKey,
     pub(crate) link_id: u64,
     pub(crate) link_revision: u64,
+}
+
+impl Target {
+    pub(crate) fn of(link: &storage::pull_requests::PullRequestLink) -> Self {
+        Self {
+            thread_id: link.thread_id.clone(),
+            key: link.key.clone(),
+            link_id: link.link_id,
+            link_revision: link.link_revision,
+        }
+    }
 }
 
 /// Who a fetch is for. The fetch is committed unless the service stopped or tracking was
@@ -152,12 +163,16 @@ impl Inner {
             flight.outcome.send_replace(Some(FlightOutcome::Discarded));
             return flight;
         }
-        if let Some(flight) = state.flights.get(&key) {
+        // Requests are settled here, under the same lock that registers or joins the flight, so
+        // a request is dropped only when this flight really serves it.
+        if let Some(flight) = state.flights.get(&key).cloned() {
             flight.join(interests);
-            return Arc::clone(flight);
+            state.settle_requests(&key, &flight);
+            return flight;
         }
         let flight = Arc::new(Flight::new(interests));
         state.flights.insert(key.clone(), Arc::clone(&flight));
+        state.settle_requests(&key, &flight);
         drop(state);
         self.tasks
             .spawn(run(Arc::clone(self), key, Arc::clone(&flight)));
@@ -199,6 +214,8 @@ impl Inner {
             return FlightOutcome::Discarded;
         }
         let interests = flight.seal_interests();
+        #[cfg(test)]
+        self.wait_at_stage(Stage::InterestsSealed).await;
         if interests.is_empty() {
             return FlightOutcome::Discarded;
         }
@@ -714,8 +731,8 @@ impl Inner {
                         Ok(resolution)
                     })
                     .await??;
-                if matches!(resolution, InheritanceResolution::Applied { .. }) {
-                    self.force(&child);
+                if let InheritanceResolution::Applied { link, .. } = &resolution {
+                    self.request(Target::of(link), RequestReason::InitialLink);
                 }
                 Ok(resolution)
             }
