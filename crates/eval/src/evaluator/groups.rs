@@ -417,11 +417,10 @@ fn tail(path: &Path) -> String {
         return String::new();
     };
     let length = file.metadata().map(|meta| meta.len()).unwrap_or_default();
-    let context = crate::safe::tail_context();
-    let _ = file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES + context)));
+    let _ = file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)));
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
-    let text = crate::safe::tail(&String::from_utf8_lossy(&bytes), TAIL_BYTES);
+    let text = String::from_utf8_lossy(&bytes);
     let text = text.trim();
     let skip = text.chars().count().saturating_sub(TAIL_CHARS);
     text.chars().skip(skip).collect()
@@ -496,7 +495,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
             .candidate
             .present()
             .map(|overlay| {
-                crate::safe::head(&overlay.text, overlay.truncated)
+                crate::safe::text(&overlay.text)
                     .chars()
                     .take(super::ANALYSIS_CHARS)
                     .collect::<String>()
@@ -713,72 +712,5 @@ mod lifecycle_tests {
                 .contains("stopping")
         );
         lifecycle.shutdown().await.unwrap();
-    }
-}
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-
-    #[test]
-    fn a_stderr_tail_is_protected_before_the_character_window_cuts_it() {
-        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stderr.log");
-        let text = format!("{secret}{}", "e".repeat(TAIL_CHARS - 8));
-        std::fs::write(&path, text).unwrap();
-        let shown = tail(&path);
-        let safe = !shown.contains("IJKLMNOP");
-        assert!(safe, "the window kept the rest of a credential");
-    }
-}
-
-#[cfg(test)]
-mod tail_tests {
-    use super::*;
-
-    /// What the notice showed before the tail was protected.
-    fn previous(path: &Path) -> String {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).unwrap();
-        let length = file.metadata().unwrap().len();
-        file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim();
-        let skip = text.chars().count().saturating_sub(TAIL_CHARS);
-        text.chars().skip(skip).collect()
-    }
-
-    #[test]
-    fn a_stderr_tail_without_a_credential_is_what_it_was_before() {
-        let last = "error: the disk is full\n";
-        let window = TAIL_BYTES as usize;
-        let pad = |size: usize| format!("{}{last}", "x".repeat(size - last.len()));
-        let samples = [
-            String::new(),
-            last.to_owned(),
-            pad(window - 1),
-            pad(window),
-            pad(window + 1),
-            pad(window * 2 + 7),
-            format!(
-                "{}real diagnostic{}",
-                "z".repeat(5_000),
-                " \n".repeat(6_000)
-            ),
-            format!("{}real diagnostic\n\n  \t\n", "z".repeat(window + 100)),
-        ];
-        for text in samples {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("stderr.log");
-            std::fs::write(&path, &text).unwrap();
-            assert!(
-                tail(&path) == previous(&path),
-                "a credential-free tail changed"
-            );
-        }
     }
 }

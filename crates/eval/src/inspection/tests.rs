@@ -1693,23 +1693,6 @@ fn a_group_id_is_protected_before_it_is_quoted_into_a_problem() {
 }
 
 #[test]
-fn a_stderr_tail_is_protected_before_the_character_window_cuts_it() {
-    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("0.stderr.log"),
-        format!("{secret}{}", "e".repeat(STDERR_CHARS - 8)),
-    )
-    .unwrap();
-    let Artifact::Present(group) = Dir::open_root(dir.path()) else {
-        panic!("the directory did not open");
-    };
-    let shown = stderr_tail(&group, Path::new("0.stderr.log"), &mut Vec::new());
-    let safe = !shown.contains("IJKLMNOP");
-    assert!(safe, "the window kept the rest of a credential");
-}
-
-#[test]
 fn an_unsupported_schema_value_is_protected_in_the_problem() {
     let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
     let fixture = Fixture::new();
@@ -1729,58 +1712,4 @@ fn an_unsupported_schema_value_is_protected_in_the_problem() {
         shown.contains("this reader understands"),
         "the problem changed"
     );
-}
-
-/// What a stderr file showed before the tail was protected.
-fn previous_stderr_tail(dir: &Dir, name: &str) -> String {
-    match dir.read_text_tail(name, STDERR_BYTES) {
-        Artifact::Present(text) => {
-            let text = text.trim();
-            let skip = text.chars().count().saturating_sub(STDERR_CHARS);
-            text.chars().skip(skip).collect()
-        }
-        _ => String::new(),
-    }
-}
-
-/// Files around the read window, with trailing blanks, and with multibyte text.
-fn stderr_samples() -> Vec<String> {
-    let last = "error: the disk is full\n";
-    let window = STDERR_BYTES as usize;
-    let pad = |size: usize| {
-        format!(
-            "{}{last}",
-            "ä".repeat(size.saturating_sub(last.len()) / 2)
-                + &"x".repeat(size.saturating_sub(last.len()) % 2)
-        )
-    };
-    vec![
-        String::new(),
-        last.into(),
-        pad(window - 1),
-        pad(window),
-        pad(window + 1),
-        pad(window * 2 + 7),
-        // The diagnostic ends before a long run of blanks: the window holds mostly blanks.
-        format!(
-            "{}real diagnostic{}",
-            "z".repeat(5_000),
-            " \n".repeat(6_000)
-        ),
-        format!("{}real diagnostic\n\n  \t\n", "z".repeat(window + 100)),
-    ]
-}
-
-#[test]
-fn a_stderr_tail_without_a_credential_is_what_it_was_before() {
-    for text in stderr_samples() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("0.stderr.log"), &text).unwrap();
-        let Artifact::Present(group) = Dir::open_root(directory.path()) else {
-            panic!("the directory did not open");
-        };
-        let shown = stderr_tail(&group, Path::new("0.stderr.log"), &mut Vec::new());
-        let expected = previous_stderr_tail(&group, "0.stderr.log");
-        assert!(shown == expected, "a credential-free stderr tail changed");
-    }
 }

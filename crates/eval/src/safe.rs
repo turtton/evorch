@@ -33,37 +33,6 @@ pub(crate) fn success(value: &Value) -> ToolResult {
     result
 }
 
-/// The start of a file that was cut after its end: a credential begun before
-/// the cut is masked too.
-pub(crate) fn head(text: &str, cut_at_end: bool) -> String {
-    let redactor = SecretRedactor::from_env();
-    let safe = redact_text_to_fixed_point(&redactor, text).text;
-    if cut_at_end {
-        redactor.redact_streaming(&safe).text
-    } else {
-        safe
-    }
-}
-
-/// How far before a display window a file is read, so that a credential which
-/// begins before the window is whole in what gets protected.
-pub(crate) fn tail_context() -> u64 {
-    SecretRedactor::from_env().max_credential_len() as u64
-}
-
-/// The last `window` bytes of `text`, taken after the whole of `text` is
-/// protected. `text` reaches back at least [`tail_context`] bytes before the window.
-pub(crate) fn tail(text: &str, window: u64) -> String {
-    let safe = redact_text_to_fixed_point(&SecretRedactor::from_env(), text).text;
-    let mut from = safe
-        .len()
-        .saturating_sub(usize::try_from(window).unwrap_or(usize::MAX));
-    while !safe.is_char_boundary(from) {
-        from += 1;
-    }
-    safe[from..].to_owned()
-}
-
 /// A serializable value as JSON with its decoded keys and strings protected.
 pub(crate) fn value(item: &impl serde::Serialize) -> Value {
     let mut value = serde_json::to_value(item).unwrap_or_default();

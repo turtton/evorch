@@ -939,9 +939,8 @@ fn stderr_tail(group_dir: &Dir, recorded: &Path, problems: &mut Vec<ArtifactProb
     let Some(name) = recorded.file_name().and_then(OsStr::to_str) else {
         return String::new();
     };
-    match group_dir.read_text_tail(name, STDERR_BYTES + crate::safe::tail_context()) {
+    match group_dir.read_text_tail(name, STDERR_BYTES) {
         Artifact::Present(text) => {
-            let text = crate::safe::tail(&text, STDERR_BYTES);
             let text = text.trim();
             let skip = text.chars().count().saturating_sub(STDERR_CHARS);
             text.chars().skip(skip).collect()
