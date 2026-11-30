@@ -241,12 +241,103 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
     assert_eq!(r.tool_bodies.unwrap().changed, 1);
     assert_eq!(r.stopped_runs, 0);
     assert_eq!(r.published, 0, "archive disabled");
-    check_archived_admission_races(&mut core, run, dir.path(), dir.sockets()).await;
+    check_single_tick_starts(&core, run, dir.path(), dir.sockets());
+    check_archived_admission_races(&core, run, dir.path(), dir.sockets());
     core.shutdown().await.unwrap();
 }
 
-async fn check_archived_admission_races(
-    core: &mut BootstrappedHost,
+fn append_tool_output(
+    core: &BootstrappedHost,
+    db: &rusqlite::Connection,
+    run_id: &str,
+    output: String,
+) -> i64 {
+    core.storage_writer()
+        .append_event(
+            None,
+            &Event::new(ToolEvent::ToolCompleted {
+                tool_name: "fixture".into(),
+                call_id: "retention".into(),
+                is_error: false,
+                output: Some(output),
+                detail: None,
+                run_id: Some(run_id.into()),
+                parent_call_id: None,
+            }),
+        )
+        .unwrap();
+    db.query_row(
+        "SELECT max(id) FROM events WHERE run_id=?1 AND subkind='ToolCompleted'",
+        [run_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn check_single_tick_starts(
+    core: &BootstrappedHost,
+    idle_run: runtime::RunId,
+    root: &std::path::Path,
+    ownership_root: &std::path::Path,
+) {
+    const ARCHIVED_RUN: &str = "run-43";
+    let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
+    let store = SidebarStore::new(root.join("sidebar.json"));
+    let thread = workspace_state::ThreadId::new("archived");
+    {
+        let lock = store.lock().unwrap();
+        let mut doc = store.read(&lock).unwrap();
+        let mut record = ThreadRecord::new_at(
+            thread.clone(),
+            workspace_state::ProjectId::new("p"),
+            "archived",
+            std::time::UNIX_EPOCH,
+        );
+        record.root_run_id = Some(ARCHIVED_RUN.into());
+        record.run_ids.push(ARCHIVED_RUN.into());
+        doc.sidebar.threads.push(record);
+        doc.sidebar.set_family_archived(&thread, true, 1).unwrap();
+        store.write(&lock, &doc).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived,pin_revision)
+         VALUES('archived','run-43',0,0,'host',1,0);
+         INSERT INTO thread_runs VALUES('run-43','archived','run-43',0);",
+    ).unwrap();
+    let idle = append_tool_output(core, &db, &idle_run.to_string(), "b".repeat(2048));
+    let rewritten = |id: i64| -> bool {
+        db.query_row(
+            "SELECT instr(CAST(payload AS TEXT), ?1) > 0 FROM events WHERE id=?2",
+            rusqlite::params![storage::thread_retention::tool_bodies::REMOVED, id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let leases = core.writer_leases.clone();
+    let authority = leases.authority().unwrap();
+    for idle_first in [false, true] {
+        // Keep both sources eligible on each fresh coordinator's only tick: the
+        // unarchived run has a blob body and the archived run has a new inline body.
+        let inline = append_tool_output(core, &db, ARCHIVED_RUN, "a".repeat(256));
+        let seed = ((inline - 1) as u64) << 1 | u64::from(idle_first);
+        let mut coordinator = crate::thread_retention::AutoArchiveCoordinator::new_seeded(
+            core.storage_config().clone(),
+            ownership_root.into(),
+            storage::thread_retention::AutoArchivePolicy { after_days: 0 },
+            seed,
+        )
+        .with_tool_body_policy(7);
+        let r = coordinator.tick(&core.host, Some(&authority), NOW);
+        assert_eq!(r.tool_bodies.as_ref().map(|p| p.changed), Some(1), "{r:?}");
+        assert_eq!(
+            (rewritten(idle), rewritten(inline)),
+            (idle_first, !idle_first)
+        );
+    }
+}
+
+fn check_archived_admission_races(
+    core: &BootstrappedHost,
     run: runtime::RunId,
     root: &std::path::Path,
     ownership_root: &std::path::Path,
@@ -255,27 +346,7 @@ async fn check_archived_admission_races(
     let sidebar = root.join("sidebar.json");
     let store = SidebarStore::new(sidebar.clone());
     let thread = workspace_state::ThreadId::new("t");
-    core.storage_writer()
-        .append_event(
-            None,
-            &Event::new(ToolEvent::ToolCompleted {
-                tool_name: "fixture".into(),
-                call_id: "archive-race".into(),
-                is_error: false,
-                output: Some("x".repeat(256)),
-                detail: None,
-                run_id: Some(run.to_string()),
-                parent_call_id: None,
-            }),
-        )
-        .unwrap();
-    let id: i64 = db
-        .query_row(
-            "SELECT max(id) FROM events WHERE run_id=?1 AND subkind='ToolCompleted'",
-            [run.to_string()],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let id = append_tool_output(core, &db, &run.to_string(), "x".repeat(256));
     let payload = || -> String {
         db.query_row("SELECT payload FROM events WHERE id=?1", [id], |r| r.get(0))
             .unwrap()
@@ -294,13 +365,13 @@ async fn check_archived_admission_races(
     let leases = core.writer_leases.clone();
     let authority = leases.authority().unwrap();
     let make = || {
-        crate::thread_retention::AutoArchiveCoordinator::new(
+        crate::thread_retention::AutoArchiveCoordinator::new_seeded(
             core.storage_config().clone(),
             ownership_root.into(),
             storage::thread_retention::AutoArchivePolicy { after_days: 0 },
+            ((id - 1) as u64) << 1,
         )
         .with_tool_body_policy(7)
-        .with_tool_body_startup_seed((id - 1) as u64)
     };
     let check_held = |c: &mut crate::thread_retention::AutoArchiveCoordinator| {
         let r = c.tick(&core.host, Some(&authority), NOW);

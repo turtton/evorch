@@ -71,7 +71,8 @@ ToolCompleted.output/detail 内の **256 UTF-8 bytes 以上の文字列**（inli
 宣言長 256 以上の blob token も）を同じ marker に置換する。inline のみのイベントは
 blob 参照から見つからないため、候補は起動時に event ID で開始位置を分散させたうえで、
 archive 済みの (thread, run) を `thread_id, run_id` 順に巡回して探す（既存の blob 参照巡回と
-5 秒 tick で交互に 1 unit）。pin 行と run のない thread 行も 1 回の探索予算に数える。
+5 秒 tick で交互に 1 unit。短い起動でも両方が進むよう、先に試す巡回も起動ごとに分散させる）。
+pin 行と run のない thread 行も 1 回の探索予算に数える。
 非圧縮の `body_format=0` で 256 bytes 未満の行だけは、header で本文の短さを確定できる。
 archive 済みでない thread の短い inline 本文は従来どおり変わらない。unit の上限、保護 run が
 後続を飢えさせない候補消費、history index の世代更新は同じ。設定・保存形式の追加はない

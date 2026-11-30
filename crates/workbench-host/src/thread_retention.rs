@@ -73,6 +73,15 @@ pub struct AutoArchiveCoordinator {
 }
 impl AutoArchiveCoordinator {
     pub fn new(config: storage::StorageConfig, root: PathBuf, policy: AutoArchivePolicy) -> Self {
+        Self::new_seeded(config, root, policy, RandomState::new().hash_one(()))
+    }
+
+    pub(crate) fn new_seeded(
+        config: storage::StorageConfig,
+        root: PathBuf,
+        policy: AutoArchivePolicy,
+        startup_seed: u64,
+    ) -> Self {
         Self {
             config,
             root,
@@ -88,10 +97,12 @@ impl AutoArchiveCoordinator {
             tool_body_cursor: Default::default(),
             tool_body_run: None,
             tool_body_archived: false,
-            tool_body_archived_turn: true,
+            // A core may get only one tick before stopping. Give both sources a
+            // chance at that tick, independent of the archive event-ID offset.
+            tool_body_archived_turn: startup_seed & 1 == 0,
             tool_body_archived_cursor:
                 storage::thread_retention::tool_bodies::ArchivedCursor::with_startup_seed(
-                    RandomState::new().hash_one(()),
+                    startup_seed >> 1,
                 ),
             delete_turn: false,
             delete_after: None,
@@ -121,12 +132,6 @@ impl AutoArchiveCoordinator {
     #[cfg(feature = "test-support")]
     pub fn on_decision(&mut self, hook: impl FnMut() + Send + 'static) {
         self.after_decision = Some(Box::new(hook));
-    }
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn with_tool_body_startup_seed(mut self, seed: u64) -> Self {
-        self.tool_body_archived_cursor =
-            storage::thread_retention::tool_bodies::ArchivedCursor::with_startup_seed(seed);
-        self
     }
     pub fn stop(&mut self) {
         self.stopped = true;
