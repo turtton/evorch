@@ -278,15 +278,19 @@ fn run_tabs_of_threads_the_core_lost_are_dropped_once_connected() {
     assert_eq!(store.load().unwrap().run_tabs, [kept]);
 }
 
-// Given: a session file another build wrote at version 2
+// Given: a session file a newer build wrote
 // When: the window draws and its state is saved as it closes
 // Then: the file's bytes are left as they were
 #[test]
 fn closing_keeps_a_file_this_build_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
     let store = ClientStateStore::in_config_dir(dir.path());
-    let bytes = br#"{"version": 2, "layout": null}"#;
-    std::fs::write(store.path(), bytes).unwrap();
+    let bytes = format!(
+        r#"{{"version": {}, "layout": null}}"#,
+        crate::core_client::persistence::VERSION + 1
+    )
+    .into_bytes();
+    std::fs::write(store.path(), &bytes).unwrap();
     let mut screen = restored(store.clone(), true);
     screen.harness.run_steps(1);
 
@@ -314,7 +318,7 @@ fn a_floating_window_keeps_its_open_rect() {
         "first": {"type": "tabs", "tabs": [{"kind": "projects"}]},
         "second": {"type": "tabs", "tabs": [{"kind": "conversation"}, {"kind": "notifications"}]},
     });
-    let file = serde_json::json!({"version": 1, "layout": {
+    let file = serde_json::json!({"version": crate::core_client::persistence::VERSION, "layout": {
         "main": main,
         "windows": [window("plan", 400.0, 300.0), window("diff", 1.0, 1.0)],
     }});
@@ -571,4 +575,90 @@ fn a_history_only_run_that_resumes_gets_its_model_while_subagents_stays_hidden()
     );
     assert_eq!(run_9_model(&screen).as_deref(), Some("work/gpt-5"));
     assert_eq!(answer_run_reads(&mut screen, &mut asked, None), 0);
+}
+
+fn right_top_leaf(screen: &Screen) -> Vec<CoreTab> {
+    let dock = &screen.harness.state().dock;
+    let path = dock
+        .find_tab(&CoreTab::Feature(FeatureId::Execution))
+        .expect("the Subagents tab");
+    dock.leaf(path.node_path()).unwrap().tabs.clone()
+}
+
+// Given: a session file of version 1, from before the Shell jobs and Working note tabs,
+//        with Subagents and Teams, a selection, a run tab and a folded thread
+// When: the window opens, a tab is closed, and its state is saved as it closes (no explicit
+//       save), then the window opens again, and the closed tab is opened from Panels
+// Then: the first window shows the four default tabs in order, with nothing of the old
+//       file used and the file untouched until the close; the file is then of this version;
+//       the second window has the tab closed, and Panels brings it back
+#[test]
+fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_closed() {
+    use crate::core_client::persistence::VERSION;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let old = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "layout": {"main": {
+            "type": "split", "direction": "horizontal", "fraction": 0.3,
+            "first": {"type": "tabs", "tabs": [{"kind": "projects"}]},
+            "second": {"type": "split", "direction": "horizontal", "fraction": 0.7,
+                "first": {"type": "tabs", "tabs": [{"kind": "conversation"}, {"kind": "notifications"}]},
+                "second": {"type": "tabs", "active": 1, "tabs": [
+                    {"kind": "feature", "feature": "execution"},
+                    {"kind": "feature", "feature": "teams"},
+                ]},
+            },
+        }},
+        "run_tabs": [{"thread": "thr-2", "run": "run-old"}],
+        "selection": {"project": "proj-1", "thread": "thr-2"},
+        "folded_threads": ["thr-1"],
+    }))
+    .unwrap();
+    std::fs::write(store.path(), &old).unwrap();
+    let execution = CoreTab::Feature(FeatureId::Execution);
+    let default_tabs = [
+        execution,
+        CoreTab::ShellJobs,
+        CoreTab::WorkingNote,
+        CoreTab::Feature(FeatureId::Teams),
+    ];
+
+    let mut screen = restored(store.clone(), true);
+    screen.settle();
+    assert_eq!(right_top_leaf(&screen), default_tabs);
+    assert_eq!(screen.front_of_leaf(execution), execution);
+    assert_eq!(screen.harness.state().selected, None);
+    assert_eq!(std::fs::read(store.path()).unwrap(), old);
+
+    let dock = &mut screen.harness.state_mut().dock;
+    let path = dock.find_tab(&CoreTab::ShellJobs).unwrap();
+    dock.remove_tab(path);
+    screen.harness.run_steps(2);
+    screen.harness.state().save_state();
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(saved["version"], serde_json::json!(VERSION));
+    assert!(store.load().unwrap().run_tabs.is_empty());
+
+    let mut screen = restored(store.clone(), true);
+    screen.settle();
+    assert_eq!(
+        right_top_leaf(&screen),
+        [
+            execution,
+            CoreTab::WorkingNote,
+            CoreTab::Feature(FeatureId::Teams)
+        ]
+    );
+    assert!(screen.harness.query_by_label("Shell jobs tab").is_none());
+
+    screen.harness.get_by_label("⚙").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Panels").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Shell jobs").click();
+    screen.harness.run_steps(2);
+    assert_eq!(right_top_leaf(&screen), default_tabs);
 }

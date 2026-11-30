@@ -1,8 +1,13 @@
 //! Desktop feature of the `execution` area, the Subagents tab: the subagents of
 //! the selected thread's current root (then, drilled into, the children of one
-//! of them) as cards of the Subagents column, and the working note of its root.
+//! of them) as cards of the Subagents column.
 //! A thread has one root the person converses with, so its subagents are the
 //! list's first level; lanes are other threads, chosen in the thread list.
+//!
+//! The thread's shell jobs and the working note of its current root are read here
+//! too, but drawn in tabs of their own ([`ExecutionFeature::draw_shell_jobs`],
+//! [`ExecutionFeature::working_note`]): `maintain` reads them whichever tab of the
+//! area is in front.
 //!
 //! Everything shown is read from the core with a typed query; an event only
 //! says that something changed, and the answer is asked for again, so an event
@@ -35,8 +40,8 @@ use crate::core_client::run_tabs::RunPane;
 use crate::model::conversation_plan::{PlanState, ReadFailure, ReadKind};
 use crate::panes::conversation_plan::{PlanBand, PlanPanelAction};
 use crate::panes::goal_widgets::GoalAction;
-use crate::panes::run_card_widgets::{NoteRevision, working_note};
-use crate::theme::{text::muted, widgets::empty_state};
+use crate::panes::run_card_widgets::WorkingNote;
+use crate::theme::{text::muted, tokens::SP_2, widgets::empty_state};
 use workbench_protocol::{
     commands::{Command, SetGoalChecksPaused, SetGoalReview, StopRun, ThreadTarget},
     errors::{ErrorCode, RetryAdvice},
@@ -106,6 +111,19 @@ struct RunsRead {
     next_cursor: Option<PageCursor>,
 }
 
+/// The working note belongs to the thread's current root, which a new root changes. From
+/// the event of a root other than the one `execution` names until the read made after
+/// it is answered, the note of the old root is not shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum NoteHold {
+    #[default]
+    Settled,
+    /// The event came; the read that follows it was not sent yet.
+    Queued,
+    /// The read with this tag follows the event.
+    Sent(u64),
+}
+
 #[derive(Default)]
 pub struct ExecutionFeature {
     shell_jobs: crate::core_client::shell_jobs::ShellJobsPanel,
@@ -123,6 +141,8 @@ pub struct ExecutionFeature {
     loaded_pages: usize,
     runs_read: Option<RunsRead>,
     execution: Option<ThreadExecution>,
+    /// Whether `execution` may still be of the root before the one that just appeared.
+    note_hold: NoteHold,
     status: String,
     runs_stale: bool,
     execution_stale: bool,
@@ -244,6 +264,57 @@ impl ExecutionFeature {
 
     pub fn btw_card(&self, thread: &ThreadId) -> Option<BtwCardView<'_>> {
         self.btw.card(thread)
+    }
+
+    /// The shell jobs of `thread` in the Shell jobs tab. The jobs are the client's, the
+    /// output of the selected one is read in `maintain`; nothing here waits for the
+    /// thread's runs.
+    pub fn draw_shell_jobs(
+        &mut self,
+        ui: &mut egui::Ui,
+        thread: Option<&ThreadId>,
+        catalog: &crate::core_client::shell_jobs::JobCatalog,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt("core-shell-jobs-tab")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::same(SP_2 as i8))
+                    .show(ui, |ui| self.shell_jobs.render(ui, thread, catalog));
+            });
+    }
+
+    /// What the Working note tab shows for `selected`: the latest note of the thread's
+    /// current root. A note read for another thread or root is never shown for this one,
+    /// whatever the order the selection and the reads arrive in.
+    pub fn working_note(&self, selected: Option<&ThreadId>) -> WorkingNote<'_> {
+        let Some(selected) = selected else {
+            return WorkingNote::NoThread;
+        };
+        let Some(execution) = self.execution.as_ref().filter(|execution| {
+            self.thread.as_ref() == Some(selected)
+                && &execution.thread == selected
+                && self.note_hold == NoteHold::Settled
+        }) else {
+            return WorkingNote::Reading;
+        };
+        match &execution.ledger {
+            Some(ledger) if execution.root_run.as_ref() == Some(&ledger.run) => {
+                let (run, seq) = (ledger.run.as_str(), ledger.seq.get());
+                if ledger.body.is_empty() {
+                    WorkingNote::Cleared { run, seq }
+                } else {
+                    WorkingNote::Note {
+                        run,
+                        seq,
+                        body: &ledger.body,
+                        truncated: ledger.truncated,
+                    }
+                }
+            }
+            _ => WorkingNote::Empty,
+        }
     }
 
     pub fn plan_state(&self) -> &PlanState {
@@ -431,6 +502,13 @@ impl ExecutionFeature {
         }
     }
 
+    /// The read with `tag` was answered: the note is the new root's, if there is one.
+    fn release_note(&mut self, tag: u64) {
+        if self.note_hold == NoteHold::Sent(tag) {
+            self.note_hold = NoteHold::Settled;
+        }
+    }
+
     fn tag(&mut self, pending: Pending) -> u64 {
         self.next_tag += 1;
         self.pending.insert(self.next_tag, pending);
@@ -443,6 +521,7 @@ impl ExecutionFeature {
         self.path.clear();
         self.clear_runs();
         self.execution = None;
+        self.note_hold = NoteHold::Settled;
         self.execution_stale = self.thread.is_some();
         self.plan.set_thread(self.thread.clone());
         self.plan_actions.clear();
@@ -643,21 +722,6 @@ impl ExecutionFeature {
         }
         drill
     }
-
-    fn draw_working_note(&self, ui: &mut egui::Ui) {
-        let Some(ledger) = self.execution.as_ref().and_then(|e| e.ledger.as_ref()) else {
-            return;
-        };
-        working_note(
-            ui,
-            ledger.run.as_str(),
-            &[NoteRevision {
-                seq: ledger.seq.get(),
-                body: &ledger.body,
-            }],
-            ledger.truncated,
-        );
-    }
 }
 
 fn no_runs(ui: &mut egui::Ui) {
@@ -721,6 +785,7 @@ impl Feature for ExecutionFeature {
         self.clear_runs();
         self.loaded_pages = loaded_pages;
         self.execution = None;
+        self.note_hold = NoteHold::Settled;
         self.execution_stale = self.thread.is_some();
         self.plan.restart_reads();
         self.open_pane = None;
@@ -757,6 +822,13 @@ impl Feature for ExecutionFeature {
                     // a root that appears or ends may have changed which one that is.
                     if run.parent_run.is_none() {
                         self.execution_stale = true;
+                        if self
+                            .execution
+                            .as_ref()
+                            .is_some_and(|execution| execution.root_run.as_ref() != Some(&run.id))
+                        {
+                            self.note_hold = NoteHold::Queued;
+                        }
                     }
                 }
                 ExecutionEvent::ThreadExecutionChanged { .. } => self.execution_stale = true,
@@ -824,6 +896,7 @@ impl Feature for ExecutionFeature {
                 if self.thread.as_ref() == Some(&thread) {
                     self.execution = Some(*execution);
                 }
+                self.release_note(tag);
             }
             (Pending::Runs { .. }, FeatureReply::Query(Err(error))) => {
                 let read = self.runs_read.take().unwrap();
@@ -849,6 +922,7 @@ impl Feature for ExecutionFeature {
             }
             (Pending::Execution { .. }, FeatureReply::Query(Err(error))) => {
                 self.status = error.message;
+                self.release_note(tag);
             }
             (
                 Pending::Name(_),
@@ -958,6 +1032,9 @@ impl Feature for ExecutionFeature {
             let tag = self.tag(Pending::Execution {
                 thread: thread.clone(),
             });
+            if self.note_hold == NoteHold::Queued {
+                self.note_hold = NoteHold::Sent(tag);
+            }
             ctx.query(
                 tag,
                 Query::Execution(ExecutionQuery::GetThreadExecution(ThreadTarget {
@@ -978,8 +1055,6 @@ impl Feature for ExecutionFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        self.shell_jobs
-            .render(ui, ctx.selection().thread.as_ref(), &ctx.cache().shell_jobs);
         let Some(thread) = self.thread.clone().filter(|_| self.root.is_some()) else {
             no_runs(ui);
             return;
@@ -989,7 +1064,6 @@ impl Feature for ExecutionFeature {
             ui.label(&self.status);
         }
         self.draw_runs(ui, ctx, &thread);
-        self.draw_working_note(ui);
     }
 
     fn as_execution(&self) -> Option<&ExecutionFeature> {

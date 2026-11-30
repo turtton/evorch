@@ -476,9 +476,7 @@ fn keyboard_focus_moves_with_tab_selects_with_enter_and_is_outlined() {
     let mut harness = panel_harness(mixed_catalog(), 800.0);
     harness.run();
     assert!(harness.query_by_label("job-1").is_none());
-    // Tab lands on the "Shell jobs" header first, then on each row in turn.
-    harness.key_press(egui::Key::Tab);
-    harness.run();
+    // Tab lands on each row in turn.
     harness.key_press(egui::Key::Tab);
     harness.run();
     harness.key_press(egui::Key::Enter);

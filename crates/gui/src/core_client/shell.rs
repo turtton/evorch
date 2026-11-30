@@ -20,6 +20,7 @@ use super::run_tabs::{RunPane, RunTabId, RunTabs};
 use crate::panes::conversation_plan::plan_panel;
 use crate::panes::goal_widgets::GoalAction;
 use crate::panes::markdown_render;
+use crate::panes::run_card_widgets::working_note_panel;
 use crate::panes::sidebar_widgets::{INDENT, ProjectRowView, project_row};
 use crate::panes::tab_attention::{self, PaneAttention};
 use crate::theme::icons;
@@ -43,6 +44,11 @@ pub enum CoreTab {
     Diff,
     /// The selected project's shell.
     Terminal,
+    /// The shell jobs of the selected thread, read by the execution feature.
+    ShellJobs,
+    /// The working note of the selected thread's current root, read by the execution
+    /// feature.
+    WorkingNote,
     /// A read-only preview of a local file, opened from a link.
     File(FileTabId),
 }
@@ -119,7 +125,6 @@ impl Effect {
 
 const LEFT: [FeatureId; 3] = [FeatureId::Lanes, FeatureId::Memory, FeatureId::Improvement];
 const CENTRE: [FeatureId; 1] = [FeatureId::Browser];
-const RIGHT_TOP: [FeatureId; 2] = [FeatureId::Execution, FeatureId::Teams];
 const RIGHT_BOTTOM: [FeatureId; 2] = [FeatureId::Artifacts, FeatureId::PullRequests];
 
 const SIDEBAR_FRACTION: f32 = 0.30;
@@ -128,7 +133,8 @@ const SIDEBAR_FRACTION: f32 = 0.30;
 const TERMINAL_FRACTION: f32 = 0.7;
 
 /// The tabs of each leaf of the default layout: the projects, the notifications and the
-/// local panes below them, the conversation, the two areas on the right and the Terminal.
+/// local panes below them, the conversation, the two areas on the right (the subagents
+/// with their shell jobs and working note, and below them the artifacts) and the Terminal.
 /// A closed tab of a leaf reopens beside the tabs it had there.
 pub fn default_leaves() -> [Vec<CoreTab>; 6] {
     let with = |head: &[CoreTab], features: &[FeatureId]| {
@@ -140,7 +146,12 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
         vec![CoreTab::Projects],
         with(&[CoreTab::Notifications, CoreTab::Diff], &LEFT),
         with(&[CoreTab::Conversation], &CENTRE),
-        with(&[], &RIGHT_TOP),
+        vec![
+            CoreTab::Feature(FeatureId::Execution),
+            CoreTab::ShellJobs,
+            CoreTab::WorkingNote,
+            CoreTab::Feature(FeatureId::Teams),
+        ],
         with(&[], &RIGHT_BOTTOM),
         vec![CoreTab::Terminal],
     ]
@@ -351,6 +362,35 @@ impl Viewer<'_, '_> {
             .map_or(feature.namespace(), |(_, title)| title)
     }
 
+    /// How many subagents the selected thread's runs hold; the embedded workbench counts
+    /// finished ones too.
+    fn subagent_count(&self) -> usize {
+        let thread = self.selection.thread.as_ref();
+        self.io
+            .cache
+            .runs
+            .values()
+            .filter(|run| Some(&run.thread) == thread && run.parent_run.is_some())
+            .count()
+    }
+
+    /// The whole name of a tab, which its title shortens where the dock column is narrow.
+    /// It is the tab's accessible name and its tooltip.
+    fn name(&self, tab: CoreTab) -> Cow<'_, str> {
+        match tab {
+            CoreTab::Feature(FeatureId::Execution) => Cow::Owned(format!(
+                "{}({})",
+                self.title_of(FeatureId::Execution),
+                self.subagent_count()
+            )),
+            CoreTab::ShellJobs => Cow::Borrowed("Shell jobs"),
+            CoreTab::WorkingNote => Cow::Borrowed("Working note"),
+            _ => self.label(tab).1,
+        }
+    }
+
+    /// The icon and the title drawn on a tab. The four tabs of the right-hand top leaf
+    /// are short so that all of them fit the default width of that column.
     fn label(&self, tab: CoreTab) -> (&'static str, Cow<'_, str>) {
         let (icon, title) = match tab {
             CoreTab::Projects => (icons::FOLDER_SIMPLE, "Projects"),
@@ -359,17 +399,10 @@ impl Viewer<'_, '_> {
             CoreTab::Plan => (icons::LIST_CHECKS, "Plan"),
             CoreTab::Diff => (icons::GIT_DIFF, "Diff"),
             CoreTab::Terminal => (icons::TERMINAL_WINDOW, "Terminal"),
-            // The embedded workbench counts finished subagents too.
+            CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
+            CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
             CoreTab::Feature(FeatureId::Execution) => {
-                let thread = self.selection.thread.as_ref();
-                let count = self
-                    .io
-                    .cache
-                    .runs
-                    .values()
-                    .filter(|run| Some(&run.thread) == thread && run.parent_run.is_some())
-                    .count();
-                let title = format!("{}({count})", self.title_of(FeatureId::Execution));
+                let title = format!("Agents({})", self.subagent_count());
                 return (feature_icon(FeatureId::Execution), Cow::Owned(title));
             }
             CoreTab::Feature(feature) => (feature_icon(feature), self.title_of(feature)),
@@ -456,6 +489,28 @@ impl Viewer<'_, '_> {
             ui.ctx().request_repaint();
         }
     }
+
+    /// The shell jobs of the selected thread. The execution feature reads them, whichever
+    /// of its tabs is in front, so this only draws.
+    fn shell_jobs(&mut self, ui: &mut Ui) {
+        let view = self.pass.view();
+        let Some(execution) = self.pass.execution_mut() else {
+            self.unavailable(ui, "Shell jobs");
+            return;
+        };
+        execution.draw_shell_jobs(ui, view.selection.thread.as_ref(), &view.cache.shell_jobs);
+    }
+
+    /// The working note of the selected thread's current root, as Markdown whose relative
+    /// links resolve against the conversation's workspace.
+    fn working_note(&mut self, ui: &mut Ui) {
+        let Some(execution) = self.pass.execution() else {
+            self.unavailable(ui, "Working note");
+            return;
+        };
+        let note = execution.working_note(self.selection.thread.as_ref());
+        working_note_panel(ui, note, self.io.link_base);
+    }
 }
 
 impl TabViewer for Viewer<'_, '_> {
@@ -483,8 +538,12 @@ impl TabViewer for Viewer<'_, '_> {
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
         // egui_dock paints the title without a widget, so the tab needs its own name.
-        let name = format!("{} tab", self.label(*tab).1);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let name = self.name(*tab);
+        let label = format!("{name} tab");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        if name != self.label(*tab).1 {
+            response.clone().on_hover_text(name);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut CoreTab) {
@@ -567,6 +626,8 @@ impl TabViewer for Viewer<'_, '_> {
                 }
             }
             CoreTab::Plan => self.plan(ui),
+            CoreTab::ShellJobs => self.shell_jobs(ui),
+            CoreTab::WorkingNote => self.working_note(ui),
             CoreTab::Diff => self.local.diff_tab(ui),
             CoreTab::Terminal => self.local.terminal_tab(ui),
             CoreTab::File(id) => self.local.file_tab(ui, id),
@@ -624,6 +685,8 @@ impl TabViewer for Viewer<'_, '_> {
             tab,
             CoreTab::Feature(_)
                 | CoreTab::Plan
+                | CoreTab::ShellJobs
+                | CoreTab::WorkingNote
                 | CoreTab::Run(_)
                 | CoreTab::Diff
                 | CoreTab::Terminal
@@ -843,6 +906,8 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             CoreTab::Conversation,
             CoreTab::Notifications,
             CoreTab::Plan,
+            CoreTab::ShellJobs,
+            CoreTab::WorkingNote,
             CoreTab::Diff,
             CoreTab::Terminal,
         ] {
@@ -850,6 +915,8 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
                 CoreTab::Projects => "Projects",
                 CoreTab::Notifications => "Notifications",
                 CoreTab::Plan => "Plan",
+                CoreTab::ShellJobs => "Shell jobs",
+                CoreTab::WorkingNote => "Working note",
                 CoreTab::Diff => "Diff",
                 CoreTab::Terminal => "Terminal",
                 _ => "Conversation",
@@ -991,6 +1058,53 @@ mod tests {
         assert_eq!(leaves, expected);
     }
 
+    // Given: the default dock
+    // When: its right-hand top leaf is read
+    // Then: Subagents, Shell jobs, Working note and Teams are there in that order, with
+    //       Subagents in front
+    #[test]
+    fn the_subagents_leaf_holds_shell_jobs_and_the_working_note_before_teams() {
+        let dock = default_dock();
+        let execution = CoreTab::Feature(FeatureId::Execution);
+
+        assert_eq!(
+            leaf_of(&dock, execution),
+            [
+                execution,
+                CoreTab::ShellJobs,
+                CoreTab::WorkingNote,
+                CoreTab::Feature(FeatureId::Teams),
+            ]
+        );
+        assert_eq!(front(&dock, execution), execution);
+    }
+
+    // Given: the default dock with Shell jobs closed, then Working note too
+    // When: each is focused again
+    // Then: Shell jobs is back right after Subagents and Working note right after it,
+    //       each in front
+    #[test]
+    fn a_closed_shell_jobs_or_working_note_tab_reopens_before_teams() {
+        let mut dock = default_dock();
+        remove(&mut dock, CoreTab::ShellJobs);
+        remove(&mut dock, CoreTab::WorkingNote);
+
+        focus(&mut dock, CoreTab::WorkingNote);
+        focus(&mut dock, CoreTab::ShellJobs);
+
+        let execution = CoreTab::Feature(FeatureId::Execution);
+        assert_eq!(
+            leaf_of(&dock, execution),
+            [
+                execution,
+                CoreTab::ShellJobs,
+                CoreTab::WorkingNote,
+                CoreTab::Feature(FeatureId::Teams),
+            ]
+        );
+        assert_eq!(front(&dock, execution), CoreTab::ShellJobs);
+    }
+
     // Given: the default dock with Lanes closed
     // When: Lanes is focused again
     // Then: it is back in the notifications' leaf between Diff and Memory, in front
@@ -1015,9 +1129,10 @@ mod tests {
         assert_eq!(front(&dock, lanes), lanes);
     }
 
-    // Given: Teams closed, and then Execution too
+    // Given: Teams closed, and then the other tabs of its leaf too
     // When: Teams is focused each time
-    // Then: it goes back beside Execution; without Execution, to the conversation's leaf
+    // Then: it goes back after the tabs it had before it; without them, to the
+    //       conversation's leaf
     #[test]
     fn a_tab_whose_leaf_is_gone_opens_beside_the_conversation() {
         let teams = CoreTab::Feature(FeatureId::Teams);
@@ -1025,10 +1140,14 @@ mod tests {
         let mut dock = default_dock();
         remove(&mut dock, teams);
         focus(&mut dock, teams);
-        assert_eq!(leaf_of(&dock, teams), [execution, teams]);
+        assert_eq!(
+            leaf_of(&dock, teams),
+            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote, teams]
+        );
 
-        remove(&mut dock, teams);
-        remove(&mut dock, execution);
+        for tab in [teams, execution, CoreTab::ShellJobs, CoreTab::WorkingNote] {
+            remove(&mut dock, tab);
+        }
         focus(&mut dock, teams);
         assert_eq!(
             leaf_of(&dock, teams),

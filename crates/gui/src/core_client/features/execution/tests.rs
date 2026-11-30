@@ -136,7 +136,7 @@ fn runs_reply(items: Vec<Value>, more: bool) -> FeatureReply {
 
 fn execution_reply(goal: bool) -> FeatureReply {
     let mut body = json!({"thread": "t1", "root_run": "root",
-        "ledger": {"run": "run-a", "seq": "1", "body": "ledger-body", "truncated": false}});
+        "ledger": {"run": "root", "seq": "1", "body": "ledger-body", "truncated": false}});
     if goal {
         body["goal"] = json!({"goal": "g1", "root_run": "run-a", "objective": "ship it",
             "criteria": ["tests pass"],
@@ -734,31 +734,161 @@ fn execution_tag(actions: &[FeatureAction]) -> u64 {
         .tag
 }
 
+fn thread_execution_of(root: &str, ledger: Option<Value>) -> FeatureReply {
+    let mut body = json!({"thread": "t1", "root_run": root});
+    if let Some(ledger) = ledger {
+        body["ledger"] = ledger;
+    }
+    query_reply(json!({"type": "execution",
+        "payload": {"type": "thread_execution", "payload": body}}))
+}
+
+fn ledger(run: &str, seq: &str, body: &str, truncated: bool) -> Value {
+    json!({"run": run, "seq": seq, "body": body, "truncated": truncated})
+}
+
+/// What the Working note tab shows for `thread`, as its debug text.
+fn note_for(screen: &Harness<'_, Screen>, thread: Option<&str>) -> String {
+    let thread = thread.map(|thread| ThreadId::new(thread).unwrap());
+    let state = screen.state();
+    let execution = state.feature.as_execution().expect("the execution feature");
+    format!("{:?}", execution.working_note(thread.as_ref()))
+}
+
+fn note(run: &str, seq: u64, body: &str, truncated: bool) -> String {
+    format!(
+        "{:?}",
+        WorkingNote::Note {
+            run,
+            seq,
+            body,
+            truncated
+        }
+    )
+}
+
 #[test]
-fn the_goal_is_left_to_the_band_and_the_working_note_folds() {
+fn the_goal_and_the_working_note_are_left_to_the_band_and_the_note_tab() {
     // Given: the thread's goal and its root's working note answered.
     let mut screen = rooted();
+    assert_eq!(note_for(&screen, Some("t1")), "Reading");
     let first = asked(&mut screen);
     answer(&mut screen, execution_tag(&first), execution_reply(true));
 
-    // Then: the goal is not drawn here, and the note stays folded.
+    // Then: the Subagents tab draws neither the goal nor the note, nor a fold for it.
     assert!(screen.query_by_label_contains("ship it").is_none());
-    assert!(
-        screen
-            .query_by_label("Current revision 1: ledger-body")
-            .is_none()
+    assert!(screen.query_by_label_contains("ledger-body").is_none());
+    assert!(screen.query_by_label_contains("Working note").is_none());
+    assert!(screen.query_by_label_contains("Shell jobs").is_none());
+
+    // And: the note tab has the root's latest revision, for the thread it was read for only.
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root", 1, "ledger-body", false)
+    );
+    assert_eq!(note_for(&screen, Some("t2")), "Reading");
+    assert_eq!(note_for(&screen, None), "NoThread");
+}
+
+#[test]
+fn a_note_is_cut_cleared_or_missing_and_only_the_roots_own_shows() {
+    let mut screen = rooted();
+    asked(&mut screen);
+    let cases = [
+        (
+            Some(ledger("root", "4", "the start", true)),
+            note("root", 4, "the start", true),
+        ),
+        (
+            Some(ledger("root", "5", "", false)),
+            format!(
+                "{:?}",
+                WorkingNote::Cleared {
+                    run: "root",
+                    seq: 5
+                }
+            ),
+        ),
+        (None, "Empty".to_owned()),
+        // A note of a run other than the root the core names is not this root's.
+        (
+            Some(ledger("run-a", "1", "other", false)),
+            "Empty".to_owned(),
+        ),
+    ];
+    for (ledger, expected) in cases {
+        screen.state_mut().feature.event(&UiEvent::Execution(
+            ExecutionEvent::ThreadExecutionChanged {
+                thread: ThreadId::new("t1").unwrap(),
+                goal: None,
+            },
+        ));
+        let tag = execution_tag(&asked(&mut screen));
+        answer(&mut screen, tag, thread_execution_of("root", ledger));
+        assert_eq!(note_for(&screen, Some("t1")), expected);
+    }
+}
+
+#[test]
+fn a_new_root_hides_the_note_of_the_old_one_until_the_core_names_it() {
+    // Given: root's note read, and a read of the thread in flight from before
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        execution_tag(&first),
+        thread_execution_of("root", Some(ledger("root", "1", "old note", false))),
+    );
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root", 1, "old note", false)
+    );
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let earlier = execution_tag(&asked(&mut screen));
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root", 1, "old note", false)
     );
 
-    // When: the note is opened.
-    screen.get_by_label("> Working note").click();
-    screen.run_steps(2);
+    // When: a run of the current root changes, the note stays; a new root appears, it goes
+    add_root(&mut screen, "t1", "root-2");
+    let changed = |id: &str| {
+        UiEvent::Execution(ExecutionEvent::RunChanged {
+            run: serde_json::from_value(json!({"id": id, "thread": "t1", "role": "orchestrator",
+                "phase": "running", "revision": "2"}))
+            .unwrap(),
+        })
+    };
+    screen.state_mut().feature.event(&changed("root"));
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root", 1, "old note", false)
+    );
+    screen.state_mut().feature.event(&changed("root-2"));
+    assert_eq!(note_for(&screen, Some("t1")), "Reading");
+    let after = execution_tag(&asked(&mut screen));
 
-    // Then: its current revision shows, without a truncation line.
-    screen.get_by_label("Current revision 1: ledger-body");
-    assert!(
-        screen
-            .query_by_label("Only the start of this note is shown.")
-            .is_none()
+    // Then: the answer to the earlier read does not bring it back; the answer to the read
+    //       made after the event shows the new root's note
+    answer(
+        &mut screen,
+        earlier,
+        thread_execution_of("root", Some(ledger("root", "1", "old note", false))),
+    );
+    assert_eq!(note_for(&screen, Some("t1")), "Reading");
+    answer(
+        &mut screen,
+        after,
+        thread_execution_of("root-2", Some(ledger("root-2", "1", "new note", false))),
+    );
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root-2", 1, "new note", false)
     );
 }
 
