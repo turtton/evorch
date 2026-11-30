@@ -979,6 +979,13 @@ impl WorkspaceFeature {
             && (gave_up || error.code == Some(workbench_protocol::errors::ErrorCode::NotFound))
         {
             self.absent_details.insert(thread.clone());
+            // The thread list comes from the core's thread rows and the details from its
+            // sidebar, so a listed thread may be one the sidebar does not hold. The sidebar
+            // asks for every listed thread's detail by itself: that refusal is not about
+            // anything the person did, and is not shown unless they asked for the thread.
+            if !gave_up && !self.intents.contains_key(thread) {
+                return;
+            }
         }
         if let Inflight::Access(project, _) = what
             && gave_up
@@ -2578,6 +2585,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["gone"]
         );
+    }
+
+    // Given: a project dialog open and a listed thread the core's sidebar does not hold
+    // When: the background detail read of that thread is answered NotFound, and the person
+    //       then asks to register a project
+    // Then: nothing is shown for the background read, so it cannot be mistaken for the
+    //       outcome of the registration, and the registration is still sent
+    #[test]
+    fn a_background_detail_not_found_is_not_shown_as_a_project_failure() {
+        let mut harness = screen(true);
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        let asked = detail_asks(harness.state_mut());
+        let [(tag, id)] = asked.as_slice() else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(id, "gone");
+        harness.state_mut().feature.reply(*tag, not_found());
+        harness.run();
+
+        let feature = &mut harness.state_mut().feature;
+        assert_eq!(feature.notice(), None);
+        feature.register_project("demo", "/work/demo");
+        assert!(matches!(
+            feature.take_outbox().as_slice(),
+            [Outgoing::Command(
+                _,
+                Command::Workspace(WorkspaceCommand::RegisterProject(_))
+            )]
+        ));
+    }
+
+    // Given: the person asked to rename a thread, whose detail the core answers NotFound
+    // When: the answer arrives
+    // Then: the refusal is shown, since the request was theirs
+    #[test]
+    fn a_requested_thread_whose_detail_is_not_found_is_shown() {
+        let mut feature = WorkspaceFeature::default();
+        feature.ask("gone", Intent::Rename("x".into()));
+        let reads = feature.take_outbox();
+        let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_)))] =
+            reads.as_slice()
+        else {
+            panic!("{reads:?}")
+        };
+        feature.reply(*tag, not_found());
+        assert_eq!(feature.notice(), Some("unknown thread"));
     }
 
     // Given: unknown threads sorting first, sixteen threads whose details a change always

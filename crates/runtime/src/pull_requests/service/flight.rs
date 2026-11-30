@@ -2,7 +2,7 @@
 //! the commit, and the delivery to the threads that are still entitled to it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use event_bus::{Event, PullRequestChangedField, PullRequestEvent, PullRequestFetchStatus};
@@ -14,7 +14,7 @@ use storage::pull_requests::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{Inner, KeyState, PullRequestError, Stage};
+use super::{Inner, KeyState, PullRequestError, Stage, State};
 use crate::pull_requests::checkout::{CheckoutMiss, CheckoutResolution};
 use crate::pull_requests::diff::{self, FactsChange};
 use crate::pull_requests::{FetchError, FetchedPullRequest};
@@ -23,12 +23,23 @@ use crate::pull_requests::{FetchError, FetchedPullRequest};
 const CHECKOUT_BUDGET: Duration = Duration::from_secs(5);
 
 /// A thread that tracks the pull request, as it was when the fetch was asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Target {
     pub(crate) thread_id: String,
     pub(crate) key: PullRequestKey,
     pub(crate) link_id: u64,
     pub(crate) link_revision: u64,
+}
+
+impl Target {
+    pub(crate) fn of(link: &storage::pull_requests::PullRequestLink) -> Self {
+        Self {
+            thread_id: link.thread_id.clone(),
+            key: link.key.clone(),
+            link_id: link.link_id,
+            link_revision: link.link_revision,
+        }
+    }
 }
 
 /// Who a fetch is for. The fetch is committed unless the service stopped or tracking was
@@ -146,18 +157,45 @@ impl Inner {
         key: PullRequestKey,
         interests: Vec<Interest>,
     ) -> Arc<Flight> {
-        let mut state = self.lock();
+        let state = self.lock();
+        self.start_locked(state, key, interests)
+    }
+
+    /// [`Self::start_or_join`], except that a flight is *started* only while `wanted` holds. It
+    /// is judged under the state lock that registers the flight, so nothing can change between
+    /// the judgement and the start. A flight that is already under way is always joined: it
+    /// can still take the interests, and what it serves is not fetched again.
+    pub(crate) fn start_if(
+        self: &Arc<Self>,
+        key: PullRequestKey,
+        interests: Vec<Interest>,
+        wanted: impl FnOnce(&State) -> bool,
+    ) -> Option<Arc<Flight>> {
+        let state = self.lock();
+        if !state.flights.contains_key(&key) && !wanted(&state) {
+            return None;
+        }
+        Some(self.start_locked(state, key, interests))
+    }
+
+    fn start_locked(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, State>,
+        key: PullRequestKey,
+        interests: Vec<Interest>,
+    ) -> Arc<Flight> {
         if *self.shutdown.borrow() {
             let flight = Arc::new(Flight::new(interests));
             flight.outcome.send_replace(Some(FlightOutcome::Discarded));
             return flight;
         }
-        if let Some(flight) = state.flights.get(&key) {
-            flight.join(interests);
-            return Arc::clone(flight);
+        if let Some(flight) = state.flights.get(&key).cloned() {
+            state.join_flight(&key, &flight, interests);
+            return flight;
         }
         let flight = Arc::new(Flight::new(interests));
         state.flights.insert(key.clone(), Arc::clone(&flight));
+        state.settle_requests(&key, &flight);
         drop(state);
         self.tasks
             .spawn(run(Arc::clone(self), key, Arc::clone(&flight)));
@@ -199,6 +237,8 @@ impl Inner {
             return FlightOutcome::Discarded;
         }
         let interests = flight.seal_interests();
+        #[cfg(test)]
+        self.wait_at_stage(Stage::InterestsSealed).await;
         if interests.is_empty() {
             return FlightOutcome::Discarded;
         }
@@ -714,8 +754,13 @@ impl Inner {
                         Ok(resolution)
                     })
                     .await??;
-                if matches!(resolution, InheritanceResolution::Applied { .. }) {
-                    self.force(&child);
+                if let InheritanceResolution::Applied { link, .. } = &resolution {
+                    #[cfg(test)]
+                    self.wait_at_stage(Stage::LinkStored).await;
+                    self.lock().request_initial_link(Target::of(link));
+                    self.wake.notify_one();
+                    #[cfg(test)]
+                    self.wait_at_stage(Stage::LinkRegistered).await;
                 }
                 Ok(resolution)
             }

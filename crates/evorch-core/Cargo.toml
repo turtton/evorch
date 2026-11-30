@@ -11,7 +11,7 @@ test = false
 bench = false
 
 [features]
-bootstrap-test-support = ["core-instance/recovery-test-support", "storage/recovery-test-support", "workbench-web/test-support"]
+bootstrap-test-support = ["browser/startup-test-support", "core-instance/recovery-test-support", "storage/recovery-test-support", "workbench-web/test-support"]
 # Builds the fake renderer helper the owned-spawn tests start (PR 16a-2). Off by
 # default and never part of a product build; the cache gate does not need it.
 renderer-test-helper = ["dep:renderer-ipc"]

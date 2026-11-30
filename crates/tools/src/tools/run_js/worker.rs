@@ -313,13 +313,13 @@ impl WorkerConnection {
         self.reader.take()
     }
 
-    /// The last bytes the worker wrote to stderr, for failure messages.
+    /// The retained stderr, before display-time whitespace trimming.
     pub fn stderr_tail(&self) -> String {
         let tail = self
             .stderr_tail
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        String::from_utf8_lossy(&tail).trim().to_owned()
+        String::from_utf8_lossy(&tail).into_owned()
     }
 }
 

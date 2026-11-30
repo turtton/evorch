@@ -4,7 +4,10 @@
 use std::fmt;
 
 mod fixed_point;
-pub use fixed_point::{FixedPointText, redact_json_to_fixed_point, redact_text_to_fixed_point};
+pub use fixed_point::{
+    FixedPointText, json_redacted, quote_redacted, redact_json_to_fixed_point,
+    redact_text_to_fixed_point,
+};
 
 /// secret guard が検出に用いた規則を識別します。
 ///

@@ -67,7 +67,8 @@ pub struct NewLane {
     /// What the runtime needs to start the root (opaque to the ledger); kept so a crash
     /// before the start loses nothing. Never sent to a model by the ledger.
     pub start_seed: String,
-    /// Written to the lane's thread row when it is created, as the runtime would.
+    /// Written to the lane's thread row at creation. When no ID is supplied,
+    /// the origin's stored ID is used only if its root matches `project_root`.
     pub project_id: Option<String>,
     pub project_root: Option<String>,
     pub title: Option<String>,

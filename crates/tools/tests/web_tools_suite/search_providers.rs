@@ -468,3 +468,44 @@ async fn openai_post_redirect_is_fail_closed() -> TestResult {
     assert_eq!(server.captured_requests().len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn guarded_post_redirect_location_is_safe_in_the_search_result() -> TestResult {
+    let sample = ["gh", "p_", &"i".repeat(36)].concat();
+    let location = format!("Location: https://example.invalid/next\t{sample}");
+    let server = FixtureServer::start(move |_| {
+        response_with_status("302 Found", std::slice::from_ref(&location), b"")
+    })
+    .await?;
+    let guard = Arc::new(NetworkGuard::with_resolver_and_root_certificate(
+        Arc::new(CountingResolver {
+            addr: server.resolver_addr(),
+            calls: AtomicUsize::new(0),
+        }),
+        server.certificate(),
+    ));
+    let transport = Arc::new(NetworkGuardMcpTransport::new(
+        guard,
+        server.url("/mcp/"),
+        TavilyKeylessProvider::extra_headers(),
+    ));
+    let primary = Arc::new(TavilyKeylessProvider::new(transport));
+    let search = tools::WebSearch::for_providers(primary.clone(), primary);
+    let shown = tools::Tool::execute(&search, json!({"query":"wire"}))
+        .await
+        .unwrap_or_else(|_| panic!("missing search result"));
+    assert!(shown.is_error, "redirect did not fail closed");
+    assert!(
+        !shown.content.contains(&sample),
+        "raw Location value in search result"
+    );
+    assert!(
+        shown.content.contains(r#"\t[REDACTED:"#),
+        "missing protected Location in search result"
+    );
+    assert!(
+        server.captured_requests().len() == 1,
+        "redirect was followed or retried"
+    );
+    Ok(())
+}

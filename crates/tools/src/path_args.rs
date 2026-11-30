@@ -68,9 +68,12 @@ pub(crate) fn canonicalize_path_aliases(
 }
 
 fn conflict(given: &[(&str, &str)]) -> ToolError {
+    let redactor = secret_guard::SecretRedactor::from_env();
     let listed = given
         .iter()
         .map(|(key, value)| {
+            let safe = secret_guard::redact_text_to_fixed_point(&redactor, value);
+            let value = &safe.text;
             let shown: String = value.chars().take(SHOWN_VALUE_CHARS).collect();
             let ellipsis = if value.chars().count() > SHOWN_VALUE_CHARS {
                 "…"

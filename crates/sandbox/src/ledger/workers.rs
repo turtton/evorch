@@ -266,6 +266,12 @@ impl SpawnLedger {
     }
 
     /// A watch on the live worker count.
+    ///
+    /// Do not call ledger read methods such as [`Self::worker_stats`] while
+    /// holding the `watch::Ref` returned by this receiver's `borrow()`.
+    /// Ledger updates lock the ledger before writing to this watch, so this
+    /// reverses the lock order and can deadlock. Copy or clone the watched
+    /// value, then drop the `Ref` before reading the ledger.
     pub fn watch_workers(&self) -> tokio::sync::watch::Receiver<WorkerActivity> {
         self.inner.workers_activity.subscribe()
     }
