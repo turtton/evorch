@@ -432,12 +432,13 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
         let (scripts, release) = scripts(root.path());
         (scripts, None, release)
     };
-    scripts.push(ScriptedResponse::text_stream(
-        "reuse",
-        "mock-model",
-        ["reused new prefix"],
-    ));
+    let reuse = ReplyGate::new();
+    scripts.push(
+        ScriptedResponse::text_stream("reuse", "mock-model", ["reused new prefix"])
+            .with_gate(reuse.gate.clone()),
+    );
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache(scripts);
+    let _reuse_release = force::Release(reuse.gate.clone());
     fixture(
         root.path(),
         &mock,
@@ -546,10 +547,10 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
     if follow_ups {
         assert!(client.command(withdraw(PENDING[1].0)).await.is_err());
     }
+    subscription.unsubscribe().await.unwrap();
     let reply = client.command(send_as("reuse", follow_ups)).await.unwrap();
     assert_eq!(reply.run_id.unwrap().as_str(), run);
-    waiting(&client, &mut subscription, run).await;
-    subscription.unsubscribe().await.unwrap();
+    reuse.complete_turn(&client, run).await;
     drop(client);
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(process.0.id() as i32).unwrap(),
