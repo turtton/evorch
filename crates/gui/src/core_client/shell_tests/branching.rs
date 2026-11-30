@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 
 use egui_kittest::kittest::Queryable;
 use workbench_protocol::commands::Command;
+use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::PageCursor;
 use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::namespaces::workspace::WorkspaceEvent;
 
 use super::*;
 
@@ -480,6 +482,74 @@ fn an_unsent_branch_shows_its_inheritance_and_holds_the_composer_to_the_source_r
         workbench_protocol::commands::ComposerRole::Orchestrator
     );
     screen.capture("branch-inherited");
+}
+
+#[test]
+fn enter_sends_to_the_branch_while_workspace_details_refresh() {
+    let child = "thr-branch-f";
+    let (mut screen, core) = world(&[(child, "thr-1", "run-1", 2)], &[], 100);
+    select(&mut screen, child);
+    drive(&mut screen, &core, &mut Ledger::default());
+
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.step();
+    screen
+        .harness
+        .get_by_label("Message")
+        .type_text("child message");
+    screen.harness.step();
+    assert!(screen.harness.get_by_label("Message").is_focused());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.drafts[child].text, "child message");
+        assert!(
+            shared
+                .features
+                .workspace()
+                .unwrap()
+                .model()
+                .details
+                .contains_key(child)
+        );
+        // A background invalidation is not a model edit. Hold the detail reply until
+        // after Enter so that the refresh and the keystroke always overlap.
+        shared
+            .features
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+    }
+
+    screen.harness.key_press(egui::Key::Enter);
+    screen.harness.step();
+    let actions: Vec<_> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Feature(FeatureAction {
+            feature: FeatureId::Workspace,
+            request: FeatureRequest::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(target))),
+            ..
+        }) if target.thread.as_str() == child
+    )));
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        Action::Feature(FeatureAction {
+            feature: FeatureId::Workspace,
+            request: FeatureRequest::Command(_),
+            ..
+        })
+    )));
+    let chats: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)),
+                ..
+            } => Some((chat.thread.as_str(), chat.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chats, [(child, "child message")]);
 }
 
 // Given: a branch of the first of three turns, the parent's newest page holding only the last
