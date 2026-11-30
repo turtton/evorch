@@ -22,15 +22,12 @@
 #      crate to reach workbench-host, the client or any core crate.
 #   7. gui or evorch (the CLI) declares a direct dependency on a workspace
 #      crate that is not in scripts/workbench-boundary-allowlist.txt. That list
-#      was a ratchet that froze the dependencies the two crates had (normal,
-#      dev, build, optional and target-specific alike), shrank with each
-#      migration PR and recorded the PR that removes each entry. The migration is
-#      done (ADR 0045 19b-C): the list is locked at zero, so ANY entry in the real
-#      list fails the check (WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=zero, the default;
-#      a dependency and its entry cannot be put back together). The new packages
-#      evorch-offline and evorch-js-worker are core implementation crates (rule 4)
-#      and are not free targets, so neither gui nor evorch may depend on them in
-#      any kind. The
+#      is locked at zero for repository runs (ADR 0045 19b-C): any entry in the
+#      canonical list fails the check, and direct workspace dependencies outside
+#      the free targets below are refused. Only fixture runs that pass metadata
+#      may select a list and ratchet mode. The new packages evorch-offline and
+#      evorch-js-worker are core implementation crates (rule 4) and are not free
+#      targets, so neither gui nor evorch may depend on them in any kind. The
 #      client-side crates workbench-client, workbench-protocol, core-instance
 #      and core-launcher are the intended way to reach the core and need no
 #      entry. An entry whose dependency is gone is reported as stale

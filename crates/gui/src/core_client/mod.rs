@@ -924,6 +924,15 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             }
             shared.cache.history_requested(thread.as_str());
         }
+        // A run read again from its newest page, after an older read failed or its first page
+        // did: that read is out until the page answers, so no Retry is offered meanwhile.
+        Action::History(_, Some(run), false) => {
+            if shared.cache.older_read_failed(run.as_str())
+                || shared.cache.run_read_failed(run.as_str())
+            {
+                shared.cache.older_asked(run.as_str());
+            }
+        }
         // One ask per scope at a time: the page it returns moves the cursor on.
         Action::History(thread, run, true) => {
             let id = run.as_ref().map_or(thread.as_str(), |run| run.as_str());
@@ -978,8 +987,18 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                 QUEUE_FULL.into(),
             ),
             Action::History(thread, None, false) => shared.cache.history_not_asked(thread.as_str()),
-            // The run's first page was not asked for: the next frame asks again.
-            Action::History(_, Some(run), false) => shared.cache.forget_run(run.as_str()),
+            // The run's first page was not asked for: the next frame asks again. A read
+            // again of a run already kept leaves its pages and its failure to retry.
+            Action::History(_, Some(run), false) => {
+                let run = run.as_str();
+                if !shared.cache.older_loading(run) {
+                    shared.cache.forget_run(run);
+                } else if shared.cache.run_read_failed(run) {
+                    shared.cache.run_failed(run);
+                } else {
+                    shared.cache.older_failed(run);
+                }
+            }
             Action::History(thread, run, true) => shared
                 .cache
                 .older_not_asked(run.as_ref().map_or(thread.as_str(), |run| run.as_str())),
@@ -1826,6 +1845,38 @@ mod navigation_tests {
         let run = RunId::new("run-a").unwrap();
         enqueue(&tx, &mut shared, Action::History(thread, Some(run), false));
         assert!(shared.cache.want_run("run-a"));
+    }
+
+    // Given: run-a's tab shows a page whose older read failed, and the client queue is full
+    // When: Retry reads run-a again from its newest page and the queue refuses it
+    // Then: the pages shown are kept and the older read can be retried again
+    #[test]
+    fn a_read_again_the_queue_refuses_keeps_the_run_pages_and_the_retry() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut shared = Shared {
+            connected: true,
+            ..Default::default()
+        };
+        let (_, thread) = ids();
+        enqueue(
+            &tx,
+            &mut shared,
+            Action::History(thread.clone(), None, false),
+        );
+        assert!(shared.cache.want_run("run-a"));
+        let page = workbench_protocol::views::Page::<workbench_protocol::views::CommittedMessage> {
+            items: Vec::new(),
+            next_cursor: Some(workbench_protocol::ids::PageCursor::new("stale").unwrap()),
+            snapshot_revision: workbench_protocol::wire::Revision(1),
+        };
+        shared.cache.run_history_page("run-a", page, false);
+        shared.cache.older_asked("run-a");
+        shared.cache.older_failed("run-a");
+        let run = RunId::new("run-a").unwrap();
+        enqueue(&tx, &mut shared, Action::History(thread, Some(run), false));
+        assert!(!shared.cache.want_run("run-a"), "the run is still kept");
+        assert!(shared.cache.older_read_failed("run-a"));
+        assert!(!shared.cache.older_loading("run-a"));
     }
 }
 
