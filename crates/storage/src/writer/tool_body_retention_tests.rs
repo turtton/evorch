@@ -77,6 +77,7 @@ fn tool_body_retention_wal_pipeline_bounds_gc_vacuum_and_allows_writes_between_t
         after_event: 0,
         now_ns: 8 * NANOS_PER_DAY,
         after_days: 7,
+        archived: false,
     };
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
         .unwrap();

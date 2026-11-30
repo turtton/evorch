@@ -228,6 +228,7 @@ enum Command {
     RetainToolBodies(
         Arc<crate::WriterLeases>,
         crate::thread_retention::tool_bodies::Request,
+        Arc<dyn crate::thread_retention::online::CommitFence>,
         ReplyTx<crate::thread_retention::tool_bodies::Progress>,
     ),
     ConfirmRetentionOnline(
@@ -567,14 +568,17 @@ impl StorageHandle {
         self.request(|reply| Command::ConfirmRetentionOnline(leases, request, budget, fence, reply))
     }
 
-    /// One bounded display-body unit, without foreground admission or a commit fence.
+    /// One bounded display-body unit. This doesn't register foreground admission;
+    /// its commit is conditional on the caller's runtime/workspace fence.
     pub fn retain_tool_bodies(
         &self,
         authority: &crate::thread_retention::AutoArchiveAuthority<'_>,
         request: crate::thread_retention::tool_bodies::Request,
+        fence: Arc<dyn crate::thread_retention::online::CommitFence>,
     ) -> Result<crate::thread_retention::tool_bodies::Progress, StorageError> {
-        let result = self
-            .request(|reply| Command::RetainToolBodies(authority.owned_leases(), request, reply))?;
+        let result = self.request(|reply| {
+            Command::RetainToolBodies(authority.owned_leases(), request, fence, reply)
+        })?;
         if result.changed != 0 {
             self.3.notify();
         }

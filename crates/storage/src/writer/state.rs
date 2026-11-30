@@ -727,8 +727,13 @@ pub(super) fn run_writer_with_index(
                     &artifact_ids,
                 ));
             }
-            Ok(Command::RetainToolBodies(leases, request, reply)) => {
-                let _ = reply.send(tool_body_retention::retain(&mut state, &leases, &request));
+            Ok(Command::RetainToolBodies(leases, request, fence, reply)) => {
+                let _ = reply.send(tool_body_retention::retain(
+                    &mut state,
+                    &leases,
+                    &request,
+                    fence.as_ref(),
+                ));
             }
             Ok(Command::ConfirmRetentionOnline(leases, request, budget, fence, reply)) => {
                 let result = (|| {

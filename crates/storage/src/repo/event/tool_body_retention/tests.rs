@@ -21,6 +21,7 @@ fn fixture() -> (Database, Request) {
         after_event: 0,
         now_ns: 8 * NANOS_PER_DAY,
         after_days: 7,
+        archived: false,
     };
     (db, request)
 }
@@ -590,4 +591,471 @@ fn tool_body_retention_stored_decoded_and_reference_caps_skip_without_losing_pro
         count(&db, "SELECT count(*) FROM content_blob_refs_event"),
         2001
     );
+}
+
+fn archived_fixture() -> (Database, Request) {
+    let (db, mut request) = fixture();
+    db.conn
+        .execute("UPDATE threads SET archived=1 WHERE thread_id='t'", [])
+        .unwrap();
+    request.expected = db.tool_body_canonical("t").unwrap().unwrap();
+    assert!(request.expected.archived);
+    request.archived = true;
+    (db, request)
+}
+fn started(input: Value) -> ToolEvent {
+    ToolEvent::ToolStarted {
+        tool_name: "tool".into(),
+        call_id: "start".into(),
+        input: Some(input),
+        run_id: Some("r".into()),
+        parent_call_id: None,
+    }
+}
+
+#[test]
+fn archived_pass_replaces_inline_and_token_strings_at_the_threshold_only() {
+    let (db, request) = archived_fixture();
+    let long = "あ".repeat(100); // 300 bytes, 100 characters
+    let edge = "e".repeat(256);
+    let below = "b".repeat(255);
+    let blob = "z".repeat(3000);
+    let inline_started = add(
+        &db,
+        started(json!({"path":"/a","nested":[below.clone(), edge.clone(), long.clone()],"n":7})),
+    );
+    let inline_completed = add(
+        &db,
+        completed(
+            long.clone(),
+            Some(json!({"keep":below.clone(),"drop":{"deep":[edge.clone()]}})),
+        ),
+    );
+    let tokenized = add(
+        &db,
+        completed(blob.clone(), Some(json!({"s":long.clone()}))),
+    );
+    // Not a target kind: same long text stays.
+    let message = add(
+        &db,
+        event_bus::MessageEvent::MessageCompleted {
+            run_id: "r".into(),
+            text: long.clone(),
+        },
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM events WHERE kind='Tool' AND body_format=0"
+        ),
+        2
+    );
+    let before = list_all_ordered(&db.conn).unwrap();
+    let p = unit(&db, &request);
+    assert_eq!((p.changed, p.hold, p.done), (3, None, true));
+    let after = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(before.len(), after.len());
+    for (b, a) in before.iter().zip(&after) {
+        assert_eq!((b.id, &b.event.meta), (a.id, &a.event.meta));
+    }
+    let at = |id: i64| &after.iter().find(|e| e.id == id).unwrap().event.kind;
+    assert_eq!(
+        at(message),
+        &before.iter().find(|e| e.id == message).unwrap().event.kind
+    );
+    let EventKind::Tool(ToolEvent::ToolStarted {
+        input: Some(input), ..
+    }) = at(inline_started)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        *input,
+        json!({"path":"/a","nested":[below,REMOVED,REMOVED],"n":7})
+    );
+    let EventKind::Tool(ToolEvent::ToolCompleted {
+        output,
+        detail,
+        is_error,
+        ..
+    }) = at(inline_completed)
+    else {
+        panic!()
+    };
+    assert_eq!(output.as_deref(), Some(REMOVED));
+    assert!(*is_error);
+    assert_eq!(
+        detail,
+        &Some(json!({"keep":"b".repeat(255),"drop":{"deep":[REMOVED]}}))
+    );
+    let EventKind::Tool(ToolEvent::ToolCompleted { output, detail, .. }) = at(tokenized) else {
+        panic!()
+    };
+    assert_eq!(output.as_deref(), Some(REMOVED));
+    assert_eq!(detail, &Some(json!({"s":REMOVED})));
+    // Inline rows stay format 0; the token row's references are gone.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM events WHERE kind='Tool' AND body_format=0"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("SELECT count(*) FROM content_blob_refs_event WHERE event_id={tokenized}")
+        ),
+        0
+    );
+    // Idempotent: a second pass finds nothing to change.
+    assert_eq!(unit(&db, &request).changed, 0);
+}
+
+#[test]
+fn archived_pass_reads_compressed_inline_rows_and_skips_small_rows_unread() {
+    let (db, request) = archived_fixture();
+    // Many 300-byte strings: raw payload over the compression threshold, no string
+    // long enough for a token, so the row is a zstd BLOB with body_format 0.
+    let many: Vec<String> = (0..20)
+        .map(|n| format!("{n:03}{}", "w".repeat(297)))
+        .collect();
+    let compressed = add(&db, started(json!({ "items": many })));
+    let small = add(&db, completed("tiny".into(), None));
+    let (format, class): (i64, String) = db
+        .conn
+        .query_row(
+            "SELECT body_format,typeof(payload) FROM events WHERE id=?1",
+            [compressed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((format, class.as_str()), (0, "blob"));
+    let small_before: String = db
+        .conn
+        .query_row("SELECT payload FROM events WHERE id=?1", [small], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(small_before.len() < ARCHIVED_INLINE_BYTES);
+    let p = unit(&db, &request);
+    assert_eq!(p.changed, 1);
+    let rewritten: Vec<_> = list_all_ordered(&db.conn).unwrap();
+    let EventKind::Tool(ToolEvent::ToolStarted {
+        input: Some(input), ..
+    }) = &rewritten
+        .iter()
+        .find(|e| e.id == compressed)
+        .unwrap()
+        .event
+        .kind
+    else {
+        panic!()
+    };
+    assert_eq!(*input, json!({ "items": vec![REMOVED; 20] }));
+    // Only the compressed row was decoded; the small plain row was judged from its header.
+    let mut second = request.clone();
+    second.after_event = small - 1;
+    let p = unit(&db, &second);
+    assert_eq!((p.changed, p.inspected, p.decoded_bytes), (0, 1, 0));
+}
+
+#[test]
+fn archived_pass_rewrites_short_text_skeletons_that_reference_long_bodies() {
+    let (db, request) = archived_fixture();
+    let id = add(&db, started(json!({"a":"x".repeat(2048)})));
+    let (format, class, bytes): (i64, String, usize) = db
+        .conn
+        .query_row(
+            "SELECT body_format,typeof(payload),octet_length(payload) FROM events WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((format, class.as_str()), (1, "text"));
+    assert!(bytes < ARCHIVED_INLINE_BYTES, "{bytes} bytes");
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        1
+    );
+
+    assert_eq!(unit(&db, &request).changed, 1);
+    let rows = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::from(started(json!({"a":REMOVED})))
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        0
+    );
+}
+
+#[test]
+fn archived_pass_treats_legacy_inline_token_looking_values_as_literals() {
+    let (db, request) = archived_fixture();
+    let id = add(&db, started(json!({})));
+    let token_looking = BodyToken::of(&"z".repeat(3000)).to_value_string();
+    let raw = EventKind::from(started(json!({
+        "token_looking":token_looking,
+        "escape":"\u{e000}literal",
+        "long":"x".repeat(256)
+    })));
+    db.conn
+        .execute(
+            "UPDATE events SET payload=?1,body_format=0 WHERE id=?2",
+            params![serde_json::to_string(&raw).unwrap(), id],
+        )
+        .unwrap();
+    assert_eq!(unit(&db, &request).changed, 1);
+    let rows = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::from(started(
+            json!({"token_looking":token_looking,"escape":"\u{e000}literal","long":REMOVED})
+        ))
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        0
+    );
+}
+
+#[test]
+fn archived_pass_requires_archive_and_keeps_every_protection() {
+    // Same content, three ways the pass must refuse.
+    for (change, hold) in [
+        ("UPDATE threads SET archived=0", "NotArchived"),
+        ("UPDATE threads SET pinned=1", "Pinned"),
+        (
+            "INSERT INTO thread_start_states(thread_id,root_run_id,project_root,repo_prefix,head_commit,diff,captured_at_ns,replayable) VALUES('t','r','/fixture','','fixture',X'',0,1); INSERT INTO eval_samples(thread_id,problem,focus_roles,created_at_ns,updated_at_ns) VALUES('t','p','[]',0,0)",
+            "EvaluationSample",
+        ),
+        (
+            "INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload) VALUES('q','r','r','root','{}')",
+            "UnansweredQuestion",
+        ),
+    ] {
+        let (db, mut request) = archived_fixture();
+        let id = add(&db, completed("x".repeat(300), None));
+        let before = list_all_ordered(&db.conn).unwrap();
+        db.conn.execute_batch(change).unwrap();
+        // The caller re-read the thread after the change; the writer still refuses.
+        request.expected = db.tool_body_canonical("t").unwrap().unwrap();
+        let p = unit(&db, &request);
+        assert_eq!((p.changed, p.hold), (0, Some(hold)), "{change}");
+        assert_eq!(
+            list_all_ordered(&db.conn).unwrap(),
+            before,
+            "{change} id={id}"
+        );
+    }
+    // A flip between the caller's read and the writer's transaction is a changed thread.
+    let (db, request) = archived_fixture();
+    add(&db, completed("x".repeat(300), None));
+    db.conn
+        .execute("UPDATE threads SET archived=0", [])
+        .unwrap();
+    assert_eq!(unit(&db, &request).hold, Some("CanonicalThreadChanged"));
+    // An archived thread that is recently active is still processed: archive is the
+    // criterion, not idle time (the idle pass would hold with RecentActivity).
+    let (db, request) = archived_fixture();
+    add(&db, completed("x".repeat(300), None));
+    let recent = Event {
+        meta: EventMeta {
+            schema_version: event_bus::SCHEMA_VERSION,
+            monotonic: Duration::ZERO,
+            wall_clock: UNIX_EPOCH + Duration::from_nanos(request.now_ns as u64),
+        },
+        kind: event_bus::MessageEvent::MessageCompleted {
+            run_id: "r".into(),
+            text: "recent".into(),
+        }
+        .into(),
+    };
+    append_event(
+        &db.conn,
+        Some("s"),
+        &recent,
+        &HardLimits::default(),
+        &mut EventAccounting::default(),
+    )
+    .unwrap();
+    let mut idle = request.clone();
+    idle.archived = false;
+    assert_eq!(unit(&db, &idle).hold, Some("RecentActivity"));
+    assert_eq!(unit(&db, &request).changed, 1);
+}
+
+#[test]
+fn idle_pass_leaves_short_inline_bodies_alone_even_in_an_archived_thread() {
+    let (db, mut request) = archived_fixture();
+    request.archived = false;
+    add(&db, completed("x".repeat(300), None));
+    add(&db, started(json!({"s":"y".repeat(1000)})));
+    let before = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(unit(&db, &request).changed, 0);
+    assert_eq!(list_all_ordered(&db.conn).unwrap(), before);
+}
+
+#[test]
+fn archived_pass_is_bounded_and_resumes_after_row_limit() {
+    let (db, mut request) = archived_fixture();
+    for n in 0..600 {
+        add(&db, completed(format!("{n}:{}", "x".repeat(300)), None));
+    }
+    let mut changed = 0;
+    let mut units = 0;
+    loop {
+        let p = unit(&db, &request);
+        assert!(p.inspected <= EVENT_ROWS);
+        assert!(p.stored_bytes <= SKELETON_BYTES && p.decoded_bytes <= SKELETON_BYTES);
+        changed += p.changed;
+        units += 1;
+        request.after_event = p.after_event;
+        if p.done {
+            break;
+        }
+    }
+    assert_eq!((changed, units), (600, 3));
+}
+
+#[test]
+fn archived_candidate_scan_visits_only_unpinned_archived_runs_and_wraps() {
+    let (db, _) = fixture();
+    db.conn
+        .execute_batch(
+            "UPDATE threads SET archived=1 WHERE thread_id='t';
+             INSERT INTO thread_runs VALUES('r2','t','r',1);
+             INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived) VALUES('a','ra',0,0,'host',1);
+             INSERT INTO thread_runs VALUES('ra','a','ra',0);
+             INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived,pinned) VALUES('p','rp',0,0,'host',1,1);
+             INSERT INTO thread_runs VALUES('rp','p','rp',0);
+             INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source) VALUES('live','rl',0,0,'host');
+             INSERT INTO thread_runs VALUES('rl','live','rl',0);
+             INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived) VALUES('empty','re',0,0,'host',1);",
+        )
+        .unwrap();
+    let mut cursor = ArchivedCursor::default();
+    let mut seen = vec![];
+    for _ in 0..2 {
+        seen.clear();
+        while let Some(c) = db.tool_body_archived_candidate(&mut cursor).unwrap() {
+            seen.push((c.thread_id, c.run_id));
+        }
+        assert_eq!(cursor, ArchivedCursor::default(), "wrapped to the start");
+    }
+    assert_eq!(
+        seen,
+        [("a", "ra"), ("t", "r"), ("t", "r2")].map(|(t, r)| (t.to_owned(), r.to_owned()))
+    );
+}
+
+#[test]
+fn archived_candidate_scan_sql_is_index_driven() {
+    let (db, _) = fixture();
+    for (sql, needle) in [
+        (
+            "EXPLAIN QUERY PLAN SELECT run_id FROM thread_runs INDEXED BY idx_thread_runs_thread_run WHERE thread_id='t' AND run_id>'a' ORDER BY run_id LIMIT 1",
+            "SEARCH thread_runs USING COVERING INDEX idx_thread_runs_thread_run",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT thread_id,pinned FROM threads INDEXED BY idx_threads_archived_by_id WHERE archived=1 AND thread_id>'a' ORDER BY thread_id LIMIT 256",
+            "SEARCH threads USING INDEX idx_threads_archived_by_id",
+        ),
+    ] {
+        let plans: Vec<String> = db
+            .conn
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plans.iter().any(|p| p.contains(needle)), "{plans:?}");
+        assert!(
+            !plans.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{plans:?}"
+        );
+    }
+}
+
+#[test]
+fn archived_candidate_scan_spends_budget_on_pins_but_advances_past_them() {
+    let (db, _) = archived_fixture();
+    db.conn
+        .execute(
+            "WITH RECURSIVE seq(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1
+             )
+             INSERT INTO threads(thread_id,created_at_ns,updated_at_ns,source,archived,pinned)
+             SELECT printf('p%04d',n),0,0,'host',1,1 FROM seq",
+            [ARCHIVED_THREAD_HOPS + 1],
+        )
+        .unwrap();
+    let mut cursor = ArchivedCursor::default();
+    assert_eq!(db.tool_body_archived_candidate(&mut cursor).unwrap(), None);
+    let candidate = db
+        .tool_body_archived_candidate(&mut cursor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.thread_id, "t");
+}
+
+#[test]
+fn short_archived_scans_with_fresh_startup_seeds_reach_later_events_and_threads() {
+    let (db, mut request) = archived_fixture();
+    db.conn
+        .execute_batch(
+            "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived)
+         VALUES('z','rz',0,0,'host',1);
+         INSERT INTO thread_runs VALUES('rz','z','rz',0);",
+        )
+        .unwrap();
+    // The first run already exceeds what one tick can read. Each fresh cursor below
+    // gets just one unit: no warm cursor or saved progress from the previous start.
+    let first = add(&db, started(json!("x".repeat(256))));
+    for _ in 1..(EVENT_ROWS * 2) {
+        add(&db, started(json!("x".repeat(256))));
+    }
+    let tail = add(&db, started(json!("tail".repeat(80))));
+    let other = add(
+        &db,
+        ToolEvent::ToolStarted {
+            tool_name: "tool".into(),
+            call_id: "other".into(),
+            input: Some(json!("other".repeat(80))),
+            run_id: Some("rz".into()),
+            parent_call_id: None,
+        },
+    );
+    for (start, thread, run, changed) in [
+        (first, "t", "r", EVENT_ROWS),
+        (tail, "t", "r", 1),
+        (other, "z", "rz", 1),
+    ] {
+        let mut cursor = ArchivedCursor::with_startup_seed((start - 1) as u64);
+        let candidate = db
+            .tool_body_archived_candidate(&mut cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (candidate.thread_id.as_str(), candidate.run_id.as_str()),
+            (thread, run)
+        );
+        assert_eq!(candidate.after_event, start - 1);
+        request.expected = db.tool_body_canonical(thread).unwrap().unwrap();
+        request.run_id = candidate.run_id;
+        request.after_event = candidate.after_event;
+        assert_eq!(unit(&db, &request).changed, changed);
+    }
+    let rows = list_all_ordered(&db.conn).unwrap();
+    for id in [first, tail, other] {
+        let EventKind::Tool(ToolEvent::ToolStarted { input, .. }) =
+            &rows.iter().find(|row| row.id == id).unwrap().event.kind
+        else {
+            panic!("missing ToolStarted for {id}");
+        };
+        assert_eq!(input.as_ref(), Some(&json!(REMOVED)));
+    }
 }
