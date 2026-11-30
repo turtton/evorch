@@ -165,6 +165,18 @@ fn verify_thread_mask(status: io::Result<String>) -> io::Result<()> {
         .lines()
         .find_map(|line| line.strip_prefix("SigBlk:"))
         .and_then(|s| u64::from_str_radix(s.trim(), 16).ok());
+    // procfs can hold a task reference across retirement. Linux unhashes the
+    // task and clears sighand in __exit_signal; task_sig then reports Threads: 0
+    // and an empty SigBlk instead of reading a mask. These fields are sampled
+    // together, unlike State, which may still describe the task before exit.
+    if blocked == Some(0)
+        && status.lines().any(|line| {
+            line.strip_prefix("Threads:")
+                .is_some_and(|s| s.trim() == "0")
+        })
+    {
+        return Ok(());
+    }
     if blocked.is_none_or(|bits| bits & required != required) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -728,10 +740,16 @@ mod tests {
         verify_thread_mask(fs::read_to_string(&status)).unwrap();
         barrier.wait();
         worker.join().unwrap();
-        // Kernel procfs retirement may lag pthread_join: either a final blocked
-        // mask or a vanished-task error is valid. The errno cases below ensure
-        // the vanished branch is covered independently of that kernel timing.
+        // pthread_join is not a procfs retirement barrier. The tests below
+        // cover the exact exit observations independently of kernel timing.
         verify_thread_mask(fs::read_to_string(&status)).unwrap();
+    }
+    #[test]
+    fn thread_retired_during_status_read_is_allowed() {
+        // procfs has obtained the task and rendered State, but __exit_signal
+        // has cleared sighand before it renders Threads and SigBlk.
+        let status = "State:\tR (running)\nThreads:\t0\nSigBlk:\t0000000000000000\n";
+        verify_thread_mask(Ok(status.into())).unwrap();
     }
     #[test]
     fn thread_mask_rejects_unknown_masks_and_non_exit_read_errors() {
@@ -750,7 +768,15 @@ mod tests {
         assert!(
             verify_thread_mask(Err(io::Error::new(io::ErrorKind::NotFound, "unknown"))).is_err()
         );
-        for status in ["", "SigBlk:\tinvalid\n", "SigBlk:\t0000000000000002\n"] {
+        for status in [
+            "",
+            "SigBlk:\tinvalid\n",
+            "SigBlk:\t0000000000000002\n",
+            "SigBlk:\t0000000000000000\n",
+            "Threads:\t1\nSigBlk:\t0000000000000000\n",
+            "Threads:\t0\nSigBlk:\tinvalid\n",
+            "Threads:\t0\nSigBlk:\t0000000000000002\n",
+        ] {
             assert_eq!(
                 verify_thread_mask(Ok(status.into())).unwrap_err().kind(),
                 io::ErrorKind::Unsupported
