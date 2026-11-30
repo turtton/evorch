@@ -1966,18 +1966,26 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
         before,
         "nothing is read before the end is reached"
     );
+    // Scrolling stops when the end is in view: the page arrives on its own, and a scroll
+    // that went on until then would pass the list's end on to the window.
     desktop
         .wheel_until(
             "Loading more runs…",
             |_| list.min + egui::vec2(10.0, 10.0),
-            |d| rows(d) > before,
+            |d| rows(d) > before || d.within("Loading more runs…", list),
         )
         .await;
+    desktop.until(|d| rows(d) > before).await;
 
     // The far run's own drill-down button is the only one: bring it into the list's view.
     desktop.scroll_cards_in(list, "Subagents (1)").await;
     desktop.click("Subagents (1)").await;
-    desktop.until(|d| d.shows(&grandchild_name)).await;
+    // The grandchild's name is a role label also drawn on the cards before the drill: the
+    // drilled level is told by its path and by holding that one card.
+    desktop
+        .until(|d| d.shows(far.summary.id.as_str()) && rows(d) == 1)
+        .await;
+    assert!(desktop.shows(&grandchild_name));
     assert!(
         desktop.shows(far.summary.id.as_str()),
         "the path shows the run that was entered"
