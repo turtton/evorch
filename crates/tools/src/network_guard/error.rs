@@ -34,7 +34,7 @@ pub enum NetworkGuardError {
     #[error("redirect 回数が上限を超えました")]
     TooManyRedirects,
     /// POST 応答が 3xx redirect を返した（redirect は追従しない）。
-    #[error("POST 応答の redirect は追従しません: location = {location:?}")]
+    #[error("POST 応答の redirect は追従しません: location = {}", display_location(.location.as_deref()))]
     RedirectOnPost {
         /// 応答に含まれていた Location header（存在する場合）。
         location: Option<String>,
@@ -56,4 +56,40 @@ pub enum NetworkGuardError {
     /// HTTP request または body stream が失敗した。
     #[error("HTTP 通信に失敗しました: {0}")]
     Http(#[from] reqwest::Error),
+}
+
+fn display_location(location: Option<&str>) -> String {
+    location.map_or_else(
+        || "None".into(),
+        |location| {
+            let quoted =
+                secret_guard::quote_redacted(&secret_guard::SecretRedactor::from_env(), location);
+            format!("Some({})", quoted.text)
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn post_redirect_quotes_only_a_safe_location() {
+    let sample = ["gh", "p_", &"c".repeat(36)].concat();
+    let error = NetworkGuardError::RedirectOnPost {
+        location: Some(format!("/next\t{sample}")),
+    };
+    let shown = error.to_string();
+    assert!(!shown.contains(&sample), "raw value in redirect Display");
+    assert!(
+        shown.contains(r#"Some("/next\t[REDACTED:"#),
+        "missing quoted redirect marker"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn post_redirect_keeps_the_original_option_display_without_a_match() {
+    for location in [None, Some("/next\t界".to_owned())] {
+        let expected = format!("POST 応答の redirect は追従しません: location = {location:?}");
+        let shown = NetworkGuardError::RedirectOnPost { location }.to_string();
+        assert!(shown == expected, "safe redirect display changed");
+    }
 }

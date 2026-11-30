@@ -323,6 +323,19 @@ impl RunJs {
         let stderr = connection.stderr_tail();
         // Kill and reap the worker before reporting anything.
         drop(connection);
-        summary::finish(state, ending, &stderr, timeout_ms, settings)
+        // Redacting decoded results can traverse a full 32 MiB IPC frame,
+        // even when the final preview is small. Leave the executor free to
+        // poll other runs during large formatting jobs.
+        const INLINE_FINISH_BYTES: usize = 1024 * 1024;
+        if state.output.len().saturating_add(state.done_line_bytes) <= INLINE_FINISH_BYTES {
+            summary::finish(state, ending, &stderr, timeout_ms, settings)
+        } else {
+            let settings = settings.clone();
+            tokio::task::spawn_blocking(move || {
+                summary::finish(state, ending, &stderr, timeout_ms, &settings)
+            })
+            .await
+            .unwrap_or_else(|_| ToolResult::error("Could not format the run_js result"))
+        }
     }
 }

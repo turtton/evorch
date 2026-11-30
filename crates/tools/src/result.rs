@@ -365,6 +365,10 @@ pub enum Progress {
 
 impl ToolResult {
     /// 正常終了の結果を生成する。
+    ///
+    /// Protect decoded payloads at the producer before embedding them as JSON,
+    /// quoting, or cutting a display window. For a known, standalone JSON line,
+    /// prefer [`Self::mark_structured_tail`] to preserve the owner's live view.
     pub fn success(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -385,6 +389,8 @@ impl ToolResult {
     }
 
     /// 異常終了の結果を生成する。
+    ///
+    /// The same producer rules as [`Self::success`] apply to error displays.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             is_error: true,
@@ -401,6 +407,30 @@ impl ToolResult {
     pub fn with_image(mut self, image: ToolImage) -> Self {
         self.images.push(image);
         self
+    }
+}
+
+/// Combine the facts from the pieces actually included by a display producer.
+#[derive(Default)]
+pub(crate) struct ProducerRedactions {
+    changed: bool,
+    omitted: bool,
+}
+
+impl ProducerRedactions {
+    pub(crate) fn include(&mut self, safe: &secret_guard::FixedPointText) {
+        self.changed |= safe.replacements > 0 || safe.omitted;
+        self.omitted |= safe.omitted;
+    }
+
+    pub(crate) fn text(&mut self, safe: secret_guard::FixedPointText) -> String {
+        self.include(&safe);
+        safe.text
+    }
+
+    pub(crate) fn apply(self, result: &mut ToolResult) {
+        result.note_agent_redactions(self.changed);
+        result.note_agent_omission(self.omitted);
     }
 }
 

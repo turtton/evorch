@@ -67,7 +67,7 @@ fn success_of(response: &Value) -> Result<McpToolSuccess, SearchError> {
 fn error_message(error: &Value) -> String {
     match error.get("message").and_then(Value::as_str) {
         Some(message) => message.to_owned(),
-        None => error.to_string(),
+        None => secret_guard::json_redacted(&secret_guard::SecretRedactor::from_env(), error).text,
     }
 }
 
@@ -93,6 +93,25 @@ mod tests {
 
     const JSON_CONTENT_TYPE: Option<&str> = Some("application/json");
     const SSE_CONTENT_TYPE: Option<&str> = Some("text/event-stream");
+
+    #[test]
+    fn error_fallback_preserves_json_without_exposing_decoded_values() {
+        let sample = ["gh", "p_", &"j".repeat(36)].concat();
+        let response = json!({"jsonrpc":"2.0","id":1,"error":{"extra":format!("\n{sample}")}});
+        let Err(SearchError::ProviderRejected(detail)) =
+            parse_envelope(1, JSON_CONTENT_TYPE, response.to_string().as_bytes())
+        else {
+            panic!("expected a provider rejection");
+        };
+        let error: Value =
+            serde_json::from_str(&detail).unwrap_or_else(|_| panic!("invalid error JSON"));
+        assert!(
+            error["extra"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("\n[REDACTED:") && !text.contains(&sample)),
+            "unsafe decoded error extra"
+        );
+    }
 
     // Given: text を持つ JSON 応答 / When: parse_envelope を呼ぶ / Then: text が抽出され usage は None になる
     #[test]

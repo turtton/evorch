@@ -435,3 +435,278 @@ esac"#
     );
     assert_append_only(CacheProtocol::OpenAi, &requests[0], &requests[1]).unwrap();
 }
+
+#[tokio::test]
+async fn parent_run_js_return_is_safe_on_wire_in_sqlite_and_in_active_intent() {
+    parent_run_js_return_on(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn parent_run_js_return_preserves_responses_cache_affinity() {
+    parent_run_js_return_on(Wire::Responses).await;
+}
+
+fn parent_return_requests(harness: &Harness) -> Vec<Value> {
+    harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == harness.wire.path())
+        .map(|request| request.body)
+        .collect()
+}
+
+async fn parent_run_js_return_on(wire: Wire) {
+    use tools::tools::run_js::WorkerLauncher;
+
+    let sample = ["gh", "p_", &"a".repeat(36)].concat();
+    let worker = r#"IFS= read -r run
+sample=$(printf '%s%s%036d' gh p_ 0 | tr 0 a)
+printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}%*s}\n' "$sample" "$sample" "$1" ''"#;
+    // Pad the Responses Done frame beyond run_js's 1 MiB inline finish
+    // threshold without changing the value or pushing its result into an artifact.
+    let padding = if matches!(wire, Wire::Responses) {
+        (1024 * 1024 + 1).to_string()
+    } else {
+        "0".to_owned()
+    };
+    let launcher = WorkerLauncher::injected(
+        Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        "sh".into(),
+        vec!["-c".into(), worker.into(), "worker".into(), padding],
+    );
+    let gate = Arc::new(NextTool::default());
+    let mut harness = harness_with_wire(
+        wire,
+        vec![
+            ScriptedResponse::tool_call(
+                "js",
+                MODEL,
+                0,
+                "parent-js",
+                "run_js",
+                [json!({"code":"/* injected worker */"}).to_string()],
+            ),
+            ScriptedResponse::tool_call("check", MODEL, 0, "check-call", "grep", ["{}"]),
+            text_response("Done checking."),
+        ],
+        1_000_000,
+        Arc::new(tools::Read),
+        vec![
+            Arc::new(tools::RunJs::with_launcher(launcher)),
+            gate.clone(),
+        ],
+        None,
+        0.5,
+        |config| {
+            config.tools.run_js.enabled = true;
+            config.tools.run_js.scopes.push("worker".into());
+        },
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("parent-js-redaction.db"),
+        ..Default::default()
+    };
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        harness.runtime.event_bus(),
+        storage::Storage::open(config.clone()).unwrap(),
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "parent-js-redaction"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, writer.handle()).unwrap());
+    let run = harness
+        .runtime
+        .delegate_chat(
+            "parent-js-redaction",
+            Role::Worker,
+            "Run the program, then check.".into(),
+            RunConfig::default(),
+        )
+        .unwrap();
+    let run_id = run.to_string();
+    let mut events = Vec::new();
+    let mut record = |event: Event| {
+        let terminal = match &event.kind {
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id: id, to, ..
+            }) if id == &run_id
+                && matches!(
+                    to,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                ) =>
+            {
+                Some(*to)
+            }
+            _ => None,
+        };
+        events.push(event);
+        terminal
+    };
+    loop {
+        tokio::select! {
+            () = gate.entered.notified() => break,
+            event = harness.receiver.recv() => {
+                assert!(record(event.unwrap()).is_none(), "run terminated before check tool");
+            }
+        }
+    }
+    let db = storage::Database::open(&config).unwrap();
+    let intent = db
+        .resume_intent(&run_id)
+        .ok()
+        .flatten()
+        .expect("active replay intent was not saved");
+    let intent_json: Value =
+        serde_json::from_str(&intent.payload).unwrap_or_else(|_| panic!("invalid replay JSON"));
+    assert!(intent_json["active"] == true, "replay intent is not active");
+    let canonical = intent_json
+        .pointer("/provider_input/request/messages")
+        .and_then(Value::as_array)
+        .expect("missing replay messages")
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["tool_call_id"] == "parent-js")
+        .expect("parent tool result not found in replay intent");
+
+    assert!(
+        !canonical.to_string().contains(&sample),
+        "raw parent result in replay intent"
+    );
+    let parts = canonical["content"]
+        .as_array()
+        .expect("missing replay parts");
+    assert!(parts.len() == 2, "expected exactly two replay parts");
+    let body = parts[0]["text"]
+        .as_str()
+        .expect("missing parent result text");
+    assert!(
+        body.matches("[REDACTED:github-token]").count() == 2,
+        "expected a marker in both key and value"
+    );
+    let notice = parts[1]["text"].as_str().expect("missing notice text");
+    assert!(
+        notice.matches("not the original values").count() == 1,
+        "expected one redaction notice"
+    );
+    let requests = parent_return_requests(&harness);
+    let request = requests
+        .get(1)
+        .expect("missing request following the parent run_js call");
+    match wire {
+        Wire::ChatCompletions => {
+            let result = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["tool_call_id"] == "parent-js")
+                .expect("parent tool result not found on Chat wire");
+            let wire_parts = result["content"]
+                .as_array()
+                .expect("missing redaction notice part");
+            assert!(
+                !result.to_string().contains(&sample),
+                "raw parent result on Chat wire"
+            );
+            assert!(
+                wire_parts.len() == 2
+                    && wire_parts
+                        .iter()
+                        .zip(parts)
+                        .all(|(wire, replay)| wire["text"] == replay["text"]),
+                "saved result and Chat wire differ"
+            );
+        }
+        Wire::Responses => {
+            let result = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == "parent-js"
+                })
+                .expect("parent tool result not found on Responses wire");
+            let output = result["output"]
+                .as_str()
+                .expect("missing Responses tool output");
+            assert!(
+                !output.contains(&sample),
+                "raw parent result on Responses wire"
+            );
+            assert!(
+                output == format!("{body}\n{notice}"),
+                "saved result and Responses wire differ"
+            );
+        }
+        Wire::Codex => unreachable!("unexpected wire in parent return fixture"),
+    }
+
+    writer.flush().expect("flush subscribed storage bridge");
+    let stored = db.events_all_ordered().unwrap();
+    let (output, detail) = stored
+        .iter()
+        .find_map(|row| match &row.event.kind {
+            EventKind::Tool(ToolEvent::ToolCompleted {
+                run_id: id,
+                tool_name,
+                call_id,
+                output,
+                detail,
+                ..
+            }) if id.as_deref() == Some(&run_id)
+                && tool_name == "run_js"
+                && call_id == "parent-js" =>
+            {
+                Some((output, detail))
+            }
+            _ => None,
+        })
+        .expect("parent completion missing in SQLite");
+    assert!(
+        output.as_deref() == Some(body),
+        "SQLite output and wire differ"
+    );
+    assert!(
+        detail.is_some() && !serde_json::to_string(detail).unwrap().contains(&sample),
+        "unsafe or missing SQLite detail"
+    );
+
+    gate.release.notify_one();
+    loop {
+        if let Some(terminal) = record(harness.receiver.recv().await.unwrap()) {
+            assert!(
+                terminal == AgentRunPhase::Done,
+                "run did not complete successfully"
+            );
+            break;
+        }
+    }
+    assert!(
+        harness.runtime.wait(run).await == Ok(AgentRunPhase::Done),
+        "run did not remain Done"
+    );
+    let requests = parent_return_requests(&harness);
+    assert!(requests.len() == 3, "unexpected request count");
+    if matches!(wire, Wire::Responses) {
+        let first = requests[0]["prompt_cache_key"].as_str();
+        assert!(
+            first == Some(run_id.as_str()),
+            "initial request did not carry the run ID as its cache affinity key"
+        );
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request["prompt_cache_key"].as_str() == first),
+            "cache affinity key changed after the parent result"
+        );
+    }
+    for pair in requests.windows(2) {
+        assert!(
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).is_ok(),
+            "wire prefix or settings changed"
+        );
+    }
+    verify_trace(&harness, run, &events, 0);
+}
