@@ -113,6 +113,24 @@ pub(super) fn close(state: &LoopState, runtime: &AgentRuntime, input: Value) -> 
         Err(e) => failure(e),
     }
 }
+/// `body` for the terminal text, with decoded keys and strings protected. A body
+/// with nothing to protect is kept byte for byte.
+fn terminal_body(args: &Submit, body: &str) -> String {
+    let Ok(value) = serde_json::to_value(args) else {
+        return secret_guard::redact_text_to_fixed_point(
+            &secret_guard::SecretRedactor::from_env(),
+            body,
+        )
+        .text;
+    };
+    let safe = secret_guard::json_redacted(&secret_guard::SecretRedactor::from_env(), &value);
+    if safe.replacements == 0 && !safe.omitted {
+        body.to_owned()
+    } else {
+        safe.text
+    }
+}
+
 pub(super) fn submit(state: &LoopState, runtime: &AgentRuntime, input: Value) -> DispatchResult {
     let RunPurpose::LaneVerification {
         verification_id,
@@ -159,6 +177,9 @@ pub(super) fn submit(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
             "verification requires storage",
         ));
     };
+    // The submitted body and its digest stay as written; only the terminal text
+    // the run publishes as its final result is protected by its decoded values.
+    let shown = terminal_body(&args, &body);
     let submission = LaneVerificationSubmission {
         verdict: args.verdict,
         checks: args.checks,
@@ -180,7 +201,7 @@ pub(super) fn submit(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
                 observations: Default::default(),
                 live_content: None,
                 result,
-                terminal: Terminal::Finish(format!("[independent lane verification] {body}")),
+                terminal: Terminal::Finish(format!("[independent lane verification] {shown}")),
             }
         }
         Err(e) => failure(storage_error(e)),
@@ -224,5 +245,42 @@ pub(super) fn spec(name: &str) -> providers::ToolSpec {
         name: name.into(),
         description: description.into(),
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    fn submission(findings: Vec<String>) -> Submit {
+        Submit {
+            verification_ref: "verification-1".into(),
+            verdict: LaneVerificationVerdict::Rejected,
+            checks: Vec::new(),
+            evidence_refs: vec!["lane-review:1".into()],
+            findings,
+        }
+    }
+
+    #[test]
+    fn terminal_text_is_protected_by_decoded_values_while_the_submitted_body_stays() {
+        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+        let args = submission(vec![format!("trace\n{secret}")]);
+        let body = serde_json::to_string(&args).unwrap();
+        let kept = body.contains(&secret);
+        assert!(kept, "the submitted body was rewritten");
+        let shown = terminal_body(&args, &body);
+        let safe = !shown.contains(&secret);
+        assert!(safe, "the terminal text kept the credential");
+    }
+
+    #[test]
+    fn terminal_text_without_a_credential_is_the_submitted_body() {
+        let args = submission(vec!["plain\nfinding".into()]);
+        let body = serde_json::to_string(&args).unwrap();
+        assert!(
+            terminal_body(&args, &body) == body,
+            "the terminal text changed"
+        );
     }
 }

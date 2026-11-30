@@ -45,17 +45,28 @@ pub(crate) fn head(text: &str, cut_at_end: bool) -> String {
     }
 }
 
-/// The end of a file whose start was cut off. A credential may have begun
-/// before the cut, so the first `max_credential_len` bytes only serve as
-/// context and are never shown.
-pub(crate) fn tail(text: &str, cut_at_start: bool) -> String {
-    let redactor = SecretRedactor::from_env();
-    let shown = if cut_at_start {
-        redactor
-            .redact_streaming_after(text, redactor.max_credential_len())
-            .text
-    } else {
-        text.to_owned()
-    };
-    redact_text_to_fixed_point(&redactor, &shown).text
+/// How far before a display window a file is read, so that a credential which
+/// begins before the window is whole in what gets protected.
+pub(crate) fn tail_context() -> u64 {
+    SecretRedactor::from_env().max_credential_len() as u64
+}
+
+/// The last `window` bytes of `text`, taken after the whole of `text` is
+/// protected. `text` reaches back at least [`tail_context`] bytes before the window.
+pub(crate) fn tail(text: &str, window: u64) -> String {
+    let safe = redact_text_to_fixed_point(&SecretRedactor::from_env(), text).text;
+    let mut from = safe
+        .len()
+        .saturating_sub(usize::try_from(window).unwrap_or(usize::MAX));
+    while !safe.is_char_boundary(from) {
+        from += 1;
+    }
+    safe[from..].to_owned()
+}
+
+/// A serializable value as JSON with its decoded keys and strings protected.
+pub(crate) fn value(item: &impl serde::Serialize) -> Value {
+    let mut value = serde_json::to_value(item).unwrap_or_default();
+    secret_guard::redact_json_to_fixed_point(&SecretRedactor::from_env(), &mut value);
+    value
 }

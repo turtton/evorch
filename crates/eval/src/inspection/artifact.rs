@@ -343,7 +343,10 @@ impl Dir {
                     return Artifact::Problem(ArtifactProblem::new(
                         ProblemKind::UnsupportedSchema,
                         &path,
-                        format!("schema {found}, this reader understands {supported}"),
+                        format!(
+                            "schema {}, this reader understands {supported}",
+                            crate::safe::json(found)
+                        ),
                     ));
                 }
                 match serde_json::from_value(value) {

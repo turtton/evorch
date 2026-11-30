@@ -2054,3 +2054,35 @@ fn judge_excerpts_without_a_credential_are_unchanged() {
     assert!(clip("short", 10) == "short");
     assert!(clip("abcdef", 3).starts_with("abc\n[... truncated: 3 of 6"));
 }
+
+#[tokio::test]
+async fn judge_payload_protects_the_verification_output_by_its_decoded_value() {
+    // Given: a candidate whose verification output holds a credential after a newline.
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let fixture = Fixture::new(Some("the worker ignored the failing test"), CONFIG);
+    let outcome_file = fixture
+        .dir()
+        .join("runs/candidate-1")
+        .join(output::OUTCOME_FILE);
+    let mut outcome: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&outcome_file).unwrap()).unwrap();
+    outcome["verification"]["stderr_tail"] = serde_json::json!(format!("trace\n{secret}"));
+    std::fs::write(&outcome_file, outcome.to_string()).unwrap();
+    let deps = fixture.deps(judge_answers()).await;
+
+    // When: the directory is reported and the judge payloads are read back.
+    report(fixture.args(false), &deps).await.unwrap();
+
+    // Then: no judge request carries the credential, and the output is otherwise kept.
+    let requests = fixture.judge_requests();
+    assert!(!requests.is_empty(), "no judge request was made");
+    for request in &requests {
+        let safe = !request.to_string().contains(&secret);
+        assert!(safe, "a judge request carried the credential");
+    }
+    let kept = requests.iter().any(|request| {
+        request["A"]["verification"]["stderr_tail"].is_string()
+            || request["B"]["verification"]["stderr_tail"].is_string()
+    });
+    assert!(kept, "the verification output was dropped");
+}

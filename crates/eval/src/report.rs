@@ -1363,7 +1363,7 @@ fn side(run: &LoadedRun, focus: &Focus<'_>) -> serde_json::Value {
         ),
         "delegated_outputs": delegated_outputs(&run.record, focus),
         "diff": bounded_diff(&run.diff),
-        "verification": run.summary.verification,
+        "verification": crate::safe::value(&run.summary.verification),
         "checks": checks_view(run),
         "metrics": compact_metrics(&run.summary.metrics),
         "cost": cost_value(&run.summary.cost),
