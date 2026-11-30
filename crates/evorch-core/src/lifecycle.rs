@@ -506,11 +506,12 @@ fn start_signal_stop(
     signals: &OperatorSignals,
 ) -> Option<CleanStop> {
     let count = signals.receipts();
-    if count == 0 {
-        return None;
-    }
-    host.clean_stop(coordinator, CleanStopOrigin::Signal, count)
-        .ok()
+    let origin = if count == 0 {
+        CleanStopOrigin::SignalReaderFailed
+    } else {
+        CleanStopOrigin::Signal
+    };
+    host.clean_stop(coordinator, origin, count).ok()
 }
 #[cfg(test)]
 mod idle;

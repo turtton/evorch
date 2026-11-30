@@ -291,7 +291,7 @@ async fn archived_waiting_seals_with_completed_child_as_nonexecuting_member() {
             &mut host,
             CleanStopOrigin::Internal,
             0,
-            meta.clone(),
+            Ok(meta.clone()),
             Box::pin(async { Ok(recipes) }),
         )
         .unwrap();

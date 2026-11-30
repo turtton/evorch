@@ -34,6 +34,7 @@ pub fn saved_targets() -> Targets {
     Targets::new()
         .with_target("evorch_core::connection_log", Level::INFO)
         .with_target("evorch_core::lifecycle", Level::INFO)
+        .with_target("clean_stop", Level::INFO)
         .with_target("evorch_core::logging", Level::INFO)
         .with_target("runtime::archive_cache", Level::INFO)
         .with_target("sandbox::cpu_budget", Level::DEBUG)

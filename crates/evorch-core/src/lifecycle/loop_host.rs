@@ -80,7 +80,13 @@ impl LoopHost<'_> {
         let Self::Owned { host, context, .. } = self else {
             return Err("clean stop requires the product host and instance".into());
         };
-        coordinator.request_clean_stop(host, origin, receipts, context.clean_metadata(host)?)
+        let metadata = match origin {
+            crate::restart::clean_stop::CleanStopOrigin::SignalReaderFailed => {
+                Err("shutdown signal reader stopped without a confirmed receipt".into())
+            }
+            _ => context.clean_metadata(host),
+        };
+        coordinator.request_product_stop(host, origin, receipts, metadata)
     }
     pub(super) fn close_finalization(&mut self) {
         #[cfg(target_os = "linux")]

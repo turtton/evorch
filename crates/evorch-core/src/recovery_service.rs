@@ -177,6 +177,8 @@ fn start_recovery<'a>(
                     }
                 };
                 #[cfg(target_os = "linux")]
+                let product_cold = cold_instance.is_some();
+                #[cfg(target_os = "linux")]
                 let refused = match cold_instance {
                     Some(instance) => match clean_cold::classify(&inputs, &coordinator, instance) {
                         Ok(refused) => refused,
@@ -217,6 +219,10 @@ fn start_recovery<'a>(
                 }
                 output.publish_retry(&retry);
                 *output.report.write().unwrap_or_else(std::sync::PoisonError::into_inner) = report.clone();
+                #[cfg(target_os = "linux")]
+                if product_cold {
+                    clean_cold::announce_needs_attention(&inputs.runtime, &report);
+                }
                 inputs.work_changed.notify_one();
                 tracing::info!(report = %serde_json::to_string(&report)?, "core graph startup recovery");
                 let _ = ready.send(Ok(()));

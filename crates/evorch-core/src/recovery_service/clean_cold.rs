@@ -62,7 +62,14 @@ pub(super) fn classify(
                         let manifest = db.clean_stop_manifest(&tx, id)?;
                         // An archived endpoint has no executable policy or model to preview.
                         // Passive retention repeats the observation under the archive lease.
-                        if let Some(captured) = captured_archive(&manifest)? {
+                        let archived = match captured_archive(&manifest) {
+                            Ok(archived) => archived,
+                            Err(_) => {
+                                whole_cut_changed = true;
+                                break;
+                            }
+                        };
+                        if let Some(captured) = archived {
                             match observe_archived_waiting(&inputs.runtime, &inputs.host, &captured)
                             {
                                 Ok((_, _, true)) => continue,
@@ -143,6 +150,43 @@ pub(super) fn classify(
         refused.clear();
     }
     Ok(refused)
+}
+
+pub(super) fn announce_needs_attention(
+    runtime: &runtime::AgentRuntime,
+    report: &RecoveryStartupReport,
+) {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event};
+    use runtime::quiesce::RecoveryReason;
+    let quarantined = report
+        .components
+        .iter()
+        .filter(|component| component.state == RecoveryState::Quarantined)
+        .count();
+    let unsealed = report
+        .scan
+        .planning
+        .skipped
+        .iter()
+        .filter(|outcome| outcome.reason == RecoveryReason::NoCommittedManifest)
+        .count();
+    if quarantined == 0 && unsealed == 0 {
+        return;
+    }
+    let detail = format!(
+        "Automatic recovery did not start {quarantined} quarantined graph(s) and {unsealed} \
+         run(s) without committed capture evidence. Review recovery diagnostics before continuing.",
+    );
+    tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET, %detail, "cold startup needs attention");
+    runtime.event_bus().emit(Event::new(DiagnosticEvent {
+        source: "restart".into(),
+        severity: DiagnosticSeverity::Warning,
+        code: "restart.cold_needs_attention".into(),
+        detail,
+        run_id: None,
+        thread_id: None,
+        call_id: None,
+    }));
 }
 
 fn captured_archive(

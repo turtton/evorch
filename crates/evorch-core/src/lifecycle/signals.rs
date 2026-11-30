@@ -67,60 +67,69 @@ impl OperatorSignals {
 
     async fn wait_for_shutdown_or_signal(&mut self, after: Option<u64>) -> Option<u64> {
         std::future::poll_fn(|cx| {
-            let mut state = self.0.lock().unwrap();
-            if after.is_some_and(|after| state.receipts > after) {
-                return Poll::Ready(Some(state.receipts));
-            }
-            if state.read_failed || (state.shutdown && after.is_none()) {
-                return Poll::Ready(None);
-            }
-            state.wake = Some(cx.waker().clone());
-            let Reader {
-                inbox,
-                shutdown,
-                receipts,
-                read_failed,
-                watchdog,
-                ..
-            } = &mut *state;
-            let Some(inbox) = inbox.as_ref() else {
-                return Poll::Pending;
-            };
-            let mut ready = match inbox.poll_read_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(_)) => {
-                    *shutdown = true;
-                    *read_failed = true;
+            loop {
+                let mut state = self.0.lock().unwrap();
+                if after.is_some_and(|after| state.receipts > after) {
+                    return Poll::Ready(Some(state.receipts));
+                }
+                if state.read_failed || (state.shutdown && after.is_none()) {
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Ok(ready)) => ready,
-            };
-            // Latch before consuming. Only an empty/spurious readiness clears
-            // this provisional latch, under the same transfer-excluding mutex.
-            let previously_latched = std::mem::replace(shutdown, true);
-            let result = ready.try_io(|inbox| match watchdog {
-                Some(observer) => observer.read_pending(inbox.get_ref().as_raw_fd(), || {
-                    inbox.get_ref().read_pending()
-                }),
-                None => inbox.get_ref().read_pending(),
-            });
-            drop(ready);
-            match result {
-                Err(_) => {
-                    *shutdown = previously_latched;
-                    Poll::Pending
-                }
-                Ok(Ok(signals)) if signals.is_empty() => {
-                    *shutdown = previously_latched;
-                    Poll::Pending
-                }
-                Ok(Ok(signals)) => {
-                    *receipts = receipts.saturating_add(signals.len() as u64);
-                    Poll::Ready(Some(*receipts))
-                }
-                Ok(Err(_)) => {
-                    *read_failed = true;
-                    Poll::Ready(None)
+                state.wake = Some(cx.waker().clone());
+                let Reader {
+                    inbox,
+                    shutdown,
+                    receipts,
+                    read_failed,
+                    watchdog,
+                    ..
+                } = &mut *state;
+                let Some(inbox) = inbox.as_ref() else {
+                    return Poll::Pending;
+                };
+                let mut ready = match inbox.poll_read_ready(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(_)) => {
+                        *shutdown = true;
+                        *read_failed = true;
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(Ok(ready)) => ready,
+                };
+                // Latch before consuming. Only an empty/spurious readiness clears
+                // this provisional latch, under the same transfer-excluding mutex.
+                let previously_latched = std::mem::replace(shutdown, true);
+                let result = ready.try_io(|inbox| {
+                    let signals = match watchdog {
+                        Some(observer) => observer
+                            .read_pending(inbox.get_ref().as_raw_fd(), || {
+                                inbox.get_ref().read_pending()
+                            }),
+                        None => inbox.get_ref().read_pending(),
+                    }?;
+                    // A drained signalfd can still have cached reactor readiness
+                    // from the previous batch. Rearm it before waiting again.
+                    if signals.is_empty() {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    } else {
+                        Ok(signals)
+                    }
+                });
+                drop(ready);
+                match result {
+                    Err(_) => {
+                        *shutdown = previously_latched;
+                        // poll_read_ready may have returned cached readiness
+                        // without registering this waker.
+                    }
+                    Ok(Ok(signals)) => {
+                        *receipts = receipts.saturating_add(signals.len() as u64);
+                        return Poll::Ready(Some(*receipts));
+                    }
+                    Ok(Err(_)) => {
+                        *read_failed = true;
+                        return Poll::Ready(None);
+                    }
                 }
             }
         })
