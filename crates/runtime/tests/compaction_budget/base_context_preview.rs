@@ -410,3 +410,160 @@ async fn run_view_returns_the_persisted_context() {
             .any(|message| message.role == MessageRole::User)
     );
 }
+
+// Given: a runtime with a lead Orchestrator and an opened independent lane root
+// When: previewing base context for both the lead and the lane root
+// Then: the lane-vs-delegate selection criteria appear exactly once in the lead's
+//       composed system prompt (not duplicated in presets, IntentGate, or tool specs)
+//       and do not appear in the lane root's composed system prompt or tools
+#[tokio::test]
+async fn orchestrator_lane_selection_criteria_appear_once_in_lead_and_not_in_lane_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: directory.path().join("events.db"),
+        ..StorageConfig::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let fixture = Fixture::new();
+    let model = Arc::new(ScriptedModel::new([
+        Ok(text_response("lead idle", FinishReason::Stop)),
+        Ok(text_response("lane idle", FinishReason::Stop)),
+    ]));
+    let runtime = fixture
+        .runtime(model, ProjectTrust::Approved)
+        .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
+
+    let lead = runtime
+        .delegate_chat(
+            "lead-thread",
+            Role::Orchestrator,
+            "LEAD".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+
+    let lane = runtime
+        .open_lane(
+            lead,
+            "lane-key",
+            event_bus::LaneBrief {
+                verification_requirements: Default::default(),
+                objective: "independent lane".into(),
+                inputs: vec![],
+                deliverables: vec!["artifact".into()],
+                acceptance_criteria: vec!["review".into()],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: event_bus::LanePolicy::Attached,
+            },
+        )
+        .unwrap();
+
+    let lead_report = runtime
+        .preview_base_context(BaseContextRequest {
+            conversation: true,
+            thread_id: Some("lead-thread".into()),
+            ..BaseContextRequest::new(Role::Orchestrator)
+        })
+        .await
+        .unwrap();
+    let lane_report = runtime
+        .preview_base_context(BaseContextRequest {
+            conversation: true,
+            thread_id: Some(lane.thread_id.clone()),
+            ..BaseContextRequest::new(Role::Orchestrator)
+        })
+        .await
+        .unwrap();
+
+    let lead_system = [joined(&lead_report, false), joined(&lead_report, true)].join("\n\n");
+    let lane_system = [joined(&lane_report, false), joined(&lane_report, true)].join("\n\n");
+
+    // Lead sees the lane-vs-delegate criteria in exactly one place in its system prompt.
+    for criterion in [
+        "Choose delegate for work completed by a single role whose result you can judge here using the required Reviewer evidence.",
+        "Choose lane_open for cross-role planning/implementation/review, independent deliverables such as a PR, long-running work or direct user dialogue.",
+    ] {
+        assert_eq!(
+            lead_system.matches(criterion).count(),
+            1,
+            "lead prompt must contain criterion once: {criterion}"
+        );
+        assert!(
+            !lane_system.contains(criterion),
+            "lane root prompt must not contain lead selection criterion: {criterion}"
+        );
+    }
+
+    // Lane root sees only its lane-root guidance, without lane_open.
+    assert_eq!(
+        lane_system
+            .matches("This is an independent lane root. Coordinate its Planner/Worker/Reviewer roles with delegate; lane_open is unavailable")
+            .count(),
+        1
+    );
+    assert!(!lead_system.contains("This is an independent lane root."));
+
+    // Shared orchestrator preset applies once to both without contradictory or duplicate criteria.
+    assert_eq!(
+        lead_system
+            .matches("委譲で複数担当の実装を調整するときは、実装委譲前に計画を委譲する")
+            .count(),
+        1
+    );
+    assert_eq!(
+        lane_system
+            .matches("委譲で複数担当の実装を調整するときは、実装委譲前に計画を委譲する")
+            .count(),
+        1
+    );
+    for retired in [
+        "単一ロールで完結し、結果をその場で受け取って採否を判断できる作業に使う",
+        "ロールをまたぐ調整はあなたが担う",
+    ] {
+        assert!(
+            !lead_system.contains(retired),
+            "lead contains retired: {retired}"
+        );
+        assert!(
+            !lane_system.contains(retired),
+            "lane contains retired: {retired}"
+        );
+    }
+
+    // Tool schemas do not duplicate the selection criteria; lane_open is lead-only.
+    let lead_lane_open = lead_report
+        .tools
+        .iter()
+        .find(|tool| tool.name == "lane_open")
+        .expect("lead has lane_open");
+    let lead_delegate = lead_report
+        .tools
+        .iter()
+        .find(|tool| tool.name == "delegate")
+        .expect("lead has delegate");
+    for desc in [&lead_lane_open.description, &lead_delegate.description] {
+        assert!(!desc.contains("Choose lane_open"));
+        assert!(!desc.contains("Choose delegate"));
+    }
+    assert!(
+        lane_report
+            .tools
+            .iter()
+            .all(|tool| tool.name != "lane_open")
+    );
+    assert!(
+        lane_report
+            .tools
+            .iter()
+            .any(|tool| tool.name == "lane_report")
+    );
+
+    runtime.cancel(lane.root_run_id).unwrap();
+    runtime.cancel(lead).unwrap();
+}
