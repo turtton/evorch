@@ -1337,3 +1337,66 @@ fn a_failed_older_read_of_a_branchs_own_history_is_retried_from_the_newest_page_
     }
     assert!(!shows(&screen, "Could not read earlier messages"));
 }
+
+// Given: a branch whose own older read failed, and Retry pressed, so its newest page is being
+//        read again
+// When: frames are drawn before the page arrives, then the page arrives
+// Then: no Retry is offered meanwhile, so the newest page is asked for once; the failure is
+//       gone once the page is in
+#[test]
+fn a_branch_does_not_offer_older_retry_while_its_newest_page_is_read_again() {
+    let rows: Vec<_> = (0..3)
+        .flat_map(|index| {
+            turn(
+                "thr-branch-r",
+                "run-r",
+                index * 3,
+                &format!("q{index}"),
+                index * 3 + 2,
+            )
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-r", "thr-1", "run-1", 5)],
+        &[("thr-branch-r", rows)],
+        2,
+    );
+    select(&mut screen, "thr-branch-r");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        assert!(matches!(
+            shared.cache.older.get("thr-branch-r"),
+            Some(Some(_))
+        ));
+        shared.cache.older_asked("thr-branch-r");
+        shared.cache.older_failed("thr-branch-r");
+    }
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Could not read earlier messages");
+    screen.harness.get_by_label("Retry").click();
+
+    let newest = |actions: &[Action]| {
+        actions
+            .iter()
+            .filter(|action| {
+                matches!(action, Action::History(thread, None, false)
+                    if thread.as_str() == "thr-branch-r")
+            })
+            .count()
+    };
+    assert_eq!(newest(&screen.settle()), 1);
+    screen.harness.run_steps(3);
+    assert!(
+        !shows(&screen, "Retry"),
+        "the newest page is being read, a second Retry would ask for it again"
+    );
+    assert_eq!(newest(&screen.settle()), 0);
+
+    core.answer(&screen, &ThreadId::new("thr-branch-r").unwrap(), false);
+    screen.harness.run_steps(3);
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}

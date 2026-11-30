@@ -899,6 +899,13 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             }
             shared.cache.history_requested(thread.as_str());
         }
+        // A run whose older read failed is read again from its newest page: the older read it
+        // stands for is out until that page answers, so Retry is not offered meanwhile.
+        Action::History(_, Some(run), false) => {
+            if shared.cache.older_read_failed(run.as_str()) {
+                shared.cache.older_asked(run.as_str());
+            }
+        }
         // One ask per scope at a time: the page it returns moves the cursor on.
         Action::History(thread, run, true) => {
             let id = run.as_ref().map_or(thread.as_str(), |run| run.as_str());

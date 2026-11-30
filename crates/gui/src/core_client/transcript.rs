@@ -131,19 +131,29 @@ pub(super) fn transcript(
         }
     };
     let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
-    // A cursor into the history of a branch or of an ancestor it inherits from may no longer
-    // be valid (the core refuses one whose history changed), so a retry there reads the thread
-    // again from its newest page, and the pages in between come back by themselves
-    // ([`Cache::regains`]). Any other cursor is asked for again as it is.
-    let rereads_newest = matches!(scope, Scope::Thread(thread)
-        if top.is_some_and(|top| top != thread) || branching::is_branch(cache, thread));
+    // A cursor into the history of a branch or of an ancestor it inherits from, or into a
+    // run's, may no longer be valid (the core refuses one whose history changed), so a retry
+    // there reads the thread or run again from its newest page, and the pages in between come
+    // back by themselves ([`Cache::regains`] for a thread, the row of older messages coming
+    // into view for a run). Any other cursor is asked for again as it is.
+    let rereads_newest = match scope {
+        Scope::Thread(thread) => {
+            top.is_some_and(|top| top != thread) || branching::is_branch(cache, thread)
+        }
+        Scope::Run { .. } => true,
+    };
     let retry_earlier = || {
         if rereads_newest {
-            Effect::send(Action::History(earlier.0.clone(), None, false))
+            Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), false))
         } else {
             load_earlier()
         }
     };
+    // The newest page of a thread is being read again: a second Retry would ask for it twice.
+    // A run's is marked by the older read it stands for ([`Cache::older_loading`]).
+    let rereading = rereads_newest
+        && matches!(scope, Scope::Thread(_))
+        && cache.history_loading(earlier.0.as_str());
     let older_id = match scope {
         Scope::Thread(thread) => top.unwrap_or(thread).as_str(),
         Scope::Run { run, .. } => run.as_str(),
@@ -207,7 +217,11 @@ pub(super) fn transcript(
                 if older_failed {
                     ui.horizontal(|ui| {
                         ui.label(muted("Could not read earlier messages"));
-                        if ui.add(ghost("Retry")).clicked() {
+                        // A run whose newest page failed has the Retry of that notice, which
+                        // reads the same page.
+                        if rereading {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        } else if failed.is_none() && ui.add(ghost("Retry")).clicked() {
                             effects.push(retry_earlier());
                         }
                     });
