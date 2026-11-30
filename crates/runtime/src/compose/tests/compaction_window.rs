@@ -156,3 +156,93 @@ async fn automatic_compaction_records_catalog_window_through_live_runtime() {
     assert_eq!(window_source, event_bus::WindowSource::Catalog);
     assert!((24_000..150_000).contains(&estimated_tokens_before));
 }
+
+async fn models_dev_catalog_with_claude_window(window: u64) -> Arc<catalog::ModelCatalog> {
+    let dir = tempfile::tempdir().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let data = serde_json::json!({"fetched_at": now, "api": {
+        "anthropic": {"models": {"claude-opus-5-5": {"id": "claude-opus-5-5",
+            "limit": {"context": window, "output": 64_000}}}},
+    }});
+    std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
+    Arc::new(
+        catalog::ModelCatalog::load_or_refresh(dir.path())
+            .await
+            .unwrap(),
+    )
+}
+
+async fn summarize(
+    model: &RoutedModel,
+    messages: &[Message],
+) -> Result<ChatResponse, RuntimeError> {
+    model
+        .complete(
+            &AgentInvocationContext {
+                attempts: None,
+                run_id: "run".into(),
+                purpose: event_bus::RequestPurpose::Compaction,
+                ..Default::default()
+            },
+            Role::Worker,
+            messages,
+            &[],
+        )
+        .await
+}
+
+#[tokio::test]
+async fn summary_candidates_use_models_dev_before_cursor_docs() {
+    // Given: a Cursor profile whose model models.dev puts at 1M but Cursor's docs at 300K,
+    // and a summary input estimated between the two.
+    let model_id = "claude-opus-5-5-high";
+    let config = config::Config {
+        providers: BTreeMap::from([(
+            "local".to_owned(),
+            config::ProviderProfileConfig {
+                provider_type: config::ProviderTypeConfig::Cursor,
+                models: vec![config::ModelEntryConfig::enabled(model_id)],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let history = [Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "history ".repeat(200_000),
+        }],
+    }];
+    let needed = crate::compaction::estimator::estimate_tokens(&history);
+    assert!((300_000..1_000_000).contains(&needed), "{needed}");
+    let route = routing::ResolvedRoute {
+        profile: "local".into(),
+        model_id: model_id.into(),
+    };
+    let build = |catalog: Option<Arc<catalog::ModelCatalog>>| {
+        let (mut model, _) = routed_model(Ok(response()), model_id, None);
+        model.provider_configs = config.providers.clone();
+        model.configured_windows = configured_windows(&config);
+        if let Some(catalog) = catalog {
+            model.metadata_catalog = tokio::sync::OnceCell::new_with(Some(Some(catalog)));
+        }
+        model
+    };
+
+    // When: models.dev data is loaded.
+    let model = build(Some(models_dev_catalog_with_claude_window(1_000_000).await));
+    // Then: its window outranks the docs figure, the configured windows hold neither, and
+    // the only candidate stays eligible for the summary.
+    assert!(model.configured_windows.is_empty());
+    assert_eq!(model.context_window(&route), Some(1_000_000));
+    assert_eq!(summarize(&model, &history).await, Ok(response()));
+
+    // When: models.dev data is unavailable.
+    let model = build(None);
+    // Then: Cursor's docs table backs it up, and the candidate is too small.
+    assert_eq!(model.context_window(&route), Some(300_000));
+    assert!(summarize(&model, &history).await.is_err());
+}

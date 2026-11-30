@@ -87,6 +87,15 @@ fn cursor_api_equivalent<'a>(
         })
 }
 
+/// A name already spelled `<slug>/<model>` is looked up under `slug` without the prefix,
+/// so it is never prefixed twice.
+pub(crate) fn without_provider_prefix<'a>(slug: &str, model_id: &'a str) -> &'a str {
+    model_id
+        .strip_prefix(slug)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(model_id)
+}
+
 /// Like [`resolve_catalog_entry`], also reporting whether the entry is only the
 /// API-equivalent of a Cursor model.
 pub fn resolve_catalog_match<'a>(
@@ -102,14 +111,7 @@ pub fn resolve_catalog_match<'a>(
                 .map(config::ProviderTypeConfig::models_dev_provider_candidates)
                 .unwrap_or(&[])
                 .iter()
-                .find_map(|slug| {
-                    // A name already spelled `<slug>/<model>` is not prefixed twice.
-                    let model_id = model_id
-                        .strip_prefix(slug)
-                        .and_then(|rest| rest.strip_prefix('/'))
-                        .unwrap_or(model_id);
-                    catalog.find(slug, model_id)
-                })
+                .find_map(|slug| catalog.find(slug, without_provider_prefix(slug, model_id)))
                 .or_else(|| provider_id.and_then(|provider| catalog.find(provider, model_id)))
                 .or_else(|| catalog.find_unique_model(model_id))
                 .or_else(|| catalog.find_agreeing_model(model_id))
