@@ -710,6 +710,76 @@ fn a_split_user_request_list_is_complete_only_when_every_part_is_there_exactly_o
     );
 }
 
+/// A review's manifest and its continuation part are written together, so the
+/// retention that removes an expired manifest removes its parts too, and the
+/// remaining reviews still join theirs.
+#[test]
+fn expired_review_manifests_leave_with_their_parts_and_inspect_still_joins_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evorch-events.db");
+    let storage = Storage::open(StorageConfig {
+        db_path: path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = storage.handle();
+    let day = std::time::Duration::from_secs(86_400);
+    let emit = |run: &str, code: &str, detail: String, age_days: u32| {
+        let mut event = Event::new(DiagnosticEvent {
+            source: "sandbox".into(),
+            severity: DiagnosticSeverity::Info,
+            code: code.into(),
+            detail,
+            run_id: Some(run.into()),
+            thread_id: None,
+            call_id: None,
+        });
+        event.meta.wall_clock -= day * age_days;
+        event
+    };
+    // Between the 30 days of ordinary diagnostics and the 90 of audit records.
+    let kept_age = 60;
+    let expired_age = 100;
+    for (run, age) in [("run-old", expired_age), ("run-kept", kept_age)] {
+        handle
+            .upsert_run_context(&context(run, None, "[]"))
+            .unwrap();
+        let part = ManifestPart {
+            review_id: format!("review-of-{run}"),
+            index: 0,
+            count: 1,
+            user_requests: vec![request_ref("ev-3")],
+        };
+        for detail in [
+            serde_json::to_string(&review_manifest(run)).unwrap(),
+            serde_json::json!({ "manifest_part": part }).to_string(),
+        ] {
+            handle
+                .append_event(
+                    Some("evorch-gui"),
+                    &emit(run, "escalation_review_manifest", detail, age),
+                )
+                .unwrap();
+        }
+        handle
+            .append_event(
+                Some("evorch-gui"),
+                &emit(run, "ordinary", "note".into(), kept_age),
+            )
+            .unwrap();
+    }
+    handle.checkpoint_now().unwrap();
+    storage.close();
+
+    let expired = inspect(&path, &["run", "run-old"]).unwrap();
+    assert_eq!(expired["review_manifests"], serde_json::json!([]));
+    let kept = inspect(&path, &["run", "run-kept"]).unwrap();
+    let manifests = kept["review_manifests"].as_array().unwrap();
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0]["user_requests_complete"], true);
+    assert_eq!(kept["diagnostics"].as_array().unwrap().len(), 0);
+}
+
 /// SHA-256 of "hello": the hash a blob of that text must carry.
 const HELLO_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 

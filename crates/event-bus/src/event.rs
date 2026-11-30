@@ -395,7 +395,7 @@ pub struct DiagnosticEvent {
 impl DiagnosticEvent {
     /// Whether this is a sandbox escalation review audit record: a decision or
     /// the manifest of what the review was given. Audit records are always
-    /// persisted and exempt from diagnostic retention.
+    /// persisted, and are kept longer than ordinary diagnostics (90 days).
     #[must_use]
     pub fn is_escalation_audit(&self) -> bool {
         self.source == "sandbox"
@@ -470,7 +470,7 @@ pub mod diagnostic_codes {
     /// Sandbox escalation review decisions.
     pub const ESCALATION_REVIEW: &str = "escalation_review";
     /// What one sandbox escalation review was given: hashes and IDs of its inputs,
-    /// never their text. Retained like the decisions themselves.
+    /// never their text. Retained like the decisions themselves (90 days).
     pub const ESCALATION_REVIEW_MANIFEST: &str = "escalation_review_manifest";
     /// Tool call access decisions.
     pub const TOOL_CALL_ACCESS: &str = "tool_call_access";

@@ -1608,8 +1608,9 @@ impl StorageHandle {
         self.request(|reply| Command::Barrier(Some(permit.clone()), reply))
     }
 
-    /// Run one maintenance tick: bounded 30-day diagnostic retention, thread start
-    /// retention and incremental vacuum, WAL checkpoint, size reevaluation and temp checks.
+    /// Run one maintenance tick: bounded diagnostic retention (30 days; 90 for
+    /// escalation audit records), thread start retention and incremental vacuum,
+    /// WAL checkpoint, size reevaluation and temp checks.
     ///
     /// # Errors
     ///

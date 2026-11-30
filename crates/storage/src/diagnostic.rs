@@ -1,7 +1,8 @@
 //! Explicit and automatic retention for disposable diagnostic events.
 
 /// Which ordinary diagnostic events to remove. Sandbox escalation audit records
-/// and unrecognized payloads are always retained.
+/// and unrecognized payloads are never removed by a manual cleanup; audit
+/// records expire only through [`ESCALATION_AUDIT_RETENTION_DAYS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticCleanupScope {
     All,
@@ -28,5 +29,12 @@ pub struct DiagnosticCleanupSummary {
     pub maintenance_error: Option<String>,
 }
 
-/// Ordinary diagnostic retention; audit records are exempt.
+/// Ordinary diagnostic retention.
 pub const DIAGNOSTIC_RETENTION_DAYS: u64 = 30;
+
+/// Sandbox escalation audit records (`escalation_review` decisions and
+/// `escalation_review_manifest` records with their continuation parts) are
+/// kept longer than ordinary diagnostics, then removed by the same bounded
+/// automatic retention. A manifest and its parts are written together, so they
+/// expire together.
+pub const ESCALATION_AUDIT_RETENTION_DAYS: u64 = 90;
