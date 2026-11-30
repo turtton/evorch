@@ -162,13 +162,17 @@ pub async fn run(cell: &str) -> io::Result<()> {
         ("TMPDIR", tmp.into()),
         ("XDG_STATE_HOME", dir.sockets().join("state").into()),
         ("XDG_RUNTIME_DIR", dir.sockets().into()),
-        (
-            "DBUS_SESSION_BUS_ADDRESS",
-            test_support::absent_user_bus(dir.sockets()).into(),
-        ),
         ("XDG_CACHE_HOME", root.join("cache").into()),
         ("B3_TEST_KEY", "offline-key".into()),
     ];
+    // Chromium can flatten /proc/<pid>/cmdline when given a dead session bus
+    // address. Its cleared environment still has only the fixture's runtime dir.
+    if spec.engine != Engine::Chromium {
+        env.push((
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()).into(),
+        ));
+    }
     let mut fixture = None;
     let mut renderer: Option<PathBuf> = None;
     let (responses, browser_config) = match spec.engine {
