@@ -100,10 +100,10 @@ impl Fixture {
             management_revision: None,
             cancelled: false,
         };
-        crate::repo::lane_delivery::create_question(
+        crate::repo::lane_delivery::create_questions(
             self.c(),
             "lane",
-            q,
+            vec![q],
             QuestionRequester {
                 run_id: "run".into(),
                 root_run_id: "run".into(),

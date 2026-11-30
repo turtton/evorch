@@ -4,9 +4,9 @@ use crate::Database;
 const LEGACY_FOR_RUN_SQL: &str = "SELECT q.payload FROM user_questions q WHERE ?1 NOT IN (SELECT run_id FROM run_tombstones) AND ((q.run_id=?1 AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)) OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=q.id AND l.run_id != q.run_id AND l.run_id=?1)) ORDER BY q.rowid";
 
 fn ask(conn: &Connection, id: &str, run: &str, root: &str) {
-    create(
+    create_batch(
         conn,
-        &UserQuestion {
+        &[UserQuestion {
             responder: None,
             routing_revision: 0,
             management_revision: None,
@@ -21,7 +21,7 @@ fn ask(conn: &Connection, id: &str, run: &str, root: &str) {
             answer: None,
             answer_origin: None,
             cancelled: false,
-        },
+        }],
     )
     .unwrap();
 }
