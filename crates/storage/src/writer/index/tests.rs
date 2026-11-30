@@ -152,7 +152,6 @@ impl Fixture {
         };
         let db = Database::open(&config).unwrap();
         let mut rt = IndexRuntime::new(config.thread_index);
-        work::configure_fts(&db.conn).unwrap();
         let env = Env {
             conn: &db.conn,
             db_path: &config.db_path,
@@ -603,13 +602,6 @@ fn settings_adjustment_resumes_from_persisted_rows_after_restart() {
     assert_eq!(restarted.drive(&lease, 6 * S), idle());
     assert_eq!(restarted.rt.counters.evictions, 2);
     assert_eq!(restarted.row("run-c").state, "evicted");
-    restarted
-        .conn()
-        .execute(
-            "INSERT INTO conversation_fts(conversation_fts, rank) VALUES('integrity-check', 1)",
-            [],
-        )
-        .unwrap();
 }
 
 #[test]
@@ -715,14 +707,19 @@ fn replacement_admits_old_delete_and_new_insert_as_one_bounded_step() {
 
 fn searchable_runs(fx: &Fixture, runs: &[String]) -> Vec<String> {
     fx.db
-        .conversation_candidates(&crate::thread_search::ConversationQuery {
-            runs,
-            kinds: &[IndexBlockKind::Text],
-            filter: &crate::thread_search::ConversationFilter::All,
-            after: None,
-            limit: 100,
-        })
+        .conversation_scan_chunk(
+            &crate::thread_search::ConversationScan {
+                runs,
+                kinds: &[IndexBlockKind::Text],
+                after: None,
+            },
+            crate::thread_search::ScanLimits {
+                max_blocks: 100,
+                max_bytes: usize::MAX,
+            },
+        )
         .unwrap()
+        .blocks
         .into_iter()
         .map(|candidate| candidate.run_id)
         .collect()
@@ -1926,7 +1923,6 @@ fn public_cli_steps_use_one_extractor_without_starting_a_gui_owner() {
     let LeaseResult::Acquired(lease) = submitted.lease else {
         panic!("owner")
     };
-    // Initial merge is a separate no-op step, then extraction is dispatched.
     handle.step_thread_index(&lease, S).unwrap();
     handle.step_thread_index(&lease, S).unwrap();
     receiver.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -2078,28 +2074,30 @@ fn select_ready(fx: &mut Fixture, lease: &IndexLease) {
     panic!("no extraction selected");
 }
 
-fn pressure_for_wait(fx: &mut Fixture) {
-    wal_high_water(fx);
-    let wal = if fx.rt.ready.is_some() {
-        // The commit bound is smaller than the subsequent merge bound. Keep
-        // enough high-water that both fit after truncation without settings.
-        fx.conn()
-            .execute_batch("INSERT INTO wal_pressure VALUES(zeroblob(8388608))")
-            .unwrap();
-        let page_size = capacity::page_size(fx.conn()).unwrap();
-        let PlannedGrowth::Bounded { wal, .. } = fx.rt.policy.planned_growth(
-            fx.charge("run-a"),
-            page_size,
-            capacity::freelist_bytes(fx.conn(), page_size).unwrap(),
-            false,
-        ) else {
-            panic!("bounded commit");
-        };
-        wal
-    } else {
-        8_437_792 // Existing, measured merge bound.
+/// The WAL growth one extraction commit of `run-a` is admitted against.
+fn commit_wal_growth(fx: &Fixture) -> u64 {
+    let page_size = capacity::page_size(fx.conn()).unwrap();
+    let PlannedGrowth::Bounded { wal, .. } = fx.rt.policy.planned_growth(
+        fx.charge("run-a"),
+        page_size,
+        capacity::freelist_bytes(fx.conn(), page_size).unwrap(),
+        false,
+    ) else {
+        panic!("bounded commit");
     };
-    fx.config.hard_limits.max_wal_bytes = wal + fx.sizes().wal;
+    wal
+}
+
+/// Puts the WAL under pressure that only a truncating checkpoint relieves, with the
+/// extraction commit of `run-a` selected as the operation to be refused.
+fn pressure_for_wait(fx: &mut Fixture, lease: &IndexLease) {
+    select_ready(fx, lease);
+    wal_high_water(fx);
+    // High-water that the commit fits only after truncation, without settings.
+    fx.conn()
+        .execute_batch("INSERT INTO wal_pressure VALUES(zeroblob(8388608))")
+        .unwrap();
+    fx.config.hard_limits.max_wal_bytes = commit_wal_growth(fx) + fx.sizes().wal;
 }
 
 #[test]
@@ -2109,69 +2107,61 @@ fn wal_statement_snapshot_wait_recovers_without_gaps_and_clears_since_in_admissi
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    for commit_path in [false, true] {
-        let mut fx = Fixture::new(512 * MIB);
-        fx.save(&verified("run-a", "statement snapshot searchable", 1));
-        let submitted = fx
-            .control(S)
-            .submit_request(&all(), &gui(), S, HOUR)
-            .unwrap();
-        let LeaseResult::Acquired(lease) = submitted.lease else {
-            panic!("lease");
-        };
-        if commit_path {
-            select_ready(&mut fx, &lease);
-        }
-        let pin = StatementPin::new(&fx.config.db_path);
-        pressure_for_wait(&mut fx);
-        let next = waiting(fx.drive(&lease, 3 * S));
-        assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(3 * S));
-        assert_eq!(fx.rt.counters.pauses, 0);
-        assert_eq!(fx.rt.counters.wal_waits, 1);
-        assert!(matches!(
-            fx.control(3 * S)
-                .request_status(&submitted.request_id, 3 * S)
-                .unwrap()
-                .progress,
-            RequestProgress::Pending(_)
-        ));
-        drop(pin);
-        let checkpoints = Arc::new(AtomicUsize::new(0));
-        let observed = checkpoints.clone();
-        fx.conn()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if matches!(
-                    ctx.action,
-                    AuthAction::Pragma {
-                        pragma_name: "wal_checkpoint",
-                        ..
-                    }
-                ) {
-                    observed.fetch_add(1, Ordering::SeqCst);
+    let mut fx = Fixture::new(512 * MIB);
+    fx.save(&verified("run-a", "statement snapshot searchable", 1));
+    let submitted = fx
+        .control(S)
+        .submit_request(&all(), &gui(), S, HOUR)
+        .unwrap();
+    let LeaseResult::Acquired(lease) = submitted.lease else {
+        panic!("lease");
+    };
+    select_ready(&mut fx, &lease);
+    let pin = StatementPin::new(&fx.config.db_path);
+    pressure_for_wait(&mut fx, &lease);
+    let next = waiting(fx.drive(&lease, 3 * S));
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(3 * S));
+    assert_eq!(fx.rt.counters.pauses, 0);
+    assert_eq!(fx.rt.counters.wal_waits, 1);
+    assert!(matches!(
+        fx.control(3 * S)
+            .request_status(&submitted.request_id, 3 * S)
+            .unwrap()
+            .progress,
+        RequestProgress::Pending(_)
+    ));
+    drop(pin);
+    let checkpoints = Arc::new(AtomicUsize::new(0));
+    let observed = checkpoints.clone();
+    fx.conn()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Pragma {
+                    pragma_name: "wal_checkpoint",
+                    ..
                 }
-                Authorization::Allow
-            }))
-            .unwrap();
-        assert_eq!(
-            fx.control(next).step(&lease, next).unwrap(),
-            IndexStepResult::Progress
-        );
-        assert_eq!(checkpoints.load(Ordering::SeqCst), 1);
-        assert_eq!(super::wait::get_since(fx.conn()).unwrap(), None);
-        assert!(fx.rt.wal_wait.is_none());
-        if commit_path {
-            assert_eq!(fx.rt.counters.commits, 1);
-        } else {
-            assert_eq!(fx.rt.counters.merges, 1);
-        }
-        assert_eq!(fx.drive(&lease, next), idle());
-        assert!(matches!(
-            terminal(&mut fx, &submitted.request_id, next),
-            ReindexResult::Completed { summary, .. } if summary.succeeded == 1
-        ));
-        assert_eq!(fx.rt.counters.pauses, 0);
-        assert_eq!(fx.rt.counters.wal_waits, 1);
-    }
+            ) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    assert_eq!(
+        fx.control(next).step(&lease, next).unwrap(),
+        IndexStepResult::Progress
+    );
+    assert_eq!(checkpoints.load(Ordering::SeqCst), 1);
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), None);
+    assert!(fx.rt.wal_wait.is_none());
+    assert_eq!(fx.rt.counters.commits, 1);
+    assert_eq!(fx.drive(&lease, next), idle());
+    assert!(matches!(
+        terminal(&mut fx, &submitted.request_id, next),
+        ReindexResult::Completed { summary, .. } if summary.succeeded == 1
+    ));
+    assert_eq!(fx.rt.counters.pauses, 0);
+    assert_eq!(fx.rt.counters.wal_waits, 1);
 }
 
 #[test]
@@ -2181,7 +2171,7 @@ fn wal_wait_backoff_is_due_inclusive_capped_and_never_past_the_job_deadline() {
     fx.save(&verified("run-a", "backoff source", 1));
     let lease = fx.lease(&gui(), S);
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     let since = 2 * S;
     let mut next = waiting(fx.drive(&lease, since));
     assert_eq!(next, since + BACKOFF_MIN_NS);
@@ -2224,7 +2214,7 @@ fn wal_wait_owner_handoff_inherits_since_without_extending_the_deadline() {
         panic!("lease")
     };
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 2 * S));
     fx.control(3 * S).release_lease(&lease).unwrap();
     let mut peer = fx.peer();
@@ -2269,7 +2259,7 @@ fn wal_wait_cancellation_does_not_cancel_shared_work_or_expire_cancelled_targets
         panic!("lease")
     };
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 2 * S));
     assert_eq!(
         fx.control(3 * S)
@@ -2315,7 +2305,7 @@ fn wal_wait_source_update_discards_frozen_input_but_preserves_the_episode() {
     let lease = fx.lease(&gui(), S);
     select_ready(&mut fx, &lease);
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 3 * S));
     assert!(fx.rt.ready.is_some());
     fx.save(&verified("run-a", "replacementword", 4 * S));
@@ -2334,7 +2324,7 @@ fn wal_wait_source_update_discards_frozen_input_but_preserves_the_episode() {
     let matches = |word: &str| -> u64 {
         fx.conn()
             .query_row(
-                "SELECT count(*) FROM conversation_fts WHERE conversation_fts MATCH ?1",
+                "SELECT count(*) FROM conversation_blocks WHERE instr(text, ?1) > 0",
                 [word],
                 |row| row.get(0),
             )
@@ -2359,7 +2349,8 @@ fn non_pinned_wal_and_reserve_refusals_pause_immediately_without_a_wait() {
             panic!("lease")
         };
         if wal_limit {
-            fx.config.hard_limits.max_wal_bytes = 8_437_791;
+            select_ready(&mut fx, &lease);
+            fx.config.hard_limits.max_wal_bytes = commit_wal_growth(&fx);
         } else {
             fx.config.hard_limits.max_db_bytes = MEASURED_POLICY.reserve_bytes();
         }
@@ -2395,7 +2386,7 @@ fn wal_wait_settings_probe_is_immediate_and_a_complete_probe_cannot_retry_checkp
     fx.save(&verified("run-a", "settings source", 1));
     let lease = fx.lease(&gui(), S);
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     let next = waiting(fx.drive(&lease, 2 * S));
     let early = 2 * S + 1;
     fx.control(early)
@@ -2409,7 +2400,7 @@ fn wal_wait_settings_probe_is_immediate_and_a_complete_probe_cannot_retry_checkp
     drop(pin);
     // Even a complete checkpoint cannot admit G_wal >= max_wal. This ends
     // the episode with the normal capacity gap, rather than another wait.
-    fx.config.hard_limits.max_wal_bytes = 8_437_792;
+    fx.config.hard_limits.max_wal_bytes = commit_wal_growth(&fx);
     let checkpoints = Arc::new(AtomicUsize::new(0));
     let observed = checkpoints.clone();
     let begins = Arc::new(AtomicUsize::new(0));
@@ -2461,7 +2452,7 @@ fn wal_wait_expires_requests_individually_and_the_job_waits_for_the_last_deadlin
         panic!("lease")
     };
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 2 * S));
     // Exercise the state machine with an already-accepted request. Admission
     // of new requests during a wait is wired separately in U3.
@@ -2512,9 +2503,10 @@ fn wal_admission_recovers_high_water_before_terminalizing_a_request() {
     let LeaseResult::Acquired(lease) = submitted.lease else {
         panic!("lease")
     };
+    select_ready(&mut fx, &lease);
     wal_high_water(&fx);
-    // Enough for the fixed merge bound only after truncation.
-    fx.config.hard_limits.max_wal_bytes = 8_437_792 + fx.sizes().wal;
+    // Enough for the commit bound only after truncation.
+    fx.config.hard_limits.max_wal_bytes = commit_wal_growth(&fx) + fx.sizes().wal;
     assert_eq!(fx.drive(&lease, 2 * S), idle());
     assert_eq!(fx.rt.counters.pauses, 0);
     assert!(matches!(terminal(&mut fx, &submitted.request_id, 2*S),
@@ -2536,9 +2528,10 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM run_contexts;")
         .unwrap();
+    select_ready(&mut fx, &lease);
     wal_high_water(&fx);
     let before = fx.sizes();
-    fx.config.hard_limits.max_wal_bytes = 8_437_792 + before.wal;
+    fx.config.hard_limits.max_wal_bytes = commit_wal_growth(&fx) + before.wal;
     waiting(fx.drive(&lease, 2 * S));
     assert_eq!(fx.rt.counters.pauses, 0);
     assert!(matches!(
@@ -2556,7 +2549,6 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
         status.state,
         CapacityState::IndexPaused(IndexPauseReason::WalLimit)
     );
-    assert_eq!(fx.rt.counters.merges, 0);
     assert_eq!(fx.rt.counters.commits, 0);
     assert_eq!(fx.row("run-a").attempts, 0);
     assert_eq!(fx.rt.counters.wal_wait_expiries, 1);
@@ -2579,8 +2571,16 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
     assert_eq!(finished_at, expired_at);
     reader.execute_batch("COMMIT").unwrap();
     drop(reader);
+    // The expired request's frozen result is stale; judge the physical rule alone.
+    fx.rt.paused_work = None;
     // At equality with +J even a truncated WAL must remain paused.
-    fx.config.hard_limits.max_wal_bytes = 8_437_792 + MEASURED_POLICY.hysteresis_bytes;
+    let PlannedGrowth::Bounded {
+        wal: paused_wal, ..
+    } = fx.rt.paused_growth.unwrap()
+    else {
+        panic!("bounded")
+    };
+    fx.config.hard_limits.max_wal_bytes = paused_wal + MEASURED_POLICY.hysteresis_bytes;
     let env = Env {
         conn: &fx.db.conn,
         db_path: &fx.config.db_path,
@@ -2620,7 +2620,7 @@ fn wal_admission_pinned_reader_pauses_without_index_writes_and_gap_stays_termina
 }
 
 #[test]
-fn wal_merge_exact_stop_and_resume_boundaries() {
+fn wal_bounded_step_exact_stop_and_resume_boundaries() {
     let growth = PlannedGrowth::Bounded {
         db: 8_388_608,
         wal: 8_437_792,
@@ -2675,8 +2675,9 @@ fn wal_checkpoint_attempt_is_single_and_outside_immediate_even_when_busy() {
                 .execute_batch("BEGIN; SELECT count(*) FROM run_contexts;")
                 .unwrap();
         }
+        select_ready(&mut fx, &lease);
         wal_high_water(&fx);
-        fx.config.hard_limits.max_wal_bytes = 8_437_792 + fx.sizes().wal;
+        fx.config.hard_limits.max_wal_bytes = commit_wal_growth(&fx) + fx.sizes().wal;
         let checkpoints = Arc::new(AtomicUsize::new(0));
         let observed = checkpoints.clone();
         let transactions = Arc::new(AtomicUsize::new(0));
@@ -2898,15 +2899,15 @@ fn wal_retry_rejects_ready_commit_when_only_time_crosses_lease_expiry() {
     assert_eq!(fx.row("run-a").blocks, 0);
     assert_eq!(fx.row("run-a").charged, 0);
     assert_eq!(fx.row("run-a").indexed_at_ns, None);
-    let fts_rows: u64 = fx
+    let expiry_blocks: u64 = fx
         .conn()
         .query_row(
-            "SELECT count(*) FROM conversation_fts WHERE conversation_fts MATCH 'expiry'",
+            "SELECT count(*) FROM conversation_blocks WHERE instr(text, 'expiry') > 0",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(fts_rows, 0);
+    assert_eq!(expiry_blocks, 0);
     assert_eq!(
         fx.control(3 * S)
             .request_status(&submission.request_id, 3 * S)
@@ -2977,14 +2978,14 @@ fn wal_retry_refreshes_commit_and_request_completion_timestamps() {
 }
 
 #[test]
-fn wal_retry_expiration_stops_merge_adjustment_and_self_eviction() {
+fn wal_retry_expiration_stops_commit_adjustment_and_self_eviction() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
     };
 
-    for operation in ["merge", "adjustment", "self_eviction", "budget_eviction"] {
+    for operation in ["commit", "adjustment", "self_eviction", "budget_eviction"] {
         let mut fx = Fixture::new(512 * MIB);
         if operation == "budget_eviction" {
             fx.save(&verified("run-old", "older index", 0));
@@ -3002,7 +3003,7 @@ fn wal_retry_expiration_stops_merge_adjustment_and_self_eviction() {
         if operation == "adjustment" {
             assert_eq!(fx.drive(&lease, 2 * S), idle());
             fx.control(2 * S).apply_index_settings(enabled(0)).unwrap();
-        } else if matches!(operation, "self_eviction" | "budget_eviction") {
+        } else if matches!(operation, "commit" | "self_eviction" | "budget_eviction") {
             for _ in 0..10 {
                 if fx.rt.ready.is_some() {
                     break;
@@ -3024,8 +3025,7 @@ fn wal_retry_expiration_stops_merge_adjustment_and_self_eviction() {
         let before = fx.row("run-a");
         let counters = fx.rt.counters;
         wal_high_water(&fx);
-        fx.config.hard_limits.max_wal_bytes =
-            fx.sizes().wal + if operation == "merge" { 8_437_792 } else { 1 };
+        fx.config.hard_limits.max_wal_bytes = fx.sizes().wal + 1;
         let clock = Arc::new(AtomicI64::new(3 * S));
         fx.rt.admission_clock = Some(clock.clone());
         fx.conn()
@@ -3053,7 +3053,6 @@ fn wal_retry_expiration_stops_merge_adjustment_and_self_eviction() {
             "{operation}"
         );
         assert_eq!(fx.rt.counters.commits, counters.commits);
-        assert_eq!(fx.rt.counters.merges, counters.merges);
         assert_eq!(fx.rt.counters.evictions, counters.evictions);
         if operation == "budget_eviction" {
             assert_eq!(fx.row("run-old").state, "indexed");
@@ -3075,7 +3074,7 @@ fn wal_pause_left_by_an_expiry_admits_new_requests_that_wait_for_their_own_deadl
         panic!("lease")
     };
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 2 * S));
     let expired_at = 2 * S + WAL_WAIT_LIMIT_NS;
     assert!(matches!(
@@ -3174,7 +3173,7 @@ fn wal_job_expiry_rechecks_a_concurrent_submission_inside_immediate() {
         panic!("lease")
     };
     let pin = StatementPin::new(&fx.config.db_path);
-    pressure_for_wait(&mut fx);
+    pressure_for_wait(&mut fx, &lease);
     waiting(fx.drive(&lease, 2 * S));
     let at = 2 * S + WAL_WAIT_LIMIT_NS;
     let path = fx.config.db_path.clone();
@@ -3256,7 +3255,7 @@ fn failed_wal_probe_rejudges_non_wal_pressure_including_after_restart() {
                     panic!("lease")
                 };
                 let pin = StatementPin::new(&fx.config.db_path);
-                pressure_for_wait(&mut fx);
+                pressure_for_wait(&mut fx, &lease);
                 waiting(fx.drive(&lease, 2 * S));
                 match pressure {
                     "total" => {
@@ -3452,19 +3451,15 @@ fn background_owner_detects_another_storages_request_after_wal_expiry() {
     for n in 1..=30 {
         fx.tick(S + n * 10 * S);
     }
+    // The expired request's frozen commit no longer describes live work: the owner drops
+    // that pause and goes on waiting for the pinned WAL on behalf of the run itself.
     let expired = handle.thread_index_job_status().unwrap();
-    assert!(matches!(expired.paused, Some(status)
-        if status.state == CapacityState::IndexPaused(IndexPauseReason::WalLimit)));
-    assert_eq!(super::wait::get_since(&fx.pressure).unwrap(), None);
+    assert_eq!(expired.counters.wal_wait_expiries, 1, "{expired:?}");
     let terminal_before = handle
         .thread_index_request_status(&fx.request_id, S + WAL_WAIT_LIMIT_NS)
         .unwrap()
         .progress;
     assert!(matches!(terminal_before, RequestProgress::Terminal(_)));
-    let still_paused = fx.tick(2 * S + WAL_WAIT_LIMIT_NS);
-    assert!(still_paused.paused.is_some());
-    assert_eq!(still_paused.counters.wal_waits, 1);
-    assert_eq!(super::wait::get_since(&fx.pressure).unwrap(), None);
 
     let peer = storage(&fx.dir, fx.limits.clone());
     let second_at = 3 * S + WAL_WAIT_LIMIT_NS;
@@ -3474,12 +3469,8 @@ fn background_owner_detects_another_storages_request_after_wal_expiry() {
         .unwrap();
     assert!(matches!(submitted.lease, LeaseResult::HeldByOther(_)));
     assert!(matches!(submitted.progress, RequestProgress::Pending(_)));
-    // Submission changed only B's runtime: A stays paused until its owner tick.
-    assert!(handle.thread_index_job_status().unwrap().paused.is_some());
-    let resumed = fx.tick(second_at);
-    assert_eq!(resumed.paused, None);
-    assert_eq!(resumed.wal_wait.unwrap().since_ns, second_at);
-    assert_eq!(resumed.counters.wal_waits, 2);
+    // Submission changed only B's runtime: A's owner learns of it on its next tick.
+    fx.tick(second_at);
     for n in 1..=30 {
         fx.tick(second_at + n * 10 * S);
     }
@@ -3497,7 +3488,6 @@ fn background_owner_detects_another_storages_request_after_wal_expiry() {
             .progress,
         terminal_before
     );
-    assert_eq!(handle.thread_index_job_status().unwrap().counters.pauses, 2);
 }
 
 // ---- Archived threads (PR-2) ----

@@ -177,7 +177,13 @@ const V86_RESTART_FRAMES: u64 = 12;
 //   which costs it 1 more frame (49 against the 48 it wrote before).
 const V87_UNDO_START_FRAMES: u64 = 1;
 const V87_INDEX_FRAMES: u64 = 5;
-const MIGRATION_FRAMES: u64 = V87_INDEX_FRAMES
+// v88 drops the trigram `conversation_fts` table and its three triggers from a database whose
+// v27 index is still present (the probe starts at v38). The full v39-to-latest probe writes
+// 878 frames at 100,000 rows, 11 more than the 867 before v88; the VM steps do not follow
+// the rows. The drop touches only the table's own pages, not unrelated thread rows.
+const V88_FTS_DROP_FRAMES: u64 = 11;
+const MIGRATION_FRAMES: u64 = V88_FTS_DROP_FRAMES
+    + V87_INDEX_FRAMES
     + V86_RESTART_FRAMES
     + V85_SCHEMA_FRAMES
     + 8
@@ -444,6 +450,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v88.sql"),
                     include_str!("../undo/undo_v87.sql"),
                     include_str!("../undo/undo_v86.sql"),
                     include_str!("../undo/undo_v85.sql"),
@@ -564,6 +571,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v88.sql"),
                 include_str!("../undo/undo_v87.sql"),
                 include_str!("../undo/undo_v86.sql"),
                 include_str!("../undo/undo_v85.sql"),
@@ -633,6 +641,7 @@ fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v88.sql"),
                 include_str!("../undo/undo_v87.sql"),
                 include_str!("../undo/undo_v86.sql"),
             ))

@@ -427,7 +427,7 @@ impl<'c> SqliteThreadIndex<'c> {
         self.close_request_target(guard, Some(RequestGapReason::Blocked(reason)))
     }
 
-    /// Clears blocks (FTS follows via triggers) and totals for E / D.
+    /// Clears blocks and totals for E / D.
     fn drop_index(&self, run_id: &str, assignments: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "DELETE FROM conversation_blocks WHERE run_id = ?1",
@@ -509,7 +509,7 @@ fn validate_commit_input(
 }
 
 /// Diff replacement: upsert every current key (positions are rewritten even when
-/// the hash matches), then delete keys that disappeared. FTS follows triggers.
+/// the hash matches), then delete keys that disappeared.
 fn replace_blocks(
     conn: &Connection,
     run_id: &str,
@@ -740,8 +740,7 @@ impl ThreadIndexRepository for SqliteThreadIndex<'_> {
 }
 
 /// Removes up to `limit_rows` blocks (and at least one) of `run_id`'s index, stopping
-/// once `limit_text_bytes` of text are taken. The FTS rows follow through the
-/// blocks' delete trigger. The step only runs when the run's state allows
+/// once `limit_text_bytes` of text are taken. The step only runs when the run's state allows
 /// `target`; otherwise it does nothing. When the last block is gone the row
 /// reaches its end state in the same transaction: `deleted` for a tombstoned
 /// run, charges cleared (state kept) for an archived eviction.

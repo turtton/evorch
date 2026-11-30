@@ -173,7 +173,7 @@ pub struct PurgeProgress {
 }
 
 /// W1 SQL boundary called only by W2's single writer. Replacement diffs,
-/// external-content FTS, totals, state and request targets share ONE transaction.
+/// totals, state and request targets share ONE transaction.
 /// Same hash never skips locator updates. Generation advances on eviction,
 /// deletion and Pending transitions; delayed success/failure is discarded.
 pub trait ThreadIndexRepository {
@@ -197,7 +197,7 @@ pub trait ThreadIndexRepository {
         run_id: &str,
         reason: IndexEvictionReason,
     ) -> Result<(), StorageError>;
-    /// Remove blocks/FTS/totals and leave a permanent tombstone; rediscovery must
+    /// Remove blocks/totals and leave a permanent tombstone; rediscovery must
     /// not resurrect it. Source removal and this operation share a transaction.
     fn delete_index_source(&mut self, run_id: &str) -> Result<(), StorageError>;
 }
@@ -233,7 +233,7 @@ pub trait SnapshotRepository {
     ) -> Result<NoteReceipt, SnapshotApiError>;
 
     /// Authorization is the caller's prerequisite, not granted by a locator.
-    /// Validate revision/position against source, NEVER return FTS text.
+    /// Validate revision/position against source, NEVER return indexed text.
     fn resolve_guarded_reference(
         &self,
         reference: &GuardedReference,
@@ -348,7 +348,6 @@ pub enum IndexOperation {
     Adjustment,
     Eviction,
     Commit,
-    Merge,
 }
 
 /// Stop at P+G+R >= H or WAL+G_wal >= max_wal; resume only with +J strictly

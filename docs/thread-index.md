@@ -19,10 +19,18 @@ schema change here. Published pending reindex requests with pending targets reta
 the core (`pending_reindex`). Ordinary background discovery and terminal-wait
 requests without pending targets do not inhibit idle exit.
 
-Search keyset-scans the indexed body within visible runs and does not read FTS;
+Search keyset-scans the indexed body within visible runs;
 matching happens in the runtime after redaction
 ([#374](https://github.com/turtton/evorch/issues/374),
 [PR #432](https://github.com/turtton/evorch/pull/432)).
+
+The trigram `conversation_fts` table that once sat beside `conversation_blocks`
+(about 3.1 times the body text on a real store) no longer exists: migration v88
+drops it together with its three synchronisation triggers, so a block write no
+longer maintains a second index. Existing databases do not shrink on disk
+(`auto_vacuum` is `NONE` for them); the freed pages are reused by later writes.
+The logical accounting still charges the FTS coefficient, which now over-counts;
+lowering it is a separate change.
 
 If index writes are refused only because the WAL is at its limit while a reader pins it, the request is not settled immediately: the owner probes a non-blocking TRUNCATE checkpoint with bounded backoff for up to 5 minutes per request and resumes automatically; after that the pending targets settle as `capacity_wait_expired` gaps. Other capacity refusals settle as `capacity_paused` as before
 ([#373](https://github.com/turtton/evorch/issues/373),

@@ -474,7 +474,7 @@ pub fn observation(handle: &StorageHandle, path: &Path) -> Result<Value> {
         "index_settings": {"enabled": status.settings.enabled, "max_bytes": status.settings.max_bytes},
         "steps": status.counters.steps, "commits": status.counters.commits,
         "failures": status.counters.failures, "evictions": status.counters.evictions,
-        "pauses": status.counters.pauses, "merges": status.counters.merges,
+        "pauses": status.counters.pauses,
         "in_flight": status.in_flight, "idle_steps": status.idle_steps,
         "forced_steps": status.forced_steps,
     }))
