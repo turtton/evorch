@@ -346,6 +346,9 @@ pub struct RoutedModel {
     image_input: tokio::sync::OnceCell<BTreeMap<String, bool>>,
     /// Disk-backed models.dev data read once; context-window and image-input lookups use it.
     metadata_catalog: tokio::sync::OnceCell<Option<Arc<catalog::ModelCatalog>>>,
+    /// models.dev read from the local cache only, for sizing side questions: it never waits
+    /// on the network and leaves `metadata_catalog` (and the image-input decision) alone.
+    cached_metadata_catalog: tokio::sync::OnceCell<Option<Arc<catalog::ModelCatalog>>>,
     /// Catalog generations for output limits, pinned per run and shared across reconfiguration.
     output_limits: std::sync::RwLock<OutputLimitCatalogs>,
     /// models.dev cache directory; `None` uses [`catalog::default_cache_dir`].
@@ -406,6 +409,7 @@ impl RoutedModel {
             provider_configs: BTreeMap::new(),
             image_input: tokio::sync::OnceCell::new(),
             metadata_catalog: tokio::sync::OnceCell::new(),
+            cached_metadata_catalog: tokio::sync::OnceCell::new(),
             output_limits: std::sync::RwLock::new(OutputLimitCatalogs::new()),
             metadata_catalog_dir: None,
             model_presets: BTreeMap::new(),
@@ -615,7 +619,7 @@ impl RoutedModel {
             .filter(|window| *window > 0)
     }
 
-    /// models.dev のキャッシュが読み込み済みならそれで、なければ予備の表だけで解決した window。
+    /// models.dev のキャッシュが読み込み済み (共有セル、なければ btw 用のローカル読み取り) ならそれで、なければ予備の表だけで解決した window。
     fn metadata_window(&self, profile: &str, model_id: &str) -> Option<u64> {
         let provider = self.provider_configs.get(profile)?;
         let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);
@@ -628,7 +632,12 @@ impl RoutedModel {
         let catalog = self
             .metadata_catalog
             .get()
-            .and_then(|catalog| catalog.as_deref());
+            .and_then(|catalog| catalog.as_deref())
+            .or_else(|| {
+                self.cached_metadata_catalog
+                    .get()
+                    .and_then(|catalog| catalog.as_deref())
+            });
         crate::model_resolve::resolve_model_metadata(
             &entry,
             &self.model_presets,
@@ -1062,9 +1071,10 @@ impl RoutedModel {
                 && let Some(btw) = &invocation.btw
             {
                 // The snapshot keeps this window to size side questions, so models.dev
-                // must be loaded (from disk, once) before resolving it, as in a summary.
-                // Without it a window only models.dev knows would be lost for good.
-                self.metadata_catalog().await;
+                // must be readable before resolving it. Only the local cache is read here:
+                // an ordinary turn must not wait on a models.dev fetch for a side question
+                // that may never be asked.
+                self.load_cached_metadata_catalog().await;
                 btw.publish(
                     &request,
                     Arc::clone(&provider.client),

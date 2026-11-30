@@ -66,6 +66,12 @@ impl ModelCatalog {
         Self::load_with(cache_dir, ENDPOINT).await
     }
 
+    /// Reads the local cache only, however stale: no lock, no fetch and no scheduled
+    /// refresh, so it never waits on the network. Without a readable cache it is an error.
+    pub async fn load_cached(cache_dir: &Path) -> Result<Self, CatalogError> {
+        cache::read(cache_dir).await
+    }
+
     /// Fetches immediately. When the fetch fails or another process holds the refresh
     /// lock, readable cached data keeps being served and the outcome says so; only a
     /// failure without any readable cache is an error.

@@ -333,4 +333,31 @@ async fn btw_snapshot_sizes_side_questions_with_models_dev_loaded_after_the_requ
     // Then: the snapshot is sized by the models.dev window, so a question that fits 1M
     // is not refused as too large (it would be at the docs window).
     assert_eq!(snapshot.ask("what now?").await.unwrap().text, "done");
+    // And: only the local cache was read; the shared cell that image-input decisions and
+    // output limits rely on stays untouched.
+    assert!(model.metadata_catalog.get().is_none());
+}
+
+#[tokio::test]
+async fn btw_snapshot_does_not_wait_on_models_dev_without_a_local_cache() {
+    // Given: nothing has loaded models.dev and there is no cache on disk, where loading it
+    // would have to fetch from the network.
+    let empty = tempfile::tempdir().unwrap();
+    let mut model = cursor_model(Some(&empty));
+    model
+        .providers
+        .get_mut("local")
+        .unwrap()
+        .profile
+        .api_protocol = model::ApiProtocol::CursorAgent;
+    // When: an agent turn publishes its request for side questions.
+    let snapshot = btw_snapshot_after_agent_turn(&model, &summary_input()).await;
+    // Then: the turn completed without loading models.dev or taking its refresh lock, and
+    // Cursor's 300K docs window sizes the question (too large for it).
+    assert!(model.metadata_catalog.get().is_none());
+    assert!(!empty.path().join("models-dev.lock").exists());
+    assert!(matches!(
+        snapshot.ask("what now?").await,
+        Err(crate::btw::BtwError::ContextTooLarge)
+    ));
 }
