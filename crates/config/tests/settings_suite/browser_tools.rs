@@ -18,7 +18,7 @@ fn browser_tool_settings_come_only_from_the_user_layer() {
         "[tools.browser]\nexecutable = '/trusted/chromium'\nmax_pages = 3\nmax_tabs = 2\n",
     );
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[tools.browser]\nexecutable = '/untrusted/chromium'\ncoordinate_actions = true\nenabled = false\nmax_tabs = 6\n",
     );
     let opts = LoadOptions {

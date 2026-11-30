@@ -4,7 +4,7 @@ description: evorchの組み込みskillを追加・更新するときに参照�
 ---
 # evorch: 組み込みskillの作成
 
-このskillはevorch開発専用の技術ガイド。配置先は `.evorch/skills/evorch-builtin-skill-authoring/SKILL.md` とし、組み込みテーブルには登録しない。汎用builtinの内容へevorch固有の作業規則・APIを混ぜない。Git操作や公開は、別途適用される指示・規則・許可に従う。
+このskillはevorch開発専用の技術ガイド。配置先は `.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md` とし、組み込みテーブルには登録しない。汎用builtinの内容へevorch固有の作業規則・APIを混ぜない。Git操作や公開は、別途適用される指示・規則・許可に従う。
 
 ## 1. 現在の実装を確認する
 
@@ -26,7 +26,7 @@ description: evorchの組み込みskillを追加・更新するときに参照�
 ## 2. 配布範囲を決める
 
 - **汎用builtin**: evorchを使う他のプロジェクトでも役立つ内容。`crates/runtime/skills/builtin/<name>/` に配置し、バイナリに同梱する。
-- **evorch開発専用skill**: このガイドのような実装手順・repo固有情報。`.evorch/skills/<name>/` に配置する。全ユーザー向けbuiltinには登録しない。
+- **evorch開発専用skill**: このガイドのような実装手順・repo固有情報。`.agents/evorch/skills/<name>/` に配置する。全ユーザー向けbuiltinには登録しない。
 - builtin本文にevorch固有のロール名、ツール呼び出し構文、リポジトリ方針を入れない。必要な利用方法は `crates/runtime/skills/builtin/README.md` 等の開発文書へ分離する。
 - skillは指針であり、ツール権限の拡張、実行許可、強制チェックの代わりにはならない。
 
@@ -91,7 +91,7 @@ EmbeddedSkillDef {
 
 ## 5. 実行時の契約を維持する
 
-- 標準の優先順位は **repo `.evorch/skills` → repo `.agents/skills` → user config `evorch/skills` → `$HOME/.agents/skills` → builtin**。同名の有効なfilesystem skillがbuiltinを上書きし、Shadowed診断が出る。user configは `$XDG_CONFIG_HOME`（未設定・空なら `$HOME/.config`）を使う。user-agentsは空でない `$HOME` がある場合だけ探索し、XDGからHOMEを推測しない。存在しない探索先は許容する。
+- 標準の優先順位は **repo `.agents/evorch/skills` → repo `.agents/skills` → user config `evorch/skills` → `$HOME/.agents/skills` → builtin**。同名の有効なfilesystem skillがbuiltinを上書きし、Shadowed診断が出る。user configは `$XDG_CONFIG_HOME`（未設定・空なら `$HOME/.config`）を使う。user-agentsは空でない `$HOME` がある場合だけ探索し、XDGからHOMEを推測しない。存在しない探索先は許容する。
 - 通常のGUI等が使う `compose_runtime()` はスキル供給元を接続する。repoスコープの探索にはrepo rootが必要。
 - 発見・カタログ構築では名前と説明を公開する。builtin本文を全runのSystemへ無条件に追加しない。
 - 本文は `skill_load({"name":"example-skill"})`、リソースは `skill_load({"name":"example-skill","resource":"references/guide.md"})` で取得できる。

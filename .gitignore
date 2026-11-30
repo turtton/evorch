@@ -13,11 +13,14 @@
 /result-*
 # Local user config with provider credentials
 /evorch.toml
-!/.evorch/
-/.evorch/*
-# Only the checked-in evorch development skill is shareable; keep other local state ignored.
-!/.evorch/skills/
-/.evorch/skills/*
-!/.evorch/skills/evorch-builtin-skill-authoring/
-/.evorch/skills/evorch-builtin-skill-authoring/*
-!/.evorch/skills/evorch-builtin-skill-authoring/SKILL.md
+# Previous project config directory. Not read any more; keep local leftovers
+# (they may hold plaintext tokens) out of commits.
+/.evorch/
+# Project config directory (`.agents/evorch/`). Only the checked-in evorch
+# development skill is shareable; keep other local state ignored.
+/.agents/evorch/*
+!/.agents/evorch/skills/
+/.agents/evorch/skills/*
+!/.agents/evorch/skills/evorch-builtin-skill-authoring/
+/.agents/evorch/skills/evorch-builtin-skill-authoring/*
+!/.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md

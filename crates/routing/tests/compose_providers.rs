@@ -275,7 +275,7 @@ fn composed_provider_debug_never_contains_api_key() {
     assert!(!rendered.contains("ProviderAuth"));
 }
 
-// Given: typeとapi_key_env sugarを使う.evorch/config.toml / When: Config::load後にcompose / Then: 正規化済み設定から成功する
+// Given: typeとapi_key_env sugarを使う.agents/evorch/config.toml / When: Config::load後にcompose / Then: 正規化済み設定から成功する
 #[test]
 fn loaded_sugar_config_composes_across_crates() {
     let temporary = tempfile::tempdir().expect("一時ディレクトリを作成できる");

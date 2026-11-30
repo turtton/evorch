@@ -482,7 +482,7 @@ if [ "$first" = 1 ]; then exit 0; fi
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"type":"text","text":"remote-restarted-ok"}]}}'
 IFS= read -r request
 "#;
-        std::fs::write(project.root().join(".evorch/mcp.toml"),format!("version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={shell:?}\nargs=[\"-c\",{}]\n",serde_json::to_string(script).unwrap())).unwrap();
+        std::fs::write(project.root().join(".agents/evorch/mcp.toml"),format!("version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={shell:?}\nargs=[\"-c\",{}]\n",serde_json::to_string(script).unwrap())).unwrap();
         project.approve();
         project.service = Arc::new(ProjectMcpService::new(
             McpCredentialBackend::Available(project.secrets.clone()),

@@ -100,7 +100,7 @@ fn mcp_json_is_never_written() {
         !empty.path().join(".mcp.json").exists(),
         "saving must not create the imported file"
     );
-    assert!(empty.path().join(".evorch/mcp.toml").is_file());
+    assert!(empty.path().join(".agents/evorch/mcp.toml").is_file());
 }
 
 #[test]
@@ -133,12 +133,28 @@ fn json_import_defaults_and_unsupported_transports() {
 }
 
 #[test]
+fn previous_dot_evorch_mcp_toml_is_not_read() {
+    let server = |name: &str| {
+        format!("version = 1\n\n[servers.{name}]\ntype = \"stdio\"\ncommand = \"node\"\n")
+    };
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), ".evorch/mcp.toml", &server("old"));
+    let config = load(dir.path());
+    assert!(config.servers.is_empty() && config.diagnostics.is_empty());
+    assert!(!config.preparation_blocked);
+
+    write(dir.path(), ".agents/evorch/mcp.toml", &server("new"));
+    let config = load(dir.path());
+    assert_eq!(config.servers.keys().collect::<Vec<_>>(), ["new"]);
+}
+
+#[test]
 fn toml_replaces_whole_server() {
     let dir = TempDir::new().unwrap();
     write(dir.path(), ".mcp.json", JSON_FILES);
     write(
         dir.path(),
-        ".evorch/mcp.toml",
+        ".agents/evorch/mcp.toml",
         r#"version = 1
 
 [servers.files]
@@ -170,7 +186,7 @@ fn disabled_override_does_not_fall_back() {
     write(dir.path(), ".mcp.json", JSON_FILES);
     write(
         dir.path(),
-        ".evorch/mcp.toml",
+        ".agents/evorch/mcp.toml",
         r#"version = 1
 
 [servers.files]
@@ -209,7 +225,7 @@ fn broken_toml_blocks_preparation_without_falling_back() {
         "version = 1\nsurprise = true\n",
         "version = 1\n[servers.a]\nenabled = false\n[servers.a]\nenabled = false\n",
     ] {
-        write(dir.path(), ".evorch/mcp.toml", broken);
+        write(dir.path(), ".agents/evorch/mcp.toml", broken);
         let config = load(dir.path());
         assert!(config.preparation_blocked, "{broken:?}");
         assert!(config.servers.is_empty(), "{broken:?}");
@@ -269,7 +285,7 @@ fn expansion_default_for_unset_or_empty() {
     );
     write(
         dir.path(),
-        ".evorch/mcp.toml",
+        ".agents/evorch/mcp.toml",
         "version = 1\n[servers.t]\ntype = \"stdio\"\ncommand = \"${CMD:-node}\"\n",
     );
     let config = load(dir.path());
@@ -367,7 +383,7 @@ fn save_rejects_stale_source_revision() {
         save_override(dir.path(), revision, upsert("a", stdio("node"))).unwrap_err(),
         McpConfigError::Conflict
     );
-    assert!(!dir.path().join(".evorch/mcp.toml").exists());
+    assert!(!dir.path().join(".agents/evorch/mcp.toml").exists());
 
     let revision = load(dir.path()).revision;
     save_override(dir.path(), revision, upsert("a", stdio("node"))).unwrap();
@@ -385,7 +401,7 @@ fn save_rejects_stale_source_revision() {
         .unwrap_err(),
         McpConfigError::Conflict
     );
-    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(".evorch"))
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(".agents/evorch"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
@@ -400,10 +416,10 @@ fn save_rejects_symlink() {
     write(outside.path(), "target.toml", "version = 1\n");
 
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir(dir.path().join(".evorch")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".agents/evorch")).unwrap();
     symlink(
         outside.path().join("target.toml"),
-        dir.path().join(".evorch/mcp.toml"),
+        dir.path().join(".agents/evorch/mcp.toml"),
     )
     .unwrap();
     let revision = load(dir.path()).revision;
@@ -417,13 +433,23 @@ fn save_rejects_symlink() {
     );
 
     let dir = TempDir::new().unwrap();
-    symlink(outside.path(), dir.path().join(".evorch")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".agents")).unwrap();
+    symlink(outside.path(), dir.path().join(".agents/evorch")).unwrap();
     let revision = load(dir.path()).revision;
     assert_eq!(
         save_override(dir.path(), revision, upsert("a", stdio("node"))).unwrap_err(),
         McpConfigError::Symlink
     );
     assert!(!outside.path().join("mcp.toml").exists());
+
+    let dir = TempDir::new().unwrap();
+    symlink(outside.path(), dir.path().join(".agents")).unwrap();
+    let revision = load(dir.path()).revision;
+    assert_eq!(
+        save_override(dir.path(), revision, upsert("a", stdio("node"))).unwrap_err(),
+        McpConfigError::Symlink
+    );
+    assert!(!outside.path().join("evorch").exists());
 }
 
 #[cfg(unix)]
@@ -433,7 +459,7 @@ fn saved_file_is_private() {
     let dir = TempDir::new().unwrap();
     let revision = load(dir.path()).revision;
     save_override(dir.path(), revision, upsert("a", stdio("node"))).unwrap();
-    let mode = std::fs::metadata(dir.path().join(".evorch/mcp.toml"))
+    let mode = std::fs::metadata(dir.path().join(".agents/evorch/mcp.toml"))
         .unwrap()
         .permissions()
         .mode();
@@ -521,7 +547,7 @@ fn disable_and_remove_override_are_distinct_and_keep_other_text() {
     write(dir.path(), ".mcp.json", JSON_FILES);
     write(
         dir.path(),
-        ".evorch/mcp.toml",
+        ".agents/evorch/mcp.toml",
         "# my notes\nversion = 1\n\n[servers.keep]\ntype = \"stdio\"\ncommand = \"keep\" # inline\n",
     );
     let revision = load(dir.path()).revision;
@@ -534,7 +560,7 @@ fn disable_and_remove_override_are_distinct_and_keep_other_text() {
     )
     .unwrap();
     assert!(disabled.servers["files"].tombstone);
-    let text = std::fs::read_to_string(dir.path().join(".evorch/mcp.toml")).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(".agents/evorch/mcp.toml")).unwrap();
     assert!(text.contains("# my notes") && text.contains("# inline"));
     assert!(disabled.servers["keep"].definition.is_some());
 
@@ -550,7 +576,7 @@ fn disable_and_remove_override_are_distinct_and_keep_other_text() {
     assert_eq!(files.source, McpSource::ImportedJson);
     assert!(!files.tombstone && files.definition.is_some());
 
-    let unchanged = std::fs::read(dir.path().join(".evorch/mcp.toml")).unwrap();
+    let unchanged = std::fs::read(dir.path().join(".agents/evorch/mcp.toml")).unwrap();
     let again = save_override(
         dir.path(),
         revealed.revision,
@@ -561,7 +587,7 @@ fn disable_and_remove_override_are_distinct_and_keep_other_text() {
     .unwrap();
     assert_eq!(again.revision, revealed.revision);
     assert_eq!(
-        std::fs::read(dir.path().join(".evorch/mcp.toml")).unwrap(),
+        std::fs::read(dir.path().join(".agents/evorch/mcp.toml")).unwrap(),
         unchanged
     );
 }
@@ -569,15 +595,19 @@ fn disable_and_remove_override_are_distinct_and_keep_other_text() {
 #[test]
 fn save_refuses_to_overwrite_a_broken_document_or_invalid_definition() {
     let dir = TempDir::new().unwrap();
-    write(dir.path(), ".evorch/mcp.toml", "version = 1\n[servers.a\n");
-    let before = std::fs::read(dir.path().join(".evorch/mcp.toml")).unwrap();
+    write(
+        dir.path(),
+        ".agents/evorch/mcp.toml",
+        "version = 1\n[servers.a\n",
+    );
+    let before = std::fs::read(dir.path().join(".agents/evorch/mcp.toml")).unwrap();
     let revision = load(dir.path()).revision;
     assert_eq!(
         save_override(dir.path(), revision, upsert("b", stdio("node"))).unwrap_err(),
         McpConfigError::Syntax
     );
     assert_eq!(
-        std::fs::read(dir.path().join(".evorch/mcp.toml")).unwrap(),
+        std::fs::read(dir.path().join(".agents/evorch/mcp.toml")).unwrap(),
         before
     );
 
@@ -589,14 +619,14 @@ fn save_refuses_to_overwrite_a_broken_document_or_invalid_definition() {
         save_override(clean.path(), revision, upsert("a", bad)).unwrap_err(),
         McpConfigError::Invalid
     );
-    assert!(!clean.path().join(".evorch").exists());
+    assert!(!clean.path().join(".agents/evorch").exists());
 }
 
 fn toml_server(body: &str) -> ProjectMcpConfig {
     let dir = TempDir::new().unwrap();
     write(
         dir.path(),
-        ".evorch/mcp.toml",
+        ".agents/evorch/mcp.toml",
         &format!("version = 1\n[servers.s]\n{body}\n"),
     );
     load(dir.path())
@@ -688,13 +718,13 @@ fn limits_are_classified_failures() {
     for index in 0..=config::mcp::MAX_SERVERS {
         many.push_str(&format!("[servers.s{index}]\nenabled = false\n"));
     }
-    write(dir.path(), ".evorch/mcp.toml", &many);
+    write(dir.path(), ".agents/evorch/mcp.toml", &many);
     let config = load(dir.path());
     assert!(config.preparation_blocked);
     assert_eq!(config.diagnostics[0].code, McpConfigError::LimitExceeded);
 
     let at_limit = many.replace("[servers.s64]\nenabled = false\n", "");
-    write(dir.path(), ".evorch/mcp.toml", &at_limit);
+    write(dir.path(), ".agents/evorch/mcp.toml", &at_limit);
     let config = load(dir.path());
     assert!(!config.preparation_blocked);
     assert_eq!(config.servers.len(), config::mcp::MAX_SERVERS);
@@ -715,7 +745,7 @@ fn limits_are_classified_failures() {
 
     let oversized = "x".repeat(config::mcp::MAX_CONFIG_BYTES + 1);
     write(dir.path(), ".mcp.json", &oversized);
-    write(dir.path(), ".evorch/mcp.toml", "version = 1\n");
+    write(dir.path(), ".agents/evorch/mcp.toml", "version = 1\n");
     let config = load(dir.path());
     assert!(!config.preparation_blocked);
     assert_eq!(config.diagnostics[0].code, McpConfigError::LimitExceeded);
@@ -726,7 +756,7 @@ fn limits_are_classified_failures() {
         "c".repeat(config::mcp::MAX_STRING_BYTES + 1)
     );
     write(dir.path(), ".mcp.json", "{}");
-    write(dir.path(), ".evorch/mcp.toml", &long);
+    write(dir.path(), ".agents/evorch/mcp.toml", &long);
     let config = load(dir.path());
     assert_eq!(
         config.servers["s"].diagnostics[0].code,

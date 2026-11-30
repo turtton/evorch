@@ -21,7 +21,7 @@ pub(crate) struct ProjectContext {
     pub(crate) root: PathBuf,
     pub(crate) rules: Option<Arc<RulesSource>>,
     pub(crate) model: Arc<dyn AgentModel>,
-    /// Whether `<root>/.evorch/skills` may reach this project's runs.
+    /// Whether `<root>/.agents/evorch/skills` may reach this project's runs.
     pub(crate) repo_skills: bool,
     slug: OnceLock<String>,
 }
@@ -147,7 +147,7 @@ impl AgentRuntime {
     }
 
     /// Declares whether a project's own instructions (`AGENTS.md` rules and
-    /// `.evorch/skills`) may reach its runs. Applies to runs started afterwards.
+    /// `.agents/evorch/skills`) may reach its runs. Applies to runs started afterwards.
     pub fn set_project_trust(&self, root: PathBuf, trust: ProjectTrust) {
         let root = canonical_root(&root);
         self.shared

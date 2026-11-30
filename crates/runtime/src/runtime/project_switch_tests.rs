@@ -13,7 +13,7 @@ fn canonical_repo() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn write_skill(root: &std::path::Path, name: &str) {
-    let directory = root.join(".evorch/skills").join(name);
+    let directory = root.join(".agents/evorch/skills").join(name);
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
         directory.join("SKILL.md"),
@@ -146,7 +146,7 @@ async fn project_switch_to_a_non_git_directory_runs_there() {
     assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
     assert_eq!(mounts.lock().unwrap()[0].workspace_root, plain);
     assert!(plain.join("plain.rs").exists());
-    assert!(!plain.join(".evorch").exists());
+    assert!(!plain.join(".agents/evorch").exists());
     assert!(!startup.join("plain.rs").exists());
     assert_eq!(
         runtime
@@ -427,7 +427,7 @@ async fn declared_trust_applies_across_root_spellings() {
 
     for (root, marker) in [
         (linked.clone(), "linked"),
-        (dotted.join(".evorch/.."), "dotted"),
+        (dotted.join(".agents/evorch/../.."), "dotted"),
     ] {
         let (system, skills) = run_inputs(&runtime, &model, &root).await;
         assert!(!system.contains(&format!("{marker}-rule")), "{system}");
@@ -529,7 +529,7 @@ fn bound_to(root: &std::path::Path) -> RunConfig {
 #[tokio::test]
 async fn untrusted_project_skill_load_explains_the_trust_gate() {
     let (_temp, repo) = canonical_repo();
-    write_withheld_skill(&repo, ".evorch/skills", "evorch-skill");
+    write_withheld_skill(&repo, ".agents/evorch/skills", "evorch-skill");
     write_withheld_skill(&repo, ".agents/skills", "agents-skill");
     let bus = Arc::new(EventBus::new(256));
     let model = Arc::new(ScriptedModel::new([
@@ -565,7 +565,10 @@ async fn untrusted_project_skill_load_explains_the_trust_gate() {
 
     assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
     let request = model.observed().await[1].clone();
-    for (id, directory) in [("evorch", ".evorch/skills"), ("agents", ".agents/skills")] {
+    for (id, directory) in [
+        ("evorch", ".agents/evorch/skills"),
+        ("agents", ".agents/skills"),
+    ] {
         let (is_error, text) = tool_result(&request, id);
         assert!(is_error, "{text}");
         assert_explains_trust_gate(&text, directory);
@@ -640,7 +643,7 @@ async fn untrusted_project_skill_hint_does_not_follow_symlinks_out_of_the_projec
     write_withheld_skill(&outside, "files", "target");
     let skill_md = outside.join("files/target/SKILL.md");
     let (_roots_temp, roots) = canonical_repo();
-    symlink(&outside.join("evorch-root"), &roots.join(".evorch"));
+    symlink(&outside.join("evorch-root"), &roots.join(".agents/evorch"));
     symlink(
         &outside.join("agents-skills"),
         &roots.join(".agents/skills"),
@@ -648,7 +651,7 @@ async fn untrusted_project_skill_hint_does_not_follow_symlinks_out_of_the_projec
     let (_entries_temp, entries) = canonical_repo();
     symlink(
         &outside.join("dirs/evorch-dir"),
-        &entries.join(".evorch/skills/evorch-dir"),
+        &entries.join(".agents/evorch/skills/evorch-dir"),
     );
     symlink(
         &outside.join("dirs/agents-dir"),
@@ -656,7 +659,7 @@ async fn untrusted_project_skill_hint_does_not_follow_symlinks_out_of_the_projec
     );
     symlink(
         &skill_md,
-        &entries.join(".evorch/skills/evorch-md/SKILL.md"),
+        &entries.join(".agents/evorch/skills/evorch-md/SKILL.md"),
     );
     symlink(
         &skill_md,
@@ -688,7 +691,7 @@ async fn untrusted_project_skill_hint_does_not_follow_symlinks_out_of_the_projec
         let request = model.observed().await[index * 2 + 1].clone();
         for name in *names {
             let directory = if name.starts_with("evorch") {
-                ".evorch/skills"
+                ".agents/evorch/skills"
             } else {
                 ".agents/skills"
             };

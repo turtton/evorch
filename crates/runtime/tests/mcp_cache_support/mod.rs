@@ -199,7 +199,7 @@ pub struct Project {
 impl Project {
     pub fn new() -> Self {
         let directory = test_socket_dir::SplitDir::new();
-        std::fs::create_dir(directory.path().join(".evorch")).unwrap();
+        std::fs::create_dir_all(directory.path().join(".agents/evorch")).unwrap();
         let approvals =
             Arc::new(ApprovalLedger::at_user_config_dir(directory.path().join("user")).unwrap());
         let secrets =
@@ -250,7 +250,7 @@ impl Project {
     }
     pub fn write_config(&self, extra: &str) {
         let command = std::env::current_exe().unwrap().canonicalize().unwrap();
-        std::fs::write(self.root().join(".evorch/mcp.toml"),format!("version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={command:?}\n{extra}\n[servers.fixture.env]\nTOKEN={{keychain=\"token\"}}\n")).unwrap();
+        std::fs::write(self.root().join(".agents/evorch/mcp.toml"),format!("version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={command:?}\n{extra}\n[servers.fixture.env]\nTOKEN={{keychain=\"token\"}}\n")).unwrap();
     }
     pub fn rotate_secret(&self, value: &str) {
         self.secrets
