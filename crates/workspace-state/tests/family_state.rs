@@ -415,3 +415,43 @@ fn a_converted_state_ends_strictly_above_an_equal_projection_but_a_steady_one_is
     // A projection that holds nothing (revision 0 / never synchronised) is no floor.
     assert_eq!(sidebar.raise_family_revisions(&|_| (0, 0), true), 0);
 }
+
+#[test]
+fn a_family_an_older_host_archived_whole_while_pinned_is_restored_with_its_open_lane() {
+    use workspace_state::{LaneLink, LanePolicy};
+    // Given: a pinned lead with an attached lane no close has ended, archived together
+    // by a host that did not tell pinning and archiving apart
+    let dir = TempDir::new().unwrap();
+    let mut sidebar = family(&dir);
+    sidebar
+        .apply_lane_link(
+            &id("other"),
+            LaneLink {
+                lane_id: "lane-1".into(),
+                origin_thread_id: id("root"),
+                lead_thread_id: Some(id("root")),
+                policy: LanePolicy::Attached,
+                management_revision: 1,
+                detached_since_management_revision: None,
+                close_archive: None,
+            },
+        )
+        .unwrap();
+    sidebar.set_family_pinned(&id("root"), true).unwrap();
+    sidebar.families[0].archived = true;
+    sidebar.families[0].archived_at = Some(500);
+    sidebar.families[0].archive_revision = 1;
+
+    // When: the state is loaded again
+    sidebar.refresh_derived();
+
+    // Then: the whole family, the open lane included, is restored and stays pinned
+    // (the pin of a lead protects its open lanes: nothing is archived or deleted)
+    let states = sidebar.resolve_effective_states();
+    for name in ["root", "fork", "v2", "esc", "other"] {
+        let state = state(&states, name);
+        assert!(state.pinned && !state.archived, "{name}");
+        assert_eq!(state.archived_at, None, "{name}");
+    }
+    assert!(sidebar.threads.iter().all(|t| t.pinned && !t.archived));
+}

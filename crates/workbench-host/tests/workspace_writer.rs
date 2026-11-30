@@ -2047,3 +2047,77 @@ fn a_family_saved_both_archived_and_pinned_loads_restored_and_pinned() {
     assert_eq!(family.pin_revision, Revision(3));
     assert_eq!(family.archive_revision, Revision(2));
 }
+
+#[test]
+fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed() {
+    use rustix::fs::OFlags;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    let mut f = fixture(vec![thread("root")]);
+    let runtime = common::runtime();
+    runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
+        f._base.path().join("scratch"),
+    )));
+    let root = runtime.attachment_root().unwrap();
+    let files = root.files("root").unwrap();
+    files
+        .file("old.txt", OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)
+        .unwrap()
+        .write_all(b"old")
+        .unwrap();
+    f.area = WorkspaceArea::with_store(
+        SidebarStore::new(f.config.join("sidebar.json")),
+        Some(runtime.clone()),
+        vec![f.config.clone()],
+        None,
+        |_| false,
+    );
+    let family = || {
+        f.families()
+            .into_iter()
+            .find(|family| family.key == wire_thread("root"))
+            .unwrap()
+    };
+    let pin = |expected: Revision| {
+        let family = family();
+        f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+            thread: wire_thread("root"),
+            pinned: true,
+            expected_family: identity_of(&family),
+            expected_revision: expected,
+        }))
+    };
+    // Given an archived family whose archive removal did not finish
+    let archive = family();
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(matches!(
+        rejected(
+            f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                thread: wire_thread("root"),
+                archived: true,
+                expected_family: identity_of(&archive),
+                expected_revision: archive.archive_revision,
+            }))
+        ),
+        WorkspaceRejection::StorageFailed { .. }
+    ));
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(f.detail("root").archived && files.path().exists());
+
+    // When a pin decided on an older pin revision arrives
+    let current = family().pin_revision;
+    let stale = Revision(current.0 + 5);
+    assert!(matches!(
+        rejected(pin(stale)),
+        WorkspaceRejection::Conflict { .. }
+    ));
+
+    // Then it is refused, and the attachments and the archive are as they were
+    assert!(files.path().exists(), "a refused request removes nothing");
+    assert!(f.detail("root").archived && !f.detail("root").pinned);
+
+    // And the current request restores the family, pinned, and finishes the removal
+    applied(pin(current));
+    assert!(!f.detail("root").archived && f.detail("root").pinned);
+    assert!(!files.path().exists());
+    runtime.remove_thread_attachments("root").unwrap();
+}

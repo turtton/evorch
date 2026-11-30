@@ -1086,7 +1086,9 @@ impl Service {
             && attachment_guard.is_some()
         {
             let id = Self::family_member(&document, &c.thread, &*deleted)?;
-            let key = Self::check_family(&document.sidebar, &id, &c.expected_family)?.key;
+            let current = Self::check_family(&document.sidebar, &id, &c.expected_family)?;
+            check_expected(c.expected_revision, Revision(current.pin_revision))?;
+            let key = current.key;
             let mut members = document
                 .sidebar
                 .family_members(&key)
