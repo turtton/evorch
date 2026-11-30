@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 pub const LANE_DELIVERY_PAGE_MAX: usize = 20;
 pub const LANE_DELIVERY_PAGE_BYTES: usize = 16 * 1024;
+/// Reserve the batch header, conditional headers and separators independently of
+/// the JSON references. This retains the original reference budget for PR notices.
+pub const LANE_DELIVERY_HEADER_RESERVE_BYTES: usize = 1024;
+/// Per forwarded user answer: presentation overhead excluding the raw text.
+pub const LANE_USER_ANSWER_FRAME_RESERVE_BYTES: usize = 128;
 pub const LANE_NO_PROGRESS_LIMIT: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

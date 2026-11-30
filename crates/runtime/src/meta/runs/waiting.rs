@@ -51,11 +51,14 @@ pub(in crate::meta) struct WaitArgs {
     mode: Option<WaitMode>,
 }
 
-/// Removes arguments that older transcripts taught models to send and that a
-/// wait now ignores, before schema validation: `timeout_ms`, from the time a
-/// wait had a deadline. Valid targetless modes also normalize to the implicit
-/// Any contract. The recorded tool call keeps the original input.
+/// Normalizes a meta call's arguments before schema validation. Every meta op
+/// first has empty strings and arrays for optional properties treated as
+/// omitted. Then, for a wait, it removes arguments that older transcripts
+/// taught models to send and that a wait now ignores: `timeout_ms`, from the
+/// time a wait had a deadline. Valid targetless modes also normalize to the
+/// implicit Any contract. The recorded tool call keeps the original input.
 pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
+    crate::meta::arguments::omit_empty_optional_arguments(name, input);
     if name == "wait"
         && let Some(object) = input.as_object_mut()
     {
