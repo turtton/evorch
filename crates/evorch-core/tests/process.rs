@@ -292,6 +292,48 @@ async fn foreground_web_health_handshake_rejection_and_sigterm_release_the_lock(
     drop(released);
 }
 
+#[tokio::test]
+async fn startup_reports_omitted_codex_api_protocol_on_stderr() {
+    let dir = test_socket_dir::SplitDir::new();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[providers.codex]\nprovider_type = \"openai-codex\"\n",
+    )
+    .unwrap();
+    let executable = dir.path().join("evorch-core");
+    std::fs::copy(
+        std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap(),
+        &executable,
+    )
+    .unwrap();
+    let guard_bundle = test_support::guard_bundle::bind_copy(&executable, "core").unwrap();
+
+    let output = tokio::process::Command::new(executable)
+        .args(["--config-dir", dir.path().to_str().unwrap()])
+        .env("XDG_STATE_HOME", dir.sockets().join("state"))
+        .env("XDG_RUNTIME_DIR", dir.sockets())
+        .env("EVORCH_PROCESS_GUARD_BUNDLE", guard_bundle)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
+        .current_dir(dir.path())
+        .output()
+        .await
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr.contains(
+            "provider type `openai-codex` は api protocol `openai-codex-responses` のみを\
+             サポートします (actual: anthropic-messages)。api_protocol を \
+             `openai-codex-responses` に変更してください"
+        ),
+        "core startup should report the omitted protocol's actionable rejection: {stderr}"
+    );
+}
+
 #[test]
 fn cold_spawned_real_core_adopts_launch_and_publishes_handshake_epoch() {
     use evorch_core::instance::{ConfigIdentity, LaunchGuard};
