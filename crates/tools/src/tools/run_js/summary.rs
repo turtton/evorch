@@ -18,10 +18,11 @@
 //! for each call, so the model learns about failures, writes and checker warnings
 //! even when the program discarded the call results.
 
+use secret_guard::{FixedPointText, SecretRedactor, json_redacted, redact_text_to_fixed_point};
 use serde_json::{Value, json};
 
 use super::serve::{Ending, Failure, Run};
-use crate::result::{CutOffTold, ToolResult};
+use crate::result::{CutOffTold, ProducerRedactions, ToolResult};
 
 /// Detail larger than the executor's 16 KiB ceiling would be dropped entirely.
 const DETAIL_BUDGET_BYTES: usize = 12 * 1024;
@@ -52,6 +53,30 @@ const FAILURE_BYTES: usize = 16 * 1024;
 const NOTES_BYTES: usize = 8 * 1024;
 const DRAIN_NOTE_CHARS: usize = 1000;
 
+struct Display {
+    redactor: SecretRedactor,
+    notes: ProducerRedactions,
+}
+
+impl Display {
+    fn redact(&mut self, text: &str) -> String {
+        self.notes
+            .text(redact_text_to_fixed_point(&self.redactor, text))
+    }
+
+    fn line(&mut self, text: &str, chars: usize) -> String {
+        self.notes.text(redacted_line(&self.redactor, text, chars))
+    }
+
+    fn before_cut(&mut self, text: String, bytes: usize) -> String {
+        if text.len() > bytes {
+            self.redact(&text)
+        } else {
+            text
+        }
+    }
+}
+
 /// `text` cut to at most `max` bytes on a character boundary, and how many bytes it lost.
 fn cut_to(text: &str, max: usize) -> (&str, usize) {
     if text.len() <= max {
@@ -77,20 +102,51 @@ run them there, with the output going to a file if run_js should read it afterwa
 }
 
 pub(super) fn finish(
-    mut state: Run,
+    state: Run,
     ending: Ending,
     stderr: &str,
     timeout_ms: u64,
     limits: &config::RunJsConfig,
 ) -> ToolResult {
+    finish_with_redactor(
+        state,
+        ending,
+        stderr,
+        timeout_ms,
+        limits,
+        SecretRedactor::from_env(),
+    )
+}
+
+fn finish_with_redactor(
+    mut state: Run,
+    ending: Ending,
+    stderr: &str,
+    timeout_ms: u64,
+    limits: &config::RunJsConfig,
+    redactor: SecretRedactor,
+) -> ToolResult {
     state.calls.sort_by_key(|call| call.seq);
     state.failures.sort_by_key(|failure| failure.seq);
     let mut content = String::new();
-    let summary = summary_line(&state);
-    // Neither of these depends on the failure list, which leaves reasons out.
-    for notice in [cut_off_notice(&state), failed_calls_notice(&state)]
-        .into_iter()
-        .flatten()
+    let mut display = Display {
+        redactor,
+        notes: std::mem::take(&mut state.worker_error_redactions),
+    };
+    // Each command head also appears in detail, including those beyond the
+    // summary list's item limit.
+    for cut in &state.cut_off {
+        display.notes.include(&cut.command);
+    }
+    let failures = failure_list(&state.failures, &mut display);
+    let cut_off = cut_off_list(&state);
+    let summary = summary_line(&state, &failures, cut_off.as_deref(), &mut display);
+    for notice in [
+        cut_off_notice(&state, cut_off.as_deref()),
+        failed_calls_notice(&state, &failures),
+    ]
+    .into_iter()
+    .flatten()
     {
         content.push_str(&notice);
         content.push('\n');
@@ -101,8 +157,11 @@ pub(super) fn finish(
     let output_room = CAPTURE_BYTES
         .saturating_sub(content.len() + summary.len() + RETURN_BYTES + FAILURE_BYTES + NOTES_BYTES);
     let output = std::mem::take(&mut state.output);
-    let (kept, cut_here) = cut_to(&output, output_room);
     let output_bytes = output.len();
+    // Treat all retained frames as one text, not as independent messages.
+    // Protection across the earlier physical capture boundary is separate.
+    let output = display.before_cut(output, output_room);
+    let (kept, cut_here) = cut_to(&output, output_room);
     let dropped = state.output_dropped.saturating_add(cut_here as u64);
     content.push_str(kept);
     if !kept.is_empty() && !content.ends_with('\n') {
@@ -145,15 +204,20 @@ pub(super) fn finish(
                 let failed = if error.stack.trim().is_empty() {
                     message
                 } else {
-                    format!("{message}\n{}", error.stack.trim_end())
+                    let mut full = format!("{message}\n{}", error.stack);
+                    if full.trim_end().len() != full.len() {
+                        full = display.redact(&full);
+                        full.truncate(full.trim_end().len());
+                    }
+                    full
                 };
-                failure = Some(bounded_failure(failed));
+                failure = Some(bounded_failure(failed, &mut display));
             } else if timed_out {
                 failure = Some(timeout_message(timeout_ms, limits));
             } else if !value.is_null() {
-                let text = match &value {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
+                let text = match value {
+                    Value::String(text) => display.before_cut(text, RETURN_BYTES),
+                    other => display.notes.text(json_redacted(&display.redactor, &other)),
                 };
                 return_bytes = text.len();
                 content.push_str("=> ");
@@ -170,19 +234,23 @@ pub(super) fn finish(
             }
         }
         Ending::Failed(reason) => {
-            let stderr = if stderr.is_empty() {
+            let trimmed = stderr.trim();
+            let stderr = if trimmed.is_empty() {
                 String::new()
+            } else if trimmed.len() != stderr.len() {
+                // A configured value can include the whitespace we are about to discard.
+                format!(" (worker stderr: {})", display.redact(stderr).trim())
             } else {
                 format!(" (worker stderr: {stderr})")
             };
-            failure = Some(bounded_failure(format!("{reason}{stderr}")));
+            failure = Some(bounded_failure(format!("{reason}{stderr}"), &mut display));
         }
     }
     if let Some(error) = &state.drain_error {
         let note = format!(
             "run_js could not confirm that the commands it started have stopped ({}); \
 treat their effects as unknown",
-            one_line(error, DRAIN_NOTE_CHARS)
+            display.line(error, DRAIN_NOTE_CHARS)
         );
         failure = Some(match failure {
             Some(existing) => format!("{existing}\n{note}"),
@@ -209,7 +277,8 @@ treat their effects as unknown",
     } else {
         ToolResult::success(content)
     };
-    let result = result.with_detail(detail);
+    let mut result = result.with_detail(detail);
+    display.notes.apply(&mut result);
     if state.cut_off.is_empty() {
         return result;
     }
@@ -227,8 +296,10 @@ treat their effects as unknown",
 
 /// A failure text cut to what the result reserves for it, so it cannot crowd out the
 /// summary line.
-fn bounded_failure(text: String) -> String {
-    let (kept, cut) = cut_to(&text, FAILURE_BYTES - 2 * DRAIN_NOTE_CHARS);
+fn bounded_failure(text: String, display: &mut Display) -> String {
+    let limit = FAILURE_BYTES - 2 * DRAIN_NOTE_CHARS;
+    let text = display.before_cut(text, limit);
+    let (kept, cut) = cut_to(&text, limit);
     if cut == 0 {
         return text;
     }
@@ -239,15 +310,15 @@ fn bounded_failure(text: String) -> String {
 /// `run_js` call an error (the program may have handled it), so it is stated where
 /// the model reads first instead of only in the summary line at the end. The GUI
 /// reads the last line and the last `=> ` line, so a leading line does not affect it.
-fn failed_calls_notice(state: &Run) -> Option<String> {
+fn failed_calls_notice(state: &Run, reasons: &str) -> Option<String> {
     let failed = state.calls.iter().filter(|call| call.is_error).count();
     if failed == 0 {
         return None;
     }
-    let reasons = if state.failures.is_empty() {
+    let reasons = if reasons.is_empty() {
         String::new()
     } else {
-        format!(": {}", failure_list(&state.failures))
+        format!(": {reasons}")
     };
     Some(format!(
         "{failed} of {} tool calls failed{reasons}",
@@ -275,7 +346,7 @@ fn cut_off_list(state: &Run) -> Option<String> {
             format!(
                 "shell #{} `{}`",
                 cut.seq,
-                one_line(&cut.command, COMMAND_CHARS)
+                one_line(&cut.command.text, COMMAND_CHARS)
             )
         })
         .collect();
@@ -285,8 +356,8 @@ fn cut_off_list(state: &Run) -> Option<String> {
     Some(parts.join("; "))
 }
 
-fn cut_off_notice(state: &Run) -> Option<String> {
-    let list = cut_off_list(state)?;
+fn cut_off_notice(state: &Run, list: Option<&str>) -> Option<String> {
+    let list = list?;
     let count = state.cut_off.len();
     Some(format!(
         "{count} shell command{} cut off when the program ended and may have partly run: {list}",
@@ -341,22 +412,27 @@ fn cut_off_receipt_requires_the_sanitized_summary_to_survive_limiting() {
 const CEILING_NOTES: [&str; 2] = ["\n[Output artifact: ", "\n[Output truncated;"];
 
 /// One line, however much went wrong: reasons are cut and listed up to a limit.
-fn summary_line(state: &Run) -> String {
+fn summary_line(
+    state: &Run,
+    failures: &str,
+    cut_off: Option<&str>,
+    display: &mut Display,
+) -> String {
     let failed = state.calls.iter().filter(|call| call.is_error).count();
     let mut line = format!("[run_js: {} calls, {failed} failed", state.calls.len());
-    if !state.failures.is_empty() {
-        line.push_str(&format!(" ({})", failure_list(&state.failures)));
+    if !failures.is_empty() {
+        line.push_str(&format!(" ({failures})"));
     }
-    if let Some(list) = cut_off_list(state) {
+    if let Some(list) = cut_off {
         line.push_str(&format!("; cut off, may have partly run: {list}"));
     }
     if !state.written.is_empty() {
-        line.push_str(&format!("; wrote: {}", join_paths(&state.written)));
+        line.push_str(&format!("; wrote: {}", join_paths(&state.written, display)));
     }
     if !state.uncertain.is_empty() {
         line.push_str(&format!(
             "; may have changed: {}",
-            join_paths(&state.uncertain)
+            join_paths(&state.uncertain, display)
         ));
     }
     if !state.warnings.is_empty() {
@@ -364,7 +440,7 @@ fn summary_line(state: &Run) -> String {
             .warnings
             .iter()
             .take(LISTED_WARNINGS)
-            .map(|(seq, name, text)| format!("{name} #{seq}: {}", one_line(text, REASON_CHARS)))
+            .map(|(seq, name, text)| format!("{name} #{seq}: {}", display.line(text, REASON_CHARS)))
             .collect();
         let more = state.warnings.len().saturating_sub(LISTED_WARNINGS);
         let more = if more > 0 {
@@ -378,7 +454,7 @@ fn summary_line(state: &Run) -> String {
     line
 }
 
-fn failure_list(failures: &[Failure]) -> String {
+fn failure_list(failures: &[Failure], display: &mut Display) -> String {
     let mut parts: Vec<String> = failures
         .iter()
         .take(LISTED_FAILURES)
@@ -387,7 +463,7 @@ fn failure_list(failures: &[Failure]) -> String {
                 "{} #{}: {}",
                 failure.name,
                 failure.seq,
-                one_line(&failure.reason, REASON_CHARS)
+                display.line(&failure.reason, REASON_CHARS)
             )
         })
         .collect();
@@ -401,19 +477,20 @@ fn failure_list(failures: &[Failure]) -> String {
 /// [`PATH_CHARS`] characters and [`PATHS_BYTES`] bytes in all, the rest counted. Every list
 /// of the line has such a bound, so the line stays far below the preview the output
 /// ceiling keeps of the end of a long result; the full lists are in the detail.
-fn join_paths(paths: &std::collections::BTreeSet<String>) -> String {
+fn join_paths(paths: &std::collections::BTreeSet<String>, display: &mut Display) -> String {
     let mut shown = String::new();
     let mut listed = 0;
     for path in paths.iter().take(LISTED_PATHS) {
-        let path = one_line(path, PATH_CHARS);
+        let path = redacted_line(&display.redactor, path, PATH_CHARS);
         let separator = if shown.is_empty() { 0 } else { 2 };
-        if listed > 0 && shown.len() + separator + path.len() > PATHS_BYTES {
+        if listed > 0 && shown.len() + separator + path.text.len() > PATHS_BYTES {
             break;
         }
         if separator > 0 {
             shown.push_str(", ");
         }
-        shown.push_str(&path);
+        display.notes.include(&path);
+        shown.push_str(&path.text);
         listed += 1;
     }
     if paths.len() > listed {
@@ -422,19 +499,24 @@ fn join_paths(paths: &std::collections::BTreeSet<String>) -> String {
     shown
 }
 
+pub(super) fn redacted_line(redactor: &SecretRedactor, text: &str, limit: usize) -> FixedPointText {
+    let mut safe = redact_text_to_fixed_point(redactor, text);
+    safe.text = one_line(&safe.text, limit);
+    safe
+}
+
 /// `text` on one line, control characters flattened and the length bounded.
-pub(super) fn one_line(text: &str, limit: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= limit {
-        return flat;
+fn one_line(text: &str, limit: usize) -> String {
+    let mut chars = text
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut flat: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        flat.push('…');
     }
-    let mut cut: String = flat.chars().take(limit).collect();
-    cut.push('…');
-    cut
+    flat
 }
 
 fn run_detail(
@@ -449,7 +531,7 @@ fn run_detail(
     let cut_off: Vec<Value> = state
         .cut_off
         .iter()
-        .map(|cut| json!({"seq": cut.seq, "command": cut.command}))
+        .map(|cut| json!({"seq": cut.seq, "command": cut.command.text}))
         .collect();
     let calls_value = |keep_paths: bool, limit: usize| -> Vec<Value> {
         state
@@ -504,6 +586,7 @@ mod tests {
     use super::*;
     use crate::tools::run_js::protocol::JsError;
     use crate::tools::run_js::serve::Recorded;
+    use crate::tools::run_js::serve::command_head;
 
     fn done(value: Value) -> Ending {
         Ending::Done {
@@ -680,7 +763,11 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
     fn cut_off(seq: u32, command: &str) -> super::super::serve::CutOff {
         super::super::serve::CutOff {
             seq,
-            command: command.into(),
+            command: FixedPointText {
+                text: command.into(),
+                replacements: 0,
+                omitted: false,
+            },
         }
     }
 
@@ -823,10 +910,6 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         state
             .warnings
             .extend((1..=10).map(|seq| (seq, "edit".to_owned(), "w".repeat(1000))));
-        let line = summary_line(&state);
-        assert!(line.len() <= SUMMARY_LINE_MAX_BYTES, "{} bytes", line.len());
-        assert!(line.ends_with(']') && !line.contains('\n'));
-
         // At that size, and after a huge output, the output ceiling still keeps the whole
         // line, which is what lets the host rely on it.
         state.output = "x\n".repeat(400_000);
@@ -837,6 +920,9 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
             1000,
             &config::RunJsConfig::default(),
         );
+        let line = result.content.lines().last().unwrap().to_owned();
+        assert!(line.len() <= SUMMARY_LINE_MAX_BYTES, "{} bytes", line.len());
+        assert!(line.ends_with(']') && line.starts_with("[run_js: "));
         let limited = crate::output::limit_result(result);
         assert!(limited.content.contains("[Output artifact: "));
         assert!(
@@ -1163,11 +1249,224 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
             state.calls.push(call);
             state.failures.push(failure);
         }
-        let line = summary_line(&state);
+        let shown = finish(
+            state,
+            done(Value::Null),
+            "",
+            1000,
+            &config::RunJsConfig::default(),
+        );
+        let line = shown.content.lines().last().unwrap();
         assert!(!line.contains('\n'));
         assert!(line.contains("+3 more"), "{line}");
         assert!(line.len() < 1200, "{} bytes", line.len());
         assert!(line.ends_with(']'));
+    }
+
+    #[test]
+    fn return_window_uses_safe_bytes_and_layout() {
+        let sample = ["gh", "p_", &"d".repeat(36)].concat();
+        let tag = "[REDACTED:github-token]";
+        for string in [true, false] {
+            for room in [0, 50] {
+                let prefix = "x".repeat(RETURN_BYTES - room);
+                // The raw value crosses the limit in the first case but fits in the second.
+                let text = format!("{prefix}\n{sample}界");
+                let expected = format!("{prefix}\n{tag}界");
+                let (raw, safe) = if string {
+                    (json!(text), expected)
+                } else {
+                    (json!([text]), json!([expected]).to_string())
+                };
+                let result = finish(
+                    Run::default(),
+                    done(raw),
+                    "",
+                    1000,
+                    &config::RunJsConfig::default(),
+                );
+                let detail = &result.detail.as_ref().unwrap()["run_js"];
+                let layout = &detail["layout"];
+                let start = layout["returned"][0].as_u64().unwrap() as usize;
+                let end = layout["returned"][1].as_u64().unwrap() as usize;
+                assert!(
+                    result.content.is_char_boundary(start) && result.content.is_char_boundary(end),
+                    "invalid slice"
+                );
+                assert!(
+                    layout["bytes"].as_u64() == Some(result.content.len() as u64),
+                    "layout bytes mismatch"
+                );
+                let unchanged = string && room > 0;
+                let shown = if unchanged {
+                    format!("{prefix}\n{sample}界")
+                } else {
+                    safe
+                };
+                let (kept, dropped) = cut_to(&shown, RETURN_BYTES);
+                assert!(
+                    detail["return_bytes"].as_u64() == Some(shown.len() as u64),
+                    "wrong safe return_bytes"
+                );
+                assert!(
+                    result.content[start..end].starts_with(kept),
+                    "invalid return layout"
+                );
+                assert!(
+                    result.has_agent_redactions() != unchanged,
+                    "wrong producer flag"
+                );
+                assert!(
+                    unchanged || !result.content.contains(&sample),
+                    "raw secret in return"
+                );
+                assert!(
+                    dropped == 0
+                        || result.content[start..end]
+                            .ends_with(&format!("{dropped} bytes dropped]")),
+                    "wrong drop count"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_head_and_stack_are_protected_before_shortening() {
+        let sample = ["gh", "p_", &"e".repeat(36)].concat();
+        let head = command_head(&json!({"command":format!("{} {sample}", "x".repeat(56))}));
+        let stack = format!(
+            "{}\n{sample}\n{}",
+            "s".repeat(FAILURE_BYTES - 2 * DRAIN_NOTE_CHARS - 15),
+            "a".repeat(50)
+        );
+        let state = Run {
+            cut_off: vec![super::super::serve::CutOff {
+                seq: 1,
+                command: head,
+            }],
+            ..Run::default()
+        };
+        let mut result = finish(
+            state,
+            Ending::Done {
+                value: Value::Null,
+                error: Some(JsError {
+                    message: "failed".into(),
+                    stack,
+                }),
+                timed_out: false,
+            },
+            "",
+            1000,
+            &config::RunJsConfig::default(),
+        );
+        assert!(result.has_agent_redactions(), "missing producer flag");
+        assert!(
+            !result.content.contains(&sample[..8]),
+            "credential fragment in failure"
+        );
+        assert!(
+            result
+                .cut_off_told()
+                .is_some_and(|told| result.content.ends_with(&told.summary_line)),
+            "receipt does not match result"
+        );
+        result.redact_for_agent();
+        assert!(
+            acknowledged_cut_off(&result) == [1],
+            "safe receipt was not accepted"
+        );
+    }
+
+    #[test]
+    fn retained_console_frames_are_joined_before_the_display_cut() {
+        let sample = ["gh", "p_", &"f".repeat(36)].concat();
+        let room = CAPTURE_BYTES
+            - "[run_js: 0 calls, 0 failed]".len()
+            - RETURN_BYTES
+            - FAILURE_BYTES
+            - NOTES_BYTES;
+        let mut state = Run::default();
+        state.push_output(&format!("{}\n{}", "x".repeat(room - 9), &sample[..5]));
+        state.push_output(&format!("{}{}", &sample[5..], " more".repeat(20)));
+        let result = finish(
+            state,
+            done(Value::Null),
+            "",
+            1000,
+            &config::RunJsConfig::default(),
+        );
+        assert!(
+            result.has_agent_redactions(),
+            "missing console producer flag"
+        );
+        assert!(
+            !result.content.contains(&sample[..8]),
+            "credential fragment in console"
+        );
+        assert!(
+            result.content.contains("output truncated by run_js"),
+            "display cut did not occur"
+        );
+    }
+
+    #[test]
+    fn omitted_return_is_distinct_and_keeps_receipts_conservative() {
+        let value = json!({"return":"local fixture spanning JSON syntax"});
+        let redactor = SecretRedactor::with_known_values([value.to_string()]);
+        let state = Run {
+            cut_off: vec![cut_off(1, "cargo check")],
+            ..Default::default()
+        };
+        let mut shown = finish_with_redactor(
+            state,
+            done(value),
+            "",
+            1000,
+            &config::RunJsConfig::default(),
+            redactor,
+        );
+        assert!(
+            shown
+                .content
+                .lines()
+                .any(|line| line == "=> [Tool output omitted]"),
+            "omission looks like a null or empty return"
+        );
+        assert!(
+            shown.has_agent_redactions() && shown.agent_body_omitted(),
+            "missing omission facts"
+        );
+        shown.redact_for_agent();
+        assert!(
+            acknowledged_cut_off(&shown).is_empty(),
+            "omission bypassed the existing receipt veto"
+        );
+    }
+
+    #[test]
+    fn stderr_preserves_known_value_context_until_display_trimming() {
+        let known = ["\t", "worker fixture message", "\n"].concat();
+        let shown = finish_with_redactor(
+            Run::default(),
+            Ending::Failed("worker stopped".into()),
+            &known,
+            1000,
+            &config::RunJsConfig::default(),
+            SecretRedactor::with_known_values([known.clone()]),
+        );
+        assert!(
+            shown.has_agent_redactions(),
+            "stderr lost its redaction fact"
+        );
+        assert!(
+            !shown.content.contains(known.trim()),
+            "trim exposed part of a known stderr value"
+        );
+        assert!(
+            shown.content.contains("worker stderr: [REDACTED:"),
+            "missing protected stderr"
+        );
     }
 
     #[test]

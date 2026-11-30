@@ -96,8 +96,17 @@ impl Tool for Grep {
 
         let metadata = tokio::fs::metadata(path).await.map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
+                let shown = if path.chars().nth(512).is_some() {
+                    secret_guard::redact_text_to_fixed_point(
+                        &secret_guard::SecretRedactor::from_env(),
+                        path,
+                    )
+                    .text
+                } else {
+                    path.to_owned()
+                };
                 ToolError::PathNotFound {
-                    path: path.chars().take(512).collect(),
+                    path: shown.chars().take(512).collect(),
                 }
             } else {
                 ToolError::Io {

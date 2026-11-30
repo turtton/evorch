@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use secret_guard::{FixedPointText, SecretRedactor};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
@@ -27,6 +28,7 @@ use tokio::time::Instant;
 use super::protocol::{self, HostMessage, JsError, WorkerMessage};
 use super::worker::WorkerConnection;
 use super::{CALLABLE_TOOLS, ChildCall, ChildOutcome, RunJsHost, call_paths};
+use crate::result::ProducerRedactions;
 
 /// Bytes of printed output the host keeps; the executor then bounds what the
 /// model sees.
@@ -61,7 +63,7 @@ pub(super) struct Recorded {
 pub(super) struct CutOff {
     pub seq: u32,
     /// The start of the command, on one line.
-    pub command: String,
+    pub command: FixedPointText,
 }
 
 pub(super) struct Failure {
@@ -87,10 +89,12 @@ pub(super) struct Run {
     /// Set when the commands the program started could not be confirmed stopped.
     pub drain_error: Option<String>,
     pub limit_hit: Option<&'static str>,
+    pub worker_error_redactions: ProducerRedactions,
+    pub done_line_bytes: usize,
 }
 
 impl Run {
-    fn push_output(&mut self, text: &str) {
+    pub(super) fn push_output(&mut self, text: &str) {
         let room = MAX_OUTPUT_BYTES.saturating_sub(self.output.len());
         if text.len() <= room {
             self.output.push_str(text);
@@ -233,12 +237,12 @@ struct Pending {
 /// Characters of a shell command kept to name it.
 const COMMAND_HEAD_CHARS: usize = 60;
 
-fn command_head(args: &Value) -> String {
+pub(super) fn command_head(args: &Value) -> FixedPointText {
     let command = args
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    super::summary::one_line(command, COMMAND_HEAD_CHARS)
+    super::summary::redacted_line(&SecretRedactor::from_env(), command, COMMAND_HEAD_CHARS)
 }
 
 /// A page of a file as a `read` names it: path, first line, byte within that line.
@@ -282,7 +286,7 @@ struct InFlight {
     name: String,
     paths: Vec<String>,
     /// For `shell`: the start of its command.
-    command: Option<String>,
+    command: Option<FixedPointText>,
 }
 
 /// Starts calls in program order: a Shared call may start while only Shared calls
@@ -481,11 +485,16 @@ pub(super) async fn serve(
                         break Ending::Done { value: Value::Null, error: None, timed_out: true };
                     }
                     Ok(None) => break Ending::Failed("the JS worker exited without finishing".into()),
-                    Err(error) => break Ending::Failed(format!("the JS worker sent an invalid message: {}", super::summary::one_line(&error.to_string(), 200))),
+                    Err(error) => {
+                        let safe = super::summary::redacted_line(&SecretRedactor::from_env(), &error.to_string(), 200);
+                        let reason = state.worker_error_redactions.text(safe);
+                        break Ending::Failed(format!("the JS worker sent an invalid message: {reason}"));
+                    }
                 };
                 match message {
                     WorkerMessage::Output { text } => state.push_output(&text),
                     WorkerMessage::Done { value, error, timed_out } => {
+                        state.done_line_bytes = line_bytes;
                         break Ending::Done { value, error, timed_out };
                     }
                     WorkerMessage::ToolCall { id, name, args } => {
