@@ -300,19 +300,28 @@ async fn startup_reports_omitted_codex_api_protocol_on_stderr() {
         "[providers.codex]\nprovider_type = \"openai-codex\"\n",
     )
     .unwrap();
-    let executable = dir.path().join("evorch-core");
-    std::fs::copy(
-        std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap(),
-        &executable,
-    )
-    .unwrap();
-    let guard_bundle = test_support::guard_bundle::bind_copy(&executable, "core").unwrap();
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let executable = dir.path().join("evorch-core");
+        std::fs::copy(
+            std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap(),
+            &executable,
+        )
+        .unwrap();
+        let guard_bundle = test_support::guard_bundle::bind_copy(&executable, "core").unwrap();
+        let mut command = tokio::process::Command::new(executable);
+        command.env("EVORCH_PROCESS_GUARD_BUNDLE", guard_bundle);
+        command
+    };
 
-    let output = tokio::process::Command::new(executable)
+    #[cfg(not(target_os = "linux"))]
+    let mut command =
+        tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_evorch-core").unwrap());
+
+    let output = command
         .args(["--config-dir", dir.path().to_str().unwrap()])
         .env("XDG_STATE_HOME", dir.sockets().join("state"))
         .env("XDG_RUNTIME_DIR", dir.sockets())
-        .env("EVORCH_PROCESS_GUARD_BUNDLE", guard_bundle)
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             test_support::absent_user_bus(dir.sockets()),
