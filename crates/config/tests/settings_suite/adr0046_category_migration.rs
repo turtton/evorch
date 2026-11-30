@@ -201,30 +201,105 @@ fn an_inactive_profile_with_a_retired_category_is_refused_too() {
     assert!(error.contains("deep"), "{error}");
 }
 
-/// Validates a migration candidate the way startup loads it: strict, no environment layer, the
-/// user layer (`config.toml` and `config.d`) and each project directory's layer, and every
-/// role profile in turn. Ignored by default; run it with the candidate's locations:
-/// `EVORCH_CANDIDATE_CONFIG_DIR=<dir> EVORCH_CANDIDATE_PROJECT_DIRS=<dir>:<dir> cargo nextest run
-/// -p config --run-ignored only -E 'test(a_migration_candidate)'`.
-#[test]
-#[ignore = "reads the candidate named by EVORCH_CANDIDATE_CONFIG_DIR"]
-fn a_migration_candidate_loads_strictly_like_startup() {
-    let directory = std::path::PathBuf::from(
-        std::env::var_os("EVORCH_CANDIDATE_CONFIG_DIR").expect("EVORCH_CANDIDATE_CONFIG_DIR"),
-    );
-    let projects: Vec<Option<std::path::PathBuf>> = std::env::var("EVORCH_CANDIDATE_PROJECT_DIRS")
-        .map(|list| {
-            list.split(':')
-                .filter(|path| !path.is_empty())
-                .map(|path| Some(path.into()))
-                .collect()
-        })
-        .unwrap_or_default();
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// The files the loader reads from one layer directory, as paths relative to it: the main
+/// `config.toml` and the `config.d/*.toml` drop-ins that exist.
+fn layer_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if dir.join("config.toml").is_file() {
+        files.push(PathBuf::from("config.toml"));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir.join("config.d")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+                && path.is_file()
+            {
+                files.push(PathBuf::from("config.d").join(entry.file_name()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn is_blank(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.trim().is_empty())
+}
+
+fn require_directory(label: &str, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{label} must be an absolute path: {}",
+            path.display()
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!("{label} is not a directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+/// The project directories named by `EVORCH_CANDIDATE_PROJECT_DIRS`; none when it is unset or empty.
+fn parse_project_dirs(value: Option<OsString>) -> Vec<PathBuf> {
+    value
+        .filter(|list| !list.is_empty())
+        .map(|list| std::env::split_paths(&list).collect())
+        .unwrap_or_default()
+}
+
+/// Checks a migration candidate the way startup would load it, and that the check looked at
+/// something: the candidate must hold, at the same places, every file the loader reads from the
+/// backup (`config.toml`, `config.d/*.toml`), and each project must have a layer file. Then the
+/// strict loader (no environment layer) reads it for the user layer alone and for each project,
+/// with every role profile selected in turn.
+fn check_candidate(backup: &Path, candidate: &Path, projects: &[PathBuf]) -> Result<(), String> {
+    require_directory("backup", backup)?;
+    require_directory("candidate", candidate)?;
+    if backup.canonicalize().ok() == candidate.canonicalize().ok() {
+        return Err(format!(
+            "the candidate is the backup itself: {}",
+            candidate.display()
+        ));
+    }
+    let expected = layer_files(backup);
+    if expected.is_empty() {
+        return Err(format!(
+            "the backup has no file the loader reads (looked for config.toml and config.d/*.toml under {})",
+            backup.display()
+        ));
+    }
+    let mut problems = Vec::new();
+    for relative in &expected {
+        let path = candidate.join(relative);
+        if !path.is_file() {
+            problems.push(format!("missing in the candidate: {}", path.display()));
+        } else if is_blank(&path) && !is_blank(&backup.join(relative)) {
+            problems.push(format!("empty in the candidate: {}", path.display()));
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    for project in projects {
+        require_directory("project", project)?;
+        let layer = project.join(config::PROJECT_CONFIG_DIR);
+        if layer_files(&layer).is_empty() {
+            return Err(format!(
+                "the project has no layer file (looked for config.toml and config.d/*.toml under {}); list only projects that have one",
+                layer.display()
+            ));
+        }
+    }
     let mut failures = Vec::new();
-    for project_dir in std::iter::once(None).chain(projects) {
+    for project_dir in std::iter::once(None).chain(projects.iter().map(Some)) {
         let options = |overrides: Option<toml::Value>| LoadOptions {
-            user_config_dir: Some(directory.clone()),
-            project_dir: project_dir.clone(),
+            user_config_dir: Some(candidate.to_path_buf()),
+            project_dir: project_dir.cloned(),
             read_env: false,
             cli_overrides: overrides,
             ..Default::default()
@@ -241,5 +316,202 @@ fn a_migration_candidate_loads_strictly_like_startup() {
             }
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+/// Runs [`check_candidate`] on the locations named by the environment, for the check before a
+/// switch: `EVORCH_CANDIDATE_BACKUP_DIR` (the current user config directory),
+/// `EVORCH_CANDIDATE_CONFIG_DIR` (the migrated copy of it) and, when projects have a layer,
+/// `EVORCH_CANDIDATE_PROJECT_DIRS` (their roots, separated like `PATH`); all absolute.
+#[test]
+#[ignore = "reads the locations named by EVORCH_CANDIDATE_BACKUP_DIR and EVORCH_CANDIDATE_CONFIG_DIR"]
+fn a_migration_candidate_loads_strictly_like_startup() {
+    let directory = |name: &str| {
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
+    };
+    let projects = parse_project_dirs(std::env::var_os("EVORCH_CANDIDATE_PROJECT_DIRS"));
+    if let Err(problems) = check_candidate(
+        &directory("EVORCH_CANDIDATE_BACKUP_DIR"),
+        &directory("EVORCH_CANDIDATE_CONFIG_DIR"),
+        &projects,
+    ) {
+        panic!("{problems}");
+    }
+}
+
+struct Layout {
+    _root: tempfile::TempDir,
+    backup: PathBuf,
+    candidate: PathBuf,
+    project: PathBuf,
+}
+
+/// A backup and its migrated copy with a drop-in each, and a project that selects a profile.
+fn layout(before: &str, after: &str) -> Layout {
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().canonicalize().unwrap().join(name);
+    let (backup, candidate, project) = (path("backup"), path("candidate"), path("project"));
+    for (directory, main) in [(&backup, before), (&candidate, after)] {
+        std::fs::create_dir_all(directory.join("config.d")).unwrap();
+        std::fs::write(directory.join("config.toml"), fixture(main)).unwrap();
+        std::fs::write(
+            directory.join("config.d/50-extra.toml"),
+            "[tools.run_js]\nenabled = true\n",
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(project.join(config::PROJECT_CONFIG_DIR)).unwrap();
+    std::fs::write(
+        project.join(config::PROJECT_CONFIG_DIR).join("config.toml"),
+        "version = 3\nrole_profile = \"default\"\n",
+    )
+    .unwrap();
+    Layout {
+        _root: root,
+        backup,
+        candidate,
+        project,
+    }
+}
+
+#[test]
+fn a_migrated_candidate_passes_with_drop_ins_and_a_project_layer() {
+    for (before, after) in [
+        ("normal.before.toml", "normal.after.toml"),
+        ("gpt-kimi.before.toml", "gpt-kimi.after.toml"),
+    ] {
+        let layout = layout(before, after);
+        check_candidate(&layout.backup, &layout.candidate, &[]).expect(after);
+        check_candidate(
+            &layout.backup,
+            &layout.candidate,
+            std::slice::from_ref(&layout.project),
+        )
+        .expect(after);
+    }
+}
+
+#[test]
+fn a_candidate_that_still_names_a_retired_category_fails_in_every_layer() {
+    let layout = layout("normal.before.toml", "normal.before.toml");
+    let error = check_candidate(
+        &layout.backup,
+        &layout.candidate,
+        std::slice::from_ref(&layout.project),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("unknown category") && error.contains("deep"),
+        "{error}"
+    );
+
+    let layout = layout_with_dropin("[tools.run_js]\nscopes = [\"worker:deep\"]\n");
+    let error = check_candidate(&layout.backup, &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("worker:deep"), "{error}");
+}
+
+fn layout_with_dropin(dropin: &str) -> Layout {
+    let layout = layout("normal.before.toml", "normal.after.toml");
+    std::fs::write(layout.candidate.join("config.d/50-extra.toml"), dropin).unwrap();
+    layout
+}
+
+#[test]
+fn a_candidate_without_the_files_the_loader_reads_does_not_pass() {
+    let layout = layout("normal.before.toml", "normal.after.toml");
+    let empty = layout.candidate.parent().unwrap().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let error = check_candidate(&layout.backup, &empty, &[]).unwrap_err();
+    assert!(
+        error.contains("missing in the candidate") && error.contains("config.toml"),
+        "{error}"
+    );
+
+    // The directory above the candidate holds `candidate/config.toml`, not `config.toml`.
+    let error =
+        check_candidate(&layout.backup, layout.candidate.parent().unwrap(), &[]).unwrap_err();
+    assert!(error.contains("missing in the candidate"), "{error}");
+
+    std::fs::remove_file(layout.candidate.join("config.d/50-extra.toml")).unwrap();
+    let error = check_candidate(&layout.backup, &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("50-extra.toml"), "{error}");
+    std::fs::write(layout.candidate.join("config.d/50-extra.toml"), "\n").unwrap();
+    let error = check_candidate(&layout.backup, &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("empty in the candidate"), "{error}");
+
+    std::fs::write(
+        layout.candidate.join("config.d/50-extra.toml"),
+        "version = 3\n",
+    )
+    .unwrap();
+    std::fs::write(layout.candidate.join("config.toml"), "").unwrap();
+    let error = check_candidate(&layout.backup, &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("empty in the candidate"), "{error}");
+}
+
+#[test]
+fn a_backup_without_loader_files_or_the_backup_itself_is_not_a_check() {
+    let layout = layout("normal.before.toml", "normal.after.toml");
+    let empty = layout.candidate.parent().unwrap().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let error = check_candidate(&empty, &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("backup has no file"), "{error}");
+    let error = check_candidate(&layout.backup, &layout.backup, &[]).unwrap_err();
+    assert!(error.contains("the backup itself"), "{error}");
+}
+
+#[test]
+fn a_project_without_a_layer_file_is_refused_not_skipped() {
+    let layout = layout("normal.before.toml", "normal.after.toml");
+    let bare = layout.candidate.parent().unwrap().join("bare");
+    std::fs::create_dir_all(bare.join(config::PROJECT_CONFIG_DIR)).unwrap();
+    let error = check_candidate(
+        &layout.backup,
+        &layout.candidate,
+        std::slice::from_ref(&bare),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("no layer file") && error.contains(".agents/evorch"),
+        "{error}"
+    );
+    let error = check_candidate(
+        &layout.backup,
+        &layout.candidate,
+        &[layout.project.clone(), bare],
+    )
+    .unwrap_err();
+    assert!(error.contains("no layer file"), "{error}");
+
+    let missing = layout.candidate.parent().unwrap().join("no-such-project");
+    let error = check_candidate(&layout.backup, &layout.candidate, &[missing]).unwrap_err();
+    assert!(error.contains("not a directory"), "{error}");
+}
+
+#[test]
+fn relative_paths_and_empty_list_entries_are_refused() {
+    let layout = layout("normal.before.toml", "normal.after.toml");
+    let error = check_candidate(Path::new("backup"), &layout.candidate, &[]).unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
+    let error = check_candidate(&layout.backup, Path::new("."), &[]).unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
+
+    assert!(parse_project_dirs(None).is_empty());
+    assert!(parse_project_dirs(Some(OsString::new())).is_empty());
+    let list = std::env::join_paths([&layout.project]).unwrap();
+    assert_eq!(
+        parse_project_dirs(Some(list.clone())),
+        std::slice::from_ref(&layout.project)
+    );
+    // A trailing separator adds an empty, relative entry instead of being dropped.
+    let mut trailing = list;
+    trailing.push(":");
+    let projects = parse_project_dirs(Some(trailing));
+    assert_eq!(projects.len(), 2);
+    let error = check_candidate(&layout.backup, &layout.candidate, &projects).unwrap_err();
+    assert!(error.contains("absolute"), "{error}");
 }
