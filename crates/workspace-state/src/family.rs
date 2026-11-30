@@ -347,6 +347,16 @@ impl SidebarState {
                     state.archived_at = close_at.map(|at| at.div_euclid(1_000_000_000));
                 }
                 state.archived = archived;
+                // An archived thread is never pinned: a lead's family pin is not
+                // projected onto a thread a lane close archived. Its pin series is
+                // the family's plus the thread's own archive series, so it moves
+                // whenever either does and the projected flip is never ignored as old.
+                if let Some(saved) = &thread.effective_archive {
+                    state.pin_revision = state.pin_revision.saturating_add(saved.revision);
+                }
+                if archived {
+                    state.pinned = false;
+                }
             }
         }
         states
@@ -366,6 +376,7 @@ impl SidebarState {
         floor: &dyn Fn(&ThreadId) -> u64,
         include: impl Fn(&ThreadId) -> bool,
     ) -> Result<(), &'static str> {
+        self.exclude_archived_pins();
         let family = self.resolve_states();
         let reasons = self.close_reasons();
         for thread in &mut self.threads {
@@ -451,6 +462,7 @@ impl SidebarState {
     /// Recomputes the derived `archived`, `archived_at` and `pinned` of every record
     /// (and clears the legacy revisions of an older file). The only writer of them.
     pub fn refresh_derived(&mut self) {
+        self.exclude_archived_pins();
         let independent: Vec<_> = self
             .threads
             .iter()
@@ -471,6 +483,19 @@ impl SidebarState {
             thread.pinned = state.is_some_and(|state| state.pinned);
             thread.archive_revision = 0;
             thread.pin_revision = 0;
+        }
+    }
+
+    /// Archiving and pinning exclude each other. A family that carries both (an old
+    /// file, or a merge of two edits) is restored and stays pinned: the side that
+    /// deletes nothing. The restore is numbered like any archive edit.
+    fn exclude_archived_pins(&mut self) {
+        for state in &mut self.families {
+            if state.archived && state.pinned {
+                state.archived = false;
+                state.archived_at = None;
+                state.archive_revision += 1;
+            }
         }
     }
 
@@ -520,25 +545,38 @@ impl SidebarState {
         state.archived = archived;
         state.archived_at = archived.then_some(at);
         state.archive_revision += 1;
+        if archived && state.pinned {
+            state.pinned = false;
+            state.pin_revision += 1;
+        }
         self.refresh_derived();
         Ok(true)
     }
 
-    /// Pins or unpins the family of `id`, numbering the edit. Returns whether
-    /// anything changed.
+    /// Pins or unpins the family of `id`, numbering the edit. Pinning an archived
+    /// family restores it first. Returns whether anything changed.
     ///
     /// # Errors
     /// `id` is unknown or its family cannot be found.
     pub fn set_family_pinned(&mut self, id: &ThreadId, pinned: bool) -> Result<bool, ThreadError> {
         let key = self.family_key(id)?;
         let state = self.family_entry(&key);
-        if state.pinned == pinned {
-            return Ok(false);
+        let mut changed = false;
+        if pinned && state.archived {
+            state.archived = false;
+            state.archived_at = None;
+            state.archive_revision += 1;
+            changed = true;
         }
-        state.pinned = pinned;
-        state.pin_revision += 1;
-        self.refresh_derived();
-        Ok(true)
+        if state.pinned != pinned {
+            state.pinned = pinned;
+            state.pin_revision += 1;
+            changed = true;
+        }
+        if changed {
+            self.refresh_derived();
+        }
+        Ok(changed)
     }
 
     /// Raises the series of every family above the revisions an external projection
@@ -560,7 +598,13 @@ impl SidebarState {
         let mut highest: BTreeMap<ThreadId, (u64, u64)> = BTreeMap::new();
         for thread in &self.threads {
             if let Some(Ok(key)) = keys.get(&thread.id) {
-                let (archive, pin) = floor(&thread.id);
+                let (archive, mut pin) = floor(&thread.id);
+                // A thread with its own archive series projects the family's pin
+                // series plus that revision (see `resolve_effective_states`); take
+                // it off again so a projection never raises the family by itself.
+                if let Some(saved) = &thread.effective_archive {
+                    pin = pin.saturating_sub(saved.revision);
+                }
                 let entry = highest.entry(key.clone()).or_default();
                 entry.0 = entry.0.max(archive);
                 entry.1 = entry.1.max(pin);

@@ -277,7 +277,8 @@ async fn a_conversation_the_core_creates_can_be_renamed_pinned_and_archived() {
     }));
     let detail = w.detail("fresh");
     assert_eq!(detail.title, "Release plan");
-    assert!(detail.pinned && detail.archived);
+    // Archiving the pinned conversation dropped its pin: the two exclude each other.
+    assert!(detail.archived && !detail.pinned);
 
     // A follow-up message does not list the thread twice.
     w.start_conversation("p", "fresh", "and more");
