@@ -49,7 +49,8 @@ mod tests {
         let suffix = ["gh", "p_", &"E".repeat(36)].concat();
         let input = serde_json::json!({"label": format!(r"\u0042{suffix}")});
         let result = success(&input);
-        assert!(result.content == input.to_string());
+        let expected = format!(r#"{{"label":"\\u0042{suffix}"}}"#);
+        assert!(result.content == expected);
         assert!(!result.has_agent_redactions() && !result.agent_body_omitted());
     }
 }
