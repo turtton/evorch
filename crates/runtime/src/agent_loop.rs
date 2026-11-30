@@ -182,6 +182,7 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 }
 
 pub(crate) struct LoopState {
+    pub(crate) clean_retired: bool,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
     pub(crate) delegate_wait_calls: Vec<crate::quiesce::DelegateWaitCall>,
@@ -316,6 +317,7 @@ impl LoopState {
             benchmark_checked: false,
             benchmark_replay: false,
             mcp_lease: None,
+            clean_retired: false,
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
             task,
@@ -1086,7 +1088,11 @@ pub(crate) async fn run_agent(
             .await;
     }
     .await;
-    state.finalize().await;
+    if state.clean_retired {
+        state.finalize_clean_retirement().await;
+    } else {
+        state.finalize().await;
+    }
     state.terminal_dispatch.take()
 }
 
@@ -1545,6 +1551,10 @@ impl LoopState {
                         return;
                     }
                     continue;
+                }
+                () = crate::AgentRuntime::wait_clean_stop_retirement(self.shared.runtime.clone()) => {
+                    self.clean_retired = true;
+                    return;
                 }
                 result = invocation_model.complete_streaming_with_replay(
                     &invocation,

@@ -217,6 +217,7 @@ mod tests {
                     .unwrap(),
                 ),
             },
+            clean_lane: None,
             waits: vec![],
             deliveries: vec![],
             next_message_id: 1,

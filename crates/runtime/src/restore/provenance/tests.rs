@@ -156,6 +156,7 @@ fn restore_preserves_the_unknown_reason_and_never_upgrades_after_append() {
     );
     let bundle = SnapshotBundle {
         record: saved_record,
+        header_revision: 0,
         snapshot_revision: 1,
         source_revision: 1,
         latest_note: None,

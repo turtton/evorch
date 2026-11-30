@@ -8,7 +8,7 @@ pub mod handoff;
 pub mod tools;
 pub use archive::{ArchivedWaitingReceipt, ArchivedWaitingThread, ArchivedWaitingWake};
 
-pub const RESTART_FORMAT_VERSION: u32 = 4;
+pub const RESTART_FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -103,6 +103,9 @@ pub struct RestartExpectedMember {
     pub thread_id: Option<String>,
     pub intent_revision: u64,
     pub snapshot: Option<RunContextReceipt>,
+    /// Header-only mutations do not change the message receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_snapshot_header_revision: Option<u64>,
     pub pending_follow_up_ids: Vec<String>,
     pub lane_id: Option<String>,
 }
@@ -288,6 +291,17 @@ impl Database {
             "SELECT EXISTS(SELECT 1 FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE t.phase='adopted' AND c.disposition='retry_pending')",
             [], |r| r.get(0),
         )?)
+    }
+    pub fn pending_adopted_restart_runs(&self) -> Result<BTreeSet<String>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT e.run_id FROM restart_expected_members e
+             JOIN restart_transactions t USING(restart_id)
+             JOIN restart_components c ON c.restart_id=e.restart_id AND c.manifest_id=e.manifest_id
+             WHERE t.phase='adopted' AND c.disposition='retry_pending'",
+        )?;
+        Ok(statement
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
     }
     pub fn restart_transactions(&self) -> Result<Vec<RestartTransaction>, StorageError> {
         let mut q = self
@@ -872,6 +886,14 @@ fn validate_capture_members(
             }
             if check_live_intent {
                 super::evidence(conn, member, member.intent_revision)?;
+                if tx.metadata.purpose == RestartPurpose::CleanStop
+                    && (expected.snapshot.is_some()
+                        != expected.clean_snapshot_header_revision.is_some()
+                        || crate::repo::run_messages::header_revision(conn, &member.run_id)?
+                            != expected.clean_snapshot_header_revision)
+                {
+                    return Err(invalid("clean recovery snapshot header changed"));
+                }
                 validate_follow_up_cut(conn, expected)?;
             }
         }

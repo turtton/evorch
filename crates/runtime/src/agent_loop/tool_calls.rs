@@ -1081,6 +1081,9 @@ impl LoopState {
                         })
                         .collect();
                     let dispatched = meta::wait_delegates(self, &runtime, children).await;
+                    if self.clean_retired {
+                        return false;
+                    }
                     self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
                     if let Some(kind) = self.interrupted() {
                         self.finish_interrupted(kind);
@@ -1209,6 +1212,9 @@ impl LoopState {
                                     ReadyCall::Executed(ToolResult::error(reason))
                                 },
                                 result = async {
+                                    if runtime.as_ref().is_some_and(|runtime| runtime.clean_dispatch_closed()) {
+                                        return ReadyCall::LifecycleSkipped(crate::quiesce::LifecycleInterrupt::Shutdown);
+                                    }
                                     if let Some(request) = runtime.as_ref().and_then(|runtime| runtime.lifecycle_interrupt_for(owner, &incarnation)) {
                                         return ReadyCall::LifecycleSkipped(request.reason);
                                     }
@@ -1339,6 +1345,16 @@ impl LoopState {
                         self.finish_error(error.to_string());
                         return false;
                     }
+                    if matches!(&ready, ReadyCall::Local)
+                        && self.runtime().is_some_and(|rt| rt.clean_dispatch_closed())
+                    {
+                        self.record_skipped_lifecycle_call(
+                            id,
+                            &name,
+                            crate::quiesce::LifecycleInterrupt::Shutdown,
+                        );
+                        continue;
+                    }
                     // Preflight rejections still report a lifecycle, except malformed
                     // envelopes: no tool (including runtime-owned tools) was started.
                     let malformed_arguments = !input.is_object();
@@ -1385,6 +1401,9 @@ impl LoopState {
                         let progress_input = reports_progress.then(|| input.clone());
                         self.meta_call_id = Some(id.clone());
                         let dispatch = meta::dispatch(self, &name, input).await;
+                        if self.clean_retired {
+                            return false;
+                        }
                         self.meta_call_id = None;
                         self.ledger_meta_completed(&name, &id, &dispatch);
                         let error_class = self.record_tool_outcome(&name, &dispatch.result, None);

@@ -219,6 +219,36 @@ pub(crate) struct ForceRequest {
 }
 
 impl crate::AgentRuntime {
+    pub(super) fn begin_clean_stop_interrupt(
+        &self,
+        attempt: &RestartAttempt,
+        deadline: tokio::time::Instant,
+        approvals: &sandbox::approval::ApprovalShutdownFence,
+    ) -> Result<(), crate::RuntimeError> {
+        let registry = sandbox::approval::ApprovalRegistry::for_bus(&self.event_bus());
+        if !approvals.belongs_to(&registry) {
+            return Err(crate::RuntimeError::RestartBusy);
+        }
+        let mut inner = self.shared.quiesce.lock();
+        if !inner.clean_stop
+            || !inner.clean_dispatch_closed
+            || !Arc::ptr_eq(&attempt.owner, &self.shared.dispatch_tails)
+            || attempt.generation() != inner.generation
+            || inner.force.is_some()
+        {
+            return Err(crate::RuntimeError::RestartBusy);
+        }
+        inner.clean_approvals_fenced = true;
+        inner.force = Some(ForceRequest {
+            generation: inner.generation,
+            reason: LifecycleInterrupt::Shutdown,
+            deadline,
+        });
+        drop(inner);
+        self.shared.quiesce.changed();
+        Ok(())
+    }
+
     pub fn begin_lifecycle_interrupt(
         &self,
         attempt: &RestartAttempt,
@@ -230,6 +260,7 @@ impl crate::AgentRuntime {
         }
         let mut inner = self.shared.quiesce.lock();
         if !Arc::ptr_eq(&attempt.owner, &self.shared.dispatch_tails)
+            || inner.clean_stop
             || attempt.generation() != inner.generation
             || !inner.requested
             || inner.cancelling
@@ -262,7 +293,12 @@ impl crate::AgentRuntime {
         run: RunId,
         incarnation: &str,
     ) -> Option<ForceRequest> {
-        let request = self.shared.quiesce.lock().force_for(run, incarnation)?;
+        let inner = self.shared.quiesce.lock();
+        let request = inner.force_for(run, incarnation)?;
+        if inner.clean_stop {
+            return inner.clean_approvals_fenced.then_some(request);
+        }
+        drop(inner);
         self.pending_approvals().is_empty().then_some(request)
     }
 }
