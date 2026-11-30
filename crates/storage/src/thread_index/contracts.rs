@@ -380,15 +380,13 @@ pub trait IndexCapacity {
 }
 
 /// W6 chooses coefficients, not the extractor. One shared accounting API must
-/// charge text, attributes, block/index overhead and FTS with checked arithmetic.
+/// charge text, attributes and block/run row overhead with checked arithmetic.
 /// This is logical accounting, NOT a physical-growth estimator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountingPolicy {
     pub version: u32,
     pub per_block_bytes: u64,
     pub per_run_bytes: u64,
-    pub fts_numerator: u64,
-    pub fts_denominator: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,8 +398,7 @@ pub struct IndexAccounting {
     /// hex text hashes. Fixed numeric/row/index costs belong to per-block/run.
     pub attribute_bytes: u64,
     pub block_count: u64,
-    /// text + attributes + per_block*count + per_run
-    /// + ceil(text*fts_numerator/fts_denominator), with no intermediate overflow.
+    /// text + attributes + per_block*count + per_run, with checked arithmetic.
     pub charged_bytes: u64,
 }
 

@@ -29,8 +29,11 @@ The trigram `conversation_fts` table that once sat beside `conversation_blocks`
 drops it together with its three synchronisation triggers, so a block write no
 longer maintains a second index. Existing databases do not shrink on disk
 (`auto_vacuum` is `NONE` for them); the freed pages are reused by later writes.
-The logical accounting still charges the FTS coefficient, which now over-counts;
-lowering it is a separate change.
+The logical accounting no longer charges an FTS term (accounting version 2):
+a run costs its text, attributes and fixed per-block / per-run row overhead.
+Stores charged under version 1 are re-accounted in place by the existing
+adjustment step (stored totals, no re-extraction), so the same `max_bytes` now admits
+several times as much text as before. Runs already evicted are not revived.
 
 If index writes are refused only because the WAL is at its limit while a reader pins it, the request is not settled immediately: the owner probes a non-blocking TRUNCATE checkpoint with bounded backoff for up to 5 minutes per request and resumes automatically; after that the pending targets settle as `capacity_wait_expired` gaps. Other capacity refusals settle as `capacity_paused` as before
 ([#373](https://github.com/turtton/evorch/issues/373),

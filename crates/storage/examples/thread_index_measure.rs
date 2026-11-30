@@ -13,7 +13,8 @@
 //!
 //! The FTS measurement builds its own standalone trigram table. It models the
 //! `conversation_fts` table that migration v88 dropped, and is kept to reproduce
-//! the ADR 0041 coefficients (and the accounting's still-present FTS ratio).
+//! the ADR 0041 coefficients. The FTS ratio it derives is historical: the
+//! accounting no longer charges it (accounting version 2).
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -364,8 +365,6 @@ fn policy(coefficients: Coefficients) -> AccountingPolicy {
         version: ACCOUNTING_VERSION,
         per_block_bytes: coefficients.per_block,
         per_run_bytes: coefficients.per_run,
-        fts_numerator: coefficients.fts_numerator,
-        fts_denominator: FTS_DENOMINATOR,
     }
 }
 

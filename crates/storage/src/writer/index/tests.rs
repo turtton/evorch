@@ -779,6 +779,65 @@ fn lowering_coefficients_and_budget_keeps_every_run_that_fits_after_reaccounting
 }
 
 #[test]
+fn a_store_charged_with_the_dropped_fts_term_is_reaccounted_in_place_without_eviction() {
+    let mut fx = Fixture::new(512 * MIB);
+    let runs: Vec<String> = (0..3).map(|n| format!("run-{n}")).collect();
+    for (n, run) in runs.iter().enumerate() {
+        fx.save(&verified(
+            run,
+            &"fts free ".repeat(500),
+            (10 + n as i64) * S,
+        ));
+    }
+    let lease = fx.lease(&gui(), S);
+    assert_eq!(fx.drive(&lease, 2 * S), idle());
+    let current: Vec<u64> = runs.iter().map(|run| fx.row(run).charged).collect();
+    assert!(current.iter().all(|charge| *charge > 0));
+
+    // Rewrite the store as version 1 left it: the same runs, each charged an
+    // extra ceil(text * 2387 / 1000) for the trigram table that no longer exists.
+    let previous = ACCOUNTING_VERSION - 1;
+    for (run, charge) in runs.iter().zip(&current) {
+        let text: u64 = fx
+            .conn()
+            .query_row(
+                "SELECT text_bytes FROM thread_index_runs WHERE run_id = ?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        fx.conn()
+            .execute(
+                "UPDATE thread_index_runs SET charged_bytes = ?2, accounting_version = ?3, \
+                 indexed_accounting_version = ?3 WHERE run_id = ?1",
+                rusqlite::params![run, charge + (text * 2387).div_ceil(1000), previous],
+            )
+            .unwrap();
+    }
+    fx.conn()
+        .execute(
+            "UPDATE thread_index_state SET accounting_version = ?1 WHERE id = 1",
+            [previous],
+        )
+        .unwrap();
+    // The budget holds the re-accounted total but not the old one, so a run
+    // would be evicted if the old charges were kept.
+    let budget = current.iter().sum::<u64>() + 1;
+    fx.control(3 * S)
+        .apply_index_settings(enabled(budget))
+        .unwrap();
+    assert_eq!(fx.drive(&lease, 4 * S), idle());
+
+    assert_eq!(fx.rt.counters.evictions, 0);
+    assert_eq!(searchable_runs(&fx, &runs), runs);
+    for (run, charge) in runs.iter().zip(&current) {
+        let row = fx.row(run);
+        assert_eq!(row.state, "indexed");
+        assert_eq!(row.charged, *charge);
+    }
+}
+
+#[test]
 fn reaccounting_and_eviction_phases_resume_separately_and_only_remove_the_needed_oldest_run() {
     let mut fx = Fixture::new(512 * MIB);
     fx.rt.accounting.version += 1;

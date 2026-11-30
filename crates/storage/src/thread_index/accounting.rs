@@ -14,17 +14,19 @@ use super::{
 /// Version of [`DEFAULT_ACCOUNTING_POLICY`]. Any coefficient change must bump
 /// it so stored charges are re-accounted (R2 "accounting_version のみ変更").
 /// `0` is reserved for "not applied yet" in `thread_index_state`.
-pub const ACCOUNTING_VERSION: u32 = 1;
+///
+/// Version 2 dropped the FTS term: migration v88 removed `conversation_fts`, so
+/// text no longer carries a second, trigram-index copy.
+pub const ACCOUNTING_VERSION: u32 = 2;
 
 /// Coefficients measured on a full copy of the real store (ADR 0041 「Phase B
-/// 順序 2 の計測」): rounded-up per-block row/UNIQUE-index overhead, per-run
-/// state row overhead and the FTS-to-text ratio of the trigram index.
+/// 順序 2 の計測」): rounded-up per-block row/UNIQUE-index overhead and per-run
+/// state row overhead. The FTS-to-text ratio measured there (2387/1000) is
+/// obsolete and no longer charged.
 pub const DEFAULT_ACCOUNTING_POLICY: AccountingPolicy = AccountingPolicy {
     version: ACCOUNTING_VERSION,
     per_block_bytes: 376,
     per_run_bytes: 325,
-    fts_numerator: 2387,
-    fts_denominator: 1000,
 };
 
 /// The single production [`IndexAccountant`].
@@ -42,7 +44,7 @@ impl IndexAccountant for SharedIndexAccountant {
 }
 
 fn validate(policy: AccountingPolicy) -> Result<(), AccountingError> {
-    if policy.version == 0 || policy.fts_denominator == 0 {
+    if policy.version == 0 {
         return Err(AccountingError::InvalidPolicy);
     }
     Ok(())
@@ -91,8 +93,7 @@ pub fn index_attribute_bytes(input: &ExtractedIndexInput) -> Result<u64, Account
     Ok(total)
 }
 
-/// `text + attributes + per_block*count + per_run + ceil(text*fts_num/fts_den)`
-/// with checked arithmetic and no intermediate overflow.
+/// `text + attributes + per_block*count + per_run` with checked arithmetic.
 pub fn charge_index_bytes(
     text_bytes: u64,
     attribute_bytes: u64,
@@ -100,14 +101,11 @@ pub fn charge_index_bytes(
     policy: AccountingPolicy,
 ) -> Result<u64, AccountingError> {
     validate(policy)?;
-    let fts = (u128::from(text_bytes) * u128::from(policy.fts_numerator))
-        .div_ceil(u128::from(policy.fts_denominator));
-    let fts = u64::try_from(fts).map_err(|_| AccountingError::Overflow)?;
     let blocks = policy
         .per_block_bytes
         .checked_mul(block_count)
         .ok_or(AccountingError::Overflow)?;
-    [attribute_bytes, blocks, policy.per_run_bytes, fts]
+    [attribute_bytes, blocks, policy.per_run_bytes]
         .into_iter()
         .try_fold(text_bytes, add)
 }
@@ -210,14 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn charge_matches_the_formula_and_rounds_fts_up() {
+    fn charge_matches_the_formula_and_text_is_charged_once() {
         let accounting = account_index_input(&input(), DEFAULT_ACCOUNTING_POLICY).unwrap();
         let attributes = index_attribute_bytes(&input()).unwrap();
-        // ceil(10 * 2387 / 1000) = ceil(23.87) = 24.
-        assert_eq!(
-            accounting.charged_bytes,
-            10 + attributes + 2 * 376 + 325 + 24
-        );
+        assert_eq!(accounting.charged_bytes, 10 + attributes + 2 * 376 + 325);
         assert_eq!(accounting.accounting_version, ACCOUNTING_VERSION);
         assert_eq!(accounting.block_count, 2);
         assert_eq!(accounting.text_bytes, 10);
@@ -235,16 +229,8 @@ mod tests {
             version: 0,
             ..DEFAULT_ACCOUNTING_POLICY
         };
-        let zero_denominator = AccountingPolicy {
-            fts_denominator: 0,
-            ..DEFAULT_ACCOUNTING_POLICY
-        };
         assert_eq!(
             charge_index_bytes(1, 1, 1, zero_version),
-            Err(AccountingError::InvalidPolicy)
-        );
-        assert_eq!(
-            account_index_input(&input(), zero_denominator),
             Err(AccountingError::InvalidPolicy)
         );
         assert_eq!(
@@ -255,13 +241,5 @@ mod tests {
             charge_index_bytes(0, 0, u64::MAX, DEFAULT_ACCOUNTING_POLICY),
             Err(AccountingError::Overflow)
         );
-        // u128 intermediate: text * numerator does not overflow before division.
-        let large = AccountingPolicy {
-            fts_numerator: 1,
-            fts_denominator: 1_000_000,
-            ..DEFAULT_ACCOUNTING_POLICY
-        };
-        let text = u64::MAX / 4;
-        assert!(charge_index_bytes(text, 0, 0, large).is_ok());
     }
 }

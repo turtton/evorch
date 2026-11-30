@@ -39,6 +39,8 @@ pub(crate) struct CapacityPolicy {
     /// Written pages per charged byte (per mille of `charged / page_size`).
     pub growth_pages_per_mille: u64,
     /// Constant pages covering B-tree splits (originally sized with FTS segment merges).
+    /// Kept as is: the bound still has to cover page rewrites and splits of the
+    /// block rows and their indexes, not only the dropped FTS table.
     pub growth_constant_pages: u64,
     /// Single-step write envelope; larger runs become `evicted(oversized)`.
     pub step_max_text_bytes: u64,
@@ -52,6 +54,14 @@ pub(crate) struct CapacityPolicy {
 /// still existed (dropped by migration v88). Every measured commit used at
 /// most 88.5% of the WAL bound and 75.4% of the total bound below; with the
 /// FTS writes gone the real growth is smaller, so the bound errs safe.
+///
+/// The per-mille coefficients multiply the *logical charge*. Accounting
+/// version 2 no longer includes the FTS term, so the planned growth for the
+/// same run is now smaller (about 30% of the old value for text-dominated
+/// runs). The coefficients are deliberately not changed: 1.5 pages written per
+/// charged page (and 7 per page freed) still exceed what the remaining
+/// block-row and index writes need, since the charge now approximates the
+/// bytes actually stored.
 pub(crate) const MEASURED_POLICY: CapacityPolicy = CapacityPolicy {
     // Re-saving the largest snapshot (9.68 MB JSON): WAL 9,986,912 + main
     // file 9,846,784 + SHM 32,768.
