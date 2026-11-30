@@ -17,6 +17,7 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use browser::agent::{
@@ -80,6 +81,11 @@ struct World {
 
 impl World {
     async fn new() -> Self {
+        Self::new_with_stage_log(|_| {}).await
+    }
+
+    async fn new_with_stage_log(log: impl Fn(&'static str)) -> Self {
+        log("initialize database and runtime");
         let dir = tempfile::tempdir().unwrap();
         let (runtime, storage) = common::runtime_with_store(dir.path());
         let run = runtime
@@ -90,6 +96,7 @@ impl World {
                 runtime::RunConfig::default(),
             )
             .unwrap();
+        log("register thread (wait for storage writer ACK)");
         storage
             .handle()
             .upsert_threads_host(&[storage::threads::ThreadUpsert {
@@ -635,49 +642,63 @@ fn title_of(page: &ObservedPage) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium; run explicitly with --ignored"]
 async fn navigating_an_observed_page_keeps_the_observation_alive() {
-    // Nextest captures stderr even if it terminates a stuck test (#1153).
-    // Distinguish the three interleaved browsers and log before each wait.
-    async fn subscribe_and_navigate(browser: usize, round_count: usize) {
-        eprintln!("observation browser={browser}: initialize world");
-        let world = World::new().await;
-        eprintln!("observation browser={browser}: create initial page (Chromium startup)");
+    async fn subscribe_and_navigate(
+        browser: usize,
+        round_count: usize,
+        stages: &RefCell<[String; 3]>,
+    ) {
+        // The branches share one join! task. Report all stages together so a
+        // branch that finishes cannot hide a sibling's outstanding wait.
+        let stage = |next: String| {
+            let mut stages = stages.borrow_mut();
+            stages[browser] = next;
+            let [first, second, third] = &*stages;
+            eprintln!(
+                "observation updated_browser={}: browser=1 [{first}]; browser=2 [{second}]; browser=3 [{third}]",
+                browser + 1
+            );
+        };
+        let world = World::new_with_stage_log(|next| stage(next.into())).await;
+        stage("create initial page (Chromium startup)".into());
         let page = world.create_page().await;
-        eprintln!("observation browser={browser}: navigate to initial red page");
+        stage("navigate to initial red page".into());
         page.navigate(RED).await.unwrap();
-        eprintln!("observation browser={browser}: read observation scope");
+        stage("read observation scope".into());
         let scope = world.scope();
         for round in 0..round_count {
             // the subscription starts the producer and the page is navigated
             // before the producer has published its first frame
-            eprintln!("observation browser={browser} round={round}: subscribe to host feed");
+            stage(format!("round={round}: subscribe to host feed"));
             let mut feed = world.source.subscribe(&scope).unwrap();
             let title = format!("navigated-{round}");
             let rgb = palette(round);
             let [r, g, b] = rgb;
-            eprintln!("observation browser={browser} round={round}: navigate to {title}");
+            stage(format!("round={round}: navigate to {title}"));
             page.navigate(&format!(
                 "data:text/html,<title>{title}</title><body style=\"background:rgb({r},{g},{b})\">page</body>"
             ))
             .await
             .unwrap();
-            eprintln!(
-                "observation browser={browser} round={round}: wait for host frame with title {title} and RGB {rgb:?}"
-            );
+            stage(format!(
+                "round={round}: wait for host frame with title {title} and RGB {rgb:?}"
+            ));
             host_until(&mut feed, |page| {
                 title_of(page) == title && page.frame.as_ref().is_some_and(|f| near(centre(f), rgb))
             })
             .await;
         }
-        eprintln!("observation browser={browser}: join observation tasks");
+        stage("join observation tasks".into());
         world.tasks.shutdown().await.unwrap();
-        eprintln!("observation browser={browser}: drop browser and runtime fixtures");
+        stage("drop browser and runtime fixtures".into());
+        drop((scope, page, world));
+        stage("complete".into());
     }
+    let stages = RefCell::new(std::array::from_fn(|_| "not started".into()));
     tokio::join!(
-        subscribe_and_navigate(1, 12),
-        subscribe_and_navigate(2, 12),
-        subscribe_and_navigate(3, 12),
+        subscribe_and_navigate(0, 12, &stages),
+        subscribe_and_navigate(1, 12, &stages),
+        subscribe_and_navigate(2, 12, &stages),
     );
-    eprintln!("observation: all browser futures completed");
 }
 
 /// A run's end, a re-subscription after it, and a new incarnation of the same
