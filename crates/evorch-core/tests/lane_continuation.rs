@@ -518,6 +518,82 @@ fn brief() -> event_bus::LaneBrief {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_lane_lists_artifacts_before_the_sidebar_adopts_it() {
+    use runtime::artifacts::{CaptureRequest, store_with_refs};
+    use workbench_protocol::namespaces::artifacts::{ArtifactsQuery, ArtifactsReply};
+
+    let mut core = Core::open().await;
+    let lead = core.send("lead", LEAD, ComposerRole::Orchestrator, "coordinate");
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let lane = core
+        .boot
+        .runtime
+        .open_lane(lead, "artifact-lane", brief())
+        .unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    let thread = ThreadId::new(&lane.thread_id).unwrap();
+
+    let source = core.config_dir.join("preview.html");
+    std::fs::write(&source, "<h1>Lane artifact</h1>").unwrap();
+    let record = store_with_refs(
+        core.config_dir.join("artifacts"),
+        core.boot.storage_writer().clone(),
+    )
+    .unwrap()
+    .capture(
+        &core.config_dir,
+        None,
+        &source,
+        CaptureRequest {
+            title: "Lane artifact",
+            caption: None,
+            run_id: lane.root_run_id.to_string(),
+            root_run_id: lane.root_run_id.to_string(),
+            thread_id: Some(lane.thread_id.clone()),
+        },
+    )
+    .unwrap();
+
+    // The client can select the lane from the projection before any request
+    // (such as GetThreadDetail) causes the sidebar to adopt the lane.
+    let ReplyPayload::Query(QueryReply::Workspace(WorkspaceReply::Thread(view))) = core.request(
+        "projected-lane",
+        RequestBody::Query(Query::Workspace(WorkspaceQuery::GetThread(ThreadTarget {
+            thread: thread.clone(),
+        }))),
+    ) else {
+        panic!("expected the projected lane");
+    };
+    assert!(view.summary.lane);
+    assert!(core.sidebar_entry(&lane.thread_id).is_none());
+    let project = view.summary.project;
+    let ReplyPayload::Query(QueryReply::Artifacts(ArtifactsReply::List {
+        artifacts, next, ..
+    })) = core.request(
+        "lane-artifacts",
+        RequestBody::Query(Query::Artifacts(ArtifactsQuery::List {
+            project: project.clone(),
+            thread: thread.clone(),
+            after: None,
+            limit: 10,
+        })),
+    )
+    else {
+        panic!("expected the lane artifact list");
+    };
+    let [artifact] = &artifacts[..] else {
+        panic!("expected exactly one captured artifact");
+    };
+    assert!(next.is_none());
+    assert_eq!(artifact.reference.project, project);
+    assert_eq!(artifact.reference.thread, thread);
+    assert_eq!(artifact.reference.artifact_id, record.artifact_id);
+    assert_eq!(artifact.reference.digest, record.sha256);
+    core.boot.shutdown().await.unwrap();
+}
+
 fn close_request(
     lane_id: &str,
     ready_seq: u64,

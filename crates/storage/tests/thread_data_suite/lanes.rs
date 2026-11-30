@@ -197,6 +197,41 @@ fn a_creation_key_or_id_that_belongs_to_another_request_is_a_conflict() {
 }
 
 #[test]
+fn creation_does_not_inherit_the_origins_project_id_for_another_root() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    handle
+        .upsert_threads_host(&[ThreadUpsert {
+            thread_id: "lead".into(),
+            project_id: Some("origin-project".into()),
+            project_root: Some("/origin-repo".into()),
+            ..ThreadUpsert::default()
+        }])
+        .unwrap();
+    let mut lane = new_lane(1, 10);
+    lane.project_id = None;
+
+    let mut existing = new_lane(2, 10);
+    existing.project_id = None;
+    existing.project_root = Some("/origin-repo".into());
+    handle
+        .upsert_threads_host(&[ThreadUpsert {
+            thread_id: existing.thread_id.clone(),
+            project_root: Some("/repo".into()),
+            ..ThreadUpsert::default()
+        }])
+        .unwrap();
+
+    for new in [lane, existing] {
+        let thread = new.thread_id.clone();
+        handle.create_lane(new).unwrap();
+        let row = f.database().thread(&thread).unwrap().unwrap();
+        assert_eq!(row.project_root.as_deref(), Some("/repo"));
+        assert_eq!(row.project_id, None);
+    }
+}
+
+#[test]
 fn creation_stores_the_origin_the_scope_and_the_lane_thread_row() {
     let f = Fixture::new();
     let created = f.handle().create_lane(new_lane(1, 10)).unwrap().lane;
