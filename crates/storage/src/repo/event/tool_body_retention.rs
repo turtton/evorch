@@ -39,26 +39,26 @@ fn skeleton(value: ValueRef<'_>, budget: usize) -> Result<String, StorageError> 
 /// Replaces long string values. Idle retention (`archived == false`) replaces blob tokens
 /// of 2048 bytes or more; the archived pass replaces any string, inline or token, of
 /// [`ARCHIVED_INLINE_BYTES`] or more (a token is measured by the body it names).
-fn replace(value: &mut Value, archived: bool) -> usize {
+fn replace(value: &mut Value, archived: bool, tokenized: bool) -> usize {
     let mut count = 0;
     let mut stack = vec![value];
     while let Some(value) = stack.pop() {
         match value {
-            Value::String(s)
-                if match BodyToken::parse(s) {
-                    Ok(t) => {
-                        t.byte_len
-                            >= if archived {
-                                ARCHIVED_INLINE_BYTES as u64
-                            } else {
-                                2048
-                            }
-                    }
-                    Err(_) => archived && s.len() >= ARCHIVED_INLINE_BYTES,
-                } =>
-            {
-                *s = REMOVED.into();
-                count += 1;
+            Value::String(s) => {
+                let long = if tokenized && let Ok(token) = BodyToken::parse(s) {
+                    token.byte_len
+                        >= if archived {
+                            ARCHIVED_INLINE_BYTES as u64
+                        } else {
+                            2048
+                        }
+                } else {
+                    archived && s.len() >= ARCHIVED_INLINE_BYTES
+                };
+                if long {
+                    *s = REMOVED.into();
+                    count += 1;
+                }
             }
             Value::Array(a) => stack.extend(a.iter_mut()),
             Value::Object(o) => stack.extend(o.values_mut()),
@@ -74,6 +74,7 @@ fn rewrite(
     run: &str,
     subkind: &str,
     archived: bool,
+    tokenized: bool,
 ) -> Result<bool, StorageError> {
     let kind: event_bus::EventKind = serde_json::from_value(doc.clone()).map_err(|_| invalid())?;
     let valid = match kind {
@@ -104,7 +105,7 @@ fn rewrite(
         &["output", "detail"][..]
     } {
         if let Some(value) = payload.get_mut(*field) {
-            changed += replace(value, archived);
+            changed += replace(value, archived, tokenized);
         }
     }
     Ok(changed > 0)
@@ -143,18 +144,15 @@ pub(crate) fn apply(conn: &Connection, request: &Request) -> Result<Progress, St
     let count = headers.len();
     for (id, kind, sub, format, stored, storage_class) in headers {
         // Idle retention starts from blob references, so only tokenized rows can matter.
-        // The archived pass also takes inline rows (format 0), but only those that can
-        // hold a string of ARCHIVED_INLINE_BYTES: a plain payload shorter than that
-        // cannot, and a compressed one (BLOB) says nothing about its decoded size. This
-        // header-only test is what keeps an already-rewritten row from being decoded
-        // again on every cycle.
-        let may_match = if request.archived {
-            matches!(format, 0 | 1)
+        // Stored length can reject a plain inline row only. Short format-1 TEXT
+        // skeletons can contain tokens for much longer strings, and compressed
+        // payload lengths don't bound the decoded size.
+        let tokenized = format == 1;
+        let may_match = tokenized
+            || (request.archived
+                && format == 0
                 && (storage_class == "blob"
-                    || usize::try_from(stored).unwrap_or(usize::MAX) >= ARCHIVED_INLINE_BYTES)
-        } else {
-            format == 1
-        };
+                    || usize::try_from(stored).unwrap_or(usize::MAX) >= ARCHIVED_INLINE_BYTES));
         if kind != "Tool"
             || !may_match
             || !matches!(sub.as_deref(), Some("ToolStarted" | "ToolCompleted"))
@@ -207,7 +205,9 @@ pub(crate) fn apply(conn: &Connection, request: &Request) -> Result<Progress, St
             })??;
             out.decoded_bytes += text.len();
             let mut doc: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-            if token_ids(conn, &doc)? != refs.iter().copied().collect() {
+            if (tokenized && token_ids(conn, &doc)? != refs.iter().copied().collect())
+                || (!tokenized && !refs.is_empty())
+            {
                 return Err(invalid());
             }
             let changed = rewrite(
@@ -215,32 +215,42 @@ pub(crate) fn apply(conn: &Connection, request: &Request) -> Result<Progress, St
                 &request.run_id,
                 sub.as_deref().unwrap_or_default(),
                 request.archived,
+                tokenized,
             )?;
             Ok((doc, changed))
         })();
         match result {
             Ok((doc, true)) => {
-                let new = collect_tokens(&doc, "event")?.len();
+                let new = if tokenized {
+                    collect_tokens(&doc, "event")?.len()
+                } else {
+                    0
+                };
                 if out.new_refs + new > REFERENCE_WINDOW {
                     break;
                 }
                 let text = serde_json::to_string(&doc).map_err(|_| invalid())?;
                 let encoded =
                     super::encode_payload("Tool", sub.as_deref().unwrap_or_default(), &text);
-                body_store::put_owner_with_stored(
-                    conn,
-                    &body_store::EVENT_OWNER,
-                    &[SqlValue::Integer(id)],
-                    &mut [],
-                    &[&doc],
-                    |c, _| {
-                        c.execute(
-                            "UPDATE events SET payload=?1 WHERE id=?2",
-                            params![encoded, id],
-                        )?;
-                        Ok(())
-                    },
-                )?;
+                let update = |c: &Connection| -> Result<(), StorageError> {
+                    c.execute(
+                        "UPDATE events SET payload=?1 WHERE id=?2",
+                        params![encoded, id],
+                    )?;
+                    Ok(())
+                };
+                if tokenized {
+                    body_store::put_owner_with_stored(
+                        conn,
+                        &body_store::EVENT_OWNER,
+                        &[SqlValue::Integer(id)],
+                        &mut [],
+                        &[&doc],
+                        |c, _| update(c),
+                    )?;
+                } else {
+                    update(conn)?;
+                }
                 out.changed += 1;
                 out.new_refs += new;
             }

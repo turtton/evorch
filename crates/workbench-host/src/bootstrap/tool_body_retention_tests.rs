@@ -165,7 +165,6 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
         )
         .unwrap();
     // Each hook runs after the short host snapshot but before writer IMMEDIATE.
-    // A wholly unrelated context update is deliberately not a global fence.
     let lane_insert = format!(
         "INSERT INTO lanes(lane_id,thread_id,origin_thread_id,origin_run_id,creation_key,request_hash,scope,lead_thread_id,policy,management_revision,management_projection_revision,brief_json,brief_revision,start_seed,root_run_id,generation,created_at_ns,updated_at_ns,last_activity_at_ns) VALUES('lane','t','lead','r0','c','h','lane','lead','attached',1,0,'{}',1,'{{}}','{run}',1,0,0,0)",
         serde_json::json!({"objective":"o","inputs":[],"deliverables":[],"acceptance_criteria":[],"constraints":[],"report_policy":"attached"})
@@ -226,27 +225,146 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
     .with_tool_body_policy(7);
     let writer = core.storage_writer().clone();
     c.on_decision(move || {
-        for sequence in 1..=8 {
-            writer
-                .upsert_run_context(&storage::RunContextRecord {
-                    run_id: "unrelated-context".into(),
-                    role: "worker".into(),
-                    name: "other thread".into(),
-                    parent_run_id: None,
-                    config_json: "{}".into(),
-                    messages_json: "[]".into(),
-                    checkpoints_json: "[]".into(),
-                    terminal_phase: "Checkpoint".into(),
-                    restorable: true,
-                    updated_at_ns: sequence,
-                    host_inputs_json: "[]".into(),
-                })
-                .unwrap();
-        }
+        // A scoped admission for a different run doesn't invalidate the fence.
+        // Context upserts are global, since they may create a new binding.
+        writer
+            .append_event(
+                None,
+                &Event::new(event_bus::MessageEvent::MessageCompleted {
+                    run_id: "run-42".into(),
+                    text: "unrelated run activity".into(),
+                }),
+            )
+            .unwrap();
     });
     let r = c.tick(&core.host, Some(&authority), NOW);
     assert_eq!(r.tool_bodies.unwrap().changed, 1);
     assert_eq!(r.stopped_runs, 0);
     assert_eq!(r.published, 0, "archive disabled");
+    check_archived_admission_races(&mut core, run, dir.path(), dir.sockets()).await;
     core.shutdown().await.unwrap();
+}
+
+async fn check_archived_admission_races(
+    core: &mut BootstrappedHost,
+    run: runtime::RunId,
+    root: &std::path::Path,
+    ownership_root: &std::path::Path,
+) {
+    let db = rusqlite::Connection::open(&core.storage_config().db_path).unwrap();
+    let sidebar = root.join("sidebar.json");
+    let store = SidebarStore::new(sidebar.clone());
+    let thread = workspace_state::ThreadId::new("t");
+    core.storage_writer()
+        .append_event(
+            None,
+            &Event::new(ToolEvent::ToolCompleted {
+                tool_name: "fixture".into(),
+                call_id: "archive-race".into(),
+                is_error: false,
+                output: Some("x".repeat(256)),
+                detail: None,
+                run_id: Some(run.to_string()),
+                parent_call_id: None,
+            }),
+        )
+        .unwrap();
+    let id: i64 = db
+        .query_row(
+            "SELECT max(id) FROM events WHERE run_id=?1 AND subkind='ToolCompleted'",
+            [run.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload = || -> String {
+        db.query_row("SELECT payload FROM events WHERE id=?1", [id], |r| r.get(0))
+            .unwrap()
+    };
+    let before = payload();
+    let archived = {
+        let lock = store.lock().unwrap();
+        let mut doc = store.read(&lock).unwrap();
+        doc.sidebar.set_family_archived(&thread, true, 1).unwrap();
+        store.write(&lock, &doc).unwrap();
+        doc
+    };
+    db.execute("UPDATE threads SET archived=1 WHERE thread_id='t'", [])
+        .unwrap();
+
+    let leases = core.writer_leases.clone();
+    let authority = leases.authority().unwrap();
+    let make = || {
+        crate::thread_retention::AutoArchiveCoordinator::new(
+            core.storage_config().clone(),
+            ownership_root.into(),
+            storage::thread_retention::AutoArchivePolicy { after_days: 0 },
+        )
+        .with_tool_body_policy(7)
+        .with_tool_body_startup_seed((id - 1) as u64)
+    };
+    let check_held = |c: &mut crate::thread_retention::AutoArchiveCoordinator| {
+        let r = c.tick(&core.host, Some(&authority), NOW);
+        let p = r.tool_bodies.as_ref().unwrap_or_else(|| panic!("{r:?}"));
+        assert_eq!((p.hold, p.changed), (Some("AdmissionChanged"), 0), "{r:?}");
+        assert_eq!(
+            payload(),
+            before,
+            "rejected unit must roll back the rewrite"
+        );
+    };
+
+    // An in-flight workspace operation already present when taking the snapshot.
+    let admission = core.runtime.retention_workspace_admission();
+    check_held(&mut make());
+    drop(admission);
+
+    for pin in [true, false] {
+        // Stage the same admission and save as the workspace command, but delay
+        // projection so the DB still says archived/unpinned at commit time.
+        let mut c = make();
+        let runtime = core.runtime.clone();
+        let pending_store = SidebarStore::new(sidebar.clone());
+        let thread = thread.clone();
+        let mut pending = None;
+        c.on_decision(move || {
+            assert!(pending.is_none());
+            pending = Some(runtime.retention_workspace_admission());
+            let lock = pending_store.lock().unwrap();
+            let mut doc = pending_store.read(&lock).unwrap();
+            if pin {
+                doc.sidebar.set_family_pinned(&thread, true).unwrap();
+            } else {
+                doc.sidebar.set_family_archived(&thread, false, 1).unwrap();
+            }
+            pending_store.write(&lock, &doc).unwrap();
+        });
+        check_held(&mut c);
+        drop(c);
+        store.write(&store.lock().unwrap(), &archived).unwrap();
+    }
+
+    // Resume the same durable run after the live snapshot, without changing the
+    // archived sidebar or SQL state. Idle timestamps cannot mask this race.
+    let mut c = make();
+    let runtime = core.runtime.clone();
+    let project_root = root.to_owned();
+    c.on_decision(move || {
+        assert_eq!(
+            runtime
+                .resume_chat(
+                    run,
+                    runtime::RunConfig {
+                        conversation: true,
+                        interactive: true,
+                        keep_alive: true,
+                        project_root: Some(project_root.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            run
+        );
+    });
+    check_held(&mut c);
+    assert!(core.runtime.retention_delete_protected(run));
 }

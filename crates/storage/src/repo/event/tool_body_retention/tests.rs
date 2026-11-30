@@ -761,6 +761,67 @@ fn archived_pass_reads_compressed_inline_rows_and_skips_small_rows_unread() {
 }
 
 #[test]
+fn archived_pass_rewrites_short_text_skeletons_that_reference_long_bodies() {
+    let (db, request) = archived_fixture();
+    let id = add(&db, started(json!({"a":"x".repeat(2048)})));
+    let (format, class, bytes): (i64, String, usize) = db
+        .conn
+        .query_row(
+            "SELECT body_format,typeof(payload),octet_length(payload) FROM events WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((format, class.as_str()), (1, "text"));
+    assert!(bytes < ARCHIVED_INLINE_BYTES, "{bytes} bytes");
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        1
+    );
+
+    assert_eq!(unit(&db, &request).changed, 1);
+    let rows = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::from(started(json!({"a":REMOVED})))
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        0
+    );
+}
+
+#[test]
+fn archived_pass_treats_legacy_inline_token_looking_values_as_literals() {
+    let (db, request) = archived_fixture();
+    let id = add(&db, started(json!({})));
+    let token_looking = BodyToken::of(&"z".repeat(3000)).to_value_string();
+    let raw = EventKind::from(started(json!({
+        "token_looking":token_looking,
+        "escape":"\u{e000}literal",
+        "long":"x".repeat(256)
+    })));
+    db.conn
+        .execute(
+            "UPDATE events SET payload=?1,body_format=0 WHERE id=?2",
+            params![serde_json::to_string(&raw).unwrap(), id],
+        )
+        .unwrap();
+    assert_eq!(unit(&db, &request).changed, 1);
+    let rows = list_all_ordered(&db.conn).unwrap();
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::from(started(
+            json!({"token_looking":token_looking,"escape":"\u{e000}literal","long":REMOVED})
+        ))
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM content_blob_refs_event"),
+        0
+    );
+}
+
+#[test]
 fn archived_pass_requires_archive_and_keeps_every_protection() {
     // Same content, three ways the pass must refuse.
     for (change, hold) in [
@@ -899,7 +960,7 @@ fn archived_candidate_scan_sql_is_index_driven() {
             "SEARCH thread_runs USING COVERING INDEX idx_thread_runs_thread_run",
         ),
         (
-            "EXPLAIN QUERY PLAN SELECT thread_id FROM threads INDEXED BY idx_threads_archived_by_id WHERE archived = 1 AND pinned=0 AND thread_id>'a' ORDER BY thread_id LIMIT 1",
+            "EXPLAIN QUERY PLAN SELECT thread_id,pinned FROM threads INDEXED BY idx_threads_archived_by_id WHERE archived=1 AND thread_id>'a' ORDER BY thread_id LIMIT 256",
             "SEARCH threads USING INDEX idx_threads_archived_by_id",
         ),
     ] {
@@ -916,5 +977,85 @@ fn archived_candidate_scan_sql_is_index_driven() {
             !plans.iter().any(|p| p.contains("TEMP B-TREE")),
             "{plans:?}"
         );
+    }
+}
+
+#[test]
+fn archived_candidate_scan_spends_budget_on_pins_but_advances_past_them() {
+    let (db, _) = archived_fixture();
+    db.conn
+        .execute(
+            "WITH RECURSIVE seq(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?1
+             )
+             INSERT INTO threads(thread_id,created_at_ns,updated_at_ns,source,archived,pinned)
+             SELECT printf('p%04d',n),0,0,'host',1,1 FROM seq",
+            [ARCHIVED_THREAD_HOPS + 1],
+        )
+        .unwrap();
+    let mut cursor = ArchivedCursor::default();
+    assert_eq!(db.tool_body_archived_candidate(&mut cursor).unwrap(), None);
+    let candidate = db
+        .tool_body_archived_candidate(&mut cursor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.thread_id, "t");
+}
+
+#[test]
+fn short_archived_scans_with_fresh_startup_seeds_reach_later_events_and_threads() {
+    let (db, mut request) = archived_fixture();
+    db.conn
+        .execute_batch(
+            "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source,archived)
+         VALUES('z','rz',0,0,'host',1);
+         INSERT INTO thread_runs VALUES('rz','z','rz',0);",
+        )
+        .unwrap();
+    // The first run already exceeds what one tick can read. Each fresh cursor below
+    // gets just one unit: no warm cursor or saved progress from the previous start.
+    let first = add(&db, started(json!("x".repeat(256))));
+    for _ in 1..(EVENT_ROWS * 2) {
+        add(&db, started(json!("x".repeat(256))));
+    }
+    let tail = add(&db, started(json!("tail".repeat(80))));
+    let other = add(
+        &db,
+        ToolEvent::ToolStarted {
+            tool_name: "tool".into(),
+            call_id: "other".into(),
+            input: Some(json!("other".repeat(80))),
+            run_id: Some("rz".into()),
+            parent_call_id: None,
+        },
+    );
+    for (start, thread, run, changed) in [
+        (first, "t", "r", EVENT_ROWS),
+        (tail, "t", "r", 1),
+        (other, "z", "rz", 1),
+    ] {
+        let mut cursor = ArchivedCursor::with_startup_seed((start - 1) as u64);
+        let candidate = db
+            .tool_body_archived_candidate(&mut cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (candidate.thread_id.as_str(), candidate.run_id.as_str()),
+            (thread, run)
+        );
+        assert_eq!(candidate.after_event, start - 1);
+        request.expected = db.tool_body_canonical(thread).unwrap().unwrap();
+        request.run_id = candidate.run_id;
+        request.after_event = candidate.after_event;
+        assert_eq!(unit(&db, &request).changed, changed);
+    }
+    let rows = list_all_ordered(&db.conn).unwrap();
+    for id in [first, tail, other] {
+        let EventKind::Tool(ToolEvent::ToolStarted { input, .. }) =
+            &rows.iter().find(|row| row.id == id).unwrap().event.kind
+        else {
+            panic!("missing ToolStarted for {id}");
+        };
+        assert_eq!(input.as_ref(), Some(&json!(REMOVED)));
     }
 }

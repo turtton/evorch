@@ -3,6 +3,7 @@
 use super::*;
 use storage::thread_retention::{
     BindingInput,
+    online::OnlineClosure,
     tool_bodies::{MAX_RUNS, Request, cutoff},
 };
 impl AutoArchiveCoordinator {
@@ -39,7 +40,7 @@ impl AutoArchiveCoordinator {
             for archived in [first_archived, !first_archived] {
                 let found = if archived {
                     db.tool_body_archived_candidate(&mut self.tool_body_archived_cursor)
-                        .map(|c| c.map(|c| (c.thread_id, c.run_id, 0)))
+                        .map(|c| c.map(|c| (c.thread_id, c.run_id, c.after_event)))
                 } else {
                     db.tool_body_candidate(&mut self.tool_body_cursor, now)
                         .map(|c| c.map(|c| (c.thread_id, c.run_id, c.event_id.saturating_sub(1))))
@@ -80,6 +81,22 @@ impl AutoArchiveCoordinator {
             report.hold("ToolBodyCanonicalRunBudget");
             return;
         }
+        let Ok(run_ids) = canonical
+            .runs
+            .iter()
+            .map(|id| id.parse::<runtime::RunId>())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            report.hold("ToolBodyRunUnresolved");
+            return;
+        };
+        // Reuse online retention's global workspace, thread and runtime run stamps.
+        // The snapshot captures them before reading the sidebar, and therefore also
+        // before the live check. The writer compares them only at the commit boundary.
+        let scopes = OnlineClosure {
+            threads: vec![thread.clone()],
+            runs: run_ids.iter().map(ToString::to_string).collect(),
+        };
         let source = {
             let Ok(host) = host.try_lock() else {
                 report.hold("ForegroundPending");
@@ -87,13 +104,14 @@ impl AutoArchiveCoordinator {
             };
             host.areas.workspace.online_retention_source()
         };
-        let snapshot = match source.and_then(|source| source.snapshot(None, &self.root, now)) {
-            Ok(s) => s,
-            Err(e) => {
-                report.failure(e);
-                return;
-            }
-        };
+        let snapshot =
+            match source.and_then(|source| source.snapshot(Some(&scopes), &self.root, now)) {
+                Ok(s) => s,
+                Err(e) => {
+                    report.failure(e);
+                    return;
+                }
+            };
         let Some(sidebar) = snapshot
             .input
             .threads
@@ -121,11 +139,7 @@ impl AutoArchiveCoordinator {
         }
         // Read-only live snapshot. Unlike archive, EVERY Waiting phase and task tail
         // is protected; no Stop is sent, and unfinished goals are not inspected.
-        for id in &canonical.runs {
-            let Ok(id) = id.parse::<runtime::RunId>() else {
-                report.hold("ToolBodyRunUnresolved");
-                return;
-            };
+        for id in run_ids {
             report.inspected_runs += 1;
             if snapshot.runtime.retention_delete_protected(id) {
                 report.hold("ToolBodyLiveRun");
@@ -162,7 +176,11 @@ impl AutoArchiveCoordinator {
         if let Some(hook) = self.after_decision.as_mut() {
             hook();
         }
-        match snapshot.writer.retain_tool_bodies(authority, request) {
+        let fence = snapshot.runtime.retention_commit_fence(snapshot.before);
+        match snapshot
+            .writer
+            .retain_tool_bodies(authority, request, fence)
+        {
             Ok(p) => {
                 if let Some(h) = p.hold {
                     report.hold(h);
