@@ -26,6 +26,7 @@ fn job(thread_id: &str, run_id: &str, uid: &str, handle: &str, call: Option<&str
         command: Some("make".into()),
         state: ShellJobState::Running,
         exit_code: None,
+        observed_seq: 0,
     }
 }
 fn key(thread_id: &str, run_id: &str, uid: &str) -> TailKey {

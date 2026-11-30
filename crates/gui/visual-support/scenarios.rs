@@ -727,6 +727,7 @@ impl Built {
             command: Some("cargo build --release".into()),
             state: ShellJobState::Running,
             exit_code: None,
+            observed_seq: 0,
         };
         let mut shared = self.shared.lock().expect("the fixture is not poisoned");
         shared.cache.history.insert("thr-1".into(), history);

@@ -1393,7 +1393,16 @@ mod tests {
             committed("r", 2, "error", "The request failed"),
         ]));
         harness.run_steps(3);
-        harness.get_by_label_contains("Reasoning");
+        // The heading carries the lightbulb, not the brain that marks Memory.
+        harness.get_by_label_contains(&crate::theme::icons::with_icon(
+            crate::theme::icons::LIGHTBULB,
+            "Reasoning",
+        ));
+        assert!(
+            harness
+                .query_by_label_contains(crate::theme::icons::BRAIN)
+                .is_none()
+        );
         harness.get_by_label("Switched to the fallback model");
         harness.get_by_label("The request failed");
         assert!(harness.state().requested.is_empty());
