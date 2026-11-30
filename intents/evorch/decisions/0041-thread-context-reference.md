@@ -940,6 +940,10 @@ trigram の `conversation_fts` を読む本番経路はなくなっていたが�
   見直しは別課題とする。
 - 既存 DB は `auto_vacuum=NONE` のため、DROP で空いたページはファイルを縮めず、空きページとして再利用される。
 
+## Addendum（PR #1142、論理会計の更新）
+
+上記の「FTS 係数は変えていない」は当時の記録である。PR #1108 で `conversation_fts` を廃止し、PR #1142 で論理会計から FTS 係数を除去した。現行の `ACCOUNTING_VERSION` は 2。
+
 ## Addendum（2026-10-30、sidebar の複数プロセス共有と thread ID、PR #415）
 
 ### Context

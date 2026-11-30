@@ -159,7 +159,7 @@ Phase A は evidence に基づく改善候補とローカルの packet / issue �
 | キー | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `enabled` | bool | `true` | 索引の作成・更新。`false` でも会話と note の正本は保存する |
-| `max_bytes` | u64 | `536_870_912`（512 MiB） | 索引の論理予算（1_048_576..=10_737_418_240）。物理ファイルサイズではなく、本文・属性・FTS 係数の論理会計に対する上限。超過時は作成時刻の古い run から索引を外す |
+| `max_bytes` | u64 | `536_870_912`（512 MiB） | 索引の論理予算（1_048_576..=10_737_418_240）。物理ファイルサイズではなく、本文・属性・per-block / per-run overhead による論理会計（`ACCOUNTING_VERSION=2`、FTS 係数なし）に対する上限。超過時は作成時刻の古い run から索引を外す |
 
 範囲外・負・型違いの値は無効時も読み込み・保存で拒否し、丸めない（`0` で無効化する書き方は不可。`enabled = false` を使う）。現時点では型・検証・既定値だけで、writer へは未配線。ADR 0041 順序 7 で、GUI 起動時に `Storage::open` へ渡す `StorageConfig.thread_index` へ写して反映し、実行中の変更は writer の `apply_index_settings` で writer コマンド順に取り込む。
 
