@@ -617,8 +617,26 @@ async fn an_operator_stop_and_continue_reach_every_client_and_the_held_notice_is
     for client in &mut clients {
         client.lane_changed(&lane.lane_id).await;
     }
-    core.drive(LEAD).await;
-    assert!(core.saw(lead, REPORT), "the held report was delivered");
+    let outcome = core.drive(LEAD).await;
+    // The delivery ACK means the notice was committed to the lead's input,
+    // not that the provider has seen it. Continue may also run a turn first.
+    let lead_id = lead.to_string();
+    while !core.saw(lead, REPORT) {
+        let event = core.next_event().await;
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = event.kind
+            && run_id == lead_id
+        {
+            assert!(
+                !matches!(
+                    to,
+                    AgentRunPhase::Error | AgentRunPhase::Done | AgentRunPhase::Stopped
+                ),
+                "lead ended before seeing the held report: {to:?} {reason:?}; delivery: {outcome:?}"
+            );
+        }
+    }
     assert!(!core.lane_detail(&lane.lane_id).delivery.held);
     core.boot.shutdown().await.unwrap();
 }
