@@ -1,14 +1,14 @@
 //! Offline runtime contracts for invocation isolation, gates and usage sidecars.
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
-use event_bus::{AgentRunPhase, EventBus, ThreadGoalPhase};
+use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent, ThreadGoalPhase, ToolEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec, Usage};
 use runtime::{
     AgentInvocationContext, AgentModel, AgentRuntime, ModelPreference, Role, RunConfig,
-    RuntimeError,
+    RuntimeError, StopScope,
 };
 use serde_json::json;
 use tokio::sync::{Barrier, Notify};
@@ -19,6 +19,7 @@ struct SearchModel {
     started: Notify,
     release: Notify,
     lookups: Mutex<Vec<AgentInvocationContext>>,
+    stop_on_lookup: OnceLock<Weak<AgentRuntime>>,
     search_count: Arc<AtomicUsize>,
     fail: bool,
     completed: Option<Arc<Barrier>>,
@@ -31,6 +32,7 @@ impl SearchModel {
             started: Notify::new(),
             release: Notify::new(),
             lookups: Mutex::new(Vec::new()),
+            stop_on_lookup: OnceLock::new(),
             search_count: Arc::new(AtomicUsize::new(0)),
             fail,
             completed,
@@ -100,6 +102,13 @@ impl AgentModel for SearchModel {
         sink: Arc<dyn Fn(Usage) + Send + Sync>,
     ) -> Result<Option<Arc<dyn SearchProvider>>, RuntimeError> {
         self.lookups.lock().unwrap().push(invocation.clone());
+        if let Some(runtime) = self.stop_on_lookup.get() {
+            runtime
+                .upgrade()
+                .unwrap()
+                .stop(invocation.run_id.parse().unwrap(), StopScope::SelfOnly)
+                .unwrap();
+        }
         Ok(Some(Arc::new(Search {
             sink,
             calls: self.search_count.clone(),
@@ -169,6 +178,48 @@ fn runtime(model: Arc<dyn AgentModel>, enabled: bool, deny: bool) -> AgentRuntim
     let runtime = AgentRuntime::new(bus, Arc::new(executor), model);
     runtime.set_web_tools_enabled(enabled);
     runtime
+}
+
+#[tokio::test]
+async fn stop_accepted_during_tool_preparation_preserves_stopped_phase() {
+    let model = SearchModel::new(false, None);
+    let runtime = Arc::new(runtime(model.clone(), true, false));
+    model.stop_on_lookup.set(Arc::downgrade(&runtime)).unwrap();
+    let mut events = runtime.event_bus().subscribe();
+    let run =
+        runtime.delegate_background(Role::WebResearcher, "query".into(), RunConfig::default());
+    model.started.notified().await;
+    // The first of two calls in the same wave accepts Stop synchronously while
+    // resolving its search provider. The second call then hits the mutation fence
+    // before any tool in the wave starts, without relying on task scheduling.
+    model.release.notify_one();
+    assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
+    let run = run.to_string();
+    loop {
+        match events.recv().await.unwrap().kind {
+            EventKind::Tool(
+                ToolEvent::ToolStarted { run_id, .. } | ToolEvent::ToolCompleted { run_id, .. },
+            ) if run_id.as_deref() == Some(&run) => panic!("fenced tool wave must not start"),
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                reason,
+                ..
+            }) if run_id == run
+                && matches!(
+                    to,
+                    AgentRunPhase::Stopped | AgentRunPhase::Error | AgentRunPhase::Done
+                ) =>
+            {
+                assert_eq!(to, AgentRunPhase::Stopped);
+                assert_eq!(reason.as_deref(), Some("stopped"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(model.lookups.lock().unwrap().len(), 1);
+    assert_eq!(model.search_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
