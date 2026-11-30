@@ -255,9 +255,16 @@ pub(crate) fn inactive_payload_rows(
         "SELECT run_id FROM resume_intents WHERE {} AND {UNFENCED}",
         releasable_row(),
     ))?;
-    Ok(query
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?)
+    let mut rows = query.query([])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        // The intent loader quarantines unreadable index keys; maintenance
+        // must likewise leave them alone rather than prevent writer startup.
+        if let Ok(run_id) = row.get_ref(0)?.as_str() {
+            candidates.push(run_id.to_owned());
+        }
+    }
+    Ok(candidates)
 }
 
 pub(crate) fn release_inactive_payloads(conn: &rusqlite::Connection) -> Result<u64, StorageError> {
@@ -612,6 +619,14 @@ mod tests {
                      VALUES('run-tombstoned','thread','family');",
                 )
                 .unwrap();
+            // Without the key check, these compactions-only rows would be new sweep candidates.
+            db.conn
+                .execute(
+                    "INSERT INTO resume_intents(run_id,incarnation,payload)
+                     VALUES(X'80','i',?1), (CAST(X'81' AS TEXT),'i',?1)",
+                    [intent("run-unreadable-key")],
+                )
+                .unwrap();
         }
 
         // When: the writer opens the database
@@ -640,6 +655,17 @@ mod tests {
         }
         for run in protected {
             assert_eq!(read(run), (intent(run), 0), "{run} must not be rewritten");
+        }
+        for key in ["80", "81"] {
+            let saved: (String, u64) = db
+                .conn
+                .query_row(
+                    "SELECT payload,revision FROM resume_intents WHERE hex(run_id)=?1",
+                    [key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (intent("run-unreadable-key"), 0));
         }
         drop(crate::Storage::open(config.clone()).unwrap());
         for run in releasable {
