@@ -50,7 +50,7 @@ pub(crate) struct RestoredState {
     pub(crate) boundary_pending: bool,
     pub(crate) checkpoints: Vec<crate::CompactionCheckpoint>,
     pub(crate) responses_replay: crate::ResponsesReplayState,
-    pub(crate) trigger: Option<event_bus::AgentMessage>,
+    pub(crate) trigger: Option<crate::mailbox::QueuedMessage>,
     pub(crate) turn_completed: bool,
     /// Boxed so the restore continuations stay small.
     pub(crate) allowed_directories: Box<crate::allowed_directories::ToldDirectories>,
