@@ -1,6 +1,7 @@
 use secret_guard::SecretRedactor;
 
 use super::*;
+use crate::evaluator::tests::with_known_value;
 use crate::inspection::InspectionLimits;
 
 struct Fixture {
@@ -56,33 +57,12 @@ impl Fixture {
 
     fn inspected_stderr(&self) -> String {
         let snapshot = self.snapshot(InspectionLimits::default());
-        let value = group_value(&snapshot, &[None]);
+        let (value, _) = group_value(&snapshot, &[None]);
         value["evaluations"][0]["stderr_tail"]
             .as_str()
             .expect("stderr_tail field")
             .into()
     }
-}
-
-// Use the production configuration route without changing the runner's environment.
-fn with_known_value(case: &str, value: &str, failure: &str) -> bool {
-    let case = case.split_once("::").expect("test name includes crate").1;
-    if std::env::var("EVORCH_WINDOW_TEST").as_deref() == Ok(case) {
-        return true;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", case, "--nocapture"])
-        .env_clear()
-        .env("EVORCH_WINDOW_TEST", case)
-        .env("OPENAI_API_KEY", value)
-        .output()
-        .expect("start isolated evaluation test");
-    assert!(output.status.success(), "{failure}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "isolated test did not run"
-    );
-    false
 }
 
 fn check_stderr_windows(show: impl Fn(&Fixture) -> String, label: &str) {
@@ -188,7 +168,7 @@ fn eval_report_projects_the_candidate_head_with_or_without_a_truncated_overlay()
             candidate.truncated == truncated && candidate.text == raw[..cap],
             "recorded overlay was modified"
         );
-        let shown = group_value(&snapshot, &[None]);
+        let (shown, _) = group_value(&snapshot, &[None]);
         assert!(
             shown["candidate"].as_str() == Some(pad.as_str()),
             "candidate leaked a fragment or copied data from beyond the display window"
@@ -208,38 +188,11 @@ fn eval_report_projects_the_candidate_head_with_or_without_a_truncated_overlay()
     std::fs::write(&f.record.candidate, format!("{window}outside marker"))
         .expect("write expanding overlay");
     let snapshot = f.snapshot(InspectionLimits::default());
-    let shown = group_value(&snapshot, &[None]);
+    let (shown, _) = group_value(&snapshot, &[None]);
     let expected: String = expanded.chars().take(limit).collect();
     assert!(
         shown["candidate"].as_str() == Some(expected.as_str()),
         "expanded overlay did not retain the old head direction and character bound"
-    );
-}
-
-#[test]
-fn eval_report_preserves_the_redaction_notice_for_an_uncut_candidate() {
-    let value = ["short", " overlay fixture"].concat();
-    if !with_known_value(
-        concat!(
-            module_path!(),
-            "::eval_report_preserves_the_redaction_notice_for_an_uncut_candidate"
-        ),
-        &value,
-        "uncut candidate lost its ToolResult redaction fact",
-    ) {
-        return;
-    }
-    let f = Fixture::new();
-    std::fs::write(&f.record.candidate, &value).expect("write uncut overlay");
-    let snapshot = f.snapshot(InspectionLimits::default());
-    let shown = crate::safe::success(&group_value(&snapshot, &[None]));
-    assert!(
-        !shown.content.contains(&value),
-        "uncut candidate exposed the configured value"
-    );
-    assert!(
-        shown.has_agent_redactions(),
-        "uncut candidate lost its ToolResult redaction fact"
     );
 }
 

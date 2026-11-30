@@ -603,6 +603,85 @@ fn evaluation_report() -> Report {
     }
 }
 
+// Use the production configuration route without changing the runner's environment.
+pub(super) fn with_known_value(case: &str, value: &str, failure: &str) -> bool {
+    let case = case.split_once("::").expect("test name includes crate").1;
+    if std::env::var("EVORCH_WINDOW_TEST").as_deref() == Ok(case) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", case, "--nocapture"])
+        .env_clear()
+        // The tool-level fixture needs git, including in a Nix dev shell.
+        .env("PATH", std::env::var_os("PATH").expect("test tool path"))
+        .env("EVORCH_WINDOW_TEST", case)
+        .env("OPENAI_API_KEY", value)
+        .output()
+        .expect("start isolated evaluation test");
+    assert!(output.status.success(), "{failure}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "isolated test did not run"
+    );
+    false
+}
+
+#[tokio::test]
+async fn uncut_candidate_is_capped_after_redaction_and_keeps_its_notice() {
+    use crate::inspection::{GROUP_SCHEMA, GROUPS_DIR, GroupRecord, OVERLAY_FILE};
+    let value = ["cap", " test"].concat();
+    let case = concat!(
+        module_path!(),
+        "::uncut_candidate_is_capped_after_redaction_and_keeps_its_notice"
+    );
+    if !with_known_value(
+        case,
+        &value,
+        "uncut candidate exceeded the display cap after redaction or lost its notice",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let id = "candidate-cap";
+    let dir = fixture.user.path().join("eval").join(GROUPS_DIR).join(id);
+    std::fs::create_dir_all(&dir).expect("create evaluation group");
+    let record = GroupRecord {
+        schema: GROUP_SCHEMA,
+        id: id.into(),
+        run_id: "run-test".into(),
+        started_at: "2026-10-20T00:00:00.000Z".into(),
+        candidate: dir.join(OVERLAY_FILE),
+        members: Vec::new(),
+        finished_at: None,
+        notice: None,
+    };
+    record.save();
+    let pad = "界".repeat(ANALYSIS_CHARS - value.chars().count());
+    let raw = format!("{value}{pad}");
+    let expanded = secret_guard::SecretRedactor::with_known_values([value.clone()])
+        .redact(&raw)
+        .text;
+    assert!(
+        raw.chars().count() == ANALYSIS_CHARS && expanded.chars().count() > ANALYSIS_CHARS,
+        "fixture must fit before but not after redaction"
+    );
+    std::fs::write(&record.candidate, raw).expect("write uncut overlay");
+    let shown = fixture.call("eval_report", json!({"group": id})).await;
+    assert!(!shown.is_error, "evaluation group result failed");
+    assert!(
+        shown.has_agent_redactions(),
+        "uncut candidate lost its ToolResult redaction fact"
+    );
+    let body: Value =
+        serde_json::from_str(&shown.content).expect("evaluation group result must be JSON");
+    let candidate = body["candidate"].as_str().expect("displayed candidate");
+    let expected: String = expanded.chars().take(ANALYSIS_CHARS).collect();
+    assert!(
+        candidate == expected,
+        "uncut candidate exceeded the display cap after redaction or lost its head"
+    );
+}
+
 #[tokio::test]
 async fn reports_are_listed_summarized_and_read_only_under_the_evaluation_directory() {
     // Given: a reported evaluation, one still running, and a report outside eval/.

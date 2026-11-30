@@ -1129,32 +1129,35 @@ fn summarize(dir: &Path, report: &Report) -> Value {
     })
 }
 
-fn read_report(shared: &Shared, args: &ReportArgs) -> Result<Value, String> {
+fn read_report(shared: &Shared, args: &ReportArgs) -> Result<ToolResult, String> {
+    let success = |value| crate::safe::success(&value);
     let root = shared.context.user_config_dir.join("eval");
     let Ok(root) = root.canonicalize() else {
-        return Ok(json!({"root": root, "evaluations": [], "more": 0, "groups": []}));
+        return Ok(success(
+            json!({"root": root, "evaluations": [], "more": 0, "groups": []}),
+        ));
     };
     let dir = match (&args.dir, &args.group) {
         (Some(_), Some(_)) => return Err("pass either dir or group".into()),
         (None, Some(group)) => return groups::detail(shared, &root, group),
-        (None, None) => return list_evaluations(shared, &root),
+        (None, None) => return list_evaluations(shared, &root).map(success),
         (Some(dir), None) => dir,
     };
     let dir = evaluation_dir(&root, dir)?;
     let report_file = dir.join(output::REPORT_JSON_FILE);
     if report_file.is_file() {
-        return Ok(summarize(&dir, &read_json(&report_file)?));
+        return Ok(success(summarize(&dir, &read_json(&report_file)?)));
     }
     let manifest: Manifest = read_json(&dir.join(output::MANIFEST_FILE))
         .map_err(|error| format!("not an evaluation directory: {error}"))?;
-    Ok(json!({
+    Ok(success(json!({
         "dir": dir,
         "thread_id": manifest.thread_id,
         "report": null,
         "state": evaluation_state(&shared.groups.running_dirs(), &dir, &manifest),
         "progress": progress(&manifest),
         "note": format!("no report yet; once the runs finish, `evorch eval report --output {}` writes it", dir.display()),
-    }))
+    })))
 }
 
 #[async_trait::async_trait]
@@ -1196,7 +1199,7 @@ impl Tool for ReadReport {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-        Ok(respond(result))
+        Ok(result.unwrap_or_else(ToolResult::error))
     }
 }
 
