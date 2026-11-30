@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 
+const EXIT_DEADLINE: i32 = 124;
+const EXIT_FAILURE: i32 = 125;
+
 pub(super) async fn probe(
     path: &Path,
     limits: ProbeLimits,
@@ -70,12 +73,16 @@ pub(super) async fn probe(
         let status = (&mut completion).await;
         joined = true;
         let status = status.map_err(io::Error::other)??;
-        if status != 0 {
-            return Err(io::Error::other(format!(
+        match status {
+            0 => Ok(data),
+            EXIT_DEADLINE => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handoff probe supervisor timed out",
+            )),
+            _ => Err(io::Error::other(format!(
                 "self-description supervisor status {status}"
-            )));
+            ))),
         }
-        Ok(data)
     };
     let result = tokio::select! {
         result=tokio::time::timeout(limits.timeout,operation)=>result.unwrap_or_else(|_|Err(io::Error::new(io::ErrorKind::TimedOut,"handoff probe timed out"))),
@@ -291,7 +298,7 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
         timeout_ms,
     } = parameters;
     if libc::dup2(control, 3) < 0 || libc::dup2(output, 4) < 0 {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     close_from(5, max_fd);
     for fd in 0..3 {
@@ -305,10 +312,10 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
         || libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0
         || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) < 0
     {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     if libc::getppid() != parent {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     let mut action: libc::sigaction = std::mem::zeroed();
     action.sa_sigaction = libc::SIG_DFL;
@@ -317,11 +324,11 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
     libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
     let signal_fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
     if signal_fd < 0 {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     let child = libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) as i32;
     if child < 0 {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     if child == 0 {
         if libc::setpgid(0, 0) < 0 {
@@ -350,7 +357,7 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
     libc::setpgid(child, child);
     let deadline = monotonic_ms().saturating_add(timeout_ms);
     let mut status = 0;
-    let mut leader_status = 125;
+    let mut exit_status = EXIT_FAILURE;
     let mut done = false;
     let mut poll = [
         libc::pollfd {
@@ -376,8 +383,12 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
         if rc == 0 && info.si_pid() == child {
-            leader_status = if info.si_code == libc::CLD_EXITED {
-                info.si_status()
+            exit_status = if info.si_code == libc::CLD_EXITED {
+                match info.si_status() {
+                    // A target's own exit must not masquerade as our deadline.
+                    EXIT_DEADLINE => EXIT_FAILURE,
+                    status => status,
+                }
             } else {
                 128
             };
@@ -388,10 +399,12 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
         }
         let remaining = deadline.saturating_sub(monotonic_ms());
         if remaining <= 0 {
+            exit_status = EXIT_DEADLINE;
             break;
         }
         let polled = libc::poll(poll.as_mut_ptr(), 2, remaining.min(60_000) as i32);
         if polled == 0 {
+            exit_status = EXIT_DEADLINE;
             break;
         }
         if polled < 0 {
@@ -433,10 +446,10 @@ unsafe fn supervise(parameters: ForkParameters) -> ! {
             break;
         }
         if rc < 0 && *libc::__errno_location() != libc::EINTR {
-            libc::_exit(125);
+            libc::_exit(EXIT_FAILURE);
         }
     }
-    libc::_exit(leader_status);
+    libc::_exit(exit_status);
 }
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn close_from(start: i32, max_fd: i32) {
@@ -454,7 +467,7 @@ unsafe fn kill_children() {
         libc::O_RDONLY | libc::O_CLOEXEC,
     );
     if fd < 0 {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     let mut buffer = [0u8; 4096];
     let mut pid = 0i32;
@@ -464,7 +477,7 @@ unsafe fn kill_children() {
             if *libc::__errno_location() == libc::EINTR {
                 continue;
             }
-            libc::_exit(125);
+            libc::_exit(EXIT_FAILURE);
         }
         if n == 0 {
             break;
@@ -488,7 +501,7 @@ unsafe fn kill_children() {
 unsafe fn monotonic_ms() -> i64 {
     let mut time: libc::timespec = std::mem::zeroed();
     if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) < 0 {
-        libc::_exit(125);
+        libc::_exit(EXIT_FAILURE);
     }
     time.tv_sec
         .saturating_mul(1000)

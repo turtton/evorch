@@ -14,8 +14,8 @@
 //!   run may take; they never decide success. READY has one absolute deadline for
 //!   the whole report, and each death observation has one absolute deadline for
 //!   all processes. The probe's own 60 s deadline would also end the supervisor
-//!   (with a status that looks like any other failure), so a row additionally
-//!   checks that it finished before that deadline could have expired.
+//!   and reap the process tree, so a row additionally checks that it finished
+//!   before that deadline could have expired.
 //! - Every process under observation is held through a pidfd opened while the
 //!   target was alive and re-validated against `/proc`. No signal is sent to a
 //!   bare numeric PID.

@@ -145,6 +145,39 @@ async fn probes_same_wrapper_and_rejects_invalid_limits_output_build_and_symlink
     clock.finish().await;
 }
 
+async fn probe_script_with_paused_host_clock(script: &str, timeout: Duration) -> io::Error {
+    let clock = ClockHold::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = HandoffTarget::probe(
+        &path,
+        ProbeLimits {
+            timeout,
+            output_bytes: 4096,
+        },
+    )
+    .await;
+    clock.finish().await;
+    result.err().expect("probe unexpectedly succeeded")
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_deadline_is_reported_as_timeout() {
+    // The supervisor's whole-millisecond budget is zero, so its deadline is
+    // already due. The host clock stays paused; the probe cannot exit on its
+    // own and we wait for the actual supervisor to finish.
+    let error = probe_script_with_paused_host_clock("kill -STOP $$", Duration::from_nanos(1)).await;
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_exit_124_is_not_reported_as_timeout() {
+    let error = probe_script_with_paused_host_clock("exit 124", Duration::from_secs(60)).await;
+    assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+}
+
 enum ProbeEnd {
     Timeout,
     Cancel,
