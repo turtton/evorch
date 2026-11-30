@@ -438,19 +438,46 @@ esac"#
 
 #[tokio::test]
 async fn parent_run_js_return_is_safe_on_wire_in_sqlite_and_in_active_intent() {
+    parent_run_js_return_on(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn parent_run_js_return_preserves_responses_cache_affinity() {
+    parent_run_js_return_on(Wire::Responses).await;
+}
+
+fn parent_return_requests(harness: &Harness) -> Vec<Value> {
+    harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == harness.wire.path())
+        .map(|request| request.body)
+        .collect()
+}
+
+async fn parent_run_js_return_on(wire: Wire) {
     use tools::tools::run_js::WorkerLauncher;
 
     let sample = ["gh", "p_", &"a".repeat(36)].concat();
     let worker = r#"IFS= read -r run
 sample=$(printf '%s%s%036d' gh p_ 0 | tr 0 a)
-printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}}\n' "$sample" "$sample""#;
+printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}%*s}\n' "$sample" "$sample" "$1" ''"#;
+    // Pad the Responses Done frame beyond run_js's 1 MiB inline finish
+    // threshold without changing the value or pushing its result into an artifact.
+    let padding = if matches!(wire, Wire::Responses) {
+        (1024 * 1024 + 1).to_string()
+    } else {
+        "0".to_owned()
+    };
     let launcher = WorkerLauncher::injected(
         Arc::new(sandbox::DirectSandbox::new_unchecked()),
         "sh".into(),
-        vec!["-c".into(), worker.into()],
+        vec!["-c".into(), worker.into(), "worker".into(), padding],
     );
     let gate = Arc::new(NextTool::default());
-    let mut harness = harness_with_config(
+    let mut harness = harness_with_wire(
+        wire,
         vec![
             ScriptedResponse::tool_call(
                 "js",
@@ -544,25 +571,14 @@ printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}}\n' "$sample" "$sa
         .find(|block| block["tool_call_id"] == "parent-js")
         .expect("parent tool result not found in replay intent");
 
-    let requests = chat_requests(&harness);
-    let wire_result = requests[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| message["tool_call_id"] == "parent-js")
-        .expect("parent tool result not found on wire");
-    assert!(
-        !wire_result.to_string().contains(&sample),
-        "raw parent result on wire"
-    );
     assert!(
         !canonical.to_string().contains(&sample),
         "raw parent result in replay intent"
     );
-    let parts = wire_result["content"]
+    let parts = canonical["content"]
         .as_array()
-        .expect("missing redaction notice part");
-    assert!(parts.len() == 2, "expected exactly two result parts");
+        .expect("missing replay parts");
+    assert!(parts.len() == 2, "expected exactly two replay parts");
     let body = parts[0]["text"]
         .as_str()
         .expect("missing parent result text");
@@ -575,17 +591,57 @@ printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}}\n' "$sample" "$sa
         notice.matches("not the original values").count() == 1,
         "expected one redaction notice"
     );
-    let replay_parts = canonical["content"]
-        .as_array()
-        .expect("missing replay parts");
-    assert!(
-        replay_parts.len() == 2
-            && parts
+    let requests = parent_return_requests(&harness);
+    let request = requests
+        .get(1)
+        .expect("missing request following the parent run_js call");
+    match wire {
+        Wire::ChatCompletions => {
+            let result = request["messages"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .zip(replay_parts)
-                .all(|(wire, replay)| wire["text"] == replay["text"]),
-        "saved result and wire differ"
-    );
+                .find(|message| message["tool_call_id"] == "parent-js")
+                .expect("parent tool result not found on Chat wire");
+            let wire_parts = result["content"]
+                .as_array()
+                .expect("missing redaction notice part");
+            assert!(
+                !result.to_string().contains(&sample),
+                "raw parent result on Chat wire"
+            );
+            assert!(
+                wire_parts.len() == 2
+                    && wire_parts
+                        .iter()
+                        .zip(parts)
+                        .all(|(wire, replay)| wire["text"] == replay["text"]),
+                "saved result and Chat wire differ"
+            );
+        }
+        Wire::Responses => {
+            let result = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == "parent-js"
+                })
+                .expect("parent tool result not found on Responses wire");
+            let output = result["output"]
+                .as_str()
+                .expect("missing Responses tool output");
+            assert!(
+                !output.contains(&sample),
+                "raw parent result on Responses wire"
+            );
+            assert!(
+                output == format!("{body}\n{notice}"),
+                "saved result and Responses wire differ"
+            );
+        }
+        Wire::Codex => unreachable!("unexpected wire in parent return fixture"),
+    }
 
     writer.flush().expect("flush subscribed storage bridge");
     let stored = db.events_all_ordered().unwrap();
@@ -631,11 +687,23 @@ printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}}\n' "$sample" "$sa
         harness.runtime.wait(run).await == Ok(AgentRunPhase::Done),
         "run did not remain Done"
     );
-    let requests = chat_requests(&harness);
+    let requests = parent_return_requests(&harness);
     assert!(requests.len() == 3, "unexpected request count");
+    if matches!(wire, Wire::Responses) {
+        let first = requests[0]["prompt_cache_key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .expect("initial request did not carry a cache affinity key");
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request["prompt_cache_key"].as_str() == Some(first)),
+            "cache affinity key changed after the parent result"
+        );
+    }
     for pair in requests.windows(2) {
         assert!(
-            assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).is_ok(),
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).is_ok(),
             "wire prefix or settings changed"
         );
     }

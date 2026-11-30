@@ -52,10 +52,18 @@ const FAILURE_BYTES: usize = 16 * 1024;
 /// Room for the line breaks, `=> `, the notes about cut texts and a margin.
 const NOTES_BYTES: usize = 8 * 1024;
 const DRAIN_NOTE_CHARS: usize = 1000;
+/// Headroom for any shrinkage of the leading notices and summary, whose
+/// unredacted lengths we don't retain. Reasons and commands appear twice,
+/// warnings once, and each of the two path lists may show a different subset
+/// plus a count suffix. Everything else in these lines has the same length.
+const METADATA_SHRINK_MAX: usize = (2 * LISTED_FAILURES + LISTED_WARNINGS) * (4 * REASON_CHARS + 3)
+    + 2 * LISTED_CUT_OFF * (4 * COMMAND_CHARS + 3)
+    + 2 * (PATHS_BYTES + "; + more".len() + 20);
 
 struct Display {
     redactor: SecretRedactor,
     notes: ProducerRedactions,
+    metadata_changed: bool,
 }
 
 impl Display {
@@ -65,7 +73,9 @@ impl Display {
     }
 
     fn line(&mut self, text: &str, chars: usize) -> String {
-        self.notes.text(redacted_line(&self.redactor, text, chars))
+        let safe = redacted_line(&self.redactor, text, chars);
+        self.metadata_changed |= display_changed(&safe);
+        self.notes.text(safe)
     }
 
     fn before_cut(&mut self, text: String, bytes: usize) -> String {
@@ -75,6 +85,49 @@ impl Display {
             text
         }
     }
+
+    /// A physically capped capture may end in an unrecognized credential
+    /// fragment. Don't trade space reclaimed by redaction for more raw input.
+    fn capped_console(&mut self, output: &str, room: usize) -> (String, usize) {
+        let (raw_window, outside) = cut_to(output, room);
+        let mut full = redact_text_to_fixed_point(&self.redactor, output);
+        if full.omitted {
+            return (self.notes.text(full), output.len());
+        }
+        if outside == 0 {
+            return (self.notes.text(full), 0);
+        }
+        if full.replacements == 0 {
+            full.text.truncate(raw_window.len());
+            return (full.text, outside);
+        }
+
+        // The window alone can miss a match across its end, while the full
+        // scan alone has no raw offsets. Keep only the prefix on which the two
+        // views agree: it comes from the old window and never contradicts
+        // redaction with the available right-hand context.
+        let mut window = redact_text_to_fixed_point(&self.redactor, raw_window);
+        if window.omitted {
+            return (self.notes.text(window), output.len());
+        }
+        let common = window
+            .text
+            .bytes()
+            .zip(full.text.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (verified, unverified) = cut_to(&window.text, common);
+        if unverified > 0 {
+            // The removed suffix can include a match found only with context.
+            self.notes.include(&full);
+        }
+        window.text.truncate(verified.len());
+        (self.notes.text(window), outside.saturating_add(unverified))
+    }
+}
+
+fn display_changed(safe: &FixedPointText) -> bool {
+    safe.replacements > 0 || safe.omitted
 }
 
 /// `text` cut to at most `max` bytes on a character boundary, and how many bytes it lost.
@@ -132,6 +185,11 @@ fn finish_with_redactor(
     let mut display = Display {
         redactor,
         notes: std::mem::take(&mut state.worker_error_redactions),
+        metadata_changed: state
+            .cut_off
+            .iter()
+            .take(LISTED_CUT_OFF)
+            .any(|cut| display_changed(&cut.command)),
     };
     // Each command head also appears in detail, including those beyond the
     // summary list's item limit.
@@ -159,10 +217,20 @@ fn finish_with_redactor(
     let output = std::mem::take(&mut state.output);
     let output_bytes = output.len();
     // Treat all retained frames as one text, not as independent messages.
-    // Protection across the earlier physical capture boundary is separate.
-    let output = display.before_cut(output, output_room);
+    let (output, outside) = if state.output_dropped > 0 {
+        let raw_room = if display.metadata_changed {
+            output_room.saturating_sub(METADATA_SHRINK_MAX)
+        } else {
+            output_room
+        };
+        display.capped_console(&output, raw_room)
+    } else {
+        (display.before_cut(output, output_room), 0)
+    };
     let (kept, cut_here) = cut_to(&output, output_room);
-    let dropped = state.output_dropped.saturating_add(cut_here as u64);
+    let dropped = state
+        .output_dropped
+        .saturating_add(outside.saturating_add(cut_here) as u64);
     content.push_str(kept);
     if !kept.is_empty() && !content.ends_with('\n') {
         content.push('\n');
@@ -482,6 +550,8 @@ fn join_paths(paths: &std::collections::BTreeSet<String>, display: &mut Display)
     let mut listed = 0;
     for path in paths.iter().take(LISTED_PATHS) {
         let path = redacted_line(&display.redactor, path, PATH_CHARS);
+        // Even an expanded path that no longer fits changes the list length.
+        display.metadata_changed |= display_changed(&path);
         let separator = if shown.is_empty() { 0 } else { 2 };
         if listed > 0 && shown.len() + separator + path.text.len() > PATHS_BYTES {
             break;
@@ -1407,6 +1477,127 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         assert!(
             result.content.contains("output truncated by run_js"),
             "display cut did not occur"
+        );
+    }
+
+    #[test]
+    fn physical_console_cap_does_not_expand_the_raw_display_window_after_redaction() {
+        let large = [
+            "known prefix: ",
+            &"x".repeat(RETURN_BYTES + FAILURE_BYTES + NOTES_BYTES + 256),
+        ]
+        .concat();
+        let tail_fragment = "opaque worker tail fragment";
+        let continuation = "\ncontinued in next frame";
+        let cross_boundary = [tail_fragment, continuation].concat();
+        let redactor = SecretRedactor::with_known_values([large.clone(), cross_boundary]);
+        let visible = "\nvisible console anchor\n";
+        let mut state = Run::default();
+        state.push_output(&large);
+        state.push_output(visible);
+        state.push_output(
+            &"z".repeat(CAPTURE_BYTES - large.len() - visible.len() - tail_fragment.len()),
+        );
+        state.push_output(tail_fragment);
+        state.push_output(continuation);
+        assert!(
+            state.output.len() == CAPTURE_BYTES && state.output_dropped > 0,
+            "physical cutoff not exercised"
+        );
+        let result = finish_with_redactor(
+            state,
+            done(Value::Null),
+            "",
+            1000,
+            &config::RunJsConfig::default(),
+            redactor,
+        );
+        assert!(
+            !result.content.contains(tail_fragment),
+            "physical cutoff fragment escaped the old display window"
+        );
+        assert!(
+            result.content.contains(visible) && result.content.contains("[REDACTED:"),
+            "lost ordinary console text or redaction marker"
+        );
+        assert!(
+            result.has_agent_redactions(),
+            "missing producer redaction flag"
+        );
+
+        let limited = crate::output::limit_result(result);
+        let path = limited
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.pointer("/output_artifact/path"))
+            .and_then(Value::as_str)
+            .expect("output artifact was not saved");
+        let saved = std::fs::read_to_string(path)
+            .unwrap_or_else(|_| panic!("could not read output artifact"));
+        std::fs::remove_file(path).expect("could not clean up test output artifact");
+        assert!(
+            !saved.contains(tail_fragment) && saved.contains(visible),
+            "artifact did not preserve the bounded redacted output"
+        );
+    }
+
+    #[test]
+    fn capped_console_uses_context_past_the_display_window_without_showing_it() {
+        let part = "partial credential";
+        let continuation = " continuing outside the window";
+        let sample = [part, continuation].concat();
+        let ordinary = "多言語の出力\n";
+        let output = [ordinary, &sample].concat();
+        let mut display = Display {
+            redactor: SecretRedactor::with_known_values([sample]),
+            notes: ProducerRedactions::default(),
+            metadata_changed: false,
+        };
+        let (kept, dropped) = display.capped_console(&output, ordinary.len() + part.len());
+        assert!(
+            kept == ordinary && dropped == part.len() + continuation.len(),
+            "capped display failed to drop a match that crosses its raw window"
+        );
+    }
+
+    #[test]
+    fn physical_console_cap_does_not_expand_when_summary_text_shrinks() {
+        let reason = "r".repeat(REASON_CHARS);
+        let make_state = || {
+            let (call, failure) = failed_call(1, "read", &reason);
+            Run {
+                calls: vec![call],
+                failures: vec![failure],
+                ..Default::default()
+            }
+        };
+        let limits = config::RunJsConfig::default();
+        let base = finish_with_redactor(
+            make_state(),
+            done(Value::Null),
+            "",
+            1000,
+            &limits,
+            SecretRedactor::with_known_values([]),
+        );
+        let room = CAPTURE_BYTES - base.content.len() - RETURN_BYTES - FAILURE_BYTES - NOTES_BYTES;
+        let suffix = "console text past the old raw window";
+        let mut state = make_state();
+        state.push_output(&"z".repeat(room));
+        state.push_output(suffix);
+        state.push_output(&"z".repeat(CAPTURE_BYTES - room));
+        assert!(state.output_dropped > 0, "physical cutoff not exercised");
+        let result = finish_with_redactor(
+            state,
+            done(Value::Null),
+            "",
+            1000,
+            &limits,
+            SecretRedactor::with_known_values([reason]),
+        );
+        assert!(
+            result.has_agent_redactions() && !result.content.contains(suffix),
+            "summary redaction expanded the raw console window"
         );
     }
 
