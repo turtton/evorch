@@ -1854,6 +1854,121 @@ mod run_tabs {
         assert_eq!(history_of_run_1a(&screen.settle_runs()), 1);
     }
 
+    fn older_reads_of_run_1a(sent: &[Action]) -> usize {
+        sent.iter()
+            .filter(|action| {
+                matches!(action, Action::History(thread, Some(run), true)
+                    if thread.as_str() == "thr-1" && run.as_str() == "run-1a")
+            })
+            .count()
+    }
+
+    /// run-1a's tab open with a newest page that has an older page behind it, whose read
+    /// failed (the core refuses a cursor whose history changed).
+    fn run_tab_with_failed_older_read() -> Screen {
+        let mut screen = with_subagent();
+        screen.open_subagent();
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            shared.cache.run_history_page(
+                "run-1a",
+                older_page("run-1a", 5, 1, Some("stale")),
+                false,
+            );
+            shared.cache.older_asked("run-1a");
+            shared.cache.older_failed("run-1a");
+        }
+        screen
+    }
+
+    // Given: run-1a's tab whose read of an older page failed
+    // When: the window is drawn, then Retry is pressed
+    // Then: nothing is asked by itself; Retry reads the run again from its newest page
+    //       once, not with the cursor that may be stale; the page that arrives clears
+    //       the failure, and the older page behind it is asked for as the view nears it
+    #[test]
+    fn a_failed_older_read_of_a_run_tab_is_retried_from_its_newest_page() {
+        let mut screen = run_tab_with_failed_older_read();
+        let sent = frames(&mut screen);
+        assert_eq!(history_of_run_1a(&sent), 0);
+        assert_eq!(older_reads_of_run_1a(&sent), 0);
+        screen
+            .harness
+            .get_by_label("Could not read earlier messages");
+
+        screen.harness.get_by_label("Retry").click();
+        let sent = frames(&mut screen);
+        assert_eq!(history_of_run_1a(&sent), 1);
+        assert_eq!(
+            older_reads_of_run_1a(&sent),
+            0,
+            "the cursor that failed is not sent again"
+        );
+
+        // The newest page is read again, with a fresh cursor.
+        screen.shared.lock().unwrap().cache.run_history_page(
+            "run-1a",
+            older_page("run-1a", 5, 1, Some("fresh")),
+            false,
+        );
+        let sent = frames(&mut screen);
+        assert!(
+            screen
+                .harness
+                .query_by_label("Could not read earlier messages")
+                .is_none()
+        );
+        assert_eq!(older_reads_of_run_1a(&sent), 1);
+    }
+
+    // Given: run-1a's tab whose read of an older page failed, and Retry pressed, so its
+    //        newest page is being read again
+    // When: frames are drawn and the read fails
+    // Then: no Retry is offered while the read is out, so it is not asked for twice; when
+    //       the read fails the person can retry again, and the older read's cursor is
+    //       not sent meanwhile
+    #[test]
+    fn a_run_tab_does_not_offer_older_retry_while_its_newest_page_is_read_again() {
+        let mut screen = run_tab_with_failed_older_read();
+        frames(&mut screen);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+        assert!(screen.harness.query_by_label("Retry").is_none());
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 0);
+
+        screen.shared.lock().unwrap().cache.run_failed("run-1a");
+        let sent = frames(&mut screen);
+        assert_eq!(older_reads_of_run_1a(&sent), 0);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+        assert!(
+            screen.harness.query_by_label("Retry").is_none(),
+            "the read again that failed is out again"
+        );
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 0);
+    }
+
+    // Given: run-1a's tab whose first page could not be read, and Retry pressed
+    // When: frames are drawn before the page arrives, then the read fails again
+    // Then: no Retry is offered meanwhile, so the page is asked for once; after the failure
+    //       Retry asks again
+    #[test]
+    fn a_run_tab_does_not_offer_retry_while_its_first_page_is_read_again() {
+        let mut screen = with_subagent();
+        screen.open_subagent();
+        screen.shared.lock().unwrap().cache.run_failed("run-1a");
+        frames(&mut screen);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+        assert!(screen.harness.query_by_label("Retry").is_none());
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 0);
+
+        screen.shared.lock().unwrap().cache.run_failed("run-1a");
+        frames(&mut screen);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+    }
+
     // Given: run-1a's tab out of the dock while another thread is selected
     // When: the layout is reset, and thr-1 is selected again
     // Then: the tab does not come back into the reset layout
