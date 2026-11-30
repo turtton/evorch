@@ -6,11 +6,35 @@ mod prepared_adoption;
 use std::{collections::BTreeMap, sync::Arc, sync::atomic::Ordering};
 
 async fn saved(f: &Fixture) -> RunId {
+    saved_with_compactions(f, Vec::new()).await
+}
+
+async fn saved_with_compactions(
+    f: &Fixture,
+    compactions: Vec<crate::CompactionCheckpoint>,
+) -> RunId {
     let run = f.start();
     f.runtime.request_quiesce();
     f.runtime.wait_quiesced().await.unwrap();
     let fence = f.runtime.fence_dispatch_restart().await.unwrap();
     f.runtime.drain_dispatch_tails(&fence).await.unwrap();
+    if !compactions.is_empty() {
+        // Seed the durable intent copy before capture so the manifest records
+        // the writer-assigned revision that will actually be claimed.
+        let mut intent = f.intent(run);
+        intent.compactions = compactions;
+        f._storage
+            .handle()
+            .save_resume_intent(
+                storage::resume_intent::ResumeIntentRecord {
+                    run_id: run.to_string(),
+                    incarnation: intent.incarnation.clone(),
+                    payload: serde_json::to_string(&intent).unwrap(),
+                },
+                Some(intent.incarnation),
+            )
+            .unwrap();
+    }
     let recipe = RecoveryRecipe {
         settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
         policy: ResumePolicy::CoreOwned,
@@ -594,9 +618,20 @@ async fn prepare_and_drop_leave_exact_snapshot_and_pending_claim_without_executi
 
 #[tokio::test]
 async fn paused_stop_cancel_and_subtree_cancel_fence_the_old_incarnation() {
+    let checkpoint = crate::CompactionCheckpoint {
+        id: "compaction-before-prepared-claim".into(),
+        summary: providers::Message {
+            role: providers::Role::User,
+            content: vec![providers::ContentBlock::Text {
+                text: "Previously compacted history".into(),
+            }],
+        },
+        range: (0, 1),
+        protects_history: false,
+    };
     for mode in 0..3 {
         let f = Fixture::new(0);
-        let run = saved(&f).await;
+        let run = saved_with_compactions(&f, vec![checkpoint.clone()]).await;
         let runtime = new_process(&f);
         let db = storage::Database::open(&f.config).unwrap();
         let paused = prepare(&f, &runtime);
@@ -618,6 +653,14 @@ async fn paused_stop_cancel_and_subtree_cancel_fence_the_old_incarnation() {
         assert_eq!(intent.incarnation, old);
         assert_eq!(intent.stop_reason, Some(reason));
         assert!(!intent.active);
+        assert_eq!(
+            db.recovery_claims().unwrap()[0].state,
+            RecoveryClaimState::Prepared
+        );
+        assert_eq!(
+            intent.compactions.as_slice(),
+            std::slice::from_ref(&checkpoint)
+        );
         assert!(
             db.resume_intent_revision(&run.to_string())
                 .unwrap()

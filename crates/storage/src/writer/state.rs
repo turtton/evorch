@@ -320,22 +320,25 @@ pub(super) fn run_writer_with_index(
                 });
                 let _ = reply.send(result);
             }
-            Ok(Command::SaveSnapshotBundleWithResumeIntent(
-                write,
-                intent,
-                expected,
-                revision,
-                reply,
-            )) => {
+            Ok(Command::SaveSnapshotBundleWithResumeIntent(write, intent, expectation, reply)) => {
+                use super::resume_intent::SnapshotIntentExpectation as Expected;
                 // Fenced Continue already used an independent FULL commit.
-                let result = with_full_intent_commit(&mut state, revision.is_none(), |state| {
+                let flush_usage = !matches!(expectation, Expected::Revision(..));
+                let result = with_full_intent_commit(&mut state, flush_usage, |state| {
                     snapshot_transaction(state, |conn| {
+                        let (expected, revision) = match &expectation {
+                            Expected::Incarnation(expected) => {
+                                crate::resume_intent::replace_current(conn, &intent, expected)?;
+                                return crate::repo::thread_index::stage_snapshot(conn, &write);
+                            }
+                            Expected::Ordinary(expected) => (expected.as_deref(), None),
+                            Expected::Revision(expected, revision) => {
+                                (Some(expected.as_str()), Some(*revision))
+                            }
+                        };
                         let receipt = crate::repo::thread_index::stage_snapshot(conn, &write)?;
                         crate::resume_intent::save_with_revision(
-                            conn,
-                            &intent,
-                            expected.as_deref(),
-                            revision,
+                            conn, &intent, expected, revision,
                         )?;
                         Ok(receipt)
                     })
@@ -724,8 +727,13 @@ pub(super) fn run_writer_with_index(
                     &artifact_ids,
                 ));
             }
-            Ok(Command::RetainToolBodies(leases, request, reply)) => {
-                let _ = reply.send(tool_body_retention::retain(&mut state, &leases, &request));
+            Ok(Command::RetainToolBodies(leases, request, fence, reply)) => {
+                let _ = reply.send(tool_body_retention::retain(
+                    &mut state,
+                    &leases,
+                    &request,
+                    fence.as_ref(),
+                ));
             }
             Ok(Command::ConfirmRetentionOnline(leases, request, budget, fence, reply)) => {
                 let result = (|| {

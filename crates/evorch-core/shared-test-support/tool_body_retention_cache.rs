@@ -161,28 +161,9 @@ fn provider_rows(path: &std::path::Path) -> Vec<Vec<rusqlite::types::Value>> {
     }
     result
 }
-#[tokio::test(flavor = "multi_thread")]
-async fn tool_body_retention_reopen_resume_preserves_wire_prefix_and_provider_history() {
-    let root = test_socket_dir::SplitDir::new();
-    let body_path = root.path().join("long-tool-body.txt");
-    std::fs::write(&body_path, "tool-output-".repeat(768)).unwrap();
-    let justification = "input-comment".repeat(256);
-    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-        vec![
-            ScriptedResponse::tool_call(
-                "tool",
-                "mock-model",
-                0,
-                "long-call",
-                "read",
-                [serde_json::json!({"path":body_path,"justification":justification}).to_string()],
-            ),
-            ScriptedResponse::text_stream("first", "mock-model", ["first done"]),
-            ScriptedResponse::text_stream("resumed", "mock-model", ["resumed done"]),
-            ScriptedResponse::text_stream("next", "mock-model", ["next done"]),
-        ],
-        vec!["mock-model".into()],
-    );
+/// Config (tool bodies retained for 7 days, automatic archive/delete off) and a sidebar
+/// holding the single thread `t`.
+fn prepare(root: &test_socket_dir::SplitDir, base_url: &str) -> config::Config {
     std::fs::write(
         root.path().join("config.toml"),
         format!(
@@ -202,7 +183,7 @@ auto_archive_after_days = 0
 archived_delete_after_days = 0
 tool_body_delete_after_days = 7
 "#,
-            mock.base_url()
+            base_url
         ),
     )
     .unwrap();
@@ -230,6 +211,31 @@ tool_body_delete_after_days = 7
     ));
     doc.sidebar.refresh_derived();
     store.write(&store.lock().unwrap(), &doc).unwrap();
+    config
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_body_retention_reopen_resume_preserves_wire_prefix_and_provider_history() {
+    let root = test_socket_dir::SplitDir::new();
+    let body_path = root.path().join("long-tool-body.txt");
+    std::fs::write(&body_path, "tool-output-".repeat(768)).unwrap();
+    let justification = "input-comment".repeat(256);
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            ScriptedResponse::tool_call(
+                "tool",
+                "mock-model",
+                0,
+                "long-call",
+                "read",
+                [serde_json::json!({"path":body_path,"justification":justification}).to_string()],
+            ),
+            ScriptedResponse::text_stream("first", "mock-model", ["first done"]),
+            ScriptedResponse::text_stream("resumed", "mock-model", ["resumed done"]),
+            ScriptedResponse::text_stream("next", "mock-model", ["next done"]),
+        ],
+        vec!["mock-model".into()],
+    );
+    let config = prepare(&root, &mock.base_url());
     let (mut core, _) = open(&root, &config).await;
     let mut events = core.runtime.event_bus().subscribe();
     let run = send(&core, "first", "run the long tool");
@@ -312,6 +318,225 @@ tool_body_delete_after_days = 7
     let sent = requests[2].body.to_string();
     assert!(sent.contains("input-comment"));
     assert!(sent.contains("tool-output-"));
+    assert!(!sent.contains(REMOVED));
+    let completed: Vec<_> = usage
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                cache_read_tokens,
+                ..
+            }) => Some(cache_read_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert!(
+        completed.iter().all(|n| *n > 0),
+        "input-derived prefix reuse after reopen and next turn"
+    );
+    core.shutdown().await.unwrap();
+}
+
+fn set_archived(root: &test_socket_dir::SplitDir, core: &BootstrappedHost, archived: bool) {
+    use workbench_protocol::{
+        commands::CommandResult,
+        namespaces::workspace::{
+            FamilyIdentity, SetFamilyArchived, WorkspaceCommand, WorkspaceResult,
+        },
+        wire::Revision,
+    };
+    let family = SidebarStore::new(root.path().join("sidebar.json"))
+        .read_unlocked()
+        .unwrap()
+        .sidebar
+        .lane_family_revision(&workspace_state::ThreadId::new("t"))
+        .unwrap();
+    let reply = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(
+            Command::Workspace(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                thread: ThreadId::new("t").unwrap(),
+                archived,
+                expected_family: FamilyIdentity {
+                    key: ThreadId::new(family.key.to_string()).unwrap(),
+                    membership_epoch: family.membership_epoch,
+                },
+                expected_revision: Revision(family.archive_revision),
+            })),
+            workbench_host::provenance::local_desktop(),
+        )
+        .unwrap();
+    assert!(matches!(
+        *reply.result.unwrap(),
+        CommandResult::Workspace(WorkspaceResult::Applied(_))
+    ));
+}
+fn set_pinned(root: &test_socket_dir::SplitDir, core: &BootstrappedHost, pinned: bool) {
+    use workbench_protocol::{
+        commands::CommandResult,
+        namespaces::workspace::{
+            FamilyIdentity, SetFamilyPinned, WorkspaceCommand, WorkspaceResult,
+        },
+        wire::Revision,
+    };
+    let family = SidebarStore::new(root.path().join("sidebar.json"))
+        .read_unlocked()
+        .unwrap()
+        .sidebar
+        .lane_family_revision(&workspace_state::ThreadId::new("t"))
+        .unwrap();
+    let reply = core
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(
+            Command::Workspace(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+                thread: ThreadId::new("t").unwrap(),
+                pinned,
+                expected_family: FamilyIdentity {
+                    key: ThreadId::new(family.key.to_string()).unwrap(),
+                    membership_epoch: family.membership_epoch,
+                },
+                expected_revision: Revision(family.pin_revision),
+            })),
+            workbench_host::provenance::local_desktop(),
+        )
+        .unwrap();
+    assert!(matches!(
+        *reply.result.unwrap(),
+        CommandResult::Workspace(WorkspaceResult::Applied(_))
+    ));
+}
+fn assert_unchanged_over_ticks(core: &BootstrappedHost, ticks: usize, why: &str) {
+    for _ in 0..ticks {
+        let r = core.tick_retention_for_test(NOW).unwrap();
+        assert!(r.failures.is_empty(), "{why}: {r:?}");
+        assert_eq!(r.tool_bodies.as_ref().map_or(0, |p| p.changed), 0, "{why}");
+    }
+}
+/// The short (inline, below the token threshold) tool card: its output and input text.
+fn short_card(core: &BootstrappedHost) -> (String, String) {
+    let rows = history(core);
+    let card = rows
+        .iter()
+        .find(|r| r.tool.as_ref().is_some_and(|t| t.call_id == "short-call"))
+        .unwrap_or_else(|| panic!("missing short tool card: {rows:?}"));
+    let MessageContent::Inline { text: output } = &card.content else {
+        panic!("short output stays inline: {card:?}")
+    };
+    let Some(MessageContent::Inline { text: input }) = &card.tool.as_ref().unwrap().input else {
+        panic!("short input stays inline: {card:?}")
+    };
+    (output.clone(), input.clone())
+}
+fn tool_payload_bytes(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM events WHERE kind='Tool'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_body_retention_archived_inline_bodies_preserve_provider_history_and_wire_prefix() {
+    let root = test_socket_dir::SplitDir::new();
+    let body_path = root.path().join("short-tool-body.txt");
+    // Below the 2048-byte token threshold, so both bodies stay inline in the events.
+    std::fs::write(&body_path, "short-output-".repeat(40)).unwrap();
+    let justification = "input-comment".repeat(30);
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            ScriptedResponse::tool_call(
+                "tool",
+                "mock-model",
+                0,
+                "short-call",
+                "read",
+                [serde_json::json!({"path":body_path,"justification":justification}).to_string()],
+            ),
+            ScriptedResponse::text_stream("first", "mock-model", ["first done"]),
+            ScriptedResponse::text_stream("resumed", "mock-model", ["resumed done"]),
+            ScriptedResponse::text_stream("next", "mock-model", ["next done"]),
+        ],
+        vec!["mock-model".into()],
+    );
+    let config = prepare(&root, &mock.base_url());
+    let (mut core, _) = open(&root, &config).await;
+    let mut events = core.runtime.event_bus().subscribe();
+    let run = send(&core, "first", "run the short tool");
+    super::turn(&mut events, run).await;
+    core.flush_retention_events_for_test().unwrap();
+    let (output, input) = short_card(&core);
+    assert!(output.contains("short-output-"), "{output}");
+    assert!(input.contains("input-comment"), "{input}");
+    let path = core.storage_config().db_path.clone();
+    // Not archived: the idle pass only reaches blob-backed bodies, so short bodies stay
+    // however long the thread has been idle.
+    assert_unchanged_over_ticks(&core, 6, "not archived");
+    // Archived but the run is still Waiting (live): protected.
+    set_archived(&root, &core, true);
+    assert_unchanged_over_ticks(&core, 6, "archived, live run");
+    assert_eq!(short_card(&core), (output.clone(), input.clone()));
+    core.runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    core.runtime.wait(run).await.unwrap();
+    core.runtime.wait_retention_task(run).await.unwrap();
+    core.flush_retention_events_for_test().unwrap();
+    let provider_before = provider_rows(&path);
+    let payload_before = tool_payload_bytes(&path);
+    // Archived and idle, but pinned: protected.
+    set_pinned(&root, &core, true);
+    assert_unchanged_over_ticks(&core, 6, "archived, pinned");
+    assert_eq!(short_card(&core), (output.clone(), input.clone()));
+    assert_eq!(tool_payload_bytes(&path), payload_before);
+    set_pinned(&root, &core, false);
+    let mut changed = 0;
+    for _ in 0..16 {
+        let r = core.tick_retention_for_test(NOW).unwrap();
+        assert!(r.failures.is_empty(), "{r:?}");
+        assert_eq!(r.stopped_runs, 0);
+        changed += r.tool_bodies.as_ref().map_or(0, |p| p.changed);
+        if changed >= 2 {
+            break;
+        }
+    }
+    assert_eq!(changed, 2, "ToolStarted and ToolCompleted");
+    core.storage_writer().checkpoint_now().unwrap();
+    assert_eq!(provider_rows(&path), provider_before);
+    assert!(tool_payload_bytes(&path) < payload_before);
+    let (output_after, input_after) = short_card(&core);
+    assert_eq!(output_after, REMOVED);
+    assert!(input_after.contains(REMOVED) && !input_after.contains("input-comment"));
+    core.shutdown().await.unwrap();
+    drop(core);
+    let (mut core, mut usage) = open(&root, &config).await;
+    assert_eq!(short_card(&core), (output_after, input_after));
+    // Continuing an archived thread means unarchiving it first.
+    set_archived(&root, &core, false);
+    let mut resumed_events = core.runtime.event_bus().subscribe();
+    assert_eq!(send(&core, "second", "continue after retention"), run);
+    super::turn(&mut resumed_events, run).await;
+    assert_eq!(send(&core, "third", "one more turn"), run);
+    super::turn(&mut resumed_events, run).await;
+    let requests: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path.contains("completions"))
+        .collect();
+    assert_eq!(requests.len(), 4);
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
+    }
+    // The provider still receives the original short input and result.
+    let sent = requests[2].body.to_string();
+    assert!(sent.contains("input-comment"));
+    assert!(sent.contains("short-output-"));
     assert!(!sent.contains(REMOVED));
     let completed: Vec<_> = usage
         .drain_pending_snapshot()

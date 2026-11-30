@@ -68,6 +68,9 @@ impl std::error::Error for SseParseError {}
 pub struct SseParser {
     /// 改行でまだ区切られていない生バイト列。
     buffer: Vec<u8>,
+    /// `buffer` の先頭からここまでは改行が無いと確認済み。次の走査はここから始める
+    /// (改行の無い長い行を小さなチャンクで受けても、各バイトを 1 度しか見ない)。
+    scanned: usize,
     /// 蓄積中のフレームのイベント名(`event:` 行の最後のものが有効)。
     event: Option<String>,
     /// 蓄積中の `data:` 行。空行で 1 フレームとして確定する。
@@ -81,6 +84,7 @@ impl SseParser {
     pub fn new() -> Self {
         Self {
             buffer: Vec::new(),
+            scanned: 0,
             event: None,
             data_lines: Vec::new(),
             block_bytes: 0,
@@ -109,15 +113,32 @@ impl SseParser {
     /// [`SseParseError`] を返します。エラー時、当該の行はバッファから取り除かれた
     /// 状態になります。
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
-        self.buffer.extend_from_slice(chunk);
+        // 処理中は `process_line(&mut self, ..)` と行のスライスを両立させるため、
+        // バッファを一時的に取り出す。消費済みの先頭は行ごとに drain せず、
+        // 消費位置 `start` だけを進めて最後に 1 回だけ詰める。
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            // \n 込みで取り出し、行本体だけを処理に渡す
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+        let mut start = 0;
+        let mut from = self.scanned;
+        let mut outcome = Ok(());
+        while let Some(offset) = buffer[from..].iter().position(|&b| b == b'\n') {
+            let pos = from + offset;
+            // \n 込みの行を消費済みにし、行本体だけを処理に渡す
+            let line = &buffer[start..=pos];
+            start = pos + 1;
+            from = start;
             self.block_bytes = self.block_bytes.saturating_add(line.len());
-            self.process_line(&line[..line.len() - 1], &mut frames)?;
+            if let Err(error) = self.process_line(&line[..line.len() - 1], &mut frames) {
+                outcome = Err(error);
+                break;
+            }
         }
-        Ok(frames)
+        buffer.drain(..start);
+        // エラー時は当該の行までが取り除かれ、残りは次回の先頭から走査し直す
+        self.scanned = if outcome.is_ok() { buffer.len() } else { 0 };
+        self.buffer = buffer;
+        outcome.map(|()| frames)
     }
 
     /// ストリームの終端を通知し、未確定の残りを最終フレームとして返します。
@@ -133,6 +154,7 @@ impl SseParser {
         // 改行で終端していない残りを最終行として処理する
         if !self.buffer.is_empty() {
             let line = std::mem::take(&mut self.buffer);
+            self.scanned = 0;
             self.process_line(&line, &mut frames)?;
         }
         if let Some(frame) = self.take_pending_frame() {
@@ -599,6 +621,46 @@ mod tests {
         let result = parser.feed(b"data: \xff\xfe\n\n");
         // Then: エラーになる
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_line_split_across_many_chunks_is_found_after_an_error_on_an_earlier_line() {
+        // Given: 不正な UTF-8 の行でエラーになった直後のパーサー(buffer は取り出し済み)
+        let mut parser = SseParser::new();
+        assert!(parser.feed(b"data: \xff").unwrap().is_empty());
+        assert!(parser.feed(b"\n").is_err());
+        // When: 次の行を、改行を含まない小さなチャンクに分けて投入し、最後に改行と空行を足す
+        let mut frames = Vec::new();
+        for chunk in [&b"da"[..], b"ta: ", b"ok", b"\n", b"\n"] {
+            frames.extend(parser.feed(chunk).unwrap());
+        }
+        // Then: 走査済み位置が古いまま残らず、その行が 1 フレームになる
+        assert_eq!(
+            frames,
+            [SseFrame {
+                event: None,
+                data: "ok".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn lines_after_an_invalid_line_in_the_same_chunk_survive_the_error() {
+        // Given: 同一チャンクに 正常な行・不正な行・正常な行・未完結の行 が並ぶ
+        let mut parser = SseParser::new();
+        // When: feed する(2 行目で失敗する)
+        let result = parser.feed(b"data: a\ndata: \xff\ndata: b\ndata: c");
+        // Then: エラーになり、不正な行までは取り除かれ、後続の行と未完結の行は残る
+        assert!(result.is_err());
+        let mut frames = parser.feed(b"\n\n").unwrap();
+        frames.extend(parser.finish().unwrap());
+        assert_eq!(
+            frames,
+            [SseFrame {
+                event: None,
+                data: "a\nb\nc".into()
+            }]
+        );
     }
 
     #[test]

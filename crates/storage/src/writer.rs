@@ -154,8 +154,7 @@ enum Command {
     SaveSnapshotBundleWithResumeIntent(
         Box<crate::thread_index::SnapshotWrite>,
         crate::resume_intent::ResumeIntentRecord,
-        Option<String>,
-        Option<u64>,
+        resume_intent::SnapshotIntentExpectation,
         IntentReplyTx<crate::thread_index::SnapshotReceipt, crate::thread_index::SnapshotApiError>,
     ),
     SaveSnapshotBundleWithEvidence(
@@ -229,6 +228,7 @@ enum Command {
     RetainToolBodies(
         Arc<crate::WriterLeases>,
         crate::thread_retention::tool_bodies::Request,
+        Arc<dyn crate::thread_retention::online::CommitFence>,
         ReplyTx<crate::thread_retention::tool_bodies::Progress>,
     ),
     ConfirmRetentionOnline(
@@ -317,11 +317,11 @@ impl Storage {
         writer_lease.validate(&config.db_path)?;
         let database = Database::open(&config)?;
         writer_lease.bind_identity(&config.db_path)?;
-        let released = crate::resume_intent::release_inactive_provider_messages(&database.conn)?;
+        let released = crate::resume_intent::release_inactive_payloads(&database.conn)?;
         if released > 0 {
             tracing::info!(
                 intents = released,
-                "inactive resume intent provider messages released"
+                "inactive resume intent provider messages or compaction copies released"
             );
         }
         let lease = (db_lease, writer_lease);
@@ -568,14 +568,17 @@ impl StorageHandle {
         self.request(|reply| Command::ConfirmRetentionOnline(leases, request, budget, fence, reply))
     }
 
-    /// One bounded display-body unit, without foreground admission or a commit fence.
+    /// One bounded display-body unit. This doesn't register foreground admission;
+    /// its commit is conditional on the caller's runtime/workspace fence.
     pub fn retain_tool_bodies(
         &self,
         authority: &crate::thread_retention::AutoArchiveAuthority<'_>,
         request: crate::thread_retention::tool_bodies::Request,
+        fence: Arc<dyn crate::thread_retention::online::CommitFence>,
     ) -> Result<crate::thread_retention::tool_bodies::Progress, StorageError> {
-        let result = self
-            .request(|reply| Command::RetainToolBodies(authority.owned_leases(), request, reply))?;
+        let result = self.request(|reply| {
+            Command::RetainToolBodies(authority.owned_leases(), request, fence, reply)
+        })?;
         if result.changed != 0 {
             self.3.notify();
         }
@@ -690,7 +693,15 @@ impl StorageHandle {
 
     /// Appends to a cross-session stream, retaining daily, event and database limits.
     pub fn append_stream_event(&self, stream_id: &str, event: &Event) -> Result<(), StorageError> {
-        self.request(|reply| Command::AppendStreamEvent(stream_id.into(), event.clone(), reply))
+        let result = self
+            .request(|reply| Command::AppendStreamEvent(stream_id.into(), event.clone(), reply));
+        // The event bridge writes every event of a running core through here, so the commit
+        // observers (the host projection reads the committed rows when woken) hear of it as
+        // they do of `append_event`.
+        if result.is_ok() {
+            self.3.notify();
+        }
+        result
     }
 
     /// Append a complete, guarded note revision of up to 8192 bytes; empty clears it.
@@ -1601,8 +1612,9 @@ impl StorageHandle {
         self.request(|reply| Command::Barrier(Some(permit.clone()), reply))
     }
 
-    /// Run one maintenance tick: bounded 30-day diagnostic retention, thread start
-    /// retention and incremental vacuum, WAL checkpoint, size reevaluation and temp checks.
+    /// Run one maintenance tick: bounded diagnostic retention (30 days; 90 for
+    /// escalation audit records), thread start retention and incremental vacuum,
+    /// WAL checkpoint, size reevaluation and temp checks.
     ///
     /// # Errors
     ///

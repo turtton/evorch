@@ -164,7 +164,7 @@ impl WorkspaceFeature {
                                 ui,
                                 &scope,
                                 unread,
-                                (&mut view.folded_threads, &mut view.opened_lanes),
+                                (&mut view.folded_threads, &mut view.closed_lanes),
                                 &mut rename,
                                 requests,
                             );
@@ -194,7 +194,7 @@ fn threads(
     ui: &mut Ui,
     scope: &Scope<'_>,
     unread: &BTreeSet<String>,
-    (folded, opened_lanes): (&mut BTreeSet<String>, &mut BTreeSet<String>),
+    (folded, closed_lanes): (&mut BTreeSet<String>, &mut BTreeSet<String>),
     rename: &mut Rename<'_>,
     requests: &mut Requests,
 ) {
@@ -226,27 +226,26 @@ fn threads(
             .is_some_and(|menu| menu.current_close(&row.summary.id).is_some())
     };
     let rows = tree::order_lanes(&rows, closed);
+    // Every lane list starts open at one page; only hiding it is kept.
     let lane_view = |lead: &str| {
-        if !opened_lanes.contains(lead) {
+        if closed_lanes.contains(lead) {
             tree::LaneView::Collapsed
-        } else if ui
-            .ctx()
-            .data(|data| data.get_temp::<bool>(lane_all_id(project, lead)))
-            .unwrap_or(false)
-        {
-            tree::LaneView::All
         } else {
-            tree::LaneView::Page
+            let shown = ui
+                .ctx()
+                .data(|data| data.get_temp::<usize>(lane_limit_id(project, lead)))
+                .unwrap_or(tree::LANE_PAGE);
+            tree::LaneView::Shown(shown)
         }
     };
-    let lanes = tree::limit_lanes(&rows, tree::LANE_PAGE, lane_view);
+    let lanes = tree::limit_lanes(&rows, lane_view);
     let archived_rows = tree::order_lanes(&tree.archived, closed);
-    let archived_lanes = tree::limit_lanes(&archived_rows, tree::LANE_PAGE, lane_view);
+    let archived_lanes = tree::limit_lanes(&archived_rows, lane_view);
     draw_tree(
         ui,
         scope,
         TreeKind::Live,
-        (&lanes, &mut *opened_lanes),
+        (&lanes, &mut *closed_lanes),
         folded,
         rename,
         requests,
@@ -272,7 +271,7 @@ fn threads(
                         ui,
                         scope,
                         TreeKind::Archived,
-                        (&archived_lanes, opened_lanes),
+                        (&archived_lanes, closed_lanes),
                         folded,
                         rename,
                         requests,
@@ -282,9 +281,10 @@ fn threads(
     }
 }
 
-/// Where a thread's "See more" for lanes is kept in egui's temporary data.
-fn lane_all_id(project: &str, lead: &str) -> egui::Id {
-    egui::Id::new(("sidebar-lane-all", project, lead))
+/// Where how many lanes of a thread are shown is kept in egui's temporary data, once "See
+/// more" raised it above a page. It is not kept in the session file.
+fn lane_limit_id(project: &str, lead: &str) -> egui::Id {
+    egui::Id::new(("sidebar-lane-limit", project, lead))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,13 +293,13 @@ enum TreeKind {
     Archived,
 }
 
-/// Draws a section's rows, whose lane lists were limited as `lanes` says; `opened` holds the
-/// threads whose lane list the person opened.
+/// Draws a section's rows, whose lane lists were limited as `lanes` says; `closed` holds the
+/// threads whose lane list the person hid.
 fn draw_tree(
     ui: &mut Ui,
     scope: &Scope<'_>,
     kind: TreeKind,
-    (lanes, opened): (&tree::LaneLimit<'_>, &mut BTreeSet<String>),
+    (lanes, closed): (&tree::LaneLimit<'_>, &mut BTreeSet<String>),
     folded: &mut BTreeSet<String>,
     rename: &mut Rename<'_>,
     requests: &mut Requests,
@@ -323,7 +323,7 @@ fn draw_tree(
         if collapsed_depth.is_some_and(|hidden_depth| depth > hidden_depth) {
             // The last row of a thread's subtree may sit in a folded child; the thread's
             // controls follow it all the same.
-            lane_controls_after(ui, project, lanes, &open_leads, index, opened);
+            lane_controls_after(ui, project, lanes, &open_leads, index, closed);
             continue;
         }
         collapsed_depth = None;
@@ -457,7 +457,7 @@ fn draw_tree(
         {
             ui.label(muted(format!("Shared workspace: {root}")));
         }
-        lane_controls_after(ui, project, lanes, &open_leads, index, opened);
+        lane_controls_after(ui, project, lanes, &open_leads, index, closed);
     }
 }
 
@@ -468,13 +468,13 @@ fn lane_controls_after(
     lanes: &tree::LaneLimit<'_>,
     open_leads: &HashSet<&str>,
     index: usize,
-    opened: &mut BTreeSet<String>,
+    closed: &mut BTreeSet<String>,
 ) {
     for lead in lanes.controls.get(&index).into_iter().flatten() {
         if open_leads.contains(lead)
             && let Some(group) = lanes.groups.get(lead)
         {
-            lane_controls(ui, project, lead, group, opened);
+            lane_controls(ui, project, lead, group, closed);
         }
     }
 }
@@ -493,9 +493,9 @@ fn lane_controls(
     project: &str,
     lead: &str,
     group: &tree::LaneGroup,
-    opened: &mut BTreeSet<String>,
+    closed: &mut BTreeSet<String>,
 ) {
-    let all = lane_all_id(project, lead);
+    let limit = lane_limit_id(project, lead);
     ui.horizontal(|ui| {
         ui.add_space(INDENT * group.depth as f32 + SP_2);
         if !group.open {
@@ -504,25 +504,31 @@ fn lane_controls(
                 .on_hover_text("Show the lanes of this thread, newest first")
                 .clicked()
             {
-                opened.insert(lead.to_owned());
+                // Shown again, the list starts over at one page.
+                closed.remove(lead);
+                ui.ctx().data_mut(|data| data.remove::<usize>(limit));
             }
             return;
         }
         if group.omitted_lanes > 0
             && ui
                 .add(ghost(muted(format!("See more ({})", group.omitted_lanes))))
-                .on_hover_text("Show every lane, the oldest and closed ones too")
+                .on_hover_text(format!(
+                    "Show up to {} more lanes, the oldest and closed ones last",
+                    tree::LANE_PAGE
+                ))
                 .clicked()
         {
-            ui.ctx().data_mut(|data| data.insert_temp(all, true));
+            let shown = group.total - group.omitted_lanes + tree::LANE_PAGE;
+            ui.ctx().data_mut(|data| data.insert_temp(limit, shown));
         }
         if ui
             .add(ghost(muted("Hide lanes")))
             .on_hover_text("Collapse the lanes of this thread")
             .clicked()
         {
-            opened.remove(lead);
-            ui.ctx().data_mut(|data| data.remove::<bool>(all));
+            closed.insert(lead.to_owned());
+            ui.ctx().data_mut(|data| data.remove::<usize>(limit));
         }
     });
 }

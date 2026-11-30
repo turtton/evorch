@@ -265,7 +265,14 @@ fn an_artifact_renders_offline_streams_frames_and_is_operated_through_devtools()
 
     let notices = client.take_notices(tab).unwrap();
     assert!(
-        notices.blocked.iter().any(|n| n.contains("missing.png")),
+        notices
+            .blocked
+            .iter()
+            .any(|n| n.contains("https://artifact.evorch.invalid")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.blocked.iter().all(|n| !n.contains("missing.png")),
         "{notices:?}"
     );
 

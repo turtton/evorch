@@ -8,6 +8,9 @@ use event_bus::{EventKind, ToolEvent};
 use providers::FinishReason;
 use tokio::sync::watch;
 
+#[path = "network_execution_tests.rs"]
+mod execution;
+
 fn fixture() -> (
     crate::AgentRuntime,
     LoopState,
@@ -43,6 +46,7 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
         "model_error",
         "context_change",
         "tool_policy",
+        "settings_change",
     ] {
         let (runtime, mut state, _cancel) = fixture();
         let run = state.task.run_id;
@@ -76,15 +80,16 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
                     // Invalidate evidence without advancing the input generation.
                     review.mark_unsynced();
                 }
+                if outcome == "settings_change" {
+                    runtime.set_sandbox_escalation(config::EscalationApproval::Yolo, false);
+                    runtime.set_sandbox_escalation(config::EscalationApproval::Auto, false);
+                }
                 release.notify_one();
             }
         };
-        let (result, ()) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(gate, change) })
-                .await
-                .expect("ordered network review");
+        let (result, ()) = tokio::join!(gate, change);
         if outcome == "approve" {
-            assert!(matches!(result, NetworkGate::Proceed));
+            assert!(matches!(result, NetworkGate::Proceed(_)));
         } else {
             let NetworkGate::Reject(result) = result else {
                 panic!("must reject {outcome}")
@@ -114,9 +119,7 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
             "{outcome}"
         );
         let mut audits = Vec::new();
-        while let Ok(Ok(event)) =
-            tokio::time::timeout(Duration::from_millis(10), events.recv()).await
-        {
+        for event in events.drain_pending_snapshot() {
             if let EventKind::Diagnostic(diagnostic) = event.kind {
                 assert!(!diagnostic.detail.contains(DENIAL_GUIDANCE));
                 if diagnostic.code == diagnostic_codes::TOOL_CALL_ACCESS {
@@ -136,6 +139,12 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
         if outcome == "context_change" {
             assert_eq!(audits[0]["reason"], "review context changed during review");
         }
+        if outcome == "settings_change" {
+            assert_eq!(
+                audits[0]["reason"],
+                "Web review settings changed during review"
+            );
+        }
         runtime.cancel(run).unwrap();
         runtime.wait(run).await.unwrap();
     }
@@ -152,7 +161,7 @@ async fn a_web_review_records_what_it_sent_beside_the_call() {
     state.shared.model = model.clone();
     let input = serde_json::json!({"url":"https://example.com"});
     let result = state.gate_network_tool("web_fetch", "fetch", &input).await;
-    assert!(matches!(result, NetworkGate::Proceed));
+    assert!(matches!(result, NetworkGate::Proceed(_)));
 
     let sent = model.observed().await;
     let [providers::ContentBlock::Text { text: payload }] = sent[0][1].content.as_slice() else {

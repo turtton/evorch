@@ -50,6 +50,27 @@ async fn fresh_cache_is_used_without_fetch() {
 }
 
 #[tokio::test]
+async fn cached_load_reads_a_stale_cache_without_locking_or_refreshing() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), 0);
+
+    let catalog = ModelCatalog::load_cached(dir.path()).await.unwrap();
+
+    assert_eq!(catalog.fetched_at, 0);
+    assert!(catalog.refresh.is_none());
+    assert!(!dir.path().join("models-dev.lock").exists());
+    assert!(catalog.find("openai", "gpt-4o").is_some());
+}
+
+#[tokio::test]
+async fn cached_load_without_a_cache_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+
+    assert!(ModelCatalog::load_cached(dir.path()).await.is_err());
+    assert!(!dir.path().join("models-dev.lock").exists());
+}
+
+#[tokio::test]
 async fn stale_cache_triggers_refresh_but_returns_stale() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path(), 0);

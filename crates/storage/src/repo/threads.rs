@@ -433,6 +433,15 @@ pub(crate) fn runs_of_thread(
     }
     // Seeds mirror `walk`: bindings, parentless runs named for the thread and
     // the recorded root. Descendants follow both kinds of parent link.
+    //
+    // A saved context links to its children through `run_contexts`. An unsaved run is
+    // known only from the usage ledger, which holds one row per request, so a delegated
+    // run appears many times. The ledger is therefore not joined row by row: the distinct
+    // children of a run are listed by seeking the next larger `run_id` under its
+    // `parent_run_id` in `idx_usage_requests_parent_run`, so the work follows the number
+    // of runs, not of requests. The children of a run are queued together, in the place
+    // the row join queued them, so a run reached at the same depth from different roots
+    // keeps the root it always had.
     let mut statement = conn.prepare_cached(
         "WITH RECURSIVE seed(run_id, root_run_id, depth) AS (\
              SELECT run_id, root_run_id, depth FROM thread_runs WHERE thread_id = ?1 \
@@ -447,9 +456,18 @@ pub(crate) fn runs_of_thread(
              UNION SELECT c.run_id, tree.root_run_id, tree.depth + 1 \
              FROM run_contexts c JOIN tree ON c.parent_run_id = tree.run_id \
              WHERE tree.depth < ?2 \
-             UNION SELECT u.run_id, tree.root_run_id, tree.depth + 1 \
-             FROM usage_requests u JOIN tree ON u.parent_run_id = tree.run_id \
-             WHERE u.run_id IS NOT NULL AND tree.depth < ?2\
+             UNION SELECT child.value, tree.root_run_id, tree.depth + 1 \
+             FROM tree, json_each((\
+                 WITH RECURSIVE ledger_children(run_id) AS (\
+                     SELECT MIN(u.run_id) FROM usage_requests u \
+                     WHERE u.parent_run_id = tree.run_id \
+                     UNION ALL SELECT (SELECT MIN(u.run_id) FROM usage_requests u \
+                         WHERE u.parent_run_id = tree.run_id AND u.run_id > ledger_children.run_id) \
+                     FROM ledger_children WHERE ledger_children.run_id IS NOT NULL\
+                 ) \
+                 SELECT json_group_array(run_id) FROM ledger_children WHERE run_id IS NOT NULL\
+             )) child \
+             WHERE tree.depth < ?2\
          ) \
          SELECT run_id, root_run_id, MIN(depth) AS depth FROM tree \
          WHERE run_id NOT IN (SELECT run_id FROM run_tombstones) \

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::super::{DispatchResult, Observations, error, parse, parse_run_id, serialize, success};
+use super::super::{DispatchResult, Observations, error, parse, parse_run_id, serialize};
 mod events;
 use crate::agent_loop::LoopState;
 use crate::mailbox::CompletionNotice;
@@ -51,11 +51,14 @@ pub(in crate::meta) struct WaitArgs {
     mode: Option<WaitMode>,
 }
 
-/// Removes arguments that older transcripts taught models to send and that a
-/// wait now ignores, before schema validation: `timeout_ms`, from the time a
-/// wait had a deadline. Valid targetless modes also normalize to the implicit
-/// Any contract. The recorded tool call keeps the original input.
+/// Normalizes a meta call's arguments before schema validation. Every meta op
+/// first has empty strings and arrays for optional properties treated as
+/// omitted. Then, for a wait, it removes arguments that older transcripts
+/// taught models to send and that a wait now ignores: `timeout_ms`, from the
+/// time a wait had a deadline. Valid targetless modes also normalize to the
+/// implicit Any contract. The recorded tool call keeps the original input.
 pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
+    crate::meta::arguments::omit_empty_optional_arguments(name, input);
     if name == "wait"
         && let Some(object) = input.as_object_mut()
     {
@@ -397,31 +400,8 @@ async fn wait_with(
     };
     let mut advanced = record_observations(state, runtime, &request, &result, &mut observations);
     advanced |= events::observe_events(state, &result, &mut observations);
-    let phase_only = request.legacy
-        && result["inbox_ready"] != true
-        && result["answer_ready"] != true
-        && result["user_input_ready"] == false
-        && result["messages"].as_array().is_none_or(Vec::is_empty)
-        && result["attention_run_ids"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        && result["completed_run_ids"]
-            .as_array()
-            .is_some_and(|runs| !runs.is_empty())
-        && result["events"]
-            .as_array()
-            .is_none_or(|events| events.iter().all(|e| e["kind"] == "run_completed"))
-        && result["runs"]
-            .as_array()
-            .is_some_and(|runs| runs.iter().all(terminal));
-    let mut dispatch = if phase_only {
-        // A phase-only legacy response does not deliver the child's output.
-        success(result["runs"][0]["phase"].as_str().unwrap_or("Error"))
-    } else {
-        let dispatch = result.previews.serialize(&result.value);
-        observations.completions = result.notices;
-        dispatch
-    };
+    let mut dispatch = result.previews.serialize(&result.value);
+    observations.completions = result.notices;
     dispatch.observations = observations;
     dispatch.result.progress = Some(if advanced {
         tools::Progress::Advanced

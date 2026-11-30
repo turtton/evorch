@@ -25,10 +25,14 @@ fn save_selection(dir: &Path, saved: SavedSelection) -> ClientStateStore {
 }
 
 fn restored(store: ClientStateStore, connected: bool) -> Screen {
+    restored_from(store, connected, populated())
+}
+
+fn restored_from(store: ClientStateStore, connected: bool, shared: Shared) -> Screen {
     let (tx, actions) = tokio::sync::mpsc::channel(256);
     let shared = Arc::new(Mutex::new(Shared {
         connected,
-        ..populated()
+        ..shared
     }));
     let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
         .with_local_panes(super::super::local::LocalPanes::new(
@@ -278,21 +282,51 @@ fn run_tabs_of_threads_the_core_lost_are_dropped_once_connected() {
     assert_eq!(store.load().unwrap().run_tabs, [kept]);
 }
 
-// Given: a session file another build wrote at version 2
+// Given: a session file a newer build wrote
 // When: the window draws and its state is saved as it closes
 // Then: the file's bytes are left as they were
 #[test]
 fn closing_keeps_a_file_this_build_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
     let store = ClientStateStore::in_config_dir(dir.path());
-    let bytes = br#"{"version": 2, "layout": null}"#;
-    std::fs::write(store.path(), bytes).unwrap();
+    let bytes = format!(
+        r#"{{"version": {}, "layout": null}}"#,
+        crate::core_client::persistence::VERSION + 1
+    )
+    .into_bytes();
+    std::fs::write(store.path(), &bytes).unwrap();
     let mut screen = restored(store.clone(), true);
     screen.harness.run_steps(1);
 
     screen.harness.state().save_state();
 
     assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+}
+
+// Given: a session file whose JSON is broken: cut off in the middle, and not JSON at all
+// When: the window draws and its state is saved as it closes
+// Then: the file's bytes are left as they were, so that what can be read of it is not lost
+#[test]
+fn closing_keeps_a_file_whose_json_is_broken() {
+    let cut_off = format!(
+        r#"{{"version": {}, "layout": {{"main": {{"type": "tabs", "tabs": [{{"kind": "proj"#,
+        crate::core_client::persistence::VERSION
+    );
+    for broken in [cut_off.as_str(), "this is not json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClientStateStore::in_config_dir(dir.path());
+        std::fs::write(store.path(), broken.as_bytes()).unwrap();
+        let mut screen = restored(store.clone(), true);
+        screen.harness.run_steps(1);
+
+        screen.harness.state().save_state();
+
+        assert_eq!(
+            std::fs::read(store.path()).unwrap(),
+            broken.as_bytes(),
+            "{broken}"
+        );
+    }
 }
 
 // Given: a session file with Plan in a window at 400x300 and Diff in one saved too small
@@ -314,7 +348,7 @@ fn a_floating_window_keeps_its_open_rect() {
         "first": {"type": "tabs", "tabs": [{"kind": "projects"}]},
         "second": {"type": "tabs", "tabs": [{"kind": "conversation"}, {"kind": "notifications"}]},
     });
-    let file = serde_json::json!({"version": 1, "layout": {
+    let file = serde_json::json!({"version": crate::core_client::persistence::VERSION, "layout": {
         "main": main,
         "windows": [window("plan", 400.0, 300.0), window("diff", 1.0, 1.0)],
     }});
@@ -356,7 +390,6 @@ fn a_thread_folded_before_the_restart_stays_folded() {
     store
         .save(&SavedState {
             folded_threads: vec![ThreadId::new("thr-1").unwrap()],
-            opened_lanes: vec![ThreadId::new("thr-1").unwrap()],
             ..SavedState::default()
         })
         .unwrap();
@@ -403,37 +436,123 @@ fn folding_and_unfolding_a_thread_is_kept_across_windows() {
     assert!(store.load().unwrap().folded_threads.is_empty());
 }
 
-// Given: a window restored from a file that opened no lane list
-// When: the person opens the lane list of thr-1, the state is saved, and a new window reads it
-// Then: the first window starts collapsed, the new one shows the lane at once, and hiding the
-//       lanes there saves the list collapsed again
+// Given: a window restored from a file that hid no lane list
+// When: the person hides the lane list of thr-1, the state is saved, and a new window reads it
+// Then: the first window shows the lane at first, the new one starts with the list hidden, and
+//       showing the lanes there saves no hidden list again
 #[test]
-fn opening_and_hiding_a_lane_list_is_kept_across_windows() {
+fn hiding_and_showing_a_lane_list_is_kept_across_windows() {
     let dir = tempfile::tempdir().unwrap();
     let store = ClientStateStore::in_config_dir(dir.path());
     store.save(&SavedState::default()).unwrap();
     let mut first = restored(store.clone(), true);
     first.settle();
-    assert!(first.harness.query_by_label(LANE_ROW).is_none());
-    first.harness.get_by_label("Show lanes (1)").click();
+    first.harness.get_by_label(LANE_ROW);
+    first.harness.get_by_label("Hide lanes").click();
     first.settle();
     first.harness.run_steps(2);
-    first.harness.get_by_label(LANE_ROW);
+    assert!(first.harness.query_by_label(LANE_ROW).is_none());
     first.harness.state().save_state();
     assert_eq!(
-        store.load().unwrap().opened_lanes,
+        store.load().unwrap().closed_lanes,
         [ThreadId::new("thr-1").unwrap()]
     );
 
     let mut second = restored(store.clone(), true);
     second.settle();
-    second.harness.get_by_label(LANE_ROW);
-    second.harness.get_by_label("Hide lanes").click();
+    assert!(second.harness.query_by_label(LANE_ROW).is_none());
+    second.harness.get_by_label("Show lanes (1)").click();
     second.settle();
     second.harness.run_steps(2);
-    assert!(second.harness.query_by_label(LANE_ROW).is_none());
+    second.harness.get_by_label(LANE_ROW);
     second.harness.state().save_state();
-    assert!(store.load().unwrap().opened_lanes.is_empty());
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+}
+
+/// The fixture with thr-1's lane list grown to eight lanes: "Lane 1" to "Lane 7" besides
+/// "Auth regression tests".
+fn populated_with_many_lanes() -> Shared {
+    let mut shared = populated();
+    for number in 1..=7u64 {
+        let id = format!("thr-lane-{number}");
+        let thread: ThreadSummary = view(json!({
+            "id": id, "project": "proj-1", "title": format!("Lane {number}"), "state": "idle",
+            "lead_thread": "thr-1", "revision": "3",
+            "updated_at": (1_793_800_000_000 + number * 1000).to_string(),
+        }));
+        shared.cache.threads.insert(id, thread);
+    }
+    shared
+}
+
+/// How many of thr-1's eight lanes show.
+fn lane_rows_shown(screen: &Screen) -> usize {
+    [
+        "Auth regression tests",
+        "Lane 1",
+        "Lane 2",
+        "Lane 3",
+        "Lane 4",
+        "Lane 5",
+        "Lane 6",
+        "Lane 7",
+    ]
+    .into_iter()
+    .filter(|title| {
+        let label = format!("↳ {title}");
+        screen.harness.query_by_label(&label).is_some()
+    })
+    .count()
+}
+
+// Given: a window whose thr-1 has eight lanes, "See more" pressed so all eight show, its lane
+//        list not hidden
+// When: the state is saved and a new window reads the file
+// Then: nothing is saved as hidden, and the new window shows the list open at five lanes with
+//       "See more (3)", not at the eight the first window showed
+#[test]
+fn what_see_more_showed_is_not_kept_across_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    store.save(&SavedState::default()).unwrap();
+    let mut first = restored_from(store.clone(), true, populated_with_many_lanes());
+    first.settle();
+    assert_eq!(lane_rows_shown(&first), 5);
+    first.harness.get_by_label("See more (3)").click();
+    first.settle();
+    first.harness.run_steps(2);
+    assert_eq!(lane_rows_shown(&first), 8);
+    first.harness.state().save_state();
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+
+    let mut second = restored_from(store, true, populated_with_many_lanes());
+    second.settle();
+    assert_eq!(lane_rows_shown(&second), 5);
+    second.harness.get_by_label("See more (3)");
+    second.harness.get_by_label("Hide lanes");
+}
+
+// Given: a session file written before lane lists were open at first, whose only lane
+//        field is the old `opened_lanes` naming thr-1 (no `closed_lanes`)
+// When: the file is loaded and the window opens and connects
+// Then: nothing is hidden and thr-1's lane shows; the old field is not read as hidden lists
+#[test]
+fn a_session_file_with_the_old_lane_field_shows_every_lane_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(crate::core_client::persistence::FILE_NAME),
+        format!(
+            r#"{{"version": {}, "opened_lanes": ["thr-1"]}}"#,
+            crate::core_client::persistence::VERSION
+        ),
+    )
+    .unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+
+    let mut screen = restored(store, true);
+    screen.settle();
+    screen.harness.get_by_label(LANE_ROW);
 }
 
 /// A window restored on a named subagent tab (run-9, a child of thr-1's root) with a file
@@ -571,4 +690,90 @@ fn a_history_only_run_that_resumes_gets_its_model_while_subagents_stays_hidden()
     );
     assert_eq!(run_9_model(&screen).as_deref(), Some("work/gpt-5"));
     assert_eq!(answer_run_reads(&mut screen, &mut asked, None), 0);
+}
+
+fn right_top_leaf(screen: &Screen) -> Vec<CoreTab> {
+    let dock = &screen.harness.state().dock;
+    let path = dock
+        .find_tab(&CoreTab::Feature(FeatureId::Execution))
+        .expect("the Subagents tab");
+    dock.leaf(path.node_path()).unwrap().tabs.clone()
+}
+
+// Given: a session file of version 1, from before the Shell jobs and Working note tabs,
+//        with Subagents and Teams, a selection, a run tab and a folded thread
+// When: the window opens, a tab is closed, and its state is saved as it closes (no explicit
+//       save), then the window opens again, and the closed tab is opened from Panels
+// Then: the first window shows the four default tabs in order, with nothing of the old
+//       file used and the file untouched until the close; the file is then of this version;
+//       the second window has the tab closed, and Panels brings it back
+#[test]
+fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_closed() {
+    use crate::core_client::persistence::VERSION;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let old = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "layout": {"main": {
+            "type": "split", "direction": "horizontal", "fraction": 0.3,
+            "first": {"type": "tabs", "tabs": [{"kind": "projects"}]},
+            "second": {"type": "split", "direction": "horizontal", "fraction": 0.7,
+                "first": {"type": "tabs", "tabs": [{"kind": "conversation"}, {"kind": "notifications"}]},
+                "second": {"type": "tabs", "active": 1, "tabs": [
+                    {"kind": "feature", "feature": "execution"},
+                    {"kind": "feature", "feature": "teams"},
+                ]},
+            },
+        }},
+        "run_tabs": [{"thread": "thr-2", "run": "run-old"}],
+        "selection": {"project": "proj-1", "thread": "thr-2"},
+        "folded_threads": ["thr-1"],
+    }))
+    .unwrap();
+    std::fs::write(store.path(), &old).unwrap();
+    let execution = CoreTab::Feature(FeatureId::Execution);
+    let default_tabs = [
+        execution,
+        CoreTab::ShellJobs,
+        CoreTab::WorkingNote,
+        CoreTab::Feature(FeatureId::Teams),
+    ];
+
+    let mut screen = restored(store.clone(), true);
+    screen.settle();
+    assert_eq!(right_top_leaf(&screen), default_tabs);
+    assert_eq!(screen.front_of_leaf(execution), execution);
+    assert_eq!(screen.harness.state().selected, None);
+    assert_eq!(std::fs::read(store.path()).unwrap(), old);
+
+    let dock = &mut screen.harness.state_mut().dock;
+    let path = dock.find_tab(&CoreTab::ShellJobs).unwrap();
+    dock.remove_tab(path);
+    screen.harness.run_steps(2);
+    screen.harness.state().save_state();
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(saved["version"], serde_json::json!(VERSION));
+    assert!(store.load().unwrap().run_tabs.is_empty());
+
+    let mut screen = restored(store.clone(), true);
+    screen.settle();
+    assert_eq!(
+        right_top_leaf(&screen),
+        [
+            execution,
+            CoreTab::WorkingNote,
+            CoreTab::Feature(FeatureId::Teams)
+        ]
+    );
+    assert!(screen.harness.query_by_label("Shell jobs tab").is_none());
+
+    screen.harness.get_by_label("⚙").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Panels").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Shell jobs").click();
+    screen.harness.run_steps(2);
+    assert_eq!(right_top_leaf(&screen), default_tabs);
 }

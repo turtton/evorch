@@ -48,7 +48,8 @@ pub trait CommitFence: Send + Sync {
     fn try_seal(&self) -> Option<Box<dyn SealedCommit>>;
 }
 /// Drop unconditionally releases the seal (including rollback and unwinding).
-/// publish must only update the shared memory guard; it cannot fail or do I/O.
+/// `publish` is needed only when committing tombstones; it updates the shared
+/// memory guard and cannot fail or do I/O.
 pub trait SealedCommit: Send {
     fn publish(&mut self, confirmed: &ConfirmedFamily);
 }

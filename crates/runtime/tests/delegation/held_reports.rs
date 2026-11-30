@@ -729,16 +729,8 @@ async fn delayed_wake_cannot_cross_operator_stop_of_done_or_error_root() {
             1,
             "{serialized}"
         );
-        if terminal == AgentRunPhase::Done {
-            assert_eq!(tool_result(&after, "after-stop"), "[]");
-        } else {
-            assert_eq!(
-                tool_result(&after, "after-stop")
-                    .matches("unique held report")
-                    .count(),
-                1
-            );
-        }
+        // A completion in the restored mailbox is now presented before inbox.
+        assert_eq!(tool_result(&after, "after-stop"), "[]");
         assert_eq!(
             fixture
                 .runtime

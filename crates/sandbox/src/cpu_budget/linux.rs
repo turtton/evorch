@@ -2,6 +2,9 @@ use super::ProjectLimit;
 use crate::SpawnLedger;
 use crate::owned::OwnedCommand;
 use process_guard::{LaunchCleanupUnconfirmed, ReadyHelper};
+#[cfg(test)]
+use project_resolution::Resolution;
+use project_resolution::{ProjectCache, ResolverWorker};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -11,11 +14,13 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
+
+mod project_resolution;
 
 const PREPARE: Duration = Duration::from_secs(2);
 const PLACEMENT: Duration = Duration::from_millis(500);
@@ -26,7 +31,9 @@ const SERVICE: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const SLICE: &str = "org.freedesktop.systemd1.Slice";
+const RETIRED: u8 = 1 << 6;
 const DISABLED: u8 = 1 << 7;
+const _: () = assert!(StaleManager::ALL.len() <= RETIRED.trailing_zeros() as usize);
 
 pub(super) struct Budget {
     name: String,
@@ -35,7 +42,14 @@ pub(super) struct Budget {
     state: Mutex<State>,
     capability: Capability,
     ledger: SpawnLedger,
+    #[cfg(test)]
+    start_project: fn(ResolverWorker, PathBuf, Arc<ProjectLimit>, NonZeroU32),
+    #[cfg(test)]
+    wait_project: Option<Box<ProjectWait>>,
 }
+
+#[cfg(test)]
+type ProjectWait = dyn Fn(&Resolution, Instant) -> (Option<NonZeroU32>, Instant) + Send + Sync;
 
 type Capability = Arc<Mutex<ManagerState>>;
 
@@ -47,7 +61,7 @@ struct ManagerState {
 
 #[derive(Default)]
 struct State {
-    projects: HashMap<PathBuf, Arc<OnceLock<NonZeroU32>>>,
+    projects: ProjectCache,
     verified: HashMap<String, Stamp>,
     warned: HashSet<String>,
 }
@@ -113,6 +127,10 @@ impl Budget {
             state: Mutex::default(),
             capability: Capability::default(),
             ledger,
+            #[cfg(test)]
+            start_project: ResolverWorker::start,
+            #[cfg(test)]
+            wait_project: None,
         }
     }
 
@@ -195,21 +213,6 @@ impl Budget {
         let Some(backend) = self.backend(&mut state, || discover(deadline))? else {
             return Ok(None);
         };
-        let (mut state, deadline, desired) = if let Some(root) = root {
-            let cell = state.projects.entry(root.to_owned()).or_default().clone();
-            drop(state);
-            // A slow filesystem must not block another project's manager work.
-            let resolving = Instant::now();
-            let cores = *cell.get_or_init(|| {
-                (self.project_limit)(root)
-                    .unwrap_or(self.cores)
-                    .min(self.cores)
-            });
-            let deadline = deadline + resolving.elapsed();
-            (self.lock_state(deadline)?, deadline, Some((root, cores)))
-        } else {
-            (state, deadline, None)
-        };
         if !is_current(&self.capability, &backend) {
             return Ok(None);
         }
@@ -230,49 +233,93 @@ impl Budget {
             }
             return Ok(None);
         }
-        let project = if let Some((root, cores)) = desired.filter(|(_, cores)| *cores < self.cores)
+        if Instant::now() >= deadline || !parent.matches(&backend.fs) || Instant::now() >= deadline
         {
-            let id = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
-            let leaf = Slice::new(&format!("{}-p{id}", self.name), &parent.cg, cores);
-            if state.warned.contains(&leaf.name) {
-                None
-            } else {
-                match backend.ensure_slice(&leaf, &mut state.verified, deadline) {
-                    Ok(()) => Some(leaf),
-                    Err(error) if unconfirmed(&error) => return Err(error),
-                    Err(error) => {
-                        if stale_manager(&error).is_some() || access_denied(&error) {
-                            backend.record_failure(&error);
-                            reconcile_placement(
-                                lock_capability(&self.capability),
-                                backend,
-                                self.cores,
-                                Some(&error),
-                            );
-                            return Ok(None);
-                        }
-                        if permanent(&error) {
-                            state.warned.insert(leaf.name);
-                        }
-                        tracing::warn!(%error, project = %root.display(), %cores,
-                            "sandbox project CPU quota unavailable; using common parent only");
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        if Instant::now() >= deadline || !parent.matches(&backend.fs) {
             return Ok(None);
         }
-        Ok(Some(Placement {
+        let mut placement = Placement {
             backend,
             capability: self.capability.clone(),
             parent,
-            project,
+            project: None,
             ledger: self.ledger.clone(),
-        }))
+        };
+        let Some(root) = root else {
+            return Ok(Some(placement));
+        };
+        let Some((cell, worker)) = state.projects.claim(root) else {
+            return Ok(Some(placement));
+        };
+        // Neither starting the worker (which may synchronously drop it on
+        // failure) nor waiting for it holds a prepare or result lock.
+        drop(state);
+        if let Some(worker) = worker {
+            if Instant::now() >= deadline {
+                return Ok(Some(placement));
+            }
+            #[cfg(test)]
+            let start = self.start_project;
+            #[cfg(not(test))]
+            let start = ResolverWorker::start;
+            start(
+                worker,
+                root.to_owned(),
+                self.project_limit.clone(),
+                self.cores,
+            );
+        }
+        #[cfg(test)]
+        let (resolved, deadline) = match &self.wait_project {
+            Some(wait) => wait(&cell, deadline),
+            None => (cell.wait_until(deadline), deadline),
+        };
+        #[cfg(not(test))]
+        let resolved = cell.wait_until(deadline);
+        let Some(cores) = resolved else {
+            return Ok(Some(placement));
+        };
+        let backend = &placement.backend;
+        if cores == self.cores {
+            return Ok(
+                (Instant::now() >= deadline || is_current(&self.capability, backend))
+                    .then_some(placement),
+            );
+        }
+        let Ok(mut state) = self.lock_state(deadline) else {
+            // The parent was already prepared before the wait. Do not let
+            // prepare_with convert a project-only timeout into no placement.
+            return Ok(Some(placement));
+        };
+        if !is_current(&self.capability, backend) || !placement.parent.matches(&backend.fs) {
+            return Ok(None);
+        }
+        let id = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let leaf = Slice::new(&format!("{}-p{id}", self.name), &placement.parent.cg, cores);
+        if !state.warned.contains(&leaf.name) {
+            match backend.ensure_slice(&leaf, &mut state.verified, deadline) {
+                Ok(()) if Instant::now() < deadline => placement.project = Some(leaf),
+                Ok(()) => {}
+                Err(error) if unconfirmed(&error) => return Err(error),
+                Err(error) => {
+                    if stale_manager(&error).is_some() || access_denied(&error) {
+                        backend.record_failure(&error);
+                        reconcile_placement(
+                            lock_capability(&self.capability),
+                            placement.backend,
+                            self.cores,
+                            Some(&error),
+                        );
+                        return Ok(None);
+                    }
+                    if permanent(&error) {
+                        state.warned.insert(leaf.name);
+                    }
+                    tracing::warn!(%error, project = %root.display(), %cores,
+                        "sandbox project CPU quota unavailable; using common parent only");
+                }
+            }
+        }
+        Ok(Some(placement))
     }
 }
 
@@ -350,7 +397,17 @@ fn reconcile_placement(
     if !capability.is_current(&backend) {
         return capability.backend.clone();
     }
-    let flags = backend.failures.load(Ordering::Acquire);
+    if backend.failures.load(Ordering::Acquire) == 0 {
+        return Some(Ok(backend));
+    }
+    #[cfg(test)]
+    if let Some(report) = tests::BEFORE_GENERATION_RETIREMENT.take() {
+        report();
+    }
+
+    // Recorders do not take this lock. Include every failure ordered before
+    // retirement, not just those visible at the initial observation.
+    let flags = backend.failures.fetch_or(RETIRED, Ordering::AcqRel);
     if flags & DISABLED != 0 {
         let deferred = io::Error::other("previous scope registration was denied or unsupported");
         disable(
@@ -362,10 +419,11 @@ fn reconcile_placement(
                 .unwrap_or(&deferred),
         );
         Some(Err(()))
-    } else if let Some(reason) = StaleManager::ALL
-        .into_iter()
-        .find(|r| flags & r.flag() != 0)
-    {
+    } else {
+        let reason = StaleManager::ALL
+            .into_iter()
+            .find(|r| flags & r.flag() != 0)
+            .expect("a retired generation has a recorded failure");
         let deferred = io::Error::other(format!(
             "previous scope registration reported stale {reason:?}"
         ));
@@ -379,8 +437,6 @@ fn reconcile_placement(
                 .unwrap_or(&deferred),
         );
         None
-    } else {
-        Some(Ok(backend))
     }
 }
 

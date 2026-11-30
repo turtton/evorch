@@ -13,6 +13,13 @@ use workbench_protocol::{
     views::*,
 };
 
+/// The time one cache kept a run's history ([`Cache::want_run`] to [`Cache::forget_run`]).
+/// A read of a run carries it so an answer that outlives that time is not applied to the
+/// history of a later one: the run is the same, the history is not. Never issued twice,
+/// not even by another cache (a new projection).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RunGeneration(uuid::Uuid);
+
 #[derive(Default, Clone)]
 pub struct Cache {
     pub projects: BTreeMap<String, ProjectSummary>,
@@ -39,6 +46,8 @@ pub struct Cache {
     /// exists only while a tab wants that run ([`Self::want_run`]).
     pub run_history: BTreeMap<String, Vec<CommittedMessage>>,
     pub run_older: BTreeMap<String, Option<PageCursor>>,
+    /// The generation of each kept run's history; exactly the keys of `run_history`.
+    run_generations: BTreeMap<String, RunGeneration>,
     /// The wanted runs whose first page could not be read ([`Self::run_failed`]).
     run_failed: std::collections::BTreeSet<String>,
     /// The threads and runs (by id) whose next older page was asked for and is not
@@ -329,12 +338,25 @@ impl Cache {
         }
         self.run_history.insert(run.into(), Vec::new());
         self.run_older.insert(run.into(), None);
+        self.run_generations
+            .insert(run.into(), RunGeneration(uuid::Uuid::new_v4()));
         true
+    }
+
+    /// The generation of the history kept for `run`; none when it is not kept.
+    pub fn run_generation(&self, run: &str) -> Option<RunGeneration> {
+        self.run_generations.get(run).copied()
+    }
+
+    /// Whether `generation` is the one the history kept for `run` has now.
+    pub fn run_is_current(&self, run: &str, generation: RunGeneration) -> bool {
+        self.run_generation(run) == Some(generation)
     }
 
     pub fn forget_run(&mut self, run: &str) {
         self.run_history.remove(run);
         self.run_older.remove(run);
+        self.run_generations.remove(run);
         self.run_failed.remove(run);
         self.older_loading.remove(run);
         self.older_failed.remove(run);
@@ -623,6 +645,34 @@ mod tests {
         assert!(!cache.run_history.contains_key("run-b"));
         assert!(!cache.run_older.contains_key("run-b"));
         assert!(cache.want_run("run-b"), "a run opened again is read again");
+    }
+
+    // Given: run-b kept by one cache, then forgotten and kept again, and by another cache
+    // When: their generations are compared
+    // Then: a run has one generation while it is kept, none once forgotten, and no two
+    //       histories of it ever share one
+    #[test]
+    fn a_run_history_has_a_generation_of_its_own() {
+        let mut cache = Cache::default();
+        assert_eq!(cache.run_generation("run-b"), None);
+        assert!(cache.want_run("run-b"));
+        let first = cache.run_generation("run-b").unwrap();
+        assert!(!cache.want_run("run-b"));
+        assert_eq!(cache.run_generation("run-b"), Some(first), "kept: the same");
+        assert!(cache.run_is_current("run-b", first));
+
+        cache.forget_run("run-b");
+        assert_eq!(cache.run_generation("run-b"), None);
+        assert!(!cache.run_is_current("run-b", first));
+        assert!(cache.want_run("run-b"));
+        let again = cache.run_generation("run-b").unwrap();
+        assert_ne!(again, first);
+        assert!(!cache.run_is_current("run-b", first));
+
+        let mut replaced = Cache::default();
+        assert!(replaced.want_run("run-b"));
+        let other = replaced.run_generation("run-b").unwrap();
+        assert!(other != first && other != again);
     }
 
     // Given: a wanted run-b and a run-c no tab wants

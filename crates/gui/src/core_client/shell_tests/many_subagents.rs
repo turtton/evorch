@@ -193,7 +193,20 @@ fn a_window_opened_on_many_running_subagents_opens_them_all_and_keeps_its_areas_
     screen.harness.get_by_label("Hide goal details").click();
 
     let teams = CoreTab::Feature(FeatureId::Teams);
+    // The Shell jobs and Working note tabs sit between Subagents and Teams, so the tab bar
+    // is scrolled until only the start of Teams, a third of it, shows at the window's edge.
     let rect = screen.harness.get_by_label("Teams tab").rect();
+    let window_right = 1024.0;
+    let shown = rect.width() / 3.0;
+    let dock = &mut screen.harness.state_mut().dock;
+    let path = dock.find_tab(&teams).unwrap();
+    dock.leaf_mut(path.node_path()).unwrap().scroll -= rect.left() - (window_right - shown);
+    screen.harness.run_steps(2);
+    let rect = screen.harness.get_by_label("Teams tab").rect();
+    assert!(
+        rect.left() < window_right - 10.0 && rect.center().x > window_right,
+        "only the start of Teams shows: {rect:?}"
+    );
     let pos = egui::pos2(rect.left() + 10.0, rect.center().y);
     screen.harness.hover_at(pos);
     for pressed in [true, false] {

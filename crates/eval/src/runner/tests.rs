@@ -653,6 +653,106 @@ async fn baseline_and_candidate_replays_each_leave_their_results() {
 }
 
 #[tokio::test]
+async fn replay_keeps_reviewed_fetch_but_not_shell_file_or_browser_escape() {
+    use serde_json::json;
+    let tool_result = |requests: &[Vec<providers::Message>], call: &str| {
+        requests
+            .iter()
+            .flatten()
+            .flat_map(|m| &m.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } if tool_call_id == call => {
+                    Some((serde_json::to_string(content).unwrap(), *is_error))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {call}"))
+    };
+    for role in [Role::WebResearcher, Role::Worker] {
+        let fixture = Fixture::new().await;
+        let project = fixture.recorded.source.root().canonicalize().unwrap();
+        fixture
+            .recorded
+            .turn_for_role("review-replay", &project, role)
+            .await;
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("marker.txt");
+        let secret = outside.path().join("outside.txt");
+        std::fs::write(&secret, "outside fixture body").unwrap();
+        // A reserved blocked address: successful review reaches NetworkGuard, not an external server.
+        const URL: &str = "https://100.64.0.1/test";
+        let commands = if role == Role::WebResearcher {
+            vec![
+                tool("web_fetch", json!({"url":URL})),
+                text(
+                    r#"{"approve":true,"reason":"test fetch","risk_level":"low","authorization_level":"high"}"#,
+                ),
+                tool(
+                    "read",
+                    json!({"path":secret,"sandbox_access":"unsandboxed","justification":"review test"}),
+                ),
+                tool("browser_navigate", json!({"url":URL})),
+                tool("browser_upload_file", json!({"ref":"e1","paths":[secret]})),
+            ]
+        } else {
+            vec![
+                tool(
+                    "shell",
+                    json!({
+                        "command": format!("touch '{}'", marker.display()),
+                        "sandbox_access":"unsandboxed","justification":"review test"
+                    }),
+                ),
+                tool(
+                    "write",
+                    json!({"path":marker,"content":"no","sandbox_access":"unsandboxed","justification":"review test"}),
+                ),
+            ]
+        };
+        let mut args = fixture.args(None);
+        args.thread_id = "review-replay".into();
+        let evaluation = run(
+            args,
+            fixture.deps(
+                commands.into_iter().chain([text("done")]).collect(),
+                vec![decision("finish", "")],
+            ),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(evaluation.runs[0].outcome.status, Status::Completed);
+        let requests = fixture.agents.lock().unwrap()[0].requests();
+        if role == Role::WebResearcher {
+            let review = serde_json::to_string(&requests[1]).unwrap();
+            assert!(
+                review.contains("web_fetch") && review.contains(URL),
+                "{review}"
+            );
+            let (fetch, failed_guard) = tool_result(&requests, "call-1");
+            assert!(failed_guard && fetch.contains("遮断対象 IP"), "{fetch}");
+            let (read, denied) = tool_result(&requests, "call-3");
+            assert!(
+                denied && read.contains("disabled") && !read.contains("outside fixture body"),
+                "{read}"
+            );
+            assert!(tool_result(&requests, "call-4").1);
+            assert!(tool_result(&requests, "call-5").1);
+        } else {
+            for id in ["call-1", "call-2"] {
+                let (reason, denied) = tool_result(&requests, id);
+                assert!(denied && reason.contains("disabled"), "{reason}");
+            }
+        }
+        assert!(!marker.exists());
+    }
+}
+
+#[tokio::test]
 async fn verification_runs_in_each_final_workspace_and_the_manifest_keeps_the_inputs() {
     // Given: an agent that writes a file, a problem statement, a candidate that changes the
     // reviewer, and verification commands that pass only on the replay's final state.

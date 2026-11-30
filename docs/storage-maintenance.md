@@ -64,9 +64,25 @@ pin / eval sample で守れるため、この分かりやすい値にそろえ�
 **run_messages、run_contexts、checkpoint（provider 履歴）は変わらず、再開・cache prefix は保持する。**
 他のイベントや provider 履歴等と共有される blob は消えず、完全な情報消去にはならない。
 
+**archive 済み thread（追加規則）**: archive 済み（sidebar と `threads.archived` の両方）で、
+pin・eval sample・実行中 / 入力待ち run・未回答質問・attached / summary の open lane のいずれでも
+ない thread は、7 日の無活動を待たずに、body_format の別なく ToolStarted.input と
+ToolCompleted.output/detail 内の **256 UTF-8 bytes 以上の文字列**（inline の短い本文も、
+宣言長 256 以上の blob token も）を同じ marker に置換する。inline のみのイベントは
+blob 参照から見つからないため、候補は起動時に event ID で開始位置を分散させたうえで、
+archive 済みの (thread, run) を `thread_id, run_id` 順に巡回して探す（既存の blob 参照巡回と
+5 秒 tick で交互に 1 unit。短い起動でも両方が進むよう、先に試す巡回も起動ごとに分散させる）。
+pin 行と run のない thread 行も 1 回の探索予算に数える。
+非圧縮の `body_format=0` で 256 bytes 未満の行だけは、header で本文の短さを確定できる。
+archive 済みでない thread の短い inline 本文は従来どおり変わらない。unit の上限、保護 run が
+後続を飢えさせない候補消費、history index の世代更新は同じ。設定・保存形式の追加はない
+（`tool_body_delete_after_days = 0` で両方が無効）。
+
 1 unit は最大 256 event headers、保存時 / 展開後 skeleton 各 2 MiB、旧 / 新参照各 2,000 件。
-blob 本体は展開しない。payload と参照を同じ IMMEDIATE transaction で更新し、unit 間は
-writer queue を解放する。参照が外れた blob は既存 trigger から GC queue へ進む。
+blob 本体は展開しない。payload と参照を同じ IMMEDIATE transaction で更新する。
+sidebar・live 状態を読む前に取った admission stamp が commit 直前に変わっていたり、処理が
+進行中だったりする場合は、unit 全体をロールバックする。照合から commit までは新規 admission を
+短く止め、unit 間は writer queue を解放する。参照が外れた blob は既存 trigger から GC queue へ進む。
 既存 maintenance は既定 60 秒ごとに GC（256 候補・8 MiB / tick、単体 4 MiB 以下）と
 incremental vacuum（256 free-list pages / tick、開始閾値 1,024 pages）、checkpoint を行う。
 pointer-map の不要ページも同時に返る場合がある。自動 full VACUUM は行わず、閾値未満の

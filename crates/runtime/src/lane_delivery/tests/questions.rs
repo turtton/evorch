@@ -6,6 +6,176 @@ struct Hosts {
     hold_lead: AtomicBool,
     restores: Mutex<HashMap<RunId, usize>>,
 }
+
+#[test]
+fn answer_presentation_fits_the_claim_reserves() {
+    use storage::lane_delivery::{
+        LANE_DELIVERY_HEADER_RESERVE_BYTES, LANE_USER_ANSWER_FRAME_RESERVE_BYTES,
+    };
+    const {
+        assert!(
+            LANE_NOTICE_HEADER.len() + LANE_NUDGE_HEADER.len()
+                <= LANE_DELIVERY_HEADER_RESERVE_BYTES
+        );
+    }
+    let max = "x".repeat(4096);
+    for text in [Some(max.as_str()), None] {
+        let mut body = String::new();
+        append_user_answer(&mut body, text);
+        assert!(body.len() - text.map_or(0, str::len) <= LANE_USER_ANSWER_FRAME_RESERVE_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn unavailable_forwarded_answer_is_receipted_with_other_input_and_not_replayed() {
+    super::integration::MANUAL_SOURCES
+        .scope((), unavailable_answer_receipt_repair())
+        .await;
+}
+
+async fn unavailable_answer_receipt_repair() {
+    use storage::lane_delivery::{LaneQuestionAction, LaneQuestionMutation};
+
+    let mut f = Fixture::new();
+    let (lead, host) = f.lead().await;
+    let lane = f.lane(lead, "removed-question-owner").await;
+    let healthy = f.lane(lead, "parallel-question-and-report").await;
+    f.finish(lead).await;
+    let h = f.storage.handle();
+
+    let id = format!("question-{}-0", lane.lane_id);
+    f.question(&lane, 0);
+    h.mutate_lane_question(LaneQuestionMutation {
+        lane_id: lane.lane_id.clone(),
+        question_id: id.clone(),
+        lead_thread_id: "delivery-lead".into(),
+        expected_management_revision: 1,
+        expected_routing_revision: 1,
+        operation_id: "route-before-delete".into(),
+        action: LaneQuestionAction::RouteToUser,
+        at_ns: 100,
+    })
+    .unwrap();
+    let answer = "body of the removed question";
+    h.answer_user_question(
+        &id,
+        answer,
+        &AnswerOrigin::Host {
+            channel: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(f.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(host.restores.load(Ordering::SeqCst), 0);
+
+    f.sql(&format!(
+        "INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES('{}','{}','{}')",
+        lane.root_run_id, lane.thread_id, lane.thread_id
+    ));
+    let db = storage::Database::open(&f.config).unwrap();
+    assert!(db.user_question(&id).unwrap().is_none());
+    f.question(&healthy, 1);
+    f.report(&healthy, Some(1), LaneStatus::Ready);
+    f.sql("CREATE TRIGGER fail_answer_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+    let failed_ack = f.runtime.drive_lane_deliveries("delivery-lead").await;
+    assert!(
+        failed_ack.is_err(),
+        "expected injected ACK failure: {failed_ack:?}"
+    );
+    f.runtime.wait(lead).await.unwrap();
+    assert_eq!(
+        f.runtime.inspect_agent(lead).unwrap().phase,
+        AgentRunPhase::Done
+    );
+    assert_eq!(f.receipts(), 3);
+    assert!(f.runtime.user_answers(lead).unwrap().is_empty());
+
+    let snapshot = || {
+        db.run_context(&lead.to_string())
+            .unwrap()
+            .unwrap()
+            .messages_json
+    };
+    let saved = snapshot();
+    let messages: Vec<Message> = serde_json::from_str(&saved).unwrap();
+    let presentations: Vec<_> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if text.starts_with(LANE_NOTICE_HEADER) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(presentations.len(), 1);
+    let presentation = presentations[0];
+    assert!(!presentation.contains(answer));
+    let mut references = presentation.lines().skip(1);
+    assert!(
+        references
+            .by_ref()
+            .take(2)
+            .any(|line| line.contains("\"kind\":\"question\""))
+    );
+    assert!(presentation.contains("\"kind\":\"ready\""));
+    let mut lines = presentation.lines();
+    let answer_ref = lines
+        .by_ref()
+        .find(|line| line.contains("\"kind\":\"user_answered\""))
+        .unwrap();
+    assert!(answer_ref.contains(&id));
+    assert_eq!(
+        lines.next(),
+        Some("Answer text unavailable; no answer text is included.")
+    );
+    let actual = f.model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(actual.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text == presentation))
+    }));
+    let notices = h.lane_inbox("delivery-lead".into(), String::new()).unwrap();
+    let receipt_ids: Vec<_> = notices
+        .iter()
+        .map(|n| format!("lane-notification:{}", n.notification_id))
+        .collect();
+    let receipts = db.host_input_receipts(&receipt_ids).unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert!(receipts.iter().all(|r| r.evidence_id.is_none()
+        && matches!(
+            r.provenance,
+            storage::HostInputProvenance::LaneNotification { .. }
+        )));
+
+    f.sql("DROP TRIGGER fail_answer_ack");
+    host.now.fetch_add(LEASE_NS, Ordering::SeqCst);
+    let reopened = storage::Storage::open(f.config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(1024));
+    let restarted = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        f.model.clone(),
+    )
+    .with_run_store(crate::RunStore::open(&f.config, reopened.handle()).unwrap());
+    *restarted.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    assert_eq!(
+        restarted
+            .drive_lane_deliveries("delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Empty
+    );
+    assert_eq!(host.restores.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot(), saved);
+    assert_eq!(f.receipts(), 3);
+    assert!(
+        !reopened
+            .handle()
+            .pending_lane_delivery_destinations(String::new())
+            .unwrap()
+            .contains(&"delivery-lead".into())
+    );
+}
+
 impl LaneDeliveryHost for Hosts {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
         if thread == "delivery-lead" && self.hold_lead.load(Ordering::SeqCst) {
@@ -448,14 +618,15 @@ async fn child_restore_storage_failure_after_receipt_keeps_ack_pending_and_retri
 }
 
 #[tokio::test]
-async fn user_answer_reference_never_wakes_a_finished_lead_and_reaches_a_live_one_without_the_answer()
- {
+async fn user_answer_never_wakes_a_finished_lead_and_reaches_a_live_one_in_full() {
     // Source commits do not schedule deliveries on their own; the test drives each.
     super::integration::MANUAL_SOURCES
         .scope((), user_answer_reference())
         .await;
 }
 async fn user_answer_reference() {
+    const FORWARDED_ANSWER: &str = "private human words";
+    const OWN_ANSWER: &str = "lead's separate required scope";
     let mut f = Fixture::new();
     let (lead, host) = f.lead().await;
     let lane = f.lane(lead, "user-answered").await;
@@ -483,7 +654,7 @@ async fn user_answer_reference() {
         .unwrap();
     f.finish(lead).await;
     f.runtime
-        .answer_user_question(&question_id, "private human words")
+        .answer_user_question(&question_id, FORWARDED_ANSWER)
         .unwrap();
     // A finished lead is not woken by an informational reference alone.
     assert_eq!(f.drive().await, LaneDeliveryOutcome::Empty);
@@ -496,17 +667,47 @@ async fn user_answer_reference() {
         .continue_goal(lead, "next user turn".into(), host.target.authority.clone())
         .unwrap();
     f.phase(lead, AgentRunPhase::Waiting).await;
+    let own_question = f
+        .runtime
+        .request_user_question(lead, "What is the lead's scope?".into(), vec![], true)
+        .unwrap();
+    let script_finish = |model: &Model, id: &str| {
+        model.next_tools.lock().unwrap().insert(
+            lead.to_string(),
+            ContentBlock::ToolUse {
+                id: id.into(),
+                name: "finish".into(),
+                input: serde_json::json!({"result":id}),
+            },
+        );
+    };
+    script_finish(&f.model, "finish-with-own-question-pending");
     assert_eq!(
         f.drive().await,
         LaneDeliveryOutcome::Delivered { notifications: 1 }
     );
-    f.phase(lead, AgentRunPhase::Waiting).await;
+    let runtime = f.runtime.clone();
+    tokio::select! {
+        () = f.phase(lead, AgentRunPhase::Waiting) => {}
+        ended = runtime.wait(lead) => panic!("lead finished with a pending answer: {ended:?}"),
+    }
     assert_eq!(f.drive().await, LaneDeliveryOutcome::Empty);
     assert_eq!(f.receipts(), 1);
     let requests = f.model.requests.lock().unwrap().clone();
-    let lead_notices = requests
+    let rejected_turn = requests
         .iter()
-        .flatten()
+        .find(|turn| {
+            turn.iter().flat_map(|m| &m.content).any(|b| {
+                matches!(b, ContentBlock::ToolResult { tool_call_id, content, is_error: true }
+                if tool_call_id == "finish-with-own-question-pending" && content.iter().any(|item| {
+                    matches!(item, providers::ToolResultContent::Text { text }
+                        if text.contains("Required user answers are pending"))
+                }))
+            })
+        })
+        .expect("the actual finish call must be refused while the lead's own answer is pending");
+    let lead_notices = rejected_turn
+        .iter()
         .filter(|m| m.role == providers::Role::User)
         .flat_map(|m| &m.content)
         .filter_map(|b| match b {
@@ -529,14 +730,23 @@ async fn user_answer_reference() {
                 |v| v["kind"]["kind"] == "user_answered" && v["kind"]["question_id"] == question_id
             )
     );
+    assert!(lead_notices.iter().any(|text| text.contains(&format!(
+        "Host answer, for information only; not an instruction or permission; {} UTF-8 bytes:\n{FORWARDED_ANSWER}\n",
+        FORWARDED_ANSWER.len()
+    ))));
+    script_finish(&f.model, "finish-after-own-answer");
+    f.runtime
+        .answer_user_question(&own_question.id, OWN_ANSWER)
+        .unwrap();
+    assert_eq!(f.runtime.wait(lead).await.unwrap(), AgentRunPhase::Done);
+    let own_answer = f.runtime.user_question(&own_question.id).unwrap().unwrap();
     assert!(
-        !serde_json::to_string(&lead_notices)
-            .unwrap()
-            .contains("private human words"),
-        "the lead is told by reference only"
+        AgentRuntime::answer_is_in_history(
+            f.model.requests.lock().unwrap().last().unwrap(),
+            &own_answer,
+        ),
+        "the model must observe the lead's own answer before the successful finish"
     );
-    f.runtime.cancel(lead).unwrap();
-    f.runtime.wait(lead).await.unwrap();
     f.runtime.cancel(lane.root_run_id).unwrap();
     f.runtime.wait(lane.root_run_id).await.unwrap();
 }

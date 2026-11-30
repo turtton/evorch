@@ -47,17 +47,28 @@ impl ChatResumeObservation {
     }
 }
 
+enum ResumeFenceSource {
+    Observed,
+    Deferred,
+}
+
 pub(in crate::runtime) struct ResumeFence {
+    source: ResumeFenceSource,
     observation: ChatResumeObservation,
     valid: Arc<AtomicBool>,
 }
 impl ResumeFence {
     pub(super) fn observed(observation: ChatResumeObservation) -> Self {
         Self {
+            source: ResumeFenceSource::Observed,
             observation,
             valid: Arc::new(AtomicBool::new(true)),
         }
     }
+    pub(super) fn is_deferred(&self) -> bool {
+        matches!(self.source, ResumeFenceSource::Deferred)
+    }
+
     pub(in crate::runtime) fn is_current(
         &self,
         execution: Option<&Arc<ExecutionControl>>,
@@ -228,8 +239,7 @@ impl AgentRuntime {
             if !matches!(
                 *entry.phase_rx.borrow(),
                 AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
-            ) || self.shared.quiesce.active(run)
-            {
+            ) {
                 return;
             }
             let mut pending = entry
@@ -249,6 +259,7 @@ impl AgentRuntime {
                     (
                         authority,
                         ResumeFence {
+                            source: ResumeFenceSource::Deferred,
                             observation: pending.observation.clone(),
                             valid: pending.valid.clone(),
                         },

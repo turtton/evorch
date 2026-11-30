@@ -711,23 +711,14 @@ pub(super) async fn check(scenario: Scenario) {
             };
             let reply = client.command(command.clone()).await.unwrap();
             assert_eq!(reply.run_id.unwrap().as_str(), run);
-            if retired {
-                first_reply.arrived.recv().unwrap();
-                first_reply.gate.release();
-                // The held completion is a normal mailbox message. It can
-                // wake the run immediately after the explicit turn, without
-                // an observable Waiting projection in between.
-                next_reply.complete_turn(&client, run).await;
-            } else {
-                first_reply.complete_turn(&client, run).await;
-            }
+            first_reply.complete_turn(&client, run).await;
             if send_first {
                 let duplicate = client.command(command).await.unwrap();
                 assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
             } else {
                 client.command(command).await.unwrap_err();
             }
-            assert_eq!(provider_requests(&mock).len(), if retired { 5 } else { 4 });
+            assert_eq!(provider_requests(&mock).len(), 4);
         } else if restart_pending {
             let old_epoch = client.server_hello().instance_epoch;
             let cli = request_successor(Path::new(ready["socket"].as_str().unwrap())).await;
@@ -777,11 +768,7 @@ pub(super) async fn check(scenario: Scenario) {
     }
     for (submission, gate) in [("boundary", &first_reply), ("reuse", &next_reply)]
         .into_iter()
-        .skip(if retired {
-            2
-        } else {
-            usize::from(archived_child)
-        })
+        .skip(usize::from(archived_child))
     {
         let reply = client
             .command(send_as(submission, archived_child))
@@ -975,17 +962,31 @@ pub(super) async fn check(scenario: Scenario) {
             };
             assert_eq!(
                 notice(first),
-                notice(original),
-                "explicit resume cannot observe the interrupted wait"
+                notice(original) + 1,
+                "the first explicit request includes the previously held notice"
             );
             assert_eq!(
                 notice(next),
-                notice(first) + 1,
-                "held completion is delivered once by the mailbox turn; appended: {:?}",
-                next["messages"]
-                    .as_array()
-                    .unwrap()
-                    .get(first["messages"].as_array().unwrap().len()..)
+                notice(first),
+                "the next request preserves the notice without adding another"
+            );
+            let history = first["messages"].as_array().unwrap();
+            let abort = history
+                .iter()
+                .position(|message| message["tool_call_id"] == "original-wait")
+                .unwrap();
+            let notice = history
+                .iter()
+                .position(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .to_string()
+                            .contains(&format!(" from={child} "))
+                })
+                .unwrap();
+            assert!(
+                abort < notice,
+                "the completion is appended after the aborted wait's ToolResult"
             );
         } else {
             assert!(delivery.contains(child), "{delivery}");

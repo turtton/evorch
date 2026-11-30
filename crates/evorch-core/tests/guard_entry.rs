@@ -40,6 +40,12 @@ fn diagnostic_bind_failure_is_fixed_help_is_available_and_environment_cannot_ove
         let out = run(flag);
         assert!(out.status.success(), "{flag}: {:?}", out.stderr);
         assert!(!out.stdout.is_empty());
+        if flag == "--describe-handoff" {
+            let description: core_launcher::handoff::HandoffDescription =
+                serde_json::from_slice(&out.stdout).unwrap();
+            let bound_sha256 = bundle["callers"][0]["sha256"].as_str().unwrap();
+            assert_eq!(description.build_identity, format!("sha256:{bound_sha256}"));
+        }
     }
     bundle["callers"][0]["sha256"] = "0".repeat(64).into();
     seal(&manifest, &bundle);

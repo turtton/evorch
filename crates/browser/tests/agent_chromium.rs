@@ -518,13 +518,17 @@ async fn dialogs_are_dismissed_unless_the_agent_answers_them() {
     );
     let dialogs = page.take_dialogs();
     assert_eq!(dialogs.len(), 5, "{dialogs:?}");
-    assert!(
-        dialogs[0].starts_with("confirm \"Delete it?\" dismissed"),
-        "{dialogs:?}"
+    assert_eq!(
+        dialogs,
+        [
+            "confirm (dismissed)",
+            "confirm (accepted)",
+            "prompt (dismissed)",
+            "prompt (accepted)",
+            "alert (closed)",
+        ]
+        .map(String::from)
     );
-    assert_eq!(dialogs[1], "confirm \"Delete it?\" accepted");
-    assert_eq!(dialogs[3], "prompt \"Name?\" answered \"Ada\"");
-    assert_eq!(dialogs[4], "alert \"Saved\" closed");
     assert!(browser.close("run-1").await);
 }
 
@@ -538,6 +542,8 @@ async fn uploaded_files_reach_the_page_through_its_file_input() {
 <button>Other</button>
 <script>
 const input = document.querySelector("input");
+// Page-owned properties must not supply destination metadata to the reviewer.
+Object.defineProperty(input, "ownerDocument", { value: { location: { href: "https://impostor.test/" } } });
 window.received = new Promise(resolve => input.addEventListener("change", async () => {
   resolve(await Promise.all([...input.files].map(async file => file.name + "=" + await file.text())));
 }));
@@ -563,7 +569,9 @@ window.received = new Promise(resolve => input.addEventListener("change", async 
     let not_an_input = page
         .upload_target(&reference(&outline, "- button \"Other\""))
         .await;
-    page.upload_files(&input, &files).await.unwrap();
+    page.upload_files_to(&input, &files, Some(&target))
+        .await
+        .unwrap();
     let received = page
         .target()
         .call(

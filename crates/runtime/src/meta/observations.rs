@@ -7,8 +7,7 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Lifecycle progress is independent of output ACK (legacy phase-only results
-/// show the lifecycle, but deliberately do not acknowledge the output).
+/// Lifecycle progress uses the same generation identity on either presentation path.
 #[derive(Clone)]
 pub(crate) struct ChildProgress {
     pub(crate) run_id: String,
@@ -24,10 +23,16 @@ impl ChildProgress {
     pub(crate) fn identity(&self) -> String {
         format!("completed:{}", self.key)
     }
+
+    pub(crate) fn presented(&self, budget: &mut crate::budget_tracker::BudgetCounters) {
+        budget.mark_child_completed(&self.key);
+        budget.observe_wait_event(&self.identity());
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Observations {
+    pub(crate) foreground: Option<crate::runtime::ForegroundCompletion>,
     pub(crate) completions: Vec<Arc<CompletionNotice>>,
     pub(crate) child_progress: Vec<ChildProgress>,
     pub(crate) questions: Vec<String>,
@@ -44,10 +49,10 @@ impl Observations {
         result: tools::ToolResult,
     ) {
         let result = result.prepare_for_agent();
-        let omitted = result.agent_body_bounded();
+        let unpresented = result.is_error || result.agent_body_bounded();
         let lanes = std::mem::take(&mut self.lane_reports);
         state.context.push_tool_result(id, result);
-        if omitted {
+        if unpresented {
             return;
         }
         if !lanes.is_empty()
@@ -96,11 +101,11 @@ impl Observations {
         // Keep identity evidence on failure: retry ACK, never re-present the text.
         let _ = state.acknowledge_restart_shell_results();
         for progress in self.child_progress {
-            state.budget.mark_child_completed(&progress.key);
-            state.budget.observe_wait_event(&progress.identity());
+            progress.presented(&mut state.budget);
         }
         for event in self.events {
             state.budget.observe_wait_event(&event);
         }
+        drop(self.foreground);
     }
 }

@@ -3,6 +3,7 @@ mod online;
 mod tool_bodies;
 use crate::CommandHost;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use storage::thread_retention::decision::DecisionStats;
@@ -55,6 +56,10 @@ pub struct AutoArchiveCoordinator {
     tool_body_days: u32,
     tool_body_cursor: storage::thread_retention::tool_bodies::Cursor,
     tool_body_run: Option<(String, String, i64)>,
+    /// Which source produced `tool_body_run`: the archived-thread scan or the blob scan.
+    tool_body_archived: bool,
+    tool_body_archived_turn: bool,
+    tool_body_archived_cursor: storage::thread_retention::tool_bodies::ArchivedCursor,
     delete_turn: bool,
     delete_after: Option<String>,
     delete_started: bool,
@@ -68,6 +73,15 @@ pub struct AutoArchiveCoordinator {
 }
 impl AutoArchiveCoordinator {
     pub fn new(config: storage::StorageConfig, root: PathBuf, policy: AutoArchivePolicy) -> Self {
+        Self::new_seeded(config, root, policy, RandomState::new().hash_one(()))
+    }
+
+    pub(crate) fn new_seeded(
+        config: storage::StorageConfig,
+        root: PathBuf,
+        policy: AutoArchivePolicy,
+        startup_seed: u64,
+    ) -> Self {
         Self {
             config,
             root,
@@ -82,6 +96,14 @@ impl AutoArchiveCoordinator {
             tool_body_days: 0,
             tool_body_cursor: Default::default(),
             tool_body_run: None,
+            tool_body_archived: false,
+            // A core may get only one tick before stopping. Give both sources a
+            // chance at that tick, independent of the archive event-ID offset.
+            tool_body_archived_turn: startup_seed & 1 == 0,
+            tool_body_archived_cursor:
+                storage::thread_retention::tool_bodies::ArchivedCursor::with_startup_seed(
+                    startup_seed >> 1,
+                ),
             delete_turn: false,
             delete_after: None,
             delete_started: false,

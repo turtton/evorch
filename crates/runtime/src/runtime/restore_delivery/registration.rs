@@ -165,7 +165,7 @@ impl AgentRuntime {
                 escalated_from: None,
                 // This registration owns a new completion generation. The old
                 // generation's relay/observation state stays on its own receipt.
-                completion_relayed: false,
+                completion_relay: CompletionRelay::Automatic,
                 completion_notice: crate::mailbox::CompletionNotice::new(
                     parent,
                     run_id,

@@ -10,6 +10,10 @@
 //! hypotheses that are NOT an indexable population: `upper_bound` treats every
 //! block as native, and `fork_prefix_excluded` additionally drops the prefix a
 //! fork/rewind root run inherited (`threads.fork_point_context_len`).
+//!
+//! The FTS measurement builds its own standalone trigram table. It models the
+//! `conversation_fts` table that migration v88 dropped, and is kept to reproduce
+//! the ADR 0041 coefficients (and the accounting's still-present FTS ratio).
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;

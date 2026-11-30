@@ -111,17 +111,23 @@ async fn a_version_1_client_is_refused_and_only_implemented_capabilities_are_off
     let socket = ready["socket"].as_str().unwrap().to_owned();
     let root = format!("http://{}", ready["web"].as_str().unwrap());
 
-    // A version 1 client is told so; the core does not speak down to it.
-    let (_, reply) = connect(&socket, &hello(&[ProtocolVersion(1)], &[])).await;
-    let HandshakeReply::Rejected(rejected) = reply else {
-        panic!("a version 1 client was accepted");
-    };
-    assert_eq!(rejected.reason, RejectReason::UnsupportedVersion);
-    assert_eq!(
-        rejected.recommended_action,
-        RecommendedAction::UpgradeClient
-    );
-    assert_eq!(rejected.supported_versions, [ProtocolVersion::CURRENT]);
+    // A client of an earlier version (the one before this build's included) is told so; the
+    // core does not speak down to it.
+    for earlier in [
+        ProtocolVersion(1),
+        ProtocolVersion(ProtocolVersion::CURRENT.0 - 1),
+    ] {
+        let (_, reply) = connect(&socket, &hello(&[earlier], &[])).await;
+        let HandshakeReply::Rejected(rejected) = reply else {
+            panic!("a version {} client was accepted", earlier.0);
+        };
+        assert_eq!(rejected.reason, RejectReason::UnsupportedVersion);
+        assert_eq!(
+            rejected.recommended_action,
+            RecommendedAction::UpgradeClient
+        );
+        assert_eq!(rejected.supported_versions, [ProtocolVersion::CURRENT]);
+    }
 
     // What the core offers is the explicit implemented set; safe restart is in it
     // now that the restart is public, and only what was asked for is granted.

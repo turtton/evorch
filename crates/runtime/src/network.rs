@@ -91,17 +91,14 @@ impl SandboxFactory for BwrapFactory {
     }
 }
 
-/// Tools whose URL argument is reviewed on every call before it is loaded.
-pub(crate) fn reviews_url(tool: &str) -> bool {
-    matches!(tool, "web_fetch" | "browser_navigate")
-}
-
-/// Hands local files to a web page; every call is reviewed.
 pub(crate) const UPLOAD_TOOL: &str = "browser_upload_file";
 
-/// Tools reviewed on every call before they run.
-pub(crate) fn reviews_each_call(tool: &str) -> bool {
-    reviews_url(tool) || tool == UPLOAD_TOOL
+/// The evidence required for a Web invocation decision, independent of tool policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebCallReview {
+    Fetch,
+    Navigate,
+    Upload,
 }
 
 /// Authorization outcome for one network-capable tool invocation.
@@ -109,12 +106,13 @@ pub(crate) fn reviews_each_call(tool: &str) -> bool {
 pub enum NetworkAccessDecision {
     Allow,
     Ask { reason: String },
+    Review(WebCallReview),
     Deny { reason: String },
 }
 
 /// Decide a Web tool call using the role allowlist and per-tool policy.
-/// `enabled` is a global deny ceiling, never a grant. Fetch reviews its URL
-/// on every call; search may proceed automatically when the policy allows it.
+/// `enabled` is a global deny ceiling, never a grant. Classify per-call
+/// review separately from policy `Ask`, which requires independent consent.
 pub fn judge_web_network_access(
     role: &agents::RoleCapabilities,
     role_name: &str,
@@ -140,13 +138,12 @@ pub fn judge_web_network_access(
         sandbox::PolicyDecision::Ask => NetworkAccessDecision::Ask {
             reason: format!("tool '{tool}' requires review"),
         },
-        sandbox::PolicyDecision::AutoAllow if reviews_url(tool) => NetworkAccessDecision::Ask {
-            reason: format!("{tool} URL requires review"),
+        sandbox::PolicyDecision::AutoAllow => match tool {
+            "web_fetch" => NetworkAccessDecision::Review(WebCallReview::Fetch),
+            "browser_navigate" => NetworkAccessDecision::Review(WebCallReview::Navigate),
+            UPLOAD_TOOL => NetworkAccessDecision::Review(WebCallReview::Upload),
+            _ => NetworkAccessDecision::Allow,
         },
-        sandbox::PolicyDecision::AutoAllow if tool == UPLOAD_TOOL => NetworkAccessDecision::Ask {
-            reason: format!("each {tool} call requires review"),
-        },
-        sandbox::PolicyDecision::AutoAllow => NetworkAccessDecision::Allow,
     }
 }
 
@@ -221,7 +218,7 @@ mod tests {
             );
             if matches!(tool, "web_fetch" | "browser_navigate" | UPLOAD_TOOL) {
                 assert!(
-                    matches!(decision, NetworkAccessDecision::Ask { .. }),
+                    matches!(decision, NetworkAccessDecision::Review(_)),
                     "{tool}"
                 );
             } else {

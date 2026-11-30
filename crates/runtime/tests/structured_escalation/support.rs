@@ -130,6 +130,14 @@ fn harness_with_model(
                     }],
                 ),
                 (
+                    "web_researcher".into(),
+                    vec![config::RouteCandidateConfig {
+                        profile: "local".into(),
+                        model: Some(MODEL.into()),
+                        auto: false,
+                    }],
+                ),
+                (
                     "reviewer-audit".into(),
                     vec![config::RouteCandidateConfig {
                         profile: "local".into(),

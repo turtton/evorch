@@ -10,7 +10,7 @@ publish = false
 default = []
 # Off by default for this crate alone. `evorch-renderer` enables it, so workspace
 # builds download (or read `CEF_PATH`) and link the CEF distribution.
-cef = ["dep:cef", "dep:async-trait", "dep:base64", "dep:browser", "dep:image", "dep:serde_json", "dep:tokio", "dep:tracing"]
+cef = ["dep:cef", "dep:async-trait", "dep:base64", "dep:browser", "dep:image", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:url"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -22,6 +22,7 @@ image = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true }

@@ -8,8 +8,9 @@
 //! named by SHA-256 and size.
 //!
 //! The record is emitted as a sandbox [`diagnostic_codes::ESCALATION_REVIEW_MANIFEST`]
-//! event, which is persisted unconditionally and exempt from diagnostic
-//! retention, like the decisions it explains. Recording is best effort: a
+//! event, which is persisted unconditionally and, like the decisions it explains,
+//! kept for 90 days (`storage::ESCALATION_AUDIT_RETENTION_DAYS`) rather than the
+//! 30 of ordinary diagnostics; continuation parts expire with it. Recording is best effort: a
 //! failure leaves a warning with the same code and never changes the review.
 //!
 //! New inputs belong in [`ReviewedContext`] (or [`ReviewManifest`] for things

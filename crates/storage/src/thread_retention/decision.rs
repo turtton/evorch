@@ -580,3 +580,39 @@ pub(crate) fn decide_tool_bodies_on_connection(
         stats: reader.stats,
     })
 }
+
+/// [`decide_tool_bodies_on_connection`] for an archived thread: the same protections
+/// (evaluation sample, managed lane, unanswered question, header backfill) but no idle
+/// requirement. The caller has re-read the pin and the archive flag in the same
+/// transaction.
+pub(crate) fn decide_archived_tool_bodies_on_connection(
+    conn: &Connection,
+    member: &FamilyMember,
+    budget: &DecisionBudget,
+) -> Result<Decision, StorageError> {
+    let mut reader = Reader {
+        conn,
+        budget,
+        stats: DecisionStats::default(),
+    };
+    let result = (|| -> Hit<()> {
+        if member.runs.len() > budget.family_entries {
+            return hold(Hold::FamilyRunBudget);
+        }
+        if crate::migrations::backfill::backfill_pending(conn).or_else(fail)? {
+            return hold(Hold::HeaderBackfillPending);
+        }
+        let threads = json(&[&member.thread_id])?;
+        let runs = json(&member.runs)?;
+        reader.protections(&threads, &runs)
+    })();
+    let verdict = match result {
+        Ok(()) => Verdict::Due,
+        Err(Ok(h)) => Verdict::Hold(h),
+        Err(Err(e)) => return Err(e),
+    };
+    Ok(Decision {
+        verdict,
+        stats: reader.stats,
+    })
+}

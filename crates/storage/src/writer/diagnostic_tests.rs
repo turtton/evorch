@@ -181,18 +181,26 @@ fn retention_cursor_seeks_past_protected_rows_with_identical_timestamps() {
     );
 }
 
-#[test]
-fn review_manifest_audit_records_are_retained_like_review_decisions() {
-    let mut state = fixture();
-    let mut manifest = event(1, true);
+fn manifest_event(ns: u64) -> Event {
+    let mut manifest = event(ns, true);
     if let event_bus::EventKind::Diagnostic(diagnostic) = &mut manifest.kind {
         diagnostic.code = "escalation_review_manifest".into();
     }
+    manifest
+}
+
+const DAY_NS: u64 = 86_400_000_000_000;
+
+#[test]
+fn review_manifest_audit_records_outlive_ordinary_diagnostics() {
+    let mut state = fixture();
+    let manifest = manifest_event(1);
     let decision = event(1, true);
     let ordinary = event(1, false);
     for event in [&manifest, &decision, &ordinary] {
         append(&mut state, event).unwrap();
     }
+    // Past the 30 days of ordinary diagnostics, well inside the audit window.
     let now = UNIX_EPOCH + Duration::from_secs(31 * 86_400);
     assert_eq!(retain_recent(&mut state, now).unwrap(), 1);
     let remaining = event::list_all_ordered(&state.conn).unwrap();
@@ -200,6 +208,66 @@ fn review_manifest_audit_records_are_retained_like_review_decisions() {
     for kept in [&manifest, &decision] {
         assert!(remaining.iter().any(|row| &row.event == kept));
     }
+}
+
+#[test]
+fn audit_records_expire_after_ninety_days_and_ordinary_retention_is_unchanged() {
+    let mut state = fixture();
+    let now_day = 200;
+    let at = |age_days: u64| (now_day - age_days) * DAY_NS;
+    // Audit rows: a manifest with its continuation part and a decision, all of
+    // one review (the part is a manifest-coded event), past and inside the window.
+    let expired_audits = [
+        manifest_event(at(91)),
+        manifest_event(at(91) + 1),
+        event(at(91), true),
+    ];
+    let kept_audits = [
+        manifest_event(at(90)), // exactly 90 days old: the cutoff is exclusive
+        manifest_event(at(89)),
+        event(at(31), true),
+    ];
+    let expired_ordinary = event(at(31), false);
+    let kept_ordinary = event(at(29), false);
+    for event in expired_audits
+        .iter()
+        .chain(&kept_audits)
+        .chain([&expired_ordinary, &kept_ordinary])
+    {
+        append(&mut state, event).unwrap();
+    }
+    let now = UNIX_EPOCH + Duration::from_secs(now_day * 86_400);
+
+    assert_eq!(retain_recent(&mut state, now).unwrap(), 4);
+    let remaining = event::list_all_ordered(&state.conn).unwrap();
+    assert_eq!(remaining.len(), 4);
+    for kept in kept_audits.iter().chain([&kept_ordinary]) {
+        assert!(remaining.iter().any(|row| &row.event == kept));
+    }
+    // Nothing further expires on the next pass.
+    assert_eq!(retain_recent(&mut state, now).unwrap(), 0);
+}
+
+#[test]
+fn expired_audits_behind_a_full_scan_batch_are_reached() {
+    let mut state = fixture();
+    // More expired audits than one scan batch, then one inside the window.
+    let total = diagnostic::SCAN_BATCH_SIZE + 6;
+    for index in 0..total {
+        append(&mut state, &manifest_event(1 + index as u64)).unwrap();
+    }
+    let protected = manifest_event(150 * DAY_NS);
+    append(&mut state, &protected).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(200 * 86_400);
+
+    let mut removed = 0;
+    for _ in 0..4 {
+        removed += retain_recent(&mut state, now).unwrap();
+    }
+    assert_eq!(removed, total as u64);
+    let remaining = event::list_all_ordered(&state.conn).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].event, protected);
 }
 
 #[test]

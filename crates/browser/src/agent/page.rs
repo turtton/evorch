@@ -50,7 +50,6 @@ const BLOCKED_LOG: usize = 16;
 const ACTIVITY_LOG: usize = 32;
 const TYPED_PREVIEW: usize = 40;
 const DIALOG_LOG: usize = 8;
-const DIALOG_PREVIEW: usize = 200;
 const SELECT_OPTIONS: &str = r#"function(wanted) {
   if (this.localName !== "select") return "is not a <select> element";
   if (this.disabled) return "is disabled";
@@ -101,6 +100,20 @@ pub struct DialogAnswer {
 pub struct UploadTarget {
     pub page_url: String,
     pub frame_url: String,
+    pub frame_origin: String,
+    frame_id: String,
+    loader_id: String,
+    node: i64,
+}
+
+fn find_frame<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
+    if tree["frame"]["id"] == id {
+        return tree.get("frame");
+    }
+    tree["childFrames"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_frame(child, id))
 }
 
 /// Ref-addressed operations on one page. Refs come from the latest
@@ -168,17 +181,11 @@ impl PageAgent {
     /// Decides how to close a dialog the page opened, and notes it. Alerts
     /// only have OK, and leaving a page on `beforeunload` is what the agent's
     /// navigation asked for, so both are accepted.
-    pub fn on_dialog(
-        &self,
-        kind: DialogKind,
-        message: &str,
-        default_prompt: Option<&str>,
-    ) -> DialogAnswer {
+    pub fn on_dialog(&self, kind: DialogKind, default_prompt: Option<&str>) -> DialogAnswer {
         let answered = match kind {
             DialogKind::Alert | DialogKind::BeforeUnload => None,
             DialogKind::Confirm | DialogKind::Prompt => lock(&self.dialog_answer).take(),
         };
-        let defaulted = answered.is_none();
         let mut answer = answered.unwrap_or(DialogAnswer {
             accept: matches!(kind, DialogKind::Alert | DialogKind::BeforeUnload),
             prompt_text: None,
@@ -189,25 +196,11 @@ impl PageAgent {
                 .or_else(|| Some(default_prompt.unwrap_or_default().to_owned())),
             _ => None,
         };
-        // The page's message and default text are redacted decoded, before the
-        // preview cuts them and the entry quotes them.
-        let redactor = secret_guard::SecretRedactor::from_env();
-        let message = secret_guard::redact_text_to_fixed_point(&redactor, message).text;
-        let mut preview: String = message.chars().take(DIALOG_PREVIEW).collect();
-        if message.chars().nth(DIALOG_PREVIEW).is_some() {
-            preview.push('…');
-        }
-        let preview = secret_guard::quote_redacted(&redactor, &preview).text;
-        let outcome = match (kind, &answer.prompt_text) {
-            (DialogKind::Alert, _) => "closed".to_owned(),
-            (DialogKind::BeforeUnload, _) => "left the page".to_owned(),
-            (_, Some(text)) => format!(
-                "answered {}",
-                secret_guard::quote_redacted(&redactor, text).text
-            ),
-            (_, None) if answer.accept => "accepted".to_owned(),
-            (_, None) if defaulted => "dismissed; to accept it, call browser_handle_dialog with accept=true and repeat the action".to_owned(),
-            (_, None) => "dismissed".to_owned(),
+        let outcome = match kind {
+            DialogKind::Alert => "closed",
+            DialogKind::BeforeUnload => "left the page",
+            DialogKind::Confirm | DialogKind::Prompt if answer.accept => "accepted",
+            DialogKind::Confirm | DialogKind::Prompt => "dismissed",
         };
         let name = match kind {
             DialogKind::Alert => "alert",
@@ -215,7 +208,7 @@ impl PageAgent {
             DialogKind::Prompt => "prompt",
             DialogKind::BeforeUnload => "beforeunload",
         };
-        let entry = format!("{name} {preview} {outcome}");
+        let entry = format!("{name} ({outcome})");
         let mut log = lock(&self.dialogs);
         if log.len() == DIALOG_LOG {
             log.pop_front();
@@ -620,12 +613,32 @@ impl PageAgent {
     /// firing `input` and `change`. Chromium reads `files`, so callers decide
     /// which host paths may be passed.
     pub async fn upload_files(&self, reference: &str, files: &[String]) -> Result<(), AgentError> {
+        self.upload_files_to(reference, files, None).await
+    }
+
+    /// When a destination was reviewed, reject an input or document that no
+    /// longer matches that review before exposing any files to Chromium.
+    pub async fn upload_files_to(
+        &self,
+        reference: &str,
+        files: &[String],
+        approved: Option<&UploadTarget>,
+    ) -> Result<(), AgentError> {
         let names: Vec<&str> = files
             .iter()
             .map(|file| file.rsplit('/').next().unwrap_or(file))
             .collect();
         self.act(format!("upload {reference} {names:?}"), async {
             let node = self.node(reference)?;
+            if let Some(approved) = approved {
+                let current = self.upload_destination(node).await?;
+                if current != *approved {
+                    return Err(AgentError::Refused(
+                        "upload destination changed during review".into(),
+                    ));
+                }
+            }
+            self.check_file_input(reference, node).await?;
             self.target
                 .call(
                     "DOM.setFileInputFiles",
@@ -637,49 +650,93 @@ impl PageAgent {
         .await
     }
 
-    /// Where files uploaded to the ref would go: the URL of the document that
-    /// holds the file input (a frame may differ from the page) and of the page.
+    /// Where the ref would receive files. Use Chromium's document-to-node
+    /// mapping and security origin, not properties evaluated in the page world.
     pub async fn upload_target(&self, reference: &str) -> Result<UploadTarget, AgentError> {
         let node = self.node(reference)?;
-        let object = self
+        self.check_file_input(reference, node).await?;
+        self.upload_destination(node).await
+    }
+
+    async fn check_file_input(&self, reference: &str, node: i64) -> Result<(), AgentError> {
+        let description = self
             .target
-            .call("DOM.resolveNode", json!({"backendNodeId": node}))
+            .call("DOM.describeNode", json!({"backendNodeId": node}))
             .await?;
-        let object_id = object
-            .pointer("/object/objectId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| response("DOM.resolveNode", "missing objectId"))?;
-        let frame = self
+        let dom = &description["node"];
+        let attributes = dom["attributes"].as_array();
+        if dom["nodeName"] == "INPUT"
+            && dom["localName"] == "input"
+            && attributes.is_some_and(|a| {
+                let (pairs, trailing) = a.as_chunks::<2>();
+                trailing.is_empty()
+                    && pairs.iter().any(|[name, value]| {
+                        name == "type"
+                            && value
+                                .as_str()
+                                .is_some_and(|t| t.eq_ignore_ascii_case("file"))
+                    })
+            })
+        {
+            Ok(())
+        } else {
+            Err(AgentError::Refused(format!(
+                "{reference} is not a file input"
+            )))
+        }
+    }
+
+    async fn upload_destination(&self, node: i64) -> Result<UploadTarget, AgentError> {
+        let unknown = || AgentError::Refused("could not identify the upload input's frame".into());
+        // DOM.Node.frameId describes frames *owned by* the node (e.g. an
+        // iframe element), not the frame in which a file input resides.
+        let snapshot = self
             .target
-            .call(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": "function() { return this.localName === \"input\" && this.type === \"file\" ? this.ownerDocument.location?.href ?? null : null; }",
-                    "returnByValue": true,
-                }),
-            )
+            .call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))
             .await?;
-        let frame_url = frame
-            .pointer("/result/value")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AgentError::Refused(format!("{reference} is not a file input")))?
-            .to_owned();
-        let page = self
-            .target
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": "location.href", "returnByValue": true}),
-            )
-            .await?;
-        let page_url = page
-            .pointer("/result/value")
-            .and_then(Value::as_str)
-            .ok_or_else(|| response("Runtime.evaluate", "missing location"))?
-            .to_owned();
+        let owner = snapshot["documents"]
+            .as_array()
+            .ok_or_else(unknown)?
+            .iter()
+            .find(|doc| {
+                doc["nodes"]["backendNodeId"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().any(|id| id.as_i64() == Some(node)))
+            })
+            .ok_or_else(unknown)?;
+        let string = |index: &Value| {
+            let index = usize::try_from(index.as_u64()?).ok()?;
+            snapshot["strings"].get(index)?.as_str()
+        };
+        let id = string(&owner["frameId"]).ok_or_else(unknown)?;
+        let document_url = string(&owner["documentURL"]).ok_or_else(unknown)?;
+        let page = self.target.call("Page.getFrameTree", json!({})).await?;
+        let tree = &page["frameTree"];
+        let frame = find_frame(tree, id).ok_or_else(unknown)?;
+        let frame_url = frame["url"].as_str().ok_or_else(unknown)?;
+        let frame_fragment = frame["urlFragment"].as_str().unwrap_or_default();
+        // Snapshot and frame-tree calls can straddle a navigation. Do not
+        // associate the old DOM snapshot with a different frame URL.
+        if document_url != frame_url && document_url != format!("{frame_url}{frame_fragment}") {
+            return Err(unknown());
+        }
         Ok(UploadTarget {
-            page_url,
-            frame_url,
+            page_url: tree["frame"]["url"]
+                .as_str()
+                .ok_or_else(unknown)?
+                .to_owned(),
+            frame_url: document_url.to_owned(),
+            frame_origin: frame["securityOrigin"]
+                .as_str()
+                .ok_or_else(unknown)?
+                .to_owned(),
+            frame_id: id.to_owned(),
+            loader_id: frame["loaderId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(unknown)?
+                .to_owned(),
+            node,
         })
     }
 
@@ -1033,47 +1090,68 @@ mod tests {
             prompt_text: None,
         };
 
-        let alert = page.on_dialog(DialogKind::Alert, "Saved", None);
-        let leave = page.on_dialog(DialogKind::BeforeUnload, "", None);
-        let unanswered = page.on_dialog(DialogKind::Confirm, "Delete it?", None);
+        let alert = page.on_dialog(DialogKind::Alert, None);
+        let leave = page.on_dialog(DialogKind::BeforeUnload, None);
+        let unanswered = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(DialogAnswer {
             accept: true,
-            prompt_text: Some("Ada".into()),
+            prompt_text: Some("private-answer".into()),
         });
-        let answered = page.on_dialog(DialogKind::Prompt, "Name?", Some("nobody"));
-        let consumed = page.on_dialog(DialogKind::Confirm, "Again?", None);
+        let answered = page.on_dialog(DialogKind::Prompt, Some("private-default-prompt"));
+        let consumed = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(accept.clone());
-        let kept_default = page.on_dialog(DialogKind::Prompt, "Name?", Some("nobody"));
+        let kept_default = page.on_dialog(DialogKind::Prompt, Some("private-default-prompt"));
+        page.answer_next_dialog(accept.clone());
+        let accepted = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(accept.clone());
         page.click_at(1.0, 1.0).await.unwrap();
-        let expired = page.on_dialog(DialogKind::Confirm, "Late?", None);
+        let expired = page.on_dialog(DialogKind::Confirm, None);
 
-        assert_eq!((alert, leave), (accept.clone(), accept));
+        assert_eq!((alert, leave), (accept.clone(), accept.clone()));
         assert_eq!(unanswered, dismiss);
         assert_eq!(
             answered,
             DialogAnswer {
                 accept: true,
-                prompt_text: Some("Ada".into())
+                prompt_text: Some("private-answer".into())
             }
         );
         assert_eq!(consumed, dismiss, "an answer covers one dialog");
-        assert_eq!(kept_default.prompt_text.as_deref(), Some("nobody"));
+        assert_eq!(
+            kept_default.prompt_text.as_deref(),
+            Some("private-default-prompt")
+        );
+        assert_eq!(accepted, accept);
         assert_eq!(expired, dismiss, "an answer covers only the next action");
         let dialogs = page.take_dialogs();
-        assert_eq!(dialogs[0], "alert \"Saved\" closed");
-        assert!(
-            dialogs[2].starts_with(
-                "confirm \"Delete it?\" dismissed; to accept it, call browser_handle_dialog"
-            ),
-            "{dialogs:?}"
+        assert_eq!(
+            dialogs,
+            [
+                "alert (closed)",
+                "beforeunload (left the page)",
+                "confirm (dismissed)",
+                "prompt (accepted)",
+                "confirm (dismissed)",
+                "prompt (accepted)",
+                "confirm (accepted)",
+                "confirm (dismissed)",
+            ]
         );
-        assert_eq!(dialogs[3], "prompt \"Name?\" answered \"Ada\"");
         assert!(page.take_dialogs().is_empty());
+        let activity_dialogs = page
+            .activity()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Activity::Dialog(dialog) => Some(dialog),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(activity_dialogs, dialogs);
         assert!(
-            page.activity()
+            activity_dialogs
                 .iter()
-                .any(|entry| *entry == Activity::Dialog(dialogs[0].clone()))
+                .all(|dialog| !dialog.contains("private")),
+            "{activity_dialogs:?}"
         );
     }
 
@@ -1089,9 +1167,27 @@ mod tests {
         page.snapshot().await.unwrap();
         lock(&target.calls).clear();
 
+        lock(&target.responses).insert("DOM.describeNode", json!({"node": {"nodeName": "BUTTON"}}));
+        assert!(matches!(
+            page.upload_files("e7", &files).await,
+            Err(AgentError::Refused(_))
+        ));
+        assert!(
+            !lock(&target.calls)
+                .iter()
+                .any(|(method, _)| method == "DOM.setFileInputFiles")
+        );
+        lock(&target.responses).insert(
+            "DOM.describeNode",
+            json!({"node": {"nodeName":"INPUT", "localName":"input", "attributes":["type", "FILE"]}}),
+        );
         page.upload_files("e7", &files).await.unwrap();
 
-        let calls = lock(&target.calls).clone();
+        let calls: Vec<_> = lock(&target.calls)
+            .iter()
+            .filter(|(method, _)| method == "DOM.setFileInputFiles")
+            .cloned()
+            .collect();
         assert_eq!(
             calls,
             [(
@@ -1106,41 +1202,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_target_names_the_inputs_document_and_refuses_other_elements() {
+    async fn upload_target_uses_native_document_and_revalidates_it_at_dispatch() {
         let target = Arc::new(Recorder::default());
         let page = PageAgent::new(target.clone());
         page.snapshot().await.unwrap();
-        lock(&target.responses).insert(
-            "Runtime.callFunctionOn",
-            json!({"result": {"type": "string", "value": "https://forms.test/upload"}}),
-        );
-        lock(&target.responses).insert(
-            "Runtime.evaluate",
-            json!({"result": {"type": "string", "value": "https://site.test/apply"}}),
-        );
+        lock(&target.calls).clear();
+        lock(&target.responses).extend([
+            ("Runtime.callFunctionOn", json!({"result": {"value": "https://impostor.test/"}})),
+            ("DOM.describeNode", json!({"node": {"nodeName":"INPUT", "localName":"input", "attributes":["type", "file"]}})),
+            ("DOMSnapshot.captureSnapshot", json!({
+                "strings": ["subframe", "https://forms.test/upload"],
+                "documents": [{"frameId": 0, "documentURL": 1, "nodes": {"backendNodeId": [1, 7]}}],
+            })),
+        ]);
+        assert!(matches!(
+            page.upload_target("e7").await,
+            Err(AgentError::Refused(_))
+        ));
+        let set_tree =
+            |loader| {
+                lock(&target.responses).insert("Page.getFrameTree", json!({"frameTree": {
+                "frame": {"id":"main", "url":"https://site.test/apply"},
+                "childFrames": [{"frame": {"id":"subframe", "url":"https://forms.test/upload",
+                    "securityOrigin":"https://forms.test", "loaderId":loader}}],
+            }}));
+            };
+        set_tree("before");
+        let approved = page.upload_target("e7").await.unwrap();
+        assert_eq!(approved.page_url, "https://site.test/apply");
+        assert_eq!(approved.frame_url, "https://forms.test/upload");
+        assert_eq!(approved.frame_origin, "https://forms.test");
 
-        let found = page.upload_target("e7").await.unwrap();
-        lock(&target.responses).insert(
-            "Runtime.callFunctionOn",
-            json!({"result": {"type": "object", "subtype": "null", "value": null}}),
-        );
-        let refused = page.upload_target("e7").await;
-
-        assert_eq!(
-            found,
-            UploadTarget {
-                page_url: "https://site.test/apply".into(),
-                frame_url: "https://forms.test/upload".into(),
-            }
-        );
-        assert!(
-            matches!(&refused, Err(AgentError::Refused(reason)) if reason == "e7 is not a file input"),
-            "{refused:?}"
-        );
-        assert!(
-            !lock(&target.calls)
-                .iter()
-                .any(|(method, _)| method == "DOM.setFileInputFiles")
-        );
+        set_tree("after");
+        assert!(matches!(
+            page.upload_files_to("e7", &["file.txt".into()], Some(&approved))
+                .await,
+            Err(AgentError::Refused(_))
+        ));
+        assert!(!lock(&target.calls).iter().any(|(method, _)| matches!(
+            method.as_str(),
+            "DOM.setFileInputFiles" | "Runtime.callFunctionOn" | "Runtime.evaluate"
+        )));
     }
 }

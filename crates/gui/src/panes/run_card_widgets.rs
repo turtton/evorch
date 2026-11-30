@@ -1,12 +1,16 @@
-//! One agent run as a card of the Subagents column, and a run's working note.
+//! One agent run as a card of the Subagents column, and the working note of a thread's
+//! root.
 //!
 //! Pure drawing shared by the embedded workbench and the core client: the run
-//! arrives as borrowed text ([`RunCardHeader`], [`NoteRevision`]) whatever it
+//! arrives as borrowed text ([`RunCardHeader`], [`WorkingNote`]) whatever it
 //! was read from, and a press comes back as a `bool` for the owner to act on.
+use std::path::Path;
+
+use super::markdown_render::render_markdown_in_workspace;
 use crate::theme::icons;
-use crate::theme::text::{badge, muted, semibold};
-use crate::theme::tokens::palette;
-use crate::theme::widgets::{copy_id_button, ghost, halo_dot, soft_frame, surface_frame};
+use crate::theme::text::{muted, semibold};
+use crate::theme::tokens::{SP_2, palette};
+use crate::theme::widgets::{copy_id_button, empty_state, ghost, halo_dot, soft_frame};
 
 /// The first line of a run card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,67 +130,81 @@ pub fn role_label(role: &str, category: Option<&str>) -> String {
     }
 }
 
+/// What the Working note tab has to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoteRevision<'a> {
-    pub seq: u64,
-    pub body: &'a str,
+pub enum WorkingNote<'a> {
+    /// No thread is selected.
+    NoThread,
+    /// The note of the selected thread was not read yet.
+    Reading,
+    /// The thread's current root wrote no note.
+    Empty,
+    /// The latest revision of the note emptied it.
+    Cleared { run: &'a str, seq: u64 },
+    /// The latest revision of the note; `truncated` says `body` is only its start.
+    Note {
+        run: &'a str,
+        seq: u64,
+        body: &'a str,
+        truncated: bool,
+    },
 }
 
-/// A run's working note, folded until it is opened. `revisions` are oldest
-/// first; the last is the current one. `truncated` says the current body is
-/// only the start of the note.
-pub fn working_note(ui: &mut egui::Ui, key: &str, revisions: &[NoteRevision<'_>], truncated: bool) {
-    let Some((current, previous)) = revisions.split_last() else {
-        return;
-    };
-    let id = ui.id().with(("ledger-expanded", key));
-    let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
-    surface_frame(palette().SURFACE).show(ui, |ui| {
-        let arrow = if expanded { "v" } else { ">" };
-        if ui
-            .add(
-                egui::Button::new(badge(format!("{arrow} Working note")))
-                    .frame(false)
-                    .wrap(),
-            )
-            .clicked()
-        {
-            expanded = !expanded;
-            ui.data_mut(|data| data.insert_temp(id, expanded));
-        }
-        if !expanded {
+/// The Working note tab: the note drawn as Markdown, open from the start and scrolling
+/// inside the tab. A relative link resolves against `workspace`, the working tree of the
+/// conversation, and is never handed to the desktop.
+pub fn working_note_panel(ui: &mut egui::Ui, note: WorkingNote<'_>, workspace: Option<&Path>) {
+    let (run, seq) = match note {
+        WorkingNote::NoThread => {
+            empty_state(
+                ui,
+                "No conversation selected",
+                "Select a conversation to see its working note.",
+                None,
+            );
             return;
         }
-        ui.label(if current.body.is_empty() {
-            "Current note cleared".into()
-        } else {
-            format!("Current revision {}: {}", current.seq, current.body)
-        });
-        if truncated {
-            ui.label(muted("Only the start of this note is shown."));
+        WorkingNote::Reading => {
+            ui.label(muted("Reading the working note…"));
+            return;
         }
-        if !previous.is_empty() {
-            ui.collapsing("Previous revisions", |ui| {
-                for revision in previous.iter().rev() {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "Revision {}: {}",
-                                revision.seq,
-                                if revision.body.is_empty() {
-                                    "(cleared)"
-                                } else {
-                                    revision.body
-                                }
-                            ))
-                            .color(palette().TEXT),
-                        )
-                        .wrap(),
+        WorkingNote::Empty => {
+            empty_state(
+                ui,
+                "No working note",
+                "The agent has not written a note in this conversation.",
+                None,
+            );
+            return;
+        }
+        WorkingNote::Cleared { run, seq } | WorkingNote::Note { run, seq, .. } => (run, seq),
+    };
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(SP_2 as i8))
+        .show(ui, |ui| {
+            ui.label(muted(format!("Revision {seq} · {run}")));
+            let WorkingNote::Note {
+                body, truncated, ..
+            } = note
+            else {
+                ui.label("Current note cleared");
+                return;
+            };
+            if truncated {
+                ui.label(muted("Only the start of this note is shown."));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("working-note", run, seq))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_markdown_in_workspace(
+                        ui,
+                        body,
+                        &format!("working-note-{run}-{seq}"),
+                        workspace,
                     );
-                }
-            });
-        }
-    });
+                });
+        });
 }
 
 #[cfg(test)]
@@ -202,52 +220,89 @@ mod tests {
         assert_eq!(role_label("reviewer", Some("quick")), "reviewer");
     }
 
-    fn note(revisions: Vec<(u64, &'static str)>, truncated: bool) -> Harness<'static> {
-        let mut harness = Harness::new_ui(move |ui| {
-            let revisions: Vec<_> = revisions
-                .iter()
-                .map(|(seq, body)| NoteRevision { seq: *seq, body })
-                .collect();
-            working_note(ui, "run-a", &revisions, truncated);
-        });
-        harness.run_steps(2);
+    fn note(note: WorkingNote<'static>, workspace: Option<&'static Path>) -> Harness<'static> {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(400.0, 300.0))
+            .build_ui(move |ui| working_note_panel(ui, note, workspace));
+        harness.run_steps(3);
         harness
     }
 
-    #[test]
-    fn a_working_note_folds_and_says_when_it_is_cut_or_cleared() {
-        // Given: a truncated current revision, folded.
-        let mut harness = note(vec![(4, "the start")], true);
-        assert!(
-            harness
-                .query_by_label("Current revision 4: the start")
-                .is_none()
-        );
-        // When: it is opened.
-        harness.get_by_label("> Working note").click();
-        harness.run_steps(2);
-        // Then: the revision and the truncation line show, and nothing older.
-        harness.get_by_label("Current revision 4: the start");
-        harness.get_by_label("Only the start of this note is shown.");
-        assert!(harness.query_by_label("Previous revisions").is_none());
+    const MARKDOWN: &str = "# Plan of record\n\n- first step\n- second step with **weight**\n\nSee [the spec](docs/spec.md).";
 
-        // Given/When: a whole note whose current revision cleared it, opened.
-        // Then: it says so, without a truncation line, with the older revision kept.
-        let mut harness = note(vec![(1, "first"), (2, "")], false);
-        harness.get_by_label("> Working note").click();
-        harness.run_steps(2);
-        harness.get_by_label("Current note cleared");
+    // Given: a note of Markdown with a heading, a list, emphasis and a relative link
+    // When: the tab is drawn
+    // Then: it is drawn as Markdown, not laid out as the source, and says which revision of
+    //       which run it is, without a fold to open first
+    #[test]
+    fn a_working_note_is_drawn_as_markdown_from_the_start() {
+        let harness = note(
+            WorkingNote::Note {
+                run: "run-a",
+                seq: 4,
+                body: MARKDOWN,
+                truncated: false,
+            },
+            Some(Path::new("/work/evorch")),
+        );
+
+        harness.get_by_label("Revision 4 · run-a");
+        harness.get_by_label("Plan of record");
+        harness.get_by_label("the spec");
+        for source in ["# Plan", "- first", "**weight**", "](docs/spec.md)"] {
+            assert!(
+                harness.query_by_label_contains(source).is_none(),
+                "{source} is drawn as the source"
+            );
+        }
         assert!(
             harness
                 .query_by_label("Only the start of this note is shown.")
                 .is_none()
         );
-        harness.get_by_label("Previous revisions");
     }
 
+    // Given: a cut note, then a note a revision emptied, then no note, nothing read yet and
+    //        no thread
+    // When: each is drawn
+    // Then: each says what it is, and only the first says it is cut
     #[test]
-    fn no_revision_draws_no_note() {
-        let harness = note(vec![], false);
-        assert!(harness.query_by_label_contains("Working note").is_none());
+    fn a_working_note_says_when_it_is_cut_cleared_missing_or_not_read() {
+        let cut = note(
+            WorkingNote::Note {
+                run: "run-a",
+                seq: 4,
+                body: "the start",
+                truncated: true,
+            },
+            None,
+        );
+        cut.get_by_label("the start");
+        cut.get_by_label("Only the start of this note is shown.");
+
+        let cleared = note(
+            WorkingNote::Cleared {
+                run: "run-a",
+                seq: 5,
+            },
+            None,
+        );
+        cleared.get_by_label("Revision 5 · run-a");
+        cleared.get_by_label("Current note cleared");
+        assert!(
+            cleared
+                .query_by_label("Only the start of this note is shown.")
+                .is_none()
+        );
+
+        for (state, label) in [
+            (WorkingNote::Empty, "No working note"),
+            (WorkingNote::Reading, "Reading the working note…"),
+            (WorkingNote::NoThread, "No conversation selected"),
+        ] {
+            let harness = note(state, None);
+            harness.get_by_label(label);
+            assert!(harness.query_by_label_contains("Revision").is_none());
+        }
     }
 }

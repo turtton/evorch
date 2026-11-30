@@ -607,7 +607,7 @@ async fn health_reports_core_status_or_the_mapped_error() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["adapter"]["name"], "workbench-web");
     let hello = &body["hello"];
-    assert_eq!(hello["protocol_version"], 2);
+    assert_eq!(hello["protocol_version"], 3);
     assert_eq!(hello["server_build"]["version"], "9.9.9");
     assert_eq!(hello["instance_epoch"], "7");
     assert_eq!(hello["core"], "core-test");

@@ -260,12 +260,18 @@ pub fn launch_cleanup_unconfirmed(error: &io::Error) -> bool {
 
 /// Bind the immutable bundle beside this running application. Call before
 /// config, logging or async runtime creation; an inherited env cannot override it.
-pub fn bind_installed(role: &str) -> std::io::Result<()> {
+/// Returns the verified running caller digest on Linux.
+pub fn bind_installed(role: &str) -> std::io::Result<Option<String>> {
     #[cfg(target_os = "linux")]
-    process_guard::GuardRuntime::bind_installed(role).map(drop)?;
+    {
+        let runtime = process_guard::GuardRuntime::bind_installed(role)?;
+        Ok(runtime.image().verified_caller_sha256().map(str::to_owned))
+    }
     #[cfg(not(target_os = "linux"))]
-    let _ = role;
-    Ok(())
+    {
+        let _ = role;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

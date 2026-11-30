@@ -182,6 +182,14 @@ pub(super) async fn delegate(
         Ok(child) => child,
         Err(result) => return result,
     };
+    if let Some(id) = state.meta_call_id.clone() {
+        state
+            .delegate_wait_calls
+            .push(crate::quiesce::DelegateWaitCall {
+                tool_call_id: id,
+                child,
+            });
+    }
     // A child may ask for a decision before it can finish. Use the same
     // attention-aware wait exposed to the model, so the parent can answer it.
     let result = super::runs::waiting::wait_for_delegates(
@@ -190,51 +198,48 @@ pub(super) async fn delegate(
         serde_json::json!({"run_id": child.to_string()}),
     )
     .await;
-    if result.result.is_error && state.interrupted() != Some(InterruptKind::Stop) {
+    if result.result.is_error
+        && !state.clean_retired
+        && state.interrupted() != Some(InterruptKind::Stop)
+    {
         cleanup_delegates(runtime, std::iter::once(child)).await;
     }
-    project_direct_wait_result(result)
-}
-
-fn project_direct_wait_result(result: DispatchResult) -> DispatchResult {
-    // Direct dispatch goes through this handler rather than wait_delegates;
-    // both paths return the same output-bearing idle-turn snapshot.
-    let project = |content: &str| {
-        let snapshot = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        let run = snapshot["runs"].as_array()?.first()?;
-        if run["status"] != "turn_completed" {
-            return None;
-        }
-        let mut value = run.clone();
-        // Keep every global observation paired with the fields actually shown.
-        // A simultaneous shell/lane/question event must not be silently ACKed
-        // when the direct delegate flattens its child's idle-turn result.
-        for field in [
-            "inbox_ready",
-            "messages",
-            "user_input_ready",
-            "answer_ready",
-            "question_ids",
-            "attention_question_ids",
-            "events",
-            "shell_jobs",
-        ] {
-            value[field] = snapshot[field].clone();
-        }
-        Some(value)
-    };
-    if !result.result.is_error
-        && let Some(value) = project(&result.result.content)
-    {
-        let mut dispatch = super::serialize(&value);
-        if let Some(live) = result.live_content.as_deref().and_then(project) {
-            dispatch.set_legacy_preview(live.to_string());
-        }
-        dispatch.result.progress = result.result.progress;
-        dispatch.observations = result.observations;
-        return dispatch;
+    let mut result = project_direct_wait_result(result, child);
+    if !state.clean_retired {
+        result.observations.foreground = state.take_foreground_completion(child);
+        state.delegate_wait_calls.retain(|call| call.child != child);
     }
     result
+}
+
+fn project_direct_wait_result(result: DispatchResult, child: crate::RunId) -> DispatchResult {
+    let project = |content: &str| {
+        let snapshot = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        let run = delegate_snapshot(&snapshot, child)?;
+        Some(delegate_result_value(&snapshot, run, true))
+    };
+    if result.result.is_error {
+        return result;
+    }
+    let Some(value) = project(&result.result.content) else {
+        return error(format!("missing child wait result for {child}"));
+    };
+    let mut dispatch = super::serialize(&value);
+    if let Some(live) = result.live_content.as_deref().and_then(project) {
+        dispatch.set_legacy_preview(live.to_string());
+    }
+    dispatch.result.progress = result.result.progress;
+    dispatch.observations = result.observations;
+    dispatch
+        .observations
+        .completions
+        .retain(|receipt| receipt.child == child);
+    let child_id = child.to_string();
+    dispatch
+        .observations
+        .child_progress
+        .retain(|progress| progress.run_id == child_id);
+    dispatch
 }
 
 // The error is a whole tool result, produced once on a refused spawn; boxing it would
@@ -312,16 +317,37 @@ pub(crate) fn spawn_delegate(
             },
         );
     }
-    let child = match runtime.delegate_awaited_child(state.caller_run_id(), (role, prompt, config))
-    {
-        Ok(child) => child,
-        Err(runtime_error) => return Err(error(runtime_error.to_string())),
-    };
+    let (child, completion) =
+        match runtime.delegate_awaited_child(state.caller_run_id(), (role, prompt, config)) {
+            Ok(child) => child,
+            Err(runtime_error) => return Err(error(runtime_error.to_string())),
+        };
+    state.foreground_completions.push((child, completion));
     state.emit_delegated(&state.caller_run_id().to_string(), &child.to_string());
     Ok(child)
 }
 
 pub(crate) async fn wait_delegates(
+    state: &mut LoopState,
+    runtime: &AgentRuntime,
+    children: Vec<Result<crate::RunId, DispatchResult>>,
+) -> Vec<DispatchResult> {
+    let spawned: Vec<_> = children
+        .iter()
+        .map(|child| child.as_ref().ok().copied())
+        .collect();
+    let mut results = collect_delegate_results(state, runtime, children).await;
+    if !state.clean_retired {
+        for (child, result) in spawned.into_iter().zip(&mut results) {
+            if let Some(child) = child {
+                result.observations.foreground = state.take_foreground_completion(child);
+            }
+        }
+    }
+    results
+}
+
+async fn collect_delegate_results(
     state: &mut LoopState,
     runtime: &AgentRuntime,
     children: Vec<Result<crate::RunId, DispatchResult>>,
@@ -343,7 +369,7 @@ pub(crate) async fn wait_delegates(
     )
     .await;
     if waited.result.is_error {
-        if state.interrupted() != Some(InterruptKind::Stop) {
+        if !state.clean_retired && state.interrupted() != Some(InterruptKind::Stop) {
             cleanup_delegates(
                 runtime,
                 children
@@ -407,7 +433,7 @@ pub(crate) async fn wait_delegates(
                         .cloned()
                         .collect();
                 }
-                if run.is_some_and(|r| r["status"] == "turn_completed") {
+                if run.is_some_and(is_completed_snapshot) {
                     dispatch.observations.completions = waited
                         .observations
                         .completions
@@ -447,47 +473,49 @@ fn project_delegate_snapshot(
     interrupted: bool,
 ) -> DispatchResult {
     match run {
-        Some(run)
-            if matches!(
-                run["status"].as_str(),
-                Some("completed" | "cancelled" | "stopped" | "failed")
-            ) && run["has_pending_question"] != true
-                && !interrupted =>
-        {
-            success(run["phase"].as_str().unwrap_or("Error"))
-        }
-        Some(run) if run["status"] == "turn_completed" => {
-            let mut value = run.clone();
-            if interrupted {
-                for field in [
-                    "inbox_ready",
-                    "user_input_ready",
-                    "answer_ready",
-                    "question_ids",
-                    "attention_question_ids",
-                    "events",
-                    "shell_jobs",
-                ] {
-                    value[field] = snapshot[field].clone();
-                }
-            }
-            super::serialize(&value)
-        }
-        Some(run) => super::serialize(&serde_json::json!({
-            "run_id": run_id.to_string(),
+        Some(run) => super::serialize(&delegate_result_value(snapshot, run, interrupted)),
+        None => error(format!("missing child wait result for {run_id}")),
+    }
+}
+
+fn is_completed_snapshot(run: &serde_json::Value) -> bool {
+    super::runs::waiting::terminal(run) || run["status"] == "turn_completed"
+}
+
+fn delegate_result_value(
+    snapshot: &serde_json::Value,
+    run: &serde_json::Value,
+    interrupted: bool,
+) -> serde_json::Value {
+    let completed = is_completed_snapshot(run);
+    let mut value = if completed {
+        run.clone()
+    } else {
+        serde_json::json!({
+            "run_id": run["run_id"],
             "phase": run["phase"],
             "needs_user_input": run["needs_user_input"],
             "has_pending_question": run["has_pending_question"],
-            "inbox_ready": snapshot["inbox_ready"],
-            "user_input_ready": snapshot["user_input_ready"],
-            "answer_ready": snapshot["answer_ready"],
-            "question_ids": snapshot["question_ids"],
-            "attention_question_ids": snapshot["attention_question_ids"],
-            "events": snapshot["events"],
-            "shell_jobs": snapshot["shell_jobs"],
-        })),
-        None => error(format!("missing child wait result for {run_id}")),
+        })
+    };
+    if interrupted || !completed {
+        // Keep the payload for every global observation that the delegate can ACK.
+        for field in [
+            "inbox_ready",
+            "messages",
+            "user_input_ready",
+            "answer_ready",
+            "question_ids",
+            "attention_question_ids",
+            "events",
+            "shell_jobs",
+        ] {
+            if let Some(field_value) = snapshot.get(field) {
+                value[field] = field_value.clone();
+            }
+        }
     }
+    value
 }
 
 pub(crate) async fn cleanup_delegates(
@@ -641,8 +669,13 @@ mod tests {
 
     #[test]
     fn direct_idle_projection_keeps_global_payload_with_its_receipts() {
+        let parent = crate::RunId::new(1);
+        let child = crate::RunId::new(2);
         let snapshot = serde_json::json!({
-            "runs": [{"run_id":"child", "status":"turn_completed", "output":"child body", "turn_generation":7}],
+            "runs": [
+                {"run_id":parent.to_string(), "status":"completed", "phase":"Done"},
+                {"run_id":child.to_string(), "status":"turn_completed", "output":"child body", "turn_generation":7}
+            ],
             "inbox_ready":true, "user_input_ready":true, "answer_ready":true,
             "messages":[{"message_id":"message", "sender_run_id":"parent", "recipient_run_id":"caller",
                          "kind":"send", "content":"ordinary message", "reply_to":null}],
@@ -652,7 +685,7 @@ mod tests {
         });
         let mut waited = super::super::serialize(&snapshot);
         let mut legacy = snapshot.clone();
-        legacy["runs"][0]["output"] = serde_json::json!("owner's child preview");
+        legacy["runs"][1]["output"] = serde_json::json!("owner's child preview");
         legacy["shell_jobs"][0]["content"] = serde_json::json!("owner's shell preview");
         waited.set_legacy_preview(legacy.to_string());
         waited.result.progress = Some(tools::Progress::Advanced);
@@ -668,10 +701,10 @@ mod tests {
             .observations
             .child_progress
             .push(crate::meta::observations::ChildProgress::new(
-                "child",
+                &child.to_string(),
                 Some(7),
             ));
-        let projected = project_direct_wait_result(waited);
+        let projected = project_direct_wait_result(waited, child);
         let value: serde_json::Value = serde_json::from_str(&projected.result.content).unwrap();
         let live: serde_json::Value = serde_json::from_str(
             projected
@@ -681,7 +714,7 @@ mod tests {
         )
         .unwrap();
         let mut expected_live = value.clone();
-        expected_live["output"] = legacy["runs"][0]["output"].clone();
+        expected_live["output"] = legacy["runs"][1]["output"].clone();
         expected_live["shell_jobs"] = legacy["shell_jobs"].clone();
         assert_eq!(live, expected_live);
         assert!(projected.result.has_agent_redactions());
@@ -710,6 +743,9 @@ mod tests {
         );
         assert_eq!(projected.observations.questions, ["question"]);
         assert_eq!(projected.observations.events, ["lane:notice"]);
-        assert_eq!(projected.observations.child_progress[0].run_id, "child");
+        assert_eq!(
+            projected.observations.child_progress[0].run_id,
+            child.to_string()
+        );
     }
 }

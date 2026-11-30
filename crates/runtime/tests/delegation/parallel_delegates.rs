@@ -84,7 +84,7 @@ impl Fixture {
         parent
     }
 
-    async fn assert_results(&self, first: &str) {
+    async fn assert_results(&self, first_status: &str, first_output: Option<&str>) {
         let observed = self.model.observed().await;
         let results: Vec<_> = observed
             .last()
@@ -105,10 +105,17 @@ impl Fixture {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            results,
-            [("first", first, false), ("second", "Done", false)]
-        );
+        let [("first", first, false), ("second", second, false)] = results[..] else {
+            panic!("expected exactly two successful tools in call order: {results:?}");
+        };
+        let first: serde_json::Value = serde_json::from_str(first).unwrap();
+        let second: serde_json::Value = serde_json::from_str(second).unwrap();
+        assert_eq!(first["run_id"], "run-2");
+        assert_eq!(first["status"], first_status);
+        assert_eq!(first["output"].as_str(), first_output);
+        assert_eq!(second["run_id"], "run-3");
+        assert_eq!(second["status"], "completed");
+        assert_eq!(second["output"], "SECOND");
     }
 }
 
@@ -126,7 +133,7 @@ async fn awaited_delegates_overlap_and_results_keep_call_order() {
     fixture.gates[0].notify_one();
     assert_eq!(fixture.runtime.wait(parent).await, Ok(AgentRunPhase::Done));
     // Then: completion order does not change result order.
-    fixture.assert_results("Done").await;
+    fixture.assert_results("completed", Some("FIRST")).await;
 }
 
 #[tokio::test]
@@ -142,8 +149,8 @@ async fn failed_awaited_child_does_not_prevent_sibling_result() {
     );
     fixture.gates[1].notify_one();
     assert_eq!(fixture.runtime.wait(parent).await, Ok(AgentRunPhase::Done));
-    // Then: the existing phase-result contract is preserved independently.
-    fixture.assert_results("Error").await;
+    // The failed child and its successful sibling retain their own snapshots.
+    fixture.assert_results("failed", None).await;
 }
 
 #[tokio::test]
@@ -259,7 +266,7 @@ async fn cancelled_awaited_child_does_not_prevent_sibling_result() {
     fixture.gates[1].notify_one();
     assert_eq!(fixture.runtime.wait(parent).await, Ok(AgentRunPhase::Done));
     // Then: cancellation retains the existing per-call phase result.
-    fixture.assert_results("Error").await;
+    fixture.assert_results("cancelled", None).await;
 }
 
 #[tokio::test]

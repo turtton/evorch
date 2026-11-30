@@ -782,6 +782,12 @@ impl Projection {
             .runs
             .keys()
             .any(|id| !next.runs.contains_key(id))
+            // A changed target (for example Lead -> User after a lane policy
+            // change) invalidates everything, like a vanished ID. That is an
+            // intended simplification (#1026): it is rare, the resync is
+            // cheaper since #1043, and #1005 handles the lost history on the
+            // GUI side. If it becomes noticeable, reconsider a resync scoped
+            // to the question's subject.
             || state.models.questions.iter().any(|(id, old)| {
                 next.questions
                     .get(id)

@@ -3,6 +3,7 @@
 use super::*;
 use storage::thread_retention::{
     BindingInput,
+    online::OnlineClosure,
     tool_bodies::{MAX_RUNS, Request, cutoff},
 };
 impl AutoArchiveCoordinator {
@@ -31,17 +32,37 @@ impl AutoArchiveCoordinator {
             return;
         }
         if self.tool_body_run.is_none() {
-            match db.tool_body_candidate(&mut self.tool_body_cursor, now) {
-                Ok(Some(c)) => {
-                    self.tool_body_run = Some((c.thread_id, c.run_id, c.event_id.saturating_sub(1)))
-                }
-                Ok(None) => return,
-                Err(e) => {
-                    report.failure(e);
-                    return;
+            // Two bounded sources take turns: blob references of idle threads, and the
+            // runs of archived threads (the only way to reach inline-only bodies). An
+            // empty source hands its turn to the other one.
+            let first_archived = self.tool_body_archived_turn;
+            self.tool_body_archived_turn = !first_archived;
+            for archived in [first_archived, !first_archived] {
+                let found = if archived {
+                    db.tool_body_archived_candidate(&mut self.tool_body_archived_cursor)
+                        .map(|c| c.map(|c| (c.thread_id, c.run_id, c.after_event)))
+                } else {
+                    db.tool_body_candidate(&mut self.tool_body_cursor, now)
+                        .map(|c| c.map(|c| (c.thread_id, c.run_id, c.event_id.saturating_sub(1))))
+                };
+                match found {
+                    Ok(Some(candidate)) => {
+                        self.tool_body_run = Some(candidate);
+                        self.tool_body_archived = archived;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        report.failure(e);
+                        return;
+                    }
                 }
             }
+            if self.tool_body_run.is_none() {
+                return;
+            }
         }
+        let archived = self.tool_body_archived;
         let (thread, run, after) = self.tool_body_run.clone().unwrap();
         // Consume candidate even when held: a protected run cannot starve the next.
         self.tool_body_run = None;
@@ -60,6 +81,22 @@ impl AutoArchiveCoordinator {
             report.hold("ToolBodyCanonicalRunBudget");
             return;
         }
+        let Ok(run_ids) = canonical
+            .runs
+            .iter()
+            .map(|id| id.parse::<runtime::RunId>())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            report.hold("ToolBodyRunUnresolved");
+            return;
+        };
+        // Reuse online retention's global workspace, thread and runtime run stamps.
+        // The snapshot captures them before reading the sidebar, and therefore also
+        // before the live check. The writer compares them only at the commit boundary.
+        let scopes = OnlineClosure {
+            threads: vec![thread.clone()],
+            runs: run_ids.iter().map(ToString::to_string).collect(),
+        };
         let source = {
             let Ok(host) = host.try_lock() else {
                 report.hold("ForegroundPending");
@@ -67,13 +104,14 @@ impl AutoArchiveCoordinator {
             };
             host.areas.workspace.online_retention_source()
         };
-        let snapshot = match source.and_then(|source| source.snapshot(None, &self.root, now)) {
-            Ok(s) => s,
-            Err(e) => {
-                report.failure(e);
-                return;
-            }
-        };
+        let snapshot =
+            match source.and_then(|source| source.snapshot(Some(&scopes), &self.root, now)) {
+                Ok(s) => s,
+                Err(e) => {
+                    report.failure(e);
+                    return;
+                }
+            };
         let Some(sidebar) = snapshot
             .input
             .threads
@@ -87,6 +125,12 @@ impl AutoArchiveCoordinator {
             report.hold("ToolBodyPinned");
             return;
         }
+        // The archive pass needs the archive on both records: the sidebar is what the
+        // user sees, the database flag is what the writer re-reads.
+        if archived && !(sidebar.archived && canonical.archived) {
+            report.hold("ToolBodyNotArchived");
+            return;
+        }
         if sidebar.pin_revision != canonical.pin_revision
             || sidebar.created_at_s.checked_mul(1_000_000_000) != Some(canonical.created_ns)
         {
@@ -95,11 +139,7 @@ impl AutoArchiveCoordinator {
         }
         // Read-only live snapshot. Unlike archive, EVERY Waiting phase and task tail
         // is protected; no Stop is sent, and unfinished goals are not inspected.
-        for id in &canonical.runs {
-            let Ok(id) = id.parse::<runtime::RunId>() else {
-                report.hold("ToolBodyRunUnresolved");
-                return;
-            };
+        for id in run_ids {
             report.inspected_runs += 1;
             if snapshot.runtime.retention_delete_protected(id) {
                 report.hold("ToolBodyLiveRun");
@@ -130,12 +170,17 @@ impl AutoArchiveCoordinator {
             after_event: after,
             now_ns: now,
             after_days: self.tool_body_days,
+            archived,
         };
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.after_decision.as_mut() {
             hook();
         }
-        match snapshot.writer.retain_tool_bodies(authority, request) {
+        let fence = snapshot.runtime.retention_commit_fence(snapshot.before);
+        match snapshot
+            .writer
+            .retain_tool_bodies(authority, request, fence)
+        {
             Ok(p) => {
                 if let Some(h) = p.hold {
                     report.hold(h);

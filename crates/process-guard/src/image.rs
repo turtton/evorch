@@ -129,6 +129,7 @@ pub struct GuardImage {
     pub manifest_path: PathBuf,
     dev: u64,
     ino: u64,
+    verified_caller_sha256: Option<String>,
 }
 pub fn digest(file: &mut File) -> io::Result<(u64, String)> {
     let mut h = Sha256::new();
@@ -245,7 +246,7 @@ impl GuardImage {
             return Err(invalid("guard helper hash/size mismatch"));
         }
         let m = file.metadata()?;
-        if let Some(role) = installed_role {
+        let verified_caller_sha256 = if let Some(role) = installed_role {
             let mut exe = File::open("/proc/self/exe")?;
             let (size, sha) = digest(&mut exe)?;
             let actual = std::env::current_exe()?.canonicalize()?;
@@ -260,14 +261,23 @@ impl GuardImage {
             {
                 return Err(invalid("running caller ELF is not bound to guard bundle"));
             }
-        }
+            Some(sha)
+        } else {
+            None
+        };
         Ok(Self {
             file,
             bundle: b,
             manifest_path: manifest.into(),
             dev: m.dev(),
             ino: m.ino(),
+            verified_caller_sha256,
         })
+    }
+    /// The measured digest of `/proc/self/exe` after successful installed
+    /// caller binding. Library-only bundles do not verify any caller.
+    pub fn verified_caller_sha256(&self) -> Option<&str> {
+        self.verified_caller_sha256.as_deref()
     }
     pub fn inherited_exec_path(&self) -> PathBuf {
         format!("/proc/self/fd/{}", self.file.as_raw_fd()).into()

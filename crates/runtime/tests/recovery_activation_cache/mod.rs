@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 mod apply_patch_description;
 mod category_schema;
+mod child_completion;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
@@ -20,6 +21,8 @@ enum SchemaCase {
     Wait,
     WaitLiveness,
     WaitLivenessUnchanged,
+    ChildCompletion,
+    ChildCompletionUnchanged,
     Plan,
     PlanUnchanged,
     PlanRetry,
@@ -286,6 +289,7 @@ async fn recover_case(
 ) {
     let wait_schema = matches!(schema_case, SchemaCase::Wait);
     let wait_liveness = matches!(schema_case, SchemaCase::WaitLiveness);
+    let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -301,7 +305,8 @@ async fn recover_case(
     );
     let retry_boundary = matches!(schema_case, SchemaCase::PlanRetry);
     let shell_poll = matches!(schema_case, SchemaCase::ShellPoll);
-    let schema_change = shell_poll
+    let schema_change = child_completion
+        || shell_poll
         || wait_liveness
         || wait_schema
         || output_attachments
@@ -315,7 +320,9 @@ async fn recover_case(
     let orchestrator = (schema_change && !apply_patch_description && !shell_poll)
         || matches!(
             schema_case,
-            SchemaCase::LaneSendUnchanged | SchemaCase::CategoriesUnchanged
+            SchemaCase::LaneSendUnchanged
+                | SchemaCase::CategoriesUnchanged
+                | SchemaCase::ChildCompletionUnchanged
         );
     let mut script = if tools_case {
         vec![
@@ -340,7 +347,7 @@ async fn recover_case(
         text_response("attachment read"),
         text_response("reuse after read"),
     ]);
-    if wait_liveness {
+    if wait_liveness || child_completion {
         script.insert(0, wait_liveness::legacy_call());
     }
     if output_attachments {
@@ -421,6 +428,7 @@ async fn recover_case(
             lane_send,
             categories,
             wait_liveness,
+            child_completion,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
             shell_poll,
@@ -703,7 +711,13 @@ async fn recover_case(
         }
         let evidence = comparison.unwrap();
         assert_eq!(evidence.boundary, changed_tool || schema_change);
-        if wait_schema || wait_liveness || question_listing || lane_send || categories || shell_poll
+        if wait_schema
+            || wait_liveness
+            || child_completion
+            || question_listing
+            || lane_send
+            || categories
+            || shell_poll
         {
             wait_schema::assert_evidence(&evidence);
         }
@@ -772,6 +786,7 @@ async fn recover_case(
                 .unwrap();
             if wait_schema
                 || wait_liveness
+                || child_completion
                 || question_listing
                 || lane_send
                 || categories
@@ -1057,6 +1072,20 @@ async fn recover_case(
     }
     if wait_liveness {
         wait_liveness::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if child_completion {
+        child_completion::assert_transition(
             h.wire,
             &requests,
             after_index,

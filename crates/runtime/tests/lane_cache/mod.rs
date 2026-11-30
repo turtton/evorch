@@ -30,7 +30,7 @@ fn result(h: &Harness, id: &str) -> Value {
                         serde_json::from_str(body).unwrap()
                     })
                 })
-            } else if r.path == Wire::Responses.path() {
+            } else if r.path == Wire::Responses.path() || r.path == Wire::Codex.path() {
                 r.body["input"].as_array()?.iter().rev().find_map(|item| {
                     (item["type"] == "function_call_output" && item["call_id"] == id)
                         .then(|| serde_json::from_str(item["output"].as_str().unwrap()).unwrap())

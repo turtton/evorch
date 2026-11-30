@@ -288,3 +288,76 @@ async fn summary_falls_back_to_cursor_docs_only_without_models_dev() {
     assert_eq!(model.context_window(&cursor_route()), Some(300_000));
     assert!(summarize(&model, &summary_input()).await.is_err());
 }
+
+/// Publishes the request of an agent turn on the Cursor route (which never loads models.dev
+/// for an output limit) and returns the snapshot it left for a side question.
+async fn btw_snapshot_after_agent_turn(
+    model: &RoutedModel,
+    messages: &[Message],
+) -> Arc<crate::btw::BtwSnapshot> {
+    let registry = crate::btw::BtwRegistry::default();
+    let run = crate::RunId::new(1);
+    model
+        .complete(
+            &AgentInvocationContext {
+                attempts: None,
+                run_id: run.to_string(),
+                purpose: event_bus::RequestPurpose::Agent,
+                btw: Some(registry.publisher(run)),
+                ..Default::default()
+            },
+            Role::Worker,
+            messages,
+            &[],
+        )
+        .await
+        .unwrap();
+    registry.snapshot(run).unwrap()
+}
+
+#[tokio::test]
+async fn btw_snapshot_sizes_side_questions_with_models_dev_loaded_after_the_request() {
+    // Given: nothing has loaded models.dev yet, the route reads no catalog for an output
+    // limit, and the cache on disk puts the model at 1M while Cursor's docs say 300K.
+    let cache = models_dev_cache(1_000_000);
+    let mut model = cursor_model(Some(&cache));
+    model
+        .providers
+        .get_mut("local")
+        .unwrap()
+        .profile
+        .api_protocol = model::ApiProtocol::CursorAgent;
+    assert!(model.metadata_catalog.get().is_none());
+    // When: an agent turn publishes its request for side questions.
+    let snapshot = btw_snapshot_after_agent_turn(&model, &summary_input()).await;
+    // Then: the snapshot is sized by the models.dev window, so a question that fits 1M
+    // is not refused as too large (it would be at the docs window).
+    assert_eq!(snapshot.ask("what now?").await.unwrap().text, "done");
+    // And: only the local cache was read; the shared cell that image-input decisions and
+    // output limits rely on stays untouched.
+    assert!(model.metadata_catalog.get().is_none());
+}
+
+#[tokio::test]
+async fn btw_snapshot_does_not_wait_on_models_dev_without_a_local_cache() {
+    // Given: nothing has loaded models.dev and there is no cache on disk, where loading it
+    // would have to fetch from the network.
+    let empty = tempfile::tempdir().unwrap();
+    let mut model = cursor_model(Some(&empty));
+    model
+        .providers
+        .get_mut("local")
+        .unwrap()
+        .profile
+        .api_protocol = model::ApiProtocol::CursorAgent;
+    // When: an agent turn publishes its request for side questions.
+    let snapshot = btw_snapshot_after_agent_turn(&model, &summary_input()).await;
+    // Then: the turn completed without loading models.dev or taking its refresh lock, and
+    // Cursor's 300K docs window sizes the question (too large for it).
+    assert!(model.metadata_catalog.get().is_none());
+    assert!(!empty.path().join("models-dev.lock").exists());
+    assert!(matches!(
+        snapshot.ask("what now?").await,
+        Err(crate::btw::BtwError::ContextTooLarge)
+    ));
+}
