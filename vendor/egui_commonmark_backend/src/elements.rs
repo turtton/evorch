@@ -11,12 +11,12 @@ pub fn rule(ui: &mut Ui, end_line: bool) {
 
 #[inline]
 pub fn soft_break(ui: &mut Ui) {
-    ui.label(" ");
+    crate::text_observer::label(ui, |ui| ui.label(" "));
 }
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    crate::text_observer::label(ui, |ui| ui.label("\n"));
 }
 
 pub fn bullet_point(ui: &mut Ui) {
@@ -60,7 +60,9 @@ pub fn number_point(ui: &mut Ui, number: &str) {
 
 #[inline]
 pub fn footnote_start(ui: &mut Ui, note: &str) {
-    ui.label(RichText::new(note).raised().strong().small());
+    crate::text_observer::label(ui, |ui| {
+        ui.label(RichText::new(note).raised().strong().small())
+    });
 }
 
 pub fn footnote(ui: &mut Ui, text: &str) {
@@ -102,12 +104,14 @@ pub fn code_block<'t>(
     // We use a `TextEdit` to make the text selectable.
     // Note that we take a `&mut` to a non-`mut` `&str`, which is
     // the how to tell `egui` that the text is not editable.
-    let output = egui::TextEdit::multiline(&mut text)
-        .layouter(layouter)
-        .desired_width(max_width)
-        // prevent trailing lines
-        .desired_rows(1)
-        .show(ui);
+    let output = crate::text_observer::code(ui, |ui| {
+        egui::TextEdit::multiline(&mut text)
+            .layouter(layouter)
+            .desired_width(max_width)
+            // prevent trailing lines
+            .desired_rows(1)
+            .show(ui)
+    });
 
     // Background color + frame (This is lost when TextEdit it not editable)
     let frame_rect = output.response.rect;
