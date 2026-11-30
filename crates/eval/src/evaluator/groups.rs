@@ -495,7 +495,11 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
             .present()
             .map(|overlay| {
                 let raw = &overlay.text;
-                let end = raw.char_indices().nth(super::ANALYSIS_CHARS).map_or(raw.len(), |(index, _)| index);
+                let Some((end, _)) = raw.char_indices().nth(super::ANALYSIS_CHARS) else {
+                    // The result's JSON producer still sees the whole value,
+                    // so let it redact and report the change as usual.
+                    return raw.clone();
+                };
                 project_window(&SecretRedactor::from_env(), "", &raw[..end], &raw[end..])
                     .text.chars().take(super::ANALYSIS_CHARS).collect::<String>()
             }),

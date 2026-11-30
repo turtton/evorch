@@ -217,6 +217,33 @@ fn eval_report_projects_the_candidate_head_with_or_without_a_truncated_overlay()
 }
 
 #[test]
+fn eval_report_preserves_the_redaction_notice_for_an_uncut_candidate() {
+    let value = ["short", " overlay fixture"].concat();
+    if !with_known_value(
+        concat!(
+            module_path!(),
+            "::eval_report_preserves_the_redaction_notice_for_an_uncut_candidate"
+        ),
+        &value,
+        "uncut candidate lost its ToolResult redaction fact",
+    ) {
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::write(&f.record.candidate, &value).expect("write uncut overlay");
+    let snapshot = f.snapshot(InspectionLimits::default());
+    let shown = crate::safe::success(&group_value(&snapshot, &[None]));
+    assert!(
+        !shown.content.contains(&value),
+        "uncut candidate exposed the configured value"
+    );
+    assert!(
+        shown.has_agent_redactions(),
+        "uncut candidate lost its ToolResult redaction fact"
+    );
+}
+
+#[test]
 fn eval_stderr_keeps_each_old_lossy_decoder_and_problem_handling() {
     let f = Fixture::new();
     let mut raw = "界�".as_bytes().to_vec();

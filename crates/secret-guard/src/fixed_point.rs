@@ -48,8 +48,10 @@ pub fn redact_text_to_fixed_point(redactor: &SecretRedactor, text: &str) -> Fixe
 mod projection_tests;
 
 /// Protect an already selected display window using contiguous, already read
-/// text on either side. Each side supplies at most the maximum credential
-/// length plus one adjacent character for boundary detection.
+/// text on either side. Each side supplies up to the maximum credential
+/// length plus one adjacent character for boundary detection. If the left cut
+/// splits a backslash run, keep it in full to preserve escape parity; omit
+/// the display if that run starts before or at the first available byte.
 ///
 /// The result keeps only the interval shared by the fixed points of the
 /// window, the window with right context, and the window with both contexts.
@@ -63,7 +65,13 @@ pub fn project_window(
     display: &str,
     right: &str,
 ) -> FixedPointText {
-    let (left, right) = bounded_context(left, right, redactor.max_credential_len());
+    let Some((left, right)) = bounded_context(left, right, redactor.max_credential_len()) else {
+        return FixedPointText {
+            text: omission_text(redactor),
+            replacements: 0,
+            omitted: true,
+        };
+    };
     if left.is_empty() && right.is_empty() {
         return redact_text_to_fixed_point(redactor, display);
     }
@@ -108,15 +116,22 @@ pub fn project_window(
     window
 }
 
-fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> (&'a str, &'a str) {
+fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> Option<(&'a str, &'a str)> {
     let left_edge = left.ceil_char_boundary(left.len().saturating_sub(max));
     let adjacent = left[..left_edge]
         .chars()
         .next_back()
         .map_or(0, char::len_utf8);
+    let mut start = left_edge - adjacent;
+    let bytes = left.as_bytes();
+    if start > 0 && bytes[start - 1] == b'\\' && bytes[start] == b'\\' {
+        // The last non-backslash proves where this run started. If there
+        // isn't one in the available text, its parity is unknown.
+        start = bytes[..start].iter().rposition(|&byte| byte != b'\\')? + 1;
+    }
     let right_edge = right.floor_char_boundary(max);
     let next = right[right_edge..].chars().next().map_or(0, char::len_utf8);
-    (&left[left_edge - adjacent..], &right[..right_edge + next])
+    Some((&left[start..], &right[..right_edge + next]))
 }
 
 fn projected_interval(window: &str, middle: &str, full: &str) -> std::ops::Range<usize> {

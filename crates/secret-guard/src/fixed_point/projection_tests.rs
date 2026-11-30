@@ -86,11 +86,11 @@ fn aligns_equal_bytes_without_copying_an_outer_occurrence() {
 #[test]
 fn context_is_bounded_at_whole_characters_before_scanning() {
     assert!(
-        bounded_context("outside界xy", "xy界outside", 2) == ("界xy", "xy界"),
+        bounded_context("outside界xy", "xy界outside", 2) == Some(("界xy", "xy界")),
         "one neighboring character was not kept"
     );
     assert!(
-        bounded_context("outside界xy", "xy界outside", 3) == ("界xy", "xy界"),
+        bounded_context("outside界xy", "xy界outside", 3) == Some(("界xy", "xy界")),
         "a character crossing the byte limit was cut or an extra character was kept"
     );
     let probe = ["probe", " fixture"].concat();
@@ -108,6 +108,46 @@ fn context_is_bounded_at_whole_characters_before_scanning() {
     assert!(
         safe.text == " safe " && !safe.omitted && safe.replacements == 0,
         "far context was scanned"
+    );
+}
+
+#[test]
+fn keeps_escape_parity_when_the_left_bound_splits_a_backslash_run() {
+    let redactor = SecretRedactor::with_known_values([]);
+    let prefix = ["gh", "p_"].concat();
+    let tail = "qq";
+    let body = "q".repeat(redactor.max_credential_len() - prefix.len() - tail.len());
+    let ordinary = " ordinary text";
+    let display = format!("{tail}{ordinary}");
+    // Before adjusting the cut, exactly two of the three slashes survive.
+    let left = format!("context:{}n{prefix}{body}", "\\".repeat(3));
+    let full = redact_text_to_fixed_point(&redactor, &format!("{left}{display}"));
+    assert!(
+        full.replacements > 0 && !full.omitted,
+        "complete escape fixture was not detected"
+    );
+    let safe = project_window(&redactor, &left, &display, "");
+    assert!(
+        safe.text == ordinary && safe.replacements == 1 && !safe.omitted,
+        "cut changed escape parity and exposed a crossing fragment"
+    );
+
+    let even = format!("context:{}n{prefix}{body}", "\\".repeat(4));
+    let safe = project_window(&redactor, &even, &display, "");
+    assert!(
+        safe.text == display && safe.replacements == 0 && !safe.omitted,
+        "cut treated an escaped backslash as a boundary"
+    );
+}
+
+#[test]
+fn omits_when_a_split_backslash_run_reaches_the_start_of_the_read_context() {
+    let redactor = SecretRedactor::with_known_values([]);
+    let left = format!("{}n", "\\".repeat(redactor.max_credential_len() + 2));
+    let safe = project_window(&redactor, &left, "ordinary text", "");
+    assert!(
+        safe.omitted && safe.text == OMITTED,
+        "unknown escape parity did not omit the display"
     );
 }
 
