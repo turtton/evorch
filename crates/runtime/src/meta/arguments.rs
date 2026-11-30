@@ -19,8 +19,10 @@ const EMPTY_IS_A_VALUE: &[(&str, &str)] = &[
 ///
 /// "Optional" comes from the op's own published schema: a property that its
 /// object schema does not list in `required`. Objects reached through
-/// `properties` are handled the same way. Required properties, unknown
-/// properties, `null`, other types, anything under `items`/`oneOf` and the
+/// `properties` are handled the same way. An empty value is omitted only when
+/// it has the type the property declares (`""` for string, `[]` for array); a
+/// mismatch such as `blocking:""` stays for validation to reject. Required
+/// properties, unknown properties, `null`, other types, anything under `items`/`oneOf` and the
 /// [`EMPTY_IS_A_VALUE`] properties keep their value, so the schema and handler
 /// still reject or interpret them. Names that are not meta ops are left alone.
 pub(super) fn omit_empty_optional_arguments(name: &str, input: &mut Value) {
@@ -47,13 +49,26 @@ fn omit_empty_optional(schema: &Value, value: &mut Value, keep: &[&str]) {
             continue;
         };
         let is_required = required.is_some_and(|names| names.iter().any(|n| n == key));
-        let is_empty = argument.as_str().is_some_and(str::is_empty)
-            || argument.as_array().is_some_and(Vec::is_empty);
+        let is_empty = (argument.as_str().is_some_and(str::is_empty)
+            && accepts_type(property_schema, "string"))
+            || (argument.as_array().is_some_and(Vec::is_empty)
+                && accepts_type(property_schema, "array"));
         if is_empty && !is_required && !keep.contains(&key.as_str()) {
             object.remove(key);
         } else {
             omit_empty_optional(property_schema, argument, &[]);
         }
+    }
+}
+
+/// Whether the property's schema declares `type` (directly or in a type list).
+/// An empty value of any other type is a type error, not an omission, so it is
+/// left for validation to reject.
+fn accepts_type(schema: &Value, type_name: &str) -> bool {
+    match schema.get("type") {
+        Some(Value::String(declared)) => declared == type_name,
+        Some(Value::Array(declared)) => declared.iter().any(|t| t == type_name),
+        _ => false,
     }
 }
 
@@ -122,6 +137,28 @@ mod tests {
         ] {
             assert_eq!(normalized(name, input.clone()), input, "{name} {input}");
         }
+    }
+
+    #[test]
+    fn empty_values_of_another_type_are_left_for_validation_to_reject() {
+        let ask = json!({"title":"t","blocking":""});
+        let ask_out = normalized("ask_user", ask.clone());
+        assert_eq!(ask_out, ask);
+        let validator = jsonschema::validator_for(&tool_spec("ask_user").input_schema).unwrap();
+        assert!(!validator.is_valid(&ask_out));
+        assert!(validator.is_valid(&normalized("ask_user", json!({"title":"t","options":[]}))));
+
+        let mut brief = json!({
+            "objective":"o","inputs":[],"deliverables":[],"acceptance_criteria":[],
+            "constraints":[],"report_policy":"attached","workspace":[]
+        });
+        let open = json!({ "brief": brief.clone() });
+        let open_out = normalized("lane_open", open.clone());
+        assert_eq!(open_out, open);
+        let validator = jsonschema::validator_for(&tool_spec("lane_open").input_schema).unwrap();
+        assert!(!validator.is_valid(&open_out));
+        brief["workspace"] = json!({});
+        assert!(validator.is_valid(&normalized("lane_open", json!({ "brief": brief }))));
     }
 
     #[test]
