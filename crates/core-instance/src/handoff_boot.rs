@@ -427,6 +427,13 @@ mod tests {
 
     #[test]
     fn ready_transfers_lifetime_to_running_owner() {
+        crate::run_isolated_test(
+            "handoff::boot::tests::ready_transfers_lifetime_to_running_owner",
+            check_lifetime_transfer_to_running_owner,
+        );
+    }
+
+    fn check_lifetime_transfer_to_running_owner() {
         let dir = tempfile::tempdir().unwrap();
         let config = ConfigIdentity::new(dir.path()).unwrap();
         let instance = Arc::new(Instance {
