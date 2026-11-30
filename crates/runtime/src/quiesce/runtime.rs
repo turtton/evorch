@@ -230,11 +230,12 @@ impl AgentRuntime {
     }
     pub(crate) fn end_intent(&self, run: RunId, incarnation: &str, reason: StopReason) {
         self.invalidate_active_restart_capture("internal terminal or owner loss during capture");
-        if let Err(error) =
-            self.shared
-                .quiesce
-                .retire(run, incarnation, self.shared.run_store.get(), reason)
-        {
+        if let Err(error) = self.shared.quiesce.retire_terminal(
+            run,
+            incarnation,
+            self.shared.run_store.get(),
+            reason,
+        ) {
             self.shared
                 .quiesce
                 .fail_with(RuntimeError::RestartStorage { reason: error });
