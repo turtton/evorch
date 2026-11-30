@@ -413,11 +413,11 @@ async fn run_view_returns_the_persisted_context() {
 
 // Given: a runtime with a lead Orchestrator and an opened independent lane root
 // When: previewing base context for both the lead and the lane root
-// Then: the lane-vs-delegate selection criteria appear exactly once in the lead's
-//       composed system prompt (not duplicated in presets, IntentGate, or tool specs)
-//       and do not appear in the lane root's composed system prompt or tools
+// Then: the lane-vs-delegate selection criteria (owned by the Orchestrator preset)
+//       appear exactly once in each composed system prompt and are not restated by
+//       the runtime guidance or the lane_open/delegate tool descriptions
 #[tokio::test]
-async fn orchestrator_lane_selection_criteria_appear_once_in_lead_and_not_in_lane_root() {
+async fn orchestrator_lane_selection_criteria_appear_once_per_composed_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let config = StorageConfig {
         db_path: directory.path().join("events.db"),
@@ -484,21 +484,34 @@ async fn orchestrator_lane_selection_criteria_appear_once_in_lead_and_not_in_lan
     let lead_system = [joined(&lead_report, false), joined(&lead_report, true)].join("\n\n");
     let lane_system = [joined(&lane_report, false), joined(&lane_report, true)].join("\n\n");
 
-    // Lead sees the lane-vs-delegate criteria in exactly one place in its system prompt.
+    // The criteria live in the shared Orchestrator preset: exactly once in each
+    // composed prompt (the lane root reads it as conditional on lane_open), and
+    // the runtime-composed guidance does not restate them.
     for criterion in [
-        "Choose delegate for work completed by a single role whose result you can judge here using the required Reviewer evidence.",
-        "Choose lane_open for cross-role planning/implementation/review, independent deliverables such as a PR, long-running work or direct user dialogue.",
+        "lane_open が使えるとき（lane root では使えず、各ロールを delegate で調整する）",
+        "ロール横断の計画・実装・レビュー、PR など独立した成果物、長時間作業、ユーザーとの直接対話は lane に開く",
+        "単一ロールで完結し、必要な Reviewer の証跡でここで採否を判断できる作業だけを delegate する",
     ] {
-        assert_eq!(
-            lead_system.matches(criterion).count(),
-            1,
-            "lead prompt must contain criterion once: {criterion}"
-        );
-        assert!(
-            !lane_system.contains(criterion),
-            "lane root prompt must not contain lead selection criterion: {criterion}"
-        );
+        for (who, system) in [("lead", &lead_system), ("lane root", &lane_system)] {
+            assert_eq!(
+                system.matches(criterion).count(),
+                1,
+                "{who} prompt must contain criterion once: {criterion}"
+            );
+        }
     }
+    for system in [&lead_system, &lane_system] {
+        assert!(!system.contains("Choose delegate"));
+        assert!(!system.contains("Choose lane_open"));
+        assert!(!system.contains("cross-role planning"));
+    }
+    assert_eq!(
+        lead_system
+            .matches("A lane keeps running when this lead stops or finishes.")
+            .count(),
+        1
+    );
+    assert!(!lane_system.contains("A lane keeps running when this lead stops"));
 
     // Lane root sees only its lane-root guidance, without lane_open.
     assert_eq!(
@@ -547,9 +560,27 @@ async fn orchestrator_lane_selection_criteria_appear_once_in_lead_and_not_in_lan
         .iter()
         .find(|tool| tool.name == "delegate")
         .expect("lead has delegate");
-    for desc in [&lead_lane_open.description, &lead_delegate.description] {
-        assert!(!desc.contains("Choose lane_open"));
-        assert!(!desc.contains("Choose delegate"));
+    let lane_delegate = lane_report
+        .tools
+        .iter()
+        .find(|tool| tool.name == "delegate")
+        .expect("lane root has delegate");
+    for desc in [
+        &lead_lane_open.description,
+        &lead_delegate.description,
+        &lane_delegate.description,
+    ] {
+        for phrase in [
+            "Choose lane_open",
+            "Choose delegate",
+            "cross-role",
+            "ロール横断",
+        ] {
+            assert!(
+                !desc.contains(phrase),
+                "tool description restates criteria: {phrase}"
+            );
+        }
     }
     assert!(
         lane_report

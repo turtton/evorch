@@ -230,7 +230,7 @@ pub(crate) fn prepare_system_sections(
         let guidance = if inputs.lane_scope {
             "This is an independent lane root. Coordinate its Planner/Worker/Reviewer roles with delegate; lane_open is unavailable here and to your children, including after detach. For managed attached/summary lanes, keep the lead informed with lane_report at meaningful milestones and when ready or failed; ready is an unverified claim, not acceptance. Phase 1b preview sends questions to the user for all policies, with no automatic lead wake. Detached lanes do not owe a lead reports."
         } else {
-            "Choose delegate for work completed by a single role whose result you can judge here using the required Reviewer evidence. Choose lane_open for cross-role planning/implementation/review, independent deliverables such as a PR, long-running work or direct user dialogue. Work you previously would have delegated to an Orchestrator belongs in a lane. A lane has its own thread, goal, ownership and lifecycle; stopping or finishing this lead does not stop it. Retrieve bounded reports only when needed, not whole lane transcripts."
+            "A lane keeps running when this lead stops or finishes."
         };
         // Extend the configured role text instead of inserting another message.
         // Bare/custom runtimes deliberately have no generated role prompt.
