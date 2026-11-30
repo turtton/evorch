@@ -103,7 +103,8 @@ pub fn tree_with(nodes: &[Value], redactor: &SecretRedactor) -> Tree {
     read(nodes, Some(redactor))
 }
 
-/// The refs of the outline of `nodes`, which need no redaction.
+/// The refs of the outline of `nodes`. No lines are built, so nothing needs
+/// redacting.
 pub fn refs(nodes: &[Value]) -> BTreeSet<i64> {
     read(nodes, None).refs
 }
@@ -221,29 +222,25 @@ fn walk(
     let emitted = !transparent && !redundant_text;
     if emitted {
         let backend = node.get("backendDOMNodeId").and_then(Value::as_i64);
-        let source = describe(node, &role, &name, backend, &mut |text| format!("{text:?}"));
-        let (text, redaction) = match redactor {
-            Some(redactor) => {
-                let mut redaction = Redaction::default();
-                let text = describe(node, &role, &name, backend, &mut |text| {
-                    let safe = quote_redacted(redactor, text);
-                    redaction.merge(Redaction {
-                        changed: safe.replacements > 0 || safe.omitted,
-                        omitted: safe.omitted,
-                    });
-                    safe.text
+        if let Some(redactor) = redactor {
+            let source = describe(node, &role, &name, backend, &mut |text| format!("{text:?}"));
+            let mut redaction = Redaction::default();
+            let text = describe(node, &role, &name, backend, &mut |text| {
+                let safe = quote_redacted(redactor, text);
+                redaction.merge(Redaction {
+                    changed: safe.replacements > 0 || safe.omitted,
+                    omitted: safe.omitted,
                 });
-                (text, redaction)
-            }
-            None => (source.clone(), Redaction::default()),
-        };
-        out.lines.push(Line {
-            depth,
-            text,
-            node: backend,
-            source,
-            redaction,
-        });
+                safe.text
+            });
+            out.lines.push(Line {
+                depth,
+                text,
+                node: backend,
+                source,
+                redaction,
+            });
+        }
         if role != "StaticText"
             && let Some(backend) = backend
         {
@@ -455,7 +452,7 @@ mod tests {
         let shown = text(&tree.lines);
         let leaked = shown.contains("fixture-") || shown.contains("value-kk");
         assert!(!leaked, "known value reached the outline");
-        assert!(shown.contains("- button "), "{shown}");
+        assert!(shown.contains("- button "), "outline lost the element");
         assert!(shown.contains("[ref=e102]") && shown.contains("[ref=e103]"));
         assert_eq!(tree.refs, BTreeSet::from([101, 102, 103]));
         let first = redaction(&tree.lines[..1]);
@@ -483,7 +480,7 @@ mod tests {
         let changed = diff(&lines(&first), &lines(&second));
         let plain = diff(&lines("Buy"), &lines(&first));
 
-        assert_eq!(same, diff::Diff::default());
+        assert!(same == diff::Diff::default(), "equal outlines differ");
         assert_eq!(changed.changes, 1, "a changed credential is a change");
         assert!(changed.redaction.changed);
         assert!(plain.redaction.changed);

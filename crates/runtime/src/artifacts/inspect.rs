@@ -255,6 +255,7 @@ async fn outline(page: &dyn ArtifactPage) -> Result<ToolResult, String> {
         "dialogs": dialogs,
     }));
     result.note_agent_redactions(snapshot.redaction.changed);
+    result.note_agent_omission(snapshot.redaction.omitted);
     Ok(result)
 }
 

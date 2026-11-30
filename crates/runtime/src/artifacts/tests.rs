@@ -334,6 +334,8 @@ fn stop() -> Step {
 struct Model {
     scripts: Mutex<HashMap<String, VecDeque<Step>>>,
     results: Mutex<HashMap<String, Vec<(bool, String)>>>,
+    /// The text parts of each tool result, before they are joined.
+    parts: Mutex<HashMap<String, Vec<Vec<String>>>>,
     tools: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -358,6 +360,10 @@ impl AgentModel for Model {
             .lock()
             .unwrap()
             .insert(ctx.run_id.clone(), tool_results(messages));
+        self.parts
+            .lock()
+            .unwrap()
+            .insert(ctx.run_id.clone(), tool_result_parts(messages));
         let step = self
             .scripts
             .lock()
@@ -403,6 +409,27 @@ impl AgentModel for Model {
             usage: Usage::default(),
         })
     }
+}
+
+fn tool_result_parts(messages: &[Message]) -> Vec<Vec<String>> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(
+                content
+                    .iter()
+                    .map(|part| match part {
+                        ToolResultContent::Text { text } => text.clone(),
+                        ToolResultContent::Image { media_type, .. } => {
+                            format!("[image {media_type}]")
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
 }
 
 fn tool_results(messages: &[Message]) -> Vec<(bool, String)> {
@@ -488,6 +515,7 @@ impl Harness {
         let model = Arc::new(Model {
             scripts: Mutex::new(HashMap::new()),
             results: Mutex::new(HashMap::new()),
+            parts: Mutex::new(HashMap::new()),
             tools: Mutex::new(HashMap::new()),
         });
         let bus = Arc::new(event_bus::EventBus::new(4096));
@@ -560,6 +588,10 @@ impl Harness {
 
     fn results(&self, run: RunId) -> Vec<(bool, String)> {
         self.model.results.lock().unwrap()[&run.to_string()].clone()
+    }
+
+    fn result_parts(&self, run: RunId) -> Vec<Vec<String>> {
+        self.model.parts.lock().unwrap()[&run.to_string()].clone()
     }
 
     fn presentations(&mut self) -> Vec<(String, ArtifactPresentation)> {

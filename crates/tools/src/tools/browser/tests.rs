@@ -776,9 +776,15 @@ async fn outline_names_and_values_are_redacted_before_quoting() {
         assert!(!leaked, "credential reached the outline");
         assert!(result.has_agent_redactions(), "missing producer flag");
     }
-    assert!(full.content.contains("- textbox "), "{}", full.content);
-    assert!(full.content.contains("[ref=e21]"), "{}", full.content);
-    assert!(full.content.contains("- link \"Item 11\" [ref=e11]"));
+    assert!(
+        full.content.contains("- textbox "),
+        "outline lost the element"
+    );
+    assert!(full.content.contains("[ref=e21]"), "outline lost the ref");
+    assert!(
+        full.content.contains("- link \"Item 11\" [ref=e11]"),
+        "outline lost another line"
+    );
     let prepared = full.prepare_for_agent();
     assert!(!prepared.content.contains(&body));
     assert!(prepared.has_agent_redactions());
@@ -817,11 +823,17 @@ async fn changed_credentials_still_count_as_changes_and_stay_hidden() {
     let unchanged = run("browser_click", json!({"ref": "e3"})).await;
 
     // Then: the change is reported without the old or the new credential.
-    assert_eq!(changed.detail.as_ref().unwrap()["shown"], "changes");
+    assert!(
+        changed.detail.as_ref().unwrap()["shown"] == "changes",
+        "the change was not reported as a change"
+    );
     let leaked = changed.content.contains(&body) || changed.content.contains(&second);
     assert!(!leaked, "credential reached the change list");
     assert!(changed.has_agent_redactions(), "missing producer flag");
-    assert_eq!(unchanged.detail.as_ref().unwrap()["shown"], "unchanged");
+    assert!(
+        unchanged.detail.as_ref().unwrap()["shown"] == "unchanged",
+        "the repeat was not reported as unchanged"
+    );
     assert!(!unchanged.has_agent_redactions());
 }
 
@@ -835,9 +847,9 @@ async fn pages_without_credentials_carry_no_redaction_flag() {
         .await
         .unwrap();
 
-    assert_eq!(
-        result.content,
-        "URL: https://example.test/\n- link \"Docs\" [ref=e5]\n"
+    assert!(
+        result.content == "URL: https://example.test/\n- link \"Docs\" [ref=e5]\n",
+        "the plain outline changed"
     );
     assert!(!result.has_agent_redactions());
     assert!(!result.agent_body_omitted());
@@ -880,10 +892,12 @@ async fn tab_titles_are_redacted_in_the_listing_and_the_detail() {
         listed
             .content
             .contains("t2 https://example.test/b \"Plain\", opened from t1"),
-        "{}",
-        listed.content
+        "the plain tab line changed"
     );
-    assert_eq!(detail["tabs"][1]["title"], "Plain");
+    assert!(
+        detail["tabs"][1]["title"] == "Plain",
+        "the plain title changed"
+    );
 }
 
 #[tokio::test]
@@ -914,11 +928,46 @@ async fn dialog_messages_and_answers_are_redacted_before_the_preview() {
     let leaked = listed.content.contains(&body)
         || listed.detail.as_ref().unwrap().to_string().contains(&body);
     assert!(!leaked, "credential reached the dialog entries");
-    assert!(listed.content.contains("Dialogs:\n- prompt \"Enter "));
+    assert!(
+        listed.content.contains("Dialogs:\n- prompt \"Enter "),
+        "the prompt entry changed"
+    );
     assert!(
         listed.content.contains("…\" closed\n"),
-        "{}",
-        listed.content
+        "the long alert entry changed"
     );
-    assert_eq!(answer.prompt_text.as_deref(), Some(pem.as_str()));
+    assert!(
+        answer.prompt_text.as_deref() == Some(pem.as_str()),
+        "the page's own default text changed"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_across_the_dialog_preview_limit_leaves_no_fragment() {
+    // Given: a message whose credential starts before the 200-character
+    // preview limit and ends after it.
+    let (pem, _) = credential();
+    let message = format!("{}{pem}", "x".repeat(190));
+    let cut: String = message.chars().take(200).collect();
+    let redactor = secret_guard::SecretRedactor::from_env();
+    let straddles = cut.contains("ghp_") && redactor.detect(&cut).is_none();
+    assert!(straddles, "the fixture does not cross the preview limit");
+    let provider = Arc::new(FakeProvider::default());
+    let page = provider.page("run-a").await.unwrap();
+
+    // When: the page opens an alert with it.
+    page.on_dialog(browser::agent::DialogKind::Alert, &message, None);
+    let listed = tool(&provider, "browser_snapshot")
+        .execute_with_context(&context("run-a"), json!({}))
+        .await
+        .unwrap();
+
+    // Then: the cut preview keeps no head of the credential.
+    let detail = listed.detail.as_ref().unwrap().to_string();
+    let leaked = listed.content.contains("ghp_") || detail.contains("ghp_");
+    assert!(!leaked, "a credential fragment reached the dialog preview");
+    assert!(
+        listed.content.contains("…\" closed\n"),
+        "the preview was not cut"
+    );
 }

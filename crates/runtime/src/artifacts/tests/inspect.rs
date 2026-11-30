@@ -388,13 +388,24 @@ async fn inspected_outlines_redact_page_text_before_quoting_it() {
         AgentRunPhase::Done
     );
 
-    // Then: the outline keeps the element and its ref, without the value.
+    // Then: each outline result has a safe first part that keeps the element
+    // and its ref, and the redaction notice as its only other part.
     let results = harness.results(run);
-    for (error, text) in &results[1..3] {
+    let parts = harness.result_parts(run);
+    for (index, (error, _)) in results.iter().enumerate().take(3).skip(1) {
         assert!(!error, "inspect failed");
-        let leaked = text.contains(&sample);
+        let parts = &parts[index];
+        let leaked = parts.iter().any(|part| part.contains(&sample));
         assert!(!leaked, "credential reached the inspected outline");
-        assert!(text.contains("button "), "outline lost the element");
-        assert!(text.contains("[ref=e7]"), "outline lost the ref");
+        assert!(parts[0].contains("button "), "outline lost the element");
+        assert!(parts[0].contains("[ref=e7]"), "outline lost the ref");
+        let notices = parts
+            .iter()
+            .filter(|part| part.as_str() == tools::result::REDACTION_NOTICE)
+            .count();
+        assert!(
+            parts.len() == 2 && notices == 1 && parts[1] == tools::result::REDACTION_NOTICE,
+            "expected one redaction notice as the second part"
+        );
     }
 }
