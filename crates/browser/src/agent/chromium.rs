@@ -1005,3 +1005,7 @@ impl Drop for PendingCreation<'_> {
         lock(&self.0.creation).take();
     }
 }
+
+#[cfg(test)]
+#[path = "chromium_tests.rs"]
+mod tests;
