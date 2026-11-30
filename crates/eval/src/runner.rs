@@ -88,9 +88,23 @@ pub struct RunnerDeps {
     /// `None` opens `<user config dir>/credentials`.
     pub credentials: Option<Arc<dyn CredentialStore>>,
     pub catalog: Option<Arc<catalog::ModelCatalog>>,
+    /// The product host's shared budget; standalone or direct test replays
+    /// do not create a budget or discover a user manager.
+    pub shell_cpu_budget: Option<Arc<sandbox::ShellCpuBudget>>,
     /// A stop request: the run in progress ends as `incomplete` with its
     /// processes stopped, and no further run starts.
     pub cancel: Option<driver::CancelSignal>,
+}
+
+impl RunnerDeps {
+    fn replay_cpu_placement(&self, source_root: &Path) -> Option<sandbox::ShellCpuPlacement> {
+        if !matches!(self.isolation, Isolation::Production) {
+            return None;
+        }
+        let budget = self.shell_cpu_budget.as_ref()?;
+        let source = source_root.canonicalize().ok();
+        Some(budget.for_project(source.as_deref()))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -825,6 +839,14 @@ async fn drive_in(
         }
         .with_shell_environment(shell_environment())
         .with_system_prompt_preamble(format!("Run identifier: {nonce}"));
+        let runtime = if let Some(placement) = context
+            .deps
+            .replay_cpu_placement(&context.thread.project_root)
+        {
+            runtime.with_replay_shell_cpu(placement)
+        } else {
+            runtime
+        };
         runtime
             .set_project_root(project.clone())
             .map_err(because("project root"))?;

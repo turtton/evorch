@@ -406,6 +406,17 @@ impl Tool for Shell {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
+        self.execute_with_cpu(ctx, args, None).await
+    }
+}
+
+impl Shell {
+    pub(crate) async fn execute_with_cpu(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: serde_json::Value,
+        cpu: Option<sandbox::ShellCpuPlacement>,
+    ) -> Result<ToolResult, ToolError> {
         if args
             .get("action")
             .and_then(serde_json::Value::as_str)
@@ -559,6 +570,11 @@ impl Tool for Shell {
                     yield_ms: args.yield_ms,
                     escalated: escalated_input,
                     sandbox,
+                    cpu: if access == Some(ShellAccess::Host) {
+                        None
+                    } else {
+                        cpu
+                    },
                 },
             )
             .await

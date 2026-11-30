@@ -166,6 +166,7 @@ const BUDGET_KEYS: &[&str] = &[
 ];
 const TEAM_KEYS: &[&str] = &["enabled", "max_workers"];
 const SANDBOX_KEYS: &[&str] = &[
+    "cpu_limit",
     "web_tools_enabled",
     "escalation_approval",
     "escalate_to_user_on_deny",

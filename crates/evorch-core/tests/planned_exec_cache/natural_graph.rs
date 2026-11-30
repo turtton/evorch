@@ -463,6 +463,10 @@ async fn check_case(skip_call: bool, follow_ups: bool) {
             .env("EVORCH_EXEC_CACHE_MCP", "0")
             .env(FOLLOW_UP, if follow_ups { "1" } else { "0" })
             .env("XDG_RUNTIME_DIR", sockets.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(sockets.path()),
+            )
             .env("XDG_STATE_HOME", sockets.path().join("state"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .stdin(Stdio::piped())

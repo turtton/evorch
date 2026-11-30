@@ -20,6 +20,10 @@ pub fn command(root: &Path, sockets: &Path) -> Command {
         .env("XDG_STATE_HOME", sockets)
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_RUNTIME_DIR", sockets)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(sockets),
+        )
         .env("TOKIO_WORKER_THREADS", "2")
         .current_dir(root)
         .stdin(Stdio::null())

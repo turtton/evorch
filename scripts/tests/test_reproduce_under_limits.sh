@@ -412,6 +412,34 @@ expect_rc launcher-nocommand 2
 if [[ -e $work/stressed ]]; then fail "launcher: ran the command with invalid arguments"; fi
 if [[ $(nice_calls) -ne 0 ]]; then fail "launcher: started stressors"; fi
 
+# 11. A scope with the right name and own limits is still unsafe if its
+#     verified parent disappeared or the scope was placed under a sibling.
+reset
+parent=/mock/selected.slice
+actual=/mock/sibling.slice
+mkdir -p "$state/cgroup$parent" "$state/cgroup$actual/$unit.scope"
+printf '%s\n' '100000 100000' >"$state/cgroup$parent/cpu.max"
+printf '%s\n' '50000 100000' >"$state/cgroup$actual/$unit.scope/cpu.max"
+printf '%s\n' 268435456 >"$state/cgroup$actual/$unit.scope/memory.max"
+stamp=$(stat -Lc '%d:%i' -- "$state/cgroup$parent")
+printf '0::%s/%s.scope\n' "$actual" "$unit" >"$state/proc-self-cgroup"
+bound_launcher() {
+    rc=0
+    "$BASH" "$mscript" --internal-scope-run "$unit" "$work/marker" 1 10 '50000 100000' 268435456 \
+        "$stubs/systemctl" --bound-slice "$parent" "$stamp" -- touch "$work/stressed" \
+        >"$work/out" 2>"$work/err" || rc=$?
+    err=$(<"$work/err")
+    expect_rc "$1" 125
+    expect_contains "$1" "$err" 'not directly below the verified slice'
+    if [[ -e $work/marker || -e $work/stressed || $(nice_calls) -ne 0 ]]; then
+        fail "$1: marker, command or stressor started"
+    fi
+}
+bound_launcher wrong-parent
+rm -rf -- "$state/cgroup$parent"
+printf '0::%s/%s.scope\n' "$parent" "$unit" >"$state/proc-self-cgroup"
+bound_launcher disappeared-parent
+
 if ((failures > 0)); then
     printf '%d check(s) failed\n' "$failures" >&2
     exit 1

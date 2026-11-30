@@ -1859,6 +1859,15 @@
     "SandboxConfig": {
       "type": "object",
       "properties": {
+        "cpu_limit": {
+          "description": "Aggregate CPU quota in logical cores for sandbox shells. Omission uses a host default.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
         "escalate_to_user_on_deny": {
           "type": "boolean",
           "default": false

@@ -14,8 +14,12 @@ GuardRuntime::spawn_pty(&LaunchSpec, PtySize)
 
 - `LaunchSpec` still describes only target argv/env/cwd. `spawn` selects direct;
   `spawn_pty` selects PTY. The authenticated wire request carries the explicit
-  mode, which must match the helper's launch mode. No launcher callback, raw
-  `Command`, slave/master descriptor, or new numeric PID/PGID API is exposed.
+  mode, which must match the helper's launch mode. No raw `Command`,
+  slave/master descriptor, or numeric PID/PGID ownership API is exposed.
+  The internal CPU-placement hook borrows the authenticated helper and its
+  pidfd between Ready and Commit. It may synchronously inspect/use that PID
+  for placement, but must not retain it or send Commit. Management children
+  can tighten the caller's deadline through ExecOk; neither path changes the wire.
 - process-guard performs `openpty`, owns both ends, obtains a CLOEXEC slave via
   Linux `TIOCGPTPEER`, and gives only its three stdio copies to the helper.
   The core retains no slave after spawn, including failures. The returned

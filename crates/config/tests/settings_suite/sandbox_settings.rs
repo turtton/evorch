@@ -1,6 +1,102 @@
 use config::{Config, EscalationApproval, LoadOptions, SandboxConfig, save_sandbox};
 
 #[test]
+fn cpu_limit_is_file_only_and_project_can_only_tighten_it_separately() {
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_config = project.path().join(config::PROJECT_CONFIG_DIR);
+    std::fs::create_dir_all(project_config.join("config.d")).unwrap();
+    let user_config = user.path().join("config.toml");
+    std::fs::write(&user_config, "[sandbox]\ncpu_limit = 6\n").unwrap();
+    std::fs::write(
+        project_config.join("config.toml"),
+        "[sandbox]\ncpu_limit = 2\nweb_tools_enabled = false\nescalation_approval = 'yolo'\n",
+    )
+    .unwrap();
+    let override_file = project_config.join("config.d/90-final.toml");
+    let opts = LoadOptions {
+        user_config_dir: Some(user.path().to_owned()),
+        project_dir: Some(project.path().to_owned()),
+        env: Some([("EVORCH_SANDBOX__CPU_LIMIT".to_owned(), "9".to_owned())].into()),
+        cli_overrides: Some(toml::from_str("[sandbox]\ncpu_limit = 100\n").unwrap()),
+        ..Default::default()
+    };
+
+    let loaded = Config::load_strict(&opts).unwrap();
+    assert_eq!(loaded.sandbox.cpu_limit.unwrap().get(), 6);
+    assert!(loaded.sandbox.web_tools_enabled);
+    assert_eq!(loaded.sandbox.escalation_approval, EscalationApproval::Auto);
+    assert_eq!(
+        config::project_cpu_limit(project.path())
+            .unwrap()
+            .unwrap()
+            .get(),
+        2
+    );
+    std::fs::write(&override_file, "[sandbox]\ncpu_limit = 'invalid'\n").unwrap();
+    assert_eq!(config::project_cpu_limit(project.path()).unwrap(), None);
+    assert_eq!(
+        Config::load_strict(&opts)
+            .unwrap()
+            .sandbox
+            .cpu_limit
+            .unwrap()
+            .get(),
+        6
+    );
+    std::fs::write(&override_file, "[sandbox]\ncpu_limit = 4294967295\n").unwrap();
+    assert_eq!(
+        config::project_cpu_limit(project.path())
+            .unwrap()
+            .unwrap()
+            .get(),
+        u32::MAX
+    );
+
+    for invalid in ["0", "-1", "1.0", "'3'", "4294967296"] {
+        std::fs::write(&user_config, format!("[sandbox]\ncpu_limit = {invalid}\n")).unwrap();
+        assert!(
+            Config::load_strict(&opts)
+                .unwrap_err()
+                .to_string()
+                .contains("sandbox.cpu_limit")
+        );
+    }
+    std::fs::write(&user_config, "[sandbox]\n").unwrap();
+    assert_eq!(Config::load_strict(&opts).unwrap().sandbox.cpu_limit, None);
+
+    std::fs::remove_dir_all(project_config).unwrap();
+    let legacy = project.path().join(".evorch");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("config.toml"), "[sandbox]\ncpu_limit = 2\n").unwrap();
+    assert_eq!(config::project_cpu_limit(project.path()).unwrap(), None);
+}
+
+#[test]
+fn saving_interactive_sandbox_settings_preserves_only_the_destination_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let interactive = SandboxConfig {
+        cpu_limit: std::num::NonZeroU32::new(9),
+        web_tools_enabled: false,
+        ..Default::default()
+    };
+    let opts = LoadOptions {
+        user_config_dir: Some(dir.path().to_owned()),
+        read_env: false,
+        ..Default::default()
+    };
+    save_sandbox(&path, interactive).unwrap();
+    assert_eq!(Config::load_strict(&opts).unwrap().sandbox.cpu_limit, None);
+
+    std::fs::write(&path, "[sandbox]\ncpu_limit = 7\n").unwrap();
+    save_sandbox(&path, interactive).unwrap();
+    let loaded = Config::load_strict(&opts).unwrap().sandbox;
+    assert_eq!(loaded.cpu_limit.unwrap().get(), 7);
+    assert!(!loaded.web_tools_enabled);
+}
+
+#[test]
 fn web_tools_default_to_enabled_and_round_trip_disabled() {
     for input in [
         "version = 3",
@@ -179,6 +275,7 @@ fn save_sandbox_persists_escalation_fields_and_keeps_other_sections() {
         web_tools_enabled: false,
         escalation_approval: EscalationApproval::User,
         escalate_to_user_on_deny: true,
+        ..Default::default()
     };
 
     // When: saving only the sandbox section and reloading the document.

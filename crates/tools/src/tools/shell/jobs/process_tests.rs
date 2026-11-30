@@ -20,7 +20,7 @@ fn job() -> (Arc<Job>, mpsc::Receiver<Input>, watch::Receiver<bool>) {
             final_result: None,
             exposed: true,
             completion: None,
-            teardown_confirmed: false,
+            teardown: Teardown::Unconfirmed,
             observed: false,
             completion_notified: false,
             artifact: None,
@@ -46,6 +46,46 @@ fn stored_group(job: &Job) -> Option<JobGroup> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .process
         .clone()
+}
+
+#[tokio::test]
+async fn drain_uses_the_selected_jobs_teardown_not_the_executors_ledger() {
+    let ledger = sandbox::SpawnLedger::new();
+    for with_ledger in [false, true] {
+        let registry = JobRegistry::default();
+        let (mut uncertain, _, _) = job();
+        let state = Arc::get_mut(&mut uncertain).unwrap();
+        state.ledger = with_ledger.then(|| ledger.clone());
+        state.owner = "uncertain-run".into();
+        let join_error = tokio::spawn(async { panic!("fake interrupted launch task") })
+            .await
+            .unwrap_err();
+        let _ = uncertain.launch_failed("uncertain", std::io::Error::other(join_error));
+        uncertain.complete(Completion {
+            status: "error",
+            exit_code: None,
+            error: None,
+        });
+
+        let (mut no_process, _, _) = job();
+        let state = Arc::get_mut(&mut no_process).unwrap();
+        state.ledger = with_ledger.then(|| ledger.clone());
+        state.id = "unstarted-job".into();
+        let _ = no_process.launch_failed("missing", std::io::ErrorKind::NotFound.into());
+        no_process.complete(Completion {
+            status: "error",
+            exit_code: None,
+            error: None,
+        });
+
+        {
+            let mut jobs = registry.jobs.lock().unwrap();
+            jobs.insert(uncertain.id.clone(), uncertain);
+            jobs.insert(no_process.id.clone(), no_process);
+        }
+        assert!(registry.drain("uncertain-run").await.is_err());
+        assert!(registry.drain("owner").await.is_ok());
+    }
 }
 
 async fn ready(
@@ -118,6 +158,7 @@ async fn pty_supervision_preserves_status_cancel_timeout_and_abandonment() {
                 } else {
                     None
                 },
+                None,
             )
             .await
         });

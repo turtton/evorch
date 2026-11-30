@@ -804,10 +804,16 @@ pub(crate) async fn run_agent(
             .fork_with_run_tools(std::iter::empty())
         {
             Ok(executor) => {
-                state.shared.executor = Arc::new(executor.with_browser_execution(
-                    state.task.run_id.to_string(),
-                    state.task.publication.incarnation(),
-                ))
+                // This is the run-local fork of the base or rebuilt executor.
+                // The canonical project above came from the run binding, not cwd.
+                let cpu = state.runtime().and_then(|runtime| {
+                    runtime.shell_cpu_placement(project.as_ref().map(|p| p.root.as_path()))
+                });
+                state.shared.executor =
+                    Arc::new(executor.with_shell_cpu(cpu).with_browser_execution(
+                        state.task.run_id.to_string(),
+                        state.task.publication.incarnation(),
+                    ))
             }
             Err(error) => {
                 state.finish_error(error.to_string());

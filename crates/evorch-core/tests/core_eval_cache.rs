@@ -292,6 +292,7 @@ fn job_host_with(
         config_dir: config_dir.to_path_buf(),
         database: database.to_path_buf(),
         credentials: Arc::new(sandbox::FileCredentialStore::open(config_dir).unwrap()),
+        shell_cpu_budget: None,
         seams: JobSeams {
             isolation: Isolation::DirectUnchecked,
             models,
@@ -828,6 +829,10 @@ async fn a_real_core_process_fails_a_preflight_without_inference() {
     .args(["--config-dir", config_dir.to_str().unwrap(), "--foreground"])
     .env("XDG_STATE_HOME", dir.sockets().join("state"))
     .env("XDG_RUNTIME_DIR", dir.sockets())
+    .env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        test_support::absent_user_bus(dir.sockets()),
+    )
     .env("EVAL_CACHE_E2E_KEY", "fixture-key")
     .current_dir(&config_dir)
     .stdout(Stdio::piped())
@@ -924,6 +929,10 @@ async fn start_core_process(dir: &test_socket_dir::SplitDir, config_dir: &Path) 
     .args(["--config-dir", config_dir.to_str().unwrap(), "--foreground"])
     .env("XDG_STATE_HOME", dir.sockets().join("state"))
     .env("XDG_RUNTIME_DIR", dir.sockets())
+    .env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        test_support::absent_user_bus(dir.sockets()),
+    )
     .env("EVAL_CACHE_E2E_KEY", "fixture-key")
     .current_dir(config_dir)
     .stdout(Stdio::piped())

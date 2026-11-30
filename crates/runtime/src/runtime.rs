@@ -234,6 +234,7 @@ pub(crate) struct Shared {
     pub(crate) sandbox_escalation: Arc<Mutex<(config::EscalationApproval, bool)>>,
     /// Variables added to every shell command, including run-built executors'.
     pub(crate) shell_environment: OnceLock<Vec<(String, String)>>,
+    pub(crate) shell_cpu_budget: OnceLock<crate::sandbox_settings::ShellCpuBinding>,
     pub(crate) sandbox_root: Mutex<Option<PathBuf>>,
     pub(crate) thread_scratch: Mutex<Option<Arc<crate::scratch::ThreadScratch>>>,
     /// Threads and runs deleted by retention, set once after the startup phase.
@@ -908,6 +909,7 @@ impl AgentRuntime {
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
                 shell_environment: OnceLock::new(),
+                shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),
                 thread_scratch: Mutex::new(None),
                 tombstones: OnceLock::new(),
@@ -1341,6 +1343,7 @@ impl AgentRuntime {
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
                 shell_environment: OnceLock::new(),
+                shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),
                 thread_scratch: Mutex::new(None),
                 tombstones: OnceLock::new(),

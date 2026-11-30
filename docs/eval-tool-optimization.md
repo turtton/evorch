@@ -98,7 +98,7 @@ candidate = baseline + candidate
 
 - common に書けるのは、`agents`、`routing`、`role_profile`、`role_profiles` だけである。`eval`、`tools`、`comment_checker`、`model_tool_descriptions` は書けない。
 - candidate は `eval`、`tools`、`comment_checker` を変えられない。`model_tool_descriptions` と、`agents` の preset などを変えられる。
-- project 設定が選べるのは `role_profile` だけである。`role_profile` を使っているなら、`agents` や `routing` ではなく `role_profiles.<名前>` を書き換える。
+- project 層がモデル構成で選べるのは `role_profile` だけである。別途 `sandbox.cpu_limit` で CPU 上限を絞れる。`role_profile` を使っているなら、`agents` や `routing` ではなく `role_profiles.<名前>` を書き換える。
 - simulator、judge、budget は両群で共通である。
 
 common の例（`worker` を、候補が 1 件だけの評価専用の route に固定する）:

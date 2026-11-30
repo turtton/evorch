@@ -470,6 +470,10 @@ pub(super) async fn check(scenario: Scenario) {
                 u8::from(archived_child).to_string(),
             )
             .env("XDG_RUNTIME_DIR", sockets.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(sockets.path()),
+            )
             .env("XDG_STATE_HOME", sockets.path().join("state"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .stdin(Stdio::piped())
@@ -560,6 +564,10 @@ pub(super) async fn check(scenario: Scenario) {
                 .env("EVORCH_EXEC_CACHE_OLD_CATALOG", "0")
                 .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
                 .env("XDG_RUNTIME_DIR", sockets.path())
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    test_support::absent_user_bus(sockets.path()),
+                )
                 .env("XDG_STATE_HOME", sockets.path().join("state"))
                 .env("XDG_CACHE_HOME", root.path().join("cache"))
                 .stdin(fixture_stdin)

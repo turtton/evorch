@@ -24,7 +24,7 @@ fn fixture() -> (JobRegistry, Arc<Job>, mpsc::Receiver<Input>) {
             final_result: None,
             exposed: true,
             completion: None,
-            teardown_confirmed: false,
+            teardown: Teardown::Unconfirmed,
             observed: false,
             completion_notified: false,
             artifact: None,
@@ -61,7 +61,11 @@ fn opaque_identity_keeps_only_confirmed_terminal_teardown_after_registry_release
         let (registry, job, _input) = fixture();
         let identity = registry.snapshots("owner").pop().unwrap().identity;
         assert!(!identity.teardown_confirmed());
-        job.state.lock().unwrap().teardown_confirmed = confirmed;
+        job.state.lock().unwrap().teardown = if confirmed {
+            Teardown::Confirmed
+        } else {
+            Teardown::Unconfirmed
+        };
         job.complete(Completion {
             status: "done",
             exit_code: Some(0),
