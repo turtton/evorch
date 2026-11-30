@@ -124,11 +124,12 @@ context_window_tokens = 1000000
 }
 fn stripped_copy(source: &Path, destination: &Path) -> PathBuf {
     std::fs::copy(source, destination).unwrap();
-    // Hashing large debug sections repeatedly can exhaust the runner watchdog.
-    // Never mutate the shared Cargo artifact; probe and exec this exact copy.
+    // Even without debuginfo, dev ELFs have large static symbol tables that
+    // the guard would hash inside the five-second probe. Strip those too,
+    // then bind, probe and exec the private copy, not the shared Cargo artifact.
     assert!(
         OsCommand::new("strip")
-            .arg("--strip-debug")
+            .args(["--strip-debug", "--strip-unneeded"])
             .arg(destination)
             .status()
             .unwrap()
