@@ -1803,6 +1803,7 @@ impl AgentModel for RoutedModel {
         match role {
             Role::Worker => self.agents.worker.categories.contains_key(category),
             Role::Reviewer => self.agents.reviewer.categories.contains_key(category),
+            Role::Advisor => self.agents.roles.advisor.categories.contains_key(category),
             _ => false,
         }
     }

@@ -534,18 +534,18 @@ async fn tools_offered_to(scopes: &[&str], role: Role, category: Option<&str>) -
 /// A scope names a role (every category and none) or a role with one category.
 #[tokio::test]
 async fn run_js_is_offered_only_to_the_roles_and_categories_in_the_scopes() {
-    let defaults = ["worker:deep", "worker:high-reasoning"];
+    let defaults = ["worker:wide", "worker:focused"];
     let offered = |names: &[String]| names.contains(&"run_js".to_owned());
 
     for (scopes, role, category, expected) in [
-        (&defaults[..], Role::Worker, Some("deep"), true),
-        (&defaults[..], Role::Worker, Some("high-reasoning"), true),
+        (&defaults[..], Role::Worker, Some("wide"), true),
+        (&defaults[..], Role::Worker, Some("focused"), true),
         (&defaults[..], Role::Worker, None, false),
         (&defaults[..], Role::Worker, Some("quick"), false),
         (&["worker"][..], Role::Worker, None, true),
         (&["worker"][..], Role::Worker, Some("quick"), true),
-        (&["worker:deep"][..], Role::Worker, Some("deep"), true),
-        (&[][..], Role::Worker, Some("deep"), false),
+        (&["worker:wide"][..], Role::Worker, Some("wide"), true),
+        (&[][..], Role::Worker, Some("wide"), false),
     ] {
         let names = tools_offered_to(scopes, role, category).await;
         assert_eq!(

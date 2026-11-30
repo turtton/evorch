@@ -19,7 +19,7 @@ models = [{ route = "old" }]
 [agents.worker.categories.quick]
 models = [{ route = "old" }]
 
-[agents.worker.categories.deep]
+[agents.worker.categories.wide]
 preset = "deep-preset"
 "#;
 
@@ -119,7 +119,7 @@ fn roundtrip_preserves_both_sections_and_unrelated_comments() {
     agents
         .worker
         .categories
-        .insert("deep".into(), CategoryBindingConfig::default());
+        .insert("wide".into(), CategoryBindingConfig::default());
 
     for category in ["plan-review", "tool-execution", "lesson_review"] {
         agents.reviewer.categories.insert(
@@ -178,7 +178,7 @@ fn rename_saves_route_and_explicit_refs_together_without_materializing_implicit_
         Some("new")
     );
     assert_eq!(loaded.agents.worker.base.head_route(), None);
-    assert_eq!(loaded.agents.worker.categories["deep"].head_route(), None);
+    assert_eq!(loaded.agents.worker.categories["wide"].head_route(), None);
     expected.routing = routing;
     expected.agents = agents;
     assert_eq!(loaded, expected);

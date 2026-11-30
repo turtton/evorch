@@ -28,7 +28,7 @@ const ROLE_APPENDIX_PRESET: &str = "category-writing";
 ///
 /// quick overlay (category-quick) の本文ともロール直下参照 (category-writing)
 /// の本文とも一致しない名前を選び、appendix レイヤーの主張を曖昧にしない。
-const CATEGORY_APPENDIX_PRESET: &str = "category-deep";
+const CATEGORY_APPENDIX_PRESET: &str = "category-wide";
 
 /// テストで使うカテゴリ名。
 const CATEGORY: &str = "quick";

@@ -18,6 +18,7 @@ pub(super) struct PredecessorCatalog {
     pub output_attachments: bool,
     pub question_listing: bool,
     pub lane_send: bool,
+    pub categories: bool,
     pub wait_liveness: bool,
     pub child_completion: bool,
     pub apply_patch_description: bool,
@@ -56,6 +57,9 @@ impl PredecessorCatalog {
         }
         if self.lane_send {
             return super::lane_send_schema::old_tools(successor);
+        }
+        if self.categories {
+            return super::category_schema::old_tools(successor);
         }
         if self.question_listing {
             return super::question_listing_schema::old_tools(successor);

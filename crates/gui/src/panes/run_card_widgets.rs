@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn a_worker_names_its_category_and_other_roles_stay_as_they_are() {
         assert_eq!(role_label("worker", Some("quick")), "Worker(quick)");
-        assert_eq!(role_label("Worker", Some("deep")), "Worker(deep)");
+        assert_eq!(role_label("Worker", Some("wide")), "Worker(wide)");
         assert_eq!(role_label("worker", None), "worker");
         assert_eq!(role_label("reviewer", Some("quick")), "reviewer");
     }

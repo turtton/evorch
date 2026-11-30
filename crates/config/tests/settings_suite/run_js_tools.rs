@@ -105,13 +105,13 @@ fn invalid_run_js_scopes_are_rejected_with_their_path() {
     for (scopes, path, reason) in [
         ("[\"wroker\"]", "tools.run_js.scopes[0]", "unknown role"),
         (
-            "[\"worker:deep\", \"worker:nope\"]",
+            "[\"worker:wide\", \"worker:nope\"]",
             "tools.run_js.scopes[1]",
             "unknown category `nope`",
         ),
         ("[\"\"]", "tools.run_js.scopes[0]", "unknown role"),
         (
-            "[\"explorer:deep\"]",
+            "[\"explorer:wide\"]",
             "tools.run_js.scopes[0]",
             "no categories",
         ),
@@ -129,13 +129,13 @@ fn invalid_run_js_scopes_are_rejected_with_their_path() {
 fn tolerant_load_drops_unknown_run_js_scopes_but_not_malformed_ones() {
     // Given: scopes naming a category and a role this build does not know.
     let (_root, opts) =
-        user_only("[tools.run_js]\nscopes = [\"worker:deep\", \"worker:retired\", \"gone\"]\n");
+        user_only("[tools.run_js]\nscopes = [\"worker:wide\", \"worker:retired\", \"gone\"]\n");
 
     // When / Then: strict refuses; tolerant keeps the known entry.
     assert!(Config::load_strict(&opts).is_err());
     assert_eq!(
         Config::load(&opts).unwrap().tools.run_js.scopes,
-        ["worker:deep"]
+        ["worker:wide"]
     );
 
     // Given: entries that are not scope strings at all.

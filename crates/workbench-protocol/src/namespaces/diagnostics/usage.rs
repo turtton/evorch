@@ -47,6 +47,25 @@ pub struct ThreadUsage {
     pub total: UsageValue,
     /// The conversation roots only (the runs that have no parent run).
     pub conversation: UsageValue,
+    /// The current root, if there is one, and any timing observed on its latest successful request.
+    pub current_root_latest: Option<RootTiming>,
+    /// Timing averaged over retained successful response requests of the conversation roots.
+    pub conversation_average: RequestTiming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootTiming {
+    pub run: RunId,
+    pub latest: RequestTiming,
+}
+
+/// Missing observations are not zero. Rates are rounded to the nearest tenth of a token/s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestTiming {
+    pub tokens_per_second_x10: Option<u64>,
+    pub ttft_ms: Option<u64>,
 }
 
 /// The usage of one run alone: the runs it started are not included.
@@ -55,6 +74,10 @@ pub struct ThreadUsage {
 pub struct RunUsage {
     pub run: RunId,
     pub total: UsageValue,
+    /// Both figures are from the same latest successful response request.
+    pub latest: RequestTiming,
+    /// Average over retained successful response requests of this run.
+    pub average: RequestTiming,
 }
 
 /// What the requests of one profile used inside one quota window. The core

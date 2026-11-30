@@ -9,11 +9,16 @@
 use super::{add_request, merge};
 use crate::queries::{error, storage_error};
 use std::collections::BTreeSet;
-use storage::{Database, usage::UsageRequestRow};
+use storage::{
+    Database,
+    usage::{UsageRequestRecord, UsageRequestRow, UsageStatus},
+};
 use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     ids::{RunId, ThreadId},
-    namespaces::diagnostics::{RunUsage, ThreadUsage, UsageTotals, UsageValue},
+    namespaces::diagnostics::{
+        RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageTotals, UsageValue,
+    },
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -44,6 +49,66 @@ fn totals_of<'a>(rows: impl IntoIterator<Item = &'a UsageRequestRow>) -> UsageTo
     totals
 }
 
+#[derive(Default)]
+struct Timing<'a> {
+    latest: Option<&'a UsageRequestRecord>,
+    output: u128,
+    duration_ms: u128,
+    ttft_ms: u128,
+    ttft_count: u128,
+}
+
+impl<'a> Timing<'a> {
+    fn add(&mut self, row: &'a UsageRequestRecord) {
+        if row.status != UsageStatus::Ok || !matches!(row.purpose.as_deref(), None | Some("agent"))
+        {
+            return;
+        }
+        if self
+            .latest
+            .is_none_or(|latest| (row.at_ns, &row.request_id) > (latest.at_ns, &latest.request_id))
+        {
+            self.latest = Some(row);
+        }
+        if row.usage_reported && row.duration_ms > 0 {
+            self.output += u128::from(row.output_tokens);
+            self.duration_ms += u128::from(row.duration_ms);
+        }
+        if let Some(ttft) = row.ttft_ms {
+            self.ttft_ms += u128::from(ttft);
+            self.ttft_count += 1;
+        }
+    }
+
+    fn latest(&self) -> RequestTiming {
+        self.latest
+            .map_or_else(RequestTiming::default, |row| RequestTiming {
+                tokens_per_second_x10: if row.usage_reported {
+                    rate(u128::from(row.output_tokens), u128::from(row.duration_ms))
+                } else {
+                    None
+                },
+                ttft_ms: row.ttft_ms,
+            })
+    }
+
+    fn average(&self) -> RequestTiming {
+        RequestTiming {
+            tokens_per_second_x10: rate(self.output, self.duration_ms),
+            ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
+        }
+    }
+}
+
+fn rounded_ratio(numerator: u128, denominator: u128) -> Option<u64> {
+    (denominator != 0)
+        .then(|| u64::try_from((numerator + denominator / 2) / denominator).unwrap_or(u64::MAX))
+}
+
+fn rate(output: u128, duration_ms: u128) -> Option<u64> {
+    rounded_ratio(output * 10_000, duration_ms)
+}
+
 /// The usage of `thread`. A thread without a row and without runs is unknown; one
 /// that has runs but no row cannot say when it began, so its usage is incomplete
 /// (unless the ledger keeps every request).
@@ -70,10 +135,11 @@ pub(super) fn thread_usage(
             .usage_requests_for_runs(&ids)
             .map_err(storage_error)?
     };
-    let created_at_ns = database
-        .thread(thread.as_str())
-        .map_err(storage_error)?
-        .map(|row| row.created_at_ns);
+    let thread_row = database.thread(thread.as_str()).map_err(storage_error)?;
+    let created_at_ns = thread_row.as_ref().map(|row| row.created_at_ns);
+    let current_root = thread_row
+        .and_then(|row| row.root_run_id)
+        .and_then(|id| RunId::new(id).ok());
     if created_at_ns.is_none() && all.is_empty() {
         return Err(error(ErrorCode::NotFound, "unknown thread"));
     }
@@ -84,6 +150,22 @@ pub(super) fn thread_usage(
             .as_deref()
             .is_some_and(|run| roots.contains(run))
     };
+    let mut conversation_timing = Timing::default();
+    for row in rows.iter().filter(in_roots) {
+        conversation_timing.add(&row.record);
+    }
+    let current_root_latest = current_root.map(|run| {
+        let mut timing = Timing::default();
+        for row in &rows {
+            if row.record.run_id.as_deref() == Some(run.as_str()) {
+                timing.add(&row.record);
+            }
+        }
+        RootTiming {
+            run,
+            latest: timing.latest(),
+        }
+    });
     Ok(ThreadUsage {
         thread: thread.clone(),
         total: UsageValue {
@@ -94,6 +176,8 @@ pub(super) fn thread_usage(
             totals: totals_of(rows.iter().filter(in_roots)),
             incomplete,
         },
+        current_root_latest,
+        conversation_average: conversation_timing.average(),
     })
 }
 
@@ -128,11 +212,17 @@ pub(super) fn run_usage(
         return Err(error(ErrorCode::NotFound, "unknown run"));
     }
     let incomplete = may_be_rolled_up(created_at_ns, now_ns, retention_days);
+    let mut timing = Timing::default();
+    for row in &rows {
+        timing.add(&row.record);
+    }
     Ok(RunUsage {
         run: run.clone(),
         total: UsageValue {
             totals: totals_of(&rows),
             incomplete,
         },
+        latest: timing.latest(),
+        average: timing.average(),
     })
 }

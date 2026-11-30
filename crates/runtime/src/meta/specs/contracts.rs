@@ -105,7 +105,7 @@ fn every_registered_meta_operation_has_a_complete_valid_contract() {
 fn schemas_and_actual_argument_parsers_agree_on_required_fields() {
     contract::<meta::delegation::DelegateArgs>(
         "delegate",
-        json!({"target": {"role": "worker", "category": "deep"},
+        json!({"target": {"role": "worker", "category": "wide"},
             "prompt":"Implement x; own x.rs; verify cargo test; report outcome, changes, checks and blockers.", "background":true, "interactive":true, "name":"implementation", "load_skills":["rust"],
             "task":{"id":"task-1","paths":["src/x.rs"]},
             "output_attachments":[{"run_id":"run-2","output_ref":format!("out-v1-sha256:{}", "a".repeat(64))}]

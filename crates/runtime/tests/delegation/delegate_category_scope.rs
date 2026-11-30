@@ -148,6 +148,48 @@ async fn delegate_rejects_invalid_targets_before_spawning_in_both_modes() {
     }
 }
 
+#[tokio::test]
+async fn retired_foreign_and_internal_categories_are_refused_with_the_valid_choices() {
+    let worker = "quick, wide, focused, visual, writing, research";
+    let advisor = "requirements, optimization";
+    for (role, category, valid) in [
+        ("worker", "deep", worker),
+        ("worker", "high-reasoning", worker),
+        ("worker", "requirements", worker),
+        ("worker", "conversation", worker),
+        ("advisor", "wide", advisor),
+        ("advisor", "deep", advisor),
+        ("advisor", "lesson", advisor),
+        ("oracle", "quick", advisor),
+        ("reviewer", "optimization", "plan-review"),
+    ] {
+        // Neither an alias nor a silent reading as another category: the call is refused,
+        // no child starts (`delegate_case` checks that), and the error names the choices.
+        let error = delegate_case(
+            json!({"target":{"role":role,"category":category},"prompt":"CHILD"}),
+            false,
+        )
+        .await;
+        assert!(
+            error.contains(&format!(
+                "Valid target.category for target.role={role}: {valid}"
+            )),
+            "{role}/{category}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_legacy_oracle_name_takes_the_advisor_categories() {
+    for category in ["requirements", "optimization"] {
+        delegate_case(
+            json!({"target":{"role":"oracle","category":category},"prompt":"CHILD"}),
+            true,
+        )
+        .await;
+    }
+}
+
 /// Parses the `Use target={...}.` correction out of an actual error response.
 fn correction(error: &str) -> Value {
     let (_, rest) = error.split_once("Use target=").expect("correction");
@@ -160,7 +202,7 @@ async fn invalid_planner_category_returns_an_executable_planner_correction() {
     for (category, owner) in [
         ("plan", None),
         ("plan-review", Some("reviewer")),
-        ("deep", Some("worker")),
+        ("wide", Some("worker")),
         ("research", Some("worker")),
     ] {
         let error = delegate_case(

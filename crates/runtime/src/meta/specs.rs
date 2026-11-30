@@ -346,11 +346,11 @@ pub(super) fn answer_subagent_question(name: &str) -> ToolSpec {
 fn delegate_target_schema() -> Value {
     let branches: Vec<_> = super::delegation::DELEGATE_ROLES.iter().map(|role| {
         let categories: Vec<_> = config::agent_categories::public_categories()
-            .filter(|category| category.role == *role)
+            .filter(|category| category.role == super::delegation::category_owner(role))
             .collect();
         let guidance = match *role {
             "explorer" => "Read-only local code investigation.".to_owned(),
-            "worker" => "Implement, fix, run commands or commit; choose a category by the task's primary difficulty.".to_owned(),
+            "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, or routine work), as the category descriptions say.".to_owned(),
             "reviewer" => format!("Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints; {} reviews a plan before implementation and also returns agreed design constraints.", CategoryId::PlanReview),
             "web_researcher" => "Collect external source evidence.".to_owned(),
             "planner" => format!("Create a plan through read-only investigation and return it in the final response body. Cannot create/edit files, run shell commands or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
@@ -466,7 +466,7 @@ mod tests {
                 }
             }
             let public: Vec<_> = config::agent_categories::public_categories()
-                .filter(|category| category.role == *role)
+                .filter(|category| category.role == super::super::delegation::category_owner(role))
                 .map(|category| category.id.as_str())
                 .collect();
             if public.is_empty() {
@@ -479,12 +479,14 @@ mod tests {
                 let input = json!({"target":{"role":role,"category":category.id.as_str()}, "prompt":"task"});
                 assert_eq!(
                     validator.is_valid(&input),
-                    category.role == *role,
+                    category.role == super::super::delegation::category_owner(role),
                     "{input}"
                 );
             }
             for category in [
                 "plan",
+                "deep",
+                "high-reasoning",
                 "tool-execution",
                 "conversation",
                 "lesson",

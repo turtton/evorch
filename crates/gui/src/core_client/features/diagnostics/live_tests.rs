@@ -131,6 +131,8 @@ fn thread_reply(
         thread: get.thread.clone(),
         total: value(3, total),
         conversation: value(1, main),
+        current_root_latest: None,
+        conversation_average: Default::default(),
     });
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::ThreadUsage(
         Box::new(ReadOutcome {

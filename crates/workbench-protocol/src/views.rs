@@ -144,7 +144,18 @@ pub struct RunSummary {
     pub parent_run: Option<RunId>,
     pub role: RunRole,
     pub phase: RunPhase,
+    /// Latest request in the current execution. Neither this field nor its changes
+    /// to `revision` affect the ListRuns paging cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<RunContextUsage>,
     pub revision: Revision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
 }
 
 /// The run and thread that raised a question, and the conversation's root run.

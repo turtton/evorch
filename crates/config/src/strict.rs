@@ -718,7 +718,7 @@ fn strip_role_binding(value: &mut toml::Value, path: &str, role: &str, ignored: 
             ignored,
         );
     }
-    if matches!(role, "worker" | "reviewer")
+    if matches!(role, "worker" | "reviewer" | "advisor")
         && let Some(categories) = binding
             .get_mut("categories")
             .and_then(toml::Value::as_table_mut)
@@ -1041,7 +1041,11 @@ fn validate_role_bindings(
                 GENERATION_KEYS,
             )?;
         }
-        let categorized = prefix == agents_path && matches!(role.as_str(), "worker" | "reviewer");
+        let categorized = if prefix == agents_path {
+            matches!(role.as_str(), "worker" | "reviewer")
+        } else {
+            role == "advisor"
+        };
         validate_role_categories(binding, &role_path, categorized.then_some(role.as_str()))?;
     }
     Ok(())
@@ -1058,7 +1062,7 @@ fn validate_role_categories(
         }
         return Err(ConfigError::InvalidField {
             path: format!("{role_path}.categories"),
-            message: "categories are only allowed on worker and reviewer".into(),
+            message: "categories are only allowed on worker, reviewer and advisor".into(),
         });
     };
     let Some(categories) = binding.get("categories").and_then(toml::Value::as_table) else {

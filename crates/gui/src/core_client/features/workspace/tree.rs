@@ -626,6 +626,7 @@ mod tests {
             thread: ThreadId::new(thread).unwrap(),
             parent_run: None,
             role: RunRole::Orchestrator,
+            context: None,
             phase,
             revision: Revision(1),
         }
