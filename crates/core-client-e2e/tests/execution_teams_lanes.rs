@@ -881,12 +881,19 @@ impl Desktop {
         self.scroll_list_inset_to(first_row, 0.0, label).await;
     }
 
-    /// [`Desktop::scroll_list_to`] for a list of cards: the first card's name sits
-    /// [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
+    /// [`Desktop::scroll_list_to`] for a list of cards, given the `list` bounds taken before the
+    /// list was scrolled (a scrolled list's first card is above its top): the first card's name
+    /// sits [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
     /// label's centre must also clear the card's bottom edge by a few points.
-    async fn scroll_cards_to(&mut self, first_card: &str, label: &str) {
-        self.scroll_list_inset_to(first_card, CARD_PADDING + 4.0, label)
-            .await;
+    async fn scroll_cards_in(&mut self, list: egui::Rect, label: &str) {
+        let mut cards = list;
+        cards.max.y -= CARD_PADDING + 4.0;
+        self.wheel_until(
+            label,
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| d.within(label, cards),
+        )
+        .await;
     }
 
     async fn scroll_list_inset_to(&mut self, first_row: &str, inset: f32, label: &str) {
@@ -1943,19 +1950,32 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The lead's subagents are the tab's first level.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
-    desktop.until(|d| d.shows("Load more runs")).await;
+    desktop.until(|d| d.shows("Loading more runs…")).await;
     // One Open pane per card, drawn for the rows scrolled out of the list too.
     let rows = |d: &Desktop| d.harness.query_all_by_label("Open pane").count();
     let before = rows(&desktop);
+    // The list holds a full page, so its end is out of view until a person scrolls the list
+    // to it: that, not a button, asks for the next page.
+    let first_row = first.items[0].name.clone();
     desktop
-        .scroll_window_to("Load more runs", &["Subagents", "Teams"])
+        .scroll_window_to(&first_row, &["Subagents", "Teams"])
         .await;
-    desktop.click("Load more runs").await;
-    desktop.until(|d| rows(d) > before).await;
+    let list = desktop.list_of(&first_row);
+    assert_eq!(
+        rows(&desktop),
+        before,
+        "nothing is read before the end is reached"
+    );
+    desktop
+        .wheel_until(
+            "Loading more runs…",
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| rows(d) > before,
+        )
+        .await;
 
     // The far run's own drill-down button is the only one: bring it into the list's view.
-    let first_row = first.items[0].name.clone();
-    desktop.scroll_cards_to(&first_row, "Subagents (1)").await;
+    desktop.scroll_cards_in(list, "Subagents (1)").await;
     desktop.click("Subagents (1)").await;
     desktop.until(|d| d.shows(&grandchild_name)).await;
     assert!(

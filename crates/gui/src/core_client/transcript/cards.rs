@@ -429,7 +429,7 @@ fn reasoning(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessage) {
         } else {
             icons::CARET_RIGHT
         };
-        let title = icons::with_icon(icons::BRAIN, "Reasoning");
+        let title = icons::with_icon(icons::LIGHTBULB, "Reasoning");
         ui.add(Label::new(muted(format!("{caret} {title}")).size(FONT_SMALL)).selectable(false));
         if open
             && let Some(text) = content_text(
