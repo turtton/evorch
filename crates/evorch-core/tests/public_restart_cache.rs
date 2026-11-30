@@ -17,6 +17,8 @@ mod product_exec;
 mod public_clean_stop;
 #[path = "../shared-test-support/public_cold_approval.rs"]
 mod public_cold_approval;
+#[path = "../shared-test-support/public_cold_cache.rs"]
+mod public_cold_cache;
 #[path = "../shared-test-support/public_restart_archive.rs"]
 mod public_restart_archive;
 #[path = "../shared-test-support/public_restart_lanes.rs"]
@@ -115,6 +117,11 @@ fn user_stop_is_durable_and_the_run_does_not_resume_on_cold_boot() {
 #[test]
 fn cold_boot_requires_a_new_approval_and_rejects_the_previous_token() {
     public_cold_approval::drive(&ProductArtifact::require());
+}
+
+#[test]
+fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_turn() {
+    public_cold_cache::drive(&ProductArtifact::require());
 }
 
 #[test]
