@@ -963,6 +963,10 @@ impl WorkspaceFeature {
             && gave_up
         {
             self.absent_access.insert(project.clone());
+            // What was asked for was never decided on a revision: it is dropped, not
+            // sent by a later read the person did not ask for it with.
+            self.trust_intents.remove(project);
+            self.project_intents.remove(project);
         }
         if matches!(what, Inflight::Families(_)) {
             self.family_pages.clear();
@@ -1613,6 +1617,36 @@ mod tests {
                     if target.project.as_str() == "p"
             )),
             "{asked:?}"
+        );
+    }
+
+    // Given: a trust change and a rename waiting for an access that stayed Busy
+    // When: the access is read again later, for another reason, and answered
+    // Then: neither is sent, since the person did not ask for them with that read
+    #[test]
+    fn what_waited_for_an_access_that_gave_up_is_not_sent_by_a_later_read() {
+        let mut feature = WorkspaceFeature::default();
+        feature.ask_trust("p", TrustLevel::Approved);
+        feature.ask_project("p", ProjectIntent::Rename("renamed".into()));
+        let mut tag = query_kinds(&feature.take_outbox())[0].0;
+        for _ in 0..=MAX_BUSY_RETRIES {
+            feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+            if let Some((next, _)) = query_kinds(&feature.take_outbox()).first() {
+                tag = *next;
+            }
+        }
+        assert!(feature.notice().is_some());
+
+        feature.absent_access.remove("p");
+        feature.want_access("p");
+        let tag = query_kinds(&feature.take_outbox())[0].0;
+        feature.on_reply(tag, access_reply(9));
+        assert!(
+            feature
+                .take_outbox()
+                .iter()
+                .all(|out| matches!(out, Outgoing::Query(..))),
+            "no command is sent"
         );
     }
 
