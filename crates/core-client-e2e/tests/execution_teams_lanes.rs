@@ -1217,8 +1217,8 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
         .until_close_dialog_read("Close lane (unverified)")
         .await;
     desktop.type_reason("checked by hand").await;
-    // The close is a ledger operation, but its notice asynchronously wakes the lead.
-    // Keep that turn in flight while checking the clients' views of the close.
+    // Closing records the lane in the ledger, but its notice can wake the lead
+    // before either client checks that record. Hold the lead's turn at that point.
     let runtime = &world.boot.runtime;
     assert_eq!(
         runtime.inspect_agent(world.lead).unwrap().phase,
@@ -1227,6 +1227,19 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     let mut events = runtime.event_bus().subscribe();
     world.model.1.send_replace(false);
     desktop.click("Close lane").await;
+    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
+    let lead_id = world.lead.to_string();
+    desktop
+        .until(|d| {
+            d.shared
+                .lock()
+                .unwrap()
+                .cache
+                .runs
+                .get(&lead_id)
+                .is_some_and(|run| run.phase == workbench_protocol::views::RunPhase::Running)
+        })
+        .await;
     desktop
         .until(|d| d.shows_part("Lane ended: ") && d.shows("Lane close: closed (unverified)"))
         .await;
@@ -1241,8 +1254,7 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     assert_eq!(standing.kind, LaneCloseRecordKind::HumanClosed);
     let after = world.web_close_preview("web-after", &lane.lane_id).await;
     assert_eq!(after.current_close, Some(standing.clone()));
-    // The same lead run takes the notice; the close does not stop or wake the lane.
-    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
+    // The lane run itself was neither stopped nor woken by the close.
     assert_eq!(
         runtime.inspect_agent(lane.root_run_id).unwrap().phase,
         AgentRunPhase::Waiting
