@@ -199,6 +199,8 @@ const fn flat(input: f64, cache_read: f64, output: f64) -> Tiered {
     }
 }
 
+/// models.dev に無いモデルの予備。解決は models.dev が先で、この表は引けなかったものだけに使う。
+///
 /// 出典: <https://cursor.com/docs/models-and-pricing> の "Cursor models" /
 /// "Model pricing" の表と、各モデルの <https://cursor.com/docs/models/> ページ
 /// (2026-10 時点)。context window は各ページの "Context window"（既定値）。

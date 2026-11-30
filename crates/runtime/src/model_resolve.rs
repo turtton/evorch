@@ -18,7 +18,7 @@ pub enum MetadataOrigin {
     Catalog,
     /// models.dev's entry for the API model a Cursor model ID is a variant of.
     ApiEquivalent,
-    /// Cursor's own docs table.
+    /// Cursor's own docs table, which only backs up models.dev for models it lacks.
     ProviderDocs,
     Default,
 }
@@ -192,6 +192,7 @@ pub fn cursor_docs_context_window(
 }
 
 /// Resolves each limit from manual overrides, presets, then the optional catalog.
+/// Cursor's docs table only backs up the models the catalog does not resolve.
 pub fn resolve_model_metadata(
     entry: &ModelEntryConfig,
     presets: &BTreeMap<String, ModelPresetConfig>,
@@ -207,8 +208,6 @@ pub fn resolve_model_metadata(
         (Some(window), MetadataOrigin::Manual)
     } else if let Some(window) = preset.and_then(|preset| preset.context_window) {
         (Some(window), MetadataOrigin::Preset)
-    } else if let Some(window) = cursor_docs_context_window(entry, catalog, provider_type) {
-        (Some(window), MetadataOrigin::ProviderDocs)
     } else if let Some((window, kind)) =
         matched.and_then(|(model, kind)| Some((model.context_window?, kind)))
     {
@@ -219,6 +218,8 @@ pub fn resolve_model_metadata(
                 CatalogMatch::ApiEquivalent => MetadataOrigin::ApiEquivalent,
             },
         )
+    } else if let Some(window) = cursor_docs_context_window(entry, catalog, provider_type) {
+        (Some(window), MetadataOrigin::ProviderDocs)
     } else {
         (None, MetadataOrigin::Default)
     };
