@@ -131,12 +131,14 @@ pub(super) fn transcript(
         }
     };
     let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
-    // A cursor into a thread's history, an ancestor's or its own, may no longer be valid (the
-    // core refuses one whose history changed), so a retry there reads the thread again from
-    // its newest page, and the pages in between come back by themselves
-    // ([`Cache::regains`]). A run's cursor is asked for again as it is.
+    // A cursor into the history of a branch or of an ancestor it inherits from may no longer
+    // be valid (the core refuses one whose history changed), so a retry there reads the thread
+    // again from its newest page, and the pages in between come back by themselves
+    // ([`Cache::regains`]). Any other cursor is asked for again as it is.
+    let rereads_newest = matches!(scope, Scope::Thread(thread)
+        if top.is_some_and(|top| top != thread) || branching::is_branch(cache, thread));
     let retry_earlier = || {
-        if earlier.1.is_none() {
+        if rereads_newest {
             Effect::send(Action::History(earlier.0.clone(), None, false))
         } else {
             load_earlier()
