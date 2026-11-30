@@ -92,6 +92,144 @@ async fn mcp_structured_redaction_preserves_live_output_and_persists_only_the_sa
     stop(&mut h, run).await;
 }
 
+fn embedded_paths(output: &str, label: &str) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    let value = |text: &str| text.split([';', ']']).next().unwrap().trim().to_owned();
+    let rest = output[output.find(&format!("{label} ")).expect("payload label")..]
+        .split_once("bytes; artifact: ")
+        .unwrap_or_else(|| panic!("no {label} artifact in the shown result"))
+        .1;
+    let original = rest
+        .split_once("; original: ")
+        .filter(|(before, _)| !before.contains(']'))
+        .map(|(_, after)| value(after).into());
+    (value(rest).into(), original)
+}
+
+#[tokio::test]
+async fn mcp_embedded_resource_artifact_is_a_redacted_view_while_the_original_stays_exact() {
+    const CHILD_FLAG: &str = "EVORCH_MCP_EMBEDDED_RESOURCE_FIXTURE";
+    const NAME: &str =
+        "mcp_embedded_resource_artifact_is_a_redacted_view_while_the_original_stays_exact";
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD_FLAG, "1")
+            .env("EVORCH_OUTPUT_DIR", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+    use base64::Engine;
+    let fixture = ["gh", "p_", &"c".repeat(36)].concat();
+    let mut text = String::from("head\n");
+    while text.len() < 16 * 1024 - 11 {
+        text.push_str("ordinary line of the document\n");
+    }
+    text.truncate(16 * 1024 - 11);
+    text.push(' ');
+    text.push_str(&format!("{fixture}\ntail\n"));
+    let redacted = text.replace(&fixture, "[REDACTED:github-token]");
+    let mut blob = vec![0, 0xff, 0xfe];
+    blob.extend_from_slice(fixture.as_bytes());
+    blob.extend_from_slice(&[0, 0, b'e', b'n', b'd']);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+
+    let project = Project::new();
+    let provider = Provider::new(false).await;
+    *project.peer.call_result.lock().unwrap() = Some(json!({
+        "resultType":"complete",
+        "content":[
+            {"type":"resource","resource":{"uri":"file:///document.txt","mimeType":"text/plain","text":text}},
+            {"type":"resource","resource":{"uri":"file:///archive.bin","blob":encoded}}
+        ]
+    }));
+    provider.enqueue(vec![call(READ), call(READ), answer()]);
+    let mut h = harness(&project, &configuration(&provider));
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        h.runtime.event_bus(),
+        project.storage,
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "mcp"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let run = start(&h);
+    let events = through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    let completions: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+                tool_name,
+                output: Some(output),
+                ..
+            }) if tool_name == READ => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completions.len(), 2);
+    for output in &completions {
+        let (artifact, original) = embedded_paths(output, "text");
+        let opened = std::fs::read(&artifact).unwrap();
+        assert!(
+            opened == redacted.as_bytes(),
+            "the shown text artifact is not the redacted view"
+        );
+        let original = original.expect("a changed text view must name its original");
+        assert!(
+            std::fs::read(original).unwrap() == text.as_bytes(),
+            "the original text was not kept exactly"
+        );
+        let (binary, binary_original) = embedded_paths(output, "binary");
+        assert!(binary_original.is_none());
+        assert!(
+            std::fs::read(binary).unwrap() == blob,
+            "binary bytes were not kept exactly"
+        );
+        assert!(!output.contains(&fixture) && !output.contains(&encoded));
+    }
+    writer.flush().unwrap();
+    let read = storage::Database::open(&project.storage_config).unwrap();
+    for row in read.events_all_ordered().unwrap() {
+        if let EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
+            tool_name,
+            output: Some(output),
+            ..
+        }) = &row.event.kind
+            && tool_name == READ
+        {
+            assert!(!output.contains(&fixture) && !output.contains(&encoded));
+        }
+    }
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_frozen(&provider, &requests);
+    assert!(requests.iter().all(|request| {
+        let wire = request.to_string();
+        !wire.contains(&fixture) && !wire.contains(&encoded)
+    }));
+    let tool_messages: Vec<_> = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"] == "tool")
+        .collect();
+    assert_eq!(tool_messages.len(), 2);
+    for tool in tool_messages {
+        let parts = tool["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["text"], tools::result::REDACTION_NOTICE);
+    }
+    provider.assert_drained();
+    stop(&mut h, run).await;
+}
+
 #[tokio::test]
 async fn mcp_multiple_tool_turns_preserve_frozen_wire_and_provider_names() {
     for subscription in [false, true] {
