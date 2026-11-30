@@ -76,7 +76,10 @@ negatives and the deadline-update path (B3-07 and the unit tests named in
 ## Bounds
 
 Failure watchdogs only: navigation event 100 s (the worker's own bound is
-90 s), `BLOCKED` 60 s, exit 74 after the signal 30 s, each death/reap 30 s, the
+90 s). The Chromium worker uses that same budget for its endpoint wait via
+`browser/startup-test-support` (enabled only by `bootstrap-test-support`): this
+cell tests expiry after navigation, not the product's 20 s startup deadline.
+`BLOCKED` 60 s, exit 74 after the signal 30 s, each death/reap 30 s, the
 whole cell 300 s, then 30 s of controller cleanup and 5 s of runtime shutdown.
 The nextest override for this binary is 420 s. Cleanup uses retained pidfds and a
 subreaper controller, never an unbounded `waitid`; it runs after success,

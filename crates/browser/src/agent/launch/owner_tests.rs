@@ -158,11 +158,12 @@ async fn launch_contract_and_cleanup_in_controlled_environment() {
     old.kill().await.unwrap();
     old.wait().await.unwrap();
     drop(ready);
-    let (mut owned, deadline) = Chromium::spawn(exe.clone(), profile, proxy).await.unwrap();
+    let (mut owned, exec_ok) = Chromium::spawn(exe.clone(), profile, proxy).await.unwrap();
     start(&root).await;
     let endpoint = endpoint::read(
         owned.child.as_mut().unwrap().take_stderr().unwrap(),
-        deadline,
+        exec_ok,
+        endpoint::DEFAULT_STARTUP_TIMEOUT,
     )
     .await
     .unwrap();
@@ -212,7 +213,12 @@ async fn launch_contract_and_cleanup_in_controlled_environment() {
     let removed = Watch::new(&path, libc::IN_DELETE_SELF);
     let ready = Watch::new(&root, libc::IN_CLOSE_WRITE);
     let proxy = Proxy::start(Arc::new(Allow)).await.unwrap();
-    let pending = tokio::spawn(Chromium::launch(exe.clone(), profile, proxy));
+    let pending = tokio::spawn(Chromium::launch(
+        exe.clone(),
+        profile,
+        proxy,
+        endpoint::DEFAULT_STARTUP_TIMEOUT,
+    ));
     ready.event(Some("pid")).await;
     let pid: i32 = std::fs::read_to_string(root.join("pid"))
         .unwrap()
@@ -250,7 +256,12 @@ async fn launch_contract_and_cleanup_in_controlled_environment() {
         let removed = Watch::new(&path, libc::IN_DELETE_SELF);
         let ready = Watch::new(&root, libc::IN_CLOSE_WRITE);
         let proxy = Proxy::start(Arc::new(Allow)).await.unwrap();
-        let task = tokio::spawn(Chromium::launch(exe.clone(), profile, proxy));
+        let task = tokio::spawn(Chromium::launch(
+            exe.clone(),
+            profile,
+            proxy,
+            endpoint::DEFAULT_STARTUP_TIMEOUT,
+        ));
         ready.event(Some("pid")).await;
         tree.capture(std::process::id() as i32);
         let pid: i32 = std::fs::read_to_string(root.join("pid"))
