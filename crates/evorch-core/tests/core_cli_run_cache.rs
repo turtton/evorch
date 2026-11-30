@@ -15,7 +15,8 @@
 //! sending it as soon as the question is visible would race the run's second
 //! request (the model's script has no turn for that).
 //!
-//! No test waits for time: every wait is for an event of the core's bus.
+//! The runtime signals when to answer; the host signals when the invocation
+//! result is ready to read.
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -138,6 +139,7 @@ context_window_tokens = 1000000
         .with_event_bus(bus.clone())
         .with_team_writer(bridge.handle())
         .with_sidebar_path(sidebar_path);
+    let gate = service.restart_gate();
     let mut projects = StaticProjects::default();
     projects.insert(&ProjectId::new("project").unwrap(), dir.path().into());
     let host = Arc::new(std::sync::Mutex::new(
@@ -210,12 +212,24 @@ context_window_tokens = 1000000
     loop {
         let event = events.recv().await.expect("the bus is open");
         if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            to: AgentRunPhase::Waiting,
-            waiting: Some(WaitingCause::BlockingQuestions),
+            run_id,
+            to,
+            waiting,
+            reason,
             ..
         }) = event.kind
+            && run_id == started.run.as_str()
         {
-            break;
+            match to {
+                AgentRunPhase::Waiting => {
+                    assert_eq!(waiting, Some(WaitingCause::BlockingQuestions));
+                    break;
+                }
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                    panic!("run ended before waiting for the question: {to:?}, {reason:?}");
+                }
+                AgentRunPhase::Pending | AgentRunPhase::Running => {}
+            }
         }
     }
     let QueryReply::Questions(QuestionsReply::Questions(page)) = client
@@ -249,26 +263,21 @@ context_window_tokens = 1000000
         .await
         .unwrap();
 
-    let finished = loop {
-        let QueryReply::Execution(ExecutionReply::Invocation(view)) = client
-            .query(Query::Execution(ExecutionQuery::GetInvocation(
-                GetInvocation {
-                    invocation: invocation.clone(),
-                },
-            )))
-            .await
-            .unwrap()
-        else {
-            panic!("invocation reply")
-        };
-        if view.state.is_terminal() {
-            break view;
-        }
-        loop {
-            if let EventKind::Lifecycle(_) = events.recv().await.unwrap().kind {
-                break;
-            }
-        }
+    // The host's watcher records the result before releasing this fixture's
+    // sole invocation lease. The run's terminal event can arrive before that
+    // result is visible to GetInvocation, and settlement emits no bus event.
+    let mut invocation_changes = gate.subscribe();
+    while gate.running_invocations() != 0 {
+        invocation_changes.changed().await.unwrap();
+    }
+    let QueryReply::Execution(ExecutionReply::Invocation(finished)) = client
+        .query(Query::Execution(ExecutionQuery::GetInvocation(
+            GetInvocation { invocation },
+        )))
+        .await
+        .unwrap()
+    else {
+        panic!("invocation reply");
     };
     assert_eq!(finished.state, InvocationState::Succeeded, "{finished:?}");
 
