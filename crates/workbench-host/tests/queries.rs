@@ -3153,12 +3153,20 @@ fn plain_question(id: &str, run: &str, title: &str) -> UserQuestion {
 fn long_question_titles_and_creation_order_reach_the_client_whole() {
     let f = Fixture::new();
     f.thread("thread-2", "run-2", "Second");
-    let japanese = format!("{}{}", "あ".repeat(680), "終端");
+    // Mostly Japanese (3 bytes a character), the identifying word last, at 1,025 bytes (one
+    // past the old cut) and at the 2,048-byte maximum.
+    let japanese = |len: usize| {
+        let title = format!("{}ID終端", "あ".repeat((len - "ID終端".len()) / 3));
+        assert_eq!(title.len(), len);
+        title
+    };
+    let over_old_cut = japanese(1025);
+    let at_maximum = japanese(2048);
     let ascii = format!("{}END", "x".repeat(2045));
-    assert!(japanese.len() > 1024 && japanese.len() <= 2048);
     assert_eq!(ascii.len(), 2048);
     let created = [
-        ("q-z", "run-1", japanese.as_str()),
+        ("q-z", "run-1", over_old_cut.as_str()),
+        ("q-y", "run-1", at_maximum.as_str()),
         ("q-m", "run-2", ascii.as_str()),
         ("q-a", "run-1", "short"),
     ];
@@ -3187,11 +3195,11 @@ fn long_question_titles_and_creation_order_reach_the_client_whole() {
         })
         .collect();
     for views in [page.items, snapshot_questions] {
-        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), 4);
         let mut by_creation: Vec<_> = views.iter().collect();
         by_creation.sort_by_key(|q| q.sequence);
         let ids: Vec<_> = by_creation.iter().map(|q| q.id.as_str()).collect();
-        assert_eq!(ids, ["q-z", "q-m", "q-a"]);
+        assert_eq!(ids, ["q-z", "q-y", "q-m", "q-a"]);
         for (id, _, title) in created {
             let view = views.iter().find(|q| q.id.as_str() == id).unwrap();
             assert_eq!(view.title, title, "{id}");

@@ -74,7 +74,7 @@ fn version_mismatch_is_rejected_with_a_direction() {
     let hello = client_hello();
     let newer_core = negotiate(
         &hello,
-        &offer(&core, &[ProtocolVersion(3)], &Capability::ALL),
+        &offer(&core, &[ProtocolVersion(4)], &Capability::ALL),
     )
     .unwrap_err();
     assert_eq!(newer_core.reason, RejectReason::UnsupportedVersion);
@@ -82,7 +82,7 @@ fn version_mismatch_is_rejected_with_a_direction() {
         newer_core.recommended_action,
         RecommendedAction::UpgradeClient
     );
-    assert_eq!(newer_core.supported_versions, [ProtocolVersion(3)]);
+    assert_eq!(newer_core.supported_versions, [ProtocolVersion(4)]);
 
     let mut newer_client = client_hello();
     newer_client.supported_versions = vec![ProtocolVersion(5)];
@@ -862,10 +862,17 @@ fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path()
     let word = "終端";
     const { assert!(MAX_QUESTION_TITLE_BYTES > MAX_TITLE_BYTES) };
     for len in [MAX_TITLE_BYTES + 1, MAX_QUESTION_TITLE_BYTES] {
-        let title = format!("{}{word}", "x".repeat(len - word.len()));
-        assert_eq!(title.len(), len);
-        for frame in frames(titled(title)) {
-            frame.validate(&limits).unwrap();
+        let ascii = format!("{}{word}", "x".repeat(len - word.len()));
+        // Mostly Japanese, three bytes a character, ending in an ASCII ID and the word.
+        let japanese = format!(
+            "{}ID{word}",
+            "あ".repeat((len - "ID".len() - word.len()) / 3)
+        );
+        for title in [ascii, japanese] {
+            assert_eq!(title.len(), len);
+            for frame in frames(titled(title)) {
+                frame.validate(&limits).unwrap();
+            }
         }
     }
     let too_long = format!(

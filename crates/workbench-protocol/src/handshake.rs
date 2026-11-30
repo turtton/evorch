@@ -20,8 +20,11 @@ pub struct ProtocolVersion(pub u32);
 
 impl ProtocolVersion {
     /// The only version this crate speaks. Version 2 routes every request, reply
-    /// and event through a typed namespace; version 1 is not spoken at all.
-    pub const CURRENT: Self = Self(2);
+    /// and event through a typed namespace; version 3 adds the required creation
+    /// order of a question (`QuestionView::sequence`) and of a shell job
+    /// (`ShellJobView::observed_seq`). Earlier versions are not spoken at all, so
+    /// a mismatched core and client fail the handshake instead of the first decode.
+    pub const CURRENT: Self = Self(3);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

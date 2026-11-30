@@ -2087,7 +2087,7 @@ async fn web_workbench_main_flows_in_chromium() {
         .await;
     assert_eq!(
         banner_hidden, true,
-        "no banner on a healthy protocol v2 core"
+        "no banner on a healthy protocol v3 core"
     );
 
     // ---- a core restart: reconnect, then prompt to reload ----

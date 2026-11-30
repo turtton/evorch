@@ -46,7 +46,7 @@ async fn a_rejected_handshake_surfaces_the_core_reason() {
     let rejected = HandshakeRejected {
         reason: RejectReason::UnsupportedVersion,
         message: "too old".into(),
-        supported_versions: vec![ProtocolVersion(2)],
+        supported_versions: vec![ProtocolVersion(3)],
         missing_capabilities: vec![],
         recommended_action: RecommendedAction::UpgradeClient,
     };

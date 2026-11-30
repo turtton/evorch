@@ -370,3 +370,115 @@ fn the_rest_can_be_answered_before_the_oldest() {
     assert_eq!(screen.in_dock("Asked first").len(), 1);
     assert!(screen.in_dock("Asked second").is_empty());
 }
+
+/// A title of exactly `len` bytes that is mostly Japanese: `head`, then 3-byte characters,
+/// then an ASCII ID and a closing word that must survive to the screen.
+fn japanese_title(head: &str, len: usize, end: &str) -> String {
+    let tail = format!("ID終端{end}");
+    let filler = (len - head.len() - tail.len()) / 3;
+    let title = format!("{head}{}{tail}", "あ".repeat(filler));
+    let pad = len - title.len();
+    let title = format!("{head}{}{}{tail}", "あ".repeat(filler), "x".repeat(pad));
+    assert_eq!(title.len(), len);
+    title
+}
+
+// Given: questions whose titles are mostly Japanese and 1,025 bytes (one past the old cut) and
+//        2,048 bytes (the maximum) long, with the identifying words last, as the core's view
+//        carries them (decoded, validated, taken in as a snapshot)
+// When: the card is read to its end
+// Then: the title shown is the whole title and its last word comes into view above the composer
+#[test]
+fn a_japanese_title_of_the_maximum_length_reaches_the_screen_to_its_end() {
+    for len in [1025, 2048] {
+        let end = format!("END-{len}");
+        let title = japanese_title("見出し", len, &end);
+        let sent = question("q-max", &title, &[], 1);
+        sent.validate().unwrap();
+        let mut screen = screen_asking(egui::vec2(900.0, 700.0), vec![]);
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .snapshot(SnapshotItem::Question(sent));
+        screen.harness.run_steps(3);
+        let composer = screen.composer_top();
+        let dock_top = screen.harness.get_by_label("Question for you").rect().min.y;
+        let shown = screen.dock_node(&end);
+        let text = shown.accesskit_node().label().or_else(|| shown.value());
+        assert_eq!(
+            text.as_deref(),
+            Some(title.as_str()),
+            "the title shown is cut at {len} bytes"
+        );
+        let mut reached = false;
+        for _ in 0..40 {
+            let rect = screen.dock_node(&end).rect();
+            if rect.max.y > dock_top + 4.0 && rect.max.y <= composer {
+                reached = true;
+                break;
+            }
+            screen.dock_node("Send answer").scroll_down();
+            screen.harness.run_steps(3);
+        }
+        assert!(
+            reached,
+            "the end of a {len}-byte title never came into view"
+        );
+    }
+}
+
+// Given: two long questions, the older scrolled down to its end
+// When: the older one is answered
+// Then: the next question is shown from its own start, not at the scroll position of the
+//       one before
+#[test]
+fn the_next_long_question_starts_at_its_title_after_the_previous_was_read_to_the_end() {
+    let long = |head: &str, end: &str| {
+        let title = japanese_title(head, 1800, end);
+        assert!(title.len() > 1024);
+        title
+    };
+    let older = question("q-1", &long("FIRST-HEAD", "FIRST-END"), &["choice-a"], 1);
+    let newer = question("q-2", &long("SECOND-HEAD", "SECOND-END"), &["choice-a"], 2);
+    let mut screen = screen_asking(egui::vec2(900.0, 700.0), vec![older.clone(), newer]);
+    screen.harness.run_steps(3);
+    let top = screen.harness.get_by_label("Question for you").rect().min.y;
+    let composer = screen.composer_top();
+
+    let mut reached = false;
+    for _ in 0..40 {
+        if screen.dock_node("FIRST-END").rect().max.y <= composer {
+            reached = true;
+            break;
+        }
+        screen.dock_node("Send answer").scroll_down();
+        screen.harness.run_steps(3);
+    }
+    assert!(reached, "the older title was never read to its end");
+    assert!(
+        screen.harness.get_by_label("Question for you").rect().min.y < top - 20.0,
+        "the older card did not scroll"
+    );
+    screen.dock_node("choice-a").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.dock_node("choice-a").click();
+    screen.harness.run_steps(2);
+    screen.dock_node("Send answer").scroll_to_me();
+    screen.harness.run_steps(3);
+    screen.dock_node("Send answer").click();
+    screen.harness.run_steps(2);
+    assert_eq!(screen.answers_sent().len(), 1);
+
+    screen.confirm(older);
+    assert!(screen.in_dock("FIRST-HEAD").is_empty());
+    let header = screen.harness.get_by_label("Question for you").rect().min.y;
+    let title = screen.dock_node("SECOND-HEAD").rect().min.y;
+    // The card sits lower than before (the button for the rest is gone), never higher: a
+    // header above where the first card began means the area kept its scroll position.
+    assert!(
+        header >= top - 2.0 && title >= header && title < composer,
+        "the next question does not start at its title: header {header} (was {top}), title {title}"
+    );
+}

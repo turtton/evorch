@@ -836,8 +836,15 @@ fn question_dock(
     } else {
         std::slice::from_ref(oldest)
     };
+    // Collapsed, the area is the oldest question's: its scroll offset must not carry over
+    // to the next question once this one is answered, which starts at its own title.
+    let scroll_key = if pane.questions_expanded {
+        (thread.as_str(), None)
+    } else {
+        (thread.as_str(), Some(oldest.id.as_str()))
+    };
     egui::ScrollArea::vertical()
-        .id_salt(("question-dock", thread.as_str()))
+        .id_salt(("question-dock", scroll_key))
         .max_height(max_height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
