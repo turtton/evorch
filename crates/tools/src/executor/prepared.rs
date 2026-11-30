@@ -144,6 +144,7 @@ impl ValidatedToolCall {
                 None => Some("承認ゲートが未設定のため拒否されました"),
                 Some(gate) => match gate
                     .request_for(sandbox::approval::ApprovalRequest {
+                        kind: sandbox::approval::ApprovalWaitKind::Prepared,
                         run_id: &self.ctx.run_id,
                         thread_id: self.ctx.thread_id.as_deref(),
                         tool_name: &self.name,
@@ -160,6 +161,7 @@ impl ValidatedToolCall {
                         Some("承認要求が拒否されました")
                     }
                     ApprovalOutcome::TimedOut => Some("承認応答がタイムアウトしました"),
+                    ApprovalOutcome::Shutdown(shutdown) => return Err(shutdown.into()),
                 },
             },
         };

@@ -17,7 +17,7 @@ use crate::error::ToolError;
 use crate::network_guard::NetworkGuardError;
 use crate::origin::derive_content_origin;
 use crate::post_edit::{PostEditHook, PostEditInput, PostEditOutcome};
-use crate::result::ToolResult;
+use crate::result::{RetryInterruption, ToolResult};
 use crate::sanitize::{escape_control_markers, escape_control_markers_in_value};
 use crate::schema;
 use crate::tool::{BuiltinTool, Permissions, Tool, ToolExecutionMode};
@@ -1085,6 +1085,7 @@ impl ToolExecutor {
                 };
                 match gate
                     .request_for(sandbox::approval::ApprovalRequest {
+                        kind: sandbox::approval::ApprovalWaitKind::ExecutorBody,
                         run_id: &ctx.run_id,
                         thread_id: ctx.thread_id.as_deref(),
                         tool_name,
@@ -1110,6 +1111,7 @@ impl ToolExecutor {
                             "承認応答がタイムアウトしました",
                         );
                     }
+                    ApprovalOutcome::Shutdown(shutdown) => Err(shutdown.into()),
                 }
             }
             Action::AskOnFailure => {
@@ -1117,11 +1119,18 @@ impl ToolExecutor {
                     .tool
                     .execute_with_search_provider(ctx, args.clone(), search_provider)
                     .await;
-                if !is_failure(&first) {
+                if !is_failure(&first) || matches!(first, Err(ToolError::ApprovalShutdown(_))) {
                     first
                 } else if let Some(gate) = &self.gate {
+                    let first_with_interruption =
+                        |first: Result<ToolResult, ToolError>, interruption| {
+                            first
+                                .unwrap_or_else(|error| ToolResult::error(error.agent_message()))
+                                .with_retry_interruption(interruption)
+                        };
                     match gate
                         .request_for(sandbox::approval::ApprovalRequest {
+                            kind: sandbox::approval::ApprovalWaitKind::Retry,
                             run_id: &ctx.run_id,
                             thread_id: ctx.thread_id.as_deref(),
                             tool_name,
@@ -1131,14 +1140,26 @@ impl ToolExecutor {
                         .await
                     {
                         ApprovalOutcome::Approved => {
-                            registered
+                            let retry = registered
                                 .tool
                                 .execute_with_search_provider(ctx, args, search_provider)
-                                .await
+                                .await;
+                            if matches!(retry, Err(ToolError::ApprovalShutdown(_))) {
+                                Ok(first_with_interruption(
+                                    first,
+                                    RetryInterruption::DuringRetry,
+                                ))
+                            } else {
+                                retry
+                            }
                         }
                         ApprovalOutcome::Denied
                         | ApprovalOutcome::TimedOut
                         | ApprovalOutcome::Cancelled => first,
+                        ApprovalOutcome::Shutdown(shutdown) => Ok(first_with_interruption(
+                            first,
+                            RetryInterruption::BeforeRetry(Box::new(shutdown)),
+                        )),
                     }
                 } else {
                     first
@@ -1220,8 +1241,8 @@ impl ToolExecutor {
             call_id: call_id.to_string(),
             is_error: result.map_or(true, |result| result.is_error),
             output: Some(match result {
-                Ok(result) if live => escape_control_markers(&result.content),
-                Ok(result) => result.content.clone(),
+                Ok(result) if live => escape_control_markers(&result.delivery_content()),
+                Ok(result) => result.delivery_content().into_owned(),
                 Err(error) => escape_control_markers(&error.to_string()),
             }),
             detail: result

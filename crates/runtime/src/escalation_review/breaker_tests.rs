@@ -155,6 +155,7 @@ fn describe(decision: &EscalationDecision) -> &str {
     match decision {
         EscalationDecision::Approve => "approved",
         EscalationDecision::Deny { reason } | EscalationDecision::Suspended { reason } => reason,
+        EscalationDecision::Shutdown(_) => panic!("unexpected shutdown"),
     }
 }
 
@@ -499,6 +500,7 @@ async fn critical_human_timeout_or_cancel_does_not_change_streak() {
                     "critical operation",
                     "requested",
                     ShellAccess::Host,
+                    tools::tools::shell_escalation::ShellOperation::Start,
                 )
             },
         ));
@@ -519,6 +521,92 @@ async fn critical_human_timeout_or_cancel_does_not_change_streak() {
         }
         assert_eq!(fixture.denials(&fixture.ctx), 1);
     }
+}
+
+#[tokio::test]
+async fn shutdown_at_review_fallback_is_not_a_denial() {
+    use sandbox::approval::{ApprovalRegistry, ApprovalState, ApprovalWaitKind};
+    use tokio::sync::Notify;
+    for early in [false, true] {
+        let fixture = Fixture::new(true);
+        fixture.deny("earlier decision").await;
+        let mut events = fixture.gate.bus.subscribe();
+        let registry = ApprovalRegistry::for_bus(&fixture.gate.bus);
+        let mut changes = registry.subscribe();
+        let entered = Notify::new();
+        let release = Notify::new();
+        let decision = fixture.gate.arbitrate(
+            &fixture.ctx,
+            "shell escalation",
+            |_| async {
+                entered.notify_one();
+                release.notified().await;
+                Ok((
+                    ReviewVerdict::Deny {
+                        reason: "ask the user instead".into(),
+                    },
+                    None,
+                ))
+            },
+            || {
+                fixture.gate.human(
+                    &fixture.ctx,
+                    "inspection",
+                    "inspect",
+                    ShellAccess::Host,
+                    tools::tools::shell_escalation::ShellOperation::Start,
+                )
+            },
+        );
+        let fence = async {
+            entered.notified().await;
+            if early {
+                let _ = registry.fence_for_shutdown();
+                release.notify_one();
+            } else {
+                release.notify_one();
+                let pending = changes.recv().await.unwrap();
+                assert_eq!(pending.state, ApprovalState::Pending);
+                let _ = registry.fence_for_shutdown();
+                assert_eq!(changes.recv().await.unwrap().state, ApprovalState::Shutdown);
+            }
+        };
+        let (decision, ()) = tokio::join!(decision, fence);
+        assert!(matches!(decision, EscalationDecision::Shutdown(proof)
+            if proof.kind() == ApprovalWaitKind::ShellStart));
+        assert_eq!(fixture.denials(&fixture.ctx), 1);
+        assert!(!events.drain_pending_snapshot().iter().any(|event| {
+            matches!(&event.kind, EventKind::Diagnostic(diagnostic) if diagnostic.detail.starts_with("denied:"))
+        }));
+        assert!(changes.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_auto_review_preserves_real_outcome() {
+    use sandbox::approval::ApprovalRegistry;
+    use tokio::sync::Notify;
+    let fixture = Fixture::new(true);
+    let registry = ApprovalRegistry::for_bus(&fixture.gate.bus);
+    let entered = Notify::new();
+    let release = Notify::new();
+    let decision = fixture.gate.arbitrate(
+        &fixture.ctx,
+        "shell escalation",
+        |_| async {
+            entered.notify_one();
+            release.notified().await;
+            Ok((ReviewVerdict::Approve, None))
+        },
+        || async { panic!("valid non-critical review needs no human fallback") },
+    );
+    let fence = async {
+        entered.notified().await;
+        let _ = registry.fence_for_shutdown();
+        release.notify_one();
+    };
+    let (decision, ()) = tokio::join!(decision, fence);
+    assert!(matches!(decision, EscalationDecision::Approve));
 }
 
 #[tokio::test]

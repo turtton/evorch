@@ -29,6 +29,8 @@ mod mcp_scope;
 mod finish_tests;
 #[cfg(test)]
 mod network_review_tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 #[cfg(test)]
 mod rework_tests {
@@ -643,6 +645,7 @@ enum NetworkGate {
     Reject(ToolResult),
     /// run がキャンセル済み (`finish_cancelled` 呼び出し済み)。
     Cancelled,
+    Shutdown(sandbox::approval::ApprovalShutdown),
 }
 
 /// Returned for a tool call whose arguments were not valid JSON; the tool is not run.
@@ -658,6 +661,45 @@ enum ReadyCall {
     /// without reading the error text, which may echo invalid input values.
     Failed(tools::ToolError),
     Invalid(tools::ToolError),
+    ApprovalShutdown {
+        proof: Box<sandbox::approval::ApprovalShutdown>,
+        joined: Option<lifecycle::JoinedToolTask>,
+    },
+    UnprovenShutdown(ToolResult),
+}
+
+impl ReadyCall {
+    fn joined(self, id: tokio::task::Id, original_call_digest: Option<String>) -> Self {
+        match self {
+            Self::Failed(error) => match &error {
+                tools::ToolError::ApprovalShutdown(proof) => Self::ApprovalShutdown {
+                    proof: proof.clone(),
+                    joined: Some(lifecycle::JoinedToolTask {
+                        id,
+                        original_call_digest,
+                        result: ToolResult::error(error.agent_message()),
+                    }),
+                },
+                _ => Self::Failed(error),
+            },
+            Self::Executed(result) => {
+                use tools::result::RetryInterruption;
+                match result.retry_interruption() {
+                    Some(RetryInterruption::BeforeRetry(proof)) => Self::ApprovalShutdown {
+                        proof: proof.clone(),
+                        joined: Some(lifecycle::JoinedToolTask {
+                            id,
+                            original_call_digest,
+                            result,
+                        }),
+                    },
+                    Some(RetryInterruption::DuringRetry) => Self::UnprovenShutdown(result),
+                    None => Self::Executed(result),
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 struct BatchCall {
@@ -757,6 +799,11 @@ impl LoopState {
         let mut repeated_child = None;
         let mut rule_targets = Vec::new();
         let mut shell_cwds = Vec::new();
+        let provider_batch = self
+            .context
+            .messages
+            .iter()
+            .rposition(|message| message.role == providers::Role::Assistant);
         let mut remaining = tool_uses.into_iter().peekable();
         while remaining.peek().is_some() {
             if self.interrupted().is_none()
@@ -877,6 +924,10 @@ impl LoopState {
                         Some(Ok(call)) => match self.gate_network_tool(&name, &id, &input).await {
                             NetworkGate::Cancelled => return false,
                             NetworkGate::Reject(result) => ReadyCall::Rejected(result),
+                            NetworkGate::Shutdown(proof) => ReadyCall::ApprovalShutdown {
+                                proof: Box::new(proof),
+                                joined: None,
+                            },
                             NetworkGate::Proceed => {
                                 if self.shared.executor.requires_scope_gate(&name)
                                     || self
@@ -906,6 +957,12 @@ impl LoopState {
                                 };
                                 match authorized {
                                     Ok(call) => ReadyCall::Tool(call),
+                                    Err(tools::ToolError::ApprovalShutdown(proof)) => {
+                                        ReadyCall::ApprovalShutdown {
+                                            proof,
+                                            joined: None,
+                                        }
+                                    }
                                     Err(error) => ReadyCall::Invalid(error),
                                 }
                             }
@@ -1125,6 +1182,9 @@ impl LoopState {
                         shell_poll: (name == "shell"
                             && args.get("action").and_then(Value::as_str) == Some("poll"))
                         .then(|| args.clone()),
+                        original_call_digest: provider_batch
+                            .and_then(|batch| self.original_tool_use(batch, &id))
+                            .and_then(|call| storage::recovery::restart::restart_digest(call).ok()),
                     };
                     let mut cancel = self.channels.cancel_rx.clone();
                     let bus = Arc::clone(&self.shared.bus);
@@ -1177,9 +1237,18 @@ impl LoopState {
                         break;
                     };
                     match result {
-                        Ok((task_id, result)) => {
-                            pending.remove(&task_id);
-                            completed.push(result);
+                        Ok((task_id, (index, id, name, input, ready))) => {
+                            let original_call_digest = pending
+                                .remove(&task_id)
+                                .filter(|call| call.index == index && call.id == id)
+                                .and_then(|call| call.original_call_digest);
+                            completed.push((
+                                index,
+                                id,
+                                name,
+                                input,
+                                ready.joined(task_id, original_call_digest),
+                            ));
                         }
                         Err(error) => {
                             if let Some(lifecycle::PendingCall {
@@ -1237,6 +1306,16 @@ impl LoopState {
                 // wave's results are recorded.
                 let mut stalled = None;
                 for (_, id, name, input, ready) in completed {
+                    if let ReadyCall::UnprovenShutdown(result) = ready {
+                        self.context.unproven_shutdown = true;
+                        self.context.push_tool_result(id, result);
+                        self.publish_message_count();
+                        continue;
+                    }
+                    if let ReadyCall::ApprovalShutdown { proof, joined } = ready {
+                        self.record_shutdown_approval(id, &name, &proof, provider_batch, joined);
+                        continue;
+                    }
                     if let ReadyCall::LifecycleSkipped(reason) = ready {
                         self.record_skipped_lifecycle_call(id, &name, reason);
                         continue;
@@ -1746,6 +1825,11 @@ impl LoopState {
                 }
                 let gate = ApprovalGate::new(Arc::clone(&self.shared.bus), WEB_APPROVAL_TIMEOUT);
                 let approval_run = self.task.run_id.to_string();
+                let kind = if self.shared.executor.requires_scope_gate(name) {
+                    sandbox::approval::ApprovalWaitKind::McpScope
+                } else {
+                    sandbox::approval::ApprovalWaitKind::NetworkScope
+                };
                 let outcome = tokio::select! {
                     biased;
                     changed = self.channels.cancel_rx.changed() => {
@@ -1755,9 +1839,10 @@ impl LoopState {
                         }
                         return self.reject_network_call(name, call_id, input, "user_review", "approval wait was interrupted");
                     }
-                    outcome = gate.request_for(sandbox::approval::ApprovalRequest { run_id: &approval_run, thread_id: self.thread_id.as_deref(), tool_name: name, call_id, input: Some(input.clone()) }) => outcome,
+                    outcome = gate.request_for(sandbox::approval::ApprovalRequest { kind, run_id: &approval_run, thread_id: self.thread_id.as_deref(), tool_name: name, call_id, input: Some(input.clone()) }) => outcome,
                 };
                 match outcome {
+                    ApprovalOutcome::Shutdown(proof) => NetworkGate::Shutdown(proof),
                     ApprovalOutcome::Approved => {
                         self.audit_network_call(
                             name,

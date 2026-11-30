@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use catalog::ModelCatalog;
 use event_bus::EventBus;
-use sandbox::approval::{ApprovalGate, ApprovalOutcome};
+use sandbox::approval::{ApprovalGate, ApprovalOutcome, ApprovalWaitKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use storage::eval_sample::{Check, CheckScope, EvalSample, SampleKind, SourceRef};
@@ -179,18 +179,33 @@ pub fn tools_with_service(
     (tools, monitor, lifecycle)
 }
 
+enum ProtectedOperation {
+    Start,
+    ApplyConfig,
+}
+
+enum ApprovalFailure {
+    Declined(String),
+    Shutdown(ToolError),
+}
+
 /// Show `summary` to the user as an approval request and wait for the answer.
 /// Only the user resolves it, so the model cannot start or write anything alone.
 async fn ask(
     shared: &Shared,
     ctx: &ToolExecutionContext,
-    tool: &str,
+    operation: ProtectedOperation,
     summary: String,
-) -> Result<(), String> {
+) -> Result<(), ApprovalFailure> {
+    let (tool, kind) = match operation {
+        ProtectedOperation::Start => ("eval_start", ApprovalWaitKind::EvalStart),
+        ProtectedOperation::ApplyConfig => ("eval_apply_config", ApprovalWaitKind::EvalApplyConfig),
+    };
     let call_id = ctx.call_id.as_deref().unwrap_or(tool);
     let input = json!({"kind": tool, "summary": summary});
     match ApprovalGate::new(Arc::clone(&shared.context.bus), APPROVAL_TIMEOUT)
         .request_for(sandbox::approval::ApprovalRequest {
+            kind,
             run_id: &ctx.run_id,
             thread_id: ctx.thread_id.as_deref(),
             tool_name: tool,
@@ -200,10 +215,20 @@ async fn ask(
         .await
     {
         ApprovalOutcome::Approved => Ok(()),
-        ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => Err("the user declined".into()),
-        ApprovalOutcome::TimedOut => Err(format!(
+        ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => {
+            Err(ApprovalFailure::Declined("the user declined".into()))
+        }
+        ApprovalOutcome::TimedOut => Err(ApprovalFailure::Declined(format!(
             "the user did not answer within {} minutes",
             APPROVAL_TIMEOUT.as_secs() / 60
+        ))),
+        ApprovalOutcome::Shutdown(shutdown) => Err(ApprovalFailure::Shutdown(
+            if ctx.call_id.is_some() {
+                shutdown
+            } else {
+                shutdown.without_call_binding()
+            }
+            .into(),
         )),
     }
 }

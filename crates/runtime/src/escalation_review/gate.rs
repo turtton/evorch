@@ -8,7 +8,7 @@ use std::{
 use config::EscalationApproval;
 use event_bus::event::{ESCALATION_VERDICT_YOLO, diagnostic_codes};
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus};
-use sandbox::approval::{ApprovalGate, ApprovalOutcome};
+use sandbox::approval::{ApprovalGate, ApprovalOutcome, ApprovalWaitKind};
 use tools::{
     ToolExecutionContext,
     tools::shell_escalation::{
@@ -99,6 +99,7 @@ impl SandboxEscalationGate {
         command: &str,
         justification: &str,
         access: ShellAccess,
+        operation: tools::tools::shell_escalation::ShellOperation,
     ) -> EscalationDecision {
         let kind = match access {
             ShellAccess::Host => "shell_escalation",
@@ -106,12 +107,17 @@ impl SandboxEscalationGate {
         };
         let call_id = ctx.call_id.as_deref().unwrap_or_default();
         match ApprovalGate::new(self.bus.clone(), self.human_timeout).request_for(sandbox::approval::ApprovalRequest {
+            kind: match operation {
+                tools::tools::shell_escalation::ShellOperation::Start => ApprovalWaitKind::ShellStart,
+                tools::tools::shell_escalation::ShellOperation::StdinOrClose => ApprovalWaitKind::ShellStdinOrClose,
+            },
             run_id: &ctx.run_id, thread_id: ctx.thread_id.as_deref(), tool_name: "shell", call_id,
             input: Some(serde_json::json!({"command":command, "justification":justification, "kind":kind})),
         }).await {
             ApprovalOutcome::Approved => EscalationDecision::Approve,
             ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => EscalationDecision::Deny { reason: "shell escalation denied by user".into() },
             ApprovalOutcome::TimedOut => EscalationDecision::Deny { reason: "shell escalation approval timed out".into() },
+            ApprovalOutcome::Shutdown(shutdown) => EscalationDecision::Shutdown(shutdown),
         }
     }
 
@@ -139,6 +145,7 @@ impl SandboxEscalationGate {
         }
         match ApprovalGate::new(self.bus.clone(), self.human_timeout)
             .request_for(sandbox::approval::ApprovalRequest {
+                kind: ApprovalWaitKind::FileOperation,
                 run_id: &ctx.run_id,
                 thread_id: ctx.thread_id.as_deref(),
                 tool_name: &request.tool,
@@ -154,6 +161,7 @@ impl SandboxEscalationGate {
             ApprovalOutcome::TimedOut => EscalationDecision::Deny {
                 reason: "file access escalation approval timed out".into(),
             },
+            ApprovalOutcome::Shutdown(shutdown) => EscalationDecision::Shutdown(shutdown),
         }
     }
 
@@ -339,6 +347,9 @@ impl SandboxEscalationGate {
                 }
             }
         };
+        if matches!(decision, EscalationDecision::Shutdown(_)) {
+            return decision;
+        }
         // Environmental invalidation neither counts a denial nor resets the
         // streak, regardless of the model's or human's final answer.
         let link_changed = match watch.noted() {
@@ -399,6 +410,7 @@ impl SandboxEscalationGate {
                 // Environment failures, critical handoffs, and approvals voided
                 // by a context change neither count nor reset.
                 (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }, None) => {}
+                (EscalationDecision::Shutdown(_), _) => {}
             }
         }
         match &decision {
@@ -409,6 +421,7 @@ impl SandboxEscalationGate {
                     DiagnosticSeverity::Warning,
                     &format!("denied: {reason}"),
                 ),
+            EscalationDecision::Shutdown(_) => {}
         }
         decision
     }
@@ -502,6 +515,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 cwd,
                 workspace_root: None,
                 access,
+                operation: tools::tools::shell_escalation::ShellOperation::Start,
             },
         )
         .await
@@ -545,7 +559,7 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 }
                 verdict.map(|verdict| (verdict, stamp))
             },
-            || self.human(ctx, command, justification, access),
+            || self.human(ctx, command, justification, access, execution.operation),
             watch,
         )
         .await

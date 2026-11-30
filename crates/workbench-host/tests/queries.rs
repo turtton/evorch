@@ -569,16 +569,19 @@ fn approval_decision_uses_registry_cas_and_emits_changed_with_ingress_provenance
     let mut f = Fixture::new();
     let mut sub = f.subscribe();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
-    let approval = registry.register(
-        ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some("thread-1"),
-            tool_name: "shell",
-            call_id: "call",
-            input: Some(serde_json::json!({"command":"echo hi"})),
-        },
-        Duration::from_secs(3600),
-    );
+    let approval = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "call",
+                input: Some(serde_json::json!({"command":"echo hi"})),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let QueryReply::Approvals(ApprovalsReply::Approvals(page)) =
         f.query(Query::Approvals(ApprovalsQuery::ListApprovals(pending())))
     else {
@@ -627,7 +630,10 @@ fn approval_decision_uses_registry_cas_and_emits_changed_with_ingress_provenance
     f.host
         .handle_command(command.clone(), common::web())
         .unwrap();
-    assert_eq!(f.rt.block_on(approval.wait()), ApprovalState::Approved);
+    assert_eq!(
+        f.rt.block_on(approval.wait()),
+        sandbox::approval::ApprovalOutcome::Approved
+    );
     assert_eq!(
         f.host
             .handle_command(command, common::cli())
@@ -2034,16 +2040,19 @@ fn approval_registered_and_decided_between_refreshes_still_emits_changed() {
         let mut f = Fixture::with_runtime(rt);
         let mut sub = f.subscribe();
         let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
-        let approval = registry.register(
-            ApprovalRequest {
-                run_id: "run-1",
-                thread_id: Some("thread-1"),
-                tool_name: "shell",
-                call_id: "immediate",
-                input: None,
-            },
-            Duration::from_secs(3600),
-        );
+        let approval = registry
+            .register(
+                ApprovalRequest {
+                    kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                    run_id: "run-1",
+                    thread_id: Some("thread-1"),
+                    tool_name: "shell",
+                    call_id: "immediate",
+                    input: None,
+                },
+                Duration::from_secs(3600),
+            )
+            .unwrap();
         let pending = registry.get(approval.id()).unwrap();
         if web {
             f.host
@@ -2088,7 +2097,10 @@ fn approval_registered_and_decided_between_refreshes_still_emits_changed() {
                 workbench_protocol::envelope::Surface::Desktop
             }
         );
-        assert_eq!(f.rt.block_on(approval.wait()), ApprovalState::Approved);
+        assert_eq!(
+            f.rt.block_on(approval.wait()),
+            sandbox::approval::ApprovalOutcome::Approved
+        );
     }
 }
 
@@ -2513,16 +2525,19 @@ fn complete_approval_input_chunks_bind_identity_and_recheck_resolution() {
     let mut f = current_thread_fixture();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
     let input = serde_json::json!({"command":"あ".repeat(35_000)});
-    let ticket = registry.register(
-        ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some("thread-1"),
-            tool_name: "shell",
-            call_id: "large",
-            input: Some(input.clone()),
-        },
-        Duration::from_secs(3600),
-    );
+    let ticket = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "large",
+                input: Some(input.clone()),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let mut request = approval_input_request(&ticket);
     let QueryReply::Approvals(ApprovalsReply::Approvals(list)) =
         f.query(Query::Approvals(ApprovalsQuery::ListApprovals(pending())))
@@ -2615,7 +2630,10 @@ fn complete_approval_input_chunks_bind_identity_and_recheck_resolution() {
         ),
         ErrorCode::AlreadyResolved
     );
-    assert_eq!(f.rt.block_on(ticket.wait()), ApprovalState::Denied);
+    assert_eq!(
+        f.rt.block_on(ticket.wait()),
+        sandbox::approval::ApprovalOutcome::Denied
+    );
 }
 
 #[test]
@@ -2623,16 +2641,19 @@ fn approval_input_and_decisions_preserve_the_shared_thread_and_run_tombstone_fen
     for thread_deleted in [true, false] {
         let mut f = current_thread_fixture();
         let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
-        let ticket = registry.register(
-            ApprovalRequest {
-                run_id: "run-1",
-                thread_id: Some("thread-1"),
-                tool_name: "shell",
-                call_id: "thread-deletion",
-                input: Some(serde_json::json!({"command":"must not execute"})),
-            },
-            Duration::from_secs(3600),
-        );
+        let ticket = registry
+            .register(
+                ApprovalRequest {
+                    kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                    run_id: "run-1",
+                    thread_id: Some("thread-1"),
+                    tool_name: "shell",
+                    call_id: "thread-deletion",
+                    input: Some(serde_json::json!({"command":"must not execute"})),
+                },
+                Duration::from_secs(3600),
+            )
+            .unwrap();
         let mut tombstones = storage::thread_retention::TombstoneSet::default();
         if thread_deleted {
             tombstones.threads.insert("thread-1".into());
@@ -2689,16 +2710,19 @@ fn approval_input_rejects_expired_cancelled_oversized_and_deleted_entries() {
     let f = current_thread_fixture();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
     let register = |input, timeout| {
-        registry.register(
-            ApprovalRequest {
-                run_id: "run-1",
-                thread_id: Some("thread-1"),
-                tool_name: "shell",
-                call_id: "input",
-                input,
-            },
-            timeout,
-        )
+        registry
+            .register(
+                ApprovalRequest {
+                    kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                    run_id: "run-1",
+                    thread_id: Some("thread-1"),
+                    tool_name: "shell",
+                    call_id: "input",
+                    input,
+                },
+                timeout,
+            )
+            .unwrap()
     };
     let expired = register(Some(serde_json::json!("input")), Duration::ZERO);
     assert_eq!(
@@ -2782,16 +2806,19 @@ fn snapshot_query_reads_every_frozen_item_after_connection_closure() {
     };
     f.store.handle().create_user_question(&q).unwrap();
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
-    let _approval = registry.register(
-        ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some("thread-1"),
-            tool_name: "shell",
-            call_id: "snapshot",
-            input: Some(serde_json::json!({"command":"echo hi"})),
-        },
-        Duration::from_secs(3600),
-    );
+    let _approval = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "snapshot",
+                input: Some(serde_json::json!({"command":"echo hi"})),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let sub = f.subscribe();
     let id = sub.started.snapshot_id.clone().unwrap();
     let high_water = sub.started.high_water;
@@ -2973,16 +3000,19 @@ fn approval_input_masks_before_chunking_and_accepts_exactly_one_mib() {
     let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
     let secret = format!("sk-{}", "a".repeat(32));
     let raw = serde_json::json!(format!("{} {secret}", "x".repeat(65_520)));
-    let ticket = registry.register(
-        ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some("thread-1"),
-            tool_name: "shell",
-            call_id: "mask",
-            input: Some(raw),
-        },
-        Duration::from_secs(3600),
-    );
+    let ticket = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "mask",
+                input: Some(raw),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let mut request = approval_input_request(&ticket);
     let mut complete = String::new();
     loop {
@@ -2997,16 +3027,19 @@ fn approval_input_masks_before_chunking_and_accepts_exactly_one_mib() {
     }
     assert!(!complete.contains(&secret));
     assert!(complete.contains("[REDACTED:openai-style-key]"));
-    let largest = registry.register(
-        ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some("thread-1"),
-            tool_name: "shell",
-            call_id: "maximum",
-            input: Some(serde_json::json!("a".repeat(1024 * 1024 - 2))),
-        },
-        Duration::from_secs(3600),
-    );
+    let largest = registry
+        .register(
+            ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                tool_name: "shell",
+                call_id: "maximum",
+                input: Some(serde_json::json!("a".repeat(1024 * 1024 - 2))),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let QueryReply::Approvals(ApprovalsReply::ApprovalInput(chunk)) = f.query(Query::Approvals(
         ApprovalsQuery::GetApprovalInput(approval_input_request(&largest)),
     )) else {

@@ -318,16 +318,19 @@ async fn approval_authority_retains_without_any_live_run() {
     let mut host = open(&dir, Arc::new(Model::default())).await;
     tokio::time::pause();
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&host.runtime.event_bus());
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: "not-loaded",
-            thread_id: None,
-            tool_name: "shell",
-            call_id: "needs-confirmation",
-            input: None,
-        },
-        std::time::Duration::from_secs(60),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "not-loaded",
+                thread_id: None,
+                tool_name: "shell",
+                call_id: "needs-confirmation",
+                input: None,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
     assert!(host.busy());
     drop(pending);
     assert!(

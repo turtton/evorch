@@ -259,6 +259,26 @@ fn estimates_multiply_each_original_cost_by_its_replays() {
 }
 
 #[tokio::test]
+async fn shutdown_eval_start_approval() {
+    for early in [false, true] {
+        let fixture = Fixture::new();
+        fixture.with_routes();
+        fixture.thread("thread-1").await;
+        fixture.pin("thread-1", "skipped the failing test").await;
+        fixture
+            .shutdown_during_approval(
+                "eval_start",
+                json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 2}),
+                ApprovalWaitKind::EvalStart,
+                early,
+            )
+            .await;
+        assert!(!fixture.user.path().join("eval").exists());
+        assert_eq!(fixture.pending_notices(), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_declined_evaluation_starts_nothing() {
     // Given: a pinned sample whose original cost $2.
     let fixture = Fixture::new();

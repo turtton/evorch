@@ -581,16 +581,19 @@ async fn desktop_and_web_share_images_order_questions_approvals_and_runs_outlive
         Surface::Web
     );
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&bus);
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: &run.to_string(),
-            thread_id: Some("t"),
-            tool_name: "shell",
-            call_id: "call",
-            input: Some(serde_json::json!({"command":"true"})),
-        },
-        Duration::from_secs(3600),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: &run.to_string(),
+                thread_id: Some("t"),
+                tool_name: "shell",
+                call_id: "call",
+                input: Some(serde_json::json!({"command":"true"})),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let query = Query::Approvals(ApprovalsQuery::ListApprovals(PendingQuery {
         thread: Some(ThreadId::new("t").unwrap()),
         pending_only: true,
@@ -618,7 +621,7 @@ async fn desktop_and_web_share_images_order_questions_approvals_and_runs_outlive
     .await;
     assert_eq!(
         pending.wait().await,
-        sandbox::approval::ApprovalState::Approved
+        sandbox::approval::ApprovalOutcome::Approved
     );
     assert_eq!(
         registry

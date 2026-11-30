@@ -14,9 +14,10 @@ pub(crate) fn registry_error(error: ApprovalError) -> WorkbenchError {
         ApprovalError::RevisionMismatch { .. } => {
             (ErrorCode::StaleRevision, "approval revision changed")
         }
-        ApprovalError::AlreadyDecided(_) | ApprovalError::Expired | ApprovalError::Cancelled => {
-            (ErrorCode::AlreadyResolved, "approval is no longer pending")
-        }
+        ApprovalError::AlreadyDecided(_)
+        | ApprovalError::Expired
+        | ApprovalError::Cancelled
+        | ApprovalError::Shutdown => (ErrorCode::AlreadyResolved, "approval is no longer pending"),
         ApprovalError::InputTooLarge { .. } => {
             (ErrorCode::LimitExceeded, "approval input exceeds 1 MiB")
         }

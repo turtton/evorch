@@ -426,7 +426,9 @@ pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
             RegistryState::Pending => ApprovalState::Pending,
             RegistryState::Approved => ApprovalState::Approved,
             RegistryState::Denied => ApprovalState::Denied,
-            RegistryState::Expired | RegistryState::Cancelled => ApprovalState::Expired,
+            RegistryState::Expired | RegistryState::Cancelled | RegistryState::Shutdown => {
+                ApprovalState::Expired
+            }
         },
         decided_by: a
             .decided_by

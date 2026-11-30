@@ -1,6 +1,10 @@
 use super::*;
 use crate::quiesce::{ForceRequest, LifecycleInterrupt};
-use crate::restore::lifecycle::LifecycleReceipt;
+use crate::restore::lifecycle::{
+    JoinedShutdownOutcome, LifecycleReceipt, ShutdownDispatchJoin, ShutdownOperation,
+};
+use providers::ContentBlock;
+use sandbox::approval::{ApprovalRegistry, ApprovalShutdown, ApprovalWaitKind};
 use tokio::sync::watch;
 
 pub(super) struct PendingCall {
@@ -10,6 +14,13 @@ pub(super) struct PendingCall {
     /// Original input for ordinary error handling, not tool dispatch.
     pub(super) input: Value,
     pub(super) shell_poll: Option<Value>,
+    pub(super) original_call_digest: Option<String>,
+}
+
+pub(super) struct JoinedToolTask {
+    pub(super) id: tokio::task::Id,
+    pub(super) original_call_digest: Option<String>,
+    pub(super) result: ToolResult,
 }
 
 /// Dispatched work always drains through its original owner. The watch is
@@ -83,6 +94,98 @@ impl WaveInterrupts {
 }
 
 impl LoopState {
+    pub(super) fn original_tool_use(&self, batch: usize, id: &str) -> Option<&ContentBlock> {
+        let mut uses =
+            self.context.messages.get(batch)?.content.iter().filter(
+                |block| matches!(block, ContentBlock::ToolUse { id: call, .. } if call == id),
+            );
+        let call = uses.next()?;
+        uses.next().is_none().then_some(call)
+    }
+
+    fn shutdown_approval_owner(&self, id: &str, proof: &ApprovalShutdown) -> Option<u64> {
+        let execution = self.runtime()?.execution_snapshot(self.task.run_id).ok()?;
+        let registry = ApprovalRegistry::existing(&self.shared.bus)?;
+        (execution.publication().incarnation() == self.task.publication.incarnation()
+            && proof.belongs_to(
+                &registry,
+                &execution.approvals,
+                &self.task.run_id.to_string(),
+                id,
+            ))
+        .then(|| execution.approvals.evidence_generation())
+    }
+
+    pub(super) fn record_shutdown_approval(
+        &mut self,
+        id: String,
+        name: &str,
+        proof: &ApprovalShutdown,
+        batch: Option<usize>,
+        joined: Option<JoinedToolTask>,
+    ) {
+        use JoinedShutdownOutcome::*;
+        let before_effect = |operation| Some(InterruptedBeforeEffect { operation });
+        let outcome = match proof.kind() {
+            ApprovalWaitKind::Prepared
+            | ApprovalWaitKind::NetworkScope
+            | ApprovalWaitKind::McpScope => None,
+            ApprovalWaitKind::ShellStart => before_effect(ShutdownOperation::ShellStart),
+            ApprovalWaitKind::ShellStdinOrClose => {
+                before_effect(ShutdownOperation::ShellStdinOrClose)
+            }
+            ApprovalWaitKind::FileOperation => before_effect(ShutdownOperation::FileOperation),
+            ApprovalWaitKind::ExecutorBody => before_effect(ShutdownOperation::ExecutorBody),
+            ApprovalWaitKind::EvalStart => before_effect(ShutdownOperation::EvalStart),
+            ApprovalWaitKind::EvalApplyConfig => before_effect(ShutdownOperation::EvalApplyConfig),
+            ApprovalWaitKind::Retry => Some(FirstAttemptCompletedRetryInterrupted),
+        };
+        let execution_attempt = self.shutdown_approval_owner(&id, proof);
+        if outcome.is_none()
+            && joined.is_none()
+            && execution_attempt.is_some()
+            && batch
+                .and_then(|index| self.original_tool_use(index, &id))
+                .is_some()
+        {
+            self.record_skipped_lifecycle_call(id, name, LifecycleInterrupt::Shutdown);
+            return;
+        }
+
+        let (dispatch, result) = match joined {
+            Some(join) => (
+                join.original_call_digest.map(|digest| (join.id, digest)),
+                join.result,
+            ),
+            None => (None, ToolResult::error(tools::result::BEFORE_EFFECT)),
+        };
+        self.ledger_tool_completed(name, &id, &result);
+        // Hash the block as actually appended to history, after output
+        // limiting, control-marker escaping, and redaction.
+        self.context.push_tool_result(&id, result);
+        let evidence = (|| {
+            let batch = batch?;
+            let call = self.original_tool_use(batch, &id)?;
+            let result = self.context.messages.last()?.content.first()?;
+            ShutdownDispatchJoin::observed(
+                self.task.run_id,
+                self.task.publication.incarnation(),
+                execution_attempt?,
+                u64::try_from(batch).ok()?.checked_add(1)?,
+                dispatch?,
+                outcome?,
+                (call, result),
+            )
+        })();
+        if let Some((join, receipt)) = evidence {
+            self.context.provenance.shutdown_dispatch_joins.push(join);
+            self.context.provenance.lifecycle_receipts.push(receipt);
+        } else {
+            self.context.unproven_shutdown = true;
+        }
+        self.publish_message_count();
+    }
+
     pub(crate) fn active_lifecycle_interrupt(&self) -> Option<ForceRequest> {
         if self.interrupted().is_some() {
             return None;

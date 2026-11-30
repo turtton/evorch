@@ -451,21 +451,24 @@ async fn approval_requests_are_denied_and_escalation_denials_recorded() {
     };
 
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&bus);
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: "root",
-            thread_id: Some("thread"),
-            tool_name: "web_fetch",
-            call_id: "approval-1",
-            input: Some(serde_json::json!({"url":"https://example.com"})),
-        },
-        std::time::Duration::from_secs(300),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "root",
+                thread_id: Some("thread"),
+                tool_name: "web_fetch",
+                call_id: "approval-1",
+                input: Some(serde_json::json!({"url":"https://example.com"})),
+            },
+            std::time::Duration::from_secs(300),
+        )
+        .unwrap();
     let token = pending.id().value.clone();
     observed.observe(&events.recv().await.unwrap(), &bus);
     assert_eq!(
         pending.wait().await,
-        sandbox::approval::ApprovalState::Denied
+        sandbox::approval::ApprovalOutcome::Denied
     );
     // When: a real approval request and a denied escalation are observed.
     for kind in [

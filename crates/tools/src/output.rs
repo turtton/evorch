@@ -25,6 +25,8 @@ pub const FULL_CONTENT_BYTES: usize = 1024 * 1024;
 const SLOTS: usize = 64;
 const TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const MARKER: &str = "\n[Output artifact: ";
+const RESULT_BYTES: usize = PREVIEW_BYTES + 2048;
+const RESULT_LINES: usize = PREVIEW_LINES + 8;
 
 pub(crate) fn artifact_path(result: &ToolResult) -> Option<&str> {
     result
@@ -325,7 +327,7 @@ pub(crate) fn limit_result_with_structured_escaping(
         .detail
         .as_ref()
         .is_some_and(|detail| detail.get("output_artifact").is_some());
-    if exceeds_result_limit(&result.content) {
+    if exceeds_delivery_limit(&result) {
         if already_cut {
             // Only a long reference can push it over the ceiling. Drop the head of the
             // preview, so the reference at its end survives.
@@ -385,8 +387,34 @@ pub(crate) fn limit_result_with_structured_escaping(
     result
 }
 
-pub(crate) fn exceeds_result_limit(text: &str) -> bool {
-    text.len() > PREVIEW_BYTES + 2048 || text.lines().count() > PREVIEW_LINES + 8
+fn exceeds_result_limit(text: &str) -> bool {
+    text.len() > RESULT_BYTES || text.lines().count() > RESULT_LINES
+}
+
+pub(crate) fn exceeds_delivery_limit(result: &ToolResult) -> bool {
+    let body = &result.content;
+    match result.retry_notice() {
+        // Test the same budget as delivery, but capture only the first
+        // attempt's output; the explanation is not part of that output.
+        Some(notice) => retry_preview(body, notice).len() < body.len(),
+        None => exceeds_result_limit(body),
+    }
+}
+
+fn retry_preview<'a>(body: &'a str, notice: &str) -> &'a str {
+    tail_within(body, RESULT_BYTES - notice.len() - 1, RESULT_LINES - 2)
+}
+
+pub(crate) fn with_retry_notice(preview: &str, notice: &str) -> String {
+    // Trim only the displayed preview, not the stored artifact. Leave the
+    // artifact reference at the end where readers expect it.
+    let kept = retry_preview(preview, notice);
+    if let Some(reference) = artifact_reference(kept) {
+        let before = &kept[..kept.len() - reference.len()];
+        format!("{before}{notice}\n{reference}")
+    } else {
+        format!("{kept}\n{notice}")
+    }
 }
 
 pub(crate) fn artifact_result(
@@ -454,7 +482,11 @@ pub(crate) fn shared_cap(mut lengths: Vec<usize>, budget: usize) -> usize {
 }
 
 fn tail_preview(text: &str) -> &str {
-    let mut start = text.len().saturating_sub(PREVIEW_BYTES);
+    tail_within(text, PREVIEW_BYTES, PREVIEW_LINES)
+}
+
+fn tail_within(text: &str, bytes: usize, newlines: usize) -> &str {
+    let mut start = text.len().saturating_sub(bytes);
     while !text.is_char_boundary(start) {
         start += 1;
     }
@@ -464,7 +496,7 @@ fn tail_preview(text: &str) -> &str {
         if ch == '\n' {
             count += 1;
         }
-        if count > PREVIEW_LINES {
+        if count > newlines {
             return &text[index + 1..];
         }
     }

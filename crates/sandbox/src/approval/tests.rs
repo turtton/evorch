@@ -5,6 +5,7 @@ use std::task::Poll;
 
 fn request<'a>(run: &'a str, call: &'a str) -> ApprovalRequest<'a> {
     ApprovalRequest {
+        kind: ApprovalWaitKind::Prepared,
         run_id: run,
         thread_id: Some("thread-1"),
         tool_name: "shell",
@@ -13,7 +14,9 @@ fn request<'a>(run: &'a str, call: &'a str) -> ApprovalRequest<'a> {
     }
 }
 fn register(registry: &Arc<ApprovalRegistry>) -> PendingApproval {
-    registry.register(request("run-1", "same-call"), Duration::from_secs(60))
+    registry
+        .register(request("run-1", "same-call"), Duration::from_secs(60))
+        .unwrap()
 }
 fn decide(
     registry: &ApprovalRegistry,
@@ -21,6 +24,114 @@ fn decide(
     decision: ApprovalDecision,
 ) -> Result<ApprovalSnapshot, ApprovalError> {
     registry.resolve(id, 1, decision, ApprovalProvenance::DESKTOP)
+}
+
+fn outcome_for(decision: ApprovalDecision) -> ApprovalOutcome {
+    match decision {
+        ApprovalDecision::Approve => ApprovalOutcome::Approved,
+        ApprovalDecision::Deny => ApprovalOutcome::Denied,
+    }
+}
+
+#[tokio::test]
+async fn shutdown_approval_wait_kinds_are_covered() {
+    use ApprovalWaitKind::*;
+
+    for kind in [
+        Prepared,
+        NetworkScope,
+        McpScope,
+        ShellStart,
+        ShellStdinOrClose,
+        FileOperation,
+        ExecutorBody,
+        Retry,
+        EvalStart,
+        EvalApplyConfig,
+    ] {
+        let bus = Arc::new(EventBus::new(16));
+        let registry = ApprovalRegistry::for_bus(&bus);
+        let gate = ApprovalGate::new(bus.clone(), Duration::from_secs(60));
+        let owner = Arc::new(ApprovalOwner::default());
+        registry.bind_run("run-1", None, &owner);
+        let mut notifications = bus.subscribe();
+        let mut changes = registry.subscribe();
+        let request = || ApprovalRequest {
+            kind,
+            ..request("run-1", "call")
+        };
+
+        let registered = registry
+            .register(request(), Duration::from_secs(60))
+            .unwrap();
+        let old_id = registered.id().clone();
+        assert_eq!(changes.recv().await.unwrap().state, ApprovalState::Pending);
+        let _ = notifications.recv().await.unwrap();
+        let fence = registry.fence_for_shutdown();
+        assert!(fence.belongs_to(&gate.registry()));
+        let ended = changes.recv().await.unwrap();
+        assert_eq!(ended.id, old_id);
+        assert_eq!(ended.revision, 2);
+        assert_eq!(ended.state, ApprovalState::Shutdown);
+        assert_eq!(ended.decided_by, None);
+        assert_eq!(
+            decide(&registry, &old_id, ApprovalDecision::Approve).unwrap_err(),
+            ApprovalError::Shutdown
+        );
+
+        // The registered waiter and the late caller both get the typed result;
+        // only the former ever had a token or a pending notification.
+        for outcome in [registered.wait().await, gate.request_for(request()).await] {
+            let ApprovalOutcome::Shutdown(proof) = outcome else {
+                panic!("expected shutdown: {kind:?}");
+            };
+            assert_eq!(proof.kind(), kind);
+            assert!(proof.belongs_to(&registry, &owner, "run-1", "call"));
+            assert!(!proof.belongs_to(&registry, &owner, "run-1", "other-call"));
+        }
+        assert!(registry.fence_for_shutdown().belongs_to(&registry));
+        assert!(registry.list_pending(None, PAGE_MAX).is_empty());
+        assert!(changes.try_recv().is_err());
+        assert!(notifications.drain_pending_snapshot().is_empty());
+
+        // A new core requires a fresh request and a new decision, even for the
+        // same call ID. The old token and old fence are not its authority.
+        let next_bus = Arc::new(EventBus::new(16));
+        let next = ApprovalRegistry::for_bus(&next_bus);
+        assert!(!fence.belongs_to(&next));
+        assert_eq!(
+            decide(&next, &old_id, ApprovalDecision::Approve).unwrap_err(),
+            ApprovalError::WrongEpoch
+        );
+        let fresh = next.register(request(), Duration::from_secs(60)).unwrap();
+        assert_ne!(fresh.id(), &old_id);
+        assert_eq!(next.get(fresh.id()).unwrap().state, ApprovalState::Pending);
+        decide(&next, fresh.id(), ApprovalDecision::Approve).unwrap();
+        assert_eq!(fresh.wait().await, ApprovalOutcome::Approved);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_preserves_prior_human_decisions_expiry_and_owner_stop() {
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let owner = Arc::new(ApprovalOwner::default());
+    registry.bind_run("stopped", None, &owner);
+    let stopped = registry
+        .register(request("stopped", "call"), Duration::from_secs(120))
+        .unwrap();
+    let expires_now = register(&registry);
+    let approved = register(&registry);
+    let denied = register(&registry);
+    decide(&registry, approved.id(), ApprovalDecision::Approve).unwrap();
+    decide(&registry, denied.id(), ApprovalDecision::Deny).unwrap();
+    owner.close();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let _ = registry.fence_for_shutdown();
+    assert_eq!(stopped.wait().await, ApprovalOutcome::Cancelled);
+    assert_eq!(expires_now.wait().await, ApprovalOutcome::TimedOut);
+    assert_eq!(approved.wait().await, ApprovalOutcome::Approved);
+    assert_eq!(denied.wait().await, ApprovalOutcome::Denied);
 }
 
 #[tokio::test]
@@ -37,7 +148,7 @@ async fn decision_before_wait_is_retained_and_only_first_decision_wins() {
             decide(&registry, &pending.id, decision).unwrap_err(),
             ApprovalError::AlreadyDecided(snapshot.state)
         );
-        assert_eq!(pending.wait().await, snapshot.state);
+        assert_eq!(pending.wait().await, outcome_for(decision));
     }
     assert!(registry.list_pending(None, PAGE_MAX).is_empty());
 }
@@ -53,18 +164,18 @@ async fn simultaneous_decisions_have_exactly_one_winner() {
         let (registry, id, barrier) = (registry.clone(), pending.id.clone(), barrier.clone());
         tasks.spawn(async move {
             barrier.wait().await;
-            decide(&registry, &id, decision)
+            decide(&registry, &id, decision).map(|snapshot| (snapshot, decision))
         });
     }
     let mut winners = Vec::new();
     while let Some(result) = tasks.join_next().await {
         match result.unwrap() {
-            Ok(s) => winners.push(s.state),
+            Ok((s, decision)) => winners.push((s.state, outcome_for(decision))),
             Err(e) => assert!(matches!(e, ApprovalError::AlreadyDecided(_))),
         }
     }
     assert_eq!(winners.len(), 1);
-    assert_eq!(pending.wait().await, winners[0]);
+    assert_eq!(pending.wait().await, winners.pop().unwrap().1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -77,13 +188,13 @@ async fn deadline_is_inclusive_and_checked_by_cas_not_waiter_scheduling() {
         decide(&registry, &pending.id, ApprovalDecision::Approve).unwrap_err(),
         ApprovalError::Expired
     );
-    assert_eq!(pending.wait().await, ApprovalState::Expired);
+    assert_eq!(pending.wait().await, ApprovalOutcome::TimedOut);
     // A decision immediately before the boundary wins even if wait starts later.
     let pending = register(&registry);
     tokio::time::advance(Duration::from_secs(59)).await;
     decide(&registry, &pending.id, ApprovalDecision::Approve).unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(pending.wait().await, ApprovalState::Approved);
+    assert_eq!(pending.wait().await, ApprovalOutcome::Approved);
 }
 
 #[tokio::test(start_paused = true)]
@@ -91,7 +202,7 @@ async fn gate_timeout_uses_virtual_time() {
     let bus = Arc::new(EventBus::new(16));
     let gate = ApprovalGate::new(bus.clone(), Duration::from_secs(60));
     let mut events = bus.subscribe();
-    let task = tokio::spawn(async move { gate.request("shell", "call").await });
+    let task = tokio::spawn(async move { gate.request_for(request("unbound", "call")).await });
     events.recv().await.unwrap();
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(task.await.unwrap(), ApprovalOutcome::TimedOut);
@@ -123,8 +234,8 @@ async fn owner_close_drop_and_rebind_fail_closed() {
             decide(&registry, &id, ApprovalDecision::Approve).unwrap_err(),
             ApprovalError::Cancelled
         );
-        assert_eq!(pending.wait().await, ApprovalState::Cancelled);
-        assert_eq!(register(&registry).wait().await, ApprovalState::Cancelled);
+        assert_eq!(pending.wait().await, ApprovalOutcome::Cancelled);
+        assert_eq!(register(&registry).wait().await, ApprovalOutcome::Cancelled);
     }
     let owner = Arc::new(ApprovalOwner::default());
     registry.bind_run("run-1", None, &owner);
@@ -138,9 +249,9 @@ async fn owner_close_drop_and_rebind_fail_closed() {
         old_attempt
     );
     assert_ne!(old.id(), resumed.id());
-    assert_eq!(old.wait().await, ApprovalState::Cancelled);
+    assert_eq!(old.wait().await, ApprovalOutcome::Cancelled);
     decide(&registry, resumed.id(), ApprovalDecision::Approve).unwrap();
-    assert_eq!(resumed.wait().await, ApprovalState::Approved);
+    assert_eq!(resumed.wait().await, ApprovalOutcome::Approved);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -161,10 +272,13 @@ async fn owner_cancellation_racing_a_decision_has_one_terminal_result() {
     closer.await.unwrap();
     let state = pending.wait().await;
     match result {
-        Ok(s) => assert_eq!(state, s.state),
+        Ok(s) => {
+            assert_eq!(s.state, ApprovalState::Approved);
+            assert_eq!(state, ApprovalOutcome::Approved);
+        }
         Err(e) => {
             assert_eq!(e, ApprovalError::Cancelled);
-            assert_eq!(state, ApprovalState::Cancelled);
+            assert_eq!(state, ApprovalOutcome::Cancelled);
         }
     }
     assert!(registry.list_pending(None, 1).is_empty());
@@ -220,7 +334,7 @@ async fn forged_resolution_and_replayed_request_cannot_authorize_or_resurrect() 
     );
     assert_eq!(registry.list_pending(None, 10).len(), 1);
     decide(&registry, &newer.id, ApprovalDecision::Deny).unwrap();
-    assert_eq!(newer.wait().await, ApprovalState::Denied);
+    assert_eq!(newer.wait().await, ApprovalOutcome::Denied);
 }
 
 #[tokio::test]
@@ -255,13 +369,15 @@ async fn paged_snapshots_and_change_stream_preserve_bounded_metadata_and_provena
     let bus = Arc::new(EventBus::new(512));
     let registry = ApprovalRegistry::for_bus(&bus);
     let mut changes = registry.subscribe();
-    let pending = registry.register(
-        ApprovalRequest {
-            input: Some(serde_json::json!({"command":"あ".repeat(SUMMARY_MAX_BYTES)})),
-            ..request("run-1", "call")
-        },
-        Duration::from_secs(60),
-    );
+    let pending = registry
+        .register(
+            ApprovalRequest {
+                input: Some(serde_json::json!({"command":"あ".repeat(SUMMARY_MAX_BYTES)})),
+                ..request("run-1", "call")
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
     let first = changes.recv().await.unwrap();
     assert!(first.summary.len() <= SUMMARY_MAX_BYTES);
     assert_eq!(first.id, pending.id);
@@ -285,7 +401,7 @@ async fn paged_snapshots_and_change_stream_preserve_bounded_metadata_and_provena
     let terminal = changes.recv().await.unwrap();
     assert_eq!(terminal.revision, 2);
     assert_eq!(terminal.decided_by, Some(provenance));
-    assert_eq!(pending.wait().await, ApprovalState::Approved);
+    assert_eq!(pending.wait().await, ApprovalOutcome::Approved);
 }
 
 #[tokio::test(start_paused = true)]
@@ -301,7 +417,7 @@ async fn expiry_and_cancellation_compete_without_reopening_terminal_rows() {
         decide(&registry, &pending.id, ApprovalDecision::Approve).unwrap_err(),
         ApprovalError::Expired
     );
-    assert_eq!(pending.wait().await, ApprovalState::Expired);
+    assert_eq!(pending.wait().await, ApprovalOutcome::TimedOut);
     let owner = Arc::new(ApprovalOwner::default());
     registry.bind_run("run-1", None, &owner);
     let pending = register(&registry);
@@ -311,7 +427,7 @@ async fn expiry_and_cancellation_compete_without_reopening_terminal_rows() {
         decide(&registry, &pending.id, ApprovalDecision::Approve).unwrap_err(),
         ApprovalError::Cancelled
     );
-    assert_eq!(pending.wait().await, ApprovalState::Cancelled);
+    assert_eq!(pending.wait().await, ApprovalOutcome::Cancelled);
 }
 
 #[tokio::test]
@@ -333,7 +449,9 @@ async fn page_cap_id_bounds_and_evicted_tombstones_remain_fail_closed() {
     assert_eq!(registry.list_pending(None, usize::MAX).len(), PAGE_MAX);
     let run = "あ".repeat(100);
     let call = "\n:".repeat(100);
-    let pending = registry.register(request(&run, &call), Duration::from_secs(60));
+    let pending = registry
+        .register(request(&run, &call), Duration::from_secs(60))
+        .unwrap();
     assert!(pending.id.value.len() <= 128);
     assert!(!pending.id.value.chars().any(char::is_control));
     assert_eq!(registry.get(&pending.id).unwrap().call_id, call);
@@ -352,13 +470,15 @@ async fn complete_input_is_available_and_oversize_confirmation_fails_closed() {
         FULL_INPUT_MAX_BYTES + 1,
     ] {
         let input = serde_json::Value::String("x".repeat(bytes - 2));
-        let pending = registry.register(
-            ApprovalRequest {
-                input: Some(input.clone()),
-                ..request("run-1", "call")
-            },
-            Duration::from_secs(60),
-        );
+        let pending = registry
+            .register(
+                ApprovalRequest {
+                    input: Some(input.clone()),
+                    ..request("run-1", "call")
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
         let snapshot = registry.get(&pending.id).unwrap();
         assert_eq!(snapshot.input_bytes, bytes);
         assert!(snapshot.summary.len() <= SUMMARY_MAX_BYTES);
@@ -370,7 +490,7 @@ async fn complete_input_is_available_and_oversize_confirmation_fails_closed() {
             assert!(
                 matches!(decide(&registry, &pending.id, ApprovalDecision::Approve), Err(ApprovalError::InputTooLarge { bytes: actual }) if actual == bytes)
             );
-            assert_eq!(pending.wait().await, ApprovalState::Cancelled);
+            assert_eq!(pending.wait().await, ApprovalOutcome::Cancelled);
             assert!(registry.list_pending(None, 100).is_empty());
             let notification = events.recv().await.unwrap();
             assert!(matches!(
@@ -398,7 +518,7 @@ async fn complete_input_is_available_and_oversize_confirmation_fails_closed() {
                 registry.full_input(&pending.id, 1),
                 Err(ApprovalError::AlreadyDecided(ApprovalState::Denied))
             ));
-            assert_eq!(pending.wait().await, ApprovalState::Denied);
+            assert_eq!(pending.wait().await, ApprovalOutcome::Denied);
             let _terminal = events.recv().await.unwrap();
             // Terminal tombstones do not keep the large argument allocation.
             assert!(retained.upgrade().is_none());

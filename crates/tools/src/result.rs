@@ -1,5 +1,7 @@
 //! ツール実行結果の型を定義します。
 
+use std::borrow::Cow;
+
 use crate::origin::ContentOrigin;
 use secret_guard::SecretRedactor;
 
@@ -9,6 +11,20 @@ pub use secret_guard::{
 };
 
 pub const REDACTION_NOTICE: &str = "This tool result may have contained information you should not read, so some of it was redacted. The redaction markers are not the original values; do not use them as valid values. Consider whether to change your exploration strategy.";
+
+pub const BEFORE_EFFECT: &str = "Interrupted by shutdown before the protected operation ran.";
+pub const BEFORE_RETRY: &str =
+    "The first attempt ran; shutdown ended the wait for approval to retry. No retry ran.";
+pub const DURING_RETRY: &str =
+    "The first attempt ran; shutdown interrupted a protected operation during the approved retry.";
+
+/// In-process outcome. A protected operation being skipped inside an approved
+/// retry does not prove that the original call (which ran once) was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryInterruption {
+    BeforeRetry(Box<sandbox::approval::ApprovalShutdown>),
+    DuringRetry,
+}
 
 /// ツール実行の結果。
 ///
@@ -47,6 +63,7 @@ pub struct ToolResult {
     agent_body_bounded: bool,
     // Separate from the legacy live capture so owner-facing events stay unchanged.
     agent_capture: Option<Box<ToolResult>>,
+    retry_interrupted: Option<RetryInterruption>,
     /// Some producers append compact JSON on the final line. Do not try to
     /// parse arbitrary file/command output as JSON.
     structured_line: Option<usize>,
@@ -87,6 +104,32 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
+    pub(crate) fn with_retry_interruption(mut self, interruption: RetryInterruption) -> Self {
+        self.retry_interrupted = Some(interruption);
+        self
+    }
+
+    pub fn retry_interruption(&self) -> Option<&RetryInterruption> {
+        self.retry_interrupted.as_ref()
+    }
+
+    pub(crate) fn retry_notice(&self) -> Option<&'static str> {
+        match &self.retry_interrupted {
+            Some(RetryInterruption::BeforeRetry(_)) => Some(BEFORE_RETRY),
+            Some(RetryInterruption::DuringRetry) => Some(DURING_RETRY),
+            None => None,
+        }
+    }
+
+    /// Deliver the explanation outside captured output, after normalizing or
+    /// replacing the preview. Reserve room for it inside the result ceiling.
+    pub fn delivery_content(&self) -> Cow<'_, str> {
+        match self.retry_notice() {
+            Some(notice) => Cow::Owned(crate::output::with_retry_notice(&self.content, notice)),
+            None => Cow::Borrowed(&self.content),
+        }
+    }
+
     pub fn has_agent_redactions(&self) -> bool {
         self.agent_redacted
     }
@@ -250,10 +293,14 @@ impl ToolResult {
         self.use_agent_capture();
         let redactor = SecretRedactor::from_env();
         self.redact_with(&redactor, escape_structured_markers);
-        if self.content.len() <= original_len && !self.has_agent_redactions() {
+        let needs_recheck = self.content.len() > original_len || self.has_agent_redactions();
+        if !needs_recheck && self.retry_notice().is_none() {
             return self;
         }
-        let oversized_body = crate::output::exceeds_result_limit(&self.content);
+        let oversized_body = crate::output::exceeds_delivery_limit(&self);
+        if !needs_recheck && !oversized_body {
+            return self;
+        }
         let oversized_detail = self
             .detail
             .as_ref()
@@ -332,6 +379,7 @@ impl ToolResult {
             agent_body_omitted: false,
             agent_body_bounded: false,
             agent_capture: None,
+            retry_interrupted: None,
             structured_line: None,
         }
     }

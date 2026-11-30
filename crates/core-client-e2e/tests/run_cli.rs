@@ -668,16 +668,19 @@ async fn approval_core(
     let registry = sandbox::approval::ApprovalRegistry::for_bus(&core.runtime.event_bus());
     let mut args = core.args("hold the cli", false);
     args.thread = Some(ThreadId::new(thread).unwrap());
-    let ticket = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: "run-1",
-            thread_id: Some(thread),
-            tool_name: "shell",
-            call_id: "call-1",
-            input: Some(input),
-        },
-        Duration::from_secs(3600),
-    );
+    let ticket = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "run-1",
+                thread_id: Some(thread),
+                tool_name: "shell",
+                call_id: "call-1",
+                input: Some(input),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     (core, ticket, registry, args)
 }
 
@@ -696,11 +699,11 @@ async fn an_approval_cut_short_is_approved_only_after_its_complete_input_was_sho
         .await
     });
 
-    let state = tokio::time::timeout(WAIT, ticket.wait())
+    let outcome = tokio::time::timeout(WAIT, ticket.wait())
         .await
         .expect("the approval is decided");
 
-    assert_eq!(state, sandbox::approval::ApprovalState::Approved);
+    assert_eq!(outcome, sandbox::approval::ApprovalOutcome::Approved);
     assert_eq!(
         *terminal.seen.lock().unwrap(),
         [(true, Some(input.to_string().len()))],

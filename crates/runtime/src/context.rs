@@ -169,6 +169,9 @@ pub struct AgentContext {
     /// Adopted harness input still awaiting a successful provider request.
     pub(crate) harness_notice_pending: bool,
     pub(crate) provenance: crate::restore::provenance::ConversationProvenance,
+    /// The result reached history, but its shutdown authority could not be
+    /// proved. Do not let redaction or compaction make it capturable.
+    pub(crate) unproven_shutdown: bool,
     /// Revision of this run's last committed (or read) snapshot; the next save's CAS precondition.
     pub(crate) snapshot_revision: crate::restore::revision::SnapshotRevision,
     /// 所有する run の ID。
@@ -215,6 +218,7 @@ impl AgentContext {
         Self {
             harness_notice_pending: false,
             provenance: crate::restore::provenance::ConversationProvenance::unknown(),
+            unproven_shutdown: false,
             snapshot_revision,
             run_id,
             role,
@@ -352,25 +356,27 @@ impl AgentContext {
                 )
                 .text,
             });
+        let text = match result.delivery_content() {
+            std::borrow::Cow::Borrowed(_) => result.content,
+            std::borrow::Cow::Owned(text) => text,
+        };
         self.messages.push(Message {
             role: MessageRole::User,
             content: vec![ContentBlock::ToolResult {
                 tool_call_id: tool_call_id.into(),
-                content: std::iter::once(ToolResultContent::Text {
-                    text: result.content,
-                })
-                .chain(notice)
-                .chain(
-                    result
-                        .images
-                        .into_iter()
-                        .map(|image| ToolResultContent::Image {
-                            media_type: image.media_type,
-                            data: image.data,
-                            source: image.path.map(|path| path.display().to_string()),
-                        }),
-                )
-                .collect(),
+                content: std::iter::once(ToolResultContent::Text { text })
+                    .chain(notice)
+                    .chain(
+                        result
+                            .images
+                            .into_iter()
+                            .map(|image| ToolResultContent::Image {
+                                media_type: image.media_type,
+                                data: image.data,
+                                source: image.path.map(|path| path.display().to_string()),
+                            }),
+                    )
+                    .collect(),
                 is_error: result.is_error,
             }],
         });

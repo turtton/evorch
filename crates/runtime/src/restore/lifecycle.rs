@@ -6,6 +6,7 @@ use providers::{ContentBlock, Message, Role, ToolResultContent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use storage::recovery::restart::restart_digest;
+use tools::result::{BEFORE_EFFECT, BEFORE_RETRY};
 
 #[cfg(test)]
 mod tests {
@@ -289,10 +290,6 @@ pub enum JoinedShutdownOutcome {
     FirstAttemptCompletedRetryInterrupted,
 }
 
-const BEFORE_EFFECT: &str = "Interrupted by shutdown before the protected operation ran.";
-const BEFORE_RETRY: &str =
-    "The first attempt ran; shutdown ended the wait for approval to retry. No retry ran.";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinedShutdownCall {
@@ -341,6 +338,38 @@ impl JoinedShutdownCall {
 }
 
 impl ShutdownDispatchJoin {
+    pub(crate) fn observed(
+        run_id: crate::RunId,
+        incarnation: String,
+        execution_attempt: u64,
+        wave: u64,
+        (task_id, call_digest): (tokio::task::Id, String),
+        outcome: JoinedShutdownOutcome,
+        (call, result): (&ContentBlock, &ContentBlock),
+    ) -> Option<(Self, LifecycleReceipt)> {
+        let ContentBlock::ToolUse { id, .. } = call else {
+            return None;
+        };
+        let join = Self {
+            call_id: id.clone(),
+            run_id,
+            incarnation,
+            execution_attempt,
+            wave,
+            task_id: task_id.to_string(),
+            outcome,
+            call_digest,
+            normalized_result_digest: restart_digest(result).ok()?,
+        };
+        let evidence = join.expected(call, result)?;
+        let receipt = LifecycleReceipt {
+            call_id: id.clone(),
+            reason: LifecycleInterrupt::Shutdown,
+            after_dispatch: Some(Box::new(evidence)),
+        };
+        Some((join, receipt))
+    }
+
     fn expected(&self, call: &ContentBlock, result: &ContentBlock) -> Option<JoinedShutdownCall> {
         let ContentBlock::ToolUse { id, name, input } = call else {
             return None;
@@ -370,7 +399,8 @@ impl ShutdownDispatchJoin {
                 let matches = match operation {
                     ShutdownOperation::ShellStart => {
                         name == "shell"
-                            && (action.is_none()
+                            // Shell drops null optional arguments before execution.
+                            && (action.is_none_or(serde_json::Value::is_null)
                                 || action.and_then(serde_json::Value::as_str) == Some("start"))
                     }
                     ShutdownOperation::ShellStdinOrClose => {
@@ -573,6 +603,11 @@ pub(super) fn ensure_latest_batch_visible(
     context: &crate::AgentContext,
     end: usize,
 ) -> Result<(), super::SnapshotError> {
+    if context.unproven_shutdown {
+        return Err(super::SnapshotError::ResumeIntent(
+            "shutdown approval result lacks matching execution evidence".into(),
+        ));
+    }
     let receipts = &context.provenance.lifecycle_receipts;
     if receipts.is_empty() {
         return Ok(());

@@ -609,16 +609,19 @@ context_window_tokens = 1000000
         .unwrap();
     assert!(sse.status().is_success());
     let mut buffer = Vec::new();
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: &run.to_string(),
-            thread_id: Some("thread"),
-            tool_name: "shell",
-            call_id: "call",
-            input: Some(serde_json::json!({"credential": secret})),
-        },
-        Duration::from_secs(3600),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: &run.to_string(),
+                thread_id: Some("thread"),
+                tool_name: "shell",
+                call_id: "call",
+                input: Some(serde_json::json!({"credential": secret})),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     loop {
         let event = subscription.next().await.unwrap();
         if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) = &event.event {
@@ -639,7 +642,7 @@ context_window_tokens = 1000000
     }
     assert_eq!(
         pending.wait().await,
-        sandbox::approval::ApprovalState::Denied
+        sandbox::approval::ApprovalOutcome::Denied
     );
     loop {
         if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) =
@@ -649,16 +652,19 @@ context_window_tokens = 1000000
             break;
         }
     }
-    let pending = registry.register(
-        sandbox::approval::ApprovalRequest {
-            run_id: &run.to_string(),
-            thread_id: Some("thread"),
-            tool_name: "shell",
-            call_id: "web-call",
-            input: None,
-        },
-        Duration::from_secs(3600),
-    );
+    let pending = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: &run.to_string(),
+                thread_id: Some("thread"),
+                tool_name: "shell",
+                call_id: "web-call",
+                input: None,
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
     let approval = loop {
         if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) =
             sse_event(&mut sse, &mut buffer).await.event
@@ -691,7 +697,7 @@ context_window_tokens = 1000000
     assert!(matches!(reply.result, ReplyResult::Success(_)), "{reply:?}");
     assert_eq!(
         pending.wait().await,
-        sandbox::approval::ApprovalState::Denied
+        sandbox::approval::ApprovalOutcome::Denied
     );
     drop(sse);
 

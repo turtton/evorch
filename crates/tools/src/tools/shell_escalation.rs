@@ -16,12 +16,19 @@ pub enum ShellAccess {
     Network,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ShellOperation {
+    Start,
+    StdinOrClose,
+}
+
 /// The same resolved paths/access used by the shell invocation. No environment data.
 #[derive(Debug, Clone, Copy)]
 pub struct ShellExecutionContext<'a> {
     pub cwd: Option<&'a Path>,
     pub workspace_root: Option<&'a Path>,
     pub access: ShellAccess,
+    pub operation: ShellOperation,
 }
 
 macro_rules! denial_guidance {
@@ -47,13 +54,14 @@ pub enum EscalationDecision {
     Suspended {
         reason: String,
     },
+    Shutdown(sandbox::approval::ApprovalShutdown),
 }
 
 impl EscalationDecision {
     /// Keep agent-only instructions separate from the auditable reason.
     pub fn denial(&self) -> Option<(&str, &'static str)> {
         match self {
-            Self::Approve => None,
+            Self::Approve | Self::Shutdown(_) => None,
             Self::Deny { reason } => Some((reason, DENIAL_GUIDANCE)),
             Self::Suspended { reason } => Some((reason, SUSPENSION_GUIDANCE)),
         }

@@ -286,12 +286,21 @@ impl Tool for ApplyConfig {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let diff = diff(&change);
-        if let Err(declined) =
-            super::ask(&self.0, ctx, "eval_apply_config", summary(&change, &diff)).await
+        match super::ask(
+            &self.0,
+            ctx,
+            super::ProtectedOperation::ApplyConfig,
+            summary(&change, &diff),
+        )
+        .await
         {
-            return Ok(ToolResult::error(format!(
-                "{declined}; nothing was written"
-            )));
+            Ok(()) => {}
+            Err(super::ApprovalFailure::Declined(declined)) => {
+                return Ok(ToolResult::error(format!(
+                    "{declined}; nothing was written"
+                )));
+            }
+            Err(super::ApprovalFailure::Shutdown(error)) => return Err(error),
         }
         let user = self.0.context.user_config_dir.clone();
         let written = tokio::task::spawn_blocking(move || {

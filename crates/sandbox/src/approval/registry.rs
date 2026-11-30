@@ -2,6 +2,7 @@
 //!
 //! Subscribe before listing. On lag, resnapshot pending rows. Terminal tombstones
 //! are bounded; after eviction old decisions return Unknown, never become Pending.
+use super::ApprovalOutcome;
 use event_bus::{ApprovalCorrelation, Event, EventBus, ToolEvent};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -39,6 +40,69 @@ pub enum ApprovalState {
     Denied,
     Expired,
     Cancelled,
+    Shutdown,
+}
+
+/// The operation protected by a wait, supplied by the caller (never by tool input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalWaitKind {
+    Prepared,
+    NetworkScope,
+    McpScope,
+    ShellStart,
+    ShellStdinOrClose,
+    FileOperation,
+    ExecutorBody,
+    Retry,
+    EvalStart,
+    EvalApplyConfig,
+}
+
+/// In-process evidence that this wait ended at the shutdown fence. This does
+/// not prove that a tool task joined or that another operation did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalShutdown {
+    kind: ApprovalWaitKind,
+    core_epoch: u64,
+    run_id: String,
+    call_id: String,
+    execution_attempt: Option<Uuid>,
+}
+
+impl ApprovalShutdown {
+    pub const fn kind(&self) -> ApprovalWaitKind {
+        self.kind
+    }
+
+    /// The caller used a display fallback, not an original provider call ID.
+    #[must_use]
+    pub fn without_call_binding(mut self) -> Self {
+        self.execution_attempt = None;
+        self
+    }
+
+    pub fn belongs_to(
+        &self,
+        registry: &ApprovalRegistry,
+        owner: &ApprovalOwner,
+        run_id: &str,
+        call_id: &str,
+    ) -> bool {
+        self.core_epoch == registry.core_epoch
+            && self.execution_attempt == Some(owner.attempt)
+            && self.run_id == run_id
+            && self.call_id == call_id
+    }
+}
+
+/// A core bus can enter this irreversible fence only once. It cannot be
+/// confused with an empty approval list or a fence on another core bus.
+pub struct ApprovalShutdownFence(Weak<ApprovalRegistry>);
+
+impl ApprovalShutdownFence {
+    pub fn belongs_to(&self, registry: &Arc<ApprovalRegistry>) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(registry))
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -104,6 +168,8 @@ pub enum ApprovalError {
     Expired,
     #[error("approval cancelled")]
     Cancelled,
+    #[error("approval wait ended during shutdown")]
+    Shutdown,
     #[error("complete approval input exceeds {FULL_INPUT_MAX_BYTES} bytes ({bytes} bytes)")]
     InputTooLarge { bytes: usize },
     #[error("approval revision mismatch (current: {current})")]
@@ -112,6 +178,7 @@ pub enum ApprovalError {
 /// Arguments are retained only while pending, for complete confirmation. List
 /// snapshots contain a bounded summary; use `full_input` for the complete value.
 pub struct ApprovalRequest<'a> {
+    pub kind: ApprovalWaitKind,
     pub run_id: &'a str,
     pub thread_id: Option<&'a str>,
     pub tool_name: &'a str,
@@ -136,6 +203,13 @@ impl Default for ApprovalOwner {
     }
 }
 impl ApprovalOwner {
+    /// Compact execution label, not a substitute for checking the full owner ID.
+    pub fn evidence_generation(&self) -> u64 {
+        let (high, _) = self.attempt.as_u64_pair();
+        // The high half includes the UUID version and is nonzero.
+        high
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let pending = std::mem::take(
@@ -157,10 +231,11 @@ impl Drop for ApprovalOwner {
     }
 }
 struct Entry {
+    kind: ApprovalWaitKind,
     snapshot: ApprovalSnapshot,
     input: Option<Arc<serde_json::Value>>,
     owner: Option<Binding>,
-    waiter: Option<oneshot::Sender<ApprovalState>>,
+    waiter: Option<oneshot::Sender<ApprovalOutcome>>,
 }
 #[derive(Clone)]
 struct Binding {
@@ -172,6 +247,7 @@ struct Binding {
 }
 #[derive(Default)]
 struct State {
+    shutdown: bool,
     next: u64,
     entries: BTreeMap<String, Entry>,
     terminal: VecDeque<String>,
@@ -237,12 +313,21 @@ impl ApprovalRegistry {
         self: &Arc<Self>,
         request: ApprovalRequest<'_>,
         timeout: Duration,
-    ) -> PendingApproval {
+    ) -> Result<PendingApproval, ApprovalShutdown> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let binding = state.bindings.get(request.run_id).cloned();
+        if state.shutdown {
+            return Err(ApprovalShutdown {
+                kind: request.kind,
+                core_epoch: self.core_epoch,
+                run_id: request.run_id.into(),
+                call_id: request.call_id.into(),
+                execution_attempt: binding.as_ref().map(|binding| binding.attempt),
+            });
+        }
         state.next = state
             .next
             .checked_add(1)
@@ -300,6 +385,7 @@ impl ApprovalRegistry {
         state.entries.insert(
             id.value.clone(),
             Entry {
+                kind: request.kind,
                 snapshot: snapshot.clone(),
                 input: input.clone(),
                 owner: binding,
@@ -328,7 +414,31 @@ impl ApprovalRegistry {
                 }));
             }
         }
-        pending
+        Ok(pending)
+    }
+
+    /// Order the fence with register/resolve and settle all pending waits.
+    /// Nothing awaits or performs storage I/O under the registry lock.
+    pub fn fence_for_shutdown(self: &Arc<Self>) -> ApprovalShutdownFence {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.shutdown {
+            let fenced_at = Instant::now();
+            state.shutdown = true;
+            let pending: Vec<_> = state
+                .entries
+                .values()
+                .filter(|entry| entry.snapshot.state == ApprovalState::Pending)
+                .map(|entry| entry.snapshot.id.value.clone())
+                .collect();
+            for id in pending {
+                self.refresh_at(&mut state, &id, fenced_at);
+                self.finish(&mut state, &id, ApprovalState::Shutdown, None);
+            }
+        }
+        ApprovalShutdownFence(Arc::downgrade(self))
     }
     /// The sole decision ingress. Terminal status takes precedence over a stale
     /// revision. Deadline/owner checks and Pending -> terminal are one CAS lock.
@@ -393,6 +503,7 @@ impl ApprovalRegistry {
             ApprovalState::Pending => {}
             ApprovalState::Expired => return Err(ApprovalError::Expired),
             ApprovalState::Cancelled => return Err(ApprovalError::Cancelled),
+            ApprovalState::Shutdown => return Err(ApprovalError::Shutdown),
             decided => return Err(ApprovalError::AlreadyDecided(decided)),
         }
         if snapshot.revision != expected_revision {
@@ -473,13 +584,17 @@ impl ApprovalRegistry {
             .is_some_and(|b| b.owner.strong_count() == 0 || b.closed.load(Ordering::Acquire))
     }
     fn refresh(&self, state: &mut State, id: &str) {
+        self.refresh_at(state, id, Instant::now());
+    }
+
+    fn refresh_at(&self, state: &mut State, id: &str, now: Instant) {
         let Some(entry) = state.entries.get(id) else {
             return;
         };
         if entry.snapshot.state != ApprovalState::Pending {
             return;
         }
-        let next = if Instant::now() >= entry.snapshot.deadline {
+        let next = if now >= entry.snapshot.deadline {
             Some(ApprovalState::Expired)
         } else if Self::owner_gone(entry) {
             Some(ApprovalState::Cancelled)
@@ -525,9 +640,26 @@ impl ApprovalRegistry {
         }
         let _ = self.changes.send(entry.snapshot.clone());
         if let Some(waiter) = entry.waiter.take() {
-            let _ = waiter.send(next);
+            let outcome = match next {
+                ApprovalState::Pending | ApprovalState::Cancelled => ApprovalOutcome::Cancelled,
+                ApprovalState::Approved => ApprovalOutcome::Approved,
+                ApprovalState::Denied => ApprovalOutcome::Denied,
+                ApprovalState::Expired => ApprovalOutcome::TimedOut,
+                ApprovalState::Shutdown => ApprovalOutcome::Shutdown(ApprovalShutdown {
+                    kind: entry.kind,
+                    core_epoch: self.core_epoch,
+                    run_id: entry.snapshot.run_id.clone(),
+                    call_id: entry.snapshot.call_id.clone(),
+                    execution_attempt: entry.snapshot.execution_attempt,
+                }),
+            };
+            let _ = waiter.send(outcome);
         }
-        if let Some(bus) = self.bus.upgrade() {
+        // The legacy boolean event cannot represent shutdown without making
+        // it look like a denial. Registry subscribers get the terminal row.
+        if next != ApprovalState::Shutdown
+            && let Some(bus) = self.bus.upgrade()
+        {
             bus.emit(Event::new(ToolEvent::ApprovalResolved {
                 call_id: id.into(),
                 correlation: Some(Self::correlation(&entry.snapshot)),
@@ -543,26 +675,27 @@ impl ApprovalRegistry {
     }
 }
 /// Cancel-on-drop wait handle. No detached task outlives the caller.
+#[derive(Debug)]
 pub struct PendingApproval {
     registry: Weak<ApprovalRegistry>,
     pub(super) id: ApprovalId,
     deadline: Instant,
-    receiver: Option<oneshot::Receiver<ApprovalState>>,
+    receiver: Option<oneshot::Receiver<ApprovalOutcome>>,
 }
 impl PendingApproval {
     pub const fn id(&self) -> &ApprovalId {
         &self.id
     }
-    pub async fn wait(mut self) -> ApprovalState {
+    pub async fn wait(mut self) -> ApprovalOutcome {
         let receiver = self.receiver.take().expect("wait once");
         tokio::pin!(receiver);
         tokio::select! {
-            result = &mut receiver => result.unwrap_or(ApprovalState::Cancelled),
+            result = &mut receiver => result.unwrap_or(ApprovalOutcome::Cancelled),
             _ = tokio::time::sleep_until(self.deadline) => {
-                let Some(registry) = self.registry.upgrade() else { return ApprovalState::Cancelled; };
+                let Some(registry) = self.registry.upgrade() else { return ApprovalOutcome::Cancelled; };
                 // If resolve already won the CAS, return its result, not a timeout.
                 let _ = registry.get(&self.id);
-                receiver.await.unwrap_or(ApprovalState::Cancelled)
+                receiver.await.unwrap_or(ApprovalOutcome::Cancelled)
             }
         }
     }
