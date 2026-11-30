@@ -60,6 +60,8 @@ pub(super) struct Admission {
     lane_root: bool,
     pub(super) cancelled: bool,
     pub(super) execution: Arc<ExecutionControl>,
+    // Belongs to this (execution, result channel) reservation, not the run.
+    provider_refused: bool,
     completion: Option<watch::Sender<Option<Result<(), RuntimeError>>>>,
     pub(super) result: watch::Receiver<Option<Result<(), RuntimeError>>>,
 }
@@ -70,6 +72,13 @@ pub(crate) struct AdmissionSnapshot {
 }
 
 impl Admission {
+    pub(super) fn proves_unregistered_refusal(&self, execution: &Arc<ExecutionControl>) -> bool {
+        self.provider_refused
+            && Arc::ptr_eq(&self.execution, execution)
+            && self.queued.is_none()
+            && matches!(&*self.result.borrow(), Some(Err(_)))
+    }
+
     pub(super) fn finish_queued(&mut self, run: RunId) {
         if let Some(completion) = self.completion.take() {
             completion.send_replace(Some(Err(RuntimeError::RunTerminated {
@@ -350,6 +359,7 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(admission) = admissions.get_mut(&run_id)
             && Arc::ptr_eq(&admission.execution, &execution)
+            && !admission.provider_refused
             && admission.snapshot().result.is_none()
         {
             admission.lane_root |= lane_root;
@@ -364,6 +374,7 @@ impl AgentRuntime {
                 lane_root,
                 cancelled: execution.cancelled(),
                 execution,
+                provider_refused: false,
                 completion: Some(completion),
                 result,
             },
@@ -526,25 +537,28 @@ impl AgentRuntime {
                 tokio::select! {
                     biased;
                     _ = cancellation.wait_for(|signal| matches!(signal, RunInterrupt::Stop | RunInterrupt::Cancel)) =>
-                        Err(RuntimeError::RunTerminated { run_id: run_id.to_string() }),
+                        (Err(RuntimeError::RunTerminated { run_id: run_id.to_string() }), false),
                     () = AgentRuntime::wait_clean_stop_retirement(Arc::downgrade(&runtime.shared)) => {
                         clean_retired = true;
-                        Err(RuntimeError::RestartBusy)
+                        (Err(RuntimeError::RestartBusy), false)
                     }
-                    result = model.admit(&invocation, role) => result,
+                    result = model.admit(&invocation, role) => {
+                        let refused = result.is_err();
+                        (result, refused)
+                    }
                 }
             }).await;
             let admission_panicked = admission.is_err();
-            let mut admitted = admission.unwrap_or_else(|panic| {
+            let (mut admitted, mut provider_refused) = admission.unwrap_or_else(|panic| {
                 if runtime.shared.quiesce.strict_restart_accounting() {
                     runtime
                         .shared
                         .quiesce
                         .fail(format!("provider admission panicked: {}", panic.message));
                 }
-                Err(RuntimeError::Model {
+                (Err(RuntimeError::Model {
                     reason: format!("provider admission panicked: {}", panic.message),
-                })
+                }), false)
             });
             // Admission may outlive a lane handoff. Reject its old generation
             // before registration can schedule even the initial snapshot write.
@@ -564,7 +578,11 @@ impl AgentRuntime {
             // A cached/provider result is not permission to resurrect a committed deletion.
             let _retention = match runtime.deny_deleted_spawn(run_id, parent, &config) {
                 Ok(permits) => permits,
-                Err(error) => { admitted = Err(error); Vec::new() }
+                Err(error) => {
+                    provider_refused = false;
+                    admitted = Err(error);
+                    Vec::new()
+                }
             };
             // Registration and generation replacement share I -> A. Never
             // acquire a publication gate under these global locks.
@@ -573,7 +591,7 @@ impl AgentRuntime {
                 .spawn_intents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let admissions = runtime
+            let mut admissions = runtime
                 .shared
                 .admissions
                 .lock()
@@ -597,6 +615,7 @@ impl AgentRuntime {
                     .get(&run_id)
                     .is_none_or(|a| !Arc::ptr_eq(&a.execution, &execution) || a.cancelled)
             {
+                provider_refused = false;
                 admitted = Err(RuntimeError::RunTerminated {
                     run_id: run_id.to_string(),
                 });
@@ -614,6 +633,16 @@ impl AgentRuntime {
                     &intents,
                 );
             } else {
+                if provider_refused
+                    && let Some(admission) = admissions.get_mut(&run_id)
+                    && Arc::ptr_eq(&admission.execution, &execution)
+                    && admission.result.same_channel(&result.subscribe())
+                {
+                    // Registration is ruled out under I -> A. The marker
+                    // authorizes nothing until this channel publishes the error
+                    // after returning the snapshot and attempting end_intent.
+                    admission.provider_refused = true;
+                }
                 runtime.drop_unstarted_host_input(run_id, config.initial_prompt_id.as_deref());
                 // Release before notifying waiters; retries must observe the durable seed.
                 drop(continuation);

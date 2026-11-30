@@ -528,9 +528,10 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread, objective, criteria)
                 .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
         }
-        if let Some(fence) = after_stop.as_ref().filter(|fence| fence.is_deferred()) {
-            // Cancel can revoke this accepted request after the first fence check.
-            // Pin I -> A -> R through the retirement ACK, before reserving the snapshot.
+        let deferred = after_stop.as_ref().filter(|fence| fence.is_deferred());
+        if deferred.is_some() || operator_resume {
+            // Pin I -> A -> R through the retirement ACK: neither registration
+            // nor cancellation may invalidate the proof after validation.
             let intents = self
                 .shared
                 .spawn_intents
@@ -544,33 +545,61 @@ impl AgentRuntime {
             let runs = lock_runs(&self.shared.runs);
             let execution =
                 super::cancellation::current_execution(run_id, &intents, &admissions, &runs);
-            let entry = runs.get(&run_id);
-            if !fence.is_current(execution.as_ref(), intents.get(&run_id))
-                || !entry.is_some_and(|entry| {
-                    execution
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &entry.execution))
-                        && matches!(
+            let entry = runs.get(&run_id).filter(|entry| {
+                execution
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry.execution))
+            });
+            let terminated = || RuntimeError::RunTerminated {
+                run_id: run_id.to_string(),
+            };
+            let still_active = || RuntimeError::Model {
+                reason: "durable intent is still active".into(),
+            };
+            if let Some(fence) = deferred {
+                if !fence.is_current(execution.as_ref(), intents.get(&run_id))
+                    || !entry.is_some_and(|entry| {
+                        matches!(
                             *entry.phase_rx.borrow(),
                             AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
                         )
-                })
-            {
-                return Err(RuntimeError::RunTerminated {
-                    run_id: run_id.to_string(),
-                });
+                    })
+                {
+                    return Err(terminated());
+                }
+                self.retry_published_retirement(run_id, entry, store)
+                    .map_err(crate::quiesce::runtime::error)?;
+                if self.shared.quiesce.active(run_id) {
+                    return Err(still_active());
+                }
+            } else if entry.is_some() {
+                self.retry_published_retirement(run_id, entry, store)
+                    .map_err(crate::quiesce::runtime::error)?;
+            } else if let Some(execution) = execution.as_ref() {
+                // An older terminal entry cannot vouch for the current execution.
+                let incarnation = execution.publication().incarnation();
+                if admissions
+                    .get(&run_id)
+                    .is_some_and(|admission| admission.proves_unregistered_refusal(execution))
+                {
+                    if after_stop.as_ref().is_some_and(|fence| {
+                        !fence.is_current(Some(execution), intents.get(&run_id))
+                    }) {
+                        return Err(terminated());
+                    }
+                    self.shared
+                        .quiesce
+                        .retry_terminal_retirement(run_id, &incarnation, store)
+                        .map_err(crate::quiesce::runtime::error)?;
+                } else if self
+                    .shared
+                    .quiesce
+                    .has_pending_active_retirement(run_id, &incarnation)
+                {
+                    // Leave non-retirement active intents to the recovery checks.
+                    return Err(still_active());
+                }
             }
-            self.retry_published_retirement(run_id, entry, store)
-                .map_err(crate::quiesce::runtime::error)?;
-            if self.shared.quiesce.active(run_id) {
-                return Err(RuntimeError::Model {
-                    reason: "durable intent is still active".into(),
-                });
-            }
-        } else if operator_resume {
-            let runs = lock_runs(&self.shared.runs);
-            self.retry_published_retirement(run_id, runs.get(&run_id), store)
-                .map_err(crate::quiesce::runtime::error)?;
         }
         let new_input = prompt.map(|_| crate::quiesce::DurableInput {
             id: prompt_id.clone().unwrap_or_else(|| "initial".into()),

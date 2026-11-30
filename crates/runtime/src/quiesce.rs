@@ -119,6 +119,20 @@ struct PendingRetirement {
 }
 
 impl Inner {
+    fn pending_active_retirement(
+        &self,
+        run: RunId,
+        incarnation: &str,
+    ) -> Option<&PendingRetirement> {
+        self.pending_retirements.get(&run).filter(|pending| {
+            pending.incarnation == incarnation
+                && self
+                    .intents
+                    .get(&run)
+                    .is_some_and(|intent| intent.incarnation == incarnation && intent.active)
+        })
+    }
+
     fn clear_pending_retirement(&mut self, run: RunId, incarnation: &str) {
         if self
             .pending_retirements
@@ -634,7 +648,14 @@ impl Coordinator {
             })
     }
 
-    /// The caller has proved terminal publication for this exact RunEntry.
+    pub(crate) fn has_pending_active_retirement(&self, run: RunId, incarnation: &str) -> bool {
+        self.lock()
+            .pending_active_retirement(run, incarnation)
+            .is_some()
+    }
+
+    /// The caller must prove either terminal publication or a finalized,
+    /// unregistered provider refusal for this exact execution.
     /// A replacement ACK retires our local ownership, not the current DB row.
     pub(crate) fn retry_terminal_retirement(
         &self,
@@ -643,20 +664,9 @@ impl Coordinator {
         store: &RunStore,
     ) -> Result<(), AdmissionError> {
         let mut inner = self.lock();
-        let Some(pending) = inner
-            .pending_retirements
-            .get(&run)
-            .filter(|pending| pending.incarnation == incarnation)
-        else {
+        let Some(pending) = inner.pending_active_retirement(run, incarnation) else {
             return Ok(());
         };
-        if !inner
-            .intents
-            .get(&run)
-            .is_some_and(|intent| intent.incarnation == incarnation && intent.active)
-        {
-            return Ok(());
-        }
         tracing::debug!(run = %run, incarnation, last_error = %pending.last_error, "retrying terminal resume intent retirement");
         let reason = pending.reason;
         match self.finish_intent_update(&mut inner, run, incarnation, Some(store), reason, true) {
