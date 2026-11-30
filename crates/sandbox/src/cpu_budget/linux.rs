@@ -26,7 +26,9 @@ const SERVICE: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const SLICE: &str = "org.freedesktop.systemd1.Slice";
+const RETIRED: u8 = 1 << 6;
 const DISABLED: u8 = 1 << 7;
+const _: () = assert!(StaleManager::ALL.len() <= RETIRED.trailing_zeros() as usize);
 
 pub(super) struct Budget {
     name: String,
@@ -350,7 +352,17 @@ fn reconcile_placement(
     if !capability.is_current(&backend) {
         return capability.backend.clone();
     }
-    let flags = backend.failures.load(Ordering::Acquire);
+    if backend.failures.load(Ordering::Acquire) == 0 {
+        return Some(Ok(backend));
+    }
+    #[cfg(test)]
+    if let Some(report) = tests::BEFORE_GENERATION_RETIREMENT.take() {
+        report();
+    }
+
+    // Recorders do not take this lock. Include every failure ordered before
+    // retirement, not just those visible at the initial observation.
+    let flags = backend.failures.fetch_or(RETIRED, Ordering::AcqRel);
     if flags & DISABLED != 0 {
         let deferred = io::Error::other("previous scope registration was denied or unsupported");
         disable(
@@ -362,10 +374,11 @@ fn reconcile_placement(
                 .unwrap_or(&deferred),
         );
         Some(Err(()))
-    } else if let Some(reason) = StaleManager::ALL
-        .into_iter()
-        .find(|r| flags & r.flag() != 0)
-    {
+    } else {
+        let reason = StaleManager::ALL
+            .into_iter()
+            .find(|r| flags & r.flag() != 0)
+            .expect("a retired generation has a recorded failure");
         let deferred = io::Error::other(format!(
             "previous scope registration reported stale {reason:?}"
         ));
@@ -379,8 +392,6 @@ fn reconcile_placement(
                 .unwrap_or(&deferred),
         );
         None
-    } else {
-        Some(Ok(backend))
     }
 }
 

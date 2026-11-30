@@ -1,8 +1,16 @@
 use super::*;
-use std::sync::{
-    Barrier,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    cell::Cell,
+    sync::{
+        Barrier,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+
+thread_local! {
+    pub(super) static BEFORE_GENERATION_RETIREMENT: Cell<Option<Box<dyn FnOnce()>>> =
+        const { Cell::new(None) };
+}
 
 fn cores(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).unwrap()
@@ -361,25 +369,16 @@ fn contended_placement_never_waits_and_next_preparation_applies_its_failure() {
         let budget = budget(1, &fake, Arc::new(|_| None));
         let placement = budget.prepare(None).unwrap().unwrap();
         let held = lock_capability(&budget.capability);
-        let (done, completed) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let placement = &placement;
-            let worker = scope.spawn(move || {
-                let current = placement.current();
-                for stderr in diagnostics {
-                    let error = manager_failure(
-                        &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
-                        stderr.as_bytes(),
-                    );
-                    placement.finish(Err(error), Instant::now()).unwrap();
-                }
-                done.send(current).unwrap();
-            });
-            let outcome = completed.recv_timeout(PREPARE);
-            drop(held);
-            worker.join().unwrap();
-            assert!(!outcome.unwrap(), "admission must not wait for capability");
-        });
+        // The guard can only be released after both placement operations return.
+        assert!(!placement.current());
+        for stderr in diagnostics {
+            let error = manager_failure(
+                &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
+                stderr.as_bytes(),
+            );
+            placement.finish(Err(error), Instant::now()).unwrap();
+        }
+        drop(held);
         assert!(
             !placement.current(),
             "known invalid generation cannot place"
@@ -414,19 +413,78 @@ fn contended_placement_never_waits_and_next_preparation_applies_its_failure() {
 }
 
 #[test]
+fn denial_recorded_after_stale_observation_disables_without_rediscovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager::new(dir.path()));
+    let budget = budget(1, &manager, Arc::new(|_| None));
+    let stale = budget.prepare(None).unwrap().unwrap();
+    let denied = stale.clone();
+    let registration = ["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"];
+
+    // Inject a second reply inside reconciliation while it holds the capability
+    // lock. finish must record the denial but cannot reconcile it itself.
+    BEFORE_GENERATION_RETIREMENT.set(Some(Box::new(move || {
+        let denial = manager_failure(&registration, b"Call failed: Access denied");
+        denied.finish(Err(denial), Instant::now()).unwrap();
+    })));
+    let owner_lost = manager_failure(&registration, b"Call failed: The name is not activatable");
+    stale.finish(Err(owner_lost), Instant::now()).unwrap();
+    assert!(BEFORE_GENERATION_RETIREMENT.take().is_none());
+
+    let commands = manager.state.lock().unwrap().commands;
+    let mut discoveries = 0;
+    let next = budget
+        .prepare_with(None, |_| {
+            discoveries += 1;
+            Ok(Backend::new(
+                manager.clone(),
+                stale.backend.fs.clone(),
+                stale.backend.app.clone(),
+            ))
+        })
+        .unwrap();
+    let additional_commands = manager.state.lock().unwrap().commands - commands;
+    assert_eq!((discoveries, additional_commands), (0, 0));
+    assert!(next.is_none());
+    let capability = lock_capability(&budget.capability);
+    assert!(matches!(capability.backend, Some(Err(()))));
+    assert!(capability.warned_stale.is_empty());
+}
+
+#[test]
 fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_owner() {
     use std::sync::mpsc;
     let directory = tempfile::tempdir().unwrap();
     let old = Arc::new(FakeManager::new(directory.path()));
     let budget = budget(1, &old, Arc::new(|_| None));
     let old_scope = budget.prepare(None).unwrap().unwrap();
+    let same_scope = budget
+        .prepare_with(None, |_| panic!("healthy generation must be reused"))
+        .unwrap()
+        .unwrap();
+    assert!(old_scope.current());
+    assert!(same_scope.current());
+
     let owner_lost = || {
         manager_failure(
             &["call", DEST, SERVICE, MANAGER, "StartTransientUnit"],
             b"Call failed: The name is not activatable",
         )
     };
+    let report_late_replies = || {
+        for stderr in [
+            &b"Call failed: Access denied"[..],
+            &b"Call failed: Unknown interface fixture"[..],
+        ] {
+            let error = manager_failure(
+                &["call", DEST, SERVICE, MANAGER, "StartTransientUnit"],
+                stderr,
+            );
+            old_scope.finish(Err(error), Instant::now()).unwrap();
+        }
+    };
     old_scope.finish(Err(owner_lost()), Instant::now()).unwrap();
+    report_late_replies();
     assert!(lock_capability(&budget.capability).backend.is_none());
 
     let (finding_tx, finding_rx) = mpsc::channel();
@@ -437,7 +495,7 @@ fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_o
         let task = scope.spawn(move || {
             budget.prepare_with(None, |_deadline| {
                 finding_tx.send(()).unwrap();
-                release_rx.recv_timeout(PREPARE).unwrap();
+                release_rx.recv().unwrap();
                 Ok(Backend::new(
                     replacement.clone(),
                     old_backend.fs.clone(),
@@ -445,7 +503,7 @@ fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_o
                 ))
             })
         });
-        finding_rx.recv_timeout(PREPARE).unwrap();
+        finding_rx.recv().unwrap();
         let capability_available = budget.capability.try_lock().is_ok();
         release_tx.send(()).unwrap();
         assert!(
@@ -455,7 +513,7 @@ fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_o
         let new_scope = task.join().unwrap().unwrap().unwrap();
         assert!(is_current(&budget.capability, &new_scope.backend));
         assert!(!is_current(&budget.capability, &old_scope.backend));
-        old_scope.finish(Err(owner_lost()), Instant::now()).unwrap();
+        report_late_replies();
         assert!(
             is_current(&budget.capability, &new_scope.backend),
             "late reply belongs to the old generation"
