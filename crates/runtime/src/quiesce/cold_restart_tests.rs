@@ -50,15 +50,19 @@ impl crate::AgentModel for ArchiveModel {
 impl ColdFixture {
     fn new() -> Self {
         let old = Fixture::new(0);
-        let config = ConfigIdentity::new(&old._dir.path().join("config")).unwrap();
-        let launch = LaunchGuard::acquire(&config).unwrap();
-        let instance = Arc::new(Instance::acquire(&launch, old._dir.sockets()).unwrap());
+        let instance = Self::instance(&old);
         let runtime = Self::runtime(&old);
         Self {
             old,
             runtime,
             instance,
         }
+    }
+
+    fn instance(f: &Fixture) -> Arc<Instance> {
+        let config = ConfigIdentity::new(&f._dir.path().join("config")).unwrap();
+        let launch = LaunchGuard::acquire(&config).unwrap();
+        Arc::new(Instance::acquire(&launch, f._dir.sockets()).unwrap())
     }
 
     fn runtime(f: &Fixture) -> AgentRuntime {
@@ -467,6 +471,17 @@ async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
     assert_eq!(plan.components.len(), 1, "{plan:?}");
     let manifest = &plan.components[0].manifest_id;
     let reservation = f.runtime.reserve_automatic_activation(manifest).unwrap();
+    let mut wrong_scope = thread.clone();
+    wrong_scope.project_id = "different-project".into();
+    assert!(
+        f.runtime
+            .retain_planned_archived_waiting(manifest, &reservation, wrong_scope)
+            .is_err()
+    );
+    assert!(f.runtime.retained_waiting_family("cold-archive").is_empty());
+    assert!(f.runtime.inspect_agent(run).is_err());
+    assert!(f.db().recovery_claims().unwrap().is_empty());
+    assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
     assert!(
         f.runtime
             .retain_planned_archived_waiting(manifest, &reservation, thread.clone())
@@ -502,13 +517,41 @@ async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
 }
 
 #[tokio::test]
-async fn cold_authority_does_not_authorize_another_transactions_committed_capture() {
+async fn cold_authority_does_not_admit_another_transactions_capture_or_lane() {
     let mut f = ColdFixture::new();
     let seal = f.seal("clean");
     f.old.runtime = ColdFixture::runtime(&f.old);
     let run = f.old.start();
     let partial = f.capture_run(run, ResumePolicy::CoreOwned, "partial").await;
     let manifest = partial.components[0].manifest_id.clone();
+    let independent = f.runtime.shared.run_ids.next();
+    let writer = f.old._storage.handle();
+    for (id, seed) in [("graph-owned-lane", run), ("independent-lane", independent)] {
+        writer
+            .create_lane(storage::lanes::NewLane {
+                lane_id: id.into(),
+                thread_id: format!("{id}-thread"),
+                origin_thread_id: "origin".into(),
+                origin_run_id: f.runtime.shared.run_ids.next().to_string(),
+                creation_key: id.into(),
+                brief: event_bus::lane::LaneBrief {
+                    objective: "Independent first launch".into(),
+                    acceptance_criteria: vec!["Observe the provider request".into()],
+                    verification_requirements: Default::default(),
+                    inputs: vec![],
+                    deliverables: vec![],
+                    constraints: vec![],
+                    workspace: Default::default(),
+                    report_policy: event_bus::lane::LanePolicy::Attached,
+                },
+                start_seed: serde_json::json!({"run_id": seed, "project_root": null}).to_string(),
+                project_id: None,
+                project_root: None,
+                title: None,
+                at_ns: 1,
+            })
+            .unwrap();
+    }
     let boot = f.boot(&f.runtime, 2);
     f.runtime.adopt_clean_restart(boot, seal).unwrap();
     let plan = f.runtime.recovery_plan().unwrap();
@@ -540,6 +583,43 @@ async fn cold_authority_does_not_authorize_another_transactions_committed_captur
     assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
     f.runtime.fence_graph_lane_recovery().unwrap();
     assert!(f.runtime.fence_graph_lane_recovery().is_err());
+    assert_eq!(f.runtime.recover_unstarted_lanes().unwrap(), [independent]);
+    f.old.model.entered.notified().await;
+    f.runtime.cancel(independent).unwrap();
+    f.runtime.wait(independent).await.unwrap();
+    assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
+    assert!(f.runtime.inspect_agent(run).is_err());
+    assert_eq!(
+        writer.lane("graph-owned-lane").unwrap().unwrap().generation,
+        0
+    );
+}
+
+#[tokio::test]
+async fn cold_boot_rejects_leases_from_another_database_or_root() {
+    for wrong_db in [false, true] {
+        let f = ColdFixture::new();
+        let root = f.old._dir.path().join("ownership");
+        let other_root = f.old._dir.path().join("other-ownership");
+        let other_db = f.old._dir.path().join("other.db");
+        let (lease_db, lease_root) = if wrong_db {
+            (&other_db, &root)
+        } else {
+            (&f.old.config.db_path, &other_root)
+        };
+        let leases = storage::shared_with_wait(lease_db, lease_root, Duration::ZERO).unwrap();
+        let startup = leases
+            .recovery_startup_complete(lease_db, lease_root)
+            .unwrap();
+        assert!(
+            f.runtime
+                .prepare_clean_cold_boot(f.instance.cold_boot_proof(2).unwrap(), startup, &root, 5)
+                .is_err()
+        );
+        assert!(!f.runtime.has_planned_restart_handoff());
+        assert!(f.runtime.recovery_plan().unwrap().components.is_empty());
+        assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
@@ -619,13 +699,16 @@ async fn cold_seal_adoption_reads_back_lost_ack_and_retries_only_the_same_seal()
 async fn cold_seal_authority_is_bound_to_the_runtime_and_cannot_be_consumed_twice() {
     let mut f = ColdFixture::new();
     let seal = f.seal("clean");
-    let second_seal = f
-        .db()
-        .read_clean_stop_seal(
-            "clean",
-            *storage::supported_schema_versions().unwrap().end(),
-        )
-        .unwrap();
+    let stale_seals = [2, 3].map(|epoch| {
+        let seal = f
+            .db()
+            .read_clean_stop_seal(
+                "clean",
+                *storage::supported_schema_versions().unwrap().end(),
+            )
+            .unwrap();
+        (epoch, seal)
+    });
     let boot = f.boot(&f.runtime, 2);
     let foreign = ColdFixture::runtime(&f.old);
     let failed = foreign.adopt_clean_restart(boot, seal).unwrap_err();
@@ -638,19 +721,27 @@ async fn cold_seal_authority_is_bound_to_the_runtime_and_cannot_be_consumed_twic
         .adopt_clean_restart(failed.boot, failed.seal)
         .unwrap();
     let before = f.db().restart_transaction("clean").unwrap().unwrap();
-    let next = f.boot(&foreign, 3);
-    assert!(
-        foreign
-            .inspect_clean_stop_seals(next.storage_evidence())
-            .unwrap()
-            .is_empty()
-    );
-    assert!(foreign.adopt_clean_restart(next, second_seal).is_err());
+    // Drop the successful runtime and acquire genuine new lifetime locks. A
+    // repeated epoch/build is not proof that a fresh boot attempted the CAS.
+    f.runtime = foreign;
+    for (epoch, stale_seal) in stale_seals {
+        drop(f.instance);
+        f.instance = ColdFixture::instance(&f.old);
+        let next = f.boot(&f.runtime, epoch);
+        assert!(
+            f.runtime
+                .inspect_clean_stop_seals(next.storage_evidence())
+                .unwrap()
+                .is_empty()
+        );
+        let failed = f.runtime.adopt_clean_restart(next, stale_seal).unwrap_err();
+        assert!(matches!(failed.failure, RestartAdoptionFailure::Rejected));
+    }
     assert_eq!(
         f.db().restart_transaction("clean").unwrap().unwrap(),
         before
     );
-    assert!(!foreign.has_planned_restart_handoff());
+    assert!(!f.runtime.has_planned_restart_handoff());
     assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
 }
 

@@ -43,18 +43,30 @@ impl ColdBootProof {
 impl Instance {
     /// Issue before ordinary admission. The caller supplies the new core's
     /// nonzero epoch; build identity comes from the running ELF, not storage.
-    /// An inherited instance cannot turn planned evidence into cold authority.
+    /// An inherited instance cannot turn planned evidence into cold authority,
+    /// and each cold instance can issue only one proof.
     pub fn cold_boot_proof(self: &Arc<Self>, epoch: u64) -> std::io::Result<ColdBootProof> {
-        if !self.cold_start || epoch == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cold proof requires a cold instance and a nonzero boot epoch",
-            ));
-        }
+        let fresh = self
+            .cold_proof
+            .as_ref()
+            .filter(|_| epoch != 0)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cold proof requires a cold instance and a nonzero boot epoch",
+                )
+            })?;
+        let build = crate::handoff::running_elf_identity()?;
+        fresh.set(()).map_err(|()| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "cold proof already issued",
+            )
+        })?;
         Ok(ColdBootProof {
             instance: self.clone(),
             epoch,
-            build: crate::handoff::running_elf_identity()?,
+            build,
         })
     }
 }
@@ -80,6 +92,11 @@ mod tests {
             proof.build(),
             crate::handoff::running_elf_identity().unwrap()
         );
+        assert_eq!(
+            instance.cold_boot_proof(2).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(instance.cold_boot_proof(3).is_err());
         drop(instance);
         drop(launch);
         let competing = LaunchGuard::acquire(&config).unwrap();
@@ -101,7 +118,7 @@ mod tests {
         assert!(instance.cold_boot_proof(0).is_err());
         // The private origin installed by adopt_handoff, never a boot-mode flag
         // supplied by persistence or a caller of the proof API.
-        Arc::get_mut(&mut instance).unwrap().cold_start = false;
+        Arc::get_mut(&mut instance).unwrap().cold_proof = None;
         assert!(instance.cold_boot_proof(2).is_err());
     }
 }

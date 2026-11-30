@@ -65,7 +65,7 @@ impl AgentRuntime {
             return Err(error("current authority membership mismatch"));
         }
         models.validate_members(self, &resume)?;
-        self.validate_adopted_clean_component(&current.claim().manifest_id, &authority, &models)?;
+        self.validate_adopted_clean_component(&current.claim().manifest_id, authority, models)?;
         for source in &sources {
             if let Some(config) = authority.members.get(&source.record.run_id) {
                 self.validate_recovery_authority(source, config)?;

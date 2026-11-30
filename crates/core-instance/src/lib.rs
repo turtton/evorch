@@ -382,7 +382,7 @@ pub struct Instance {
     config: ConfigIdentity,
     _lifetime: File,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    cold_start: bool,
+    cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {
     /// Guard is a capability: no lifetime acquisition without launch.
@@ -400,7 +400,7 @@ impl Instance {
             socket,
             config,
             _lifetime: lifetime,
-            cold_start: true,
+            cold_proof: Some(std::sync::OnceLock::new()),
         })
     }
     pub fn acquire_with_runtime_dir(

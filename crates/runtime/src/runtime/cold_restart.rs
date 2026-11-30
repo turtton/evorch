@@ -11,6 +11,24 @@ pub struct ColdRestartBoot {
     runtime: Weak<Shared>,
     physical: core_instance::ColdBootProof,
     storage: ColdBoot,
+    attempted: Option<CleanAdoptionAttempt>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CleanAdoptionAttempt {
+    id: String,
+    revision: u64,
+    digest: String,
+}
+
+impl From<&GenuineSeal> for CleanAdoptionAttempt {
+    fn from(seal: &GenuineSeal) -> Self {
+        Self {
+            id: seal.id().into(),
+            revision: seal.revision(),
+            digest: seal.digest().into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ColdRestartBoot {
@@ -93,6 +111,7 @@ impl AgentRuntime {
             runtime: Arc::downgrade(&self.shared),
             physical,
             storage,
+            attempted: None,
         })
     }
 
@@ -101,10 +120,10 @@ impl AgentRuntime {
     /// retry reads back this ID rather than issuing another capture/adoption.
     pub fn adopt_clean_restart(
         &self,
-        boot: ColdRestartBoot,
+        mut boot: ColdRestartBoot,
         seal: GenuineSeal,
     ) -> Result<(), Box<ColdRestartAdoptionError>> {
-        if let Err((error, failure)) = self.validate_clean_restart_adoption(&boot, &seal) {
+        if let Err((error, failure)) = self.validate_clean_restart_adoption(&mut boot, &seal) {
             return Err(Box::new(ColdRestartAdoptionError {
                 error,
                 failure,
@@ -127,7 +146,7 @@ impl AgentRuntime {
 
     fn validate_clean_restart_adoption(
         &self,
-        boot: &ColdRestartBoot,
+        boot: &mut ColdRestartBoot,
         seal: &GenuineSeal,
     ) -> Result<(), (RuntimeError, RestartAdoptionFailure)> {
         use RestartAdoptionFailure::{Rejected, Unconfirmed};
@@ -135,6 +154,10 @@ impl AgentRuntime {
             || self.has_restart_adoption()
         {
             return Err((error("foreign or already adopted cold boot"), Rejected));
+        }
+        let attempt = CleanAdoptionAttempt::from(seal);
+        if boot.attempted.as_ref().is_some_and(|old| old != &attempt) {
+            return Err((error("cannot retry adoption of a different seal"), Rejected));
         }
         let store = self
             .shared
@@ -150,6 +173,7 @@ impl AgentRuntime {
                 store
                     .with_database(|db| db.validate_clean_stop_current(&boot.storage, seal))
                     .map_err(|err| (error(err), Rejected))?;
+                boot.attempted = Some(attempt);
                 Some(store.handle.mutate_restart(
                     seal.id().into(),
                     Some(seal.revision()),
@@ -160,7 +184,8 @@ impl AgentRuntime {
                 ))
             }
             RestartPhase::Adopted
-                if before.adopted_epoch == Some(boot.physical.epoch())
+                if boot.attempted.as_ref() == Some(&attempt)
+                    && before.adopted_epoch == Some(boot.physical.epoch())
                     && before.adopted_build.as_deref() == Some(boot.physical.build()) =>
             {
                 None
