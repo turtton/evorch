@@ -2,11 +2,16 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read as IoRead};
 
+use secret_guard::{SecretRedactor, json_redacted, project_window};
+
 use crate::error::ToolError;
 use crate::executor::ToolExecutionContext;
 use crate::file_observation::{FileAccess, FileAccessObserver, report};
-use crate::result::ToolResult;
+use crate::result::{ProducerRedactions, ToolResult};
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
+
+#[cfg(test)]
+mod projection_tests;
 
 pub const MAX_READ_LINES: u64 = 300;
 pub const MAX_READ_BYTES: usize = 16 * 1024;
@@ -218,11 +223,27 @@ fn read_range(
         .unwrap_or_else(|| byte_offset.saturating_add(end as u64));
     let mut content = String::from_utf8(selected.to_vec())
         .map_err(|error| io_error(path, std::io::Error::new(ErrorKind::InvalidData, error)))?;
+    let mut notes = ProducerRedactions::default();
     if truncated {
+        let redactor = SecretRedactor::from_env();
+        let lookahead = &bytes[end..];
+        let right = std::str::from_utf8(lookahead).unwrap_or_else(|error| {
+            // Ignore everything after the first invalid or incomplete character.
+            // The bytes selected for display were already validated separately.
+            std::str::from_utf8(&lookahead[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+        });
+        content = notes.text(project_window(&redactor, "", &content, right));
+        let display_line_end = content
+            .match_indices('\n')
+            .nth((limit - 1) as usize)
+            .map_or(content.len(), |(index, _)| index + 1);
+        content.truncate(content.floor_char_boundary(display_line_end.min(MAX_READ_BYTES)));
+
         let next = serde_json::json!({"path": path, "offset": next_offset, "byte_offset": next_byte_offset, "limit": limit});
+        let next = notes.text(json_redacted(&redactor, &next));
         content.push_str(&format!("\n\n[Output truncated (range limit: {limit} lines / {MAX_READ_BYTES} bytes). Continue with read({next}).]"));
     }
-    Ok(ToolResult::success(content).with_detail(serde_json::json!({
+    let mut result = ToolResult::success(content).with_detail(serde_json::json!({
         "path": path,
         "offset": offset,
         "byte_offset": byte_offset,
@@ -230,7 +251,9 @@ fn read_range(
         "truncated": truncated,
         "next_offset": truncated.then_some(next_offset),
         "next_byte_offset": truncated.then_some(next_byte_offset)
-    })))
+    }));
+    notes.apply(&mut result);
+    Ok(result)
 }
 
 /// 改行までを定数メモリで捨てる。EOF なら false。

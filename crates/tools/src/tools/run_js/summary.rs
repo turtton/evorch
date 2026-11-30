@@ -18,7 +18,9 @@
 //! for each call, so the model learns about failures, writes and checker warnings
 //! even when the program discarded the call results.
 
-use secret_guard::{FixedPointText, SecretRedactor, json_redacted, redact_text_to_fixed_point};
+use secret_guard::{
+    FixedPointText, SecretRedactor, json_redacted, project_window, redact_text_to_fixed_point,
+};
 use serde_json::{Value, json};
 
 use super::serve::{Ending, Failure, Run};
@@ -309,12 +311,16 @@ fn finish_with_redactor(
             }
         }
         Ending::Failed(reason) => {
-            let trimmed = stderr.trim();
+            let leading_trimmed = stderr.trim_start();
+            let trimmed = leading_trimmed.trim_end();
             let stderr = if trimmed.is_empty() {
                 String::new()
             } else if trimmed.len() != stderr.len() {
-                // A configured value can include the whitespace we are about to discard.
-                format!(" (worker stderr: {})", display.redact(stderr).trim())
+                let start = stderr.len() - leading_trimmed.len();
+                let end = start + trimmed.len();
+                let safe =
+                    project_window(&display.redactor, &stderr[..start], trimmed, &stderr[end..]);
+                format!(" (worker stderr: {})", display.notes.text(safe))
             } else {
                 format!(" (worker stderr: {stderr})")
             };
@@ -1709,8 +1715,82 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
             "trim exposed part of a known stderr value"
         );
         assert!(
-            shown.content.contains("worker stderr: [REDACTED:"),
-            "missing protected stderr"
+            shown.content.contains("(worker stderr: )"),
+            "stderr displayed replacement bytes not in the old trimmed window"
+        );
+    }
+
+    #[test]
+    fn failed_stderr_keeps_ordinary_trim_failure_budget_and_summary_receipt() {
+        for (stderr, suffix) in [
+            (" \t界 ordinary\n ", " (worker stderr: 界 ordinary)"),
+            (" \t\n ", ""),
+        ] {
+            let mut state = Run::default();
+            state.cut_off.push(super::super::serve::CutOff {
+                seq: 7,
+                command: FixedPointText {
+                    text: "example command".into(),
+                    replacements: 0,
+                    omitted: false,
+                },
+            });
+            let shown = finish_with_redactor(
+                state,
+                Ending::Failed("worker stopped".into()),
+                stderr,
+                1000,
+                &config::RunJsConfig::default(),
+                SecretRedactor::with_known_values([]),
+            );
+            assert!(
+                shown.is_error && !shown.has_agent_redactions(),
+                "ordinary failure status changed"
+            );
+            let detail = &shown.detail.as_ref().expect("run_js detail")["run_js"];
+            let layout = &detail["layout"];
+            let start = layout["summary_start"].as_u64().expect("summary start") as usize;
+            assert!(
+                layout["bytes"] == shown.content.len()
+                    && detail["return_bytes"] == 0
+                    && layout["returned"].is_null(),
+                "actual byte layout changed"
+            );
+            assert!(
+                shown.content[..start].ends_with(&format!("worker stopped{suffix}\n")),
+                "ordinary stderr or all-whitespace handling changed"
+            );
+            assert!(
+                shown.content.matches("[run_js:").count() == 1
+                    && !shown.content[start..].contains('\n'),
+                "summary is not the unique last line"
+            );
+            assert!(
+                acknowledged_cut_off(&shown) == [7],
+                "cut-off receipt no longer matches the shown summary"
+            );
+        }
+        let stderr = format!(" {} ", "界".repeat(FAILURE_BYTES));
+        let shown = finish_with_redactor(
+            Run::default(),
+            Ending::Failed("worker stopped".into()),
+            &stderr,
+            1000,
+            &config::RunJsConfig::default(),
+            SecretRedactor::with_known_values([]),
+        );
+        let (failure, _) = shown
+            .content
+            .split_once("\n[failure text truncated by run_js:")
+            .expect("failure truncation notice");
+        assert!(
+            failure.len() <= FAILURE_BYTES - 2 * DRAIN_NOTE_CHARS
+                && shown
+                    .content
+                    .lines()
+                    .last()
+                    .is_some_and(|line| line.starts_with("[run_js:")),
+            "failure budget changed or crowded out the summary"
         );
     }
 

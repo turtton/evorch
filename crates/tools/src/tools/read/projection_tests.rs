@@ -1,0 +1,211 @@
+use super::*;
+use crate::tools::projection_test::with_known_value;
+use serde_json::json;
+
+async fn execute(args: serde_json::Value) -> ToolResult {
+    Read.execute(args)
+        .await
+        .unwrap_or_else(|_| panic!("read did not succeed"))
+}
+
+fn range_body(shown: &ToolResult) -> &str {
+    shown
+        .content
+        .split_once("\n\n[Output truncated")
+        .expect("truncation notice")
+        .0
+}
+
+#[tokio::test]
+async fn read_projects_at_the_line_limit() {
+    let left = ["fixture", " fragment"].concat();
+    let right = "continued value";
+    let value = [left.as_str(), "\n", right].concat();
+    let case = concat!(module_path!(), "::read_projects_at_the_line_limit");
+    if !with_known_value(
+        case,
+        &value,
+        "line limit exposed a fragment or changed its cursor",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("input.txt");
+    let first = format!("normal line\n{left}\n");
+    std::fs::write(&path, format!("{first}{right}\nnormal continuation\n")).expect("write fixture");
+    let shown = execute(json!({"path": path, "limit": 2})).await;
+    assert!(
+        range_body(&shown) == "normal line\n",
+        "line limit exposed a fragment or included text beyond the window"
+    );
+    assert!(
+        shown.has_agent_redactions(),
+        "line projection lost its redaction fact"
+    );
+    let detail = shown.detail.expect("read detail");
+    assert!(
+        detail["bytes_returned"] == first.len(),
+        "raw returned byte count changed"
+    );
+    assert!(
+        detail["next_offset"] == 3 && detail["next_byte_offset"] == 0,
+        "raw cursor changed"
+    );
+    let resumed = execute(json!({"path": path, "offset": detail["next_offset"], "byte_offset": detail["next_byte_offset"]})).await;
+    assert!(
+        resumed.content.starts_with(right) && resumed.content.ends_with("normal continuation\n"),
+        "raw cursor did not resume at the original position"
+    );
+}
+
+#[tokio::test]
+async fn read_projects_at_the_byte_limit_using_only_valid_lookahead() {
+    let left = ["fixture", " fragment"].concat();
+    let value = [left.as_str(), "end"].concat();
+    let case = concat!(
+        module_path!(),
+        "::read_projects_at_the_byte_limit_using_only_valid_lookahead"
+    );
+    if !with_known_value(
+        case,
+        &value,
+        "byte limit missed a match in the valid prefix of its four-byte lookahead",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("input.txt");
+    let pad = "x".repeat(MAX_READ_BYTES - left.len());
+    let mut input = format!("{pad}{value}").into_bytes();
+    input.push(0xff);
+    std::fs::write(&path, input).expect("write fixture");
+    let shown = execute(json!({"path": path})).await;
+    assert!(
+        range_body(&shown) == pad,
+        "lookahead did not hide the fragment or extended the old window"
+    );
+    assert!(
+        shown.has_agent_redactions(),
+        "byte projection lost its redaction fact"
+    );
+    let detail = shown.detail.expect("read detail");
+    assert!(
+        detail["bytes_returned"] == MAX_READ_BYTES
+            && detail["next_byte_offset"] == MAX_READ_BYTES
+            && detail["next_offset"] == 1,
+        "raw byte cursor changed"
+    );
+
+    let raw_window = format!("{pad}{left}");
+    let mut separated = raw_window.as_bytes().to_vec();
+    separated.extend(b"\xffend");
+    std::fs::write(&path, separated).expect("write fixture with invalid boundary byte");
+    let shown = execute(json!({"path": path})).await;
+    assert!(
+        range_body(&shown) == raw_window && !shown.has_agent_redactions(),
+        "read joined bytes across invalid UTF-8"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_protects_only_the_display_copy_of_next_path() {
+    let value = ["fixture", "\n", "\"", "quoted path.txt"].concat();
+    let case = concat!(
+        module_path!(),
+        "::read_protects_only_the_display_copy_of_next_path"
+    );
+    if !with_known_value(
+        case,
+        &value,
+        "continuation JSON contains the decoded fixture filename",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join(&value);
+    std::fs::write(&path, "first\nsecond\n").expect("write fixture");
+    let shown = execute(json!({"path": path, "limit": 1})).await;
+    let (_, next) = shown
+        .content
+        .split_once("Continue with read(")
+        .expect("continuation notice");
+    let next = next
+        .strip_suffix(").]")
+        .expect("continuation notice suffix");
+    let parsed: serde_json::Value = serde_json::from_str(next)
+        .unwrap_or_else(|_| panic!("continuation arguments are not JSON"));
+    assert!(
+        range_body(&shown) == "first\n",
+        "read did not use the actual path"
+    );
+    assert!(
+        !parsed["path"]
+            .as_str()
+            .expect("display path")
+            .contains(&value),
+        "continuation JSON contains the decoded fixture filename"
+    );
+    assert!(
+        parsed["offset"] == 2 && parsed["byte_offset"] == 0 && parsed["limit"] == 1,
+        "display cursor changed"
+    );
+    assert!(
+        shown.has_agent_redactions(),
+        "JSON projection lost its redaction fact"
+    );
+    assert!(
+        shown.detail.expect("read detail")["path"].as_str() == path.to_str(),
+        "raw detail path changed"
+    );
+}
+
+#[test]
+fn read_keeps_the_old_range_and_utf8_errors() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("input.txt");
+    let name = path.to_str().expect("UTF-8 path");
+    for (input, limit, end) in [
+        (b"one".to_vec(), 1, 3),
+        (b"one\n".to_vec(), 1, 4),
+        (b"one\n\xff".to_vec(), 1, 4),
+        (vec![b'x'; MAX_READ_BYTES - 1], 300, MAX_READ_BYTES - 1),
+        (vec![b'x'; MAX_READ_BYTES], 300, MAX_READ_BYTES),
+        (vec![b'x'; MAX_READ_BYTES + 1], 300, MAX_READ_BYTES),
+        (
+            format!("{}界end", "x".repeat(MAX_READ_BYTES - 1)).into_bytes(),
+            300,
+            MAX_READ_BYTES - 1,
+        ),
+    ] {
+        std::fs::write(&path, &input).expect("write fixture");
+        let shown = read_range(name, 1, limit, 0)
+            .unwrap_or_else(|_| panic!("valid selected bytes were rejected"));
+        let detail = shown.detail.as_ref().expect("read detail");
+        let truncated = end < input.len();
+        assert!(
+            detail["bytes_returned"] == end && detail["truncated"] == truncated,
+            "old raw range changed"
+        );
+        let selected = std::str::from_utf8(&input[..end]).expect("selected UTF-8");
+        let expected = if truncated {
+            let next = json!({"path": path, "offset": detail["next_offset"], "byte_offset": detail["next_byte_offset"], "limit": limit});
+            format!(
+                "{selected}\n\n[Output truncated (range limit: {limit} lines / {MAX_READ_BYTES} bytes). Continue with read({next}).]"
+            )
+        } else {
+            selected.to_owned()
+        };
+        assert!(
+            shown.content == expected && !shown.has_agent_redactions(),
+            "old non-secret display changed"
+        );
+    }
+    for input in [vec![b'a', 0xff], vec![b'a', 0xe7]] {
+        std::fs::write(&path, input).expect("write fixture");
+        assert!(
+            matches!(read_range(name, 1, 1, 0), Err(ToolError::Io { .. })),
+            "old UTF-8 error was lost"
+        );
+    }
+}

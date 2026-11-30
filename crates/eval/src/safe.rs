@@ -5,7 +5,9 @@
 //! so every producer of a result protects the decoded value first. The records
 //! and files the text is read from are never changed.
 
-use secret_guard::{SecretRedactor, json_redacted, quote_redacted, redact_text_to_fixed_point};
+use secret_guard::{
+    SecretRedactor, json_redacted, project_window, quote_redacted, redact_text_to_fixed_point,
+};
 use serde_json::Value;
 use tools::ToolResult;
 
@@ -13,6 +15,35 @@ use tools::ToolResult;
 /// replaced by a notice.
 pub(crate) fn text(text: &str) -> String {
     redact_text_to_fixed_point(&SecretRedactor::from_env(), text).text
+}
+
+/// Protect the old trimmed tail without changing how the caller decoded it.
+pub(crate) fn trimmed_tail(text: &str, chars: usize) -> String {
+    fn tail_start(text: &str, chars: usize) -> usize {
+        text.char_indices()
+            .rev()
+            .nth(chars)
+            .map_or(0, |(index, ch)| index + ch.len_utf8())
+    }
+    let leading_trimmed = text.trim_start();
+    let trimmed = leading_trimmed.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let trim_start = text.len() - leading_trimmed.len();
+    let end = trim_start + trimmed.len();
+    let start = trim_start + tail_start(trimmed, chars);
+    let safe = project_window(
+        &SecretRedactor::from_env(),
+        &text[..start],
+        &text[start..end],
+        &text[end..],
+    )
+    .text;
+    match tail_start(&safe, chars) {
+        0 => safe,
+        start => safe[start..].to_owned(),
+    }
 }
 
 /// `text` protected, then quoted as a Rust debug string.

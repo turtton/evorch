@@ -15,7 +15,9 @@ use std::time::SystemTime;
 use event_bus::event::diagnostic_codes;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event};
 use sandbox::owned::{OwnedChild, OwnedCommand};
+use secret_guard::{SecretRedactor, project_window};
 use serde_json::{Value, json};
+use tools::ToolResult;
 
 use super::{Shared, read_json};
 use crate::output;
@@ -421,9 +423,7 @@ fn tail(path: &Path) -> String {
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim();
-    let skip = text.chars().count().saturating_sub(TAIL_CHARS);
-    text.chars().skip(skip).collect()
+    crate::safe::trimmed_tail(&text, TAIL_CHARS)
 }
 
 fn inspector(shared: &Shared, root: &Path) -> EvaluationInspector {
@@ -479,7 +479,28 @@ fn evaluation_value(member: &EvaluationMemberSnapshot, report: Option<&Report>) 
     value
 }
 
-fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> Value {
+fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> (Value, bool) {
+    let mut candidate_changed = false;
+    let candidate = group.candidate.present().map(|overlay| {
+        let raw = &overlay.text;
+        let limit = super::ANALYSIS_CHARS;
+        let end = raw
+            .char_indices()
+            .nth(limit)
+            .map_or(raw.len(), |(index, _)| index);
+        let redactor = SecretRedactor::from_env();
+        let mut safe = project_window(&redactor, "", &raw[..end], &raw[end..]);
+        if let Some((end, _)) = safe.text.char_indices().nth(limit) {
+            safe.text.truncate(end);
+        }
+        candidate_changed = safe.replacements > 0 || safe.omitted;
+        // A cut must not create a new match that could expand the candidate
+        // again in the final JSON producer. Omit it if the cut isn't safe.
+        if candidate_changed && !redactor.redaction_counts(&safe.text).is_empty() {
+            safe.text.clear();
+        }
+        safe.text
+    });
     let evaluations: Vec<Value> = group
         .members
         .iter()
@@ -491,10 +512,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
         "started_at": group.started_at,
         "finished_at": group.finished_at,
         "notice": group.notice,
-        "candidate": group
-            .candidate
-            .present()
-            .map(|overlay| overlay.text.chars().take(super::ANALYSIS_CHARS).collect::<String>()),
+        "candidate": candidate,
         "evaluations": evaluations,
         "note": "read one evaluation in full with eval_report and its dir",
     });
@@ -502,12 +520,17 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
     if reports.len() > 1 {
         value["table"] = Value::String(report::cross_thread_table(&reports));
     }
-    value
+    (value, candidate_changed)
 }
 
-pub(super) fn detail(shared: &Shared, root: &Path, id: &str) -> Result<Value, String> {
+pub(super) fn detail(shared: &Shared, root: &Path, id: &str) -> Result<ToolResult, String> {
     match inspector(shared, root).inspect_group(id, false) {
-        Artifact::Present(inspected) => Ok(group_value(&inspected.snapshot, &inspected.reports)),
+        Artifact::Present(inspected) => {
+            let (value, candidate_changed) = group_value(&inspected.snapshot, &inspected.reports);
+            let mut result = crate::safe::success(&value);
+            result.note_agent_redactions(candidate_changed);
+            Ok(result)
+        }
         Artifact::Missing => Err(format!("no evaluation group {}", crate::safe::quoted(id))),
         Artifact::Problem(problem) => Err(problem.to_string()),
     }
@@ -613,6 +636,9 @@ mod launch_tests {
 }
 
 #[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -694,7 +720,8 @@ mod lifecycle_tests {
         lifecycle.shutdown().await.unwrap();
         lifecycle.wait_drained().await;
         assert!(!lifecycle.is_busy());
-        let group = detail(&shared, &dir.path().join("eval"), &group.id).unwrap();
+        let result = detail(&shared, &dir.path().join("eval"), &group.id).unwrap();
+        let group: Value = serde_json::from_str(&result.content).expect("evaluation group JSON");
         assert!(!group["finished_at"].is_null());
         assert_eq!(
             host.0.load(Ordering::SeqCst),

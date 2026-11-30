@@ -4,6 +4,9 @@ pub mod extract;
 mod metadata;
 mod truncate;
 
+#[cfg(test)]
+mod projection_tests;
+
 use std::sync::Arc;
 
 use reqwest::header::CONTENT_LENGTH;
@@ -12,7 +15,7 @@ use serde::Deserialize;
 
 use crate::error::ToolError;
 use crate::network_guard::{GuardedResponse, NetworkGuard, NetworkGuardError};
-use crate::result::ToolResult;
+use crate::result::{ProducerRedactions, ToolResult};
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 
 #[derive(Debug, Deserialize)]
@@ -135,7 +138,10 @@ fn process_response(args: &WebFetchArgs, response: GuardedResponse) -> ToolResul
         original_bytes: truncation.truncated.then_some(truncation.original_bytes),
         truncation_hint: truncation.truncated.then_some(metadata::TRUNCATION_HINT),
     };
-    ToolResult::success(content).with_detail(metadata.to_detail())
+    let mut notes = ProducerRedactions::default();
+    let mut result = ToolResult::success(notes.text(content)).with_detail(metadata.to_detail());
+    notes.apply(&mut result);
+    result
 }
 
 #[cfg(test)]
