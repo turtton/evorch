@@ -275,7 +275,7 @@ impl Observed {
 }
 
 fn summary(input: Option<&serde_json::Value>) -> String {
-    let text = input.map(ToString::to_string).unwrap_or_default();
+    let text = input.map(crate::safe::json).unwrap_or_default();
     match text.char_indices().nth(INPUT_SUMMARY_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,

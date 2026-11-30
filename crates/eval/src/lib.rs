@@ -19,6 +19,7 @@ pub mod pins;
 pub mod report;
 pub mod roles;
 pub mod runner;
+mod safe;
 pub mod simulator;
 pub mod source;
 mod structured;

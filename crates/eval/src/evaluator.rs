@@ -241,7 +241,7 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, ToolError> {
 
 fn respond(result: Result<Value, String>) -> ToolResult {
     match result {
-        Ok(value) => ToolResult::success(value.to_string()),
+        Ok(value) => crate::safe::success(&value),
         Err(message) => ToolResult::error(message),
     }
 }
@@ -641,7 +641,8 @@ fn focus_roles(names: &[String]) -> Result<Vec<String>, String> {
     for name in names {
         let address = roles::address(name).ok_or_else(|| {
             format!(
-                "unknown role {name:?}; use one of {}",
+                "unknown role {}; use one of {}",
+                crate::safe::quoted(name),
                 roles::ROLES.join(", ")
             )
         })?;

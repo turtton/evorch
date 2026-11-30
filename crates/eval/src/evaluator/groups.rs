@@ -421,7 +421,7 @@ fn tail(path: &Path) -> String {
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim();
+    let text = crate::safe::tail(text.trim(), length > TAIL_BYTES);
     let skip = text.chars().count().saturating_sub(TAIL_CHARS);
     text.chars().skip(skip).collect()
 }
@@ -494,7 +494,12 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
         "candidate": group
             .candidate
             .present()
-            .map(|overlay| overlay.text.chars().take(super::ANALYSIS_CHARS).collect::<String>()),
+            .map(|overlay| {
+                crate::safe::head(&overlay.text, overlay.truncated)
+                    .chars()
+                    .take(super::ANALYSIS_CHARS)
+                    .collect::<String>()
+            }),
         "evaluations": evaluations,
         "note": "read one evaluation in full with eval_report and its dir",
     });
@@ -508,7 +513,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
 pub(super) fn detail(shared: &Shared, root: &Path, id: &str) -> Result<Value, String> {
     match inspector(shared, root).inspect_group(id, false) {
         Artifact::Present(inspected) => Ok(group_value(&inspected.snapshot, &inspected.reports)),
-        Artifact::Missing => Err(format!("no evaluation group {id:?}")),
+        Artifact::Missing => Err(format!("no evaluation group {}", crate::safe::quoted(id))),
         Artifact::Problem(problem) => Err(problem.to_string()),
     }
 }
@@ -707,5 +712,22 @@ mod lifecycle_tests {
                 .contains("stopping")
         );
         lifecycle.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn a_stderr_tail_is_protected_before_the_character_window_cuts_it() {
+        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr.log");
+        let text = format!("{secret}{}", "e".repeat(TAIL_CHARS - 8));
+        std::fs::write(&path, text).unwrap();
+        let shown = tail(&path);
+        let safe = !shown.contains("IJKLMNOP");
+        assert!(safe, "the window kept the rest of a credential");
     }
 }

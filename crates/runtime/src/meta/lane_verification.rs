@@ -171,14 +171,18 @@ pub(super) fn submit(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
         submission,
         crate::run_store::review_time_ns(),
     ) {
-        Ok(_) => DispatchResult {
-            observations: Default::default(),
-            live_content: None,
-            result: tools::ToolResult::success(
+        Ok(_) => {
+            let mut result = tools::ToolResult::success(
                 json!({"submitted":true,"verification_ref":args.verification_ref}).to_string(),
-            ),
-            terminal: Terminal::Finish(format!("[independent lane verification] {body}")),
-        },
+            );
+            result.mark_structured_tail();
+            DispatchResult {
+                observations: Default::default(),
+                live_content: None,
+                result,
+                terminal: Terminal::Finish(format!("[independent lane verification] {body}")),
+            }
+        }
         Err(e) => failure(storage_error(e)),
     }
 }

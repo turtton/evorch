@@ -1675,3 +1675,36 @@ fn trials_left_out_of_the_listing_still_count_and_keep_the_cost_partial() {
     assert_eq!((baseline.counted, baseline.planned), (1, 2));
     assert!(baseline.is_partial());
 }
+
+#[test]
+fn a_group_id_is_protected_before_it_is_quoted_into_a_problem() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let root = Dir::open_root(dir.path());
+    let Artifact::Present(root) = root else {
+        panic!("the root did not open");
+    };
+    let shown = match open_group_dir(&root, &format!("x\n{secret}")) {
+        Artifact::Problem(problem) => problem.to_string(),
+        _ => panic!("an unsafe id was accepted"),
+    };
+    let safe = !shown.contains(&secret);
+    assert!(safe, "the problem quoted the credential");
+}
+
+#[test]
+fn a_stderr_tail_is_protected_before_the_character_window_cuts_it() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("0.stderr.log"),
+        format!("{secret}{}", "e".repeat(STDERR_CHARS - 8)),
+    )
+    .unwrap();
+    let Artifact::Present(group) = Dir::open_root(dir.path()) else {
+        panic!("the directory did not open");
+    };
+    let shown = stderr_tail(&group, Path::new("0.stderr.log"), &mut Vec::new());
+    let safe = !shown.contains("IJKLMNOP");
+    assert!(safe, "the window kept the rest of a credential");
+}

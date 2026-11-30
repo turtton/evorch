@@ -60,13 +60,17 @@ pub(crate) fn dispatch(
 ) -> DispatchResult {
     let result = handle(state, runtime, name, input);
     match result {
-        Ok(value) if name == "submit_goal_review" => DispatchResult {
-            observations: Default::default(),
-            live_content: None,
-            result: ::tools::ToolResult::success(value.to_string()),
-            terminal: Terminal::Finish("Independent goal review submitted.".into()),
-        },
-        Ok(value) => crate::meta::success(value.to_string()),
+        Ok(value) if name == "submit_goal_review" => {
+            let mut result = ::tools::ToolResult::success(value.to_string());
+            result.mark_structured_tail();
+            DispatchResult {
+                observations: Default::default(),
+                live_content: None,
+                result,
+                terminal: Terminal::Finish("Independent goal review submitted.".into()),
+            }
+        }
+        Ok(value) => crate::meta::structured_success(value.to_string()),
         Err(reason) => crate::meta::error(reason),
     }
 }

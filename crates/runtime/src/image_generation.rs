@@ -273,11 +273,12 @@ fn generation_result(
         "width":processed.width,"height":processed.height,"profile":profile,"model":model,
         "reference_images_sent": !args.reference_image_paths.is_empty(),
         "note":format!("{note}. Decide whether to adopt this material or use it as reference; do not substitute it for an HTML UI mock.")});
-    let result = if matches!(saved, SaveOutcome::Complete) {
+    let mut result = if matches!(saved, SaveOutcome::Complete) {
         tools::ToolResult::success(result.to_string())
     } else {
         tools::ToolResult::error(result.to_string())
     };
+    result.mark_structured_tail();
     result.with_image(tools::ToolImage {
         media_type: "image/png".into(),
         data: processed.preview.clone(),

@@ -1,6 +1,6 @@
 //! Public lead tools that add to a lane's conversation. The caller identity comes only
 //! from the dispatcher; the schema is fixed per run and never varies with lane state.
-use super::{DispatchResult, error, parse, serialize, success};
+use super::{DispatchResult, error, parse, serialize};
 use crate::agent_loop::LoopState;
 use crate::lane_instructions::{LaneInstructionAction, LaneInstructionRequest};
 use event_bus::LaneBrief;
@@ -132,7 +132,7 @@ fn lane_error_result(lane_id: &str, code: &str, message: &str) -> Value {
     json!({
         "lane_id": lane_id,
         "status": "error",
-        "error": {"code": code, "message": truncate_utf8(message, LANE_ERROR_MESSAGE_MAX_BYTES)},
+        "error": {"code": code, "message": truncate_utf8(&super::redacted_text(message), LANE_ERROR_MESSAGE_MAX_BYTES)},
     })
 }
 
@@ -186,7 +186,7 @@ fn send_supplement(
     if accepted == 0 {
         error(body)
     } else {
-        success(body)
+        super::structured_success(body)
     }
 }
 
@@ -286,6 +286,19 @@ pub(super) fn spec(name: &str) -> ToolSpec {
 mod tests {
     use super::*;
     use crate::lane_instructions::{LaneInstructionDelivery, LaneInstructionResult};
+
+    #[test]
+    fn lane_error_message_is_protected_before_it_is_cut() {
+        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+        let message = format!(
+            "{} {secret}",
+            "m".repeat(LANE_ERROR_MESSAGE_MAX_BYTES - 3 - 7)
+        );
+        let value = lane_error_result("lane-a", "failed", &message);
+        let shown = value["error"]["message"].as_str().unwrap().to_owned();
+        let safe = !shown.contains("AKIA");
+        assert!(safe, "a cut left the head of a credential");
+    }
 
     fn args(operation_id: &str, lane_ids: &[&str]) -> SendArgs {
         serde_json::from_value(json!({

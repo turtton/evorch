@@ -2035,3 +2035,22 @@ async fn a_role_whose_runs_do_not_fix_one_model_cannot_be_told_from_a_fallback()
         assert_eq!(held, ["candidate-1"]);
     }
 }
+
+#[test]
+fn judge_excerpts_protect_a_credential_before_the_cut_can_split_it() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let text = format!("{} {secret}", "p".repeat(10));
+    let shown = clip(&text, 14);
+    let safe = !shown.contains("AKI");
+    assert!(safe, "the cut left the head of a credential");
+    let diff = format!("{} {secret}", "d".repeat(DIFF_BYTES - 7));
+    let shown = bounded_diff(&diff);
+    let safe = !shown.contains("AKIA");
+    assert!(safe, "the diff cut left the head of a credential");
+}
+
+#[test]
+fn judge_excerpts_without_a_credential_are_unchanged() {
+    assert!(clip("short", 10) == "short");
+    assert!(clip("abcdef", 3).starts_with("abc\n[... truncated: 3 of 6"));
+}
