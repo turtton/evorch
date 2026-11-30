@@ -79,9 +79,13 @@ Integration sequence for 4b:
 
 Probe limits are 1..=65536 output bytes and (0,60s] (default 16384 bytes/5s).
 Both stdout and stderr count. The dedicated syscall-only subreaper supervisor
-has its own deadline, parent-death signal and control-EOF cleanup. Timeout,
-cancellation, dropped futures and even descendants escaping to other process
-groups trigger kill and wait/reap without changing the host's subreaper state.
+has its own deadline, parent-death signal and control-EOF cleanup. A supervisor
+deadline is reported as `io::ErrorKind::TimedOut`, like the host's probe timeout.
+The supervisor reserves status 124 for its deadline; a probe executable that
+itself exits with 124 is reported as a non-timeout failure (status 125).
+Timeout, cancellation, dropped futures and even descendants escaping to other
+process groups trigger kill and wait/reap without changing the host's subreaper
+state.
 Leader exit is observed without reaping until group kill, pinning the PID/PGID
 against reuse. Signal draining is bounded so the deadline remains observable.
 The host must leave SIGCHLD waitable and not externally reap this supervisor;
