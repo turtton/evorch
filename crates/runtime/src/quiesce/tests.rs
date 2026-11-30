@@ -98,7 +98,7 @@ fn snapshot_resume_intent_with_pinned_reader() {
             &RunConfig::default(),
             false,
             true,
-            Some(&write),
+            Some((&write).into()),
         )
         .unwrap();
     assert!(start);
@@ -142,7 +142,7 @@ fn usage_failure_releases_intent_admission_but_snapshot_write_failure_retains_it
             &RunConfig::default(),
             false,
             true,
-            Some(&snapshot_write_for(run)),
+            Some((&snapshot_write_for(run)).into()),
         )
     };
     sql.execute_batch(
@@ -224,7 +224,7 @@ fn unsent_snapshot_admission_does_not_retain_global_guard() {
             &RunConfig::default(),
             false,
             true,
-            Some(&snapshot_write_for(run)),
+            Some((&snapshot_write_for(run)).into()),
         )
         .unwrap_err();
     let stamp = fixture.runtime.retention_gate_stamp("t:unrelated-thread");

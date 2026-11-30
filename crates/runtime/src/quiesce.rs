@@ -187,6 +187,25 @@ pub(crate) enum AdmissionError {
     Snapshot(storage::thread_index::SnapshotApiError),
     Invalid(String),
 }
+
+pub(crate) struct SnapshotAdmission<'a> {
+    pub(crate) write: &'a storage::thread_index::SnapshotWrite,
+    /// When a continuation is tied to a registered predecessor, do not adopt
+    /// the incarnation found by the coordinator's fallback durable read.
+    pub(crate) predecessor: Option<String>,
+}
+
+impl<'a> From<&'a storage::thread_index::SnapshotWrite> for SnapshotAdmission<'a> {
+    fn from(write: &'a storage::thread_index::SnapshotWrite) -> Self {
+        Self {
+            write,
+            predecessor: None,
+        }
+    }
+}
+
+const STALE_INCARNATION: &str = "stale resume intent incarnation";
+
 impl std::fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -299,7 +318,7 @@ impl Coordinator {
         store: Option<&RunStore>,
         intent: &ResumeIntent,
         expected: Option<String>,
-        snapshot: Option<&storage::thread_index::SnapshotWrite>,
+        snapshot: Option<SnapshotAdmission<'_>>,
     ) -> Result<Option<storage::thread_index::SnapshotReceipt>, AdmissionError> {
         let Some(store) = store else {
             return if snapshot.is_some() {
@@ -320,22 +339,31 @@ impl Coordinator {
                 .map_err(|e| AdmissionError::Invalid(e.to_string()))?,
         };
         if let Some(snapshot) = snapshot {
+            use storage::{
+                StorageError, resume_intent::IntentCommitError, thread_index::SnapshotApiError,
+            };
             step(StorageStep::Snapshot)?;
-            return store
-                .handle
-                .save_snapshot_bundle_with_resume_intent(snapshot, record, expected)
-                .map(Some)
-                .map_err(|error| match error {
-                    storage::resume_intent::IntentCommitError::NotSent => {
-                        AdmissionError::Storage(storage::StorageError::WriterClosed)
-                    }
-                    storage::resume_intent::IntentCommitError::FlushUsage(error) => {
-                        AdmissionError::Storage(error)
-                    }
-                    storage::resume_intent::IntentCommitError::Write(error) => {
-                        AdmissionError::Snapshot(error)
-                    }
-                });
+            let fenced = snapshot.predecessor.is_some();
+            let result = match snapshot.predecessor {
+                Some(predecessor) => store.handle.save_snapshot_bundle_replacing_resume_intent(
+                    snapshot.write,
+                    record,
+                    predecessor,
+                ),
+                None => store.handle.save_snapshot_bundle_with_resume_intent(
+                    snapshot.write,
+                    record,
+                    expected,
+                ),
+            };
+            return result.map(Some).map_err(|error| match error {
+                IntentCommitError::NotSent => AdmissionError::Storage(StorageError::WriterClosed),
+                IntentCommitError::FlushUsage(error) => AdmissionError::Storage(error),
+                IntentCommitError::Write(SnapshotApiError::Storage(
+                    StorageError::StaleMutation,
+                )) if fenced => STALE_INCARNATION.into(),
+                IntentCommitError::Write(error) => AdmissionError::Snapshot(error),
+            });
         }
         store.handle.save_resume_intent(record, expected)?;
         Ok(None)
@@ -347,7 +375,7 @@ impl Coordinator {
         mut intent: ResumeIntent,
         store: Option<&RunStore>,
         defer_registration: bool,
-        snapshot: Option<&storage::thread_index::SnapshotWrite>,
+        snapshot: Option<SnapshotAdmission<'_>>,
     ) -> Result<(bool, Option<storage::thread_index::SnapshotReceipt>), AdmissionError> {
         let mut inner = self.lock();
         if inner
@@ -389,6 +417,13 @@ impl Coordinator {
             .as_ref()
             .filter(|_| persisted)
             .map(|old| old.incarnation.clone());
+        let fenced = snapshot.as_ref().and_then(|s| s.predecessor.as_deref());
+        if let Some(predecessor) = fenced
+            && expected.as_deref() != Some(predecessor)
+        {
+            return Err(STALE_INCARNATION.into());
+        }
+        let fenced = fenced.is_some();
         if let Some(old) = previous {
             // Re-registration changes authority/incarnation, never the already
             // sent prefix or an input no committed snapshot consumed. PR 06
@@ -412,6 +447,7 @@ impl Coordinator {
         }
         let receipt = match self.save(store, &intent, expected, snapshot) {
             Ok(receipt) => receipt,
+            Err(error @ AdmissionError::Invalid(_)) if fenced => return Err(error),
             Err(error) => {
                 inner.set_storage_failure(&error);
                 self.changed();

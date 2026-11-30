@@ -6,6 +6,12 @@ use crate::{
 };
 use std::sync::mpsc;
 
+pub(super) enum SnapshotIntentExpectation {
+    Ordinary(Option<String>),
+    Incarnation(String),
+    Revision(String, u64),
+}
+
 impl StorageHandle {
     /// ACK means the single writer committed the intent to WAL with
     /// `synchronous=FULL`, after flushing earlier buffered usage. It does not
@@ -54,8 +60,25 @@ impl StorageHandle {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
-                expected_incarnation,
-                None,
+                SnapshotIntentExpectation::Ordinary(expected_incarnation),
+                reply,
+            )
+        })
+    }
+
+    /// Consume a snapshot only while its registered predecessor owns the
+    /// durable intent. An incarnation mismatch is returned as `StaleMutation`.
+    pub fn save_snapshot_bundle_replacing_resume_intent(
+        &self,
+        write: &crate::thread_index::SnapshotWrite,
+        record: crate::resume_intent::ResumeIntentRecord,
+        expected_incarnation: String,
+    ) -> Result<SnapshotReceipt, IntentCommitError<SnapshotApiError>> {
+        self.snapshot_intent_request(false, |reply| {
+            Command::SaveSnapshotBundleWithResumeIntent(
+                Box::new(write.clone()),
+                record,
+                SnapshotIntentExpectation::Incarnation(expected_incarnation),
                 reply,
             )
         })
@@ -75,8 +98,7 @@ impl StorageHandle {
             Command::SaveSnapshotBundleWithResumeIntent(
                 Box::new(write.clone()),
                 record,
-                Some(expected_incarnation),
-                Some(expected_revision),
+                SnapshotIntentExpectation::Revision(expected_incarnation, expected_revision),
                 reply,
             )
         })

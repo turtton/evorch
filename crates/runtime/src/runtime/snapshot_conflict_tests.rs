@@ -189,3 +189,63 @@ async fn answered_child_continuation_that_lost_to_a_newer_save_is_refused_withou
     let events = drain(&bus, &mut subscriber).await;
     fixture.assert_refused(&before, &events);
 }
+
+#[tokio::test]
+async fn answered_child_continuation_does_not_replace_a_newer_durable_intent() {
+    let fixture = Fixture::new().await;
+    let runtime = &fixture.runtime;
+    let question = runtime
+        .request_user_question(fixture.child, "Which one?".into(), vec![], false)
+        .unwrap();
+    let before = fixture.bundle();
+    let mut successor = runtime
+        .resume_intents()
+        .unwrap()
+        .into_iter()
+        .find(|intent| intent.run_id == fixture.child)
+        .unwrap();
+    let execution = runtime.execution_snapshot(fixture.child).unwrap();
+    let predecessor = std::mem::replace(
+        &mut successor.incarnation,
+        runtime.reserve_run_id().to_string(),
+    );
+    successor.active = true;
+    let record = storage::resume_intent::ResumeIntentRecord {
+        run_id: fixture.child.to_string(),
+        incarnation: successor.incarnation.clone(),
+        payload: serde_json::to_string(&successor).unwrap(),
+    };
+    let handle = fixture.storage.handle();
+    // The coordinator still holds the old (already retired) intent. Only the
+    // writer CAS can see the replacement between snapshot read and commit.
+    runtime.on_execution(
+        cancellation::HookPoint::ContinuationSnapshotPrepared,
+        &execution,
+        move || {
+            handle
+                .save_resume_intent(record, Some(predecessor))
+                .unwrap()
+        },
+    );
+    let error = runtime
+        .answer_subagent_question(fixture.root, &question.id, "A")
+        .await
+        .unwrap_err();
+    assert!(error.contains("stale resume intent incarnation"), "{error}");
+    assert_eq!(fixture.bundle().snapshot_revision, before.snapshot_revision);
+    assert_eq!(fixture.bundle().record, before.record);
+    assert_eq!(
+        runtime
+            .resume_intents()
+            .unwrap()
+            .into_iter()
+            .find(|intent| intent.run_id == fixture.child),
+        Some(successor)
+    );
+    assert!(Arc::ptr_eq(
+        &execution,
+        &runtime.execution_snapshot(fixture.child).unwrap()
+    ));
+    runtime.cancel(fixture.root).unwrap();
+    runtime.wait(fixture.root).await.unwrap();
+}

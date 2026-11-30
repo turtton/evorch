@@ -290,7 +290,7 @@ impl AgentRuntime {
                     &config,
                     false,
                     false,
-                    Some(&write),
+                    Some((&write).into()),
                 )
                 .map_err(|error| {
                     fail(RunRestoreFailure::SnapshotConsumeFailed(error.to_string()))
