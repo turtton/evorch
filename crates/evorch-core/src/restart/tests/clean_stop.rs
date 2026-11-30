@@ -328,29 +328,39 @@ async fn archived_waiting_seals_with_completed_child_as_nonexecuting_member() {
 async fn clean_stop_status_is_readable_while_an_accepted_manual_write_holds_the_gate() {
     let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
     let core = RestartCoordinator::new(&host);
-    let runtime = host.runtime.clone();
-    let writer = host.storage_writer().clone();
-    let (entered, held) = tokio::sync::oneshot::channel();
-    let (finish, finish_accepted) = std::sync::mpsc::channel::<()>();
-    // A manual operation already accepted: it holds the gate until its writer
-    // ACK, which the test withholds until the stop was observed.
-    let operation_in_flight = tokio::task::spawn_blocking(move || {
-        runtime.with_manual_launch_gate_for_test(|| {
-            entered.send(()).unwrap();
-            finish_accepted.recv().unwrap();
-            writer.barrier().unwrap();
-        })
-    });
-    held.await.unwrap();
-    let meta = metadata(&host);
-    let op = core
-        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
-        .unwrap();
-    assert_eq!(core.snapshot().phase, RestartPhase::ShuttingDown);
-    assert_eq!(*op.subscribe().borrow(), CleanStopProgress::NaturalWait);
-    assert!(host.runtime.check_restart_preparation().is_err());
-    finish.send(()).unwrap();
-    operation_in_flight.await.unwrap();
+    // Host background tasks use this same writer. Keep the entire rendezvous
+    // off the current-thread executor so their synchronous ACK waits cannot
+    // prevent the test controller from releasing the paused writer.
+    let (_host, op) = tokio::task::spawn_blocking(move || {
+        let runtime = host.runtime.clone();
+        let writer = host.storage_writer().clone();
+        let meta = metadata(&host);
+        let (writer_entered, writer_held) = std::sync::mpsc::channel();
+        let (finish_writer, release_writer) = std::sync::mpsc::channel();
+        writer
+            .pause_writer_for_test(writer_entered, release_writer)
+            .unwrap();
+        writer_held.recv().unwrap();
+        let (entered, held) = std::sync::mpsc::channel();
+        let operation_in_flight = std::thread::spawn(move || {
+            runtime.with_manual_launch_gate_for_test(|| {
+                entered.send(()).unwrap();
+                writer.barrier().unwrap();
+            })
+        });
+        held.recv().unwrap();
+        let op = core
+            .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+            .unwrap();
+        assert_eq!(core.snapshot().phase, RestartPhase::ShuttingDown);
+        assert_eq!(*op.subscribe().borrow(), CleanStopProgress::NaturalWait);
+        assert!(host.runtime.check_restart_preparation().is_err());
+        finish_writer.send(()).unwrap();
+        operation_in_flight.join().unwrap();
+        (host, op)
+    })
+    .await
+    .unwrap();
     assert!(matches!(
         op.finished().await,
         CleanStopProgress::Sealed { .. }
@@ -501,6 +511,46 @@ default_model = "restart-fixture"
             db.validate_clean_stop_current(&boot, &seal)
                 .is_err_and(|e| e.to_string().contains("snapshot header changed"))
         );
+        let bus = Arc::new(event_bus::EventBus::new(64));
+        let successor = runtime::AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            model.clone(),
+        )
+        .with_run_store(runtime::RunStore::open(&storage, later.handle()).unwrap());
+        for run in [first, second] {
+            let saved: runtime::restore::RunRestoreDescriptor = serde_json::from_str(
+                &db.run_context(&run.to_string())
+                    .unwrap()
+                    .unwrap()
+                    .config_json,
+            )
+            .unwrap();
+            let authority = CurrentRecoveryAuthority {
+                members: std::collections::BTreeMap::from([(
+                    run,
+                    runtime::RunConfig {
+                        category: saved.category,
+                        model_preference: saved.model_preference,
+                        load_skills: saved.load_skills,
+                        project_root: saved.project_root,
+                        interactive: saved.interactive,
+                        keep_alive: saved.keep_alive,
+                        conversation: true,
+                        ..Default::default()
+                    },
+                )]),
+            };
+            let models = successor.pin_recovery_models(&authority);
+            assert!(matches!(
+                successor.validate_clean_stop_component(
+                    &boot, &seal, &format!("{}/{}", meta.capture_id, run), &authority, &models
+                ),
+                Err(runtime::ColdComponentRejection::TransactionNeedsAttention { restart_id, reason })
+                    if restart_id == seal.id()
+                        && reason.to_string().contains("snapshot header changed")
+            ));
+        }
         assert!(
             later
                 .handle()
