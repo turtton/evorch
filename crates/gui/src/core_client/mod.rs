@@ -228,12 +228,22 @@ impl Shared {
                 }
             }
         }
-        let showing_held = self
-            .selected_thread
-            .as_ref()
-            .is_some_and(|thread| matches!(self.transcript_cut(thread), TranscriptCut::Held(_)));
+        // Keep the existing held cut while the selected thread has nothing to
+        // draw yet: a held cut, or an intermediate cut that has no rows of the
+        // selected thread either (so a thread visited meanwhile can still
+        // return to the older cut's rows).
+        let keep_held_cut =
+            self.selected_thread
+                .as_ref()
+                .is_some_and(|thread| match self.transcript_cut(thread) {
+                    TranscriptCut::Held(_) => true,
+                    TranscriptCut::LiveWhileReading => {
+                        !transcript::has_thread_rows(&self.cache, thread)
+                    }
+                    TranscriptCut::Live => false,
+                });
         let previous = std::mem::replace(&mut self.cache, cache);
-        if !showing_held {
+        if !keep_held_cut {
             self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }
         self.projection += 1;
