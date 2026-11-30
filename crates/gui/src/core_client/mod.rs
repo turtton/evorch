@@ -478,10 +478,10 @@ impl CoreClientScreen {
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
                 .collect(),
-            opened_lanes: shared
+            closed_lanes: shared
                 .features
                 .workspace()
-                .map(|workspace| workspace.opened_lanes())
+                .map(|workspace| workspace.closed_lanes())
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
@@ -593,9 +593,9 @@ impl CoreClientScreen {
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
-            workspace.restore_opened_lanes(
+            workspace.restore_closed_lanes(
                 state
-                    .opened_lanes
+                    .closed_lanes
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );

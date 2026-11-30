@@ -356,7 +356,6 @@ fn a_thread_folded_before_the_restart_stays_folded() {
     store
         .save(&SavedState {
             folded_threads: vec![ThreadId::new("thr-1").unwrap()],
-            opened_lanes: vec![ThreadId::new("thr-1").unwrap()],
             ..SavedState::default()
         })
         .unwrap();
@@ -403,37 +402,57 @@ fn folding_and_unfolding_a_thread_is_kept_across_windows() {
     assert!(store.load().unwrap().folded_threads.is_empty());
 }
 
-// Given: a window restored from a file that opened no lane list
-// When: the person opens the lane list of thr-1, the state is saved, and a new window reads it
-// Then: the first window starts collapsed, the new one shows the lane at once, and hiding the
-//       lanes there saves the list collapsed again
+// Given: a window restored from a file that hid no lane list
+// When: the person hides the lane list of thr-1, the state is saved, and a new window reads it
+// Then: the first window shows the lane at first, the new one starts with the list hidden, and
+//       showing the lanes there saves no hidden list again
 #[test]
-fn opening_and_hiding_a_lane_list_is_kept_across_windows() {
+fn hiding_and_showing_a_lane_list_is_kept_across_windows() {
     let dir = tempfile::tempdir().unwrap();
     let store = ClientStateStore::in_config_dir(dir.path());
     store.save(&SavedState::default()).unwrap();
     let mut first = restored(store.clone(), true);
     first.settle();
-    assert!(first.harness.query_by_label(LANE_ROW).is_none());
-    first.harness.get_by_label("Show lanes (1)").click();
+    first.harness.get_by_label(LANE_ROW);
+    first.harness.get_by_label("Hide lanes").click();
     first.settle();
     first.harness.run_steps(2);
-    first.harness.get_by_label(LANE_ROW);
+    assert!(first.harness.query_by_label(LANE_ROW).is_none());
     first.harness.state().save_state();
     assert_eq!(
-        store.load().unwrap().opened_lanes,
+        store.load().unwrap().closed_lanes,
         [ThreadId::new("thr-1").unwrap()]
     );
 
     let mut second = restored(store.clone(), true);
     second.settle();
-    second.harness.get_by_label(LANE_ROW);
-    second.harness.get_by_label("Hide lanes").click();
+    assert!(second.harness.query_by_label(LANE_ROW).is_none());
+    second.harness.get_by_label("Show lanes (1)").click();
     second.settle();
     second.harness.run_steps(2);
-    assert!(second.harness.query_by_label(LANE_ROW).is_none());
+    second.harness.get_by_label(LANE_ROW);
     second.harness.state().save_state();
-    assert!(store.load().unwrap().opened_lanes.is_empty());
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+}
+
+// Given: a session file written before lane lists were open at first, whose only lane
+//        field is the old `opened_lanes` naming thr-1 (no `closed_lanes`)
+// When: the file is loaded and the window opens and connects
+// Then: nothing is hidden and thr-1's lane shows; the old field is not read as hidden lists
+#[test]
+fn a_session_file_with_the_old_lane_field_shows_every_lane_list() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(crate::core_client::persistence::FILE_NAME),
+        r#"{"version": 1, "opened_lanes": ["thr-1"]}"#,
+    )
+    .unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+
+    let mut screen = restored(store, true);
+    screen.settle();
+    screen.harness.get_by_label(LANE_ROW);
 }
 
 /// A window restored on a named subagent tab (run-9, a child of thr-1's root) with a file

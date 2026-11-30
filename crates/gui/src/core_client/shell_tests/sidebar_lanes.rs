@@ -1,7 +1,7 @@
-//! The sidebar's lane list of a thread: collapsed by default, newest first with the closed
-//! lanes after the others, and limited to a page with "See more".
+//! The sidebar's lane list of a thread: open at a page of five by default, newest first with
+//! the closed lanes after the others, five more per "See more" and hidden only by "Hide lanes".
 use super::*;
-use workbench_protocol::namespaces::LanesQuery;
+use workbench_protocol::namespaces::{LanesQuery, lanes::ListLanes};
 
 /// Lanes thr-1 has besides thr-4, "Lane 1" to "Lane 7", each newer than the one before and
 /// all newer than thr-4. Lanes 4 to 7 are closed.
@@ -23,8 +23,8 @@ fn lane_row(title: &str) -> String {
     format!("↳ {title}")
 }
 
-/// The window with `NEW_LANES` under thr-1, whose lane list is open or collapsed as asked.
-fn lanes_screen(open: bool) -> Screen {
+/// The window with `NEW_LANES` under thr-1, whose lane list the person hid or not.
+fn lanes_screen(hidden: bool) -> Screen {
     screen_from(
         egui::vec2(1440.0, 900.0),
         super::super::local::LocalPanes::new(
@@ -41,15 +41,24 @@ fn lanes_screen(open: bool) -> Screen {
                 shared.cache.threads.insert(id, thread);
             }
             if let Some(workspace) = shared.features.workspace_mut() {
-                let opened = open.then(|| "thr-1".to_owned());
-                workspace.restore_opened_lanes(opened);
+                workspace.restore_closed_lanes(hidden.then(|| "thr-1".to_owned()));
             }
         },
     )
 }
 
 fn lane_summary(lane: &str, thread: &str, updated: u64, close: bool) -> serde_json::Value {
-    let mut summary = json!({"lane_id": lane, "thread_id": thread, "lead_thread_id": "thr-1",
+    lane_summary_of("thr-1", lane, thread, updated, close)
+}
+
+fn lane_summary_of(
+    lead: &str,
+    lane: &str,
+    thread: &str,
+    updated: u64,
+    close: bool,
+) -> serde_json::Value {
+    let mut summary = json!({"lane_id": lane, "thread_id": thread, "lead_thread_id": lead,
         "policy": "attached", "management_revision": "5", "brief_revision": "2",
         "objective_preview": "An objective", "generation": "1", "start": "started",
         "last_activity_at": updated.to_string(), "revision": "1"});
@@ -74,7 +83,24 @@ impl Screen {
     /// Settles, answering the lane lookups the rows ask with `listed_lanes`; returns how many
     /// lanes queries were asked.
     fn settle_with_listed_lanes(&mut self) -> usize {
-        let mut asked = 0;
+        self.settle_answering(|list| {
+            let items = if list.lead_thread.as_str() == "thr-1" {
+                listed_lanes()
+            } else {
+                Vec::new()
+            };
+            (items, None)
+        })
+        .len()
+    }
+
+    /// Settles, answering each lanes query with the items and the cursor of the next page
+    /// `answer` gives for it; returns the queries asked.
+    fn settle_answering(
+        &mut self,
+        mut answer: impl FnMut(&ListLanes) -> (Vec<serde_json::Value>, Option<&'static str>),
+    ) -> Vec<ListLanes> {
+        let mut asked = Vec::new();
         self.settle();
         loop {
             let held = HELD_LANE_QUERIES.take();
@@ -85,20 +111,16 @@ impl Screen {
                 let Query::Lanes(LanesQuery::ListLanes(list)) = query else {
                     panic!("only the lane list is asked for");
                 };
-                asked += 1;
-                let items = if list.lead_thread.as_str() == "thr-1" {
-                    listed_lanes()
-                } else {
-                    Vec::new()
-                };
+                let (items, next) = answer(&list);
                 let reply = view(json!({"type": "lanes", "payload": {"type": "lanes",
-                    "payload": {"items": items, "snapshot_revision": "1"}}}));
+                    "payload": {"items": items, "next_cursor": next, "snapshot_revision": "1"}}}));
                 let reply = FeatureReply::Query(Ok(reply));
                 self.shared
                     .lock()
                     .unwrap()
                     .features
                     .reply(FeatureId::Lanes, tag, reply);
+                asked.push(list);
             }
             self.settle();
         }
@@ -119,37 +141,60 @@ impl Screen {
     }
 }
 
-// Given: thr-1 with eight lanes and no lane list the person opened
-// When: the sidebar is drawn
-// Then: no lane row shows and none is looked up, thr-1's row offers "Show lanes (8)"; pressing
-//       it lists the lanes
+// Given: thr-1 with eight lanes and nothing hidden
+// When: the sidebar is drawn, then "See more", "Hide lanes" and "Show lanes" are pressed
+// Then: five lanes show at first with "See more (3)" and "Hide lanes"; after "See more" all
+//       eight; "Hide lanes" leaves "Show lanes (8)" and no lane row, though the fork under thr-1
+//       stays; "Show lanes" opens the list at five again, not at the eight "See more" showed
 #[test]
-fn a_threads_lanes_are_collapsed_by_default() {
+fn a_threads_lanes_are_open_at_a_page_and_hide_and_show_start_over() {
     let mut screen = lanes_screen(false);
-    assert_eq!(screen.settle_with_listed_lanes(), 0);
+    screen.settle_with_listed_lanes();
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("Hide lanes");
+    screen.harness.get_by_label("See more (3)").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    assert_eq!(screen.lane_titles().len(), 8);
+
+    screen.harness.get_by_label("Hide lanes").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
     assert!(screen.lane_titles().is_empty());
     screen.harness.get_by_label("Show lanes (8)");
     // The fork under it stays, the lanes are not what a fold hides.
     screen
         .harness
         .get_by_label("↳ Try a session-scoped redirect");
-    screen.capture("lanes-collapsed");
+    screen.capture("lanes-hidden");
 
     screen.harness.get_by_label("Show lanes (8)").click();
     screen.harness.run_steps(2);
     screen.settle_with_listed_lanes();
-    assert!(!screen.lane_titles().is_empty());
-    screen.harness.get_by_label("Hide lanes");
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("See more (3)");
+}
+
+// Given: thr-1 with eight lanes whose list the person hid before
+// When: the sidebar is drawn
+// Then: no lane row shows and no lane is looked up
+#[test]
+fn a_hidden_lane_list_looks_up_no_lane() {
+    let mut screen = lanes_screen(true);
+    assert_eq!(screen.settle_with_listed_lanes(), 0);
+    assert!(screen.lane_titles().is_empty());
+    screen.harness.get_by_label("Show lanes (8)");
 }
 
 // Given: thr-1 with four open lanes (thr-4, Lane 1 to 3) and four closed ones (Lane 4 to 7),
-//        every closed lane newer than every open one, and its lane list open
+//        every closed lane newer than every open one, and its lane list not hidden
 // When: the lanes are read, then "See more" is pressed
 // Then: the open lanes are listed newest first and the closed ones after them, newest first;
-//       five rows show, the closed ones going first, with "See more (3)"; "See more" shows all
+//       five rows show, the closed ones going first, with "See more (3)"; "See more" shows the
+//       rest, as it asks for five more
 #[test]
 fn lanes_run_newest_first_with_the_closed_ones_last_and_the_oldest_left_out() {
-    let mut screen = lanes_screen(true);
+    let mut screen = lanes_screen(false);
     screen.settle_with_listed_lanes();
     assert_eq!(
         screen.lane_titles(),
@@ -206,7 +251,7 @@ fn add_lane(shared: &mut Shared, id: &str, title: &str, lead: &str, updated: u64
 
 fn screen_patched(patch: impl FnOnce(&mut Shared)) -> Screen {
     screen_from(
-        egui::vec2(1440.0, 900.0),
+        egui::vec2(1440.0, 1800.0),
         super::super::local::LocalPanes::new(
             Arc::new(crate::diff::FixtureDiffSource::empty()),
             None,
@@ -215,8 +260,8 @@ fn screen_patched(patch: impl FnOnce(&mut Shared)) -> Screen {
     )
 }
 
-// Given: thr-7, whose lane list is open and whose children are folded, with lane "Lane 1" and,
-//        under that lane, "Lane 2" that waits for an approval; Lane 2's list is collapsed
+// Given: thr-7, whose children are folded, with lane "Lane 1" and, under that lane, "Lane 2"
+//        that waits for an approval; Lane 1's list is hidden
 // When: the sidebar is drawn
 // Then: neither lane shows, and thr-7's row still says an approval waits below it, though the
 //       approval is on a lane the limit left out under a lane that is itself folded away
@@ -238,7 +283,7 @@ fn a_folded_thread_still_shows_what_a_limited_lane_below_its_child_asks() {
         }));
         shared.cache.approvals.insert("ap-9".into(), approval);
         let workspace = shared.features.workspace_mut().unwrap();
-        workspace.restore_opened_lanes(["thr-7".to_owned()]);
+        workspace.restore_closed_lanes(["thr-lane-1".to_owned()]);
         workspace.restore_folded_threads(["thr-7".to_owned()]);
     });
     screen.settle_with_listed_lanes();
@@ -250,7 +295,7 @@ fn a_folded_thread_still_shows_what_a_limited_lane_below_its_child_asks() {
     ));
 }
 
-// Given: the archived thr-5 with seven lanes and the lane list the person left collapsed
+// Given: the archived thr-5 with seven lanes and the lane list the person hid
 // When: the Archived section is opened, "Show lanes" is pressed, and "See more" after it
 // Then: the section shows no lane at first; then the five newest lanes with "See more (2)",
 //       then all seven; the Archived section follows the same lane list as the live threads
@@ -272,7 +317,7 @@ fn the_archived_section_collapses_and_limits_its_lanes_too() {
             .features
             .workspace_mut()
             .unwrap()
-            .restore_opened_lanes(Vec::new());
+            .restore_closed_lanes(["thr-5".to_owned()]);
     });
     screen.settle_with_listed_lanes();
     screen.harness.get_by_label("Archived (8)").click();
@@ -303,7 +348,7 @@ fn the_archived_section_collapses_and_limits_its_lanes_too() {
 
 // Given: thr-1 with lanes and a fork (thr-3) that has a child of its own, the fork folded, so the
 //        last row of thr-1's subtree is a thread the fold hides
-// When: the lane list of thr-1 is collapsed, then opened
+// When: the lane list of thr-1 is hidden, then not
 // Then: the controls of the lane list are still drawn: "Show lanes (8)", then "See more (3)"
 //       and "Hide lanes"
 #[test]
@@ -319,7 +364,7 @@ fn lane_controls_stay_when_a_child_below_the_last_row_is_folded() {
             }));
             shared.cache.threads.insert("thr-sub-1".into(), sub);
             let workspace = shared.features.workspace_mut().unwrap();
-            workspace.restore_opened_lanes(open.then(|| "thr-1".to_owned()));
+            workspace.restore_closed_lanes((!open).then(|| "thr-1".to_owned()));
             workspace.restore_folded_threads(["thr-3".to_owned()]);
         });
         screen.settle_with_listed_lanes();
@@ -332,4 +377,237 @@ fn lane_controls_stay_when_a_child_below_the_last_row_is_folded() {
             screen.harness.get_by_label("Show lanes (8)");
         }
     }
+}
+
+/// Adds `count` lanes "Other lane 1" to "Other lane {count}" under thr-7, each newer than the
+/// one before.
+fn add_other_lanes(shared: &mut Shared, count: u64) {
+    for number in 1..=count {
+        let id = format!("thr-olane-{number}");
+        let title = format!("Other lane {number}");
+        add_lane(
+            shared,
+            &id,
+            &title,
+            "thr-7",
+            1_793_600_000_000 + number * 1000,
+        );
+    }
+}
+
+/// The numbers of the "Other lane" rows on screen, top to bottom.
+fn other_lanes(screen: &Screen, count: u64) -> Vec<u64> {
+    rows_in_order(screen, "Other lane", count)
+}
+
+fn rows_in_order(screen: &Screen, name: &str, count: u64) -> Vec<u64> {
+    let mut rows: Vec<(f32, u64)> = (1..=count)
+        .filter_map(|number| {
+            let label = format!("↳ {name} {number}");
+            let row = screen.harness.query_by_label(&label)?;
+            Some((row.rect().min.y, number))
+        })
+        .collect();
+    rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+    rows.into_iter().map(|(_, number)| number).collect()
+}
+
+/// A tall window with thr-1's eight lanes and `count` "Other lane"s under thr-7.
+fn two_leads_screen(count: u64) -> Screen {
+    screen_from(
+        egui::vec2(1440.0, 1800.0),
+        super::super::local::LocalPanes::new(
+            Arc::new(crate::diff::FixtureDiffSource::empty()),
+            None,
+        ),
+        |shared| {
+            for (title, updated, _) in NEW_LANES {
+                add_lane(shared, &thread_id(title), title, "thr-1", updated);
+            }
+            add_other_lanes(shared, count);
+        },
+    )
+}
+
+impl Screen {
+    /// Settles, answering thr-7's lane lookups with its `shown` newest lanes and a cursor to
+    /// the rest, as a core with more lanes than the page does, and the other leads' with
+    /// nothing. Returns how many lookups asked for a page after the first: one more is asked
+    /// only while a lane the answer did not list is still wanted.
+    fn settle_paging_other_lanes(&mut self, count: u64, shown: u64) -> usize {
+        let mut later_pages = 0;
+        self.settle_answering(|list| {
+            if list.lead_thread.as_str() != "thr-7" {
+                return (Vec::new(), None);
+            }
+            if list.page.cursor.is_some() {
+                later_pages += 1;
+                return (Vec::new(), None);
+            }
+            let items = (count + 1 - shown..=count)
+                .rev()
+                .map(|number| {
+                    let id = format!("thr-olane-{number}");
+                    let updated = 1_793_600_000_000 + number * 1000;
+                    lane_summary_of("thr-7", &format!("lane-{id}"), &id, updated, false)
+                })
+                .collect();
+            (items, Some("next"))
+        });
+        later_pages
+    }
+}
+
+// Given: thr-7 with twelve lanes and thr-1 with eight, nothing hidden, the core listing only the
+//        lanes of the page the sidebar shows
+// When: the sidebar is drawn, then thr-7's "See more" is pressed twice
+// Then: thr-7 shows its five newest lanes, then ten, then all twelve, the "See more" count going
+//       7, 2 and away; thr-1 stays at five throughout; no lane left out is looked up, so the
+//       core is never asked for a page past the shown ones
+#[test]
+fn see_more_adds_five_lanes_to_that_thread_only_and_reads_no_lane_left_out() {
+    let mut screen = two_leads_screen(12);
+    assert_eq!(screen.settle_paging_other_lanes(12, 5), 0);
+    assert_eq!(other_lanes(&screen, 12), [12, 11, 10, 9, 8]);
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("See more (3)");
+    screen.capture("lanes-five-of-twelve");
+
+    screen.harness.get_by_label("See more (7)").click();
+    screen.harness.run_steps(2);
+    assert_eq!(screen.settle_paging_other_lanes(12, 10), 0);
+    assert_eq!(other_lanes(&screen, 12), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("See more (3)");
+
+    screen.harness.get_by_label("See more (2)").click();
+    screen.harness.run_steps(2);
+    assert_eq!(screen.settle_paging_other_lanes(12, 12), 0);
+    assert_eq!(other_lanes(&screen, 12).len(), 12);
+    assert_eq!(screen.lane_titles().len(), 5);
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label_contains("See more (")
+            .count(),
+        1,
+        "only thr-1 still has lanes left out"
+    );
+}
+
+// Given: thr-7 with no lane, five, and six lanes
+// When: the sidebar is drawn
+// Then: without lanes it has no lane controls; with five it has "Hide lanes" and no "See more";
+//       with six it has "See more (1)", which shows the sixth and leaves no "See more"
+#[test]
+fn a_lane_list_of_up_to_a_page_needs_no_see_more() {
+    for count in [0, 5, 6] {
+        let mut screen = screen_patched(|shared| add_other_lanes(shared, count));
+        screen.settle_with_listed_lanes();
+        // thr-1's one lane has the list's controls too.
+        let hides = screen.harness.query_all_by_label("Hide lanes").count();
+        assert_eq!(hides, if count == 0 { 1 } else { 2 }, "{count} lanes");
+        let shown = other_lanes(&screen, 6);
+        assert_eq!(shown.len() as u64, count.min(5), "{count} lanes");
+        if count == 6 {
+            screen.harness.get_by_label("See more (1)").click();
+            screen.harness.run_steps(2);
+            screen.settle_with_listed_lanes();
+            assert_eq!(other_lanes(&screen, 6), [6, 5, 4, 3, 2, 1]);
+        }
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("See more (")
+                .is_none(),
+            "{count} lanes"
+        );
+    }
+}
+
+// Given: thr-1 whose lane "Lane 7" has seven lanes of its own, nothing hidden
+// When: the sidebar is drawn, then the nested list's "See more", then thr-1's
+// Then: each list limits its own lanes: five of thr-1's eight and five of Lane 7's seven at
+//       first; the nested "See more (2)" shows all seven without touching thr-1's five, and
+//       thr-1's "See more (3)" then shows all its lanes without touching the nested list
+#[test]
+fn nested_lane_lists_are_limited_each_on_its_own() {
+    let mut screen = screen_patched(|shared| {
+        for (title, updated, _) in NEW_LANES {
+            add_lane(shared, &thread_id(title), title, "thr-1", updated);
+        }
+        for number in 1..=7 {
+            let id = format!("thr-nlane-{number}");
+            let title = format!("Nested lane {number}");
+            add_lane(
+                shared,
+                &id,
+                &title,
+                "thr-lane-7",
+                1_793_500_000_000 + number * 1000,
+            );
+        }
+    });
+    screen.settle_with_listed_lanes();
+    assert_eq!(rows_in_order(&screen, "Nested lane", 7), [7, 6, 5, 4, 3]);
+    assert_eq!(screen.lane_titles().len(), 5);
+    screen.harness.get_by_label("See more (2)");
+    screen.harness.get_by_label("See more (3)");
+
+    screen.harness.get_by_label("See more (2)").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    assert_eq!(
+        rows_in_order(&screen, "Nested lane", 7),
+        [7, 6, 5, 4, 3, 2, 1]
+    );
+    assert_eq!(screen.lane_titles().len(), 5);
+
+    screen.harness.get_by_label("See more (3)").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    assert_eq!(rows_in_order(&screen, "Nested lane", 7).len(), 7);
+    assert_eq!(screen.lane_titles().len(), 8);
+}
+
+// Given: thr-7 with seven lanes, the oldest waiting for an approval, so the page leaves it out
+// When: the sidebar is drawn, "See more" is pressed, then "Hide lanes"
+// Then: thr-7's row says an approval waits below it while the lane is left out, the lane's own
+//       row says it once shown, and thr-7's row says it again once the list is hidden
+#[test]
+fn what_a_lane_left_out_or_hidden_asks_shows_on_the_thread() {
+    let hidden_note = format!(
+        "Thread attention: {}",
+        crate::panes::sidebar_widgets::APPROVAL_HIDDEN_NOTE
+    );
+    let mut screen = screen_patched(|shared| {
+        add_other_lanes(shared, 7);
+        let approval: ApprovalView = view(json!({
+            "id": "ap-9", "core_epoch": "7", "revision": "2", "thread": "thr-olane-1",
+            "run": "run-9", "tool_name": "shell", "summary": "cargo test",
+            "summary_truncated": false, "input_bytes": "10", "state": "pending",
+        }));
+        shared.cache.approvals.insert("ap-9".into(), approval);
+    });
+    screen.settle_with_listed_lanes();
+    assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());
+    screen.harness.get_by_label(&hidden_note);
+
+    screen.harness.get_by_label("See more (2)").click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    screen.harness.get_by_label("↳ Other lane 1");
+    assert!(screen.harness.query_by_label(&hidden_note).is_none());
+
+    // thr-1's list has a "Hide lanes" too; thr-7's is the one under thr-7's lanes.
+    let hides: Vec<_> = screen.harness.query_all_by_label("Hide lanes").collect();
+    hides
+        .into_iter()
+        .max_by(|left, right| left.rect().min.y.total_cmp(&right.rect().min.y))
+        .unwrap()
+        .click();
+    screen.harness.run_steps(2);
+    screen.settle_with_listed_lanes();
+    assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());
+    screen.harness.get_by_label(&hidden_note);
 }

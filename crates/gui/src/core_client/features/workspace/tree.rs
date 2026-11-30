@@ -333,17 +333,17 @@ fn arrange<'a>(
         .collect()
 }
 
-/// Lanes a thread shows once its lane list is open, before "See more".
+/// Lanes a thread shows at first, and that each "See more" adds.
 pub const LANE_PAGE: usize = 5;
 
 /// How much of a thread's lane list is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneView {
-    /// The default: no lane row, only a control to show them.
+    /// The person hid the list: no lane row, only a control to show them again.
     Collapsed,
-    /// The newest [`LANE_PAGE`] lanes, then "See more".
-    Page,
-    All,
+    /// The first this many lanes in display order (at first [`LANE_PAGE`]); "See more" asks
+    /// for [`LANE_PAGE`] more.
+    Shown(usize),
 }
 
 /// The lane list of one thread that has lanes, as the limit left it.
@@ -436,7 +436,6 @@ pub fn order_lanes<'a>(
 /// closed ones first. Forks and escalations are not counted and stay.
 pub fn limit_lanes<'a>(
     rows: &[(ThreadRow<'a>, usize)],
-    limit: usize,
     view: impl Fn(&str) -> LaneView,
 ) -> LaneLimit<'a> {
     let mut dropped = vec![false; rows.len()];
@@ -458,8 +457,7 @@ pub fn limit_lanes<'a>(
                 group.total += 1;
                 let shown = match view(row.id()) {
                     LaneView::Collapsed => false,
-                    LaneView::Page => group.total <= limit,
-                    LaneView::All => true,
+                    LaneView::Shown(limit) => group.total <= limit,
                 };
                 if !shown {
                     group.omitted_lanes += 1;
@@ -975,7 +973,7 @@ mod tests {
         let world = lead_with_lanes(7);
         let tree = world.tree();
         let ordered = order_lanes(&tree.main, |row| ["l5", "l6", "l7"].contains(&row.id()));
-        let limited = limit_lanes(&ordered, LANE_PAGE, |_| LaneView::Page);
+        let limited = limit_lanes(&ordered, |_| LaneView::Shown(LANE_PAGE));
         assert_eq!(
             ids(&limited.rows),
             ["lead", "l4", "l3", "l2", "l1", "l7", "fork"]
@@ -989,27 +987,27 @@ mod tests {
 
     // Given: a lead with seven lanes in each view
     // When: its lanes are limited
-    // Then: collapsed leaves out all of them and keeps the fork, a page shows five and all shows
-    //       every one; a lead with no more than five lanes omits none in a page
+    // Then: collapsed leaves out all of them and keeps the fork, a page shows five and a limit
+    //       of ten shows every one; a lead with no more than five lanes omits none in a page
     #[test]
     fn a_collapsed_list_hides_every_lane_and_a_short_list_needs_no_see_more() {
         let world = lead_with_lanes(7);
         let tree = world.tree();
         let ordered = order_lanes(&tree.main, |_| false);
-        let collapsed = limit_lanes(&ordered, LANE_PAGE, |_| LaneView::Collapsed);
+        let collapsed = limit_lanes(&ordered, |_| LaneView::Collapsed);
         assert_eq!(ids(&collapsed.rows), ["lead", "fork"]);
         let group = collapsed.groups["lead"];
         assert_eq!(
             (group.total, group.omitted_lanes, group.open),
             (7, 7, false)
         );
-        let all = limit_lanes(&ordered, LANE_PAGE, |_| LaneView::All);
+        let all = limit_lanes(&ordered, |_| LaneView::Shown(2 * LANE_PAGE));
         assert_eq!(all.rows.len(), ordered.len());
         assert_eq!(all.groups["lead"].omitted_lanes, 0);
 
         let world = lead_with_lanes(5);
         let tree = world.tree();
-        let page = limit_lanes(&tree.main, LANE_PAGE, |_| LaneView::Page);
+        let page = limit_lanes(&tree.main, |_| LaneView::Shown(LANE_PAGE));
         assert_eq!(page.rows.len(), tree.main.len());
         assert_eq!(page.groups["lead"].omitted_lanes, 0);
     }
@@ -1038,10 +1036,10 @@ mod tests {
             if lead == "mid" {
                 LaneView::Collapsed
             } else {
-                LaneView::All
+                LaneView::Shown(usize::MAX)
             }
         };
-        let limited = limit_lanes(&rows, LANE_PAGE, collapsed_mid);
+        let limited = limit_lanes(&rows, collapsed_mid);
         assert_eq!(ids(&limited.rows), ["root", "mid"]);
         for owner in ["root", "mid"] {
             let below = limited.omitted_below[owner];
@@ -1051,7 +1049,7 @@ mod tests {
         assert_eq!(limited.groups["mid"].omitted, limited.omitted_below["mid"]);
         assert_eq!(limited.groups["root"].omitted, Hidden::default());
 
-        let open = limit_lanes(&rows, LANE_PAGE, |_| LaneView::All);
+        let open = limit_lanes(&rows, |_| LaneView::Shown(usize::MAX));
         assert!(open.omitted_below.is_empty());
     }
 }
