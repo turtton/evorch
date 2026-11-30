@@ -19,6 +19,7 @@ pub(super) struct PredecessorCatalog {
     pub question_listing: bool,
     pub lane_send: bool,
     pub wait_liveness: bool,
+    pub child_completion: bool,
     pub apply_patch_description: bool,
     pub apply_patch_description_override: bool,
     pub shell_poll: bool,
@@ -46,6 +47,9 @@ impl PredecessorCatalog {
             .into();
             patch.description_overridden = false;
             return old;
+        }
+        if self.child_completion {
+            return super::child_completion::old_tools(successor);
         }
         if self.wait_liveness {
             return super::wait_liveness::old_tools(successor);

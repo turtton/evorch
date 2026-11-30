@@ -30,6 +30,152 @@ impl AgentModel for FinishingModel {
     }
 }
 
+#[tokio::test]
+async fn shutdown_drains_immediate_foreground_delivery_after_the_child_tail_was_consumed() {
+    struct ControlledModel {
+        parent_started: tokio::sync::Notify,
+        child: FinishingModel,
+    }
+    #[async_trait::async_trait]
+    impl AgentModel for ControlledModel {
+        async fn complete(
+            &self,
+            invocation: &crate::AgentInvocationContext,
+            role: Role,
+            messages: &[providers::Message],
+            tools: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, RuntimeError> {
+            if role == Role::Orchestrator {
+                self.parent_started.notify_one();
+                return std::future::pending().await;
+            }
+            self.child.complete(invocation, role, messages, tools).await
+        }
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "controlled".into()
+        }
+    }
+    let bus = Arc::new(EventBus::new(128));
+    let model = Arc::new(ControlledModel {
+        parent_started: tokio::sync::Notify::new(),
+        child: FinishingModel(tokio::sync::Semaphore::new(1)),
+    });
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone());
+    let parent =
+        runtime.delegate_background(Role::Orchestrator, "parent".into(), RunConfig::default());
+    model.parent_started.notified().await;
+    let (child, lease) = runtime
+        .delegate_awaited_child(parent, (Role::Worker, "child".into(), RunConfig::default()))
+        .unwrap();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+    assert!(runtime.run_mailbox(parent).unwrap().is_empty());
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    runtime.on_execution(
+        HookPoint::ForegroundCompletionDispatch,
+        &runtime.execution_snapshot(child).unwrap(),
+        move || {
+            entered.send(()).unwrap();
+            held.recv().unwrap();
+        },
+    );
+    let _fence = runtime
+        .fence_dispatch_shutdown(|| async { Ok::<(), String>(()) })
+        .await
+        .unwrap();
+    let delivery = tokio::task::spawn_blocking(move || drop(lease));
+    tokio::select! {
+        reached = reached => reached.unwrap(),
+        finished = delivery => panic!("immediate delivery never acquired its terminal lease: {finished:?}"),
+    }
+    // The delivery holds the registry lock; observe the actual tail barrier,
+    // not the shutdown wrapper that first enumerates that same registry.
+    let drain = runtime.drain_clean_stop_dispatch();
+    tokio::pin!(drain);
+    let pending = futures_util::poll!(&mut drain).is_pending();
+    release.send(()).unwrap();
+    assert!(pending, "drain overtook the guarded delivery");
+    drain.await.unwrap();
+    runtime.shared.dispatch_tails.result().unwrap();
+    assert_eq!(runtime.run_mailbox(parent).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_handoff_reuses_terminal_tail_on_both_sides_of_cancel_and_stop() {
+    for cancel in [false, true] {
+        for handoff_first in [false, true] {
+            let runtime = super::fixture();
+            let parent = runtime.delegate_background(
+                Role::Orchestrator,
+                "parent".into(),
+                RunConfig::default(),
+            );
+            let mailbox = runtime.run_mailbox(parent).unwrap();
+            let mut events = runtime.shared.bus.subscribe();
+            let (child, lease) = runtime
+                .delegate_awaited_child(
+                    parent,
+                    (Role::Worker, "child".into(), RunConfig::default()),
+                )
+                .unwrap();
+            let mut lease = Some(lease);
+            let (entered, reached) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            runtime.on_execution(
+                HookPoint::TerminalRegistered,
+                &runtime.execution_snapshot(child).unwrap(),
+                move || {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                },
+            );
+            if handoff_first {
+                drop(lease.take());
+            }
+            let interrupt = || {
+                if cancel {
+                    runtime.cancel(child)
+                } else {
+                    runtime.stop(child, StopScope::SelfOnly)
+                }
+            };
+            interrupt().unwrap();
+            reached.await.unwrap();
+            if !handoff_first {
+                drop(lease.take());
+            }
+            interrupt().unwrap();
+            let drain = runtime.drain_clean_stop_dispatch();
+            tokio::pin!(drain);
+            let pending = futures_util::poll!(&mut drain).is_pending();
+            release.send(()).unwrap();
+            assert!(pending);
+            assert_eq!(
+                runtime.wait(child).await.unwrap(),
+                if cancel {
+                    AgentRunPhase::Error
+                } else {
+                    AgentRunPhase::Stopped
+                }
+            );
+            drain.await.unwrap();
+            runtime.shared.dispatch_tails.result().unwrap();
+            assert_eq!(mailbox.len(), 1);
+            assert_eq!(
+                events
+                    .drain_pending_snapshot()
+                    .into_iter()
+                    .filter(|e| matches!(&e.kind,
+                        EventKind::Lifecycle(LifecycleEvent::BackgroundTaskCancelled { task_id })
+                        if task_id == &child.to_string()
+                    ))
+                    .count(),
+                usize::from(cancel),
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_drains_the_run_return_that_still_holds_the_writer_lease() {
     let directory = tempfile::tempdir().unwrap();

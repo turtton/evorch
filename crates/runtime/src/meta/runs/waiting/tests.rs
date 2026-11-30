@@ -1423,7 +1423,7 @@ async fn parent_idle_and_questions_are_neither_readiness_nor_observations() {
 }
 
 #[tokio::test]
-async fn legacy_phase_only_keeps_unpresented_completion_unread() {
+async fn cancelled_child_snapshot_acknowledges_only_on_presentation() {
     let (_cancel, receiver) = watch::channel(RunInterrupt::None);
     let (runtime, mut state) =
         crate::agent_loop::delegate_cleanup_tests::started_fixture(receiver).await;
@@ -1439,32 +1439,65 @@ async fn legacy_phase_only_keeps_unpresented_completion_unread() {
         .completion_notice
         .unwrap();
     state.transition(AgentRunPhase::Running, None).unwrap();
-    let dispatch = wait(&mut state, &runtime, json!({"run_id":child.to_string()})).await;
-    assert_eq!(dispatch.result.content, "Error");
-    assert!(dispatch.observations.completions.is_empty());
-    state.context.push_tool_result("legacy", dispatch.result);
-    dispatch.observations.presented(&mut state);
+    let discarded = wait(&mut state, &runtime, json!({"run_id":child.to_string()})).await;
+    let value: Value = serde_json::from_str(&discarded.result.content).unwrap();
+    assert_eq!(value["runs"][0]["status"], "cancelled");
+    assert_eq!(value["runs"][0]["reason"], "cancelled");
+    assert!(value["runs"][0]["output_ref"].is_null());
     assert!(!notice.observed());
-    let repeated = wait(&mut state, &runtime, json!({"run_id":child.to_string()})).await;
-    assert_eq!(repeated.result.content, "Error");
-    assert_eq!(repeated.result.progress, Some(tools::Progress::Stalled));
-    assert!(repeated.observations.completions.is_empty());
-    state
-        .context
-        .push_tool_result("legacy-repeat", repeated.result);
-    repeated.observations.presented(&mut state);
+    drop(discarded);
     assert!(!notice.observed());
+
     let dispatch = wait(&mut state, &runtime, json!({})).await;
     assert_eq!(
         serde_json::from_str::<Value>(&dispatch.result.content).unwrap()["completed_run_ids"],
         json!([child.to_string()])
     );
-    assert!(!notice.observed());
-    state
-        .context
-        .push_tool_result("structured", dispatch.result);
-    dispatch.observations.presented(&mut state);
+    dispatch
+        .observations
+        .present_result(&mut state, "structured".into(), dispatch.result);
     assert!(notice.observed());
+    let repeated = wait(&mut state, &runtime, json!({"run_id":child.to_string()})).await;
+    assert_eq!(repeated.result.progress, Some(tools::Progress::Stalled));
+    assert_eq!(
+        serde_json::from_str::<Value>(&repeated.result.content).unwrap()["runs"][0]["status"],
+        "cancelled"
+    );
+    cleanup(&runtime).await;
+}
+
+#[tokio::test]
+async fn omitted_foreground_tool_body_hands_off_the_terminal_completion() {
+    let (_cancel, receiver) = watch::channel(RunInterrupt::None);
+    let (runtime, mut state) =
+        crate::agent_loop::delegate_cleanup_tests::started_fixture(receiver).await;
+    let parent = state.caller_run_id();
+    state.transition(AgentRunPhase::Running, None).unwrap();
+    let child = crate::meta::spawn_delegate(
+        &mut state,
+        &runtime,
+        json!({"target":{"role":"worker"},"prompt":"blocked"}),
+    )
+    .unwrap_or_else(|dispatch| panic!("{}", dispatch.result.content));
+    runtime.cancel(child).unwrap();
+    runtime.wait(child).await.unwrap();
+    let mut results =
+        crate::meta::delegation::wait_delegates(&mut state, &runtime, vec![Ok(child)]).await;
+    let mut result = results.pop().unwrap();
+    let notice = result.observations.completions[0].clone();
+    let mailbox = runtime.run_mailbox(parent).unwrap();
+    assert!(mailbox.is_empty());
+    result.result.content = "[Tool result omitted]".into();
+    result.result.note_agent_omission(true);
+    result
+        .observations
+        .present_result(&mut state, "omitted".into(), result.result);
+    assert!(!notice.observed());
+    let queued = mailbox.recovery_messages();
+    let [message] = queued.as_slice() else {
+        panic!("expected one unpresented completion")
+    };
+    assert!(message.matches_completion(&notice));
     cleanup(&runtime).await;
 }
 
@@ -1761,52 +1794,73 @@ async fn delegate_wave_progress_is_committed_per_presented_child() {
         crate::agent_loop::delegate_cleanup_tests::started_fixture(receiver).await;
     let parent = state.caller_run_id();
     let mut children = Vec::new();
-    for _ in 0..2 {
-        let child = runtime
-            .delegate_background_as_child(parent, Role::Worker, "blocked", RunConfig::default())
-            .unwrap();
-        runtime.cancel(child).unwrap();
-        runtime.wait(child).await.unwrap();
+    for _ in 0..3 {
+        let child = crate::meta::spawn_delegate(
+            &mut state,
+            &runtime,
+            json!({"target":{"role":"worker"},"prompt":"blocked"}),
+        )
+        .unwrap_or_else(|dispatch| panic!("{}", dispatch.result.content));
         children.push(child);
     }
+    let [shown, live, discarded] = children[..] else {
+        unreachable!()
+    };
+    for child in [shown, discarded] {
+        runtime.cancel(child).unwrap();
+        runtime.wait(child).await.unwrap();
+    }
+    let mailbox = runtime.run_mailbox(parent).unwrap();
+    assert!(mailbox.is_empty());
+    runtime
+        .send_agent_message(
+            live,
+            parent,
+            event_bus::AgentMessageKind::Send,
+            "interrupt the wave",
+            None,
+        )
+        .unwrap();
     state.transition(AgentRunPhase::Running, None).unwrap();
-    let mut wave = crate::meta::delegation::wait_delegates(
+    let wave = crate::meta::delegation::wait_delegates(
         &mut state,
         &runtime,
         children.iter().copied().map(Ok).collect(),
     )
     .await;
-    assert_eq!(wave.len(), 2);
-    let identities: Vec<_> = wave
-        .iter()
-        .map(|dispatch| dispatch.observations.child_progress[0].identity())
-        .collect();
-    let first = wave.remove(0);
+    let [first, second, mut third] = <[_; 3]>::try_from(wave)
+        .ok()
+        .expect("one result per delegate");
     assert!(!first.result.is_error);
-    assert_eq!(first.observations.child_progress.len(), 1);
-    assert_eq!(
-        first.observations.child_progress[0].run_id,
-        children[0].to_string()
-    );
-    assert!(
-        first.observations.completions.is_empty(),
-        "phase-only must not ACK output"
-    );
-    for identity in &identities {
-        assert!(!state.budget.wait_event_observed(identity));
-    }
-    state.context.push_tool_result("first", first.result);
-    first.observations.presented(&mut state);
-    assert!(state.budget.wait_event_observed(&identities[0]));
-    assert!(!state.budget.wait_event_observed(&identities[1]));
-    drop(wave);
-    let second = wait(
-        &mut state,
-        &runtime,
-        json!({"run_ids":[children[1].to_string()]}),
-    )
-    .await;
-    assert_eq!(second.result.progress, Some(tools::Progress::Advanced));
+    let progress = first.observations.child_progress[0].identity();
+    let first_receipt = first.observations.completions[0].clone();
+    let last_receipt = third.observations.completions[0].clone();
+    assert_eq!(first_receipt.child, shown);
+    assert_eq!(last_receipt.child, discarded);
+    assert!(!state.budget.wait_event_observed(&progress));
+    first
+        .observations
+        .present_result(&mut state, "first".into(), first.result);
+    assert!(first_receipt.observed());
+    assert!(state.budget.wait_event_observed(&progress));
+    assert!(second.observations.completions.is_empty());
+    second
+        .observations
+        .present_result(&mut state, "second".into(), second.result);
+    third.result.content = "[Tool result omitted]".into();
+    third.result.note_agent_omission(true);
+    third
+        .observations
+        .present_result(&mut state, "third".into(), third.result);
+    assert!(!last_receipt.observed());
+    runtime.cancel(live).unwrap();
+    runtime.wait(live).await.unwrap();
+    let queued = mailbox.recovery_messages();
+    let auto: Vec<_> = queued
+        .iter()
+        .filter_map(|entry| entry.completion_notice().map(|n| n.child))
+        .collect();
+    assert_eq!(auto, [discarded, live]);
     cleanup(&runtime).await;
 }
 

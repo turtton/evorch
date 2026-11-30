@@ -236,7 +236,8 @@ impl PreparedRelations {
                 .push((delivery.state.clone(), queued));
         }
         if queues.values().any(|q| {
-            q.iter().filter(|(_, m)| !m.observed()).count() > crate::mailbox::MAILBOX_CAPACITY
+            q.iter().filter(|(_, m)| m.uses_mailbox_slot()).count()
+                > crate::mailbox::MAILBOX_CAPACITY
         }) {
             return Err(error("recovery mailbox would overflow"));
         }
@@ -455,7 +456,11 @@ impl PreparedRelations {
             config,
             parent: source.record.parent,
             escalated_from: None,
-            completion_relayed: true,
+            completion_relay: if archive.is_some() {
+                CompletionRelay::Suppressed
+            } else {
+                CompletionRelay::RecoveredTerminal
+            },
             completion_notice: self.completions[&source.record.run_id].clone(),
             phase_tx,
             phase_rx,

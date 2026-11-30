@@ -84,10 +84,12 @@ async fn execute_wait_with_message(arguments: Value, send_message: bool) -> (Str
 }
 
 #[tokio::test]
-async fn legacy_single_run_wait_preserves_phase_result() {
+async fn single_run_wait_returns_the_completed_child_snapshot() {
     let (result, failed) = execute_wait(json!({"run_id":"run-2"})).await;
     assert!(!failed, "{result}");
-    assert_eq!(result, "Done");
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["completed_run_ids"], json!(["run-2"]));
+    assert_eq!(result["runs"][0]["phase"], "Done");
 }
 
 #[tokio::test]

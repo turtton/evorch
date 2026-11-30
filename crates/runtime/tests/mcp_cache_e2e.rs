@@ -894,12 +894,24 @@ async fn delegate_before_and_after_server_is_added(
 
     project.add_and_approve_server();
     // The first child keeps its frozen catalog when it takes another turn.
-    provider.enqueue(vec![answer()]);
+    provider.enqueue(if background {
+        vec![answer()]
+    } else {
+        // This non-keep-alive foreground child already returned an idle-turn
+        // snapshot. Its later terminal completion wakes the idle parent.
+        vec![answer(), answer()]
+    });
     h.runtime
         .send_message(first, "Continue after the server was added".into())
         .unwrap();
     events.extend(turn_completed(&mut h.receiver, first).await);
-    assert_eq!(provider.requests().len(), before + 1);
+    if !background {
+        events.extend(turn_completed(&mut h.receiver, parent).await);
+    }
+    assert_eq!(
+        provider.requests().len(),
+        before + if background { 1 } else { 2 }
+    );
 
     if background {
         provider.enqueue(vec![call(READ), answer(), answer()]);
@@ -976,9 +988,24 @@ async fn server_added_after_children_started(subscription: bool, background: boo
         .unwrap()
         .0;
     let (parent_at, first_at, second_at) = (at(&parent_id), at(&first), at(second));
-    // The parent answers once more after each delegated Worker that ended, which
-    // differs by path; the Workers each take exactly two requests.
-    assert_eq!(parent_at.len(), if background { 2 } else { 4 });
+    assert_eq!(parent_at.len(), if background { 2 } else { 5 });
+    if !background {
+        let sender = format!(" from={first} kind=send]");
+        assert_eq!(
+            requests[parent_at[2]]["messages"]
+                .to_string()
+                .matches(&sender)
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests[parent_at[4]]["messages"]
+                .to_string()
+                .matches(&sender)
+                .count(),
+            1
+        );
+    }
     assert_eq!((first_at.len(), second_at.len()), (2, 2));
     assert_eq!(requests.len(), parent_at.len() + 4);
 

@@ -8,6 +8,7 @@ fn chat_authority() -> RunConfig {
         ..Default::default()
     }
 }
+mod foreground;
 mod instructions;
 mod nudge;
 mod recovery;
@@ -64,11 +65,15 @@ impl Fixture {
         Self::new_with_wire(Wire::ChatCompletions).await
     }
     async fn new_with_wire(wire: Wire) -> Self {
+        Self::new_with_read(wire, Arc::new(BulkRead)).await
+    }
+
+    async fn new_with_read(wire: Wire, read: Arc<dyn Tool>) -> Self {
         let mut h = harness_with_wire(
             wire,
             vec![text_response("delivery lead idle")],
             1_000_000,
-            Arc::new(BulkRead),
+            read,
             vec![],
             None,
             0.5,

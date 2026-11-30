@@ -71,9 +71,7 @@ async fn tools_waiting_cancel_then_completion_keeps_wire_prefix_and_next_capture
             ),
             text_response("child complete"),
             text_response("parent observed wait"),
-            // The legacy wait yields status; normal post-batch notice delivery
-            // requests one more response before the parent waits for input.
-            text_response("after completion notice"),
+            text_response("follow-up after the in-band snapshot"),
         ]);
         h.runtime
             .send_message(parent, "wait for child".into())
@@ -103,6 +101,10 @@ async fn tools_waiting_cancel_then_completion_keeps_wire_prefix_and_next_capture
                 .filter(|event| !matches!(event.kind, EventKind::Usage(_))),
         );
         events.extend(through_phase(&mut h.receiver, parent, AgentRunPhase::Waiting).await);
+        h.runtime
+            .send_message(parent, "reuse the prefix after wait".into())
+            .unwrap();
+        events.extend(through_phase(&mut h.receiver, parent, AgentRunPhase::Waiting).await);
         let mut requests = h
             .mock
             .recorded_requests()
@@ -113,6 +115,28 @@ async fn tools_waiting_cancel_then_completion_keeps_wire_prefix_and_next_capture
         assert_eq!(requests.len(), 7);
         requests.remove(4);
         requests.remove(2);
+        for request in &requests[3..] {
+            let (history, kind, result_kind, call_id, body) = match wire {
+                Wire::ChatCompletions => ("messages", "role", "tool", "tool_call_id", "content"),
+                Wire::Responses | Wire::Codex => {
+                    ("input", "type", "function_call_output", "call_id", "output")
+                }
+            };
+            let mut results = request[history]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item[kind] == result_kind && item[call_id] == "live-wait");
+            let snapshot: serde_json::Value =
+                serde_json::from_str(results.next().unwrap()[body].as_str().unwrap()).unwrap();
+            assert!(results.next().is_none());
+            assert_eq!(snapshot["runs"][0]["output"], "child complete");
+            assert!(
+                !request[history]
+                    .to_string()
+                    .contains(&format!(" from={child} kind=send]"))
+            );
+        }
         assert_eq!(h.mock.remaining_scripts(), 0);
         verify_trace_of(&h, parent, &events, 0, &requests);
 

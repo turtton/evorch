@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::super::{DispatchResult, Observations, error, parse, parse_run_id, serialize, success};
+use super::super::{DispatchResult, Observations, error, parse, parse_run_id, serialize};
 mod events;
 use crate::agent_loop::LoopState;
 use crate::mailbox::CompletionNotice;
@@ -400,31 +400,8 @@ async fn wait_with(
     };
     let mut advanced = record_observations(state, runtime, &request, &result, &mut observations);
     advanced |= events::observe_events(state, &result, &mut observations);
-    let phase_only = request.legacy
-        && result["inbox_ready"] != true
-        && result["answer_ready"] != true
-        && result["user_input_ready"] == false
-        && result["messages"].as_array().is_none_or(Vec::is_empty)
-        && result["attention_run_ids"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        && result["completed_run_ids"]
-            .as_array()
-            .is_some_and(|runs| !runs.is_empty())
-        && result["events"]
-            .as_array()
-            .is_none_or(|events| events.iter().all(|e| e["kind"] == "run_completed"))
-        && result["runs"]
-            .as_array()
-            .is_some_and(|runs| runs.iter().all(terminal));
-    let mut dispatch = if phase_only {
-        // A phase-only legacy response does not deliver the child's output.
-        success(result["runs"][0]["phase"].as_str().unwrap_or("Error"))
-    } else {
-        let dispatch = result.previews.serialize(&result.value);
-        observations.completions = result.notices;
-        dispatch
-    };
+    let mut dispatch = result.previews.serialize(&result.value);
+    observations.completions = result.notices;
     dispatch.observations = observations;
     dispatch.result.progress = Some(if advanced {
         tools::Progress::Advanced

@@ -11,6 +11,17 @@ use providers::ContentBlock;
 use std::collections::HashSet;
 
 impl LoopState {
+    pub(crate) fn take_foreground_completion(
+        &mut self,
+        child: crate::RunId,
+    ) -> Option<crate::runtime::ForegroundCompletion> {
+        let index = self
+            .foreground_completions
+            .iter()
+            .position(|(run, _)| *run == child)?;
+        Some(self.foreground_completions.remove(index).1)
+    }
+
     fn pending_waits(&self) -> Result<Vec<DurableWait>, String> {
         let runtime = self.runtime().ok_or("runtime disappeared")?;
         let results: HashSet<_> = self

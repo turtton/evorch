@@ -104,7 +104,7 @@ impl AgentRuntime {
             });
             let first_line = panic.message.lines().next().unwrap_or_default();
             if let Ok(mailbox) = self.run_mailbox(run_id) {
-                self.close_question_mailbox(run_id, &mailbox);
+                self.close_notification_mailbox(run_id, &mailbox);
             }
             return self.publish_terminal(
                 run_id,

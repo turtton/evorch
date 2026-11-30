@@ -177,6 +177,34 @@ fn completion_queue_and_output_share_the_saved_generation_and_observation() {
 }
 
 #[test]
+fn restored_completion_does_not_consume_an_ordinary_mailbox_slot() {
+    let mut root = source(1, None);
+    root.record.deliveries.push(delivery("msg-1"));
+    let capacity = crate::mailbox::MAILBOX_CAPACITY;
+    for index in 2..=capacity + 1 {
+        let mut explicit = delivery(&format!("msg-{index}"));
+        explicit.notice = DurableNotice::Explicit;
+        explicit.sequence = index as u64;
+        root.record.deliveries.push(explicit);
+    }
+    let mut sources = [root, source(2, Some(1))];
+    let relations = PreparedRelations::prepare(&sources).unwrap();
+    let mailbox = RunMailbox::new();
+    for (_, message) in &relations.queues[&RunId::new(1)] {
+        mailbox.try_push_queued(message.clone()).unwrap();
+    }
+    assert_eq!(mailbox.len(), capacity + 1);
+    let mut overflow = delivery(&format!("msg-{}", capacity + 2));
+    overflow.notice = DurableNotice::Explicit;
+    assert_eq!(
+        mailbox.try_push(overflow.message.clone().unwrap()),
+        Err(PushError::Full)
+    );
+    sources[0].record.deliveries.push(overflow);
+    assert!(PreparedRelations::prepare(&sources).is_err());
+}
+
+#[test]
 fn archived_waiting_publishes_the_original_completion_once_on_release() {
     struct NoProvider;
     #[async_trait::async_trait]

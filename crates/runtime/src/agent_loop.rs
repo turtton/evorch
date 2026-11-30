@@ -186,6 +186,7 @@ pub(crate) struct LoopState {
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
     pub(crate) delegate_wait_calls: Vec<crate::quiesce::DelegateWaitCall>,
+    pub(crate) foreground_completions: Vec<(RunId, crate::runtime::ForegroundCompletion)>,
     pub(crate) last_provider_input: Option<crate::quiesce::ProviderInput>,
     pub(crate) input_selection_transition: Option<crate::restore::InputSelectionTransition>,
     pub(crate) provider_request_started: bool,
@@ -301,6 +302,7 @@ impl LoopState {
             tool_descriptions: None,
             recovery_waits: Vec::new(),
             delegate_wait_calls: Vec::new(),
+            foreground_completions: Vec::new(),
             last_provider_input: None,
             input_selection_transition: None,
             provider_request_started: false,
@@ -1262,6 +1264,7 @@ impl LoopState {
             }
             self.inject_parent_messages();
             self.inject_question_notices();
+            self.inject_completion_notices();
             for notice in self
                 .shared
                 .executor
@@ -2189,8 +2192,9 @@ impl LoopState {
                 runtime.close_artifact_page(&self.task.run_id.to_string());
             }
             self.channels.inbox_rx.close();
+            self.foreground_completions.clear();
             if let Some(runtime) = self.runtime() {
-                runtime.close_question_mailbox(self.task.run_id, &self.task.mailbox);
+                runtime.close_notification_mailbox(self.task.run_id, &self.task.mailbox);
             } else {
                 self.task.mailbox.close();
             }

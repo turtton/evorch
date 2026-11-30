@@ -337,7 +337,7 @@ impl AgentRuntime {
             }
             if runs
                 .get(&run)
-                .is_some_and(|entry| !entry.completion_relayed)
+                .is_some_and(|entry| entry.completion_relay.may_relay())
             {
                 execution.track_terminal_dispatch(self.shared.dispatch_tails.register(true)?);
             }
@@ -471,6 +471,7 @@ pub(crate) enum HookPoint {
     CompletedTurnPublished,
     CancelSnapshot,
     TerminalRegistered,
+    ForegroundCompletionDispatch,
     TerminalRetiring,
     TerminalIntentRetired,
     RunReturning,
