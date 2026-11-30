@@ -488,7 +488,7 @@ impl InvocationRegistry {
         id: &InvocationId,
         caller: &ClientId,
     ) -> Result<InvocationView, InvocationError> {
-        let (record_client, thread, owned, input, ended, settled) = {
+        let (record_client, thread, owned, incarnation, input, ended, settled) = {
             let state = lock(&self.state);
             let record = state
                 .records
@@ -498,6 +498,7 @@ impl InvocationRegistry {
                 record.client.clone(),
                 record.thread.clone(),
                 record.owned,
+                record.incarnation.clone(),
                 record.input.clone(),
                 record.ended.is_some(),
                 record.settled.as_ref().map(|s| Settled {
@@ -523,7 +524,8 @@ impl InvocationRegistry {
             detail: None,
         };
         if let Some(run) = owned {
-            let (state, text, detail) = self.owned_state(run, settled, ended);
+            let (state, text, detail) =
+                self.owned_state(run, incarnation.as_deref(), settled, ended);
             view.state = state;
             view.final_text = text;
             view.detail = detail;
@@ -553,6 +555,7 @@ impl InvocationRegistry {
     fn owned_state(
         &self,
         run: RunId,
+        incarnation: Option<&str>,
         settled: Option<Settled>,
         ended: bool,
     ) -> (InvocationState, Option<String>, Option<String>) {
@@ -576,7 +579,14 @@ impl InvocationRegistry {
                 | AgentRunPhase::Stopped,
             ) => (InvocationState::Running, None, None),
             Some(AgentRunPhase::Waiting) => {
-                if self.blocked_on_user(run) {
+                // A question belongs to the run id, so it is the invocation's
+                // only while the run is still the execution it started. The
+                // execution is checked again after the questions are read: a
+                // resume in between must not lend its question to this one.
+                if self.is_incarnation(run, incarnation)
+                    && self.blocked_on_user(run)
+                    && self.is_incarnation(run, incarnation)
+                {
                     (InvocationState::WaitingForInput, None, None)
                 } else {
                     (InvocationState::Running, None, None)
@@ -587,6 +597,16 @@ impl InvocationRegistry {
             // run; the watcher reads which and settles the record.
             None => (InvocationState::Running, None, None),
         }
+    }
+
+    /// Whether `run` still executes as `incarnation`. Without a recorded
+    /// incarnation there is no execution to attribute anything to.
+    fn is_incarnation(&self, run: RunId, incarnation: Option<&str>) -> bool {
+        incarnation.is_some_and(|expected| {
+            self.runtime
+                .run_incarnation(run)
+                .is_ok_and(|current| current == expected)
+        })
     }
 
     fn blocked_on_user(&self, run: RunId) -> bool {
@@ -718,4 +738,122 @@ fn cut(mut text: String, max: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use providers::{
+        ChatResponse, ContentBlock, FinishReason, Message, Role as MessageRole, ToolSpec, Usage,
+    };
+    use runtime::{AgentInvocationContext, AgentModel, Role, RunConfig, RunWait, RuntimeError};
+
+    use super::*;
+
+    /// Plays one scripted answer per request.
+    struct Script(Mutex<VecDeque<Result<ChatResponse, RuntimeError>>>);
+
+    #[async_trait]
+    impl AgentModel for Script {
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[Message],
+            _: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the script has an answer for every request")
+        }
+
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "test".into()
+        }
+    }
+
+    fn response(content: ContentBlock, finish_reason: FinishReason) -> ChatResponse {
+        ChatResponse {
+            usage_reported: true,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![content],
+            },
+            usage: Usage::default(),
+            finish_reason,
+        }
+    }
+
+    /// The invocation's execution failed and its run id was continued as another
+    /// execution that now waits for an answer. Until the watcher settles the
+    /// invocation, that question is not the invocation's to show.
+    #[tokio::test]
+    async fn another_executions_question_is_not_the_invocations_input_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("invocations.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        let model = Script(Mutex::new(VecDeque::from([
+            Err(RuntimeError::Model {
+                reason: "first execution failed".into(),
+            }),
+            Ok(response(
+                ContentBlock::ToolUse {
+                    id: "ask".into(),
+                    name: "ask_user".into(),
+                    input: serde_json::json!({"title": "Which one?", "blocking": true}),
+                },
+                FinishReason::ToolUse,
+            )),
+            Ok(response(
+                ContentBlock::Text {
+                    text: "Which one?".into(),
+                },
+                FinishReason::Stop,
+            )),
+        ])));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(model),
+        )
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+        let registry = InvocationRegistry::new(
+            runtime.clone(),
+            tokio::runtime::Handle::current(),
+            HostRestartGate::default(),
+        );
+        let run = runtime.delegate_background(Role::Worker, "work".into(), RunConfig::default());
+        let started = runtime.run_incarnation(run).unwrap();
+        let ended = runtime.wait_incarnation(run, &started).await.unwrap();
+        assert!(matches!(ended, Some((AgentRunPhase::Error, ..))));
+
+        // Someone continues the same run id; that execution asks a question.
+        assert_eq!(
+            runtime
+                .continue_goal(run, "again".into(), RunConfig::default())
+                .unwrap(),
+            run
+        );
+        let resumed = runtime.run_incarnation(run).unwrap();
+        assert_ne!(resumed, started);
+        assert!(matches!(
+            runtime.wait_or_blocked_on_user(run).await.unwrap(),
+            RunWait::BlockedOnUser(_)
+        ));
+
+        let state =
+            |incarnation: Option<&str>| registry.owned_state(run, incarnation, None, false).0;
+        assert_eq!(state(Some(&started)), InvocationState::Running);
+        assert_eq!(state(None), InvocationState::Running);
+        // The execution that does wait is reported as waiting.
+        assert_eq!(state(Some(&resumed)), InvocationState::WaitingForInput);
+    }
 }
