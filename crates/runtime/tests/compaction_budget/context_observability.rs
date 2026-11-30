@@ -125,6 +125,95 @@ async fn latest_request_occupancy_starts_with_an_estimate_and_uses_only_reported
 }
 
 #[tokio::test]
+async fn goal_budget_rejection_keeps_the_last_sent_requests_context() {
+    use event_bus::AgentRunPhase;
+    use runtime::budget_tracker::ResourceLimit;
+
+    const WINDOW: u64 = 12_000;
+    const CONTEXT: u64 = 3_000;
+    const INPUT: u64 = 300;
+    const OUTPUT: u64 = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fixture.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    for (limit, requests, expected_context) in [
+        (0, 0, None),
+        (
+            INPUT + OUTPUT,
+            1,
+            Some(RunContextUsage {
+                used_tokens: CONTEXT,
+                window_tokens: WINDOW,
+            }),
+        ),
+    ] {
+        let mut response = tool_response("read-fixture", "read", serde_json::json!({"path": file}));
+        response.usage = Usage {
+            input_tokens: INPUT,
+            output_tokens: OUTPUT,
+            context_tokens: Some(CONTEXT),
+            ..Usage::default()
+        };
+        let model = Arc::new(ScriptedModel::new([Ok(response)]));
+        let bus = Arc::new(EventBus::new(128));
+        let mut events = bus.subscribe();
+        let executor = ToolExecutor::with_standard_tools(
+            bus.clone(),
+            Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        );
+        let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone()).with_compaction(
+            CompactionConfig {
+                context_window_tokens: WINDOW,
+                ..Default::default()
+            },
+        );
+        let run = runtime.reserve_run_id();
+        let thread = "context-budget";
+        runtime.bind_thread_root(thread, run).unwrap();
+        let goal = runtime
+            .create_thread_goal(
+                thread,
+                run,
+                "Read the fixture".into(),
+                vec!["Confirm the fixture contents".into()],
+            )
+            .unwrap();
+        runtime
+            .set_goal_checks_paused(thread, &goal.goal_id, true)
+            .unwrap();
+        let mut config = RunConfig::default();
+        // Exactly the limit is legal for the completed response but disallows
+        // starting the next request, even before that request incurs any usage.
+        config.budget.max_tokens = ResourceLimit::Bounded(limit);
+        runtime
+            .spawn_reserved(run, None, Role::Worker, "Read the fixture", config)
+            .unwrap();
+        assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+        let events = events.drain_pending_snapshot();
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error, reason: Some(reason), ..
+            }) if reason == "Goal cumulative budget exhausted"
+        )));
+        assert_eq!(model.observed().await.len(), requests);
+        assert_eq!(runtime.run_context_usage(run), expected_context);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event.kind,
+                    EventKind::Lifecycle(LifecycleEvent::RunProgress {
+                        context: Some(_),
+                        ..
+                    })
+                ))
+                .count(),
+            requests,
+        );
+    }
+}
+
+#[tokio::test]
 async fn context_observation_uses_the_new_models_window_on_the_retried_request() {
     #[derive(Default)]
     struct Switch {

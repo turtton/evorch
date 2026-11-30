@@ -1516,7 +1516,6 @@ impl LoopState {
                     return;
                 }
             }
-            self.publish_context(&visible_messages, estimated, window);
             if let Some(runtime) = self.runtime() {
                 match runtime.goal_model_request(
                     self.task.run_id,
@@ -1551,6 +1550,7 @@ impl LoopState {
             {
                 return;
             }
+            self.publish_context(&visible_messages, estimated, window);
             self.provider_request_started = true;
             let completion = tokio::select! {
                 biased;

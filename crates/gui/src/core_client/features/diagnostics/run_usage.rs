@@ -22,7 +22,6 @@ struct Entry {
     data: Option<RunUsage>,
     dirty: bool,
     blocked: bool,
-    asked_at: Option<Instant>,
 }
 
 impl Default for Entry {
@@ -31,7 +30,6 @@ impl Default for Entry {
             data: None,
             dirty: true,
             blocked: false,
-            asked_at: None,
         }
     }
 }
@@ -47,6 +45,8 @@ pub(super) struct RunUsageState {
     thread: Option<ThreadId>,
     selection: u64,
     entries: BTreeMap<RunId, Entry>,
+    // Throttle by run across selections, without keeping their card data.
+    asked_at: BTreeMap<RunId, Instant>,
     queue: VecDeque<RunId>,
     flights: BTreeMap<RunId, Flight>,
     noticed_all: bool,
@@ -108,6 +108,7 @@ impl RunUsageState {
         visible: BTreeSet<RunId>,
         now: Instant,
     ) -> Vec<GetRunUsage> {
+        self.asked_at.retain(|_, at| now < *at + REASK_GAP);
         if std::mem::take(&mut self.noticed_all) {
             for entry in self.entries.values_mut() {
                 entry.dirty = true;
@@ -135,13 +136,12 @@ impl RunUsageState {
                 break;
             }
             let run = self.queue.pop_front().unwrap();
-            let entry = self.entries.get_mut(&run).unwrap();
-            if entry.asked_at.is_some_and(|at| now < at + REASK_GAP) {
+            if self.asked_at.contains_key(&run) {
                 self.queue.push_back(run);
                 continue;
             }
-            entry.dirty = false;
-            entry.asked_at = Some(now);
+            self.entries.get_mut(&run).unwrap().dirty = false;
+            self.asked_at.insert(run.clone(), now);
             let mut read = Read::default();
             let request = GetRunUsage {
                 operation_id: read.begin("diagnostics-run-usage"),
@@ -166,8 +166,8 @@ impl RunUsageState {
                 self.queue
                     .iter()
                     .map(|run| {
-                        self.entries[run].asked_at.map_or(Duration::ZERO, |at| {
-                            (at + REASK_GAP).saturating_duration_since(now)
+                        self.asked_at.get(run).map_or(Duration::ZERO, |at| {
+                            (*at + REASK_GAP).saturating_duration_since(now)
                         })
                     })
                     .min()
@@ -333,25 +333,43 @@ mod tests {
     }
 
     #[test]
-    fn a_late_reply_after_switching_away_and_back_does_not_fill_a_card() {
+    fn switching_away_and_back_discards_stale_replies_but_keeps_the_reask_gap() {
         let now = Instant::now();
         let thread = ThreadId::new("thread").unwrap();
         let mut state = RunUsageState::default();
         state.follow(Some(&thread));
         let visible = rows(0..4);
         let first = state.start_visible(visible.clone(), now);
+        state.reply(&first[0], Ok(ready(&first[0])));
+        assert!(state.usage(&thread, &first[0].run).is_some());
         state.follow(Some(&ThreadId::new("other").unwrap()));
         state.follow(Some(&thread));
+        assert!(state.usage(&thread, &first[0].run).is_none());
         assert!(state.start_visible(visible.clone(), now).is_empty());
 
-        for request in &first {
+        for request in &first[1..] {
             state.reply(request, Ok(ready(request)));
             assert!(state.usage(&thread, &request.run).is_none());
         }
+        let just_before_gap = now + REASK_GAP - Duration::from_millis(1);
+        assert!(
+            state
+                .start_visible(visible.clone(), just_before_gap)
+                .is_empty()
+        );
+        assert_eq!(
+            state.wake_in(just_before_gap),
+            Some(Duration::from_millis(1))
+        );
         let current = state.start_visible(visible, now + REASK_GAP);
+        assert_eq!(current.len(), first.len());
+        let current = current
+            .iter()
+            .find(|request| request.run == first[0].run)
+            .unwrap();
         state.reply(&first[0], Ok(ready(&first[0])));
-        assert!(state.usage(&thread, &current[0].run).is_none());
-        state.reply(&current[0], Ok(ready(&current[0])));
-        assert!(state.usage(&thread, &current[0].run).is_some());
+        assert!(state.usage(&thread, &current.run).is_none());
+        state.reply(current, Ok(ready(current)));
+        assert!(state.usage(&thread, &current.run).is_some());
     }
 }
