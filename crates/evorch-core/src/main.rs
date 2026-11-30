@@ -140,13 +140,14 @@ async fn serve(
         .ok_or("cannot resolve ownership state directory")?
         .join("evorch");
     // Same owner registry as the unchanged GUI (ADR 0024).
-    let mut host = BootstrappedHost::open_for_core(
+    let mut host = BootstrappedHost::open_for_core_with_identity(
         BootstrapOptions {
             config_dir,
             ownership_root: state_dir.join("threads"),
             project_root: std::env::current_dir()?,
         },
         &CoreGraphRecovery,
+        &instance.identity,
     )
     .await?;
     // This serve path is cold-only; planned entry must not start collection before Ready.
@@ -251,7 +252,9 @@ mod tests {
         assert!(!entry.contains(request));
         assert!(entry.contains("return planned_entry::run("));
         assert!(
-            cold.find("BootstrappedHost::open_for_core(").unwrap() < cold.find(request).unwrap()
+            cold.find("BootstrappedHost::open_for_core_with_identity(")
+                .unwrap()
+                < cold.find(request).unwrap()
         );
         assert!(cold.find(".await?;").unwrap() < cold.find(request).unwrap());
         assert!(!include_str!("planned_entry.rs").contains(request));

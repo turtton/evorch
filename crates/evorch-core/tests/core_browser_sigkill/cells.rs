@@ -162,6 +162,10 @@ pub async fn run(cell: &str) -> io::Result<()> {
         ("TMPDIR", tmp.into()),
         ("XDG_STATE_HOME", dir.sockets().join("state").into()),
         ("XDG_RUNTIME_DIR", dir.sockets().into()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()).into(),
+        ),
         ("XDG_CACHE_HOME", root.join("cache").into()),
         ("B3_TEST_KEY", "offline-key".into()),
     ];

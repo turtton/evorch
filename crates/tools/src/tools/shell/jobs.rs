@@ -86,6 +86,7 @@ pub(super) struct JobLaunch {
     pub yield_ms: Option<u64>,
     pub escalated: Option<EscalatedInput>,
     pub sandbox: Arc<dyn Sandbox>,
+    pub cpu: Option<sandbox::ShellCpuPlacement>,
 }
 
 pub(super) struct EscalatedInput {
@@ -213,6 +214,7 @@ impl JobRegistry {
             yield_ms,
             escalated,
             sandbox,
+            cpu,
         } = launch;
         let synchronous = yield_ms.is_none();
         if let Some(ms) = yield_ms {
@@ -311,9 +313,9 @@ impl JobRegistry {
             // The registry owns cancellation; the task owns the process and reaping.
             admission.spawn_worker("shell-supervisor", async move {
                 let completion = if interactive {
-                    run_pty(&wrapped, &worker, input_rx, cancel_rx, timeout).await
+                    run_pty(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
                 } else {
-                    run_pipe(&wrapped, &worker, input_rx, cancel_rx, timeout).await
+                    run_pipe(&wrapped, &worker, input_rx, cancel_rx, timeout, cpu).await
                 };
                 match completion {
                     Ok(completion) => {

@@ -135,9 +135,20 @@ impl OwnedChild {
         ledger: Option<SpawnLedger>,
         kind: ChildKind,
         label: Option<String>,
+        command: OwnedCommand,
+    ) -> io::Result<Self> {
+        Self::spawn_blocking_with_cpu(ledger, kind, label, command, None).await
+    }
+
+    pub async fn spawn_blocking_with_cpu(
+        ledger: Option<SpawnLedger>,
+        kind: ChildKind,
+        label: Option<String>,
         mut command: OwnedCommand,
+        cpu: Option<crate::ShellCpuPlacement>,
     ) -> io::Result<Self> {
         offload(move || {
+            command.prepare_shell_cpu(cpu)?;
             let admission =
                 SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             Self::spawn_in(&admission, kind, label.as_deref(), &mut command)

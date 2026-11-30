@@ -95,6 +95,10 @@ async fn a_version_1_client_is_refused_and_only_implemented_capabilities_are_off
         ])
         .env("XDG_STATE_HOME", dir.sockets().join("state"))
         .env("XDG_RUNTIME_DIR", dir.sockets())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
         .current_dir(dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

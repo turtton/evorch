@@ -94,6 +94,70 @@ fn launch_commit_can_be_refused_after_ready_without_executing() {
 }
 
 #[test]
+fn placement_runs_before_target_in_both_pipe_and_pty_launches() {
+    use std::{cell::Cell, io::ErrorKind, os::unix::ffi::OsStrExt};
+    for pty in [false, true] {
+        for allow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let effect = dir.path().join("effect");
+            let mut spec = LaunchSpec::new(shell()).unwrap();
+            spec.argv.extend([
+                b"-c".to_vec(),
+                b"printf x >> \"$1\"".to_vec(),
+                b"placement-fixture".to_vec(),
+                effect.as_os_str().as_bytes().to_vec(),
+            ]);
+            let pid = Cell::new(None);
+            let place = |helper: process_guard::ReadyHelper<'_>, ready, deadline| {
+                assert!(deadline > ready);
+                assert!(pid.replace(Some(helper.live_pid()?)).is_none());
+                assert!(
+                    !effect.exists(),
+                    "target must not run before placement returns"
+                );
+                if allow {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::PermissionDenied.into())
+                }
+            };
+            let rt = runtime();
+            let child = if pty {
+                rt.spawn_pty_with_placement(
+                    &spec,
+                    process_guard::PtySize {
+                        rows: 25,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                    Some(&place),
+                )
+                .map(|(mut child, _master)| child.wait())
+            } else {
+                rt.spawn_with_placement(
+                    &spec,
+                    [Stdio::null(), Stdio::null(), Stdio::null()],
+                    &place,
+                )
+                .map(|mut child| child.wait())
+            };
+            if allow {
+                assert!(child.unwrap().unwrap().success());
+                assert_eq!(std::fs::read(&effect).unwrap(), b"x");
+            } else {
+                assert_eq!(child.unwrap_err().kind(), ErrorKind::PermissionDenied);
+                assert!(!effect.exists());
+            }
+            assert!(
+                pidfd_open(pid.get().unwrap() as i32).is_err(),
+                "helper still alive"
+            );
+        }
+    }
+}
+
+#[test]
 fn interrupting_a_committed_launch_before_exec_ack_reaps_the_root() {
     use std::{cell::RefCell, io::ErrorKind, net::Shutdown};
     let (notify, abort) = UnixStream::pair().unwrap();

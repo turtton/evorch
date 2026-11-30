@@ -50,6 +50,35 @@ Linux/glibc の `evorch-core` は起動直後（`at_entry()` の直後。planned
 （空・不正値を含む）は何も呼ばず glibc に委ね、環境変数も書き換えない。設定に失敗した場合は
 固定文言の警告を stderr に出して起動を続ける。GUI・CLI・非 glibc では何もしない。
 
+## sandbox shell の CPU 上限
+
+Linux の cgroup v2 と systemd user manager が利用できる場合、同じ core の
+`isolated`・承認済み `network` の shell とその子孫に一つの CPU 時間予算を適用する。
+pipe、PTY、バックグラウンド、`run_js` 経由と同じ core 内の eval replay を含む。
+replay のプロジェクト枠は作業用 clone ではなく、記録元のプロジェクトと共有する。
+core 自身と `unsandboxed`
+（yolo 承認を含む）、GUI 端末、MCP、LSP、git、browser には適用しない。
+CPU の固定割当や予約ではなく、複数の shell が同時に動いても上限は**合計**にかかる。
+
+```toml
+[sandbox]
+cpu_limit = 6
+```
+
+ユーザ設定で省略すると、core が利用可能と認識した論理 CPU 数を `N` として
+`max(1, N − 1)` が使われる。明示値は正の 32 ビット整数で、`N` に丸めない。
+プロジェクトの `.evorch/config.toml` に同じキーを書くと、そのプロジェクト内で
+さらに上限を絞れる。実効値は `min(project, 全体)`。例えば全体 6、A が 2、B が 8
+なら、A の shell の合計は 2、A・B・その他すべての shell の合計は 6。
+両層とも `config.d/*.toml` は辞書順で後勝ち。全体の不正値は設定エラー、
+project の最終指定が不正なら警告して全体値を使う。他の `[sandbox]` 設定を
+project から変えることはできない。環境変数や CLI では上書きできない。
+
+変更を反映するには core を再起動する。非対応 OS、user manager の不在、
+移動で失う既存の CPU・メモリ上限などがあるときは、理由を core ログに記録し、
+従来の sandbox のまま実行する。配置が確認できないときも、コマンドを再実行せず
+その起動を続ける。
+
 ## ライフサイクルと所有権
 
 Unix socket は検証済みの `$XDG_RUNTIME_DIR/evorch-core-<uid>/<config-identity-hash>.sock`

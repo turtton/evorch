@@ -180,6 +180,10 @@ async fn run(cell: &str) -> io::Result<()> {
         .env("HOME", &home)
         .env("TMPDIR", &tmp)
         .env("XDG_RUNTIME_DIR", &sockets)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(&sockets),
+        )
         .env("XDG_STATE_HOME", worker_root.join("state"))
         .env("XDG_CACHE_HOME", worker_root.join("cache"))
         .env("TOKIO_WORKER_THREADS", "2");

@@ -118,6 +118,7 @@ async fn pty_supervision_preserves_status_cancel_timeout_and_abandonment() {
                 } else {
                     None
                 },
+                None,
             )
             .await
         });

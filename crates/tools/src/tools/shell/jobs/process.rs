@@ -16,6 +16,7 @@ pub(super) async fn run_pipe(
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
 ) -> Result<Completion, ToolError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if *cancel.borrow() {
@@ -36,11 +37,12 @@ pub(super) async fn run_pipe(
         });
     // Dropping this future mid-launch leaves the child to its owner's Drop,
     // which kills and reaps its group.
-    let mut child = OwnedChild::spawn_blocking(
+    let mut child = OwnedChild::spawn_blocking_with_cpu(
         job.ledger.clone(),
         ChildKind::ShellJob,
         Some("shell-pipe".to_owned()),
         command,
+        cpu,
     )
     .await
     .map_err(|error| spawn_failed(&wrapped.program, error))?;
@@ -106,6 +108,7 @@ pub(super) async fn run_pty(
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
 ) -> Result<Completion, ToolError> {
     if *cancel.borrow() {
         return Ok(Completion {
@@ -114,7 +117,7 @@ pub(super) async fn run_pty(
             error: None,
         });
     }
-    let (mut child, master) = OwnedPtyChild::spawn_blocking(
+    let (mut child, master) = OwnedPtyChild::spawn_blocking_with_cpu(
         job.ledger.clone(),
         ChildKind::ShellJob,
         Some("shell-pty".into()),
@@ -125,6 +128,7 @@ pub(super) async fn run_pty(
             pixel_width: 0,
             pixel_height: 0,
         },
+        cpu,
     )
     .await
     .map_err(|error| spawn_failed(&wrapped.program, error))?;

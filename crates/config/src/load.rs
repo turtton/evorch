@@ -2,11 +2,12 @@
 //!
 //! レイヤーの優先順位 (低い順):
 //! 組み込み既定値 < ユーザ層 < プロジェクト層 < 環境変数層 < CLI 上書き。
-//! プロジェクト層は `role_profile` (ロール構成プロファイルの選択) だけを設定でき、
+//! プロジェクト層は `role_profile` と `sandbox.cpu_limit` を設定でき、
 //! それ以外のキーは警告して無視する。
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::env;
@@ -102,7 +103,8 @@ impl Config {
     ///    もの。マイグレーションは通さない — 既に現行バージョンのため)。
     /// 2. ユーザ層 (`config.toml` → `config.d/*.toml` 辞書順)。
     /// 3. プロジェクト層 (`.evorch/config.toml` → `.evorch/config.d/*.toml` 辞書順)。
-    ///    `version` と `role_profile` 以外のキーは警告して無視する。
+    ///    `version` と `role_profile` 以外は警告して無視する。ただし `sandbox.cpu_limit`
+    ///    は共通設定に混ぜず、[`project_cpu_limit`] で独立して読み取る。
     /// 4. 環境変数層 (`EVORCH_` プレフィックス、[`Option::env`] が `Some` なら
     ///    注入ソースを優先)。
     /// 5. CLI 上書き。
@@ -270,6 +272,16 @@ impl Config {
                 ConfigError::Migration(format!("invalid trusted pull requests config: {err}"))
             })?;
 
+        let trusted_cpu_limit = sandbox_table(&mut merged.value)?.get("cpu_limit").cloned();
+        if let Some(value) = &trusted_cpu_limit
+            && parse_cpu_limit(value).is_none()
+        {
+            return Err(crate::save::invalid_field(
+                "sandbox.cpu_limit",
+                "must be a positive integer no greater than 4294967295",
+            ));
+        }
+
         if !standalone && let Some(dir) = &opts.project_dir {
             merge_project_layer(&mut merged.value, dir, &opts.file_overrides, source)?;
         }
@@ -287,6 +299,12 @@ impl Config {
         }
 
         let mut merged = merged.finish();
+        let sandbox = sandbox_table(&mut merged)?;
+        if let Some(limit) = trusted_cpu_limit {
+            sandbox.insert("cpu_limit".to_owned(), limit);
+        } else {
+            sandbox.remove("cpu_limit");
+        }
         let core = merged
             .get_mut("core")
             .and_then(toml::Value::as_table_mut)
@@ -407,27 +425,56 @@ fn layer_paths(dir: &Path, main_file: &str) -> Result<Vec<PathBuf>, ConfigError>
     Ok(paths)
 }
 
-/// プロジェクト層を反映する。`role_profile` 以外のキーは警告して無視する。
+fn sandbox_table(config: &mut toml::Value) -> Result<&mut toml::Table, ConfigError> {
+    config
+        .get_mut("sandbox")
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| crate::save::invalid_field("sandbox", "must be a table"))
+}
+
+fn parse_cpu_limit(value: &toml::Value) -> Option<NonZeroU32> {
+    NonZeroU32::new(value.as_integer()?.try_into().ok()?)
+}
+
+/// Projects select a profile and may tighten CPU policy. The latter is returned
+/// separately so it never affects the common CPU budget in `Config`.
 fn merge_project_layer(
     merged: &mut toml::Value,
     project_dir: &Path,
     file_overrides: &BTreeMap<PathBuf, toml::Value>,
     source: &mut FileSource<'_>,
-) -> Result<(), ConfigError> {
+) -> Result<Option<NonZeroU32>, ConfigError> {
+    let mut final_cpu_limit = None;
     for path in layer_paths(&project_dir.join(PROJECT_CONFIG_DIR), USER_MAIN_FILE)? {
         let Some(layer) = read_file_migrated(&path, file_overrides, source)? else {
             continue;
         };
-        // Projects only select a profile; their migration side-table is discarded.
+        // The project's migration side table is not part of the global config.
         let mut value = layer.value;
         if let Some(table) = value.as_table_mut() {
+            match table.remove("sandbox") {
+                Some(toml::Value::Table(mut sandbox)) => {
+                    if let Some(value) = sandbox.remove("cpu_limit") {
+                        final_cpu_limit = Some((path.clone(), value));
+                    }
+                    for field in sandbox.keys() {
+                        tracing::warn!(path = %path.display(), field = %format_args!("sandbox.{field}"),
+                            "ignoring project config field");
+                    }
+                }
+                Some(_) => {
+                    tracing::warn!(path = %path.display(), field = "sandbox",
+                        "ignoring project sandbox settings: expected a table");
+                }
+                None => {}
+            }
             table.retain(|key, _| {
                 let allowed = PROJECT_KEYS.contains(&key);
                 if !allowed {
                     tracing::warn!(
                         path = %path.display(),
                         field = %key,
-                        "ignoring project config field; projects may only select role_profile"
+                        "ignoring project config field"
                     );
                 }
                 allowed
@@ -435,7 +482,29 @@ fn merge_project_layer(
         }
         *merged = deep_merge(merged.clone(), value);
     }
-    Ok(())
+    Ok(final_cpu_limit.and_then(|(path, value)| {
+        let limit = parse_cpu_limit(&value);
+        if limit.is_none() {
+            tracing::warn!(target: "sandbox::cpu_budget::config",
+                path = %path.display(), field = "sandbox.cpu_limit",
+                "ignoring invalid project CPU limit: expected a positive u32; using the global limit");
+        }
+        limit
+    }))
+}
+
+/// Reads only the project's explicit CPU limit. Absence or an invalid final
+/// value inherits the global limit; a valid value is capped by the caller.
+///
+/// # Errors
+/// Returns project file I/O, syntax and migration errors.
+pub fn project_cpu_limit(project_dir: &Path) -> Result<Option<NonZeroU32>, ConfigError> {
+    merge_project_layer(
+        &mut toml::Value::Table(toml::Table::new()),
+        project_dir,
+        &BTreeMap::new(),
+        &mut FileSource::default(),
+    )
 }
 
 /// プロジェクト層が選択しているロール構成プロファイル名を返す。

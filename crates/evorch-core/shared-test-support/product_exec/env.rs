@@ -115,6 +115,10 @@ impl IsolatedEnv {
         command
             .env("HOME", self.home_dir())
             .env("XDG_RUNTIME_DIR", self.runtime_dir())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(self.runtime_dir()),
+            )
             .env("XDG_STATE_HOME", self.state_dir())
             .env("XDG_CACHE_HOME", self.cache_dir())
             .env("XDG_CONFIG_HOME", self.root().join("xdg-config"))

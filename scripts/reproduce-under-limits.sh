@@ -49,6 +49,8 @@ Options:
   --stress-cpus K     Start K niced CPU stressors (stress-ng, else busy loops)
                       INSIDE the same limited scope while the command runs.
   --tasks N           Task (process/thread) limit, TasksMax. Default: 4096
+  --slice NAME.slice  Put both scopes directly below an existing CPU-limited
+                      user slice. The caller owns that slice; it is not stopped.
   -h, --help          Show this help.
 
 Exit status:
@@ -81,10 +83,11 @@ signal_name() { kill -l "$1" 2>/dev/null || printf 'signal %s' "$1"; }
 # All arguments are validated for the same reason.
 scope_run() {
     local unit=${1:-} marker=${2:-} stress=${3:-} stress_secs=${4:-}
-    local want_cpu=${5:-} want_mem=${6:-} ctl=${7:-} sep=${8:-}
+    local want_cpu=${5:-} want_mem=${6:-} ctl=${7:-}
+    local parent=${8:-} parent_stamp=${9:-} sep=${10:-}
     local cg d got rc=0 i
-    if [[ $# -lt 9 || $sep != -- ]]; then die "$EX_USAGE" "internal: bad scope-run arguments"; fi
-    shift 8
+    if [[ $# -lt 11 || $sep != -- ]]; then die "$EX_USAGE" "internal: bad scope-run arguments"; fi
+    shift 10
     [[ $unit =~ ^evorch-repro-[0-9]+-[0-9a-f]{12}-[0-9]+$ ]] || die "$EX_USAGE" "internal: bad unit name"
     [[ $marker == /* ]] || die "$EX_USAGE" "internal: marker must be an absolute path"
     [[ $stress =~ ^[0-9]{1,3}$ ]] || die "$EX_USAGE" "internal: bad stressor count"
@@ -99,6 +102,9 @@ scope_run() {
 
     cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true)
     [[ $cg == */"$unit.scope" ]] || die "$EX_NO_LIMITS" "refusing to run: not inside $unit.scope (cgroup: ${cg:-unknown})"
+    if [[ -n $parent ]]; then
+        check_slice "$parent" "$parent_stamp" "$cg" "$unit"
+    fi
     d=/sys/fs/cgroup$cg
     got=""
     read -r got <"$d/cpu.max" 2>/dev/null || true
@@ -129,6 +135,16 @@ scope_run() {
     return "$rc"
 }
 
+check_slice() {
+    local parent=$1 stamp=$2 cg=$3 unit=$4 quota=""
+    [[ $parent == /* && $cg == "$parent/$unit.scope" &&
+       $stamp == "$(stat -Lc '%d:%i' -- "/sys/fs/cgroup$parent" 2>/dev/null)" ]] ||
+        die "$EX_NO_LIMITS" "refusing to run: scope not directly below the verified slice ($cg)"
+    read -r quota <"/sys/fs/cgroup$parent/cpu.max" 2>/dev/null || true
+    [[ $quota =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]] ||
+        die "$EX_NO_LIMITS" "refusing to run: the selected parent no longer has a finite CPU quota"
+}
+
 if [[ ${1:-} == --internal-scope-run ]]; then
     shift
     scope_run "$@"
@@ -144,6 +160,7 @@ repeat=1
 stop_on_fail=0
 stress=0
 tasks=$DEFAULT_TASKS
+slice=""
 
 need_value() { [[ $# -ge 2 && -n $2 ]] || die "$EX_USAGE" "option $1 needs a value"; }
 
@@ -152,7 +169,7 @@ while [[ $# -gt 0 ]]; do
         --) shift; break ;;
         -h | --help) usage; exit 0 ;;
         --stop-on-fail) stop_on_fail=1; shift ;;
-        --cpus | --memory | --timeout | --repeat | --stress-cpus | --tasks)
+        --cpus | --memory | --timeout | --repeat | --stress-cpus | --tasks | --slice)
             need_value "$@"
             case $1 in
                 --cpus) cpus=$2 ;;
@@ -161,16 +178,19 @@ while [[ $# -gt 0 ]]; do
                 --repeat) repeat=$2 ;;
                 --stress-cpus) stress=$2 ;;
                 --tasks) tasks=$2 ;;
+                --slice) slice=$2 ;;
             esac
             shift 2
             ;;
-        --cpus=* | --memory=* | --timeout=* | --repeat=* | --stress-cpus=* | --tasks=*)
+        --cpus=* | --memory=* | --timeout=* | --repeat=* | --stress-cpus=* | --tasks=* | --slice=*)
             set -- "${1%%=*}" "${1#*=}" "${@:2}"
             ;;
         *) usage >&2; die "$EX_USAGE" "unknown option or missing '--' before the command: $1" ;;
     esac
 done
 [[ $# -gt 0 ]] || { usage >&2; die "$EX_USAGE" "no command given (put it after '--')"; }
+[[ -z $slice || $slice =~ ^[A-Za-z0-9_.:@-]+\.slice$ ]] ||
+    die "$EX_USAGE" "--slice must name an existing user slice"
 
 # Validation; everything is checked before anything is started. Numbers are
 # normalised to decimal: a leading zero must never make bash read octal.
@@ -332,11 +352,23 @@ limit_props=(
 # Arguments of the command are passed through untouched: no $VAR or %specifier expansion.
 scope_args=(--user --scope --quiet --collect --expand-environment=no)
 expected_cpu="$((cpu_percent * 1000)) 100000"
+slice_cg=""
+slice_stamp=""
+if [[ -n $slice ]]; then
+    slice_cg=$("$systemctl" --user show --property=ControlGroup --value -- "$slice" 2>/dev/null) ||
+        die "$EX_NO_LIMITS" "cannot read ControlGroup for $slice"
+    [[ $slice_cg == /*/"$slice" ]] ||
+        die "$EX_NO_LIMITS" "no existing cgroup for $slice"
+    slice_stamp=$(stat -Lc '%d:%i' -- "/sys/fs/cgroup$slice_cg" 2>/dev/null) ||
+        die "$EX_NO_LIMITS" "cannot verify cgroup for $slice"
+    check_slice "$slice_cg" "$slice_stamp" "$slice_cg/$probe_unit.scope" "$probe_unit"
+    scope_args+=(--slice="$slice")
+fi
 
 # Probe: create a scope with exactly the same properties and read back what the
 # kernel enforces. If any limit is missing, nothing is run.
 # shellcheck disable=SC2016 # expanded by the probe's own shell, inside the scope
-probe_script='cg=$(sed -n "s/^0:://p" /proc/self/cgroup); d=/sys/fs/cgroup$cg; printf "%s\n%s\n" "$(cat "$d/cpu.max")" "$(cat "$d/memory.max")"'
+probe_script='cg=$(sed -n "s/^0:://p" /proc/self/cgroup); d=/sys/fs/cgroup$cg; printf "%s\n%s\n%s\n" "$(cat "$d/cpu.max")" "$(cat "$d/memory.max")" "$cg"'
 probe_rc=0
 "$systemd_run" "${scope_args[@]}" --unit="$probe_unit" \
     --description="evorch reproduce-under-limits probe" "${limit_props[@]}" -- sh -c "$probe_script" \
@@ -354,6 +386,10 @@ if ((probe_rc != 0)); then
 fi
 probe_cpu=$(printf '%s\n' "$probe_out" | sed -n '1p')
 probe_mem=$(printf '%s\n' "$probe_out" | sed -n '2p')
+if [[ -n $slice_cg ]]; then
+    probe_cg=$(printf '%s\n' "$probe_out" | sed -n '3p')
+    check_slice "$slice_cg" "$slice_stamp" "$probe_cg" "$probe_unit"
+fi
 if [[ $probe_cpu != "$expected_cpu" || $probe_mem != "$mem_bytes" ]]; then
     log "ERROR: limits were not enforced by the kernel (cpu.max='$probe_cpu' expected '$expected_cpu'; memory.max='$probe_mem' expected '$mem_bytes')."
     log "The cpu/memory cgroup controllers are probably not delegated to the systemd user manager."
@@ -392,7 +428,7 @@ run_once() {
     marker="$scratch/started-$index"
     rm -f -- "$marker"
     inner=("$BASH" "$SCRIPT_PATH" --internal-scope-run "$unit" "$marker" "$stress" "$((timeout_secs + 30))" \
-        "$expected_cpu" "$mem_bytes" "$systemctl" -- "$@")
+        "$expected_cpu" "$mem_bytes" "$systemctl" "$slice_cg" "$slice_stamp" -- "$@")
     start=$(now_ms)
     deadline_ms=$((start + timeout_secs * 1000))
     "$systemd_run" "${scope_args[@]}" --unit="$unit" \

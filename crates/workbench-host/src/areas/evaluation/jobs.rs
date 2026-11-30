@@ -121,6 +121,7 @@ pub struct JobParts {
     /// The event database the replayed threads are read from.
     pub database: PathBuf,
     pub credentials: Arc<dyn sandbox::CredentialStore>,
+    pub shell_cpu_budget: Option<Arc<sandbox::ShellCpuBudget>>,
     pub seams: JobSeams,
 }
 
@@ -569,6 +570,7 @@ impl Jobs {
             models: self.parts.seams.models.clone(),
             credentials: Some(self.parts.credentials.clone()),
             catalog: self.catalog().await,
+            shell_cpu_budget: self.parts.shell_cpu_budget.clone(),
             cancel: Some(cancel.clone()),
         };
         let result = eval::runner::run_with_cleanup(

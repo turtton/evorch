@@ -6,6 +6,23 @@ use super::*;
 use crate::source::tests::Recorded;
 use crate::test_support::{ScriptedModel, Step, decision, text, tool};
 
+#[tokio::test]
+async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
+    let fixture = Fixture::new().await;
+    let mut deps = fixture.deps(vec![], vec![]);
+    let root = fixture.user.path();
+    deps.isolation = Isolation::Production;
+    assert!(deps.replay_cpu_placement(root).is_none());
+    deps.shell_cpu_budget = Some(Arc::new(sandbox::ShellCpuBudget::new(
+        &"a".repeat(64),
+        std::num::NonZeroU32::new(1),
+        Arc::new(|_| None),
+    )));
+    assert!(deps.replay_cpu_placement(root).is_some());
+    deps.isolation = Isolation::DirectUnchecked;
+    assert!(deps.replay_cpu_placement(root).is_none());
+}
+
 struct Fixture {
     recorded: Recorded,
     user: tempfile::TempDir,
@@ -47,6 +64,7 @@ impl Fixture {
             sandbox::credential::FileCredentialStore::open(self.user.path().join("credentials"))
                 .unwrap();
         RunnerDeps {
+            shell_cpu_budget: None,
             env: Arc::new(routing::MapEnv::default()),
             isolation: Isolation::DirectUnchecked,
             models: Some(FixedModels {

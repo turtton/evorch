@@ -13,6 +13,10 @@ fn product_description_is_hidden_canonical_and_has_no_bootstrap_side_effects() {
         .arg(dir.path().join("absent-config"))
         .env("XDG_STATE_HOME", dir.path().join("absent-state"))
         .env("XDG_RUNTIME_DIR", dir.path().join("absent-runtime"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.path().join("absent-runtime")),
+        )
         .output()
         .unwrap();
     assert!(

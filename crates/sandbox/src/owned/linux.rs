@@ -333,7 +333,9 @@ impl OwnedChild {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let mut owner = Owner::spawn(command)?;
+        let mut owner = Owner::spawn(command).inspect_err(|error| {
+            record_unconfirmed_launch(admission, error);
+        })?;
         owner.register(admission, kind, label);
         Self::from_owner(owner)
     }
@@ -344,12 +346,7 @@ impl OwnedChild {
         control: process_guard::LaunchControl<'_>,
     ) -> io::Result<Self> {
         let child = command.launch_with(Some(control)).inspect_err(|error| {
-            if error
-                .get_ref()
-                .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
-            {
-                admission.record_unconfirmed_owned_launch();
-            }
+            record_unconfirmed_launch(admission, error);
         })?;
         let mut owner = Owner::from_guard(child);
         owner.register(admission, kind, None);
@@ -408,6 +405,15 @@ impl OwnedChild {
     pub fn kill_and_reap_blocking(&mut self) -> io::Result<()> {
         self.kill()?;
         self.owner.wait().map(drop)
+    }
+}
+
+pub(super) fn record_unconfirmed_launch(admission: &Admission<'_>, error: &io::Error) {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
+    {
+        admission.record_unconfirmed_owned_launch();
     }
 }
 
