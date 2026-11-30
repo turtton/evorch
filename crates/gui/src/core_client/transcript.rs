@@ -81,7 +81,15 @@ fn has_drawable_rows(
     inherited: &branching::Inheritance<'_>,
 ) -> bool {
     let messages = thread_rows(cache, thread, inherited);
-    messages.clone().any(drawn) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+    let visible = |message: &CommittedMessage| {
+        // Blank replies still close tool groups in the layout but show no reply text.
+        drawn(message)
+            && !matches!(
+                (&message.role, &message.content),
+                (MessageRole::Assistant, MessageContent::Inline { text }) if text.trim().is_empty()
+            )
+    };
+    messages.clone().any(visible) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
 }
 
 fn live_rows<'a>(

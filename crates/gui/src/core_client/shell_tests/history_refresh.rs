@@ -2,7 +2,11 @@
 use super::*;
 use crate::core_client::cache::Cache;
 use egui_kittest::kittest::NodeT;
-use workbench_protocol::ids::PageCursor;
+use workbench_protocol::{
+    events::{EventEnvelope, UiEvent},
+    ids::{PageCursor, SubscriptionId},
+    namespaces::ConversationEvent,
+};
 
 const OLD_REPLY: &str = "Reply from the previous cut";
 
@@ -50,6 +54,18 @@ fn page(screen: &Screen, id: &str, items: Vec<CommittedMessage>, older: bool, ne
 
 fn shows(screen: &Screen, label: &str) -> bool {
     screen.harness.query_by_label(label).is_some()
+}
+
+fn commit(cache: &mut Cache, message: CommittedMessage) {
+    assert!(cache.event(EventEnvelope {
+        subscription_id: SubscriptionId::new("sub").unwrap(),
+        cursor: EventCursor {
+            sequence: Sequence(1),
+            ..cache.cursor().unwrap()
+        },
+        caused_by_request_id: None,
+        event: UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),
+    }));
 }
 
 #[test]
@@ -122,11 +138,6 @@ fn reconnect_and_resync_keep_the_old_transcript_until_the_first_page_arrives() {
 
 #[test]
 fn a_commit_delivered_with_the_snapshot_replaces_held_rows_without_delaying_the_first_read() {
-    use workbench_protocol::{
-        events::{EventEnvelope, UiEvent},
-        ids::SubscriptionId,
-        namespaces::ConversationEvent,
-    };
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     page(
         &screen,
@@ -139,22 +150,63 @@ fn a_commit_delivered_with_the_snapshot_replaces_held_rows_without_delaying_the_
     assert!(shows(&screen, OLD_REPLY));
 
     replace_with_snapshot(&screen, |cache| {
-        assert!(cache.event(EventEnvelope {
-            subscription_id: SubscriptionId::new("sub").unwrap(),
-            cursor: EventCursor {
-                sequence: Sequence(1),
-                ..cache.cursor().unwrap()
-            },
-            caused_by_request_id: None,
-            event: UiEvent::Conversation(ConversationEvent::MessageCommitted {
-                message: message(2, "assistant", "New committed reply"),
-            }),
-        }));
+        commit(cache, message(2, "assistant", "New committed reply"));
     });
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
     assert!(shows(&screen, "New committed reply"));
     assert!(!shows(&screen, OLD_REPLY));
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 0);
+}
+
+#[test]
+fn whitespace_only_commits_do_not_replace_held_rows_while_more_history_can_arrive() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
+
+    let blank = message(2, "assistant", " \n\t\u{2003}");
+    commit(&mut screen.shared.lock().unwrap().cache, blank.clone());
+    screen.settle();
+    assert!(
+        shows(&screen, OLD_REPLY),
+        "a blank event has no visible reply"
+    );
+
+    page(&screen, "thr-1", vec![blank], false, Some("more"));
+    let actions = screen.settle();
+    assert!(shows(&screen, OLD_REPLY), "the newest page is still blank");
+    assert_eq!(
+        actions
+            .iter()
+            .filter(
+                |action| matches!(action, Action::History(t, None, true) if t.as_str() == "thr-1")
+            )
+            .count(),
+        1
+    );
+    page(
+        &screen,
+        "thr-1",
+        vec![message(
+            1,
+            "assistant",
+            "Visible reply from an earlier page",
+        )],
+        true,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Visible reply from an earlier page"));
+    assert!(!shows(&screen, OLD_REPLY));
 }
 
 #[test]
