@@ -2,6 +2,8 @@ use crate::{StorageError, entity::SecretGuard};
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(super) const MAX_ANSWER_BYTES: usize = 4096;
+
 pub fn create(conn: &Connection, question: &UserQuestion) -> Result<(), StorageError> {
     if question.id.is_empty()
         || question.id.len() > 128
@@ -138,7 +140,7 @@ fn answer_checked(
             ));
         }
     }
-    if answer.trim().is_empty() || answer.len() > 4096 {
+    if answer.trim().is_empty() || answer.len() > MAX_ANSWER_BYTES {
         return Err(invalid("answer must be 1..4096 bytes"));
     }
     if matches!(origin, AnswerOrigin::ParentAgent { answered_by_run_id }
