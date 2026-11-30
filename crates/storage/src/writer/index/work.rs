@@ -1,5 +1,5 @@
 //! The index state machine driven by one owner: settings, admission, commit,
-//! logical-budget eviction, physical reclaim, FTS merge steps and the shared
+//! logical-budget eviction, physical reclaim and the shared
 //! step used by both the GUI's background job and the CLI's foreground loop.
 
 use std::path::Path;
@@ -8,8 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use secret_guard::SecretRedactor;
 
 use super::capacity::{
-    self, CapacityPolicy, CheckpointOutcome, MEASURED_POLICY, MERGE_GROWTH_PAGES, MERGE_STEP_PAGES,
-    Measurement,
+    self, CapacityPolicy, CheckpointOutcome, MEASURED_POLICY, Measurement, VACUUM_STEP_PAGES,
 };
 use super::wait::{self, WAL_WAIT_LIMIT_NS, WalWait};
 use super::{lease, requests};
@@ -76,7 +75,6 @@ pub(crate) struct IndexRuntime {
     /// `P` when a sticky pause (reclaim exhausted / WAL pinned) was recorded.
     pub sticky_total_bytes: u64,
     pub discovery_complete: bool,
-    pub merge_pending: bool,
     pub ready: Option<Extracted>,
     pub counters: ThreadIndexCounters,
     #[cfg(test)]
@@ -92,7 +90,6 @@ pub struct ThreadIndexCounters {
     pub discarded: u64,
     pub failures: u64,
     pub evictions: u64,
-    pub merges: u64,
     pub pauses: u64,
     pub wal_waits: u64,
     pub wal_wait_probes: u64,
@@ -114,7 +111,6 @@ impl IndexRuntime {
             paused_work: None,
             sticky_total_bytes: 0,
             discovery_complete: false,
-            merge_pending: true,
             ready: None,
             counters: ThreadIndexCounters::default(),
             #[cfg(test)]
@@ -254,27 +250,6 @@ fn admitted_transaction<T>(
     unreachable!("at most one checkpoint retry")
 }
 
-/// Moves FTS merges out of commit transactions (ADR 0041 順序 5 gate): the
-/// default automerge rewrote segments inside commits without a usable bound.
-pub(crate) fn configure_fts(conn: &Connection) -> Result<(), StorageError> {
-    for (key, value) in [("automerge", 0_i64), ("crisismerge", 64)] {
-        let current: Option<i64> = conn
-            .query_row(
-                "SELECT v FROM conversation_fts_config WHERE k = ?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current != Some(value) {
-            conn.execute(
-                "INSERT INTO conversation_fts(conversation_fts, rank) VALUES(?1, ?2)",
-                params![key, value],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn applied_versions(conn: &Connection) -> Result<(u32, u32), StorageError> {
     Ok(conn.query_row(
         "SELECT extractor_version, accounting_version FROM thread_index_state WHERE id = 1",
@@ -291,7 +266,7 @@ fn charged_total(conn: &Connection) -> Result<u64, StorageError> {
 /// The receipt acknowledges the settings generation, NOT completed maintenance.
 /// Per-run versions and charges are the durable adjustment cursor: `prepare`
 /// reconciles them before allowing any index growth, including after restart.
-/// No blocks, FTS entries or charges are changed by this command.
+/// No blocks or charges are changed by this command.
 pub(crate) fn apply_settings(
     env: Env<'_>,
     rt: &mut IndexRuntime,
@@ -419,7 +394,7 @@ fn deletion_growth(
 ) -> Result<PlannedGrowth, StorageError> {
     let stored = stored_accounting(conn, run_id)?;
     if !rt.policy.within_step(&stored) {
-        // Atomic run eviction cannot safely split FTS/block/state changes.
+        // Atomic run eviction cannot safely split block/state changes.
         // Keep the old index and report growth_unbounded, never delete anyway.
         return Ok(PlannedGrowth::Unbounded);
     }
@@ -452,7 +427,7 @@ fn add_growth(left: PlannedGrowth, right: PlannedGrowth) -> PlannedGrowth {
 }
 
 /// At most ONE run per step, inside a write transaction. No extraction,
-/// backfill, merge or ready-result commit may overtake this reconciliation.
+/// backfill or ready-result commit may overtake this reconciliation.
 /// Reaccount every run first, then evict using ONLY the settled new total.
 /// Each charge update and each later eviction commits atomically per run.
 fn adjustment_step(
@@ -516,7 +491,6 @@ fn adjustment_step(
                     params![run_id, rt.accounting.version],
                 )?;
                 rt.counters.evictions += 1;
-                rt.merge_pending = true;
                 requests::sync(conn)?;
                 requests::finalize(conn, now_ns)?;
                 return Ok(Ok(Some(())));
@@ -671,14 +645,6 @@ fn wait_deadline(conn: &Connection, since_ns: i64) -> Result<i64, StorageError> 
         .saturating_add(WAL_WAIT_LIMIT_NS))
 }
 
-fn merge_growth(page_size: u64) -> PlannedGrowth {
-    PlannedGrowth::Bounded {
-        db: MERGE_GROWTH_PAGES * page_size,
-        wal: MERGE_GROWTH_PAGES * (page_size + 24) + 32,
-        shm: 32 * 1024 * (MERGE_GROWTH_PAGES / 4096 + 1),
-    }
-}
-
 fn refuse(
     env: Env<'_>,
     rt: &mut IndexRuntime,
@@ -809,7 +775,16 @@ fn wal_wait_step(
                 ),
                 IndexOperation::Adjustment,
             ),
-            None => (merge_growth(page_size), IndexOperation::Merge),
+            // No adjustment pending: the next write is an extraction commit whose
+            // exact bound is not known yet, so use the largest a step may admit.
+            None => (
+                growth_for_step_max(
+                    rt,
+                    page_size,
+                    capacity::freelist_bytes(env.conn, page_size)?,
+                ),
+                IndexOperation::Commit,
+            ),
         };
         let mut refused = physical_capacity_status(env, rt, growth)?;
         refused.state = CapacityState::IndexPaused(IndexPauseReason::WalLimit);
@@ -846,6 +821,16 @@ fn wal_wait_step(
             probes = waiting.probes.saturating_add(1),
             "thread index WAL wait resumed"
         );
+        // The wait belongs to a refused write. With nothing left to adjust or commit
+        // there is no write whose admission would end it, so end it here, durably.
+        if rt.ready.is_none()
+            && adjustment_phase(env.conn, rt)?.is_none()
+            && next_work(env.conn)?.is_none()
+        {
+            immediate(env.conn, wait::clear_since)?;
+            rt.wal_wait = None;
+            rt.paused_growth = None;
+        }
         return Ok(None);
     }
     // A failed probe permits waiting only while WAL is still the sole refusal.
@@ -966,7 +951,6 @@ fn reclaim(env: Env<'_>, rt: &mut IndexRuntime) -> Result<IndexCapacityStatus, S
                 }
                 index.evict_index(&run_id, IndexEvictionReason::PhysicalReclaim)?;
                 rt.counters.evictions += 1;
-                rt.merge_pending = true;
                 Ok(true)
             })?;
         }
@@ -983,7 +967,7 @@ fn reclaim(env: Env<'_>, rt: &mut IndexRuntime) -> Result<IndexCapacityStatus, S
                 .saturating_sub(env.measure()?.sizes.wal)
                 .saturating_sub(rt.policy.hysteresis_bytes)
                 / (page_size + 24);
-            let pages = free_pages.min(room).min(MERGE_STEP_PAGES as u64);
+            let pages = free_pages.min(room).min(VACUUM_STEP_PAGES as u64);
             if pages > 0 {
                 immediate(conn, |conn| {
                     let growth = PlannedGrowth::Bounded {
@@ -1344,9 +1328,6 @@ pub(crate) fn prepare(
         requests::finalize(conn, now_ns)?;
         Ok(())
     })?;
-    if rt.merge_pending {
-        return merge_step(env, rt, lease, now_ns);
-    }
     if !rt.discovery_complete {
         let batch = SqliteThreadIndex::new(env.conn).discover_batch(DISCOVERY_BATCH, now_ns)?;
         rt.discovery_complete = batch.complete;
@@ -1360,49 +1341,6 @@ pub(crate) fn prepare(
         None => Ok(Action::Idle {
             next_wake_at_ns: SqliteThreadIndex::new(env.conn).next_retry_at_ns()?,
         }),
-    }
-}
-
-fn merge_step(
-    env: Env<'_>,
-    rt: &mut IndexRuntime,
-    lease: &IndexLease,
-    now_ns: i64,
-) -> Result<Action, StorageError> {
-    let (more, now_ns) = admitted_transaction(
-        env,
-        rt,
-        IndexOperation::Merge,
-        now_ns,
-        |conn, rt, now_ns| {
-            if !lease::is_valid(conn, lease, now_ns)? {
-                return Ok(Ok(None));
-            }
-            let page_size = capacity::page_size(conn)?;
-            let growth = merge_growth(page_size);
-            let status = admit(Env { conn, ..env }, rt, growth, IndexOperation::Merge)?;
-            if status.state != CapacityState::Normal {
-                return Ok(Err(status));
-            }
-            let changes = |conn: &Connection| -> Result<i64, StorageError> {
-                Ok(conn.query_row("SELECT total_changes()", [], |row| row.get(0))?)
-            };
-            let before = changes(conn)?;
-            conn.execute(
-                "INSERT INTO conversation_fts(conversation_fts, rank) VALUES('merge', ?1)",
-                [MERGE_STEP_PAGES],
-            )?;
-            Ok(Ok(Some(changes(conn)? - before >= 2)))
-        },
-    )?;
-    match more {
-        Ok(None) => Ok(Action::LeaseLost),
-        Ok(Some(more)) => {
-            rt.counters.merges += 1;
-            rt.merge_pending = more;
-            Ok(Action::Progress)
-        }
-        Err(status) => refuse(env, rt, status, now_ns).map(Refusal::action),
     }
 }
 
@@ -1445,7 +1383,6 @@ fn evict_self(
                 )?;
             }
             rt.counters.evictions += 1;
-            rt.merge_pending = true;
             requests::sync(conn)?;
             requests::finalize(conn, now_ns)?;
             Ok(Ok(Budget::EvictedSelf))
@@ -1680,7 +1617,6 @@ fn budget_step(
             SqliteThreadIndex::new(conn)
                 .evict_index(&run_id, IndexEvictionReason::LogicalBudget)?;
             rt.counters.evictions += 1;
-            rt.merge_pending = true;
             Ok(Ok(Some(Budget::EvictedOlder)))
         },
     )?;
@@ -1764,7 +1700,6 @@ fn commit(
     match outcome {
         Ok(IndexCommitResult::Committed) => {
             rt.counters.commits += 1;
-            rt.merge_pending = true;
             Ok(Action::Progress)
         }
         Ok(IndexCommitResult::Discarded(rejection)) => {

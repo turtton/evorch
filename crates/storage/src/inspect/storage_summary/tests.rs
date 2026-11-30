@@ -220,11 +220,8 @@ fn logical_summary_matches_a_fixed_fixture() {
         Some(json!({ "table": "thread_runs", "rows": 2, "value_bytes": 30 }))
     );
     assert_eq!(table("events").unwrap()["rows"], 7);
-    assert!(
-        table("conversation_fts").is_none(),
-        "virtual tables are skipped"
-    );
-    assert!(table("conversation_fts_data").is_some());
+    assert!(table("memory_fts").is_none(), "virtual tables are skipped");
+    assert!(table("memory_fts_data").is_some());
     let sizes: Vec<_> = tables
         .iter()
         .map(|t| t["value_bytes"].as_i64().unwrap())
@@ -345,7 +342,7 @@ fn physical_summary_reports_pages_files_and_pragmas() {
     assert_eq!(kind_of(events, "idx_events_run_id"), Some(json!("index")));
     // FTS shadow tables are charged to their virtual table.
     assert_eq!(
-        kind_of(group("conversation_fts"), "conversation_fts_data"),
+        kind_of(group("memory_fts"), "memory_fts_data"),
         Some(json!("table"))
     );
     assert!(tables.iter().any(|t| t["table"] == "sqlite_schema"));

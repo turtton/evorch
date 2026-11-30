@@ -1,5 +1,5 @@
 //! ADR 0041 Phase B storage acceptance: atomic bundles, R2 transitions, diff
-//! commits with FTS, guards, retry/backoff, eviction and tombstones. Time is
+//! commits, guards, retry/backoff, eviction and tombstones. Time is
 //! always passed explicitly; nothing sleeps.
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -193,25 +193,16 @@ fn blocks(conn: &Connection, run_id: &str) -> Vec<BlockRow> {
         .unwrap()
 }
 
-fn fts_hits(conn: &Connection, needle: &str) -> Vec<i64> {
+/// Ids of the stored blocks whose text contains `needle`, in id order.
+fn block_hits(conn: &Connection, needle: &str) -> Vec<i64> {
     let mut statement = conn
-        .prepare(
-            "SELECT rowid FROM conversation_fts WHERE conversation_fts MATCH ?1 ORDER BY rowid",
-        )
+        .prepare("SELECT id FROM conversation_blocks WHERE instr(text, ?1) > 0 ORDER BY id")
         .unwrap();
     statement
-        .query_map([format!("\"{needle}\"")], |row| row.get(0))
+        .query_map([needle], |row| row.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
-}
-
-fn fts_integrity(conn: &Connection) {
-    conn.execute(
-        "INSERT INTO conversation_fts(conversation_fts, rank) VALUES('integrity-check', 1)",
-        [],
-    )
-    .expect("external-content FTS must match conversation_blocks");
 }
 
 fn note(conn: &Connection, run_id: &str, body: &str, at: i64) -> NoteReceipt {
@@ -221,16 +212,9 @@ fn note(conn: &Connection, run_id: &str, body: &str, at: i64) -> NoteReceipt {
 }
 
 #[test]
-fn bundled_sqlite_supports_trigram_fts_and_dbstat() {
+fn bundled_sqlite_supports_dbstat() {
     let dir = TempDir::new().unwrap();
     let conn = open(&dir);
-    let version: String = conn
-        .query_row("SELECT sqlite_version()", [], |row| row.get(0))
-        .unwrap();
-    assert!(
-        version.as_str() >= "3.34",
-        "trigram needs SQLite 3.34+, got {version}"
-    );
     let pages: i64 = conn
         .query_row(
             "SELECT count(*) FROM dbstat WHERE name = 'conversation_blocks'",
@@ -239,15 +223,6 @@ fn bundled_sqlite_supports_trigram_fts_and_dbstat() {
         )
         .expect("bundled SQLite must provide dbstat for physical measurement");
     assert!(pages >= 1);
-    let tokenizer: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name = 'conversation_fts'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(tokenizer.contains("trigram") && tokenizer.contains("columnsize = 0"));
-    fts_integrity(&conn);
 }
 
 #[test]
@@ -541,7 +516,7 @@ fn commit_applies_block_diffs_and_keeps_fts_consistent() {
     commit_current(&conn, "run-a", &lease, S);
     let first = blocks(&conn, "run-a");
     assert_eq!(first.len(), 4);
-    assert_eq!(fts_hits(&conn, "banana"), vec![first[1].5]);
+    assert_eq!(block_hits(&conn, "banana"), vec![first[1].5]);
     let indexed = status(&conn, "run-a");
     assert_eq!(
         (indexed.state, indexed.indexed_revision),
@@ -570,9 +545,8 @@ fn commit_applies_block_diffs_and_keeps_fts_consistent() {
         second[1].5, first[1].5,
         "updated blocks are upserted in place"
     );
-    assert!(fts_hits(&conn, "banana").is_empty() && fts_hits(&conn, "cherry").is_empty());
-    assert_eq!(fts_hits(&conn, "blueberry"), vec![second[1].5]);
-    fts_integrity(&conn);
+    assert!(block_hits(&conn, "banana").is_empty() && block_hits(&conn, "cherry").is_empty());
+    assert_eq!(block_hits(&conn, "blueberry"), vec![second[1].5]);
 
     // Compaction-equivalent: checkpoints grow, raw messages stay; nothing moves.
     save(&conn, &verified("run-a", &v2, 2, 30));
@@ -585,8 +559,7 @@ fn commit_applies_block_diffs_and_keeps_fts_consistent() {
     let third = blocks(&conn, "run-a");
     assert_eq!(third[3].3, Some(renote.note.seq as i64));
     assert_eq!(third[3].5, second[3].5);
-    assert_eq!(fts_hits(&conn, "durian"), vec![third[3].5]);
-    fts_integrity(&conn);
+    assert_eq!(block_hits(&conn, "durian"), vec![third[3].5]);
 }
 
 #[test]
@@ -759,7 +732,7 @@ fn evicted_run_stays_evicted_after_limit_raise_updates_and_restart() {
     SqliteThreadIndex::new(&conn)
         .evict_index("run-a", IndexEvictionReason::LogicalBudget)
         .unwrap();
-    assert!(blocks(&conn, "run-a").is_empty() && fts_hits(&conn, "apple").is_empty());
+    assert!(blocks(&conn, "run-a").is_empty() && block_hits(&conn, "apple").is_empty());
     assert_eq!(
         index_transition(IndexState::Evicted, IndexEvent::SettingsApplied),
         IndexTransition::Keep
@@ -796,7 +769,6 @@ fn evicted_run_stays_evicted_after_limit_raise_updates_and_restart() {
         )
         .unwrap();
     assert_eq!(reason, "logical_budget");
-    fts_integrity(&conn);
 }
 
 #[test]
@@ -822,7 +794,7 @@ fn deleted_source_is_a_permanent_tombstone() {
     let mut index = SqliteThreadIndex::new(&conn);
     index.delete_index_source("run-a").unwrap();
     index.delete_index_source("run-a").unwrap();
-    assert!(blocks(&conn, "run-a").is_empty() && fts_hits(&conn, "apple").is_empty());
+    assert!(blocks(&conn, "run-a").is_empty() && block_hits(&conn, "apple").is_empty());
     let gap: String = conn
         .query_row(
             "SELECT gap_reason FROM thread_index_request_targets",
@@ -892,7 +864,6 @@ fn deleted_source_is_a_permanent_tombstone() {
         .delete_index_source("run-unknown")
         .unwrap();
     assert_eq!(status(&conn, "run-unknown").state, IndexState::Deleted);
-    fts_integrity(&conn);
 }
 
 #[test]
@@ -974,7 +945,6 @@ fn note_change_and_clear_advance_source_and_stale_guarded_references() {
         .map(|block| block.1)
         .collect();
     assert_eq!(keys, ["0:0"], "a cleared note leaves no block");
-    fts_integrity(&conn);
 }
 
 #[test]
@@ -1368,8 +1338,7 @@ fn archiving_evicts_keeping_blocks_then_purge_empties_and_unarchive_revives() {
         index_row(&conn, "run-a"),
         ("evicted".into(), Some("archived".into()), 0, 0)
     );
-    assert!(fts_hits(&conn, "apple").is_empty());
-    fts_integrity(&conn);
+    assert!(block_hits(&conn, "apple").is_empty());
     let idle = conn.total_changes();
     assert_eq!(archive_purge::tick(&conn).unwrap().runs, 0);
     assert_eq!(conn.total_changes(), idle, "an empty tick writes nothing");
@@ -1662,7 +1631,6 @@ fn an_oversized_block_goes_to_the_exclusive_phase_and_the_other_runs_continue() 
         ("evicted".into(), Some("archived".into()), 0, 0)
     );
     assert_eq!(deferred(&conn), 0, "a finished purge clears the flag");
-    fts_integrity(&conn);
 }
 
 #[test]
