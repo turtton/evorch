@@ -40,6 +40,8 @@ pub(super) const AUTO_YIELD_MS: u64 = 10_000;
 /// otherwise. It never limits the job itself.
 pub(super) const DEFAULT_POLL_MAX_WAIT_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+// Lines of output a poll that hit its wait limit shows.
+const LIMIT_TAIL_LINES: usize = 8;
 // A poll that blocked at least this long waited for the job rather than
 // immediately re-reading an unchanged result.
 const MEANINGFUL_WAIT: Duration = Duration::from_millis(100);
@@ -547,14 +549,14 @@ impl JobRegistry {
             }
         };
         let interrupted = end == PollEnd::Input;
-        let limit_reached = end == PollEnd::Limit && job.running();
-        let (mut result, changed) = job.snapshot_preview(
+        let (mut result, changed, limit_reached) = job.snapshot_after_poll(
             cursor,
             args.action == "poll"
                 && args.cursor.is_none()
                 && args.return_on == ReturnOn::Completion
-                && (interrupted || limit_reached)
+                && interrupted
                 && job.running(),
+            end == PollEnd::Limit,
         );
         if args.action == "poll" {
             if interrupted && job.running() {
@@ -562,7 +564,7 @@ impl JobRegistry {
             }
             if limit_reached {
                 result.content.push_str(&format!(
-                    "\nPoll wait limit reached after {} ms; the command is still running and was not stopped. The latest output is above. Poll again to keep waiting, or action:stop to cancel.\n",
+                    "\nPoll wait limit reached after {} ms; the command is still running and was not stopped. Only the last {LIMIT_TAIL_LINES} lines of its output are shown above; omit cursor to continue from the output not yet returned, or pass cursor to re-read. Poll again to keep waiting, or action:stop to cancel.\n",
                     waited.as_millis()
                 ));
             }
@@ -1198,14 +1200,44 @@ impl Job {
     /// shows output or a status not shown by previous responses for this job.
     #[cfg(test)]
     fn snapshot(&self, cursor: u64) -> (ToolResult, bool) {
-        self.snapshot_preview(cursor, false)
+        let (result, changed, _) = self.snapshot_after_poll(cursor, false, false);
+        (result, changed)
     }
-    fn snapshot_preview(&self, cursor: u64, prefer_tail: bool) -> (ToolResult, bool) {
+    /// The snapshot a control call returns after waiting. A poll that ended at
+    /// its wait limit while the job still runs shows only the retained log's
+    /// last [`LIMIT_TAIL_LINES`] lines, whatever the cursor, and leaves the
+    /// delivered cursor alone so ordinary paging still returns everything not
+    /// yet seen. The third value says whether that limit tail was used; it is
+    /// decided under the same lock as the status in the result.
+    fn snapshot_after_poll(
+        &self,
+        cursor: u64,
+        prefer_tail: bool,
+        at_limit: bool,
+    ) -> (ToolResult, bool, bool) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.snapshot_locked(&mut state, cursor, prefer_tail, true)
+        if at_limit && state.completion.is_none() {
+            let text = &state.output.text;
+            let mut start = text.len().saturating_sub(PREVIEW_BYTES / 2);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            if let Some((index, _)) = text[start..]
+                .match_indices('\n')
+                .rev()
+                .nth(LIMIT_TAIL_LINES)
+            {
+                start += index + 1;
+            }
+            let tail_cursor = state.output.offset + start as u64;
+            let (result, changed) = self.snapshot_locked(&mut state, tail_cursor, false, false);
+            return (result, changed, true);
+        }
+        let (result, changed) = self.snapshot_locked(&mut state, cursor, prefer_tail, true);
+        (result, changed, false)
     }
     fn snapshot_locked(
         &self,

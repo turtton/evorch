@@ -9,6 +9,7 @@ mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
 mod question_listing_schema;
+mod shell_poll_schema;
 mod wait_liveness;
 mod wait_schema;
 

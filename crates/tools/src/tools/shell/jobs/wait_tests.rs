@@ -521,15 +521,30 @@ fn poll_wait_limit_defaults_to_thirty_minutes() {
     assert_eq!(DEFAULT_POLL_MAX_WAIT_MS, 30 * 60 * 1000);
 }
 
+/// Counts the `build step N` lines in a poll result.
+fn steps(content: &str) -> Vec<usize> {
+    content
+        .lines()
+        .filter_map(|line| line.strip_prefix("build step "))
+        .map(|step| step.parse().unwrap())
+        .collect()
+}
+
+fn poll_with_limit(max_wait_ms: Option<u64>, cursor: Option<u64>) -> ControlArgs {
+    serde_json::from_value(serde_json::json!({
+        "action": "poll", "job_id": "job-0", "max_wait_ms": max_wait_ms, "cursor": cursor
+    }))
+    .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn poll_without_max_wait_ms_returns_running_at_the_default_limit() {
     let (registry, job, _input) = fixture();
     let owner = owner();
-    let poll = serde_json::json!({"action":"poll","job_id":"job-0"});
-    let mut waiting =
-        std::pin::pin!(registry.control(&owner, serde_json::from_value(poll.clone()).unwrap()));
+    let mut waiting = std::pin::pin!(registry.control(&owner, poll_with_limit(None, None)));
     pending(waiting.as_mut()).await;
-    job.push(0, b"still building\n");
+    let lines: String = (0..30).map(|step| format!("build step {step}\n")).collect();
+    job.push(0, lines.as_bytes());
     tokio::time::advance(Duration::from_millis(DEFAULT_POLL_MAX_WAIT_MS - 1)).await;
     pending(waiting.as_mut()).await;
     tokio::time::advance(Duration::from_millis(1)).await;
@@ -538,7 +553,8 @@ async fn poll_without_max_wait_ms_returns_running_at_the_default_limit() {
         limited.detail.as_ref().unwrap()["shell_job"]["status"],
         "running"
     );
-    assert!(limited.content.contains("still building\n"));
+    // Only the latest lines: the newest is there, the earlier ones are not.
+    assert_eq!(steps(&limited.content), (22..30).collect::<Vec<_>>());
     assert!(
         limited
             .content
@@ -548,12 +564,13 @@ async fn poll_without_max_wait_ms_returns_running_at_the_default_limit() {
     );
     assert_eq!(limited.idle_wait_ms, DEFAULT_POLL_MAX_WAIT_MS);
     assert_eq!(limited.progress, Some(Progress::Advanced));
-    // The limit ended only the wait: the job was not stopped and a later poll
-    // still observes its completion.
+    // The limit ended only the wait: the job was not stopped, the tail did not
+    // consume the output, and a later poll still observes everything.
     assert!(job.running() && !*job.cancel.borrow());
-    let mut again = std::pin::pin!(registry.control(&owner, serde_json::from_value(poll).unwrap()));
+    assert_eq!(job.delivered_cursor(), 0);
+    let mut again = std::pin::pin!(registry.control(&owner, poll_with_limit(None, None)));
     pending(again.as_mut()).await;
-    job.push(0, b"done building\n");
+    job.push(0, b"build step 30\n");
     job.complete(Completion {
         status: "completed",
         exit_code: Some(0),
@@ -564,40 +581,61 @@ async fn poll_without_max_wait_ms_returns_running_at_the_default_limit() {
         finished.detail.as_ref().unwrap()["shell_job"]["status"],
         "completed"
     );
-    assert!(finished.content.contains("done building\n"));
+    assert_eq!(steps(&finished.content), (0..31).collect::<Vec<_>>());
     assert!(!finished.content.contains("wait limit"));
 }
 
 #[tokio::test(start_paused = true)]
-async fn max_wait_ms_limits_a_poll_and_returns_the_output_tail() {
+async fn limit_tail_ignores_the_cursor_and_is_the_real_end_of_the_log() {
+    // Nothing new since the last poll, an explicit cursor at the end, and an
+    // explicit cursor of zero all still get the retained log's last lines.
+    for cursor in [None, Some(0), Some(u64::MAX)] {
+        let (registry, job, _input) = fixture();
+        let owner = owner();
+        let lines: String = (0..500)
+            .map(|step| format!("build step {step}\n"))
+            .collect();
+        job.push(0, lines.as_bytes());
+        // The start response already returned all of it.
+        let _ = job.snapshot(0);
+        let delivered = job.delivered_cursor();
+        assert!(delivered > 0);
+        let mut waiting =
+            std::pin::pin!(registry.control(&owner, poll_with_limit(Some(1000), cursor)));
+        pending(waiting.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        pending(waiting.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let limited = ready(waiting.as_mut()).await.unwrap();
+        assert_eq!(
+            limited.detail.as_ref().unwrap()["shell_job"]["status"],
+            "running"
+        );
+        assert_eq!(steps(&limited.content), (492..500).collect::<Vec<_>>());
+        assert!(!limited.content.contains("Earlier live output omitted"));
+        assert!(
+            limited
+                .content
+                .contains("Poll wait limit reached after 1000 ms")
+        );
+        assert_eq!(limited.idle_wait_ms, 1000);
+        assert_eq!(job.delivered_cursor(), delivered);
+        assert!(job.running());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn limit_tail_keeps_the_byte_bound_for_very_long_lines() {
     let (registry, job, _input) = fixture();
     let owner = owner();
-    let lines: String = (0..500).map(|line| format!("line {line}\n")).collect();
-    job.push(0, lines.as_bytes());
-    let args = serde_json::from_value(
-        serde_json::json!({"action":"poll","job_id":"job-0","max_wait_ms":1000}),
-    )
-    .unwrap();
-    let mut waiting = std::pin::pin!(registry.control(&owner, args));
-    pending(waiting.as_mut()).await;
-    tokio::time::advance(Duration::from_millis(999)).await;
+    job.push(0, "x".repeat(PREVIEW_BYTES).as_bytes());
+    job.push(0, b"\nlast line\n");
+    let mut waiting = std::pin::pin!(registry.control(&owner, poll_with_limit(Some(1), None)));
     pending(waiting.as_mut()).await;
     tokio::time::advance(Duration::from_millis(1)).await;
     let limited = ready(waiting.as_mut()).await.unwrap();
-    assert_eq!(
-        limited.detail.as_ref().unwrap()["shell_job"]["status"],
-        "running"
-    );
-    assert!(limited.content.contains("line 499\n"));
-    assert!(!limited.content.contains("line 0\n"));
-    assert!(limited.content.contains("Earlier live output omitted"));
-    assert!(
-        limited
-            .content
-            .contains("Poll wait limit reached after 1000 ms")
-    );
-    assert_eq!(limited.idle_wait_ms, 1000);
-    assert!(job.running());
+    assert!(limited.content.contains("last line\n"));
+    assert!(limited.content.len() < PREVIEW_BYTES);
 }
 
 #[tokio::test(start_paused = true)]
