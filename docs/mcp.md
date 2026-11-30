@@ -553,6 +553,9 @@ visible to anyone who can read the project files.
   keeps its tools, even if the server is approved afterwards, edited,
   recovers from an outage, or announces a list change. This keeps the
   provider prompt prefix stable (prompt cache). Start a new run to pick up changes.
+  Afterward, a newly delegated child run can use the MCP if its role is listed in
+  the server's `roles`; see [deferred tool loading](deferred-tool-loading.md)
+  for details.
 - Each new run fetches the tool list again; lists are not cached between runs.
 - A continued or restored conversation keeps the tool list it started with.
   Restoring does not start any server and does not read the configuration or
