@@ -15,6 +15,8 @@ pub(super) struct ShellJobs {
     // Keep only a bounded recent command correlation, never a visible job.
     completed_starts: VecDeque<Key>,
     terminal_order: VecDeque<Key>,
+    /// What the next newly observed job is numbered; it only grows, also across `clear`.
+    next_seq: u64,
 }
 struct Job {
     view: ShellJobView,
@@ -105,7 +107,11 @@ impl Job {
 }
 impl ShellJobs {
     pub fn clear(&mut self) {
-        *self = Self::default();
+        // A client that outlives the clear must not see a number come round again.
+        *self = Self {
+            next_seq: self.next_seq,
+            ..Self::default()
+        };
     }
     pub fn views(&self) -> impl Iterator<Item = &ShellJobView> {
         self.terminal_order
@@ -148,10 +154,13 @@ impl ShellJobs {
             if job.view.source_call_id.is_some() {
                 view.source_call_id = job.view.source_call_id.clone();
             }
+            view.observed_seq = job.view.observed_seq;
             changed = job.view != view;
             job.view = view.clone();
         } else {
             changed = true;
+            view.observed_seq = self.next_seq;
+            self.next_seq += 1;
             self.jobs.insert(
                 key.clone(),
                 Job {
@@ -290,6 +299,7 @@ impl ShellJobs {
                             .get("exit_code")
                             .and_then(|v| v.as_i64())
                             .and_then(|v| i32::try_from(v).ok()),
+                        observed_seq: 0,
                     };
                     out.extend(self.update(view));
                 }
@@ -320,6 +330,7 @@ impl ShellJobs {
                     command,
                     state: observed_state(&status, summary.phase),
                     exit_code,
+                    observed_seq: 0,
                 };
                 out.extend(self.update(view));
                 if let Some(job) = self.jobs.get_mut(&(run.clone(), uid)) {

@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use egui::Key;
+use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{By, Queryable};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -247,16 +248,28 @@ impl Desktop {
         self.harness.get_by_label("Message").type_text(text);
         self.flush().await;
         // "Send" starts a conversation, "Continue" goes on with an idle one and "Queue"
-        // adds to one that is still running.
-        let button = self
-            .harness
-            .query_all_by_label_contains("Send")
-            .next()
-            .or_else(|| self.harness.query_all_by_label_contains("Continue").next())
-            .or_else(|| self.harness.query_all_by_label_contains("Queue").next())
-            .expect("the send button");
-        button.click();
-        self.flush().await;
+        // adds to one that is still running. Only a button is pressed: the row of an input
+        // still waiting for its receipt reads "Queued follow-up", a label that contains
+        // "Queue" too and comes before the button on the screen; pressing it sends nothing.
+        //
+        // A press goes to the widget the frame before drew under the pointer. While the
+        // layout above the composer changes (that row appears or goes when the core reports
+        // the input's receipt) the press can miss and nothing is sent. It is pressed again,
+        // on the screen as it is by then, until the screen has sent; a press that sent leaves
+        // the thread sending, which disables the button, so a repeat never sends twice.
+        let sent = self.sends();
+        while self.sends() == sent {
+            let button = ["Send", "Continue", "Queue"]
+                .into_iter()
+                .find_map(|name| {
+                    self.harness
+                        .query_all(By::new().role(Role::Button).label_contains(name))
+                        .next()
+                })
+                .expect("the send button");
+            button.click();
+            self.flush().await;
+        }
     }
 
     /// The thread's completed turns the core has reported, by their `context_len`.

@@ -76,3 +76,5 @@ Role を personality ではなく capability boundary とする。
 - `shell` を持つため、既存の `ExecutionPolicy::allowed_access` の導出（[ADR 0032](0032-project-allowed-directories.md)）により通常の Reviewer の allowed directories は `ReadWrite` になる。
 - 内部用途の Reviewer（`RunPurpose::ThreadGoalReview` / `LaneVerification` / `LessonReview`）は目的別のツール集合で上書きされ、`shell` は付かない。
 - あわせて Reviewer の `plan-review` カテゴリを実装前の設計・計画レビュー（design and plan review）に拡張し、承認時は合意済み設計制約の一覧を返す。
+
+> [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: Planner は自 run の scratch に限り計画・試作の書込みと実行ができ、計画改訂ごとの別 context 審査要件は緩和する一方、実装者と最終 Reviewer は分離する。

@@ -147,7 +147,8 @@ fn detail(fixture: &Fixture) -> ThreadDetail {
 }
 
 /// A lane a test added to the cache: "thr-lane-3" is "Lane 3", a lane of thr-1; "thr-alane-3"
-/// is "Archived lane 3", a lane of the archived thr-5.
+/// is "Archived lane 3", a lane of the archived thr-5; "thr-olane-3" is "Other lane 3", a lane
+/// of thr-7; "thr-nlane-3" is "Nested lane 3", a lane of the lane "Lane 7".
 fn extra_lane(id: &str) -> Option<Fixture> {
     if id == "thr-sub-1" {
         return Some(Fixture {
@@ -187,18 +188,29 @@ fn extra_lane(id: &str) -> Option<Fixture> {
             return Some(thread(id, title, 0));
         }
     }
-    let (lead, archived, title) =
-        match (id.strip_prefix("thr-lane-"), id.strip_prefix("thr-alane-")) {
-            (Some(number), _) => ("thr-1", false, format!("Lane {number}")),
-            (_, Some(number)) => ("thr-5", true, format!("Archived lane {number}")),
-            _ => return None,
-        };
+    let (lead, family, archived, title) = if let Some(number) = id.strip_prefix("thr-lane-") {
+        ("thr-1", "thr-1", false, format!("Lane {number}"))
+    } else if let Some(number) = id.strip_prefix("thr-alane-") {
+        ("thr-5", "thr-5", true, format!("Archived lane {number}"))
+    } else if let Some(number) = id.strip_prefix("thr-olane-") {
+        // A lane of another lead, thr-7.
+        ("thr-7", "thr-7", false, format!("Other lane {number}"))
+    } else {
+        // A lane of the lane "Lane 7", itself a lane of thr-1.
+        let number = id.strip_prefix("thr-nlane-")?;
+        (
+            "thr-lane-7",
+            "thr-1",
+            false,
+            format!("Nested lane {number}"),
+        )
+    };
     let title: &'static str = Box::leak(title.into_boxed_str());
     let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
     Some(Fixture {
         lead: Some(lead),
         parent: Some((lead, LineageType::Fork)),
-        family: lead,
+        family,
         archived,
         ..thread(id, title, 0)
     })
@@ -359,10 +371,6 @@ fn populated() -> Shared {
             "input_bytes": "22", "state": "pending",
         }));
         cache.approvals.insert(id.into(), approval);
-    }
-    // Lanes are collapsed by default; the lane tests start from a lead whose list was opened.
-    if let Some(workspace) = shared.features.workspace_mut() {
-        workspace.restore_opened_lanes(["thr-1".to_owned()]);
     }
     shared
 }

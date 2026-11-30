@@ -1975,6 +1975,81 @@ fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
             .any(|i| matches!(i, SnapshotItem::ShellJob(_)))
     );
 }
+fn shell_output_for(uid: &str, status: &str) -> Event {
+    Event::new(event_bus::ToolEvent::ShellJobOutput {
+        run_id: Some("run".into()),
+        job_uid: Some(uid.into()),
+        job_id: format!("handle-{uid}"),
+        call_id: None,
+        offset: 0,
+        chunk: String::new(),
+        status: status.into(),
+        exit_code: (status == "completed").then_some(0),
+    })
+}
+fn observed_order(p: &Projection) -> Vec<(String, u64)> {
+    let page = p
+        .subscribe_with_snapshot(&all(None))
+        .unwrap()
+        .started
+        .initial_page
+        .unwrap();
+    let mut jobs: Vec<_> = page
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            SnapshotItem::ShellJob(job) => Some((job.job_uid, job.observed_seq)),
+            _ => None,
+        })
+        .collect();
+    jobs.sort_by_key(|(_, seq)| *seq);
+    jobs
+}
+#[test]
+fn shell_jobs_keep_the_order_they_were_first_observed_across_reconnects_and_a_clear() {
+    let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
+    let now = tokio::time::Instant::now();
+    // The uids sort the other way round from the order the jobs are first seen in.
+    p.observe_shell(shell_output_for("b-uid", "running"), now);
+    p.observe_shell(shell_output_for("a-uid", "running"), now);
+    let first = observed_order(&p);
+    assert_eq!(
+        first
+            .iter()
+            .map(|(uid, _)| uid.as_str())
+            .collect::<Vec<_>>(),
+        ["b-uid", "a-uid"]
+    );
+    assert!(first[0].1 < first[1].1);
+
+    p.observe_shell(shell_output_for("b-uid", "completed"), now);
+    p.observe_shell(shell_output_for("c-uid", "completed"), now);
+    let later = observed_order(&p);
+    assert_eq!(
+        later
+            .iter()
+            .map(|(uid, _)| uid.as_str())
+            .collect::<Vec<_>>(),
+        ["b-uid", "a-uid", "c-uid"],
+        "a job that ends keeps its place; one first seen already ended comes after"
+    );
+    assert_eq!(later[..2], first[..], "numbers do not change with state");
+    assert_eq!(
+        observed_order(&p),
+        later,
+        "a reconnection sees the same order"
+    );
+
+    p.invalidate();
+    p.observe_shell(shell_output_for("a-uid", "running"), now);
+    let after_clear = observed_order(&p);
+    assert_eq!(after_clear.len(), 1);
+    assert_eq!(after_clear[0].0, "a-uid");
+    assert!(
+        after_clear[0].1 > later.last().unwrap().1,
+        "a number from before the clear is not handed out again"
+    );
+}
 #[tokio::test(start_paused = true)]
 async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event() {
     let (p, bus) = make(&tokio::runtime::Handle::current(), 128, Default::default());

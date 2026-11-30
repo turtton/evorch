@@ -89,3 +89,70 @@ fn usage_provenance_exclusion_does_not_scan_unrelated_lanes_in_either_direction(
         "A bounded node expansion must not materialize unrelated lane roots or members"
     );
 }
+
+/// VM steps of the first retention page of the ledger step that lists a run's children
+/// (`RUN_STEPS[6]`), with `requests` rows under the same parent.
+fn first_child_page_cost(requests: usize) -> u64 {
+    let Step::Paged(sql, _) = RUN_STEPS[6] else {
+        panic!("RUN_STEPS[6] is the usage ledger's child step");
+    };
+    assert!(sql.contains("FROM usage_requests"), "{sql}");
+    let db = crate::Database::open_in_memory().unwrap();
+    let tx = db.conn.unchecked_transaction().unwrap();
+    for request in 0..requests {
+        tx.execute(
+            "INSERT INTO usage_requests(request_id,at_ns,provider,model,run_id,parent_run_id,status)
+             VALUES (?1,1,'test','test',?2,'parent','ok')",
+            rusqlite::params![format!("request-{request}"), format!("child-{}", request % 7)],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let plan: Vec<String> = db
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(rusqlite::params!["parent", 0, 1], |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "paging by rowid must not sort: {plan:?}"
+    );
+    let steps = Arc::new(AtomicU64::new(0));
+    let count = steps.clone();
+    db.conn
+        .progress_handler(
+            1,
+            Some(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let page: Vec<(i64, String)> = db
+        .conn
+        .prepare(sql)
+        .unwrap()
+        .query_map(rusqlite::params!["parent", 0, 1], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    db.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    assert_eq!(page.len(), 1);
+    steps.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_fixed_retention_page_of_ledger_children_does_not_follow_the_number_of_requests() {
+    let few = first_child_page_cost(10);
+    let many = first_child_page_cost(5_000);
+    assert!(few > 0, "the profiler must observe the page");
+    assert_eq!(
+        many, few,
+        "the page must stop at its limit, not scan the parent"
+    );
+}

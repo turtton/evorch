@@ -53,6 +53,21 @@ impl JobCatalog {
             self.observed.remove(&old);
         }
     }
+    /// The jobs of `thread`, the one the host observed last first: the host numbers a job
+    /// when it first sees it, so state changes, output and reconnections never move a row.
+    fn newest_first(&self, thread: Option<&ThreadId>) -> Vec<(&JobKey, &ShellJobView)> {
+        let mut jobs: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| Some(&job.thread) == thread)
+            .collect();
+        jobs.sort_by(|(a_key, a), (b_key, b)| {
+            b.observed_seq
+                .cmp(&a.observed_seq)
+                .then_with(|| a_key.cmp(b_key))
+        });
+        jobs
+    }
     /// Time a job ran as this client saw it: so far while running, the whole run once ended.
     /// `None` for a job first seen already ended, whose start was never observed.
     fn duration(&self, key: &JobKey) -> Option<Duration> {
@@ -351,11 +366,7 @@ impl ShellJobsPanel {
             .id_salt("core-shell-jobs")
             .default_open(true)
             .show(ui, |ui| {
-                let jobs: Vec<_> = catalog
-                    .jobs
-                    .iter()
-                    .filter(|(_, j)| Some(&j.thread) == thread)
-                    .collect();
+                let jobs = catalog.newest_first(thread);
                 if jobs.is_empty() {
                     ui.weak("No observed shell jobs");
                     return;
