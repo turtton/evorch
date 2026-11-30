@@ -258,7 +258,8 @@ impl InvocationRegistry {
         self.handle.spawn(async move {
             let phase = registry.runtime.wait(run).await;
             let text = registry.runtime.run_result(run).ok().flatten();
-            registry.settle(&id, phase, text);
+            let reason = registry.runtime.run_terminal_reason(run).ok().flatten();
+            registry.settle(&id, phase, text, reason);
         });
     }
 
@@ -267,10 +268,11 @@ impl InvocationRegistry {
         id: &str,
         phase: Result<AgentRunPhase, runtime::RuntimeError>,
         text: Option<String>,
+        reason: Option<String>,
     ) {
         let mut state = lock(&self.state);
         if let Some(record) = state.records.get_mut(id) {
-            record.settled = Some(settled(phase, text));
+            record.settled = Some(settled(phase, text, reason));
             record.lease = None;
         }
     }
@@ -520,7 +522,8 @@ impl InvocationRegistry {
             }
             Some(phase @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)) => {
                 let text = self.runtime.run_result(run).ok().flatten();
-                let s = settled_from(phase, text);
+                let reason = self.runtime.run_terminal_reason(run).ok().flatten();
+                let s = settled_from(phase, text, reason);
                 (s.state, s.final_text, s.detail)
             }
             None => match settled {
@@ -587,9 +590,13 @@ impl InvocationRegistry {
     }
 }
 
-fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<String>) -> Settled {
+fn settled(
+    phase: Result<AgentRunPhase, runtime::RuntimeError>,
+    text: Option<String>,
+    reason: Option<String>,
+) -> Settled {
     match phase {
-        Ok(phase) => settled_from(phase, text),
+        Ok(phase) => settled_from(phase, text, reason),
         // The run never started (provider admission refused it, say): the
         // runtime's error is the reason.
         Err(error) => Settled {
@@ -605,7 +612,7 @@ fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<Str
     }
 }
 
-fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
+fn settled_from(phase: AgentRunPhase, text: Option<String>, reason: Option<String>) -> Settled {
     match phase {
         AgentRunPhase::Done => Settled {
             state: InvocationState::Succeeded,
@@ -620,7 +627,12 @@ fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
         _ => Settled {
             state: InvocationState::Failed,
             final_text: text.map(bound),
-            detail: Some("the run failed".into()),
+            // The run registered and then ended in `Error`: the runtime's terminal
+            // reason says why.
+            detail: Some(match reason {
+                Some(reason) => format!("the run failed: {reason}"),
+                None => "the run failed".into(),
+            }),
         },
     }
 }

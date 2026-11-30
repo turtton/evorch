@@ -3950,6 +3950,15 @@ impl AgentRuntime {
         Ok(entry.result_rx.borrow().clone())
     }
 
+    /// Why a run ended in `Error` (or was cancelled), once it has ended; `None`
+    /// while it runs or when it ended without a reason.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::UnknownRun`] if the run is not registered.
+    pub fn run_terminal_reason(&self, run_id: RunId) -> Result<Option<String>, RuntimeError> {
+        Ok(self.entry(run_id)?.terminal_reason.clone())
+    }
+
     /// Changes the next completion's selection without interrupting an in-flight request.
     /// `None` restores normal routing and its existing session affinity.
     ///
