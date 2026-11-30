@@ -893,6 +893,55 @@ fn a_new_root_hides_the_note_of_the_old_one_until_the_core_names_it() {
 }
 
 #[test]
+fn a_failed_read_after_a_new_root_does_not_bring_the_old_note_back() {
+    // Given: root's note read, then a new root appears and the read after it is sent
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        execution_tag(&first),
+        thread_execution_of("root", Some(ledger("root", "1", "old note", false))),
+    );
+    add_root(&mut screen, "t1", "root-2");
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Execution(ExecutionEvent::RunChanged {
+            run: serde_json::from_value(json!({"id": "root-2", "thread": "t1",
+                "role": "orchestrator", "phase": "running", "revision": "2"}))
+            .unwrap(),
+        }));
+    let after = execution_tag(&asked(&mut screen));
+
+    // When: that read fails
+    answer(
+        &mut screen,
+        after,
+        FeatureReply::Query(Err(FeatureError::new("read failed"))),
+    );
+
+    // Then: the old root's note is not shown as the new root's; a later read that
+    //       succeeds shows the new root's note
+    assert_eq!(note_for(&screen, Some("t1")), "Reading");
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let again = execution_tag(&asked(&mut screen));
+    answer(
+        &mut screen,
+        again,
+        thread_execution_of("root-2", Some(ledger("root-2", "1", "new note", false))),
+    );
+    assert_eq!(
+        note_for(&screen, Some("t1")),
+        note("root-2", 1, "new note", false)
+    );
+}
+
+#[test]
 fn a_changed_thread_starts_over_and_a_reset_asks_again_without_losing_tags() {
     let mut screen = rooted();
     let first = asked(&mut screen);

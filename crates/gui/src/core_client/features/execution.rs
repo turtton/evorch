@@ -922,6 +922,11 @@ impl Feature for ExecutionFeature {
             }
             (Pending::Execution { .. }, FeatureReply::Query(Err(error))) => {
                 self.status = error.message;
+                // The ledger held is the old root's: when this read was to name the new
+                // root, none is shown until a read of the thread succeeds.
+                if self.note_hold == NoteHold::Sent(tag) {
+                    self.execution = None;
+                }
                 self.release_note(tag);
             }
             (

@@ -299,6 +299,32 @@ fn closing_keeps_a_file_this_build_cannot_read() {
     assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
 }
 
+// Given: a session file whose JSON is broken: cut off in the middle, and not JSON at all
+// When: the window draws and its state is saved as it closes
+// Then: the file's bytes are left as they were, so that what can be read of it is not lost
+#[test]
+fn closing_keeps_a_file_whose_json_is_broken() {
+    let cut_off = format!(
+        r#"{{"version": {}, "layout": {{"main": {{"type": "tabs", "tabs": [{{"kind": "proj"#,
+        crate::core_client::persistence::VERSION
+    );
+    for broken in [cut_off.as_str(), "this is not json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ClientStateStore::in_config_dir(dir.path());
+        std::fs::write(store.path(), broken.as_bytes()).unwrap();
+        let mut screen = restored(store.clone(), true);
+        screen.harness.run_steps(1);
+
+        screen.harness.state().save_state();
+
+        assert_eq!(
+            std::fs::read(store.path()).unwrap(),
+            broken.as_bytes(),
+            "{broken}"
+        );
+    }
+}
+
 // Given: a session file with Plan in a window at 400x300 and Diff in one saved too small
 // When: the window draws, Plan's window is folded, and the state is saved
 // Then: Plan's window keeps the rect it had open, and Diff's is saved at the usable size
