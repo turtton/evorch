@@ -5453,10 +5453,11 @@ mod stop_cancel_tests {
         let storage = storage::Storage::open(config.clone()).unwrap();
         let runtime =
             runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        // Release before spawning, so no admission waiter exists yet. Unlike
+        // notify_waiters(), notify_one() stores a permit for the first admission.
+        model.release.notify_one();
         let run = spawn(&runtime, None);
         let first = runtime.run_incarnation(run).unwrap();
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
         runtime.wait_admission(run).await.unwrap();
         runtime.stop(run, StopScope::SelfOnly).unwrap();
         assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
@@ -5474,12 +5475,16 @@ mod stop_cancel_tests {
                 .is_some_and(|a| a.result.is_none())
         );
         assert_eq!(runtime.wait_incarnation(run, &first).await.unwrap(), None);
-        model.release.notify_waiters();
+        runtime.stop(run, StopScope::SelfOnly).unwrap();
+        assert!(matches!(
+            runtime.wait_admission(run).await,
+            Err(RuntimeError::RunTerminated { .. })
+        ));
     }
 
     #[tokio::test]
     async fn cancel_subtree_fences_all_pending_admissions_and_late_descendants() {
-        let (runtime, model) = fixture(true);
+        let (runtime, _) = fixture(true);
         let root = spawn(&runtime, None);
         let child = spawn(&runtime, Some(root));
         let grandchild = spawn(&runtime, Some(child));
@@ -5489,13 +5494,9 @@ mod stop_cancel_tests {
             assert!(runtime.spawn_cancelled(id));
             assert!(runtime.shared.admissions.lock().unwrap()[&id].cancelled);
         }
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
         for id in [root, child, grandchild, late] {
             assert!(matches!(
-                tokio::time::timeout(Duration::from_secs(5), runtime.wait(id))
-                    .await
-                    .unwrap(),
+                runtime.wait(id).await,
                 Err(RuntimeError::RunTerminated { .. })
             ));
         }
@@ -5515,11 +5516,14 @@ mod stop_cancel_tests {
         for id in [root, child] {
             assert!(runtime.shared.admissions.lock().unwrap()[&id].cancelled);
             assert!(!runtime.spawn_cancelled(id));
+            assert!(matches!(
+                runtime.wait_admission(id).await,
+                Err(RuntimeError::RunTerminated { .. })
+            ));
         }
         let fresh = spawn(&runtime, Some(root));
         assert!(!runtime.shared.admissions.lock().unwrap()[&fresh].cancelled);
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
+        model.release.notify_one();
         runtime.wait_admission(fresh).await.unwrap();
         runtime.cancel_subtree(fresh).unwrap();
         assert_eq!(runtime.wait(fresh).await.unwrap(), AgentRunPhase::Error);
