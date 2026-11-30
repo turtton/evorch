@@ -59,6 +59,9 @@ pub use continuity::*;
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
+    // A Stop intent can be updated before its cancellation is delivered.
+    // General quiesce updates must not wake unrelated stream/admission owners.
+    clean_retirement: watch::Sender<bool>,
     pub(crate) checkpoint_gate: Mutex<()>,
     pub(crate) manual_launch_gate: Mutex<()>,
     #[cfg(test)]
@@ -185,6 +188,7 @@ impl Default for Coordinator {
         Self {
             inner: Mutex::default(),
             version: watch::channel(0).0,
+            clean_retirement: watch::channel(false).0,
             checkpoint_gate: Mutex::new(()),
             manual_launch_gate: Mutex::new(()),
             #[cfg(test)]

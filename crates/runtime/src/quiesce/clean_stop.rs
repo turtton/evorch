@@ -223,6 +223,7 @@ impl AgentRuntime {
         inner.clean_retire = true;
         drop(inner);
         sandbox::approval::ApprovalRegistry::for_bus(&self.event_bus()).fence_for_shutdown();
+        self.shared.quiesce.clean_retirement.send_replace(true);
         self.shared.quiesce.changed();
         Ok(())
     }
@@ -230,19 +231,14 @@ impl AgentRuntime {
     pub(crate) async fn wait_clean_stop_retirement(
         runtime: std::sync::Weak<crate::runtime::Shared>,
     ) {
-        let Some(mut changed) = runtime.upgrade().map(|rt| rt.quiesce.subscribe()) else {
+        let Some(mut retirement) = runtime
+            .upgrade()
+            .map(|rt| rt.quiesce.clean_retirement.subscribe())
+        else {
             return std::future::pending::<()>().await;
         };
-        loop {
-            if runtime
-                .upgrade()
-                .is_some_and(|rt| rt.quiesce.lock().clean_retire)
-            {
-                return;
-            }
-            if changed.changed().await.is_err() {
-                return std::future::pending::<()>().await;
-            }
+        if retirement.wait_for(|retiring| *retiring).await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 
