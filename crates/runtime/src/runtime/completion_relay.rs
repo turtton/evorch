@@ -348,6 +348,13 @@ impl AgentRuntime {
             RunInterrupt::Cancel
         ) || recipient.terminal_reason.as_deref()
             == Some(event_bus::CANCELLED_REASON);
+        // A completion can travel straight into the parent's transcript, without
+        // the ToolResult presentation filter. All destinations need the safe body.
+        if parent_cancelled || notice.observed() {
+            return;
+        }
+        let body =
+            tools::result::redact_agent_text(&secret_guard::SecretRedactor::from_env(), &content);
         let message = AgentMessage {
             message_id: format!(
                 "msg-{}",
@@ -356,14 +363,11 @@ impl AgentRuntime {
             sender_run_id: run_id.to_string(),
             recipient_run_id: parent.to_string(),
             kind: AgentMessageKind::Send,
-            content,
+            content: body.text,
             reply_to: None,
         };
         // A finished or stopped parent keeps the report and is woken for it;
         // a cancelled parent was discarded with its subtree.
-        if parent_cancelled || notice.observed() {
-            return;
-        }
         let hold = |runtime: &Self| {
             runtime.hold_queued_message(
                 parent,

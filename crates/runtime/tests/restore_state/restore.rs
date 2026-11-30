@@ -95,8 +95,6 @@ async fn send_to_done_run_restores_full_context_and_processes_new_turn() {
         Ok(final_reply.clone()),
         Ok(text_response("sender", FinishReason::Stop)),
         Ok(text_response("restored", FinishReason::Stop)),
-        // The sender's completion report, held while the run was finished.
-        Ok(text_response("report handled", FinishReason::Stop)),
     ]));
     let (runtime, bus) = runtime_with(Arc::clone(&model));
     let runtime = runtime
@@ -117,21 +115,15 @@ async fn send_to_done_run_restores_full_context_and_processes_new_turn() {
             ..RunConfig::default()
         },
     );
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                events.recv().await.expect("event").kind,
-                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                    to: AgentRunPhase::Waiting,
-                    ..
-                })
-            ) {
-                break;
-            }
+    loop {
+        if matches!(
+            events.recv().await.expect("event").kind,
+            EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id: id, .. })
+                if id == run_id.to_string()
+        ) {
+            break;
         }
-    })
-    .await
-    .expect("waiting deadline");
+    }
     assert_eq!(
         database
             .run_context(&run_id.to_string())
@@ -175,17 +167,13 @@ async fn send_to_done_run_restores_full_context_and_processes_new_turn() {
     );
     assert_eq!(messages[0], model.observed().await[0][0]);
     assert_eq!(checkpoints.len(), 1);
-    let summary = timeout(Duration::from_secs(5), async {
-        loop {
-            if let EventKind::Compaction(CompactionEvent::Compacted { summary, .. }) =
-                events.recv().await.expect("event").kind
-            {
-                break summary;
-            }
+    let summary = loop {
+        if let EventKind::Compaction(CompactionEvent::Compacted { summary, .. }) =
+            events.recv().await.expect("event").kind
+        {
+            break summary;
         }
-    })
-    .await
-    .expect("compaction event");
+    };
     assert_eq!(
         checkpoints[0].summary.content,
         vec![ContentBlock::Text {
@@ -196,10 +184,27 @@ async fn send_to_done_run_restores_full_context_and_processes_new_turn() {
     assert!(record.restorable);
     assert!(record.updated_at_ns > 0);
 
+    // Keep the sender live so only the explicit send can resume the parent.
     let sender = runtime
-        .delegate_background_as_child(run_id, Role::Worker, "sender", RunConfig::default())
+        .delegate_background_as_child(
+            run_id,
+            Role::Worker,
+            "sender",
+            RunConfig {
+                interactive: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
-    terminal(&runtime, sender).await;
+    loop {
+        if matches!(
+            events.recv().await.expect("event").kind,
+            EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. })
+                if run_id == sender.to_string()
+        ) {
+            break;
+        }
+    }
     runtime
         .send_agent_message(
             sender,
@@ -218,6 +223,8 @@ async fn send_to_done_run_restores_full_context_and_processes_new_turn() {
     expected.extend_from_slice(&messages[checkpoint.range.1..]);
     assert_eq!(&restored[..expected.len()], expected);
     assert_eq!(restored.len(), expected.len() + 1);
+    assert!(matches!(&restored[expected.len()].content[..],
+        [ContentBlock::Text { text }] if text.ends_with("]\nnew turn")));
 }
 
 #[tokio::test]

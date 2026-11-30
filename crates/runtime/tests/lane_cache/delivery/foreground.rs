@@ -115,8 +115,17 @@ async fn interrupted_foreground_wire(wire: Wire, idle: bool) {
     } else {
         read.parent.started.notified().await;
     }
+    #[cfg(feature = "recovery-test-support")]
+    let (synthetic_secret, provider_report) = {
+        let secret = format!("ghp_{}", "A".repeat(36));
+        f.h.runtime
+            .seed_terminal_output_for_test(child, format!("{CHILD_REPORT} {secret}"));
+        (secret, "child provider finished")
+    };
+    #[cfg(not(feature = "recovery-test-support"))]
+    let provider_report = CHILD_REPORT;
     f.h.mock.enqueue(vec![
-        text_response(CHILD_REPORT),
+        text_response(provider_report),
         read_response(2),
         text_response("observed the foreground completion"),
     ]);
@@ -151,6 +160,8 @@ async fn interrupted_foreground_wire(wire: Wire, idle: bool) {
     );
     assert_eq!(interrupted.to_string().matches(CHILD_REPORT).count(), 0);
     for request in [delivered, following] {
+        #[cfg(feature = "recovery-test-support")]
+        assert!(!request.to_string().contains(&synthetic_secret));
         assert_eq!(result_body(request, "foreground-child"), interrupted_result);
         let positions: Vec<_> = items(request)
             .iter()
@@ -163,6 +174,12 @@ async fn interrupted_foreground_wire(wire: Wire, idle: bool) {
         let [position] = positions[..] else {
             panic!("child notice must occur exactly once")
         };
+        #[cfg(feature = "recovery-test-support")]
+        assert!(
+            items(request)[position]
+                .to_string()
+                .contains("[REDACTED:github-token]")
+        );
         let last_call = if idle { "foreground-child" } else { "call-1" };
         assert!(position > result_index(request, last_call));
     }

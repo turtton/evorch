@@ -54,11 +54,17 @@ pub(super) struct IdleTurn {
 }
 
 impl AgentRuntime {
-    #[cfg(test)]
-    pub(crate) fn seed_terminal_output_for_test(&self, run_id: RunId, output: String) {
+    /// Supply the registry output independently of the assistant-reference
+    /// writer so tests can exercise the completion boundary's own checks.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    #[doc(hidden)]
+    pub fn seed_terminal_output_for_test(&self, run_id: RunId, output: String) {
         let mut runs = lock_runs(&self.shared.runs);
         let run = runs.get_mut(&run_id).expect("registered terminal fixture");
-        assert_eq!(*run.phase_rx.borrow(), AgentRunPhase::Done);
+        assert!(matches!(
+            *run.phase_rx.borrow(),
+            AgentRunPhase::Running | AgentRunPhase::Done
+        ));
         run.result_rx = tokio::sync::watch::channel(Some(output)).1;
     }
 

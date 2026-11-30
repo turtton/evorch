@@ -1828,7 +1828,7 @@ async fn delegate_wave_progress_is_committed_per_presented_child() {
         children.iter().copied().map(Ok).collect(),
     )
     .await;
-    let [first, second, third] = <[_; 3]>::try_from(wave)
+    let [first, second, mut third] = <[_; 3]>::try_from(wave)
         .ok()
         .expect("one result per delegate");
     assert!(!first.result.is_error);
@@ -1847,7 +1847,11 @@ async fn delegate_wave_progress_is_committed_per_presented_child() {
     second
         .observations
         .present_result(&mut state, "second".into(), second.result);
-    drop(third);
+    third.result.content = "[Tool result omitted]".into();
+    third.result.note_agent_omission(true);
+    third
+        .observations
+        .present_result(&mut state, "third".into(), third.result);
     assert!(!last_receipt.observed());
     runtime.cancel(live).unwrap();
     runtime.wait(live).await.unwrap();

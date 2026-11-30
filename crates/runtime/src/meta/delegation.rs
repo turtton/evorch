@@ -188,7 +188,7 @@ pub(super) async fn delegate(
     {
         cleanup_delegates(runtime, std::iter::once(child)).await;
     }
-    let mut result = project_direct_wait_result(result);
+    let mut result = project_direct_wait_result(result, child);
     if !state.clean_retired {
         result.observations.foreground = state.take_foreground_completion(child);
         state.delegate_wait_calls.retain(|call| call.child != child);
@@ -196,24 +196,34 @@ pub(super) async fn delegate(
     result
 }
 
-fn project_direct_wait_result(result: DispatchResult) -> DispatchResult {
+fn project_direct_wait_result(result: DispatchResult, child: crate::RunId) -> DispatchResult {
     let project = |content: &str| {
         let snapshot = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        let run = snapshot["runs"].as_array()?.first()?;
+        let run = delegate_snapshot(&snapshot, child)?;
         Some(delegate_result_value(&snapshot, run, true))
     };
-    if !result.result.is_error
-        && let Some(value) = project(&result.result.content)
-    {
-        let mut dispatch = super::serialize(&value);
-        if let Some(live) = result.live_content.as_deref().and_then(project) {
-            dispatch.set_legacy_preview(live.to_string());
-        }
-        dispatch.result.progress = result.result.progress;
-        dispatch.observations = result.observations;
-        return dispatch;
+    if result.result.is_error {
+        return result;
     }
-    result
+    let Some(value) = project(&result.result.content) else {
+        return error(format!("missing child wait result for {child}"));
+    };
+    let mut dispatch = super::serialize(&value);
+    if let Some(live) = result.live_content.as_deref().and_then(project) {
+        dispatch.set_legacy_preview(live.to_string());
+    }
+    dispatch.result.progress = result.result.progress;
+    dispatch.observations = result.observations;
+    dispatch
+        .observations
+        .completions
+        .retain(|receipt| receipt.child == child);
+    let child_id = child.to_string();
+    dispatch
+        .observations
+        .child_progress
+        .retain(|progress| progress.run_id == child_id);
+    dispatch
 }
 
 // The error is a whole tool result, produced once on a refused spawn; boxing it would
@@ -643,8 +653,13 @@ mod tests {
 
     #[test]
     fn direct_idle_projection_keeps_global_payload_with_its_receipts() {
+        let parent = crate::RunId::new(1);
+        let child = crate::RunId::new(2);
         let snapshot = serde_json::json!({
-            "runs": [{"run_id":"child", "status":"turn_completed", "output":"child body", "turn_generation":7}],
+            "runs": [
+                {"run_id":parent.to_string(), "status":"completed", "phase":"Done"},
+                {"run_id":child.to_string(), "status":"turn_completed", "output":"child body", "turn_generation":7}
+            ],
             "inbox_ready":true, "user_input_ready":true, "answer_ready":true,
             "messages":[{"message_id":"message", "sender_run_id":"parent", "recipient_run_id":"caller",
                          "kind":"send", "content":"ordinary message", "reply_to":null}],
@@ -654,7 +669,7 @@ mod tests {
         });
         let mut waited = super::super::serialize(&snapshot);
         let mut legacy = snapshot.clone();
-        legacy["runs"][0]["output"] = serde_json::json!("owner's child preview");
+        legacy["runs"][1]["output"] = serde_json::json!("owner's child preview");
         legacy["shell_jobs"][0]["content"] = serde_json::json!("owner's shell preview");
         waited.set_legacy_preview(legacy.to_string());
         waited.result.progress = Some(tools::Progress::Advanced);
@@ -670,10 +685,10 @@ mod tests {
             .observations
             .child_progress
             .push(crate::meta::observations::ChildProgress::new(
-                "child",
+                &child.to_string(),
                 Some(7),
             ));
-        let projected = project_direct_wait_result(waited);
+        let projected = project_direct_wait_result(waited, child);
         let value: serde_json::Value = serde_json::from_str(&projected.result.content).unwrap();
         let live: serde_json::Value = serde_json::from_str(
             projected
@@ -683,7 +698,7 @@ mod tests {
         )
         .unwrap();
         let mut expected_live = value.clone();
-        expected_live["output"] = legacy["runs"][0]["output"].clone();
+        expected_live["output"] = legacy["runs"][1]["output"].clone();
         expected_live["shell_jobs"] = legacy["shell_jobs"].clone();
         assert_eq!(live, expected_live);
         assert!(projected.result.has_agent_redactions());
@@ -712,6 +727,9 @@ mod tests {
         );
         assert_eq!(projected.observations.questions, ["question"]);
         assert_eq!(projected.observations.events, ["lane:notice"]);
-        assert_eq!(projected.observations.child_progress[0].run_id, "child");
+        assert_eq!(
+            projected.observations.child_progress[0].run_id,
+            child.to_string()
+        );
     }
 }

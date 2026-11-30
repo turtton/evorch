@@ -165,15 +165,15 @@ impl RunMailbox {
         &self,
         predicate: impl Fn(&AgentMessage) -> bool,
     ) -> Vec<QueuedMessage> {
-        self.drain_queued_matching(|queued| predicate(&queued.message))
+        self.drain_queued_matching(|queued| predicate(&queued.message), true)
     }
 
     pub(crate) fn drain_question_notices(&self) -> Vec<QueuedMessage> {
-        self.drain_queued_matching(|queued| queued.question_notice().is_some())
+        self.drain_queued_matching(|queued| queued.question_notice().is_some(), true)
     }
 
     pub(crate) fn drain_completion_notices(&self) -> Vec<QueuedMessage> {
-        self.drain_queued_matching(|queued| queued.completion_notice().is_some())
+        self.drain_queued_matching(|queued| queued.completion_notice().is_some(), false)
     }
 
     pub(crate) fn has_completion(&self, notice: &CompletionNotice) -> bool {
@@ -185,6 +185,7 @@ impl RunMailbox {
     fn drain_queued_matching(
         &self,
         predicate: impl Fn(&QueuedMessage) -> bool,
+        notify_if_empty: bool,
     ) -> Vec<QueuedMessage> {
         let mut queue = self.pending();
         let mut matched = Vec::new();
@@ -198,7 +199,7 @@ impl RunMailbox {
         }
         *queue = remaining;
         drop(queue);
-        if !matched.is_empty() {
+        if notify_if_empty || !matched.is_empty() {
             self.version.send_modify(|value| *value += 1);
         }
         matched
