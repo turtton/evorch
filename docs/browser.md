@@ -402,3 +402,30 @@ cargo build -p browser-cef --features cef --bin evorch-cef-helper
 export EVORCH_RENDERER_EXE=$PWD/target/debug/evorch-renderer
 scripts/guard-cargo.sh run -p core-client-e2e --test preview_cef --run-ignored only --success-output immediate --no-tests fail
 ```
+
+### Local caveats for the Chromium and CEF tests
+
+CI (the `browser-e2e`, `cef-e2e` and `release-expiry` jobs) is the reference environment. Three
+local setups fail for reasons that are not product bugs. Do not loosen a test to
+get around them.
+
+- **Long `TMPDIR`.** Chromium binds its `SingletonSocket` to a path under
+  `TMPDIR`. When that path exceeds the `AF_UNIX` `sun_path` limit, Chromium
+  cannot start (SIGTRAP). A thread scratch under the sandbox `$TMPDIR` can be
+  long enough. Run the Chromium tests with a short `TMPDIR` (a short directory,
+  or `TMPDIR=/proc/self/cwd` from a short working directory).
+  [renderer-measurement.md](renderer-measurement.md) uses the same workaround.
+- **cargo fork and the CEF helper.** The turtton/cargo fork does not put test
+  executables in `<profile>/deps`, so a test that looks for `evorch-cef-helper`
+  beside its target directory (for example the ignored
+  `terminating_after_sending_a_screenshot_completes_its_waiter` in `browser-cef`)
+  does not find it. Build the helper
+  (`cargo build -p browser-cef --features cef --bin evorch-cef-helper`) and set
+  `EVORCH_CEF_HELPER` to its absolute path.
+- **Nix Chromium and `core_browser_expiry`.** The cell finds the Chromium it
+  started by matching `--remote-debugging-port=0` in the process arguments and
+  `HOME=<cell home>` in its environment (`find_target_root`). A Chromium built
+  and wrapped by Nix can present different arguments or environment, so the
+  cell can report `expected exactly one target root` or a HOME mismatch. CI runs
+  the cells with the runner's Chrome (`CHROME`). Rely on CI for those cells, or
+  name a Chromium that keeps its arguments and environment with `CHROME`.
