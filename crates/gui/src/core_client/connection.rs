@@ -4,6 +4,7 @@
 mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
+mod history;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -20,25 +21,21 @@ use std::{
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
 use workbench_protocol::namespaces::{
-    ApprovalsQuery, ApprovalsReply, ConversationQuery, ConversationReply, ProjectionQuery,
-    ProjectionReply, artifacts::ArtifactsCommand,
+    ApprovalsQuery, ApprovalsReply, ProjectionQuery, ProjectionReply, artifacts::ArtifactsCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
     conversation::{ConversationCommand, ConversationResult},
     events::{EventEnvelope, Subscribe, SubscriptionScope, UiEvent},
     ids::{BodyId, ProjectId, RequestId, RunId, ThreadId},
-    queries::{
-        CommandReceiptState, HistoryDirection, PageRequest, Query, QueryReply, ReadBody,
-        ReadCommittedHistory, ReadSnapshot,
-    },
+    queries::{CommandReceiptState, PageRequest, Query, QueryReply, ReadBody, ReadSnapshot},
     wire::ByteOffset,
 };
 
 use super::{
     Shared,
     attachments::ExpectedUploadReply,
-    cache::Cache,
+    cache::{Cache, RunGeneration},
     features::{FeatureAction, FeatureError, FeatureId, FeatureReply, FeatureRequest, HeldReply},
 };
 
@@ -48,8 +45,8 @@ pub enum Action {
         draft: Option<(String, u64)>,
     },
     /// The newest (or, with `true`, the next older) page of a thread's committed
-    /// history, or of one run of it.
-    History(ThreadId, Option<RunId>, bool),
+    /// history, or of one run of it in one generation of its kept history.
+    History(ThreadId, Option<(RunId, RunGeneration)>, bool),
     Body(BodyId),
     ApprovalInput(workbench_protocol::views::ApprovalView),
     Upload {
@@ -527,27 +524,7 @@ pub async fn serve(
                                 send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                             }
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
-                            Action::History(thread, run, older) => {
-                                let cursor = if older {
-                                    let state = shared.lock().unwrap();
-                                    match &run { None => state.cache.older.get(thread.as_str()), Some(run) => state.cache.run_older.get(run.as_str()) }.cloned().flatten()
-                                } else { None };
-                                let reply = client.query(Query::Conversation(ConversationQuery::ReadCommittedHistory(ReadCommittedHistory {
-                                    thread: thread.clone(), run: run.clone(), direction: HistoryDirection::Backward,
-                                    page: PageRequest { cursor, ..Default::default() },
-                                }))).await;
-                                match reply {
-                                    Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => update(&shared, &ctx, |s| match &run { None => s.cache.history_page(thread.as_str(), page, older), Some(run) => s.cache.run_history_page(run.as_str(), page, older) }),
-                                    other => update(&shared, &ctx, |s| {
-                                        s.status = format!("Could not read the history: {}", failure_reason(&other));
-                                        if older { s.cache.older_failed(run.as_ref().map_or(thread.as_str(), |run| run.as_str())); }
-                                        else if let Some(run) = &run { s.cache.run_failed(run.as_str()); }
-                                        else { s.cache.history_failed(thread.as_str()); }
-                                    }),
-                                }
-                                // Receipts belong to the thread, not to one run of it.
-                                if run.is_none() && !older { queue::read_receipts(&client, &shared, &ctx, thread).await; }
-                            }
+                            Action::History(thread, run, older) => history::read(&client, &shared, &ctx, thread, run, older).await,
                             Action::Receipts(thread) => queue::read_receipts(&client, &shared, &ctx, thread).await,
                             Action::ShellOutput { projection, request } => shell_output::read(&client, &shared, &ctx, projection, request).await,
                             Action::Body(id) => {

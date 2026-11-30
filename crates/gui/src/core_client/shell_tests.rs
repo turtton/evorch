@@ -1364,6 +1364,7 @@ mod progress_band {
 
 mod run_tabs {
     use super::*;
+    use crate::core_client::cache::RunGeneration;
     use workbench_protocol::commands::Command;
     use workbench_protocol::ids::PageCursor;
     use workbench_protocol::namespaces::{ExecutionCommand, ExecutionQuery, execution::RunScope};
@@ -1519,7 +1520,7 @@ mod run_tabs {
         assert!(
             sent.iter().any(|action| matches!(
                 action,
-                Action::History(thread, Some(run), false) if *thread == thr_1 && *run == run_1a
+                Action::History(thread, Some((run, _)), false) if *thread == thr_1 && *run == run_1a
             )),
             "no history request for run-1a"
         );
@@ -1700,12 +1701,48 @@ mod run_tabs {
     }
 
     fn history_of_run_1a(sent: &[Action]) -> usize {
+        first_reads_of_run_1a(sent).len()
+    }
+
+    /// The generations run-1a's first reads in `sent` were made for.
+    fn first_reads_of_run_1a(sent: &[Action]) -> Vec<RunGeneration> {
         sent.iter()
-            .filter(|action| {
-                matches!(action, Action::History(thread, Some(run), false)
-                    if thread.as_str() == "thr-1" && run.as_str() == "run-1a")
+            .filter_map(|action| match action {
+                Action::History(thread, Some((run, generation)), false)
+                    if thread.as_str() == "thr-1" && run.as_str() == "run-1a" =>
+                {
+                    Some(*generation)
+                }
+                _ => None,
             })
-            .count()
+            .collect()
+    }
+
+    // Given: run-1a's tab open, whose first read was sent
+    // When: the tab is closed and run-1a is opened again from the Execution row
+    // Then: its history is read again, as a new generation, so that the answer of the
+    //       first read cannot be applied to it
+    #[test]
+    fn a_run_tab_opened_again_reads_its_history_in_a_new_generation() {
+        let mut screen = with_subagent();
+        let [first] = first_reads_of_run_1a(&screen.open_subagent())[..] else {
+            panic!("one first read of run-1a was expected");
+        };
+        let [tab] = screen.run_tabs()[..] else {
+            panic!("one run tab was expected");
+        };
+        let dock = &mut screen.harness.state_mut().dock;
+        let path = dock.find_tab(&tab).unwrap();
+        dock.remove_tab(path);
+        screen.harness.run_steps(2);
+        assert!(screen.run_tabs().is_empty());
+
+        let [again] = first_reads_of_run_1a(&screen.open_subagent())[..] else {
+            panic!("one first read of run-1a was expected");
+        };
+        assert_ne!(again, first);
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.cache.run_generation("run-1a"), Some(again));
     }
 
     // Given: run-1a's tab open
@@ -1716,7 +1753,9 @@ mod run_tabs {
     #[test]
     fn another_thread_hides_its_run_tabs_until_it_is_selected_again() {
         let mut screen = with_subagent();
-        screen.open_subagent();
+        let [first] = first_reads_of_run_1a(&screen.open_subagent())[..] else {
+            panic!("one first read of run-1a was expected");
+        };
         screen
             .harness
             .get_by_label("Refactor storage writer")
@@ -1748,7 +1787,10 @@ mod run_tabs {
             .get_by_label("Transcript: redirect-tester tab")
             .click();
         let sent = screen.settle_runs();
-        assert_eq!(history_of_run_1a(&sent), 1);
+        let [again] = first_reads_of_run_1a(&sent)[..] else {
+            panic!("one first read of run-1a was expected");
+        };
+        assert_ne!(again, first, "the history kept again is a new generation");
     }
 
     // Given: run-1a's tab open with its history
@@ -1864,12 +1906,31 @@ mod run_tabs {
     }
 
     fn older_reads_of_run_1a(sent: &[Action]) -> usize {
+        older_generations_of_run_1a(sent).len()
+    }
+
+    /// The generations run-1a's older reads in `sent` were made for.
+    fn older_generations_of_run_1a(sent: &[Action]) -> Vec<RunGeneration> {
         sent.iter()
-            .filter(|action| {
-                matches!(action, Action::History(thread, Some(run), true)
-                    if thread.as_str() == "thr-1" && run.as_str() == "run-1a")
+            .filter_map(|action| match action {
+                Action::History(thread, Some((run, generation)), true)
+                    if thread.as_str() == "thr-1" && run.as_str() == "run-1a" =>
+                {
+                    Some(*generation)
+                }
+                _ => None,
             })
-            .count()
+            .collect()
+    }
+
+    fn generation_of_run_1a(screen: &Screen) -> RunGeneration {
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .run_generation("run-1a")
+            .expect("run-1a is kept")
     }
 
     /// run-1a's tab open with a newest page that has an older page behind it, whose read
@@ -1909,6 +1970,11 @@ mod run_tabs {
         let sent = frames(&mut screen);
         assert_eq!(history_of_run_1a(&sent), 1);
         assert_eq!(
+            first_reads_of_run_1a(&sent),
+            [generation_of_run_1a(&screen)],
+            "the retry reads the history that is kept"
+        );
+        assert_eq!(
             older_reads_of_run_1a(&sent),
             0,
             "the cursor that failed is not sent again"
@@ -1928,6 +1994,11 @@ mod run_tabs {
                 .is_none()
         );
         assert_eq!(older_reads_of_run_1a(&sent), 1);
+        assert_eq!(
+            older_generations_of_run_1a(&sent),
+            [generation_of_run_1a(&screen)],
+            "the older read is made for the history that is kept"
+        );
     }
 
     // Given: run-1a's tab whose read of an older page failed, and Retry pressed, so its
