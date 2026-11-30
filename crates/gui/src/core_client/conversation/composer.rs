@@ -184,7 +184,7 @@ pub(super) fn composer(
     // Wrapped rows are only known after layout, so the viewport follows the
     // last measured document height and the pass is redone when it changes.
     let measured_id = input_id.with("wanted-height");
-    let wanted = ui
+    let stored = ui
         .data(|data| data.get_temp::<f32>(measured_id))
         .unwrap_or_else(|| {
             let text = io
@@ -195,7 +195,15 @@ pub(super) fn composer(
             rows as f32 * ui.text_style_height(&egui::TextStyle::Body) + 2.0 * SP_2
         })
         .clamp(min_input, COMPOSER_MAX_HEIGHT);
-    let mut measured = wanted;
+    // The scroll area compares the content it laid out, with both ends rounded to the
+    // nearest physical pixel, against the viewport's height rounded up to whole points,
+    // and reserves its 6 pt bar when the content is taller. A viewport taken from the
+    // unrounded text height can be a fraction of a pixel short at a fractional scale, so
+    // the viewport is rounded up to a physical pixel at each use: the stored height
+    // stays in points, and a scale change or the first estimate needs no special case.
+    let pixel = ui.pixels_per_point();
+    let wanted = (stored * pixel).ceil() / pixel;
+    let mut measured = stored;
     let frame = surface_frame(palette().SURFACE_RAISED)
         .corner_radius(R_2XL)
         .inner_margin(egui::vec2(SP_3, SP_2))
@@ -330,14 +338,7 @@ pub(super) fn composer(
                                 .inner
                             })
                             .inner;
-                        // The scroll area snaps its content outward to whole pixels and shows
-                        // its bar when that is taller than the viewport. At a fractional scale
-                        // a viewport taken from the unsnapped rect is a fraction of a pixel
-                        // short, so the bar would take 6 pt of the width, and a row ending at
-                        // the right edge would wrap and unwrap on alternate frames.
-                        let pixel = ui.pixels_per_point();
-                        measured = ((input.rect.height() * pixel).ceil() / pixel)
-                            .clamp(min_input, COMPOSER_MAX_HEIGHT);
+                        measured = input.rect.height().clamp(min_input, COMPOSER_MAX_HEIGHT);
                         input.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Message")
                         });
@@ -381,7 +382,7 @@ pub(super) fn composer(
                 });
             });
         });
-    if (measured - wanted).abs() > 0.5 {
+    if (measured - stored).abs() > 0.5 {
         ui.data_mut(|data| data.insert_temp(measured_id, measured));
         ui.ctx().request_discard("composer input rows changed");
         ui.ctx().request_repaint();

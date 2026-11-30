@@ -1331,37 +1331,66 @@ fn an_unsent_branch_sends_its_first_message_as_a_chat_whatever_the_team_toggle_s
     );
 }
 
+/// Types `glyph` into the composer one character at a time and asserts that, from the
+/// first frame after each one, the input's height does not change from frame to frame.
+/// `scale_before` is the scale of the first `warmup` characters, `scale` the rest.
+/// Returns the distinct heights seen.
+fn type_with_stable_height(
+    width: f32,
+    (scale_before, scale): (f32, f32),
+    glyph: &str,
+    (warmup, typed): (usize, usize),
+) -> std::collections::BTreeSet<i32> {
+    let mut screen = screen(egui::vec2(width, 900.0));
+    screen.harness.set_pixels_per_point(scale_before);
+    screen.settle();
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(8);
+    let mut heights = std::collections::BTreeSet::new();
+    for count in 1..=typed {
+        if count == warmup + 1 {
+            screen.harness.set_pixels_per_point(scale);
+            screen.harness.run_steps(8);
+        }
+        screen.harness.get_by_label("Message").type_text(glyph);
+        let mut after = Vec::new();
+        for _ in 0..8 {
+            screen.harness.run_steps(1);
+            after.push(screen.harness.get_by_label("Message").rect().height());
+        }
+        assert!(
+            count == 1 || after.windows(2).all(|pair| pair[0] == pair[1]),
+            "the input height changes between frames at width {width}, scale {scale_before} \
+             then {scale}, after {count} x {glyph:?}: {after:?}"
+        );
+        heights.insert((after[0] * 100.0) as i32);
+    }
+    heights
+}
+
 // Given: a window at a fractional scale (1.5), where the input's one-row height is not a
 //        whole number of pixels, and the cursor in the empty input
 // When: characters are typed one at a time until the text wraps, at several window widths
-// Then: after each character the input's height stops changing within a few frames; a
-//       row that ends exactly at the right edge does not wrap and unwrap on alternate frames
+//       and from the first frame (no earlier measurement of the input is stored)
+// Then: after each character the input's height does not change from frame to frame; a
+//       row that ends exactly at the right edge does not wrap and unwrap
 #[test]
-fn the_composer_input_height_settles_when_text_reaches_the_right_edge() {
-    for (width, glyph) in [(900.0, "a"), (915.0, "a"), (930.0, "a"), (906.0, "あ")] {
-        let mut screen = screen(egui::vec2(width, 900.0));
-        screen.harness.set_pixels_per_point(1.5);
-        screen.settle();
-        screen.harness.get_by_label("Message").focus();
-        screen.harness.run_steps(3);
-        let mut heights = std::collections::BTreeSet::new();
-        for typed in 1..=45 {
-            screen.harness.get_by_label("Message").type_text(glyph);
-            screen.harness.run_steps(3);
-            let mut after = Vec::new();
-            for _ in 0..6 {
-                screen.harness.run_steps(1);
-                after.push(screen.harness.get_by_label("Message").rect().height());
-            }
-            assert!(
-                after.windows(2).all(|pair| pair[0] == pair[1]),
-                "the input height keeps changing at width {width} after {typed} x {glyph:?}: {after:?}"
-            );
-            heights.insert((after[0] * 100.0) as i32);
-        }
+fn the_composer_input_height_is_stable_when_text_reaches_the_right_edge() {
+    for (width, glyph, typed) in [(900.0, "a", 45), (906.0, "あ", 45), (2400.0, "a", 90)] {
+        let heights = type_with_stable_height(width, (1.5, 1.5), glyph, (0, typed));
         assert!(
             heights.len() >= 2,
             "the text wrapped at width {width}: {heights:?}"
         );
     }
+}
+
+// Given: a window whose scale changes from 1.0 to 1.5 after the input has been measured
+// When: characters are typed one at a time until the text wraps
+// Then: the input's height does not change from frame to frame; the height stored at the
+//       old scale does not leave the viewport short of the content at the new one
+#[test]
+fn the_composer_input_height_is_stable_after_the_scale_changes() {
+    let heights = type_with_stable_height(1100.0, (1.0, 1.5), "a", (1, 40));
+    assert!(heights.len() >= 2, "the text wrapped: {heights:?}");
 }
