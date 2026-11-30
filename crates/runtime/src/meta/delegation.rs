@@ -40,6 +40,11 @@ pub(super) const DELEGATE_ROLES: &[&str] = &[
     "evaluator",
 ];
 
+/// The role whose categories a target.role spelling selects; `oracle` is the legacy name of `advisor`.
+pub(super) fn category_owner(role: &str) -> &str {
+    if role == "oracle" { "advisor" } else { role }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegateTarget {
@@ -77,7 +82,7 @@ impl DelegateTarget {
             return Ok((role, None));
         };
         let categories: Vec<_> = config::agent_categories::public_categories()
-            .filter(|category| category.role == self.role)
+            .filter(|category| category.role == category_owner(&self.role))
             .map(|category| category.id)
             .collect();
         if categories.is_empty() {
@@ -96,12 +101,23 @@ impl DelegateTarget {
                 serde_json::json!({"role": self.role}),
             ));
         }
-        let category = parse_category(&category)?;
+        let valid = categories
+            .iter()
+            .map(|category| category.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        // A retired, internal or misspelled name is not an alias for anything: name the choices.
+        let category = parse_category(&category).map_err(|message| {
+            format!(
+                "{message}. Valid target.category for target.role={}: {valid}; omit target.category to use the {} base binding.",
+                self.role, self.role
+            )
+        })?;
         if !categories.contains(&category) {
             let owner = category.role();
             return Err(format!(
-                "target.category `{category}` is only valid for target.role={owner}. Use target={{\"role\":\"{owner}\",\"category\":\"{category}\"}}, or omit target.category to use the {} base binding.",
-                self.role
+                "target.category `{category}` is only valid for target.role={owner}. Use target={{\"role\":\"{owner}\",\"category\":\"{category}\"}}, or omit target.category to use the {} base binding. Valid target.category for target.role={}: {valid}.",
+                self.role, self.role
             ));
         }
         Ok((role, Some(category.to_string())))

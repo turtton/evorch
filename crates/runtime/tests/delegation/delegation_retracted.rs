@@ -174,7 +174,7 @@ async fn repeated_next_turn_cancels_report_the_retracted_target_once() {
 async fn retractions_spread_across_targets_stay_below_the_threshold() {
     let (phase, diagnostics, _) = retract(&[
         json!({"role":"reviewer","category":"plan-review"}),
-        json!({"role":"worker","category":"deep"}),
+        json!({"role":"worker","category":"wide"}),
         json!({"role":"reviewer","category":"plan-review"}),
         json!({"role":"worker"}),
     ])

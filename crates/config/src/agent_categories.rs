@@ -114,25 +114,25 @@ define_categories! {
         overlay_preset: "category-quick",
         overlay_body: include_str!("../assets/presets/category-quick.md"),
     }
-    Deep {
-        name: "deep",
+    Wide {
+        name: "wide",
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "multi-step implementation requiring codebase investigation, dependent edits, or broad verification; use high-reasoning when concurrency, invariants, or cross-process consistency is the core.",
+            guidance: "wide exploration where breadth is the challenge: find candidates, usages, entry points and affected surfaces across the codebase, make dependent edits, or verify broadly; use focused when one invariant, failure, race or cause hypothesis is the core.",
         },
-        overlay_preset: "category-deep",
-        overlay_body: include_str!("../assets/presets/category-deep.md"),
+        overlay_preset: "category-wide",
+        overlay_body: include_str!("../assets/presets/category-wide.md"),
     }
-    HighReasoning {
-        name: "high-reasoning",
+    Focused {
+        name: "focused",
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "subtle invariants (concurrency, state shared across processes), hard debugging, or competing designs where reasoning is the bottleneck, even with few files; use deep when breadth is the main challenge.",
+            guidance: "focused exploration that digs into one invariant, failure, race, or cause hypothesis (concurrency, state shared across processes, hard debugging, competing designs), even with few files; use wide when breadth of candidates or affected surfaces is the main challenge.",
         },
-        overlay_preset: "category-high-reasoning",
-        overlay_body: include_str!("../assets/presets/category-high-reasoning.md"),
+        overlay_preset: "category-focused",
+        overlay_body: include_str!("../assets/presets/category-focused.md"),
     }
     Visual {
         name: "visual",
@@ -173,6 +173,26 @@ define_categories! {
         },
         overlay_preset: "category-plan-review",
         overlay_body: include_str!("../assets/presets/category-plan-review.md"),
+    }
+    Requirements {
+        name: "requirements",
+        role: "advisor",
+        settings_visible: true,
+        delegation: Delegation::Public {
+            guidance: "clarify tensions between requirements, ways to scope the work, missing acceptance criteria, or several ways to extend the request; an extension is not a requirement until the user adopts it, and what the user wants is for the user to say.",
+        },
+        overlay_preset: "category-requirements",
+        overlay_body: include_str!("../assets/presets/category-requirements.md"),
+    }
+    Optimization {
+        name: "optimization",
+        role: "advisor",
+        settings_visible: true,
+        delegation: Delegation::Public {
+            guidance: "lower cost, latency or complexity while keeping the constraints, tell cause hypotheses apart by the next check to run, or compare technical reasons a fix does not converge; the working role runs the checks, not the Advisor.",
+        },
+        overlay_preset: "category-optimization",
+        overlay_body: include_str!("../assets/presets/category-optimization.md"),
     }
     ToolExecution {
         name: "tool-execution",
@@ -289,14 +309,7 @@ mod tests {
                 .iter()
                 .map(|category| category.id.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "quick",
-                "deep",
-                "high-reasoning",
-                "visual",
-                "writing",
-                "research"
-            ]
+            ["quick", "wide", "focused", "visual", "writing", "research"]
         );
         for category in categories {
             assert!(
@@ -332,15 +345,21 @@ mod tests {
     #[test]
     fn public_reviewer_categories_have_roles_and_do_not_enter_worker_projection() {
         let categories: Vec<_> = public_categories().collect();
-        assert_eq!(categories.len(), 7);
+        assert_eq!(categories.len(), 9);
         assert_eq!(
             categories[6..]
                 .iter()
-                .map(|category| category.id.as_str())
+                .map(|category| (category.role, category.id.as_str()))
                 .collect::<Vec<_>>(),
-            ["plan-review"]
+            [
+                ("reviewer", "plan-review"),
+                ("advisor", "requirements"),
+                ("advisor", "optimization")
+            ]
         );
         assert_eq!(public_category_role("plan-review"), Some("reviewer"));
+        assert_eq!(public_category_role("requirements"), Some("advisor"));
+        assert_eq!(public_category_role("optimization"), Some("advisor"));
         for category in categories {
             assert_eq!(
                 public_category_role(category.id.as_str()),
@@ -393,7 +412,7 @@ mod tests {
             );
             assert!(!category.overlay_body.is_empty());
             if matches!(category.delegation, Delegation::Public { .. }) {
-                assert!(matches!(category.role, "worker" | "reviewer"));
+                assert!(matches!(category.role, "worker" | "reviewer" | "advisor"));
             }
         }
         assert_eq!(CategoryId::LessonReview.as_str(), "lesson_review");

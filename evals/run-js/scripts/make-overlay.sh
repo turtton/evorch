@@ -2,7 +2,7 @@
 # モデル別の user-config overlay を作る（Worker のモデルと provider だけが違う設定）。
 #   <outdir>/config.toml                 利用者の config.toml のコピー（秘密値は入っていない。資格情報は keyring）
 #   <outdir>/config.d/zz-worker.toml     評価専用 route `eval-pinned` と [agents.worker] の割り当て、[tools.run_js] scopes = ["worker"]
-#                                        （既定の scopes は worker:deep / worker:high-reasoning だけで、カテゴリ無しの `evorch run --role worker` には run_js が出ない。
+#                                        （既定の scopes は worker:wide / worker:focused だけで、カテゴリ無しの `evorch run --role worker` には run_js が出ない。
 #                                          評価の条件を変えないよう Worker の全カテゴリとカテゴリ無しに出す）
 # 使い方: scripts/make-overlay.sh <profile> <model-id> <effort> <outdir>
 #

@@ -145,6 +145,7 @@ fn resolve_appendices(
         .categories
         .values()
         .chain(agents.reviewer.categories.values())
+        .chain(agents.roles.advisor.categories.values())
     {
         if let Some(preset) = &category.preset {
             names.insert(preset.clone());

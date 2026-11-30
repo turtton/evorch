@@ -185,7 +185,7 @@ pub fn binding_settings() -> BindingSettingsView {
                 kind: Some(ModelKind::Chat),
             }],
             efforts: vec!["low".into(), "high".into()],
-            explicit_users: vec!["worker".into(), "worker.categories.deep".into()],
+            explicit_users: vec!["worker".into(), "worker.categories.wide".into()],
             implicit_users: vec!["roles.planner".into()],
             fits_conversation: true,
             fits_image_generation: false,
@@ -194,7 +194,7 @@ pub fn binding_settings() -> BindingSettingsView {
             role: "worker".into(),
             binding: binding_value(),
             categories: vec![CategoryBinding {
-                category: "deep".into(),
+                category: "wide".into(),
                 binding: BindingValue::default(),
             }],
         }],
@@ -279,7 +279,7 @@ pub fn samples() -> AreaSamples {
                     role: "worker".into(),
                     binding: binding_value(),
                     categories: vec![CategoryBinding {
-                        category: "deep".into(),
+                        category: "wide".into(),
                         binding: binding_value(),
                     }],
                 },

@@ -104,9 +104,9 @@ mod tests {
         assert!(delegates.observe(&[cancel("run-late")]).is_empty());
 
         // Cancelling a child after an intervening turn is ordinary supervision.
-        delegates.record_spawn("run-worker".into(), "role=worker category=deep".into());
+        delegates.record_spawn("run-worker".into(), "role=worker category=wide".into());
         assert!(delegates.observe(&[]).is_empty());
         assert!(delegates.observe(&[cancel("run-worker")]).is_empty());
-        assert!(!delegates.counts.contains_key("role=worker category=deep"));
+        assert!(!delegates.counts.contains_key("role=worker category=wide"));
     }
 }

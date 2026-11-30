@@ -576,7 +576,7 @@ fn assert_uncategorized_role(role_path: &str, category: &str) {
     let display = error.to_string();
     assert!(display.contains(&expected_path), "{display}");
     assert!(
-        display.contains("categories are only allowed on worker and reviewer"),
+        display.contains("categories are only allowed on worker, reviewer and advisor"),
         "{display}"
     );
     assert!(matches!(error, ConfigError::InvalidField { path, .. } if path == expected_path));
@@ -589,12 +589,72 @@ fn explorer_categories_are_rejected_with_uncategorized_role_path() {
 
 #[test]
 fn orchestrator_categories_are_rejected_with_uncategorized_role_path() {
-    assert_uncategorized_role("agents.orchestrator", "deep");
+    assert_uncategorized_role("agents.orchestrator", "wide");
 }
 
 #[test]
-fn advisor_categories_are_rejected_with_uncategorized_role_path() {
-    assert_uncategorized_role("agents.roles.advisor", "visual");
+fn other_additional_roles_reject_categories_with_the_uncategorized_role_path() {
+    for role in [
+        "planner",
+        "web_researcher",
+        "evaluator",
+        "multimodal_looker",
+    ] {
+        assert_uncategorized_role(&format!("agents.roles.{role}"), "quick");
+    }
+}
+
+#[test]
+fn advisor_categories_accept_their_own_names_and_reject_the_rest_with_valid_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["requirements", "optimization"] {
+        let document = format!(
+            "[agents.roles.advisor.categories.{name}]\nmodels = [{{ route = '{name}-model' }}]\n[[routing.routes.{name}-model]]\nprofile = 'p'\n"
+        );
+        let config = load_project(&tmp, &document).expect("advisor category");
+        assert_eq!(
+            config
+                .agents
+                .binding_for("advisor", Some(name))
+                .unwrap()
+                .head_route(),
+            format!("{name}-model")
+        );
+    }
+    // 廃止した名前・他 role の名前・内部 category は別名にせず、有効な選択肢を返す。
+    for name in [
+        "deep",
+        "high-reasoning",
+        "wide",
+        "plan-review",
+        "tool-execution",
+        "lesson_review",
+        "unknown",
+    ] {
+        let document = format!("[agents.roles.advisor.categories.{name}]\npreset = 'p'\n");
+        assert_error_contains(
+            load_project(&tmp, &document),
+            &[
+                &format!("agents.roles.advisor.categories.{name}"),
+                "expected one of: requirements, optimization",
+            ],
+        );
+    }
+}
+
+#[test]
+fn retired_worker_categories_are_rejected_with_valid_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["deep", "high-reasoning"] {
+        let document = format!("[agents.worker.categories.{name}]\npreset = 'p'\n");
+        assert_error_contains(
+            load_project(&tmp, &document),
+            &[
+                &format!("agents.worker.categories.{name}"),
+                "expected one of: quick, wide, focused, visual, writing, research",
+            ],
+        );
+    }
 }
 
 #[test]

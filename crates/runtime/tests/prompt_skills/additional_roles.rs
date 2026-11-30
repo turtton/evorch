@@ -256,3 +256,45 @@ fn advisor_stuck_points_reach_the_orchestrator_once_and_the_advisor() {
         assert!(advisor.contains(contract), "Advisor prompt: {contract}");
     }
 }
+
+/// ADR 0046 PR1: the production catalog has an overlay for each new category and none for a
+/// retired one, so a run that still carries `deep` / `high-reasoning` is not read as anything else.
+#[test]
+fn production_catalog_serves_the_new_categories_and_refuses_the_retired_ones() {
+    let config = config::Config::default();
+    let catalog = runtime::prompt::build_catalog(&runtime::prompt::CatalogBuildInput {
+        config: &config,
+        user_presets_dir: None,
+        available_agents: &[],
+        available_skills: &[],
+    })
+    .expect("production catalog");
+    let mut overlays = std::collections::BTreeSet::new();
+    for (role, category) in [
+        (Role::Worker, "wide"),
+        (Role::Worker, "focused"),
+        (Role::Advisor, "requirements"),
+        (Role::Advisor, "optimization"),
+    ] {
+        let prompt = catalog
+            .system_prompt_for(role, Some(category), "generic")
+            .unwrap_or_else(|error| panic!("{category}: {error}"));
+        let base = catalog.system_prompt_for(role, None, "generic").unwrap();
+        assert!(
+            prompt.starts_with(&base),
+            "{category} extends the base prompt"
+        );
+        assert!(
+            overlays.insert(prompt[base.len()..].to_owned()),
+            "{category}"
+        );
+    }
+    for retired in ["deep", "high-reasoning"] {
+        assert!(
+            catalog
+                .system_prompt_for(Role::Worker, Some(retired), "generic")
+                .is_err(),
+            "{retired}"
+        );
+    }
+}

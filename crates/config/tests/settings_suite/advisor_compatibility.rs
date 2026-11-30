@@ -105,14 +105,32 @@ fn implicit_legacy_route_keeps_its_identifier_and_chain_effort() {
 #[test]
 fn legacy_input_does_not_bypass_strict_unknown_field_or_category_checks() {
     let dir = tempfile::tempdir().unwrap();
-    for field in ["typo", "categories"] {
+    let error = load(dir.path(), Some("[agents.roles.oracle]\ntypo = {}\n")).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::InvalidField { path, .. } if path == "agents.roles.advisor.typo")
+    );
+    // The legacy name takes the canonical role's categories, and only those.
+    let config = load(
+        dir.path(),
+        Some("[agents.roles.oracle.categories.requirements]\npreset = 'role-oracle'\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        config.agents.roles.advisor.categories["requirements"]
+            .preset
+            .as_deref(),
+        Some("role-oracle")
+    );
+    for retired in ["deep", "visual"] {
         let error = load(
             dir.path(),
-            Some(&format!("[agents.roles.oracle]\n{field} = {{}}\n")),
+            Some(&format!(
+                "[agents.roles.oracle.categories.{retired}]\npreset = 'p'\n"
+            )),
         )
         .unwrap_err();
         assert!(
-            matches!(error, ConfigError::InvalidField { path, .. } if path == format!("agents.roles.advisor.{field}"))
+            matches!(error, ConfigError::InvalidField { path, .. } if path == format!("agents.roles.advisor.categories.{retired}"))
         );
     }
 }

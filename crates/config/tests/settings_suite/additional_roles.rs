@@ -2,13 +2,7 @@ use config::Config;
 
 #[test]
 fn named_roles_reject_category_overrides_when_loaded() {
-    for role in [
-        "planner",
-        "advisor",
-        "multimodal_looker",
-        "evaluator",
-        "compactor",
-    ] {
+    for role in ["planner", "multimodal_looker", "evaluator", "compactor"] {
         // Given: a named non-worker role with a category override.
         let directory = tempfile::tempdir().expect("temporary config directory");
         let doc = format!(

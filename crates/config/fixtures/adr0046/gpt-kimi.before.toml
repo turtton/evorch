@@ -1,0 +1,70 @@
+# ADR 0046 PR1 migration fixture (anonymized from a real configuration: provider
+# profile names, accounts and endpoints are replaced; route names stay because
+# they are the migration candidates). Models are examples of the assignment, not
+# a rule of the category.
+version = 3
+role_profile = "gpt-kimi"
+
+[providers.provider-b]
+[providers.provider-c]
+
+
+
+[role_profiles.gpt-kimi.routing.routes]
+astra = [{ profile = "provider-b" }]
+sol = [{ profile = "provider-b" }]
+"luna+fast" = [{ profile = "provider-b" }]
+command-review = [{ profile = "provider-b" }]
+kimi-k2 = [{ profile = "provider-c" }]
+kimi-k3 = [{ profile = "provider-c" }]
+
+[role_profiles.gpt-kimi.agents.orchestrator]
+models = [{ route = "kimi-k2" }]
+
+[role_profiles.gpt-kimi.agents.explorer]
+models = [{ route = "luna+fast", reasoning_effort = "medium" }]
+
+[role_profiles.gpt-kimi.agents.worker]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.deep]
+models = [{ route = "astra", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.high-reasoning]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.quick]
+models = [{ route = "luna+fast", reasoning_effort = "medium" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.research]
+models = [{ route = "luna+fast", reasoning_effort = "medium" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.visual]
+models = [{ route = "astra", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.worker.categories.writing]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.reviewer]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.reviewer.categories.plan-review]
+models = [{ route = "astra", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.reviewer.categories.tool-execution]
+models = [{ route = "command-review" }]
+
+[role_profiles.gpt-kimi.agents.roles.web_researcher]
+models = [{ route = "luna+fast", reasoning_effort = "medium" }]
+
+[role_profiles.gpt-kimi.agents.roles.planner]
+models = [{ route = "kimi-k3", reasoning_effort = "max" }]
+
+[role_profiles.gpt-kimi.agents.roles.oracle]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[role_profiles.gpt-kimi.agents.roles.multimodal_looker]
+models = [{ route = "sol", reasoning_effort = "xhigh" }]
+
+[tools.run_js]
+enabled = true
