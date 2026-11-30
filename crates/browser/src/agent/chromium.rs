@@ -53,6 +53,7 @@ pub struct LaunchOptions {
 pub struct AgentBrowser {
     pub execution_stamps: super::observation::ExecutionStamps,
     options: LaunchOptions,
+    startup_timeout: std::time::Duration,
     state: tokio::sync::Mutex<Option<Running>>,
     shared: Arc<Shared>,
 }
@@ -137,8 +138,21 @@ impl AgentBrowser {
         Self {
             execution_stamps: Default::default(),
             options,
+            startup_timeout: launch::DEFAULT_STARTUP_TIMEOUT,
             state: tokio::sync::Mutex::new(None),
             shared,
+        }
+    }
+
+    /// Uses the harness's startup budget when startup speed is not under test.
+    #[cfg(feature = "startup-test-support")]
+    pub fn new_with_startup_timeout_for_test(
+        options: LaunchOptions,
+        startup_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            startup_timeout,
+            ..Self::new(options)
         }
     }
 
@@ -207,7 +221,8 @@ impl AgentBrowser {
         let proxy = Proxy::start(Arc::clone(&self.options.policy)).await?;
         // Own the child AND its resources before awaiting endpoint/CDP setup.
         // Cancellation during the blocking handshake keeps that same owner.
-        let (child, endpoint) = Chromium::launch(executable, profile, proxy).await?;
+        let (child, endpoint) =
+            Chromium::launch(executable, profile, proxy, self.startup_timeout).await?;
         let (browser, mut events) =
             Browser::connect_with_config(endpoint, launch::handler_config())
                 .await

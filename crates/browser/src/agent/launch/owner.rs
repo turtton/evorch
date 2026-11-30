@@ -4,7 +4,7 @@ use sandbox::{
     ledger::{Admission, ChildKind},
     owned::{OwnedChild, OwnedCommand},
 };
-use std::{io, path::PathBuf, process::Stdio};
+use std::{io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{sync::oneshot, time::Instant};
 
 pub(in super::super) struct Chromium {
@@ -29,8 +29,9 @@ impl Chromium {
         executable: PathBuf,
         profile: tempfile::TempDir,
         proxy: Proxy,
+        startup_timeout: Duration,
     ) -> Result<(Self, String), AgentError> {
-        let (mut owner, deadline) = Self::spawn(executable, profile, proxy).await?;
+        let (mut owner, exec_ok) = Self::spawn(executable, profile, proxy).await?;
         let stderr = owner
             .child
             .as_mut()
@@ -38,7 +39,7 @@ impl Chromium {
             .take_stderr()
             .expect("piped stderr");
         // The reader is dropped on success and on every failure; no drain task.
-        let endpoint = endpoint::read(stderr, deadline)
+        let endpoint = endpoint::read(stderr, exec_ok, startup_timeout)
             .await
             .map_err(launch_error)?;
         Ok((owner, endpoint))
@@ -77,13 +78,13 @@ impl Chromium {
                 // pipes/monitors. It exposes no reap confirmation on Err.
                 resources.unconfirmed();
             })?;
-            let deadline = Instant::now() + endpoint::TIMEOUT; // immediately after ExecOk
+            let exec_ok = Instant::now(); // immediately after ExecOk
             Ok((
                 Self {
                     child: Some(child),
                     resources: Some(resources),
                 },
-                deadline,
+                exec_ok,
             ))
         })
         .await

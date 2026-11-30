@@ -227,11 +227,11 @@ async fn run(cell: &str) -> io::Result<()> {
         }
     });
     let mut stderr = child.stderr.take().unwrap();
-    let stderr = tokio::spawn(async move {
+    let mut stderr = Some(tokio::spawn(async move {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text).await;
         text
-    });
+    }));
     let marker = root.to_str().unwrap().to_owned();
     let mut marked: Vec<PinnedProcess> = Vec::new();
     let result = async {
@@ -373,7 +373,7 @@ async fn run(cell: &str) -> io::Result<()> {
         )?;
         let status = bounded(EXIT, "worker reap", async { child.wait().await }).await?;
         let text = bounded(EXIT, "worker stderr", async {
-            (&mut { stderr }).await.map_err(io::Error::other)
+            stderr.take().unwrap().await.map_err(io::Error::other)
         })
         .await
         .unwrap_or_default();
@@ -431,5 +431,18 @@ async fn run(cell: &str) -> io::Result<()> {
     }
     let cleanup = tree.cleanup(CLEANUP).await;
     let _ = bounded(EXIT, "worker final reap", async { child.wait().await }).await;
+    if result.is_err()
+        && let Some(stderr) = stderr
+    {
+        match bounded(EXIT, "worker stderr", async {
+            stderr.await.map_err(io::Error::other)
+        })
+        .await
+        {
+            Ok(text) if !text.is_empty() => eprintln!("worker stderr:\n{text}"),
+            Err(error) => eprintln!("{error}"),
+            _ => {}
+        }
+    }
     result.and(cleanup)
 }

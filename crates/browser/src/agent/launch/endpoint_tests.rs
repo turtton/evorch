@@ -8,7 +8,7 @@ fn line(endpoint: &str) -> String {
     format!("DevTools listening on {endpoint}\n")
 }
 async fn parse_bytes(bytes: &[u8]) -> std::io::Result<String> {
-    read(bytes, Instant::now() + Duration::from_secs(20)).await
+    read(bytes, Instant::now(), DEFAULT_STARTUP_TIMEOUT).await
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn total_limit_is_256_kib_including_the_endpoint() {
 #[tokio::test(start_paused = true)]
 async fn absolute_deadline_does_not_reset_on_stderr_progress() {
     let (reader, mut writer) = tokio::io::duplex(1024);
-    let future = read(reader, Instant::now() + Duration::from_secs(20));
+    let future = read(reader, Instant::now(), DEFAULT_STARTUP_TIMEOUT);
     tokio::pin!(future);
     assert!(poll!(&mut future).is_pending());
     writer.write_all(b"first log\n").await.unwrap();
@@ -131,10 +131,34 @@ async fn absolute_deadline_does_not_reset_on_stderr_progress() {
 #[tokio::test(start_paused = true)]
 async fn delayed_endpoint_before_the_deadline_succeeds() {
     let (reader, mut writer) = tokio::io::duplex(1024);
-    let future = read(reader, Instant::now() + Duration::from_secs(20));
+    let future = read(reader, Instant::now(), DEFAULT_STARTUP_TIMEOUT);
     tokio::pin!(future);
     assert!(poll!(&mut future).is_pending());
     tokio::time::advance(Duration::from_secs(19)).await;
     writer.write_all(line(ENDPOINT).as_bytes()).await.unwrap();
     assert_eq!(future.await.unwrap(), ENDPOINT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_late_endpoint_requires_the_explicit_harness_budget() {
+    let (default_reader, _default_writer) = tokio::io::duplex(1024);
+    let (harness_reader, mut harness_writer) = tokio::io::duplex(1024);
+    let exec_ok = Instant::now();
+    let default = read(default_reader, exec_ok, DEFAULT_STARTUP_TIMEOUT);
+    let harness = read(harness_reader, exec_ok, Duration::from_secs(90));
+    tokio::pin!(default, harness);
+    assert!(poll!(&mut default).is_pending());
+    assert!(poll!(&mut harness).is_pending());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let std::task::Poll::Ready(result) = poll!(&mut default) else {
+        panic!("default deadline is not 20 seconds");
+    };
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(poll!(&mut harness).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    harness_writer
+        .write_all(line(ENDPOINT).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(harness.await.unwrap(), ENDPOINT);
 }
