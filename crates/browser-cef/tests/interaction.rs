@@ -274,9 +274,9 @@ document.getElementById("out").textContent = "confirm=" + kept + " prompt=" + na
     assert_eq!(
         page.take_dialogs(),
         [
-            r#"alert "Hello" (closed)"#,
-            r#"confirm "Keep?" (dismissed)"#,
-            r#"prompt "Name?" (dismissed)"#,
+            "alert (closed)",
+            "confirm (dismissed)",
+            "prompt (dismissed)",
         ]
     );
     assert!(page.take_dialogs().is_empty());

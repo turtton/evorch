@@ -130,8 +130,11 @@ outline cannot name, such as a canvas; refs stay the default.
   `beforeunload` lets the page go. Confirm and prompt dialogs are dismissed
   unless `browser_handle_dialog` answered them for the action that opened
   them, so nothing a page guards behind a confirmation runs unless the agent
-  asked. Each dialog is listed in the next result. An open dialog would block
-  the page and every further tool call on it, which is why none is held open.
+  asked. Each dialog is listed in the next result by its kind and what was
+  done, such as `confirm (dismissed)`, never with the page's own text. Known
+  limitation: the question a `confirm` or `prompt` asked is therefore not shown
+  to the agent. An open dialog would block the page and every further tool
+  call on it, which is why none is held open.
 - Chromium reaches the network only through a loopback proxy that evorch
   starts with it (`--proxy-server`, with `--proxy-bypass-list=<-loopback>` so
   loopback is not bypassed). The proxy applies the `web_fetch` rules to every

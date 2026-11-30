@@ -207,6 +207,9 @@ pub fn truncate(mut text: String, max: usize) -> String {
     text
 }
 
+/// Stands in for a notice line longer than [`MAX_TEXT_BYTES`]; it repeats no input.
+const OMITTED_NOTICE: &str = "(notice omitted: too long)";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notices {
     pub blocked: Vec<String>,
@@ -214,12 +217,19 @@ pub struct Notices {
 }
 
 impl Notices {
-    /// Bounds the lists and every entry to what the wire allows.
+    /// Bounds the lists to what the wire allows. A line over the limit is
+    /// replaced, not cut, so a partial line never reaches a reader.
     pub fn bounded(self) -> Self {
         let bound = |list: Vec<String>| {
             list.into_iter()
                 .take(MAX_NOTICES)
-                .map(|entry| truncate(entry, MAX_TEXT_BYTES))
+                .map(|entry| {
+                    if entry.len() > MAX_TEXT_BYTES {
+                        OMITTED_NOTICE.to_owned()
+                    } else {
+                        entry
+                    }
+                })
                 .collect()
         };
         Self {
@@ -818,5 +828,36 @@ fn dynamic_frame_rate_uses_the_same_one_to_sixty_fps_bound_and_no_body() {
         };
         assert_eq!(request.validate(0).is_ok(), valid);
         assert!(request.validate(1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod notices_tests {
+    use super::*;
+
+    #[test]
+    fn an_over_long_notice_is_replaced_by_a_fixed_line_not_cut() {
+        let exact = "a".repeat(MAX_TEXT_BYTES);
+        let over = "b".repeat(MAX_TEXT_BYTES + 1);
+        let multibyte = "é".repeat(MAX_TEXT_BYTES / 2 + 1);
+        let notices = Notices {
+            blocked: vec![over.clone(), "short".to_owned(), exact.clone()],
+            dialogs: vec!["first".to_owned(), multibyte, "last".to_owned()],
+        }
+        .bounded();
+        assert_eq!(notices.blocked, [OMITTED_NOTICE, "short", exact.as_str()]);
+        assert_eq!(notices.dialogs, ["first", OMITTED_NOTICE, "last"]);
+    }
+
+    #[test]
+    fn each_notice_list_keeps_its_first_entries_in_order() {
+        let list: Vec<String> = (0..MAX_NOTICES + 5).map(|n| n.to_string()).collect();
+        let notices = Notices {
+            blocked: list.clone(),
+            dialogs: list.clone(),
+        }
+        .bounded();
+        assert_eq!(notices.blocked, list[..MAX_NOTICES]);
+        assert_eq!(notices.dialogs, list[..MAX_NOTICES]);
     }
 }
