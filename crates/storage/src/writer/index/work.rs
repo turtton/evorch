@@ -748,11 +748,12 @@ fn pause_with(
 /// erase. Returns `false`, changing nothing, when `lease` is no longer held.
 pub(super) fn clear_wait_if_owner(
     conn: &Connection,
+    rt: &IndexRuntime,
     lease: &IndexLease,
-    now_ns: i64,
+    step_now_ns: i64,
 ) -> Result<bool, StorageError> {
     immediate(conn, |conn| {
-        if !lease::is_valid(conn, lease, now_ns)? {
+        if !lease::is_valid(conn, lease, rt.admission_now_ns(step_now_ns))? {
             return Ok(false);
         }
         wait::clear_since(conn)?;
@@ -846,7 +847,7 @@ fn wal_wait_step(
             && adjustment_phase(env.conn, rt)?.is_none()
             && next_work(env.conn)?.is_none()
         {
-            if !clear_wait_if_owner(env.conn, lease, rt.admission_now_ns(now_ns))? {
+            if !clear_wait_if_owner(env.conn, rt, lease, now_ns)? {
                 rt.ready = None;
                 return Ok(Some(Action::LeaseLost));
             }
@@ -874,9 +875,13 @@ fn wal_wait_step(
         || requests::earliest_wait_deadline(env.conn, waiting.since_ns, WAL_WAIT_LIMIT_NS)?
             .is_some_and(|deadline| now_ns >= deadline);
     let (deadline, expired, ended) = if expiry_due {
-        // Re-read the pending set after obtaining IMMEDIATE: a submission
-        // racing the read-only check must not be closed before its deadline.
-        immediate(env.conn, |conn| {
+        let Some(expiry) = immediate(env.conn, |conn| {
+            // A lock wait can outlive the lease or let a successor take over.
+            if !lease::is_valid(conn, lease, rt.admission_now_ns(now_ns))? {
+                return Ok(None);
+            }
+            // A submission racing the read-only check must not be closed
+            // before its deadline.
             let deadline = wait_deadline(conn, waiting.since_ns)?;
             let expired =
                 if requests::earliest_wait_deadline(conn, waiting.since_ns, WAL_WAIT_LIMIT_NS)?
@@ -898,8 +903,13 @@ fn wal_wait_step(
             if ended {
                 wait::clear_since(conn)?;
             }
-            Ok((deadline, expired, ended))
+            Ok(Some((deadline, expired, ended)))
         })?
+        else {
+            rt.ready = None;
+            return Ok(Some(Action::LeaseLost));
+        };
+        expiry
     } else {
         (deadline, 0, false)
     };
