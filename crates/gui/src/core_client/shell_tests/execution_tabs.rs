@@ -81,6 +81,87 @@ impl Screen {
     }
 }
 
+// Given: the default window on thr-1 with 0, 9, 10, 99, 100 and 1000 subagents
+// When: the right-hand top tab bar is drawn and each of its tabs is pressed in turn
+// Then: whatever the count, the four tabs do not overlap, lie inside the leaf without the
+//       tab bar scrolling, and each comes to the front when pressed; the whole name with the
+//       whole count stays the accessible name
+#[test]
+fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
+    let ids = [
+        ("Shell jobs tab", CoreTab::ShellJobs),
+        ("Working note tab", CoreTab::WorkingNote),
+        ("Teams tab", CoreTab::Feature(FeatureId::Teams)),
+    ];
+    for count in [0usize, 9, 10, 99, 100, 1000] {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            for index in 0..count {
+                let run: RunSummary = view(json!({"id": format!("run-1-{index}"),
+                    "thread": "thr-1", "parent_run": "run-1", "role": "worker",
+                    "phase": "done", "revision": "1"}));
+                shared.cache.runs.insert(run.id.as_str().into(), run);
+            }
+        }
+        screen.serve_execution(&|_| None);
+        let agents = format!("Subagents({count}) tab");
+        let execution = CoreTab::Feature(FeatureId::Execution);
+        let names = [(agents.as_str(), execution)]
+            .into_iter()
+            .chain(ids.iter().map(|(name, tab)| (*name, *tab)))
+            .collect::<Vec<_>>();
+        for front in std::iter::once(None).chain(names.iter().rev().map(Some)) {
+            if let Some((name, tab)) = front {
+                screen.harness.get_by_label(name).click();
+                screen.harness.run_steps(3);
+                assert_eq!(screen.front_of_leaf(*tab), *tab, "{count}: {name}");
+            }
+            let dock = &screen.harness.state().dock;
+            let path = dock.find_tab(&execution).unwrap();
+            let leaf = dock.leaf(path.node_path()).unwrap();
+            let (right, scroll) = (leaf.rect.right(), leaf.scroll);
+            assert_eq!(scroll, 0.0, "{count}: the tab bar scrolls");
+            let mut previous_right = f32::MIN;
+            for (name, _) in &names {
+                let rect = screen.harness.get_by_label(name).rect();
+                assert!(rect.left() > previous_right, "{count}: {name} overlaps");
+                assert!(
+                    rect.right() <= right,
+                    "{count}: {name} sticks out: {rect:?}"
+                );
+                previous_right = rect.right();
+            }
+        }
+    }
+}
+
+// Given: the default window, where Subagents is in front of Shell jobs and Working note
+// When: the menu of the Shell jobs tab, which is not in front, is opened and Eject chosen
+// Then: Shell jobs is in a window of its own, as any other tab can be
+#[test]
+fn a_tab_behind_the_front_one_can_still_be_moved_to_a_window() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.serve_execution(&|_| None);
+    let execution = CoreTab::Feature(FeatureId::Execution);
+    assert_eq!(screen.front_of_leaf(CoreTab::ShellJobs), execution);
+
+    screen
+        .harness
+        .get_by_label("Shell jobs tab")
+        .click_secondary();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Eject").click();
+    screen.harness.run_steps(3);
+
+    let dock = &screen.harness.state().dock;
+    let path = dock.find_tab(&CoreTab::ShellJobs).unwrap();
+    assert!(
+        !path.surface.is_main(),
+        "Shell jobs stayed on the main surface"
+    );
+}
+
 // Given: the default window on thr-1
 // When: the right-hand top tab bar is read, and each of its tabs is pressed in turn
 // Then: Subagents, Shell jobs, Working note and Teams follow each other under the short

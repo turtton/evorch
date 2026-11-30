@@ -319,6 +319,9 @@ pub fn feature_icon(feature: FeatureId) -> &'static str {
     }
 }
 
+/// The gap before a compact tab; the others keep the theme's `TAB_GAP`.
+const COMPACT_TAB_GAP: f32 = 1.0;
+
 /// The four tabs of the right-hand top leaf. They are drawn without their icon, and with
 /// a × only while in front, so that all of them fit the default width of that column.
 fn is_compact(tab: CoreTab) -> bool {
@@ -415,7 +418,14 @@ impl Viewer<'_, '_> {
             CoreTab::ShellJobs => (icons::TERMINAL, "Jobs"),
             CoreTab::WorkingNote => (icons::NOTEPAD, "Note"),
             CoreTab::Feature(FeatureId::Execution) => {
-                let title = format!("Agents({})", self.subagent_count());
+                // The count is cut at 9+ so that the title keeps one width; the whole
+                // count is in the tab's accessible name and tooltip.
+                let count = self.subagent_count();
+                let title = if count > 9 {
+                    "Agents 9+".to_owned()
+                } else {
+                    format!("Agents {count}")
+                };
                 return (feature_icon(FeatureId::Execution), Cow::Owned(title));
             }
             CoreTab::Feature(feature) => (feature_icon(feature), self.title_of(feature)),
@@ -535,11 +545,12 @@ impl TabViewer for Viewer<'_, '_> {
 
     fn title(&mut self, tab: &mut CoreTab) -> egui::WidgetText {
         let (icon, title) = self.label(*tab);
-        let title = if is_compact(*tab) {
-            title.into_owned()
-        } else {
-            icons::with_icon(icon, &*title)
-        };
+        if is_compact(*tab) {
+            // No icon and no "• " prefix: attention never reaches these tabs, and the
+            // prefix would widen the tab past the column.
+            return title.into_owned().into();
+        }
+        let title = icons::with_icon(icon, &*title);
         // egui_dock paints the title without a widget, so the prefix never reaches the
         // tab's accessible name, which `on_tab_button` sets from the plain label.
         tab_attention::tab_title(title, self.attention(*tab))
@@ -550,7 +561,15 @@ impl TabViewer for Viewer<'_, '_> {
         tab: &CoreTab,
         global_style: &egui_dock::TabStyle,
     ) -> Option<egui_dock::TabStyle> {
-        tab_attention::tab_style(global_style, self.attention(*tab))
+        let style = tab_attention::tab_style(global_style, self.attention(*tab));
+        if !is_compact(*tab) {
+            return style;
+        }
+        // The tab drawn after another leaves this gap before it: one pixel less than the
+        // others keeps the four tabs' titles, with a count, in the column.
+        let mut style = style.unwrap_or_else(|| global_style.clone());
+        style.spacing = COMPACT_TAB_GAP;
+        Some(style)
     }
 
     fn on_tab_button(&mut self, tab: &mut CoreTab, response: &egui::Response) {
@@ -697,32 +716,36 @@ impl TabViewer for Viewer<'_, '_> {
         }
     }
 
+    // Whether the × is drawn, which also decides the tab's menu entry and middle-click
+    // close. The four compact tabs carry it only while in front, to fit their column.
     fn is_closeable(&self, tab: &CoreTab) -> bool {
-        if is_compact(*tab) && !self.fronts.contains(tab) {
-            return false;
-        }
-        matches!(
-            tab,
-            CoreTab::Feature(_)
-                | CoreTab::Plan
-                | CoreTab::ShellJobs
-                | CoreTab::WorkingNote
-                | CoreTab::Run(_)
-                | CoreTab::Diff
-                | CoreTab::Terminal
-                | CoreTab::File(_)
-        )
+        is_movable(tab) && (!is_compact(*tab) || self.fronts.contains(tab))
     }
 
     // A tab that cannot be closed stays on the main surface, so a saved layout always
-    // has a main surface to restore.
+    // has a main surface to restore. Whether it is in front does not matter here.
     fn allowed_in_windows(&self, tab: &mut CoreTab) -> bool {
-        self.is_closeable(tab)
+        is_movable(tab)
     }
 
     fn scroll_bars(&self, _tab: &CoreTab) -> [bool; 2] {
         [false, false]
     }
+}
+
+/// Whether a tab may be closed and moved to a window of its own.
+fn is_movable(tab: &CoreTab) -> bool {
+    matches!(
+        tab,
+        CoreTab::Feature(_)
+            | CoreTab::Plan
+            | CoreTab::ShellJobs
+            | CoreTab::WorkingNote
+            | CoreTab::Run(_)
+            | CoreTab::Diff
+            | CoreTab::Terminal
+            | CoreTab::File(_)
+    )
 }
 
 /// The projects and threads of the snapshot, drawn while the workspace feature is not
