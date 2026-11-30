@@ -305,6 +305,15 @@ impl Ask {
     }
 }
 
+fn assert_label_is_on_thr_7_row(screen: &Screen, label: &str) {
+    let title = screen.harness.get_by_label("Migrate the lane table").rect();
+    let label = screen.harness.get_by_label(label).rect();
+    assert!(
+        title.top() < label.center().y && label.center().y < title.bottom(),
+        "label is not on thr-7's row: title={title:?}, label={label:?}"
+    );
+}
+
 // Given: thr-7, whose children are folded, with lane "Lane 1" and, under that lane, "Lane 2"
 //        that waits for an approval, or for an answer; Lane 1's list is hidden
 // When: the sidebar is drawn
@@ -335,7 +344,7 @@ fn a_folded_thread_shows_what_a_limited_lane_below_its_child_asks(ask: Ask) {
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Lane 1").is_none());
     assert!(screen.harness.query_by_label("↳ Lane 2").is_none());
-    screen.harness.get_by_label(&ask.hidden_note());
+    assert_label_is_on_thr_7_row(&screen, &ask.hidden_note());
 }
 
 // Given: the archived thr-5 with seven lanes and the lane list the person hid
@@ -633,7 +642,7 @@ fn a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask: Ask) {
     });
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());
-    screen.harness.get_by_label(&hidden_note);
+    assert_label_is_on_thr_7_row(&screen, &hidden_note);
 
     screen.harness.get_by_label("See more (2)").click();
     screen.harness.run_steps(2);
@@ -651,5 +660,5 @@ fn a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask: Ask) {
     screen.harness.run_steps(2);
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());
-    screen.harness.get_by_label(&hidden_note);
+    assert_label_is_on_thr_7_row(&screen, &hidden_note);
 }
