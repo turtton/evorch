@@ -201,13 +201,12 @@ impl SettingsFeature {
                 {
                     chosen = Some(FooterAction::Reread);
                 }
+                let notice = modal.review_notice();
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(modal::UNCONFIRMED).color(palette().WARNING_FG),
-                    )
-                    .truncate(),
+                    egui::Label::new(egui::RichText::new(&notice).color(palette().WARNING_FG))
+                        .truncate(),
                 )
-                .on_hover_text(modal::UNCONFIRMED);
+                .on_hover_text(&notice);
             } else if !self.status.is_empty() {
                 ui.add(egui::Label::new(self.status.as_str()).truncate())
                     .on_hover_text(&self.status);
