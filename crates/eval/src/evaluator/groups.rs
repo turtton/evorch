@@ -494,12 +494,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
         "candidate": group
             .candidate
             .present()
-            .map(|overlay| {
-                crate::safe::text(&overlay.text)
-                    .chars()
-                    .take(super::ANALYSIS_CHARS)
-                    .collect::<String>()
-            }),
+            .map(|overlay| overlay.text.chars().take(super::ANALYSIS_CHARS).collect::<String>()),
         "evaluations": evaluations,
         "note": "read one evaluation in full with eval_report and its dir",
     });
