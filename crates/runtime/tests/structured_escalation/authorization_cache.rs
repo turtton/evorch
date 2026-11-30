@@ -92,3 +92,126 @@ async fn explicit_shell_review_keeps_the_wire_prefix_and_reuses_the_input_cache(
         assert_eq!(pair[1].1, pair[0].0);
     }
 }
+
+#[tokio::test]
+async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache() {
+    use config::EscalationApproval::{Auto, Yolo};
+    use event_bus::{LifecycleEvent, ToolEvent};
+
+    const FIRST: &str = "https://100.64.0.1/first";
+    const SECOND: &str = "https://100.64.0.2/second";
+    let tool = |id: &str, url: &str| {
+        ScriptedResponse::tool_call(
+            id,
+            MODEL,
+            0,
+            id,
+            "web_fetch",
+            [json!({"url":url}).to_string()],
+        )
+    };
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            tool("first", FIRST),
+            ScriptedResponse::text_stream("review", MODEL, [APPROVE]),
+            ScriptedResponse::text_stream("first-done", MODEL, ["first done"]),
+            tool("second", SECOND),
+            ScriptedResponse::text_stream("second-done", MODEL, ["second done"]),
+        ],
+        vec![MODEL.to_owned()],
+    );
+    let harness = harness(&mock.base_url(), false, Duration::from_secs(5));
+    let mut events = harness.bus.subscribe();
+    let executor = Arc::new(
+        tools::ToolExecutor::new(harness.bus.clone())
+            .with_web_tools()
+            .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let storage_config = storage::StorageConfig {
+        db_path: dir.path().join("events.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(storage_config.clone()).unwrap();
+    let runtime = AgentRuntime::new(harness.bus, executor, harness.model)
+        .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap());
+    runtime.set_sandbox_escalation(Auto, false);
+    let config = RunConfig {
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        ..RunConfig::default()
+    };
+    let run = runtime
+        .delegate_chat(
+            "mode-switch",
+            Role::WebResearcher,
+            format!("Fetch {FIRST}."),
+            config.clone(),
+        )
+        .unwrap();
+    let mut usage = Vec::new();
+    for turn in 0..2 {
+        loop {
+            match events.recv().await.unwrap().kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    streaming: true,
+                    input_tokens,
+                    cache_read_tokens,
+                    ..
+                }) => usage.push((input_tokens, cache_read_tokens)),
+                EventKind::Tool(ToolEvent::ApprovalRequested { .. }) => {
+                    panic!("unexpected user approval")
+                }
+                EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. })
+                    if run_id == run.to_string() =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if turn == 0 {
+            runtime.set_sandbox_escalation(Yolo, false);
+            runtime
+                .continue_goal(run, format!("Now fetch {SECOND}."), config.clone())
+                .unwrap();
+        }
+    }
+    runtime.stop(run, runtime::StopScope::Subtree).unwrap();
+    runtime.wait(run).await.unwrap();
+    let requests: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(requests.len(), 5, "no review request in yolo");
+    assert_review_schema(&requests[1]["response_format"], false);
+    let main = [&requests[0], &requests[2], &requests[3], &requests[4]];
+    for pair in main.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, pair[0], pair[1]).unwrap();
+    }
+    for (request, id, marker) in [
+        (main[1], "first", "100.64.0.1"),
+        (main[3], "second", "100.64.0.2"),
+    ] {
+        let result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap();
+        let content = result["content"].as_str().unwrap();
+        assert!(
+            content.contains("遮断対象 IP") && content.contains(marker),
+            "{content}"
+        );
+    }
+    assert_eq!(usage.len(), main.len());
+    assert_eq!(usage[0].1, 0);
+    for pair in usage.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
+}

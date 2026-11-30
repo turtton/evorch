@@ -625,7 +625,7 @@ impl PageAgent {
             .map(|file| file.rsplit('/').next().unwrap_or(file))
             .collect();
         self.act(format!("upload {reference} {names:?}"), async {
-            let node = self.node(reference)?;
+            let (node, _) = self.file_input(reference).await?;
             self.target
                 .call(
                     "DOM.setFileInputFiles",
@@ -640,6 +640,26 @@ impl PageAgent {
     /// Where files uploaded to the ref would go: the URL of the document that
     /// holds the file input (a frame may differ from the page) and of the page.
     pub async fn upload_target(&self, reference: &str) -> Result<UploadTarget, AgentError> {
+        let (_, frame_url) = self.file_input(reference).await?;
+        let page = self
+            .target
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": "location.href", "returnByValue": true}),
+            )
+            .await?;
+        let page_url = page
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| response("Runtime.evaluate", "missing location"))?
+            .to_owned();
+        Ok(UploadTarget {
+            page_url,
+            frame_url,
+        })
+    }
+
+    async fn file_input(&self, reference: &str) -> Result<(i64, String), AgentError> {
         let node = self.node(reference)?;
         let object = self
             .target
@@ -665,22 +685,7 @@ impl PageAgent {
             .and_then(Value::as_str)
             .ok_or_else(|| AgentError::Refused(format!("{reference} is not a file input")))?
             .to_owned();
-        let page = self
-            .target
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": "location.href", "returnByValue": true}),
-            )
-            .await?;
-        let page_url = page
-            .pointer("/result/value")
-            .and_then(Value::as_str)
-            .ok_or_else(|| response("Runtime.evaluate", "missing location"))?
-            .to_owned();
-        Ok(UploadTarget {
-            page_url,
-            frame_url,
-        })
+        Ok((node, frame_url))
     }
 
     async fn select_values(&self, reference: &str, values: &[String]) -> Result<(), AgentError> {
@@ -1089,9 +1094,28 @@ mod tests {
         page.snapshot().await.unwrap();
         lock(&target.calls).clear();
 
+        lock(&target.responses)
+            .insert("Runtime.callFunctionOn", json!({"result": {"value": null}}));
+        assert!(matches!(
+            page.upload_files("e7", &files).await,
+            Err(AgentError::Refused(_))
+        ));
+        assert!(
+            !lock(&target.calls)
+                .iter()
+                .any(|(method, _)| method == "DOM.setFileInputFiles")
+        );
+        lock(&target.responses).insert(
+            "Runtime.callFunctionOn",
+            json!({"result": {"value": "https://forms.test/upload"}}),
+        );
         page.upload_files("e7", &files).await.unwrap();
 
-        let calls = lock(&target.calls).clone();
+        let calls: Vec<_> = lock(&target.calls)
+            .iter()
+            .filter(|(method, _)| method == "DOM.setFileInputFiles")
+            .cloned()
+            .collect();
         assert_eq!(
             calls,
             [(

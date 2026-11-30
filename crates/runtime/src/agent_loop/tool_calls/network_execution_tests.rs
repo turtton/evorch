@@ -1,0 +1,424 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use browser::agent::{AgentError, CdpTarget, PageAgent, PageProvider};
+use config::EscalationApproval::{Auto, Off, User, Yolo};
+use providers::{ContentBlock, Message, Role as MessageRole};
+use sandbox::{
+    ApprovalPolicy, SandboxBoundary,
+    approval::{ApprovalProvenance, ApprovalRegistry},
+};
+use serde_json::json;
+use tools::{Permissions, Tool, ToolError, ToolExecutor};
+
+use super::*;
+
+const URL: &str = "https://example.test/document";
+
+// Stand-in at the fetch execution boundary; the real network guard has its own tests.
+struct Fetch(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Tool for Fetch {
+    fn name(&self) -> &str {
+        "web_fetch"
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object", "required":["url"]})
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::network()
+    }
+    async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        assert_eq!(input["url"], URL);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolResult::success("fetch fixture"))
+    }
+}
+
+struct Target {
+    effects: Arc<AtomicUsize>,
+    file_input: bool,
+}
+
+#[async_trait::async_trait]
+impl CdpTarget for Target {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, AgentError> {
+        Ok(match method {
+            "DOM.resolveNode" => json!({"object":{"objectId":"input-node"}}),
+            "Runtime.callFunctionOn" => {
+                json!({"result":{"value":self.file_input.then_some("https://forms.example.test/receive?step=2")}})
+            }
+            "Runtime.evaluate" => json!({"result":{"value":URL}}),
+            "Accessibility.getFullAXTree" => json!({"nodes":[{
+                "nodeId":"1", "role":{"value":"button"}, "name":{"value":"File"}, "backendDOMNodeId":7
+            }]}),
+            "DOM.setFileInputFiles" => {
+                assert_eq!(params["backendNodeId"], 7);
+                assert_eq!(params["files"].as_array().unwrap().len(), 1);
+                self.effects.fetch_add(1, Ordering::SeqCst);
+                json!({})
+            }
+            _ => json!({}),
+        })
+    }
+
+    async fn navigate(&self, url: &str) -> Result<(), AgentError> {
+        assert_eq!(url, URL);
+        self.effects.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct Page(Arc<PageAgent>);
+
+#[async_trait::async_trait]
+impl PageProvider for Page {
+    async fn page(&self, _: &str) -> Result<Arc<PageAgent>, AgentError> {
+        Ok(self.0.clone())
+    }
+    async fn open_page(&self, _: &str) -> Option<Arc<PageAgent>> {
+        Some(self.0.clone())
+    }
+    async fn close(&self, _: &str) -> bool {
+        false
+    }
+    fn release(&self, _: &str) {}
+}
+
+struct Execution {
+    state: LoopState,
+    runtime: crate::AgentRuntime,
+    _cancel: watch::Sender<crate::RunInterrupt>,
+    effects: Arc<AtomicUsize>,
+    model: Arc<ScriptedModel>,
+    workspace: tempfile::TempDir,
+}
+
+impl Execution {
+    async fn new(
+        verdict: Option<bool>,
+        file_input: bool,
+        boundary: bool,
+        policy: ApprovalPolicy,
+    ) -> Self {
+        let (runtime, mut state, cancel) = fixture();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let model = Arc::new(ScriptedModel::new(verdict.map(|approve| Ok(text_response(
+            &json!({"approve":approve,"reason":"test verdict","risk_level":"low","authorization_level":"high"}).to_string(),
+            FinishReason::Stop,
+        )))));
+        state.shared.model = model.clone();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("report.txt"), "safe text").unwrap();
+        let page = Arc::new(PageAgent::new(Arc::new(Target {
+            effects: effects.clone(),
+            file_input,
+        })));
+        page.snapshot().await.unwrap();
+        let mut executor = ToolExecutor::new(runtime.shared.bus.clone())
+            .with_policy(policy)
+            .with_browser_provider(
+                Arc::new(Page(page)),
+                tools::tools::BrowserToolOptions::default(),
+            );
+        if boundary {
+            executor.set_file_boundary(&SandboxBoundary::new(workspace.path().to_path_buf()));
+        }
+        executor.register(Arc::new(Fetch(effects.clone()))).unwrap();
+        state.shared.executor = Arc::new(executor);
+        state.policy = runtime.execution_policy(crate::Role::WebResearcher);
+        state
+            .transition(event_bus::AgentRunPhase::Running, None)
+            .unwrap();
+        Self {
+            state,
+            runtime,
+            _cancel: cancel,
+            effects,
+            model,
+            workspace,
+        }
+    }
+
+    async fn invoke(
+        &mut self,
+        name: &str,
+        input: Value,
+        human: Option<bool>,
+        change_pending: bool,
+    ) -> (bool, Vec<event_bus::Event>) {
+        let id = format!("call-{}", self.state.context.messages.len());
+        self.state.context.push_assistant(Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.into(),
+                input: input.clone(),
+            }],
+        });
+        let mut events = self.runtime.shared.bus.subscribe();
+        let invocation = crate::AgentInvocationContext::default();
+        let mut log = Vec::new();
+        {
+            let work = self.state.execute_tools(
+                vec![(id.clone(), name.into(), input)],
+                &invocation,
+                &*self.model,
+            );
+            tokio::pin!(work);
+            if let Some(approve) = human {
+                loop {
+                    tokio::select! {
+                        _ = &mut work => panic!("completed before {name} confirmation"),
+                        event = events.recv() => {
+                            let event = event.unwrap();
+                            if let EventKind::Tool(ToolEvent::ApprovalRequested { call_id, tool_name, input, .. }) = &event.kind {
+                                assert_eq!(tool_name, name);
+                                assert_eq!(self.effects.load(Ordering::SeqCst), 0);
+                                if name == "browser_upload_file" {
+                                    assert_eq!(input.as_ref().unwrap(), &json!({"frame_origin":"https://forms.example.test","files":[{"file_name":"report.txt","bytes":9}]}));
+                                }
+                                if change_pending {
+                                    self.runtime.set_sandbox_escalation(Off, false);
+                                }
+                                ApprovalRegistry::for_bus(&self.runtime.shared.bus)
+                                    .resolve_presented(call_id, approve, ApprovalProvenance::CLI).unwrap();
+                                log.push(event);
+                                break;
+                            }
+                            log.push(event);
+                        }
+                    }
+                }
+            }
+            assert!(work.await);
+        }
+        log.extend(events.drain_pending_snapshot());
+        let results: Vec<_> = self
+            .state
+            .context
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    is_error,
+                    ..
+                } if *tool_call_id == id => Some(!is_error),
+                _ => None,
+            })
+            .collect();
+        let [result] = results.as_slice() else {
+            panic!("missing or duplicate result for {id}: {log:?}")
+        };
+        (*result, log)
+    }
+
+    async fn finish(self) {
+        let run = self.state.task.run_id;
+        self.runtime.cancel(run).unwrap();
+        self.runtime.wait(run).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_web_call_uses_only_its_selected_route() {
+    for name in ["web_fetch", "browser_navigate", "browser_upload_file"] {
+        for (mode, verdict, human, expected) in [
+            (Yolo, None, None, true),
+            (Off, None, None, false),
+            (User, None, Some(true), true),
+            (User, None, Some(false), false),
+            (Auto, Some(true), None, true),
+            (Auto, Some(false), None, false),
+        ] {
+            let mut fixture =
+                Execution::new(verdict, true, true, ApprovalPolicy::allow_all()).await;
+            fixture.runtime.set_sandbox_escalation(mode, true);
+            let input = if name == "browser_upload_file" {
+                json!({"ref":"e7","paths":[fixture.workspace.path().join("report.txt")]})
+            } else {
+                json!({"url":URL})
+            };
+            let (ok, events) = fixture.invoke(name, input, human, false).await;
+            assert_eq!(ok, expected, "{name}/{mode:?}: {events:?}");
+            assert_eq!(
+                fixture.effects.load(Ordering::SeqCst),
+                usize::from(expected)
+            );
+            let requests = fixture.model.observed().await;
+            assert_eq!(requests.len(), usize::from(mode == Auto));
+            if let Some(sent) = requests.first() {
+                let payload = serde_json::to_string(sent).unwrap();
+                assert!(payload.contains(name));
+                assert!(payload.contains(if name == "browser_upload_file" {
+                    "forms.example.test"
+                } else {
+                    URL
+                }));
+            }
+            let approvals = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        EventKind::Tool(
+                            ToolEvent::ApprovalRequested { .. }
+                                | ToolEvent::ApprovalResolved { .. }
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(approvals, 2 * usize::from(human.is_some()));
+            let audits: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    if let EventKind::Diagnostic(diagnostic) = &event.kind
+                        && diagnostic.code == diagnostic_codes::TOOL_CALL_ACCESS
+                    {
+                        Some(diagnostic)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let [audit] = audits.as_slice() else {
+                panic!("one access decision");
+            };
+            assert_eq!(
+                audit.run_id.as_deref(),
+                Some(fixture.state.task.run_id.to_string().as_str())
+            );
+            assert!(
+                audit
+                    .call_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("call-"))
+            );
+            let audit: Value = serde_json::from_str(&audit.detail).unwrap();
+            assert_eq!(audit["decision"], if expected { "allow" } else { "deny" });
+            assert_eq!(
+                audit["reviewer"],
+                match mode {
+                    Auto => "auto_review",
+                    User => "user_review",
+                    Off | Yolo => "escalation_mode",
+                }
+            );
+            fixture.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_browser_page_can_be_read_without_review_even_in_off_mode() {
+    for mode in [Auto, Off] {
+        let mut fixture = Execution::new(None, true, true, ApprovalPolicy::allow_all()).await;
+        fixture.runtime.set_sandbox_escalation(mode, false);
+        let (ok, events) = fixture
+            .invoke("browser_snapshot", json!({}), None, false)
+            .await;
+        assert!(ok);
+        assert!(fixture.model.observed().await.is_empty());
+        assert!(!events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+        )));
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn policy_ask_remains_independent_and_stale_mode_approval_cannot_dispatch() {
+    for ask in [true, false] {
+        let policy = ApprovalPolicy::allow_all().with_override(
+            "web_fetch",
+            if ask {
+                PolicyDecision::Ask
+            } else {
+                PolicyDecision::AutoAllow
+            },
+        );
+        let mut fixture = Execution::new(None, true, false, policy).await;
+        fixture
+            .runtime
+            .set_sandbox_escalation(if ask { Yolo } else { User }, false);
+        let (ok, _) = fixture
+            .invoke("web_fetch", json!({"url":URL}), Some(true), !ask)
+            .await;
+        assert_eq!(ok, ask);
+        assert_eq!(fixture.effects.load(Ordering::SeqCst), usize::from(ask));
+        assert!(fixture.model.observed().await.is_empty());
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn yolo_cannot_override_web_or_upload_safeguards() {
+    for case in [
+        "role",
+        "disabled",
+        "policy",
+        "non_input",
+        "outside",
+        "no_boundary",
+        "directory",
+        "oversize",
+        "credential",
+    ] {
+        let policy = ApprovalPolicy::allow_all().with_override(
+            "browser_upload_file",
+            if case == "policy" {
+                PolicyDecision::Deny
+            } else {
+                PolicyDecision::AutoAllow
+            },
+        );
+        let mut fixture =
+            Execution::new(None, case != "non_input", case != "no_boundary", policy).await;
+        fixture.runtime.set_sandbox_escalation(Yolo, false);
+        if case == "role" {
+            fixture.state.policy = fixture.runtime.execution_policy(crate::Role::Worker);
+        }
+        if case == "disabled" {
+            fixture.runtime.set_web_tools_enabled(false);
+        }
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let path = match case {
+            "outside" => outside.path().to_owned(),
+            "directory" => fixture.workspace.path().to_owned(),
+            "oversize" => {
+                let path = fixture.workspace.path().join("oversize");
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(32 * 1024 * 1024 + 1)
+                    .unwrap();
+                path
+            }
+            "credential" => {
+                let path = fixture.workspace.path().join("credential");
+                let marker = ["-----BEGIN", "PRIVATE KEY-----\n"].join(" ");
+                std::fs::write(&path, marker).unwrap();
+                path
+            }
+            _ => fixture.workspace.path().join("report.txt"),
+        };
+        let (ok, events) = fixture
+            .invoke(
+                "browser_upload_file",
+                json!({"ref":"e7","paths":[path]}),
+                None,
+                false,
+            )
+            .await;
+        assert!(!ok, "{case}: {events:?}");
+        assert_eq!(fixture.effects.load(Ordering::SeqCst), 0, "{case}");
+        assert!(fixture.model.observed().await.is_empty());
+        assert!(!events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+        )));
+        fixture.finish().await;
+    }
+}

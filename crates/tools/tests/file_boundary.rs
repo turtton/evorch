@@ -823,6 +823,8 @@ impl browser::agent::CdpTarget for UploadPage {
                 "nodeId": "1", "role": {"value": "button"}, "name": {"value": "Choose file"},
                 "backendDOMNodeId": 5
             }]}),
+            "DOM.resolveNode" => json!({"object": {"objectId": "file-input"}}),
+            "Runtime.callFunctionOn" => json!({"result": {"value": "https://example.test/form"}}),
             _ => json!({}),
         })
     }

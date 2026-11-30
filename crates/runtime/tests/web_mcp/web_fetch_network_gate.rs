@@ -34,14 +34,22 @@ fn disabled_web_tools_and_per_tool_deny_each_block_execution() {
 }
 
 #[test]
-fn fetch_always_requires_per_call_review() {
+fn fetch_review_is_distinct_from_policy_ask() {
     let role = RoleCapabilities::new(["web_fetch"], false);
-    for per_tool in [PolicyDecision::AutoAllow, PolicyDecision::Ask] {
-        assert!(matches!(
-            judge_web_network_access(&role, "TestRole", "web_fetch", per_tool, true),
-            NetworkAccessDecision::Ask { .. },
-        ));
-    }
+    assert_eq!(
+        judge_web_network_access(
+            &role,
+            "TestRole",
+            "web_fetch",
+            PolicyDecision::AutoAllow,
+            true
+        ),
+        NetworkAccessDecision::Review(runtime::network::WebCallReview::Fetch),
+    );
+    assert!(matches!(
+        judge_web_network_access(&role, "TestRole", "web_fetch", PolicyDecision::Ask, true),
+        NetworkAccessDecision::Ask { .. },
+    ));
 }
 
 #[test]

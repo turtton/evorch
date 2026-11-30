@@ -24,6 +24,7 @@ use crate::{ExecutionPolicy, InterruptKind, META_OPS, is_meta_op, meta, rules};
 mod ledger_events;
 mod lifecycle;
 mod mcp_scope;
+mod network_gate;
 
 #[cfg(test)]
 mod finish_tests;
@@ -642,7 +643,7 @@ enum NetworkGate {
     /// ツール実行へ進む。
     Proceed,
     /// 実行せず、エラー結果をツール結果として履歴に積む。
-    Reject(ToolResult),
+    Reject(Box<ToolResult>),
     /// run がキャンセル済み (`finish_cancelled` 呼び出し済み)。
     Cancelled,
     Shutdown(sandbox::approval::ApprovalShutdown),
@@ -923,7 +924,7 @@ impl LoopState {
                         Some(Err(error)) => ReadyCall::Invalid(error),
                         Some(Ok(call)) => match self.gate_network_tool(&name, &id, &input).await {
                             NetworkGate::Cancelled => return false,
-                            NetworkGate::Reject(result) => ReadyCall::Rejected(result),
+                            NetworkGate::Reject(result) => ReadyCall::Rejected(*result),
                             NetworkGate::Shutdown(proof) => ReadyCall::ApprovalShutdown {
                                 proof: Box::new(proof),
                                 joined: None,
@@ -1665,279 +1666,6 @@ impl LoopState {
 
     fn shared_call(&self, call: &BatchCall) -> bool {
         shares_wave(&self.shared.executor, &call.name)
-    }
-
-    /// Network tools are gated by role and tool policy. Fetch also reviews the actual input.
-    async fn gate_network_tool(&mut self, name: &str, call_id: &str, input: &Value) -> NetworkGate {
-        let Some(permissions) = self.shared.executor.tool_permissions(name) else {
-            return NetworkGate::Proceed;
-        };
-        if !permissions.network {
-            return NetworkGate::Proceed;
-        }
-        let per_tool = self
-            .shared
-            .executor
-            .classify_tool(name)
-            .unwrap_or(PolicyDecision::Deny);
-        let decision = if self.shared.executor.requires_scope_gate(name) {
-            self.mcp_scope_decision(name)
-        } else {
-            judge_web_network_access(
-                &self.policy.capabilities,
-                &self.policy.role_name,
-                name,
-                per_tool,
-                self.runtime()
-                    .is_some_and(|runtime| runtime.web_tools_enabled()),
-            )
-        };
-        match decision {
-            NetworkAccessDecision::Allow => {
-                self.audit_network_call(name, call_id, input, "allow", "tool_policy", "");
-                NetworkGate::Proceed
-            }
-            NetworkAccessDecision::Deny { reason } => {
-                if self.shared.executor.requires_scope_gate(name) {
-                    self.emit_mcp_scope_denial(name, call_id, &reason);
-                }
-                self.reject_network_call(name, call_id, input, "tool_policy", &reason)
-            }
-            NetworkAccessDecision::Ask { mut reason } => {
-                if crate::network::reviews_each_call(name) && per_tool == PolicyDecision::AutoAllow
-                {
-                    // Stored facts only: a web or upload review never waits for gh or git.
-                    let pull_request_service = self
-                        .runtime()
-                        .and_then(|runtime| runtime.shared.pull_requests.get().cloned());
-                    let pull_requests = crate::escalation_review::PullRequestInput::snapshot(
-                        pull_request_service.as_ref(),
-                        &self.task.run_id.to_string(),
-                    )
-                    .await;
-                    let context = self
-                        .runtime()
-                        .and_then(|runtime| {
-                            runtime
-                                .shared
-                                .review_runs
-                                .lock()
-                                .ok()
-                                .and_then(|runs| runs.get(&self.task.run_id).cloned())
-                        })
-                        .and_then(|run| {
-                            crate::escalation_review::review_context_with_facts(
-                                run,
-                                self.shared.rules.as_deref(),
-                                pull_requests.facts.clone(),
-                            )
-                            .ok()
-                        });
-                    let (context, stamp) = match context {
-                        Some((context, stamp)) => {
-                            let sink = crate::escalation_review::ManifestSink::new(
-                                Arc::clone(&self.shared.bus),
-                                &self.task.run_id.to_string(),
-                                None,
-                                Some(call_id.to_owned()),
-                            );
-                            (Some(context.recorded_to(sink)), Some(stamp))
-                        }
-                        None => (None, None),
-                    };
-                    let reviewer = crate::escalation_review::QuickModelReviewer::new(Arc::clone(
-                        &self.shared.model,
-                    ));
-                    let review_run_id = self.task.run_id.to_string();
-                    let executor = Arc::clone(&self.shared.executor);
-                    let review = async {
-                        if name != crate::network::UPLOAD_TOOL {
-                            return reviewer
-                                .review_web_request(&review_run_id, name, input, context)
-                                .await;
-                        }
-                        match executor.browser_upload_review(&review_run_id, input).await {
-                            Ok(upload) => {
-                                reviewer
-                                    .review_upload(&review_run_id, upload, context)
-                                    .await
-                            }
-                            Err(reason) => {
-                                Ok(crate::escalation_review::ReviewVerdict::Deny { reason })
-                            }
-                        }
-                    };
-                    let verdict = tokio::select! {
-                        biased;
-                        changed = self.channels.cancel_rx.changed() => {
-                            if changed.is_ok() && let Some(kind) = self.interrupted() {
-                                self.finish_interrupted(kind);
-                                return NetworkGate::Cancelled;
-                            }
-                            return self.reject_network_call(name, call_id, input, "auto_review", "review was interrupted");
-                        }
-                        verdict = review => verdict,
-                    };
-                    match verdict {
-                        Ok(crate::escalation_review::ReviewVerdict::Approve) => {
-                            let link_holds = pull_requests
-                                .anchor
-                                .still_holds(
-                                    pull_request_service.as_ref(),
-                                    &self.task.run_id.to_string(),
-                                )
-                                .await;
-                            // Read last: evidence that arrived while the link was checked
-                            // must still void this approval.
-                            let current = self.runtime().and_then(|runtime| {
-                                runtime.shared.review_runs.lock().ok().and_then(|runs| {
-                                    runs.get(&self.task.run_id).map(|run| run.stamp())
-                                })
-                            });
-                            if !link_holds
-                                || !matches!((stamp, current), (Some(expected), Some(current))
-                                    if current.synced && current == expected)
-                            {
-                                return self.reject_network_call(
-                                    name,
-                                    call_id,
-                                    input,
-                                    "auto_review",
-                                    "review context changed during review",
-                                );
-                            }
-                            self.audit_network_call(
-                                name,
-                                call_id,
-                                input,
-                                "allow",
-                                "auto_review",
-                                "approved",
-                            );
-                            return NetworkGate::Proceed;
-                        }
-                        // A critical-risk approval is the user's decision: fall
-                        // through to the human approval below.
-                        Ok(crate::escalation_review::ReviewVerdict::RequiresUser {
-                            reason: critical,
-                        }) => reason = critical,
-                        Ok(crate::escalation_review::ReviewVerdict::Deny { reason: error }) => {
-                            return self.reject_network_call(
-                                name,
-                                call_id,
-                                input,
-                                "auto_review",
-                                &error,
-                            );
-                        }
-                        Err(error) => {
-                            let error = error.to_string();
-                            return self.reject_network_call(
-                                name,
-                                call_id,
-                                input,
-                                "auto_review",
-                                &error,
-                            );
-                        }
-                    }
-                }
-                let gate = ApprovalGate::new(Arc::clone(&self.shared.bus), WEB_APPROVAL_TIMEOUT);
-                let approval_run = self.task.run_id.to_string();
-                let kind = if self.shared.executor.requires_scope_gate(name) {
-                    sandbox::approval::ApprovalWaitKind::McpScope
-                } else {
-                    sandbox::approval::ApprovalWaitKind::NetworkScope
-                };
-                let outcome = tokio::select! {
-                    biased;
-                    changed = self.channels.cancel_rx.changed() => {
-                        if changed.is_ok() && let Some(kind) = self.interrupted() {
-                            self.finish_interrupted(kind);
-                            return NetworkGate::Cancelled;
-                        }
-                        return self.reject_network_call(name, call_id, input, "user_review", "approval wait was interrupted");
-                    }
-                    outcome = gate.request_for(sandbox::approval::ApprovalRequest { kind, run_id: &approval_run, thread_id: self.thread_id.as_deref(), tool_name: name, call_id, input: Some(input.clone()) }) => outcome,
-                };
-                match outcome {
-                    ApprovalOutcome::Shutdown(proof) => NetworkGate::Shutdown(proof),
-                    ApprovalOutcome::Approved => {
-                        self.audit_network_call(
-                            name,
-                            call_id,
-                            input,
-                            "allow",
-                            "user_review",
-                            "approved",
-                        );
-                        NetworkGate::Proceed
-                    }
-                    ApprovalOutcome::Denied
-                    | ApprovalOutcome::TimedOut
-                    | ApprovalOutcome::Cancelled => {
-                        let error = if matches!(outcome, ApprovalOutcome::TimedOut) {
-                            format!("approval timed out: {reason}")
-                        } else {
-                            format!("approval denied: {reason}")
-                        };
-                        if self.shared.executor.requires_scope_gate(name) {
-                            self.emit_mcp_scope_denial(name, call_id, &reason);
-                        }
-                        self.reject_network_call(name, call_id, input, "user_review", &error)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Keep audit/diagnostic reasons bare and add agent guidance only at the
-    /// rejection boundary, including policy and stale-context denials.
-    fn reject_network_call(
-        &self,
-        name: &str,
-        call_id: &str,
-        input: &Value,
-        reviewer: &str,
-        reason: &str,
-    ) -> NetworkGate {
-        self.audit_network_call(name, call_id, input, "deny", reviewer, reason);
-        NetworkGate::Reject(ToolResult::error(format!(
-            "{reason}\n{}",
-            crate::escalation_review::DENIAL_GUIDANCE
-        )))
-    }
-
-    fn audit_network_call(
-        &self,
-        name: &str,
-        call_id: &str,
-        input: &Value,
-        decision: &str,
-        reviewer: &str,
-        reason: &str,
-    ) {
-        let detail = serde_json::json!({
-            "tool": name,
-            "input": input,
-            "decision": decision,
-            "reviewer": reviewer,
-            "reason": reason,
-        })
-        .to_string();
-        self.shared.bus.emit(Event::new(DiagnosticEvent {
-            source: "network_access".into(),
-            severity: if decision == "allow" {
-                DiagnosticSeverity::Info
-            } else {
-                DiagnosticSeverity::Warning
-            },
-            code: diagnostic_codes::TOOL_CALL_ACCESS.into(),
-            detail,
-            run_id: Some(self.task.run_id.to_string()),
-            thread_id: None,
-            call_id: Some(call_id.into()),
-        }));
     }
 }
 

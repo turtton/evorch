@@ -13,8 +13,9 @@ pub enum EscalationApproval {
     Auto,
     User,
     Off,
-    /// Approves every request to run outside the sandbox without any review or
-    /// user prompt. Dangerous: the sandbox itself stays on for ordinary commands.
+    /// Skips execution review for shell escalation, out-of-boundary file operations,
+    /// web_fetch, browser_navigate, and browser_upload_file. Sandbox, network,
+    /// and upload checks remain active, as do independent consent requirements.
     Yolo,
 }
 

@@ -172,15 +172,29 @@ Phase A は evidence に基づく改善候補とローカルの packet / issue �
 
 Web ツールの権限は run 全体ではなく呼び出しごとに判定する。
 ロールが `web_search` を持ち、ツールポリシーが自動許可なら検索を実行する。
-`web_fetch` は実際の URL・selector・format と利用者の依頼を自動審査し、
-許可された呼び出しだけを実行する。ツールポリシーが `Ask` の場合は
-引数を添えて利用者承認を求め、`Deny` は実行前に拒否する。
+`sandbox.escalation_approval` は昇格 shell（昇格 job の stdin / close を含む）、
+境界外の read / grep / write / edit、ツールポリシーが自動許可の
+`web_fetch` / `browser_navigate` / `browser_upload_file` に共通の審査モード。
+
+| 値 | 対象呼び出しの判定 |
+|---|---|
+| `auto`（既定） | reviewer が判定。Web の重大リスク承認は本人確認へ、通常の拒否・審査エラーは実行しない |
+| `user` | 毎回本人確認。upload は受取先 frame の origin、ファイル名、サイズを表示 |
+| `off` | 毎回拒否。新しい URL を `browser_navigate` で開けないが、検索や開いているページの click / 戻る / 進むはこの設定の対象外 |
+| `yolo` | reviewer・本人確認なし。sandbox、NetworkGuard、upload の境界・32 MiB 上限・既知 credential 検査・file input 確認などは有効 |
+
+`yolo` でもツールポリシーの `Deny` は拒否、`Ask` は本人確認のまま。
+MCP server の永続承認、評価開始・設定適用、`ask_user` の本人回答も独立している。
+NetworkGuard の loopback / RFC1918 許可は維持され、`yolo` では reviewer が
+こうした宛先や依頼外のファイル送信を止めない。shell を持たない WebResearcher
+には新しい無審査送信経路になる。評価の thread replay は `off` を維持し、
+runner 内部指定の `web_fetch` のみ自動 URL 審査を行う。
 各判断は run ID、call ID、引数、判定元とともに診断イベントへ記録する。
 
 `shell` の通信はコマンドの `sandbox_access = "network"` で要求する。
 既定の `isolated` は通信を分離する。`network` はファイルシステムの分離を
 保ったまま当該コマンドだけ通信を許可し、`unsandboxed` は両方の分離を外す。
-後者 2 つは理由とコマンド単位の審査を要する。
+後者 2 つは空でない理由が必要で、呼び出しごとに上表の判定が適用される。
 
 ## JSON Schema
 
