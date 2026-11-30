@@ -2,7 +2,10 @@ use super::*;
 use event_bus::{Event, EventBus, LifecycleEvent};
 use providers::{ChatResponse, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, Role, RuntimeError};
-use std::sync::Barrier;
+use std::sync::{
+    Barrier,
+    atomic::{AtomicUsize, Ordering},
+};
 use workbench_protocol::namespaces::{LifecycleEvent as WireLifecycleEvent, ProjectionEvent};
 use workbench_protocol::queries::ReadBody;
 
@@ -957,6 +960,86 @@ fn update_during_snapshot_cannot_cross_registration_or_high_water() {
             |item| matches!(item, SnapshotItem::CoreStatus(status) if status.running.turns == 0)
         )
     );
+}
+
+#[tokio::test]
+async fn reading_snapshot_pages_does_not_refresh_models_and_invalidation_still_rejects_them() {
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    p.state.lock().unwrap().refresh_hook = Some({
+        let refreshes = refreshes.clone();
+        Arc::new(move || {
+            refreshes.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    let initial = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let snapshot_id = initial.started.snapshot_id.unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+    // Make this a genuine multi-page frozen cut without involving storage data.
+    {
+        let mut state = p.state.lock().unwrap();
+        let status = state.models.status();
+        let snapshot = state
+            .snapshots
+            .iter_mut()
+            .find(|snapshot| snapshot.id == snapshot_id)
+            .unwrap();
+        snapshot.items = vec![
+            SnapshotItem::CoreStatus(status);
+            workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize * 2 + 1
+        ];
+    }
+    p.state.lock().unwrap().refresh_hook = Some({
+        let refreshes = refreshes.clone();
+        Arc::new(move || {
+            refreshes.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    let first = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id: snapshot_id.clone(),
+            page: PageRequest {
+                cursor: None,
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        first.page.items.len(),
+        workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize
+    );
+    let second = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id: snapshot_id.clone(),
+            page: PageRequest {
+                cursor: first.page.next_cursor.clone(),
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        second.page.items.len(),
+        workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize
+    );
+    let third_cursor = second.page.next_cursor.clone().unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+    // Explicit invalidation between pages still removes the frozen cut, so
+    // the next page requires a resync without collecting the models.
+    p.invalidate();
+    let error = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id,
+            page: PageRequest {
+                cursor: Some(third_cursor),
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResyncRequired);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

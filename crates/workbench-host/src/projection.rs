@@ -1269,17 +1269,41 @@ impl Projection {
     }
     pub fn read_snapshot(&self, request: &ReadSnapshot) -> Result<SnapshotPage, WorkbenchError> {
         request.page.validate()?;
-        let page = self.read_snapshot_after_refresh(request);
+        let page = self.read_snapshot_page(request);
         self.models_changed();
         page
     }
-    fn read_snapshot_after_refresh(
-        &self,
-        request: &ReadSnapshot,
-    ) -> Result<SnapshotPage, WorkbenchError> {
-        self.refresh_for_snapshot()?;
+    fn read_snapshot_page(&self, request: &ReadSnapshot) -> Result<SnapshotPage, WorkbenchError> {
+        // Refreshing models here used to notice retention tombstones, but every
+        // page only returns the frozen cut. Keep that revocation check cheap:
+        // inspect tombstones against the current model IDs without recollecting.
+        let tombstones = self
+            .runtime
+            .with_storage_reader(|db| db.tombstones())
+            .map_err(queries::storage_error)?;
+
+        // Invalidation and TTL expiry remove the frozen cut. Tombstones still
+        // revoke snapshots as soon as one is observed, without a full refresh.
         let mut state = self.state.lock().unwrap();
         state.expire_snapshots();
+        if tombstones.as_ref().is_some_and(|tombstones| {
+            state
+                .models
+                .threads
+                .keys()
+                .any(|id| tombstones.contains_thread(id))
+                || state
+                    .models
+                    .runs
+                    .keys()
+                    .any(|id| tombstones.contains_run(id))
+        }) {
+            state.invalidate(self.limits);
+            return Err(queries::error(
+                ErrorCode::ResyncRequired,
+                "snapshot expired or its epoch changed",
+            ));
+        }
         let snapshot = state
             .snapshots
             .iter()
