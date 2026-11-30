@@ -111,7 +111,10 @@ pub use thread_ledger_fence::{CloseCleanupObservation, ThreadLedgerObservation};
 
 pub use config::{HardLimits, LimitKind, StorageConfig};
 pub use db::{Database, ns_to_system_time, system_time_to_ns, watch_exclusions};
-pub use diagnostic::{DIAGNOSTIC_RETENTION_DAYS, DiagnosticCleanupScope, DiagnosticCleanupSummary};
+pub use diagnostic::{
+    DIAGNOSTIC_RETENTION_DAYS, DiagnosticCleanupScope, DiagnosticCleanupSummary,
+    ESCALATION_AUDIT_RETENTION_DAYS,
+};
 pub use entity::CatalogUpdateRecord;
 pub use error::{FailureClass, ReplaySecretFinding, StorageError};
 pub use host_input::{

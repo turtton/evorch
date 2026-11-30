@@ -3,7 +3,8 @@ use std::time::{Duration, SystemTime};
 use super::{WriterState, file_sizes, refresh_size_state};
 use crate::repo::event::diagnostic;
 use crate::{
-    DIAGNOSTIC_RETENTION_DAYS, DiagnosticCleanupScope, DiagnosticCleanupSummary, StorageError,
+    DIAGNOSTIC_RETENTION_DAYS, DiagnosticCleanupScope, DiagnosticCleanupSummary,
+    ESCALATION_AUDIT_RETENTION_DAYS, StorageError,
 };
 
 pub(super) fn status(
@@ -60,9 +61,14 @@ pub(super) fn reclaim_step(
 }
 
 pub(super) fn retain_recent(state: &mut WriterState, now: SystemTime) -> Result<u64, StorageError> {
-    let cutoff = crate::system_time_to_ns(now)?
-        .saturating_sub((DIAGNOSTIC_RETENTION_DAYS * 86_400 * 1_000_000_000) as i64);
-    let summary = diagnostic::retention_batch(&state.conn, cutoff, &mut state.diagnostic_cursor)?;
+    let now_ns = crate::system_time_to_ns(now)?;
+    let expiry = |days: u64| now_ns.saturating_sub((days * 86_400 * 1_000_000_000) as i64);
+    let summary = diagnostic::retention_batch(
+        &state.conn,
+        expiry(DIAGNOSTIC_RETENTION_DAYS),
+        expiry(ESCALATION_AUDIT_RETENTION_DAYS),
+        &mut state.diagnostic_cursor,
+    )?;
     if summary.event_count > 0 {
         state.accounting = state.accounting.invalidated();
         tracing::info!(
