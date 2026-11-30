@@ -72,24 +72,27 @@ fn thread_rows<'a>(
 }
 
 pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
-    has_drawable_rows(cache, thread, &branching::inheritance(cache, thread))
+    rows_match(cache, thread, &branching::inheritance(cache, thread), drawn)
 }
 
-fn has_drawable_rows(
+fn rows_match(
     cache: &Cache,
     thread: &ThreadId,
     inherited: &branching::Inheritance<'_>,
+    count: impl FnMut(&CommittedMessage) -> bool,
 ) -> bool {
     let messages = thread_rows(cache, thread, inherited);
-    let visible = |message: &CommittedMessage| {
-        // Blank replies still close tool groups in the layout but show no reply text.
-        drawn(message)
-            && !matches!(
-                (&message.role, &message.content),
-                (MessageRole::Assistant, MessageContent::Inline { text }) if text.trim().is_empty()
-            )
-    };
-    messages.clone().any(visible) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+    messages.clone().any(count) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+}
+
+fn can_replace_held_row(message: &CommittedMessage) -> bool {
+    // Don't replace a held reply with whitespace alone. In the old cut, keep
+    // the row even if it might be blank: Markdown can give it a code frame.
+    drawn(message)
+        && !matches!(
+            (&message.role, &message.content),
+            (MessageRole::Assistant, MessageContent::Inline { text }) if text.trim().is_empty()
+        )
 }
 
 fn live_rows<'a>(
@@ -134,7 +137,7 @@ pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArriva
         return HistoryArrival::Settled;
     }
     let inherited = branching::inheritance(cache, thread);
-    if has_drawable_rows(cache, thread, &inherited) || cache.older_read_failed(id) {
+    if rows_match(cache, thread, &inherited, can_replace_held_row) || cache.older_read_failed(id) {
         return HistoryArrival::Settled;
     }
     if !cache.older.contains_key(id) {

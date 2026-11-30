@@ -9,6 +9,8 @@ use workbench_protocol::{
 };
 
 const OLD_REPLY: &str = "Reply from the previous cut";
+const WHITESPACE_CODE: &str = " \n\t\u{2003}";
+const CODE_COPY: &str = "🗐";
 
 fn first_pages(actions: &[Action], id: &str) -> usize {
     actions
@@ -173,7 +175,7 @@ fn whitespace_only_commits_do_not_replace_held_rows_while_more_history_can_arriv
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
     assert!(shows(&screen, OLD_REPLY));
 
-    let blank = message(2, "assistant", " \n\t\u{2003}");
+    let blank = message(2, "assistant", WHITESPACE_CODE);
     commit(&mut screen.shared.lock().unwrap().cache, blank.clone());
     screen.settle();
     assert!(
@@ -207,6 +209,81 @@ fn whitespace_only_commits_do_not_replace_held_rows_while_more_history_can_arriv
     screen.settle();
     assert!(shows(&screen, "Visible reply from an earlier page"));
     assert!(!shows(&screen, OLD_REPLY));
+}
+
+#[test]
+fn whitespace_code_block_in_the_old_cut_stays_visible_and_read_only() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", WHITESPACE_CODE)],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(
+        !screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, CODE_COPY),
+        "the old code block must not disappear"
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    page(&screen, "thr-1", vec![], false, None);
+    screen.settle();
+    assert!(!shows(&screen, CODE_COPY));
+}
+
+#[test]
+fn consecutive_resyncs_hold_the_cut_showing_a_code_block_when_the_earlier_cut_was_empty() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(&screen, "thr-1", vec![], false, None);
+    screen.settle();
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(!shows(&screen, CODE_COPY));
+
+    commit(
+        &mut screen.shared.lock().unwrap().cache,
+        message(1, "assistant", WHITESPACE_CODE),
+    );
+    screen.settle();
+    assert!(
+        !screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, CODE_COPY),
+        "the intermediate cut was showing a code block"
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
 }
 
 #[test]

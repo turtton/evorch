@@ -61,6 +61,13 @@ impl Draft {
     }
 }
 
+enum TranscriptCut {
+    Live,
+    // The previous cut can still serve a different selection until this read settles.
+    LiveWhileReading,
+    Held(Option<transcript::branching::Pull>),
+}
+
 #[derive(Default)]
 pub struct Shared {
     pub cache: cache::Cache,
@@ -193,6 +200,20 @@ impl Shared {
         self.status_detail = None;
     }
 
+    fn transcript_cut(&self, thread: &ThreadId) -> TranscriptCut {
+        use transcript::HistoryArrival;
+        let Some(previous) = &self.previous_transcript else {
+            return TranscriptCut::Live;
+        };
+        match transcript::history_arrival(&self.cache, thread) {
+            HistoryArrival::Settled => TranscriptCut::Live,
+            HistoryArrival::Reading(pull) if transcript::has_thread_rows(previous, thread) => {
+                TranscriptCut::Held(pull)
+            }
+            HistoryArrival::Reading(_) => TranscriptCut::LiveWhileReading,
+        }
+    }
+
     /// Replace a disposable cut without discarding human input or uncertainty.
     pub fn replace_projection(&mut self, cache: cache::Cache) {
         if self.cache.cursor().is_some()
@@ -207,21 +228,13 @@ impl Shared {
                 }
             }
         }
+        let showing_held = self
+            .selected_thread
+            .as_ref()
+            .is_some_and(|thread| matches!(self.transcript_cut(thread), TranscriptCut::Held(_)));
         let previous = std::mem::replace(&mut self.cache, cache);
-        match &self.selected_thread {
-            None => self.previous_transcript = None,
-            // A page can settle the current selection between two resyncs without
-            // a frame in between. Prefer that cut rather than keeping its predecessor.
-            Some(thread)
-                if self.previous_transcript.is_none()
-                    || matches!(
-                        transcript::history_arrival(&previous, thread),
-                        transcript::HistoryArrival::Settled
-                    ) =>
-            {
-                self.previous_transcript = Some(previous);
-            }
-            Some(_) => {}
+        if !showing_held {
+            self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }
         self.projection += 1;
     }
@@ -1224,17 +1237,11 @@ impl CoreClientScreen {
         let workspace_rect = ui.available_rect_before_wrap();
         let mut frame = {
             let s = &mut *shared;
-            let held_transcript = s
-                .previous_transcript
+            let held_transcript = selection
+                .thread
                 .as_ref()
-                .zip(selection.thread.as_ref())
-                .filter(|(old, thread)| {
-                    matches!(
-                        transcript::history_arrival(&s.cache, thread),
-                        transcript::HistoryArrival::Reading(_)
-                    ) && transcript::has_thread_rows(old, thread)
-                })
-                .map(|(old, _)| old);
+                .filter(|thread| matches!(s.transcript_cut(thread), TranscriptCut::Held(_)))
+                .and(s.previous_transcript.as_ref());
             let view = FeatureView {
                 connected: s.connected,
                 capabilities: &s.capabilities,
@@ -1429,12 +1436,11 @@ impl CoreClientScreen {
                 ui.ctx().request_repaint();
             }
         }
-        let arrival = self
+        let cut = self
             .selected
             .as_ref()
-            .filter(|_| shared.previous_transcript.is_some())
-            .map(|thread| transcript::history_arrival(&shared.cache, thread));
-        if !matches!(arrival, Some(transcript::HistoryArrival::Reading(_))) {
+            .map_or(TranscriptCut::Live, |thread| shared.transcript_cut(thread));
+        if matches!(cut, TranscriptCut::Live) {
             shared.previous_transcript = None;
         }
         if shared.connected {
@@ -1455,10 +1461,7 @@ impl CoreClientScreen {
                 }
             }
             if let Some(thread) = &self.selected {
-                if let Some(old) = &shared.previous_transcript
-                    && transcript::has_thread_rows(old, thread)
-                    && let Some(transcript::HistoryArrival::Reading(pull)) = arrival
-                {
+                if let TranscriptCut::Held(pull) = cut {
                     // The held rows can't drive near-top reads for the new cut.
                     if let Some(pull) = pull {
                         enqueue(&self.actions, &mut shared, pull.action());
