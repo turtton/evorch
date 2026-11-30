@@ -821,6 +821,16 @@ fn wal_wait_step(
             probes = waiting.probes.saturating_add(1),
             "thread index WAL wait resumed"
         );
+        // The wait belongs to a refused write. With nothing left to adjust or commit
+        // there is no write whose admission would end it, so end it here, durably.
+        if rt.ready.is_none()
+            && adjustment_phase(env.conn, rt)?.is_none()
+            && next_work(env.conn)?.is_none()
+        {
+            immediate(env.conn, wait::clear_since)?;
+            rt.wal_wait = None;
+            rt.paused_growth = None;
+        }
         return Ok(None);
     }
     // A failed probe permits waiting only while WAL is still the sole refusal.

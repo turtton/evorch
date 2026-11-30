@@ -3490,6 +3490,19 @@ fn background_owner_detects_another_storages_request_after_wal_expiry() {
     );
 }
 
+#[test]
+fn a_durable_wal_wait_with_nothing_left_to_write_ends_at_the_first_complete_probe() {
+    // A restarted owner finds the previous episode's durable start, but no run is
+    // waiting for adjustment or extraction, so no admitted write will ever end it.
+    let mut fx = Fixture::new(512 * MIB);
+    let lease = fx.lease(&gui(), S);
+    super::wait::set_since(fx.conn(), S).unwrap();
+    assert_eq!(fx.drive(&lease, 2 * S), idle());
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), None);
+    assert!(fx.rt.wal_wait.is_none());
+    assert_eq!(fx.rt.counters.pauses, 0);
+}
+
 // ---- Archived threads (PR-2) ----
 
 fn host_thread(fx: &Fixture, thread: &str, root: &str, archived: bool) {
