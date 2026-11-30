@@ -404,6 +404,22 @@ mod tests {
     const KNOWN_VALUE: &str = "evorch-known-credential-fixture-value-0123456789";
 
     #[test]
+    fn serialized_text_is_rejected_only_at_a_valid_escaped_boundary() {
+        let guard = SecretGuard::with_known_values([]);
+        let suffix = ["gh", "p_", &"Z".repeat(36)].concat();
+        let ordinary = serde_json::json!({"label": format!(r"\n{suffix}")}).to_string();
+        assert!(guard.check_text("message", "content", &ordinary).is_ok());
+        let protected = serde_json::json!({"label": format!("\n{suffix}")}).to_string();
+        assert!(matches!(
+            guard.check_text("message", "content", &protected),
+            Err(StorageError::SecretDetected {
+                rule: secret_guard::SecretRule::ApiKeyShape("github-token"),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn event_check_covers_reason_and_delta_fields_and_skips_typed_only_variants() {
         // Given: 既知値を注入した guard と各イベント variant
         let guard = SecretGuard::with_known_values([KNOWN_VALUE.to_owned()]);

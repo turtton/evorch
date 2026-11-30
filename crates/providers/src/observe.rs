@@ -582,6 +582,17 @@ mod tests {
         assert!(!detail.contains(secret));
     }
 
+    #[test]
+    fn diagnostics_keep_text_after_an_escape_for_an_ascii_word_character() {
+        let suffix = ["gh", "p_", &"P".repeat(36)].concat();
+        let error = ProviderError::Http {
+            status: 400,
+            body: format!(r#"{{"label":"\u0041{suffix}"}}"#),
+        };
+        let detail = failure_detail(&error, None);
+        assert!(detail.is_some_and(|text| text == error.to_string()));
+    }
+
     // Given: paused time 上の streaming attempt / When: reasoning・空 text・有効 text を時間を進めながら記録 / Then: 有効 text 到達時だけ累積時間で TTFT を発行する
     #[tokio::test(start_paused = true)]
     async fn first_token_uses_tokio_elapsed_and_ignores_non_visible_deltas() {
