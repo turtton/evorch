@@ -205,6 +205,7 @@ async fn non_handoff_category_catalog_restart_keeps_history_and_reuses_prefix() 
                 text_response("saved"),
                 read_response(2),
                 text_response("resumed"),
+                text_response("control"),
             ],
             1_000_000,
             Arc::new(BulkRead),
@@ -249,7 +250,7 @@ async fn non_handoff_category_catalog_restart_keeps_history_and_reuses_prefix() 
         old.wait(run).await.unwrap();
         let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
         let (new, _model, mut receiver) =
-            process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
+            successor_process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(
             run,
             RunConfig {
@@ -273,6 +274,7 @@ async fn non_handoff_category_catalog_restart_keeps_history_and_reuses_prefix() 
             .map(|r| r.body)
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
+        assert_system_kept(&requests);
         assert_transition(
             wire,
             &requests,
@@ -286,6 +288,34 @@ async fn non_handoff_category_catalog_restart_keeps_history_and_reuses_prefix() 
         for (a, b) in [(0, 1), (1, 2), (3, 4)] {
             assert!(usage[b].1 >= usage[a].0);
         }
+        // Control: a run the successor build starts itself does carry the successor's system
+        // text, so the absence above is the restored run keeping what was sent, not a catalog
+        // that never took effect.
+        let control = new
+            .delegate_chat(
+                "control-thread",
+                Role::Orchestrator,
+                "Control task".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        through_phase(&mut receiver, control, AgentRunPhase::Waiting).await;
+        let sent = h
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == wire.path())
+            .map(|r| r.body.to_string())
+            .collect::<Vec<_>>();
+        let control_request = sent.last().unwrap();
+        assert!(control_request.contains(SUCCESSOR_BASELINE));
+        assert!(!control_request.contains(CONTRACT_BASELINE));
+        new.cancel(control).unwrap();
+        new.wait(control).await.unwrap();
         assert_eq!(h.mock.remaining_scripts(), 0);
         assert!(
             storage::Database::open(&config)

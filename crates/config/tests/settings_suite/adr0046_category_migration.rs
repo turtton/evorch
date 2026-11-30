@@ -184,3 +184,62 @@ fn the_gpt_kimi_profile_keeps_every_assignment_and_the_oracle_alias_inherits() {
         );
     }
 }
+
+#[test]
+fn an_inactive_profile_with_a_retired_category_is_refused_too() {
+    let text = fixture("gpt-kimi.after.toml").replace(
+        "role_profile = \"gpt-kimi\"\n",
+        "role_profile = \"default\"\n",
+    );
+    load(&text).unwrap();
+    let inactive = format!(
+        "{text}\n[role_profiles.other.agents.worker.categories.deep]\nmodels = [{{ route = \"sol\" }}]\n"
+    );
+    let error = load(&inactive)
+        .expect_err("an inactive profile is validated")
+        .to_string();
+    assert!(error.contains("deep"), "{error}");
+}
+
+/// Validates a migration candidate the way startup loads it: strict, no environment layer, the
+/// user layer (`config.toml` and `config.d`) and each project directory's layer, and every
+/// role profile in turn. Ignored by default; run it with the candidate's locations:
+/// `EVORCH_CANDIDATE_CONFIG_DIR=<dir> EVORCH_CANDIDATE_PROJECT_DIRS=<dir>:<dir> cargo nextest run
+/// -p config --run-ignored only -E 'test(a_migration_candidate)'`.
+#[test]
+#[ignore = "reads the candidate named by EVORCH_CANDIDATE_CONFIG_DIR"]
+fn a_migration_candidate_loads_strictly_like_startup() {
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("EVORCH_CANDIDATE_CONFIG_DIR").expect("EVORCH_CANDIDATE_CONFIG_DIR"),
+    );
+    let projects: Vec<Option<std::path::PathBuf>> = std::env::var("EVORCH_CANDIDATE_PROJECT_DIRS")
+        .map(|list| {
+            list.split(':')
+                .filter(|path| !path.is_empty())
+                .map(|path| Some(path.into()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut failures = Vec::new();
+    for project_dir in std::iter::once(None).chain(projects) {
+        let options = |overrides: Option<toml::Value>| LoadOptions {
+            user_config_dir: Some(directory.clone()),
+            project_dir: project_dir.clone(),
+            read_env: false,
+            cli_overrides: overrides,
+            ..Default::default()
+        };
+        match Config::load_strict(&options(None)) {
+            Err(error) => failures.push(format!("{project_dir:?}: {error}")),
+            Ok(config) => {
+                for name in config.role_profiles.keys() {
+                    let selected = toml::from_str(&format!("role_profile = {name:?}")).unwrap();
+                    if let Err(error) = Config::load_strict(&options(Some(selected))) {
+                        failures.push(format!("{project_dir:?} profile {name}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

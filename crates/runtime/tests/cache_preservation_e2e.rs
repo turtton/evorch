@@ -620,7 +620,20 @@ async fn window_with_history(runtime: &AgentRuntime, history_tokens: u64) -> u64
         .unwrap()
 }
 
+const CONTRACT_BASELINE: &str = "Stable cache contract instructions";
+/// What the build that a restart or handoff moves to would send for the same roles. It differs
+/// from [`CONTRACT_BASELINE`], so a restored run that regenerated its system would show it.
+const SUCCESSOR_BASELINE: &str = "Successor build instructions never sent to a restored run";
+
 fn contract_prompts() -> Arc<SystemPromptCatalog> {
+    prompts_with_baseline(CONTRACT_BASELINE)
+}
+
+fn successor_prompts() -> Arc<SystemPromptCatalog> {
+    prompts_with_baseline(SUCCESSOR_BASELINE)
+}
+
+fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
     let mut prompts = SystemPromptCatalog::builder()
         .category_overlay("conversation", conversation_overlay_asset());
     for role in [
@@ -630,7 +643,7 @@ fn contract_prompts() -> Arc<SystemPromptCatalog> {
         Role::Reviewer,
         Role::Planner,
     ] {
-        prompts = prompts.role_baseline(role, "Stable cache contract instructions");
+        prompts = prompts.role_baseline(role, baseline);
     }
     for family in [
         "family-claude",

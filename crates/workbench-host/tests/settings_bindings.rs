@@ -746,6 +746,27 @@ async fn the_advisor_offers_and_saves_its_own_categories() {
             .contains(&"roles.advisor.categories.optimization".to_owned())
     );
 
+    let (state, message) = f
+        .save_route(
+            "rename-advisor-route",
+            "default",
+            Some("fast"),
+            "quick",
+            vec![candidate("local", None)],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(
+        saved(&f).agents.roles.advisor.categories["optimization"].models[0].route,
+        "quick",
+        "a route rename follows into the advisor's category"
+    );
+    let (state, message) = f
+        .delete_route("delete-advisor-route", "default", "quick")
+        .await;
+    assert_eq!(state, invalid(), "{message}");
+    assert!(message.contains("unknown route"), "{message}");
+
     let before = f.state();
     for (id, category) in [
         ("other-role", "wide"),
@@ -759,7 +780,7 @@ async fn the_advisor_offers_and_saves_its_own_categories() {
                 chain(&["slow"]),
                 vec![CategoryBinding {
                     category: category.into(),
-                    binding: chain(&["fast"]),
+                    binding: chain(&["quick"]),
                 }],
             )
             .await;
