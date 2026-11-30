@@ -575,13 +575,17 @@ fn only_a_selection_inside_one_reply_offers_the_button() {
     let (actions, _) = screen.drain_btw(&|_| None);
     assert!(actions.is_empty(), "{} actions", actions.len());
 
-    // The composer keeps its focus and its highlighted text while the reply is selected:
-    // two highlights are two selections, so nothing is offered until the input's is gone.
+    // The composer keeps its focus and its highlighted text while the reply is selected. The
+    // drag began and ended in the reply, so the highlight in the reply is offered even so.
     screen.select_text(REPLY, 3, 21);
-    assert!(screen.harness.query_by_label("Explain this").is_none());
+    screen.harness.get_by_label("Explain this");
     screen.pointer(a, None);
     screen.pointer(a, Some(true));
     screen.pointer(a, Some(false));
+    assert!(
+        screen.harness.query_by_label("Explain this").is_none(),
+        "a click in the input deselects the reply"
+    );
     screen.select_text(REPLY, 3, 21);
     screen.harness.get_by_label("Explain this");
     let elsewhere = at(&screen, REPLY, 40);

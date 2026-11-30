@@ -7,7 +7,8 @@ use super::super::{
 };
 use super::*;
 use crate::core_client::cache::Cache;
-use egui::{Event, Key, Modifiers, OutputCommand, PointerButton, RawInput, Vec2};
+use egui::{Event, Galley, Key, Modifiers, OutputCommand, PointerButton, RawInput, Shape, Vec2};
+use std::sync::Arc;
 use workbench_protocol::ids::ThreadId;
 
 struct Driver {
@@ -245,7 +246,8 @@ fn wrapped_japanese_is_quoted_by_characters_and_ends_where_the_highlight_ends() 
     assert!(d.painted(0, text).1.rows.len() >= 2);
     let expected: String = text.chars().skip(2).take(25).collect();
     d.select((text, 27), (text, 2));
-    d.expect(&expected, (0, text, 27));
+    // Dragged backwards: the button is at the start, where the pointer ended.
+    d.expect(&expected, (0, text, 2));
 }
 
 #[test]
@@ -634,7 +636,7 @@ fn the_button_waits_for_the_selection_to_be_finished_and_for_a_connection() {
 fn the_button_stays_inside_the_window_at_its_edges() {
     let text = "a line that runs to the right edge of a narrow window and wraps and wraps";
     let mut d = Driver::new(text, 150.);
-    d.height = 120.;
+    d.height = 180.;
     d.step(vec![]);
     let rows = d.painted(0, text).1.rows.len();
     assert!(rows >= 3);
@@ -690,4 +692,159 @@ fn the_copy_button_of_a_code_block_and_the_link_menu_still_work_beside_a_quote()
             .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("Copy URL"))),
         "the link's context menu is drawn"
     );
+}
+
+impl Driver {
+    /// Scrolls what is under `at` sideways by `dx`, and lets egui finish smoothing it.
+    fn scroll_sideways(&mut self, at: Pos2, dx: f32) {
+        self.step(vec![Event::PointerMoved(at)]);
+        self.step(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(dx, 0.),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..16 {
+            self.step(vec![]);
+        }
+    }
+
+    /// The left of the character `at` of the code `text`, and the clip it is drawn in.
+    fn code_x(&self, text: &str, at: usize) -> (f32, Rect) {
+        let (pos, galley) = self.painted(0, text);
+        let clip = self
+            .out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => Some(s.clip_rect),
+                _ => None,
+            })
+            .unwrap();
+        (pos.x + galley.pos_from_cursor(cursor(at)).left(), clip)
+    }
+}
+
+// Given: code selected across 15 characters, then scrolled so that one end is out of view
+// When: the quote is read
+// Then: only what is in view is quoted, and the button sits at the end the pointer was at
+#[test]
+fn a_selection_is_quoted_only_as_far_as_it_is_in_view() {
+    let text = "0123456789".repeat(10);
+    let source = format!("~~~\n{text}\n~~~");
+    // Dragged forwards, then the start is scrolled out on the left.
+    let mut d = Driver::new(&source, 218.);
+    d.scroll_sideways(d.point(0, &text, 8), -350.);
+    let (_, clip) = d.code_x(&text, 0);
+    let first = (0..text.len())
+        .find(|&i| d.code_x(&text, i).0 > clip.left() + 10.)
+        .unwrap();
+    let (from, to) = (first, first + 12);
+    d.select((&text, from), (&text, to));
+    let whole = d.quote().unwrap().text;
+    assert_eq!(whole, text[from..to]);
+    d.scroll_sideways(d.point(0, &text, from + 2), -40.);
+    let quote = d.quote().expect("the end the pointer was at is in view");
+    assert!(quote.text.len() < whole.len(), "{:?}", quote.text);
+    assert!(text[..to].ends_with(&quote.text), "{:?}", quote.text);
+    let first_shown = to - quote.text.len();
+    let (x, clip) = d.code_x(&text, first_shown);
+    assert!(x >= clip.left() - 4., "{x} in {clip:?}");
+    let (before, clip) = d.code_x(&text, first_shown - 1);
+    assert!(before < clip.left() + 4., "the character before is hidden");
+    assert_eq!(quote.end.x.round(), d.code_x(&text, to).0.round());
+
+    // Dragged backwards, the pointer ended at the start: the other end is scrolled out of
+    // view on the right and the button stays at the start.
+    let mut d = Driver::new(&source, 218.);
+    d.scroll_sideways(d.point(0, &text, 8), -350.);
+    let (_, clip) = d.code_x(&text, 0);
+    let first = (0..text.len())
+        .find(|&i| d.code_x(&text, i).0 > clip.left() + 10.)
+        .unwrap();
+    let (from, to) = (first + 14, first + 2);
+    d.select((&text, from), (&text, to));
+    let whole = d.quote().unwrap();
+    assert_eq!(whole.text, text[to..from]);
+    assert_eq!(whole.end.x.round(), d.code_x(&text, to).0.round());
+    d.scroll_sideways(d.point(0, &text, to + 2), 130.);
+    let quote = d
+        .quote()
+        .expect("the start is in view, and the pointer ended there");
+    assert!(quote.text.len() < whole.text.len(), "{:?}", quote.text);
+    assert!(text[to..].starts_with(&quote.text), "{:?}", quote.text);
+    assert_eq!(quote.end.x.round(), d.code_x(&text, to).0.round());
+    assert!(
+        d.shown().unwrap().button.min.y >= quote.end.y,
+        "the button is at the start"
+    );
+}
+
+// Given: a selection dragged backwards in a reply
+// When: the start is scrolled out of view
+// Then: the button is gone, as the pointer's end cannot be shown
+#[test]
+fn a_selection_whose_pointer_end_is_out_of_view_offers_nothing() {
+    let text = "0123456789".repeat(10);
+    let mut d = Driver::new(&format!("~~~\n{text}\n~~~"), 218.);
+    d.scroll_sideways(d.point(0, &text, 8), -350.);
+    let (_, clip) = d.code_x(&text, 0);
+    let first = (0..text.len())
+        .find(|&i| d.code_x(&text, i).0 > clip.left() + 10.)
+        .unwrap();
+    d.select((&text, first + 10), (&text, first + 2));
+    assert!(d.quote().is_some());
+    d.scroll_sideways(d.point(0, &text, first + 5), -80.);
+    assert!(d.quote().is_none());
+}
+
+// Given: two replies side by side in the list
+// When: a drag goes from the very end of the first into the second, or the other way round
+// Then: nothing is offered, though the first highlights nothing of its own
+#[test]
+fn a_drag_between_two_replies_offers_nothing_even_from_the_edge_of_one() {
+    let (left, bottom) = ("left reply", "bottom reply");
+    let mut d = Driver::rows(
+        vec![
+            committed("r", 0, "assistant", left),
+            committed("r", 1, "assistant", bottom),
+        ],
+        510.,
+    );
+    let (a, b) = (d.point(0, left, left.len()), d.point(0, bottom, 3));
+    d.drag(a, b);
+    assert!(d.quote().is_none(), "{:?}", d.quote());
+    assert_eq!(d.copies().len(), 1, "egui did select across them");
+    d.time += 1.;
+    d.drag(b, a);
+    assert!(d.quote().is_none(), "{:?}", d.quote());
+    d.time += 1.;
+    d.drag(d.point(0, left, 0), d.point(0, left, 4));
+    assert_eq!(d.quote().unwrap().text, "left");
+}
+
+// Given: an input that has no selection of its own
+// When: a drag runs from the reply into it, or from it into the reply
+// Then: nothing is offered
+#[test]
+fn a_drag_between_the_reply_and_an_untouched_input_offers_nothing() {
+    let text = "the assistant reply";
+    let mut d = Driver::new(text, 510.);
+    let input = d.input_rect.left_center() + vec2(30., 0.);
+    d.drag(d.point(0, text, 3), input);
+    assert!(d.quote().is_none(), "{:?}", d.quote());
+    d.time += 1.;
+    d.drag(input, d.point(0, text, 8));
+    assert!(d.quote().is_none(), "{:?}", d.quote());
+    d.time += 1.;
+    d.drag(d.point(0, text, 3), d.point(0, text, 8));
+    assert_eq!(d.quote().unwrap().text, " assi");
+}
+
+#[test]
+fn a_quote_keeps_the_line_break_that_ends_it() {
+    let asked = request("first = 1;\n");
+    assert!(asked.ends_with("\n\n> first = 1;\n>"), "{asked:?}");
+    let asked = request("one\n\ntwo");
+    assert!(asked.ends_with("\n\n> one\n>\n> two"), "{asked:?}");
 }
