@@ -72,7 +72,7 @@ impl OwnedPtyChild {
         cpu: Option<crate::ShellCpuPlacement>,
     ) -> io::Result<(Self, OwnedPtyMaster)> {
         super::offload(move || {
-            command.0.prepare_shell_cpu(cpu, ledger.as_ref())?;
+            command.0.prepare_shell_cpu(cpu)?;
             let admission =
                 SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             admission.spawn_owned_pty(kind, label.as_deref(), &command, size)

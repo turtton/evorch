@@ -17,6 +17,7 @@ async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
         &"a".repeat(64),
         std::num::NonZeroU32::new(1),
         Arc::new(|_| None),
+        sandbox::SpawnLedger::new(),
     )));
     assert!(deps.replay_cpu_placement(root).is_some());
     deps.isolation = Isolation::DirectUnchecked;

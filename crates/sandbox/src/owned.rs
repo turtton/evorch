@@ -148,7 +148,7 @@ impl OwnedChild {
         cpu: Option<crate::ShellCpuPlacement>,
     ) -> io::Result<Self> {
         offload(move || {
-            command.prepare_shell_cpu(cpu, ledger.as_ref())?;
+            command.prepare_shell_cpu(cpu)?;
             let admission =
                 SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             Self::spawn_in(&admission, kind, label.as_deref(), &mut command)
@@ -238,7 +238,24 @@ async fn offload<T: Send + 'static>(
 }
 
 fn launch_result<T>(result: Result<io::Result<T>, tokio::task::JoinError>) -> io::Result<T> {
-    result.map_err(|error| io::Error::other(format!("blocking launch failed: {error}")))?
+    result.map_err(io::Error::other)?
+}
+
+/// A launch error is not always proof that nothing is left to reap.
+pub fn launch_cleanup_unconfirmed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| {
+        source.is::<tokio::task::JoinError>() || {
+            #[cfg(target_os = "linux")]
+            {
+                source.is::<process_guard::LaunchCleanupUnconfirmed>()
+                    || source.is::<crate::cpu_budget::linux::ManagerCleanupUnconfirmed>()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    })
 }
 
 /// Bind the immutable bundle beside this running application. Call before

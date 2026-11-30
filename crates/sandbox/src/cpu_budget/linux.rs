@@ -1,4 +1,5 @@
 use super::ProjectLimit;
+use crate::SpawnLedger;
 use crate::owned::OwnedCommand;
 use process_guard::{LaunchCleanupUnconfirmed, ReadyHelper};
 use sha2::{Digest, Sha256};
@@ -29,9 +30,16 @@ pub(super) struct Budget {
     project_limit: Arc<ProjectLimit>,
     state: Mutex<State>,
     capability: Capability,
+    ledger: SpawnLedger,
 }
 
-type Capability = Arc<Mutex<Option<Result<Backend, ()>>>>;
+type Capability = Arc<Mutex<ManagerState>>;
+
+#[derive(Debug, Default)]
+struct ManagerState {
+    backend: Option<Result<Backend, ()>>,
+    warned_stale: HashSet<StaleManager>,
+}
 
 #[derive(Default)]
 struct State {
@@ -80,10 +88,16 @@ pub(crate) struct Placement {
     capability: Capability,
     parent: Slice,
     project: Option<Slice>,
+    ledger: SpawnLedger,
 }
 
 impl Budget {
-    pub(super) fn new(identity: &str, cores: NonZeroU32, project_limit: Arc<ProjectLimit>) -> Self {
+    pub(super) fn new(
+        identity: &str,
+        cores: NonZeroU32,
+        project_limit: Arc<ProjectLimit>,
+        ledger: SpawnLedger,
+    ) -> Self {
         // The identity comes from ConfigIdentity, not a project or a tool argument.
         assert!(identity.len() == 64 && identity.bytes().all(|b| b.is_ascii_hexdigit()));
         Self {
@@ -92,6 +106,7 @@ impl Budget {
             project_limit,
             state: Mutex::default(),
             capability: Capability::default(),
+            ledger,
         }
     }
 
@@ -106,33 +121,50 @@ impl Budget {
         }
     }
 
-    fn backend(&self, deadline: Instant) -> io::Result<Option<Backend>> {
-        let mut capability = self
-            .capability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if capability.is_none() {
-            match Backend::discover(deadline) {
-                Ok(backend) => *capability = Some(Ok(backend)),
-                Err(error) if unconfirmed(&error) => return Err(error),
-                Err(error) => {
+    fn backend(
+        &self,
+        state: &mut State,
+        discover: impl FnOnce() -> io::Result<Backend>,
+    ) -> io::Result<Option<Backend>> {
+        if let Some(cached) = lock_capability(&self.capability).backend.clone() {
+            return Ok(cached.ok());
+        }
+        // The prepare state serializes discovery; placement must not wait for it.
+        match discover() {
+            Ok(backend) => {
+                state.verified.clear();
+                lock_capability(&self.capability).backend = Some(Ok(backend.clone()));
+                Ok(Some(backend))
+            }
+            Err(error) if unconfirmed(&error) => Err(error),
+            Err(error) => {
+                if let Some(reason) = stale_manager(&error) {
+                    invalidate(&self.capability, None, self.cores, reason, &error);
+                } else if permanent(&error) {
+                    disable(&self.capability, None, self.cores, &error);
+                } else {
                     tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota unavailable");
-                    if permanent(&error) {
-                        *capability = Some(Err(()));
-                    }
                 }
+                Ok(None)
             }
         }
-        Ok(capability.as_ref().and_then(|c| c.as_ref().ok()).cloned())
     }
 
     pub(super) fn prepare(&self, root: Option<&Path>) -> io::Result<Option<Placement>> {
-        match self.prepare_until(root, Instant::now() + PREPARE) {
+        self.prepare_with(root, Backend::discover)
+    }
+
+    fn prepare_with(
+        &self,
+        root: Option<&Path>,
+        discover: impl FnOnce(Instant) -> io::Result<Backend>,
+    ) -> io::Result<Option<Placement>> {
+        match self.prepare_until(root, Instant::now() + PREPARE, discover) {
             Err(error) if error.kind() == ErrorKind::TimedOut => {
                 tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota preparation timed out");
                 Ok(None)
             }
-            result => result,
+            result => manager_cleanup(result, &self.ledger),
         }
     }
 
@@ -140,9 +172,10 @@ impl Budget {
         &self,
         root: Option<&Path>,
         deadline: Instant,
+        discover: impl FnOnce(Instant) -> io::Result<Backend>,
     ) -> io::Result<Option<Placement>> {
         let mut state = self.lock_state(deadline)?;
-        let Some(backend) = self.backend(deadline)? else {
+        let Some(backend) = self.backend(&mut state, || discover(deadline))? else {
             return Ok(None);
         };
         let (mut state, deadline, desired) = if let Some(root) = root {
@@ -160,7 +193,7 @@ impl Budget {
         } else {
             (state, deadline, None)
         };
-        if disabled(&self.capability) {
+        if !is_current(&self.capability, &backend) {
             return Ok(None);
         }
         let parent = Slice::new(&self.name, &backend.app, self.cores);
@@ -168,8 +201,10 @@ impl Budget {
             if unconfirmed(&error) {
                 return Err(error);
             }
-            if permanent(&error) {
-                disable(&self.capability, self.cores, &error);
+            if let Some(reason) = stale_manager(&error) {
+                invalidate(&self.capability, Some(&backend), self.cores, reason, &error);
+            } else if permanent(&error) {
+                disable(&self.capability, Some(&backend), self.cores, &error);
             } else if state.warned.insert(parent.name.clone()) {
                 tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota parent could not be verified");
             }
@@ -185,7 +220,21 @@ impl Budget {
                 match backend.ensure_slice(&leaf, &mut state.verified, deadline) {
                     Ok(()) => Some(leaf),
                     Err(error) if unconfirmed(&error) => return Err(error),
+                    Err(error) if stale_manager(&error).is_some() => {
+                        invalidate(
+                            &self.capability,
+                            Some(&backend),
+                            self.cores,
+                            stale_manager(&error).unwrap(),
+                            &error,
+                        );
+                        return Ok(None);
+                    }
                     Err(error) => {
+                        if access_denied(&error) {
+                            disable(&self.capability, Some(&backend), self.cores, &error);
+                            return Ok(None);
+                        }
                         if permanent(&error) {
                             state.warned.insert(leaf.name);
                         }
@@ -206,6 +255,7 @@ impl Budget {
             capability: self.capability.clone(),
             parent,
             project,
+            ledger: self.ledger.clone(),
         }))
     }
 }
@@ -217,23 +267,55 @@ fn permanent(error: &io::Error) -> bool {
     )
 }
 
-fn disabled(capability: &Capability) -> bool {
-    matches!(
-        *capability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        Some(Err(()))
-    )
+fn lock_capability(capability: &Capability) -> MutexGuard<'_, ManagerState> {
+    capability
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn disable(capability: &Capability, cores: NonZeroU32, error: &io::Error) {
-    let mut capability = capability
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !matches!(*capability, Some(Err(()))) {
-        *capability = Some(Err(()));
+impl ManagerState {
+    fn is_current(&self, backend: &Backend) -> bool {
+        self.backend.as_ref().is_some_and(|current| {
+            current
+                .as_ref()
+                .is_ok_and(|b| Arc::ptr_eq(&b.manager, &backend.manager))
+        })
+    }
+}
+
+fn is_current(capability: &Capability, backend: &Backend) -> bool {
+    lock_capability(capability).is_current(backend)
+}
+
+fn disable(
+    capability: &Capability,
+    backend: Option<&Backend>,
+    cores: NonZeroU32,
+    error: &io::Error,
+) {
+    let mut capability = lock_capability(capability);
+    if backend.map_or(capability.backend.is_none(), |b| capability.is_current(b)) {
+        capability.backend = Some(Err(()));
         drop(capability);
         tracing::warn!(%error, %cores, "sandbox shell CPU quota unavailable");
+    }
+}
+
+fn invalidate(
+    capability: &Capability,
+    backend: Option<&Backend>,
+    cores: NonZeroU32,
+    reason: StaleManager,
+    error: &io::Error,
+) {
+    let mut capability = lock_capability(capability);
+    if backend.map_or(capability.backend.is_none(), |b| capability.is_current(b)) {
+        capability.backend = None;
+        let warn = capability.warned_stale.insert(reason);
+        drop(capability);
+        if warn {
+            tracing::warn!(%error, %cores, "sandbox CPU quota user manager will be rediscovered");
+        }
     }
 }
 
@@ -244,19 +326,36 @@ impl Placement {
         ready: Instant,
         h: Instant,
     ) -> io::Result<()> {
-        if disabled(&self.capability) {
+        if !is_current(&self.capability, &self.backend) {
             return Ok(());
         }
         let pid = helper.live_pid()?;
         let end = (ready + PLACEMENT).min(h - PLACEMENT);
-        let result = self.attach(pid, end - REAP, end);
+        self.finish(self.attach(pid, end - REAP, end), ready)
+    }
+
+    fn finish(&self, result: io::Result<()>, ready: Instant) -> io::Result<()> {
         match result {
             Ok(()) => tracing::debug!(
                 elapsed_ms = ready.elapsed().as_secs_f64() * 1000.0,
                 "sandbox shell CPU placement confirmed"
             ),
-            Err(error) if unconfirmed(&error) => return Err(error),
-            Err(error) if permanent(&error) => disable(&self.capability, self.parent.cores, &error),
+            Err(error) if unconfirmed(&error) => return manager_cleanup(Err(error), &self.ledger),
+            Err(error) if stale_manager(&error).is_some() => {
+                invalidate(
+                    &self.capability,
+                    Some(&self.backend),
+                    self.parent.cores,
+                    stale_manager(&error).unwrap(),
+                    &error,
+                );
+            }
+            Err(error) if permanent(&error) => disable(
+                &self.capability,
+                Some(&self.backend),
+                self.parent.cores,
+                &error,
+            ),
             Err(error) => tracing::warn!(%error, cores = %self.parent.cores,
                 "sandbox shell CPU placement unconfirmed; continuing launch"),
         }
@@ -273,6 +372,11 @@ impl Placement {
         // A different inherited cgroup (or a newly tightened ancestor) may
         // not bypass its outer limit on the strength of a cached preflight.
         check_outer(&self.backend.fs, &unified(&proc)?, &expected)?;
+        if !is_current(&self.capability, &self.backend) {
+            return Err(io::Error::other(
+                "CPU quota manager changed before scope registration",
+            ));
+        }
         self.backend.manager.call(
             "StartTransientUnit",
             "ssa(sv)a(sa(sv))",
@@ -662,10 +766,72 @@ fn unsupported(error: io::Error) -> io::Error {
     io::Error::new(ErrorKind::Unsupported, error)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StaleManager {
+    Owner,
+    Object,
+    Method,
+    Interface,
+    Connection,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct StaleManagerError {
+    reason: StaleManager,
+    message: String,
+}
+
+fn stale_manager(error: &io::Error) -> Option<StaleManager> {
+    Some(error.get_ref()?.downcast_ref::<StaleManagerError>()?.reason)
+}
+
 fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
     let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
-    let message = stderr.strip_prefix("Call failed: ").unwrap_or(stderr);
+    let message = match args.first().copied() {
+        Some("call") => stderr.strip_prefix("Call failed: "),
+        Some("get-property") => args
+            .get(3)
+            .zip(args.get(4))
+            .and_then(|(interface, property)| {
+                stderr.strip_prefix(
+                    format!("Failed to get property {property} on interface {interface}: ")
+                        .as_str(),
+                )
+            }),
+        _ => None,
+    }
+    .unwrap_or(stderr);
+    let stale = if message == "The name is not activatable"
+        || message == "The name org.freedesktop.systemd1 was not provided by any .service files"
+        || message.starts_with("Name \"") && message.ends_with("\" does not exist")
+        || (args.get(4) == Some(&"GetNameOwner")
+            && message == "Could not get owner of name 'org.freedesktop.systemd1': no such name")
+    {
+        Some(StaleManager::Owner)
+    } else if message.starts_with("Unknown method ") {
+        Some(StaleManager::Method)
+    } else if message.starts_with("Unknown interface ") {
+        Some(StaleManager::Interface)
+    } else if message.starts_with("Unknown object ") {
+        Some(StaleManager::Object)
+    } else if message.starts_with("Failed to connect to ")
+        || message == "Connection reset by peer"
+        || message == "Transport endpoint is not connected"
+    {
+        Some(StaleManager::Connection)
+    } else {
+        None
+    };
+    if let Some(reason) = stale {
+        return io::Error::other(StaleManagerError {
+            reason,
+            message: message.escape_debug().to_string(),
+        });
+    }
+    // Only diagnostics verified to mean AccessDenied disable future commands.
+    // Unrecognized refusal text is retryable.
     let lookup = args.get(4) == Some(&"GetUnit");
     let kind = if lookup
         && args
@@ -675,26 +841,8 @@ fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
         ErrorKind::NotFound
     } else if message.ends_with("timed out") || message == "Timeout was reached" {
         ErrorKind::TimedOut
-    } else if matches!(
-        message,
-        "Access denied"
-            | "Permission denied"
-            | "Operation not permitted"
-            | "Interactive authentication required."
-    ) {
-        ErrorKind::PermissionDenied
-    } else if message.starts_with("Unknown method ")
-        || message.starts_with("Unknown interface ")
-        || message.starts_with("Unknown assignment ")
-        || message.starts_with("Unknown assignment:")
-        || (message.starts_with("Failed to connect to ")
-            && (message.ends_with(": No such file or directory")
-                || message.ends_with(": Connection refused")))
-        || message == "The name org.freedesktop.systemd1 was not provided by any .service files"
-        || (args.get(4) == Some(&"GetNameOwner")
-            && message == "Could not get owner of name 'org.freedesktop.systemd1': no such name")
-    {
-        ErrorKind::Unsupported
+    } else if message == "Access denied" {
+        return io::Error::new(ErrorKind::PermissionDenied, BusAccessDenied);
     } else {
         ErrorKind::Other
     };
@@ -708,6 +856,30 @@ fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Access denied")]
+struct BusAccessDenied;
+
+fn access_denied(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<BusAccessDenied>())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ManagerCleanupUnconfirmed(LaunchCleanupUnconfirmed);
+
+fn manager_cleanup<T>(result: io::Result<T>, ledger: &SpawnLedger) -> io::Result<T> {
+    result.map_err(|error| {
+        if unconfirmed(&error) {
+            ledger.record_unconfirmed_unmanaged_cleanup();
+            // Distinct from a shell guard error: the core ledger already owns this fact.
+            io::Error::other(ManagerCleanupUnconfirmed(LaunchCleanupUnconfirmed))
+        } else {
+            error
+        }
+    })
+}
+
 fn unconfirmed(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -715,7 +887,7 @@ fn unconfirmed(error: &io::Error) -> bool {
 }
 
 fn context(error: io::Error, operation: &str) -> io::Error {
-    if unconfirmed(&error) {
+    if unconfirmed(&error) || access_denied(&error) || stale_manager(&error).is_some() {
         error
     } else {
         io::Error::new(error.kind(), format!("{operation}: {error}"))

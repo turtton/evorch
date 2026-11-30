@@ -5,46 +5,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[cfg(target_os = "linux")]
-fn note_unconfirmed_prepare<T>(
-    result: std::io::Result<T>,
-    ledger: Option<&crate::SpawnLedger>,
-) -> std::io::Result<T> {
-    result.inspect_err(|error| {
-        if let Some(ledger) = ledger
-            && error
-                .get_ref()
-                .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
-        {
-            ledger.record_unconfirmed_unmanaged_cleanup();
-        }
-    })
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[tokio::test]
-async fn unconfirmed_preparation_blocks_reap_without_a_managed_child_or_admission() {
-    let ledger = crate::SpawnLedger::default();
-    ledger.close_fence();
-    assert!(
-        note_unconfirmed_prepare::<()>(Err(std::io::ErrorKind::TimedOut.into()), Some(&ledger))
-            .is_err()
-    );
-    assert!(ledger.reap_all_children().await.is_ok());
-    assert!(
-        note_unconfirmed_prepare::<()>(
-            Err(std::io::Error::other(
-                process_guard::LaunchCleanupUnconfirmed
-            )),
-            Some(&ledger)
-        )
-        .is_err()
-    );
-    assert!(ledger.reap_all_children().await.is_err());
-    assert_eq!(ledger.child_stats().registered, 0);
-    assert_eq!(ledger.child_stats().unconfirmed, 1);
-}
-
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn bounded_management_command_captures_failure_stderr_without_mixing_streams() {
@@ -163,16 +123,13 @@ impl OwnedCommand {
     pub(super) fn prepare_shell_cpu(
         &mut self,
         placement: Option<crate::ShellCpuPlacement>,
-        ledger: Option<&crate::SpawnLedger>,
     ) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            self.cpu =
-                note_unconfirmed_prepare(placement.map(|p| p.prepare()).transpose(), ledger)?
-                    .flatten();
+            self.cpu = placement.map(|p| p.prepare()).transpose()?.flatten();
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (placement, ledger);
+        let _ = placement;
         Ok(())
     }
     /// The error std reports at spawn for a NUL in any argument, name or path.

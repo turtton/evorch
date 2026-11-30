@@ -646,6 +646,7 @@ impl BootstrappedHost {
                         None
                     }
                 }),
+                spawn_ledger.clone(),
             ))
         });
         let initial_runtime = if let Some(budget) = &shell_cpu_budget {

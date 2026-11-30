@@ -167,7 +167,7 @@ struct State {
     final_result: Option<Result<ToolResult, ToolError>>,
     exposed: bool,
     completion: Option<Completion>,
-    teardown_confirmed: bool,
+    teardown: Teardown,
     observed: bool,
     completion_notified: bool,
     artifact: Option<serde_json::Value>,
@@ -181,6 +181,13 @@ struct State {
     // Output end and status of the last response, to tell a changed job from
     // an identical re-read.
     last_seen: Option<(u64, &'static str)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    Unconfirmed,
+    NotStarted,
+    Confirmed,
 }
 
 #[derive(Clone)]
@@ -285,7 +292,7 @@ impl JobRegistry {
                         final_result: None,
                         exposed: !synchronous,
                         completion: None,
-                        teardown_confirmed: false,
+                        teardown: Teardown::Unconfirmed,
                         observed: false,
                         completion_notified: false,
                         artifact: None,
@@ -323,7 +330,7 @@ impl JobRegistry {
                             .state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .teardown_confirmed = true;
+                            .teardown = Teardown::Confirmed;
                         worker.complete(completion);
                     }
                     Err(error) => {
@@ -713,11 +720,11 @@ impl JobRegistry {
             .await;
             if waited.is_ok() && jobs.iter().all(|job| !job.running()) {
                 if jobs.iter().any(|job| {
-                    !job.teardown_confirmed()
-                        && job
-                            .ledger
-                            .as_ref()
-                            .is_some_and(|ledger| ledger.child_stats().unconfirmed != 0)
+                    job.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .teardown
+                        == Teardown::Unconfirmed
                 }) {
                     return Err(io_failed(
                         "shell process teardown is unconfirmed; do not clean up the workspace",
@@ -970,6 +977,17 @@ impl Drop for LaunchGuard {
 }
 
 impl Job {
+    fn launch_failed(&self, program: &str, error: std::io::Error) -> ToolError {
+        if !sandbox::owned::launch_cleanup_unconfirmed(&error) {
+            // Safe to drain; not a teardown receipt for an acknowledged result.
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .teardown = Teardown::NotStarted;
+        }
+        super::spawn_failed(program, error)
+    }
+
     fn teardown_confirmed(&self) -> bool {
         self.teardown.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1047,7 +1065,7 @@ impl Job {
             state.final_result = Some(Ok(result));
         }
         state.completion = Some(completion);
-        if state.teardown_confirmed {
+        if state.teardown == Teardown::Confirmed {
             self.teardown
                 .store(true, std::sync::atomic::Ordering::Release);
         }

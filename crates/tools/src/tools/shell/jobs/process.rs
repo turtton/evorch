@@ -1,5 +1,5 @@
 //! Process and PTY supervision for shell jobs.
-use super::super::{io_failed, spawn_failed};
+use super::super::io_failed;
 use super::{Completion, Input, Job, JobGroup};
 use crate::ToolError;
 use sandbox::WrappedCommand;
@@ -45,7 +45,7 @@ pub(super) async fn run_pipe(
         cpu,
     )
     .await
-    .map_err(|error| spawn_failed(&wrapped.program, error))?;
+    .map_err(|error| job.launch_failed(&wrapped.program, error))?;
     job.register_process(Some(JobGroup::Owned(child.group().clone())));
     let result = async {
         let mut stdout = child
@@ -131,7 +131,7 @@ pub(super) async fn run_pty(
         cpu,
     )
     .await
-    .map_err(|error| spawn_failed(&wrapped.program, error))?;
+    .map_err(|error| job.launch_failed(&wrapped.program, error))?;
     let group = child.group().clone();
     // Also covers abandonment after the child moves into the blocking waiter.
     let _stop_on_drop = StopPty(group.clone());

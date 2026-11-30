@@ -129,9 +129,15 @@ fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
         &manager,
         Arc::new(|_| panic!("must skip resolver on known non-support")),
     );
-    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::TimedOut);
+    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::TimedOut.into());
     assert!(budget.prepare(None).unwrap().is_none());
-    assert!(!disabled(&budget.capability));
+    assert!(
+        lock_capability(&budget.capability)
+            .backend
+            .as_ref()
+            .unwrap()
+            .is_ok()
+    );
     let prepared = budget.prepare(None).unwrap().unwrap();
     assert_eq!(manager.state.lock().unwrap().writes, 2);
     let parent = prepared.parent;
@@ -143,9 +149,16 @@ fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
     );
     manager.state.lock().unwrap().units.remove(&parent.name);
     fs::remove_dir_all(under(&manager.fs, &parent.cg)).unwrap();
-    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::PermissionDenied);
+    manager.state.lock().unwrap().fail_next_write = Some(manager_failure(
+        &["call", DEST, SERVICE, MANAGER, "StartTransientUnit"],
+        b"Call failed: Access denied\n",
+    ));
     assert!(budget.prepare(None).unwrap().is_none());
-    assert!(disabled(&budget.capability));
+    assert!(matches!(
+        lock_capability(&budget.capability).backend,
+        Some(Err(()))
+    ));
+    let commands = manager.state.lock().unwrap().commands;
     assert!(
         budget
             .prepare(Some(Path::new("/unused")))
@@ -153,6 +166,7 @@ fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
             .is_none()
     );
     assert_eq!(manager.state.lock().unwrap().writes, 4);
+    assert_eq!(manager.state.lock().unwrap().commands, commands);
 }
 
 #[test]
@@ -162,6 +176,19 @@ fn only_confirmed_manager_diagnostics_disable_future_write_attempts() {
         manager_failure(&call, b"Call failed: Access denied\n").kind(),
         ErrorKind::PermissionDenied
     );
+    let property = [
+        "get-property",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Features",
+    ];
+    let denied = manager_failure(
+        &property,
+        b"Failed to get property Features on interface org.freedesktop.DBus: Access denied\n",
+    );
+    assert!(permanent(&denied));
+    assert!(access_denied(&denied));
     assert_eq!(
         manager_failure(&call, b"Call failed: Connection timed out\n").kind(),
         ErrorKind::TimedOut
@@ -183,10 +210,107 @@ fn only_confirmed_manager_diagnostics_disable_future_write_attempts() {
         manager_failure(&lookup, b"Call failed: Unit fixture.slice not loaded.\n").kind(),
         ErrorKind::NotFound
     );
-    assert!(permanent(&manager_failure(
+    assert!(!permanent(&manager_failure(
         &call,
-        b"Call failed: Unknown method StartTransientUnit\n"
+        b"Call failed: Permission denied (custom)\n"
     )));
+}
+
+#[test]
+fn busctl_stale_owner_api_and_connection_diagnostics_are_retriable() {
+    let call = ["call", DEST, SERVICE, MANAGER, "GetUnit"];
+    let get = ["get-property", DEST, SERVICE, MANAGER, "ControlGroup"];
+    for (args, stderr, expected) in [
+        (
+            &call[..],
+            "Call failed: The name is not activatable",
+            StaleManager::Owner,
+        ),
+        (
+            &call[..],
+            "Call failed: Unknown method EvORCHReadOnlyProbeMissingMethod or interface org.freedesktop.systemd1.Manager.",
+            StaleManager::Method,
+        ),
+        (
+            &get[..],
+            "Failed to get property ControlGroup on interface org.freedesktop.systemd1.Manager: Unknown object '/org/freedesktop/systemd1/EvORCHReadOnlyProbeMissingObject'.",
+            StaleManager::Object,
+        ),
+        (
+            &call[..],
+            "Failed to connect to system scope bus via local transport: No such file or directory",
+            StaleManager::Connection,
+        ),
+    ] {
+        let error = manager_failure(args, stderr.as_bytes());
+        assert_eq!(stale_manager(&error), Some(expected));
+        assert!(!permanent(&error));
+    }
+}
+
+#[test]
+fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_owner() {
+    use std::sync::mpsc;
+    let directory = tempfile::tempdir().unwrap();
+    let old = Arc::new(FakeManager::new(directory.path()));
+    let budget = budget(1, &old, Arc::new(|_| None));
+    let old_scope = budget.prepare(None).unwrap().unwrap();
+    let owner_lost = || {
+        manager_failure(
+            &["call", DEST, SERVICE, MANAGER, "StartTransientUnit"],
+            b"Call failed: The name is not activatable",
+        )
+    };
+    old_scope.finish(Err(owner_lost()), Instant::now()).unwrap();
+    assert!(lock_capability(&budget.capability).backend.is_none());
+
+    let (finding_tx, finding_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let replacement = Arc::new(FakeManager::new(directory.path()));
+    std::thread::scope(|scope| {
+        let (budget, replacement, old_backend) = (&budget, &replacement, &old_scope.backend);
+        let task = scope.spawn(move || {
+            budget.prepare_with(None, |_deadline| {
+                finding_tx.send(()).unwrap();
+                release_rx.recv_timeout(PREPARE).unwrap();
+                Ok(Backend {
+                    manager: replacement.clone(),
+                    ..old_backend.clone()
+                })
+            })
+        });
+        finding_rx.recv_timeout(PREPARE).unwrap();
+        let capability_available = budget.capability.try_lock().is_ok();
+        release_tx.send(()).unwrap();
+        assert!(
+            capability_available,
+            "placement must not block on discovery"
+        );
+        let new_scope = task.join().unwrap().unwrap().unwrap();
+        assert!(is_current(&budget.capability, &new_scope.backend));
+        assert!(!is_current(&budget.capability, &old_scope.backend));
+        old_scope.finish(Err(owner_lost()), Instant::now()).unwrap();
+        assert!(
+            is_current(&budget.capability, &new_scope.backend),
+            "late reply belongs to the old generation"
+        );
+        new_scope.finish(Err(owner_lost()), Instant::now()).unwrap();
+    });
+    assert_eq!(
+        lock_capability(&budget.capability).warned_stale,
+        HashSet::from([StaleManager::Owner])
+    );
+    let rejected = budget
+        .prepare_with(None, |_| {
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "PID namespace not verified",
+            ))
+        })
+        .unwrap();
+    assert!(rejected.is_none());
+    assert_eq!(old.state.lock().unwrap().writes, 1);
+    assert_eq!(replacement.state.lock().unwrap().writes, 1);
 }
 
 #[test]
@@ -239,8 +363,9 @@ struct FakeState {
     creates: usize,
     updates: usize,
     deny_project: bool,
+    commands: usize,
     writes: usize,
-    fail_next_write: Option<ErrorKind>,
+    fail_next_write: Option<io::Error>,
 }
 
 #[derive(Debug)]
@@ -256,6 +381,7 @@ impl Manager for FakeManager {
         _reap_deadline: Instant,
     ) -> io::Result<String> {
         let mut state = self.state.lock().unwrap();
+        state.commands += 1;
         let to_object = |unit: &str| {
             format!(
                 "/org/freedesktop/systemd1/unit/{}",
@@ -307,8 +433,8 @@ impl Manager for FakeManager {
             }
             "StartTransientUnit" => {
                 state.writes += 1;
-                if let Some(kind) = state.fail_next_write.take() {
-                    return Err(kind.into());
+                if let Some(error) = state.fail_next_write.take() {
+                    return Err(error);
                 }
                 if name.contains("-p") && state.deny_project {
                     return Err(ErrorKind::PermissionDenied.into());
@@ -351,13 +477,80 @@ impl Manager for FakeManager {
 }
 
 fn budget(n: u32, manager: &Arc<FakeManager>, resolve: Arc<ProjectLimit>) -> Budget {
-    let budget = Budget::new(&"a".repeat(64), cores(n), resolve);
-    *budget.capability.lock().unwrap() = Some(Ok(Backend {
+    let budget = Budget::new(&"a".repeat(64), cores(n), resolve, SpawnLedger::new());
+    lock_capability(&budget.capability).backend = Some(Ok(Backend {
         manager: manager.clone(),
         fs: manager.fs.clone(),
         app: "/app.slice".into(),
     }));
     budget
+}
+
+#[tokio::test]
+async fn management_reap_uncertainty_records_only_on_the_core_ledger_with_or_without_job_ledger() {
+    use crate::{ShellCpuBudget, ledger::ChildKind, owned::OwnedChild};
+    for during_placement in [false, true] {
+        for job_ledger in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = Arc::new(FakeManager::new(dir.path()));
+            let mut budget = budget(1, &manager, Arc::new(|_| None));
+            if during_placement {
+                let backend = lock_capability(&budget.capability)
+                    .backend
+                    .as_mut()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .clone();
+                let app = unified(Path::new("/proc/self/cgroup")).unwrap();
+                let slice = Slice::new(&budget.name, &app, budget.cores);
+                let path = under(&manager.fs, &slice.cg);
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join("cpu.max"), "100000 100000").unwrap();
+                budget
+                    .state
+                    .get_mut()
+                    .unwrap()
+                    .verified
+                    .insert(slice.name.clone(), slice.verify(&manager.fs).unwrap());
+                lock_capability(&budget.capability).backend = Some(Ok(Backend { app, ..backend }));
+            } else if !job_ledger {
+                budget.ledger.close_fence();
+            }
+            manager.state.lock().unwrap().fail_next_write =
+                Some(io::Error::other(LaunchCleanupUnconfirmed));
+            let ledger = budget.ledger.clone();
+            let shell_cpu = Arc::new(ShellCpuBudget { linux: budget });
+            let target = dir.path().join("must-not-commit");
+            let cmd = OwnedCommand::new(target);
+            let error = OwnedChild::spawn_blocking_with_cpu(
+                job_ledger.then(|| ledger.clone()),
+                ChildKind::ShellJob,
+                None,
+                cmd,
+                Some(shell_cpu.for_project(None)),
+            )
+            .await
+            .expect_err("management reap error must veto launch");
+            assert!(
+                error.get_ref().unwrap().is::<ManagerCleanupUnconfirmed>(),
+                "{error:?}"
+            );
+            assert_eq!(manager.state.lock().unwrap().writes, 1);
+            assert_eq!(ledger.child_stats().registered, 0);
+            assert_eq!(ledger.child_stats().unconfirmed, 1);
+            assert!(ledger.reap_all_children().await.is_err());
+        }
+    }
+}
+
+impl FakeManager {
+    fn new(path: &Path) -> Self {
+        Self {
+            fs: path.into(),
+            state: Mutex::default(),
+        }
+    }
 }
 
 #[test]

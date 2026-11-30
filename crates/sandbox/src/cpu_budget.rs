@@ -24,6 +24,7 @@ impl ShellCpuBudget {
         config_identity: &str,
         requested: Option<NonZeroU32>,
         project_limit: Arc<ProjectLimit>,
+        core_ledger: crate::SpawnLedger,
     ) -> Self {
         let cores = requested.unwrap_or_else(|| {
             let parallelism = std::thread::available_parallelism()
@@ -34,12 +35,12 @@ impl ShellCpuBudget {
         #[cfg(target_os = "linux")]
         {
             Self {
-                linux: linux::Budget::new(config_identity, cores, project_limit),
+                linux: linux::Budget::new(config_identity, cores, project_limit, core_ledger),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (config_identity, project_limit);
+            let _ = (config_identity, project_limit, core_ledger);
             tracing::warn!(%cores, "sandbox shell CPU quota requires Linux cgroup v2; not applying");
             Self {}
         }
