@@ -21,6 +21,7 @@ path = "src/main.rs"
 async-trait = { workspace = true }
 core-instance = { path = "../core-instance" }
 core-launcher = { path = "../core-launcher" }
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

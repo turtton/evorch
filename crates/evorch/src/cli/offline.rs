@@ -33,11 +33,69 @@ fn helper_beside(current: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// `execve(helper, [helper, argv...], environ)`, the way `Command::exec` starts a program but
+/// without `execvp`: with a slash in the path glibc's `execvp` runs a file that is executable but
+/// not an executable image (`ENOEXEC`) through `/bin/sh`, and that is a shell the CLI promises
+/// never to use. Here such a file is an error. The process keeps its PID; the signal state is
+/// the one `Command::exec` gives a new program (SIGPIPE, which Rust ignores, back to its default,
+/// and no signal blocked). Returns only to say why it could not.
+#[cfg(unix)]
+fn execve(helper: &Path, argv: &[String]) -> std::io::Error {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    fn c_string(bytes: Vec<u8>) -> Result<CString, std::io::Error> {
+        CString::new(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an argument or an environment variable contains a NUL byte",
+            )
+        })
+    }
+    let prepared = (|| -> Result<(CString, Vec<CString>, Vec<CString>), std::io::Error> {
+        let program = c_string(helper.as_os_str().as_bytes().to_vec())?;
+        let mut args = vec![program.clone()];
+        for arg in argv {
+            args.push(c_string(arg.clone().into_bytes())?);
+        }
+        let mut environment = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let mut entry: Vec<u8> = key.into_vec();
+            entry.push(b'=');
+            entry.extend(value.into_vec());
+            environment.push(c_string(entry)?);
+        }
+        Ok((program, args, environment))
+    })();
+    let (program, args, environment) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return error,
+    };
+    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
+        strings
+            .iter()
+            .map(|string| string.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect()
+    };
+    let args = pointers(&args);
+    let environment = pointers(&environment);
+    // SAFETY: `program`, `args` and `environment` are NUL-terminated C strings that outlive the
+    // call, and both pointer arrays end with a null pointer. The signal calls take a zeroed,
+    // then emptied, signal set that lives on this stack.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        libc::execve(program.as_ptr(), args.as_ptr(), environment.as_ptr());
+    }
+    std::io::Error::last_os_error()
+}
+
 /// Replace this process with `evorch-offline <argv>`. Returns only to report why it could not.
 #[cfg(unix)]
 pub fn exec(argv: Vec<String>) -> ExitCode {
-    use std::os::unix::process::CommandExt;
-
     let current = match std::env::current_exe() {
         Ok(current) => current,
         Err(error) => {
@@ -52,7 +110,7 @@ pub fn exec(argv: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let error = std::process::Command::new(&helper).args(argv).exec();
+    let error = execve(&helper, &argv);
     eprintln!("evorch: cannot start {}: {error}", helper.display());
     ExitCode::from(1)
 }

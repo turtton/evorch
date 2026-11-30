@@ -45,6 +45,8 @@ struct Install {
     _root: tempfile::TempDir,
     bin: PathBuf,
     home: PathBuf,
+    /// A short directory for the runtime (sockets) of a real core; `home/run` otherwise.
+    short_runtime: Option<test_socket_dir::SocketDir>,
 }
 
 impl Install {
@@ -66,7 +68,22 @@ impl Install {
             _root: root,
             bin,
             home,
+            short_runtime: None,
         }
+    }
+
+    /// Like `new`, with a runtime directory that is short enough to hold a core's sockets.
+    fn with_core_runtime(helper: bool) -> Self {
+        let mut install = Self::new(helper);
+        install.short_runtime = Some(test_socket_dir::SocketDir::new());
+        install
+    }
+
+    /// The runtime directory (`XDG_RUNTIME_DIR`) of the commands of this installation.
+    fn run_dir(&self) -> PathBuf {
+        self.short_runtime
+            .as_ref()
+            .map_or_else(|| self.home.join("run"), |dir| dir.path().to_path_buf())
     }
 
     fn cli(&self) -> PathBuf {
@@ -88,7 +105,7 @@ impl Install {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("config"))
             .env("XDG_CACHE_HOME", self.home.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.home.join("run"));
+            .env("XDG_RUNTIME_DIR", self.run_dir());
         command
     }
 
@@ -312,6 +329,22 @@ fn a_missing_or_unrunnable_helper_is_an_error_and_starts_no_core() {
     let stderr = String::from_utf8_lossy(&unrunnable.stderr);
     assert!(stderr.contains("cannot start"), "{stderr}");
 
+    // Executable, but not an executable image and with no interpreter line. `execvp` would run it
+    // through `/bin/sh` (it would exit 42 here); the CLI never uses a shell.
+    let marker = install.home.join("a-shell-ran-this");
+    std::fs::write(
+        install.offline(),
+        format!("touch '{}'\nexit 42\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(install.offline(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let not_an_image = install.through_cli(&args);
+    assert_eq!(not_an_image.status.code(), Some(1), "{not_an_image:?}");
+    assert!(not_an_image.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&not_an_image.stderr);
+    assert!(stderr.contains("cannot start"), "{stderr}");
+    assert!(!marker.exists(), "a shell ran the helper");
+
     assert_eq!(std::fs::read(&db).unwrap(), before, "the database changed");
     assert!(!install.home.join("run").exists(), "a core was started");
     assert!(!install.home.join("config").exists());
@@ -414,7 +447,38 @@ fn replace_manifest(path: &Path, bytes: &[u8]) {
     std::fs::rename(next, path).unwrap();
 }
 
-/// A named pipe: opening it for reading or writing waits for the other side.
+/// Opens the write end of `pipe` once `child` has opened the read end. Fails with the child's
+/// output if it exits first, and after a minute.
+fn open_when_read(pipe: &Path, child: &mut std::process::Child) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(pipe)
+        {
+            Ok(writer) => return writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+            Err(error) => panic!("opening {}: {error}", pipe.display()),
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+            }
+            panic!("the tool ended ({status}) before it opened the sidebar: {stderr}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool did not open the sidebar within a minute"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A named pipe: opening it for reading waits for the other side.
 fn fifo(dir: &Path) -> PathBuf {
     let path = dir.join("sidebar.fifo");
     let status = Command::new("mkfifo").arg(&path).status().unwrap();
@@ -446,9 +510,11 @@ fn killing_the_cli_kills_the_tool_and_releases_its_lease() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Opening the pipe for writing returns exactly when the tool has opened it for reading:
-    // it is past both locks, and blocked until the writer is closed.
-    let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    // Opening the pipe for writing succeeds exactly when the tool has opened it for reading: it
+    // is past both locks, and blocked until the writer is closed. The open does not block (a
+    // pipe nobody reads yet is ENXIO), so a tool that ends first is seen and reported instead of
+    // leaving this test waiting for it.
+    let writer = open_when_read(&pipe, &mut child);
 
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     assert_eq!(
@@ -589,4 +655,764 @@ fn an_online_command_under_a_broken_bundle_fails_because_the_core_does_not_start
         output.stderr, b"evorch: process guard bundle validation failed\n",
         "the CLI itself does not check the bundle"
     );
+}
+
+// ---- the storage contracts and the exit codes, from the staged `evorch` ----------------------
+
+use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
+use serde_json::json;
+
+const MODEL: &str = "gpt-4o";
+const CANDIDATE: &str = "gpt-4o-mini";
+const KEY_ENV: &str = "EVORCH_TEST_ENTRANCE_KEY";
+
+fn call(id: &str, model: &str, tool: &str, input: serde_json::Value) -> ScriptedResponse {
+    ScriptedResponse::tool_call(id, model, 0, id, tool, [input.to_string()]).with_usage(2, 1)
+}
+
+fn text(id: &str, model: &str, text: &str) -> ScriptedResponse {
+    ScriptedResponse::text_stream(id, model, [text]).with_usage(2, 1)
+}
+
+fn mock(responses: Vec<ScriptedResponse>) -> StreamingMockOpenAi {
+    StreamingMockOpenAi::spawn_with_models(
+        responses,
+        mock_openai::WriteMode::default(),
+        vec![MODEL.into(), CANDIDATE.into()],
+    )
+}
+
+/// The user configuration whose only provider is the mock one, routed for the two roles.
+fn provider_config(dir: &Path, base_url: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            r#"
+[providers.local]
+type = "openai-compatible"
+api_protocol = "openai-completions"
+base_url = "{base_url}"
+api_key_env = "{KEY_ENV}"
+models = ["{MODEL}", "{CANDIDATE}"]
+default_model = "{MODEL}"
+[[routing.routes.worker]]
+profile = "local"
+[[routing.routes.orchestrator]]
+profile = "local"
+[compaction]
+context_window_tokens = 1000000
+"#
+        ),
+    )
+    .unwrap();
+}
+
+/// A fresh, empty models.dev cache where the cache home points, so that no process of the test
+/// reaches the network for the catalog.
+fn seed_catalog(cache_home: &Path) {
+    let dir = cache_home.join("evorch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        dir.join("models-dev.json"),
+        format!("{{\"fetched_at\":{now},\"api\":{{}}}}"),
+    )
+    .unwrap();
+}
+
+/// The ambient `PATH`, for the commands that need `bwrap` and `sh` (the production sandbox of a
+/// benchmark); the entrance tests above run with none.
+fn ambient_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("PATH").expect("PATH"))
+}
+
+/// Every entry under `root` (relative path, bytes); links by their target.
+fn tree_state(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().display().to_string();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.push((name, target.to_string_lossy().into_owned().into_bytes()));
+            } else if kind.is_dir() {
+                out.push((format!("{name}/"), Vec::new()));
+                walk(root, &path, out);
+            } else if kind.is_file() {
+                out.push((name, std::fs::read(&path).unwrap()));
+            } else {
+                out.push((name, b"<special file>".to_vec()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// A regular file standing where the settings database would be, with its access and
+/// modification times set to one old instant: reading it moves the access time, writing it moves
+/// the rest, so a changed stamp proves that something opened it (the same measurement as
+/// `benchmark_e2e.rs`, which uses it on the library).
+struct AccessSentinel {
+    path: PathBuf,
+    stamp: (std::time::SystemTime, std::time::SystemTime, u64),
+}
+
+impl AccessSentinel {
+    const CONTENT: &[u8] = b"not a database, only a sentinel for open attempts";
+
+    fn stamp_of(path: &Path) -> (std::time::SystemTime, std::time::SystemTime, u64) {
+        let meta = std::fs::metadata(path).unwrap();
+        (
+            meta.accessed().unwrap(),
+            meta.modified().unwrap(),
+            meta.len(),
+        )
+    }
+
+    fn new(path: &Path) -> Self {
+        std::fs::write(path, Self::CONTENT).unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(old)
+                    .set_modified(old),
+            )
+            .unwrap();
+        Self {
+            path: path.to_path_buf(),
+            stamp: Self::stamp_of(path),
+        }
+    }
+
+    /// Call once: checking the content reads the file.
+    fn untouched(&self) -> bool {
+        Self::stamp_of(&self.path) == self.stamp
+            && std::fs::read(&self.path).is_ok_and(|bytes| bytes == Self::CONTENT)
+    }
+}
+
+/// Fails with a message of its own when the filesystem does not move the access time on a read
+/// (a `noatime` mount): the measurement cannot work there, and that is not a regression.
+fn require_atime_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = AccessSentinel::new(&dir.path().join("probe"));
+    let _ = std::fs::read(&probe.path).unwrap();
+    assert!(
+        AccessSentinel::stamp_of(&probe.path) != probe.stamp,
+        "cannot run the open-attempt measurement: reading a file does not update its access time \
+         on the filesystem of {} (a noatime mount?); this is the environment, not a failure of \
+         the benchmark",
+        dir.path().display()
+    );
+}
+
+// Given: the staged `evorch` and `evorch-offline`, a mock provider, and a sentinel where the
+// settings database would be / When: `benchmark record`, `replay` and `report` run through the CLI
+// (the production sandbox, no direct-execution seam) / Then: each succeeds, the trial passes the
+// trusted verifier, nothing opened the settings database or added a file to the user
+// configuration, and no core was started.
+#[test]
+fn benchmark_through_the_cli_records_replays_and_reports_without_touching_the_settings_database() {
+    require_atime_updates();
+    let install = Install::new(true);
+    seed_catalog(&install.home.join("cache"));
+    let mock = mock(vec![
+        call(
+            "delegate",
+            MODEL,
+            "delegate",
+            json!({"target":{"role":"worker","category":"quick"},"prompt":"Inspect the answer"}),
+        ),
+        text("worker", MODEL, "local complete"),
+        text("root", MODEL, "full complete"),
+        // The replay with the candidate model.
+        call(
+            "candidate-write",
+            CANDIDATE,
+            "write",
+            json!({"path":"answer.txt","content":"good"}),
+        ),
+        text("candidate-final", CANDIDATE, "candidate complete"),
+    ]);
+    let work = install.home.join("benchmark");
+    let fixture = work.join("fixture");
+    std::fs::create_dir_all(fixture.join(".evorch")).unwrap();
+    std::fs::write(fixture.join("answer.txt"), "initial checkpoint contents").unwrap();
+    std::fs::write(fixture.join("verify.sh"), "grep -qx good answer.txt\n").unwrap();
+    std::fs::write(fixture.join(".gitignore"), "ignored.txt\n").unwrap();
+    let user = work.join("user");
+    provider_config(&user, &mock.base_url());
+    let spec = work.join("task.json");
+    std::fs::write(
+        &spec,
+        serde_json::to_vec_pretty(&json!({
+            "fixture_dir": "fixture", "root_prompt": "Complete the fixed task with sequential worker delegation",
+            "target": {"role":"worker", "category":"quick", "occurrence":1},
+            "verifier": {"program":"sh", "args":["verify.sh"], "protected_paths":["verify.sh",".gitignore"], "allowed_changed_paths":["answer.txt"]},
+            "budget": {"max_tokens":1000, "max_tool_calls":20, "timeout_seconds":300}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // The lease files are directories (opening either as a file would fail) and the database is
+    // the sentinel.
+    for lease in [
+        "evorch-events.db.maintenance-lock",
+        "evorch-events.db.reclaim-lock",
+        "evorch-events.db.improvement-lock",
+    ] {
+        std::fs::create_dir(user.join(lease)).unwrap();
+    }
+    // With no keychain the file credential store creates its directory and an empty file when
+    // they are missing (a documented side effect, docs/cli-offline-tools.md); they exist here, as
+    // they do for a user who has signed in, so that any other change is a failure.
+    let credentials = user.join("credentials");
+    std::fs::create_dir(&credentials).unwrap();
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        credentials.join("credentials.json"),
+        br#"{"provider/api-key":"sentinel-secret"}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        credentials.join("credentials.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let before = tree_state(&user);
+    let database = AccessSentinel::new(&user.join("evorch-events.db"));
+    let record_dir = work.join("record");
+    let path = ambient_path();
+    let run = |args: &[&str]| {
+        install
+            .command(&install.cli(), Some(&path))
+            .env(KEY_ENV, "entrance-test-key")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let user_arg = user.to_str().unwrap();
+
+    let recorded = run(&[
+        "benchmark",
+        "record",
+        "--spec",
+        spec.to_str().unwrap(),
+        "--output",
+        record_dir.to_str().unwrap(),
+        "--user-config",
+        user_arg,
+    ]);
+    assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
+    assert!(
+        String::from_utf8_lossy(&recorded.stdout).contains("Recorded benchmark at"),
+        "{recorded:?}"
+    );
+    let replayed = run(&[
+        "benchmark",
+        "replay",
+        "--record",
+        record_dir.to_str().unwrap(),
+        "--trial",
+        "candidate-1",
+        "--profile",
+        "local",
+        "--model",
+        CANDIDATE,
+        "--user-config",
+        user_arg,
+    ]);
+    assert_eq!(replayed.status.code(), Some(0), "{replayed:?}");
+    assert!(
+        String::from_utf8_lossy(&replayed.stdout).contains("trusted verifier: pass"),
+        "{replayed:?}"
+    );
+    let report = run(&[
+        "benchmark",
+        "report",
+        "--record",
+        record_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(report.status.code(), Some(0), "{report:?}");
+    assert!(
+        String::from_utf8_lossy(&report.stdout).contains("candidate-1"),
+        "{report:?}"
+    );
+
+    assert!(
+        database.untouched(),
+        "something opened the settings database during the benchmark"
+    );
+    let mut after = tree_state(&user);
+    after.retain(|(name, _)| name != "evorch-events.db");
+    assert!(
+        after == before,
+        "the benchmark changed or added a file under the user configuration directory"
+    );
+    assert!(
+        !install.home.join("run").exists(),
+        "a benchmark started a core"
+    );
+}
+
+/// The schema of a database: every object's definition and the user version.
+fn schema_of(db: &Path) -> (Vec<(String, String, Option<String>)>, i64) {
+    let connection = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let mut statement = connection
+        .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        .unwrap();
+    let objects = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let version = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    (objects, version)
+}
+
+// Given: a current database / When: `inspect` commands run through the CLI / Then: they read it
+// and change nothing: the database file is the same bytes, its schema and user version are the
+// same, and no file but SQLite's own reader files appears beside it.
+#[test]
+fn inspect_through_the_cli_leaves_the_database_and_its_schema_as_they_were() {
+    let install = Install::new(true);
+    let db = database(&install.home);
+    let before = std::fs::read(&db).unwrap();
+    let schema = schema_of(&db);
+    assert!(!schema.0.is_empty());
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+            .collect();
+        names.sort();
+        names
+    };
+    let files = names(&install.home);
+
+    for (args, success) in [
+        (vec!["storage"], true),
+        (vec!["storage", "--physical", "--top", "3"], true),
+        (vec!["candidates"], true),
+        (vec!["check-bodies", "--verify"], true),
+        (vec!["events", "--around", "0"], false),
+    ] {
+        let output = install
+            .command(&install.cli(), None)
+            .arg("inspect")
+            .arg("--db")
+            .arg(&db)
+            .args(&args)
+            .output()
+            .unwrap();
+        if success {
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "inspect {args:?}: {output:?}"
+            );
+        }
+        assert!(
+            std::fs::read(&db).unwrap() == before,
+            "inspect {args:?} changed the database file"
+        );
+        assert!(
+            schema_of(&db) == schema,
+            "inspect {args:?} changed the schema"
+        );
+        assert_eq!(names(&install.home), files, "inspect {args:?} added a file");
+    }
+}
+
+/// A real `evorch-core` running on a configuration directory, bound to its own guard bundle in a
+/// directory of its own (the CLI that attaches to it needs none). It is stopped when dropped.
+struct RunningCore {
+    child: std::process::Child,
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+}
+
+impl RunningCore {
+    fn start(install: &Install, config: &Path, keys: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().canonicalize().unwrap().join("evorch-core");
+        std::fs::copy(required_env("EVORCH_ENTRANCE_CORE_EXE"), &exe).unwrap();
+        test_support::guard_bundle::bind_copy(&exe, "core").unwrap();
+        let runtime = install.run_dir();
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(config).unwrap();
+        let log = std::fs::File::create(dir.path().join("core.stderr")).unwrap();
+        // The core probes for `bwrap` and starts its tools in it: it needs the ambient `PATH`.
+        let path = ambient_path();
+        let mut command = install.command(&exe, Some(&path));
+        for (key, value) in keys {
+            command.env(key, value);
+        }
+        let mut child = command
+            .arg("--config-dir")
+            .arg(config)
+            .arg("--foreground")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        // The core says `ready` on stdout once both listeners are bound; the pipe is drained
+        // until it closes so the core never blocks on it.
+        let stdout = child.stdout.take().unwrap();
+        let (ready, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
+                let Ok(line) = line else { break };
+                let _ = ready.send(line);
+            }
+        });
+        let started = lines.recv_timeout(Duration::from_secs(90));
+        let core = Self {
+            child,
+            config: config.to_path_buf(),
+            _dir: dir,
+        };
+        match started {
+            Ok(line) if line.contains("\"status\":\"ready\"") => core,
+            other => panic!(
+                "the core did not become ready: {other:?}; stderr: {}",
+                std::fs::read_to_string(core._dir.path().join("core.stderr")).unwrap_or_default()
+            ),
+        }
+    }
+
+    fn database(&self) -> PathBuf {
+        self.config.join("evorch-events.db")
+    }
+
+    /// Asks the core to end (SIGTERM, as a service manager does) and waits for it, so that its
+    /// leases are given back and its database is closed cleanly.
+    fn stop(&mut self) {
+        // SAFETY: a plain kill(2) on the child of this test.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the core did not end within a minute of SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for RunningCore {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// Given: a real core running on a configuration directory / When: `maintenance` preview and apply
+// run through the CLI on its database / Then: both are refused (exit 1), nothing is written (no
+// backup), and `inspect` still reads the database beside the core; once the core has ended the
+// same preview succeeds, so the refusal was the core's lease and not the command line.
+#[test]
+fn maintenance_through_the_cli_is_refused_while_a_real_core_runs_and_inspect_still_reads() {
+    let install = Install::with_core_runtime(true);
+    let config = install.home.join("uc");
+    let mut core = RunningCore::start(&install, &config, &[]);
+    let db = core.database();
+    let db_arg = db.to_str().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let backup = backup_dir.path().join("backup.db");
+
+    let preview = install.through_cli(&["maintenance", "vacuum", "--db", db_arg]);
+    assert_eq!(preview.status.code(), Some(1), "preview: {preview:?}");
+    assert!(preview.stdout.is_empty(), "preview: {preview:?}");
+    let apply = install.through_cli(&[
+        "maintenance",
+        "compact-events",
+        "--apply",
+        "--backup",
+        backup.to_str().unwrap(),
+        "--db",
+        db_arg,
+    ]);
+    assert_eq!(apply.status.code(), Some(1), "apply: {apply:?}");
+    assert!(apply.stdout.is_empty(), "apply: {apply:?}");
+    assert!(!backup.exists(), "a refused apply made a backup");
+    let inspect = install.through_cli(&["inspect", "--db", db_arg, "storage"]);
+    assert_eq!(inspect.status.code(), Some(0), "inspect: {inspect:?}");
+
+    core.stop();
+    eprintln!(
+        "preview: {}\napply: {}",
+        String::from_utf8_lossy(&preview.stderr),
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    // A core that was asked to end leaves its WAL, which an offline command refuses for a reason
+    // of its own; opening and closing the database checkpoints it, as "start evorch once and exit
+    // cleanly" says, so that the control below can only differ from the refusals by the lease.
+    Storage::open(StorageConfig {
+        db_path: db.clone(),
+        ..Default::default()
+    })
+    .unwrap()
+    .close();
+    let after = install.through_cli(&["maintenance", "vacuum", "--db", db_arg]);
+    assert_eq!(
+        after.status.code(),
+        Some(0),
+        "a preview once the core has ended: {after:?}"
+    );
+}
+
+/// The staged CLI against a real core whose provider is the mock one: a core and the CLI share a
+/// configuration directory (the CLI attaches to the core and starts none).
+struct OnlineSetup {
+    install: Install,
+    _mock: StreamingMockOpenAi,
+    core: RunningCore,
+    config: PathBuf,
+    project: PathBuf,
+}
+
+fn online_setup(responses: Vec<ScriptedResponse>) -> OnlineSetup {
+    let install = Install::with_core_runtime(true);
+    // The launcher refuses a CLI without a core beside it, though this one attaches to a running
+    // core and starts none.
+    std::fs::copy(
+        required_env("EVORCH_ENTRANCE_CORE_EXE"),
+        install.bin.join("evorch-core"),
+    )
+    .unwrap();
+    seed_catalog(&install.home.join("cache"));
+    let mock = mock(responses);
+    let config = install.home.join("uc");
+    provider_config(&config, &mock.base_url());
+    let project = install.home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    // The project is one the core knows and trusts (the sidebar of the configuration directory).
+    let mut sidebar = workspace_state::SidebarState::default();
+    sidebar
+        .add_project(
+            workspace_state::ProjectId::new("project"),
+            "entrance",
+            &project,
+        )
+        .unwrap();
+    sidebar.projects[0].trust = workspace_state::TrustState::Approved;
+    std::fs::write(
+        config.join("sidebar.json"),
+        serde_json::to_vec(&sidebar).unwrap(),
+    )
+    .unwrap();
+    let core = RunningCore::start(&install, &config, &[(KEY_ENV, "entrance-test-key")]);
+    OnlineSetup {
+        install,
+        _mock: mock,
+        core,
+        config,
+        project,
+    }
+}
+
+impl OnlineSetup {
+    /// What the core said, for a failure message: its stderr and the tail of its log files.
+    fn diagnostics(&self) -> String {
+        let mut text =
+            std::fs::read_to_string(self.core._dir.path().join("core.stderr")).unwrap_or_default();
+        text.push_str("\nrequests that reached the mock provider:\n");
+        for request in self._mock.recorded_requests() {
+            let body = request.body.to_string();
+            text.push_str(&format!(
+                "{} {} {}\n",
+                request.method,
+                request.path,
+                body.chars().take(500).collect::<String>()
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        let inspect = self.install.through_cli(&[
+            "inspect",
+            "--db",
+            self.core.database().to_str().unwrap(),
+            "events",
+            "--around",
+            &now,
+            "--window-ms",
+            "600000",
+        ]);
+        text.push_str(&String::from_utf8_lossy(&inspect.stdout));
+        text.push_str(&String::from_utf8_lossy(&inspect.stderr));
+        let shown = String::from_utf8_lossy(&inspect.stdout).into_owned();
+        if let Some(start) = shown.find("\"run_id\": \"") {
+            let id: String = shown[start + 12..]
+                .chars()
+                .take_while(|c| *c != '"')
+                .collect();
+            let run = self.install.through_cli(&[
+                "inspect",
+                "--db",
+                self.core.database().to_str().unwrap(),
+                "run",
+                &id,
+                "--full",
+            ]);
+            text.push_str(
+                &String::from_utf8_lossy(&run.stdout)
+                    .chars()
+                    .take(4000)
+                    .collect::<String>(),
+            );
+            text.push_str(&String::from_utf8_lossy(&run.stderr));
+        }
+        let logs = self.install.home.join(".local/state/evorch/logs");
+        for entry in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+            let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            let tail: Vec<&str> = content.lines().rev().take(40).collect();
+            text.push_str(&format!(
+                "\n--- {} ---\n{}",
+                entry.path().display(),
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            ));
+        }
+        text
+    }
+
+    fn run_command(&self, no_wait: bool) -> Command {
+        let mut command = self.install.command(&self.install.cli(), None);
+        command
+            .env(KEY_ENV, "entrance-test-key")
+            .args(["run", "--project"])
+            .arg(&self.project)
+            .args(["--role", "worker", "--prompt", "ask me", "--user-config"])
+            .arg(&self.config);
+        if no_wait {
+            command.arg("--no-wait");
+        }
+        command
+    }
+}
+
+fn asks_a_question() -> Vec<ScriptedResponse> {
+    vec![call(
+        "ask",
+        MODEL,
+        "ask_user",
+        json!({"title":"Which format?","options":["JSON","YAML"],"blocking":true}),
+    )]
+}
+
+// Given: the real CLI and a real core, and a model that asks the user a question / When:
+// `evorch run --no-wait` is started / Then: the process ends by itself with exit status 3, having
+// asked nothing on the terminal.
+#[test]
+fn the_real_cli_ends_with_exit_3_when_a_question_is_asked_with_no_wait() {
+    let setup = online_setup(asks_a_question());
+
+    let output = setup
+        .run_command(true)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{output:?}\n{}",
+        setup.diagnostics()
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("> "),
+        "no prompt without waiting: {output:?}"
+    );
+    drop(setup.core);
+}
+
+// Given: the real CLI waiting for the answer to a question on its terminal / When: it receives
+// SIGINT / Then: it ends with exit status 130.
+#[test]
+fn the_real_cli_ends_with_exit_130_on_sigint() {
+    let setup = online_setup(asks_a_question());
+    let mut child = setup
+        .run_command(false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The prompt is on stderr; stdin stays open so that the CLI waits for an answer.
+    let stderr = child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut buffer = [0u8; 256];
+        while let Ok(n) = std::io::Read::read(&mut reader, &mut buffer) {
+            if n == 0 || lines.send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("Which format?") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the CLI never asked the question; stderr: {}",
+            String::from_utf8_lossy(&shown)
+        );
+        match seen.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => shown.extend(bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "the CLI ended before it asked: {}",
+                    String::from_utf8_lossy(&shown)
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the CLI closed stderr: {}", String::from_utf8_lossy(&shown))
+            }
+        }
+    }
+
+    // SAFETY: a plain kill(2) on the child of this test.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the CLI did not end after SIGINT"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130), "{status:?}");
+    drop(setup.core);
 }

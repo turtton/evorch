@@ -2464,6 +2464,7 @@ dependencies = [
  "async-trait",
  "core-instance",
  "core-launcher",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -2546,6 +2547,7 @@ dependencies = [
  "core-instance",
  "eval",
  "event-bus",
+ "libc",
  "mock-openai",
  "routing",
  "runtime",
@@ -2555,10 +2557,12 @@ dependencies = [
  "serde_json",
  "storage",
  "tempfile",
+ "test-socket-dir",
  "test-support",
  "tokio",
  "tools",
  "tracing-subscriber",
+ "workspace-state",
 ]
 
 [[package]]

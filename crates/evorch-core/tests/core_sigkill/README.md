@@ -46,14 +46,12 @@ Evaluator. The real CLI is the separate `eval_cli` cell below.
 
 Same product entrance as `eval`; the external command is the actual
 `evorch` CLI, only the model provider is the offline mock. The cell installs
-the CLI like a distribution: the ELF from EVORCH_B3_CLI_EXE, the
-`guard-bundle.json` and helper that the build's bind step
-(scripts/guard-cargo.sh, run by CI and locally) wrote beside it, and a sibling
-`evorch-core` (the launcher refuses a CLI without one). `evorch` binds
-nothing (since ADR 0045 19b-C D2 it is a thin client and has no guarded child of its own;
-the core it attaches to binds itself). The bundle must still be there and the core must
-start under it: a missing or unbound bundle fails the cell with the reason; it is never
-skipped and never made up.
+the CLI like a distribution: the ELF from EVORCH_B3_CLI_EXE and, beside
+it, the sealed product's `evorch-core` (EVORCH_PRODUCT_CORE_EXE; the launcher refuses a
+CLI without one). **No `guard-bundle.json` is installed for the CLI**, and the cell fails
+if one is there (`evaluation.rs::install_cli`): since ADR 0045 19b-C D2 `evorch` is a thin
+client with no guarded child of its own and binds nothing. The core that runs the replay is the
+test's own, bound as in every other cell.
 
 **Structure: not a second owner level.** `evorch eval run` is a thin client
 of the core running for `--user-config` (the same config dir, so it attaches

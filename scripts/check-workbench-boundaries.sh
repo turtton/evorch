@@ -131,12 +131,20 @@ ALLOWLIST="${WORKBENCH_BOUNDARY_ALLOWLIST:-scripts/workbench-boundary-allowlist.
 STALE_ALLOWLIST="${WORKBENCH_BOUNDARY_STALE_ALLOWLIST:-warn}"
 # `zero` (the default, and what CI runs): the allowlist must have no entry at all. `ratchet`
 # is the former behaviour (entries are allowed and must not go stale), which only the fixture
-# tests of the mechanism itself select.
+# tests of the mechanism itself select, and only for an allowlist that is not the repository's own.
 ALLOWLIST_LOCK="${WORKBENCH_BOUNDARY_ALLOWLIST_LOCK:-zero}"
 case "$ALLOWLIST_LOCK" in
   zero | ratchet) ;;
   *) echo "check-workbench-boundaries: WORKBENCH_BOUNDARY_ALLOWLIST_LOCK must be zero or ratchet" >&2; exit 2 ;;
 esac
+# `ratchet` is for a synthetic allowlist only. The repository's own file, found beside this script
+# (by identity, so a link or another spelling of its path counts), is locked at zero whatever
+# the variable says.
+SELF_ALLOWLIST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/workbench-boundary-allowlist.txt"
+if [[ $ALLOWLIST_LOCK == ratchet && -e $ALLOWLIST && $ALLOWLIST -ef $SELF_ALLOWLIST ]]; then
+  echo "check-workbench-boundaries: $ALLOWLIST is the repository's allowlist, which is always locked at zero; WORKBENCH_BOUNDARY_ALLOWLIST_LOCK=ratchet is ignored for it" >&2
+  ALLOWLIST_LOCK=zero
+fi
 
 command -v jq >/dev/null || { echo "check-workbench-boundaries: jq is required" >&2; exit 2; }
 

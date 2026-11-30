@@ -83,7 +83,7 @@ run_case() {
     WORKBENCH_BOUNDARY_ALLOWLIST="${CASE_ALLOWLIST_PATH:-$work/$name.allow}" \
     WORKBENCH_BOUNDARY_ALLOWLIST_LOCK="${CASE_ALLOWLIST_LOCK:-ratchet}" \
     WORKBENCH_BOUNDARY_STALE_ALLOWLIST="${CASE_STALE:-warn}" \
-    "$checker" "$work/$name.json" > "$work/$name.out" 2>&1 || status=$?
+    "${CASE_CHECKER:-$checker}" "$work/$name.json" > "$work/$name.out" 2>&1 || status=$?
   local ok=1
   if [[ $expect == ok && $status -ne 0 ]]; then ok=0; fi
   if [[ $expect == fail && $status -ne 1 ]]; then ok=0; fi
@@ -614,6 +614,29 @@ CASE_ALLOWLIST='not a valid row'
 run_case zero_lock_a_malformed_row_is_an_entry_too fail "locked at zero" <<SPEC
 {$WS, $EXT, "deps": [$NO_GUI_HOST]}
 SPEC
+
+# The ratchet mode is for a synthetic allowlist only: the repository's own file (beside the
+# checker, in whatever spelling) is locked at zero even when the variable asks for `ratchet`.
+for spelling in direct link; do
+  repo="$work/self-$spelling"
+  mkdir -p "$repo/scripts"
+  cp "$checker" "$repo/scripts/check-workbench-boundaries.sh"
+  printf '%s\n' 'evorch runtime normal 19b' > "$repo/scripts/workbench-boundary-allowlist.txt"
+  if [[ $spelling == link ]]; then
+    ln -s "$repo/scripts/workbench-boundary-allowlist.txt" "$work/self-link.allow"
+    CASE_ALLOWLIST_PATH="$work/self-link.allow"
+  else
+    CASE_ALLOWLIST_PATH="$repo/scripts/workbench-boundary-allowlist.txt"
+  fi
+  CASE_CHECKER="$repo/scripts/check-workbench-boundaries.sh"
+  CASE_ALLOWLIST_LOCK=ratchet
+  run_case "ratchet_mode_does_not_unlock_the_repositorys_own_allowlist_$spelling" fail "the allowlist is locked at zero (ADR 0045 19b-C), so this entry is refused" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"runtime"}]}
+SPEC
+done
+CASE_CHECKER=
+CASE_ALLOWLIST_PATH=
+CASE_ALLOWLIST_LOCK=zero
 
 CASE_ALLOWLIST='# no entries'
 # Case 4: the CLI depends on a new helper package, in every kind and form.

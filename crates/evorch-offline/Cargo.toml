@@ -31,7 +31,10 @@ tools = { path = "../tools" }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+libc = "0.2"
+test-socket-dir = { path = "../test-socket-dir" }
 test-support = { path = "../test-support" }
+workspace-state = { path = "../workspace-state" }
 mock-openai = { path = "../mock-openai" }
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = [
