@@ -1,3 +1,5 @@
+use secret_guard::SecretRedactor;
+
 use super::*;
 use crate::inspection::InspectionLimits;
 
