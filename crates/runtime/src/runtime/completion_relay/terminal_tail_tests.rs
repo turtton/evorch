@@ -110,7 +110,6 @@ async fn foreground_handoff_reuses_terminal_tail_on_both_sides_of_cancel_and_sto
                 "parent".into(),
                 RunConfig::default(),
             );
-            let mailbox = runtime.run_mailbox(parent).unwrap();
             let mut events = runtime.shared.bus.subscribe();
             let (child, lease) = runtime
                 .delegate_awaited_child(
@@ -160,18 +159,34 @@ async fn foreground_handoff_reuses_terminal_tail_on_both_sides_of_cancel_and_sto
             );
             drain.await.unwrap();
             runtime.shared.dispatch_tails.result().unwrap();
-            assert_eq!(mailbox.len(), 1);
+            // The live parent can consume the completion before the drain
+            // returns. Count deliveries, not messages still in its mailbox.
+            let (snapshot, lagged) = events.drain_pending_snapshot_counting_lag();
+            assert_eq!(lagged, 0);
+            let (child_id, parent_id) = (child.to_string(), parent.to_string());
+            let mut delivered = 0;
+            let mut cancelled = 0;
+            for event in snapshot {
+                match event.kind {
+                    EventKind::AgentMessage(AgentMessageEvent::Delivered { message, .. })
+                        if message.sender_run_id == child_id
+                            && message.recipient_run_id == parent_id =>
+                    {
+                        delivered += 1;
+                    }
+                    EventKind::Lifecycle(LifecycleEvent::BackgroundTaskCancelled { task_id })
+                        if task_id == child_id =>
+                    {
+                        cancelled += 1;
+                    }
+                    _ => {}
+                }
+            }
             assert_eq!(
-                events
-                    .drain_pending_snapshot()
-                    .into_iter()
-                    .filter(|e| matches!(&e.kind,
-                        EventKind::Lifecycle(LifecycleEvent::BackgroundTaskCancelled { task_id })
-                        if task_id == &child.to_string()
-                    ))
-                    .count(),
-                usize::from(cancel),
+                delivered, 1,
+                "cancel={cancel}, handoff_first={handoff_first}"
             );
+            assert_eq!(cancelled, usize::from(cancel));
         }
     }
 }
