@@ -130,11 +130,8 @@ outline cannot name, such as a canvas; refs stay the default.
   `beforeunload` lets the page go. Confirm and prompt dialogs are dismissed
   unless `browser_handle_dialog` answered them for the action that opened
   them, so nothing a page guards behind a confirmation runs unless the agent
-  asked. Each dialog is listed in the next result by its kind and what was
-  done, such as `confirm (dismissed)`, never with the page's own text. Known
-  limitation: the question a `confirm` or `prompt` asked is therefore not shown
-  to the agent. An open dialog would block the page and every further tool
-  call on it, which is why none is held open.
+  asked. Each dialog is listed in the next result. An open dialog would block
+  the page and every further tool call on it, which is why none is held open.
 - Chromium reaches the network only through a loopback proxy that evorch
   starts with it (`--proxy-server`, with `--proxy-bypass-list=<-loopback>` so
   loopback is not bypassed). The proxy applies the `web_fetch` rules to every
@@ -252,7 +249,10 @@ There is no `navigate`, `back` or `forward`: the tool takes no URL and the page
 cannot navigate, so nothing leaves CEF. Refused navigations and
 popups are listed in the next outline. Nobody sees the page's JS dialogs:
 `alert` is closed, `confirm` and `prompt` are dismissed (`false` and `null`),
-`beforeunload` leaves, and the next outline lists each under "Dialogs:".
+`beforeunload` leaves, and the next outline lists each under "Dialogs:" by
+its kind and what was done, such as `confirm (dismissed)`, never with the
+page's own text. Known limitation: the question a `confirm` or `prompt` asked
+is therefore not shown to the agent.
 
 - Who can use it: visual Workers, and the conversation's root Worker or root
   Orchestrator, the same agents that capture or present artifacts. Ownership
