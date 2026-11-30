@@ -690,14 +690,15 @@ printf '{"type":"done","value":{"nested":[{"\\t%s":"\\n%s"}]}%*s}\n' "$sample" "
     let requests = parent_return_requests(&harness);
     assert!(requests.len() == 3, "unexpected request count");
     if matches!(wire, Wire::Responses) {
-        let first = requests[0]["prompt_cache_key"]
-            .as_str()
-            .filter(|key| !key.is_empty())
-            .expect("initial request did not carry a cache affinity key");
+        let first = requests[0]["prompt_cache_key"].as_str();
+        assert!(
+            first == Some(run_id.as_str()),
+            "initial request did not carry the run ID as its cache affinity key"
+        );
         assert!(
             requests[1..]
                 .iter()
-                .all(|request| request["prompt_cache_key"].as_str() == Some(first)),
+                .all(|request| request["prompt_cache_key"].as_str() == first),
             "cache affinity key changed after the parent result"
         );
     }

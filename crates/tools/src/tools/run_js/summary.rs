@@ -1492,11 +1492,18 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         let cross_boundary = [tail_fragment, continuation].concat();
         let redactor = SecretRedactor::with_known_values([large.clone(), cross_boundary]);
         let visible = "\nvisible console anchor\n";
+        let limits = config::RunJsConfig::default();
+        let empty = finish(Run::default(), done(Value::Null), "", 1000, &limits);
+        let raw_end =
+            CAPTURE_BYTES - empty.content.len() - RETURN_BYTES - FAILURE_BYTES - NOTES_BYTES;
+        let first_excluded = '|';
         let mut state = Run::default();
         state.push_output(&large);
         state.push_output(visible);
+        state.push_output(&"z".repeat(raw_end - large.len() - visible.len()));
+        state.push_output(&first_excluded.to_string());
         state.push_output(
-            &"z".repeat(CAPTURE_BYTES - large.len() - visible.len() - tail_fragment.len()),
+            &"z".repeat(CAPTURE_BYTES - raw_end - first_excluded.len_utf8() - tail_fragment.len()),
         );
         state.push_output(tail_fragment);
         state.push_output(continuation);
@@ -1504,17 +1511,14 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
             state.output.len() == CAPTURE_BYTES && state.output_dropped > 0,
             "physical cutoff not exercised"
         );
-        let result = finish_with_redactor(
-            state,
-            done(Value::Null),
-            "",
-            1000,
-            &config::RunJsConfig::default(),
-            redactor,
-        );
+        let result = finish_with_redactor(state, done(Value::Null), "", 1000, &limits, redactor);
         assert!(
             !result.content.contains(tail_fragment),
             "physical cutoff fragment escaped the old display window"
+        );
+        assert!(
+            !result.content.contains(first_excluded),
+            "first byte outside the original display window reached the result"
         );
         assert!(
             result.content.contains(visible) && result.content.contains("[REDACTED:"),
@@ -1536,7 +1540,9 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
             .unwrap_or_else(|_| panic!("could not read output artifact"));
         std::fs::remove_file(path).expect("could not clean up test output artifact");
         assert!(
-            !saved.contains(tail_fragment) && saved.contains(visible),
+            !saved.contains(tail_fragment)
+                && !saved.contains(first_excluded)
+                && saved.contains(visible),
             "artifact did not preserve the bounded redacted output"
         );
     }
