@@ -12,6 +12,8 @@ const SCREENSHOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQV
 #[derive(Default)]
 struct Target {
     clicked: AtomicBool,
+    /// What the button reads until it is clicked, when not "Add".
+    label: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -23,7 +25,7 @@ impl CdpTarget for Target {
         let label = if self.clicked.load(Ordering::SeqCst) {
             "Added"
         } else {
-            "Add"
+            self.label.as_deref().unwrap_or("Add")
         };
         Ok(match method {
             "Accessibility.getFullAXTree" => json!({"nodes": [{
@@ -67,6 +69,7 @@ impl ArtifactPage for Page {
 pub(super) struct Pages {
     open: Mutex<HashMap<String, Arc<Page>>>,
     pub(super) opened: Mutex<Vec<(String, Vec<u8>)>>,
+    label: Mutex<Option<String>>,
     closed: Mutex<Vec<String>>,
 }
 
@@ -75,7 +78,10 @@ impl ArtifactPages for Pages {
     async fn open(&self, key: &str, html: Vec<u8>) -> Result<Arc<dyn ArtifactPage>, String> {
         self.opened.lock().unwrap().push((key.into(), html));
         let page = Arc::new(Page {
-            agent: PageAgent::new(Arc::new(Target::default())),
+            agent: PageAgent::new(Arc::new(Target {
+                label: self.label.lock().unwrap().clone(),
+                ..Target::default()
+            })),
             blocked: Mutex::new(vec!["request https://cdn.example/app.js".into()]),
             dialogs: Mutex::new(vec!["confirm \"Save?\" (dismissed)".into()]),
         });
@@ -357,4 +363,38 @@ async fn open_hands_the_verified_record_to_an_overriding_provider() {
     assert_eq!(records[0].2.as_deref(), Some("thread"));
     // Only the overriding method ran; the plain `open` path was not taken first.
     assert_eq!(pages.inner.opened.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inspected_outlines_redact_page_text_before_quoting_it() {
+    // Given: an artifact page whose button name is a credential after a tab,
+    // which stops being one once the name is quoted.
+    let (harness, pages) = with_pages();
+    let sample = ["gh", "p_", &"c".repeat(36)].concat();
+    *pages.label.lock().unwrap() = Some(format!("note\t{sample}"));
+    let run = harness.root(
+        "thread",
+        Role::Worker,
+        vec![
+            render("mock.html", "Counter"),
+            open_last_capture(),
+            inspect(json!({"action": "snapshot"})),
+            stop(),
+        ],
+    );
+
+    assert_eq!(
+        harness.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Done
+    );
+
+    // Then: the outline keeps the element and its ref, without the value.
+    let results = harness.results(run);
+    for (error, text) in &results[1..3] {
+        assert!(!error, "inspect failed");
+        let leaked = text.contains(&sample);
+        assert!(!leaked, "credential reached the inspected outline");
+        assert!(text.contains("button "), "outline lost the element");
+        assert!(text.contains("[ref=e7]"), "outline lost the ref");
+    }
 }

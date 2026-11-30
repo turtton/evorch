@@ -249,11 +249,13 @@ async fn outline(page: &dyn ArtifactPage) -> Result<ToolResult, String> {
             text.push_str(&format!("- {entry}\n"));
         }
     }
-    Ok(ToolResult::success(text).with_detail(json!({
+    let mut result = ToolResult::success(text).with_detail(json!({
         "refs": snapshot.refs.len(),
         "blocked_requests": blocked,
         "dialogs": dialogs,
-    })))
+    }));
+    result.note_agent_redactions(snapshot.redaction.changed);
+    Ok(result)
 }
 
 async fn screenshot(agent: &PageAgent) -> Result<ToolResult, String> {

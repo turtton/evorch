@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use secret_guard::{SecretRedactor, quote_redacted};
 use serde_json::Value;
 
 mod diff;
@@ -26,16 +27,62 @@ const STATES: &[&str] = &[
 pub struct Snapshot {
     pub text: String,
     pub refs: BTreeSet<i64>,
+    /// What the secret guard changed in the lines `text` shows.
+    pub redaction: Redaction,
+}
+
+/// What the secret guard did to the page text an outline shows. Names and
+/// values are redacted while they are still decoded, before they are quoted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Redaction {
+    /// Something was replaced, or left out altogether.
+    pub changed: bool,
+    /// A value could not be made safe and was left out.
+    pub omitted: bool,
+}
+
+impl Redaction {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.omitted |= other.omitted;
+    }
 }
 
 /// One line of an outline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Line {
     pub depth: usize,
-    /// The line without its indentation.
+    /// The line without its indentation, as it is shown.
     pub text: String,
     /// The backend DOM node, which names the line across outlines.
     pub node: Option<i64>,
+    /// The line before redaction. Outlines are compared by it, so a changed
+    /// credential still counts as a change; it is never shown.
+    source: String,
+    redaction: Redaction,
+}
+
+impl Line {
+    pub fn new(depth: usize, text: impl Into<String>, node: Option<i64>) -> Self {
+        let text = text.into();
+        Self {
+            depth,
+            source: text.clone(),
+            text,
+            node,
+            redaction: Redaction::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Line")
+            .field("depth", &self.depth)
+            .field("text", &self.text)
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Every line of an outline, before any is cut, and every ref in it.
@@ -45,15 +92,30 @@ pub struct Tree {
     pub refs: BTreeSet<i64>,
 }
 
-/// Reads `Accessibility.getFullAXTree` nodes into outline lines.
+/// Reads `Accessibility.getFullAXTree` nodes into outline lines. One redactor
+/// serves the whole tree.
 pub fn tree(nodes: &[Value]) -> Tree {
+    tree_with(nodes, &SecretRedactor::from_env())
+}
+
+/// [`tree`] with the given redactor.
+pub fn tree_with(nodes: &[Value], redactor: &SecretRedactor) -> Tree {
+    read(nodes, Some(redactor))
+}
+
+/// The refs of the outline of `nodes`, which need no redaction.
+pub fn refs(nodes: &[Value]) -> BTreeSet<i64> {
+    read(nodes, None).refs
+}
+
+fn read(nodes: &[Value], redactor: Option<&SecretRedactor>) -> Tree {
     let by_id: HashMap<&str, &Value> = nodes
         .iter()
         .filter_map(|node| Some((node.get("nodeId")?.as_str()?, node)))
         .collect();
     let mut out = Tree::default();
     for root in nodes.iter().filter(|node| node.get("parentId").is_none()) {
-        walk(root, &by_id, 0, "", &mut out);
+        walk(root, &by_id, 0, "", redactor, &mut out);
     }
     out
 }
@@ -63,8 +125,18 @@ pub fn render(nodes: &[Value]) -> Snapshot {
     let tree = tree(nodes);
     Snapshot {
         text: text(&tree.lines),
+        redaction: redaction(&tree.lines),
         refs: tree.refs,
     }
+}
+
+/// What redaction changed in the lines [`text`] shows of `lines`.
+pub fn redaction(lines: &[Line]) -> Redaction {
+    let mut total = Redaction::default();
+    for line in lines.iter().take(MAX_SNAPSHOT_LINES) {
+        total.merge(line.redaction);
+    }
+    total
 }
 
 /// Indents `lines` into outline text, cut at [`MAX_SNAPSHOT_LINES`].
@@ -124,11 +196,11 @@ pub fn scope(lines: &[Line], root: Option<i64>, depth: Option<usize>) -> Option<
 
 fn push_hidden(scoped: &mut Vec<Line>, hidden: &mut usize, limit: usize) {
     if *hidden > 0 {
-        scoped.push(Line {
-            depth: limit + 1,
-            text: format!("- … {hidden} more lines deeper; pass the ref above to browser_snapshot"),
-            node: None,
-        });
+        scoped.push(Line::new(
+            limit + 1,
+            format!("- … {hidden} more lines deeper; pass the ref above to browser_snapshot"),
+            None,
+        ));
         *hidden = 0;
     }
 }
@@ -138,6 +210,7 @@ fn walk(
     by_id: &HashMap<&str, &Value>,
     depth: usize,
     parent_name: &str,
+    redactor: Option<&SecretRedactor>,
     out: &mut Tree,
 ) {
     let role = ax_string(node.get("role"));
@@ -148,10 +221,28 @@ fn walk(
     let emitted = !transparent && !redundant_text;
     if emitted {
         let backend = node.get("backendDOMNodeId").and_then(Value::as_i64);
+        let source = describe(node, &role, &name, backend, &mut |text| format!("{text:?}"));
+        let (text, redaction) = match redactor {
+            Some(redactor) => {
+                let mut redaction = Redaction::default();
+                let text = describe(node, &role, &name, backend, &mut |text| {
+                    let safe = quote_redacted(redactor, text);
+                    redaction.merge(Redaction {
+                        changed: safe.replacements > 0 || safe.omitted,
+                        omitted: safe.omitted,
+                    });
+                    safe.text
+                });
+                (text, redaction)
+            }
+            None => (source.clone(), Redaction::default()),
+        };
         out.lines.push(Line {
             depth,
-            text: describe(node, &role, &name, backend),
+            text,
             node: backend,
+            source,
+            redaction,
         });
         if role != "StaticText"
             && let Some(backend) = backend
@@ -172,20 +263,28 @@ fn walk(
         .filter_map(Value::as_str)
     {
         if let Some(child) = by_id.get(child) {
-            walk(child, by_id, depth, parent_name, out);
+            walk(child, by_id, depth, parent_name, redactor, out);
         }
     }
 }
 
-fn describe(node: &Value, role: &str, name: &str, backend: Option<i64>) -> String {
+/// One outline line. `quote` turns the page's decoded names and values into
+/// the quoted text the line holds.
+fn describe(
+    node: &Value,
+    role: &str,
+    name: &str,
+    backend: Option<i64>,
+    quote: &mut dyn FnMut(&str) -> String,
+) -> String {
     let mut line = match (role, name.is_empty()) {
-        ("StaticText", _) => format!("- text {name:?}"),
+        ("StaticText", _) => format!("- text {}", quote(name)),
         (_, true) => format!("- {role}"),
-        (_, false) => format!("- {role} {name:?}"),
+        (_, false) => format!("- {role} {}", quote(name)),
     };
     let value = ax_string(node.get("value"));
     if !value.is_empty() {
-        line.push_str(&format!(" value={value:?}"));
+        line.push_str(&format!(" value={}", quote(&value)));
     }
     for property in node
         .get("properties")
@@ -282,11 +381,7 @@ mod tests {
     #[test]
     fn scopes_start_at_a_ref_and_sum_up_the_levels_they_cut() {
         // Given: a page with two sections of two lines each.
-        let line = |depth, text: &str, node| Line {
-            depth,
-            text: text.into(),
-            node: Some(node),
-        };
+        let line = |depth, text: &str, node| Line::new(depth, text, Some(node));
         let lines = vec![
             line(0, "- main [ref=e1]", 1),
             line(1, "- region \"A\" [ref=e2]", 2),
@@ -337,5 +432,75 @@ mod tests {
                 .text
                 .ends_with("[snapshot truncated: 11 more lines; scroll, or pass a ref and depth to browser_snapshot]\n")
         );
+    }
+    fn known() -> (String, SecretRedactor) {
+        // A known value that quoting would rewrite: quote and newline.
+        let value = ["fixture-\"known\"", "\nvalue-", &"k".repeat(12)].concat();
+        let redactor = SecretRedactor::with_known_values([value.clone()]);
+        (value, redactor)
+    }
+
+    #[test]
+    fn names_and_values_are_redacted_decoded_and_flagged_per_line() {
+        let (value, redactor) = known();
+        let mut nodes = vec![
+            node("1", None, "RootWebArea", "Shop", &["2", "3"]),
+            node("2", Some("1"), "button", &value, &[]),
+            node("3", Some("1"), "textbox", "Key", &[]),
+        ];
+        nodes[2]["value"] = json!({"type": "string", "value": value});
+
+        let tree = tree_with(&nodes, &redactor);
+
+        let shown = text(&tree.lines);
+        let leaked = shown.contains("fixture-") || shown.contains("value-kk");
+        assert!(!leaked, "known value reached the outline");
+        assert!(shown.contains("- button "), "{shown}");
+        assert!(shown.contains("[ref=e102]") && shown.contains("[ref=e103]"));
+        assert_eq!(tree.refs, BTreeSet::from([101, 102, 103]));
+        let first = redaction(&tree.lines[..1]);
+        let all = redaction(&tree.lines);
+        assert!(!first.changed && all.changed && !all.omitted);
+        let part = scope(&tree.lines, Some(103), None).unwrap();
+        assert!(redaction(&part).changed);
+        assert!(!redaction(&scope(&tree.lines, Some(101), Some(0)).unwrap()).changed);
+    }
+
+    #[test]
+    fn outlines_compare_by_the_page_text_not_by_what_is_shown() {
+        let (first, _) = known();
+        let second = first.replace("kkkk", "mmmm");
+        let redactor = SecretRedactor::with_known_values([first.clone(), second.clone()]);
+        let nodes = |name: &str| {
+            vec![
+                node("1", None, "RootWebArea", "Shop", &["2"]),
+                node("2", Some("1"), "button", name, &[]),
+            ]
+        };
+        let lines = |name: &str| tree_with(&nodes(name), &redactor).lines;
+
+        let same = diff(&lines(&first), &lines(&first));
+        let changed = diff(&lines(&first), &lines(&second));
+        let plain = diff(&lines("Buy"), &lines(&first));
+
+        assert_eq!(same, diff::Diff::default());
+        assert_eq!(changed.changes, 1, "a changed credential is a change");
+        assert!(changed.redaction.changed);
+        assert!(plain.redaction.changed);
+        let leaked = [&changed.text, &plain.text]
+            .iter()
+            .any(|text| text.contains("fixture-") || text.contains("value-"));
+        assert!(!leaked, "known value reached the change list");
+    }
+
+    #[test]
+    fn refs_ignore_redaction_and_match_the_outline() {
+        let (value, redactor) = known();
+        let nodes = vec![
+            node("1", None, "RootWebArea", "Shop", &["2"]),
+            node("2", Some("1"), "button", &value, &[]),
+        ];
+
+        assert_eq!(refs(&nodes), tree_with(&nodes, &redactor).refs);
     }
 }

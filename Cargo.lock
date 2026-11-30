@@ -905,6 +905,7 @@ dependencies = [
  "image",
  "libc",
  "sandbox",
+ "secret-guard",
  "serde",
  "serde_json",
  "storage",

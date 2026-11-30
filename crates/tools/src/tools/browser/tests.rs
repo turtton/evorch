@@ -720,3 +720,205 @@ async fn actions_return_what_changed_and_snapshots_can_show_part_of_the_page() {
     assert!(gone.is_error);
     assert!(gone.content.contains("unknown ref e99"), "{}", gone.content);
 }
+
+/// A credential after a tab: detected as the page text is, but once quoted
+/// the escape `\t` puts a letter in front of it and it no longer is. The
+/// pieces join at run time. Returns the page text and the credential.
+fn credential() -> (String, String) {
+    let sample = ["gh", "p_", &"c".repeat(36)].concat();
+    (format!("note\t{sample}"), sample)
+}
+
+#[test]
+fn credential_fixture_is_detected_decoded_and_hidden_once_quoted() {
+    let (pem, _) = credential();
+    let redactor = secret_guard::SecretRedactor::from_env();
+    let decoded = redactor.detect(&pem).is_some();
+    let quoted = redactor.detect(&format!("{pem:?}")).is_none();
+    assert!(decoded, "fixture is not detected");
+    assert!(quoted, "fixture is detected even when quoted");
+}
+
+#[tokio::test]
+async fn outline_names_and_values_are_redacted_before_quoting() {
+    // Given: a page whose button name and textbox value hold a credential.
+    let (pem, body) = credential();
+    let provider = Arc::new(FakeProvider::default());
+    provider.page("run-a").await.unwrap();
+    let fake = Arc::clone(&provider.pages.lock().await["run-a"].0);
+    *fake.nodes.lock().unwrap() = Some(links(&[
+        json!({
+            "nodeId": "20", "parentId": "1", "role": {"value": "button"},
+            "name": {"value": pem}, "backendDOMNodeId": 20,
+        }),
+        json!({
+            "nodeId": "21", "parentId": "1", "role": {"value": "textbox"},
+            "name": {"value": "Key"}, "value": {"value": pem}, "backendDOMNodeId": 21,
+        }),
+    ]));
+    let run = |name: &str, args: Value| {
+        let tool = tool(&provider, name);
+        async move {
+            tool.execute_with_context(&context("run-a"), args)
+                .await
+                .unwrap()
+        }
+    };
+
+    // When: the agent reads the page, then a part of it.
+    let full = run("browser_snapshot", json!({})).await;
+    let part = run("browser_snapshot", json!({"ref": "e21"})).await;
+
+    // Then: the results are redacted, flagged, and keep the rest of the line.
+    for result in [&full, &part] {
+        let leaked = result.content.contains(&body)
+            || result.detail.as_ref().unwrap().to_string().contains(&body);
+        assert!(!leaked, "credential reached the outline");
+        assert!(result.has_agent_redactions(), "missing producer flag");
+    }
+    assert!(full.content.contains("- textbox "), "{}", full.content);
+    assert!(full.content.contains("[ref=e21]"), "{}", full.content);
+    assert!(full.content.contains("- link \"Item 11\" [ref=e11]"));
+    let prepared = full.prepare_for_agent();
+    assert!(!prepared.content.contains(&body));
+    assert!(prepared.has_agent_redactions());
+}
+
+#[tokio::test]
+async fn changed_credentials_still_count_as_changes_and_stay_hidden() {
+    // Given: a page whose button text is read, then replaced by another
+    // credential that looks the same once redacted.
+    let (pem, body) = credential();
+    let second = ["gh", "p_", &"d".repeat(36)].concat();
+    let other = format!("note\t{second}");
+    let button = |name: &str| {
+        json!({
+            "nodeId": "20", "parentId": "1", "role": {"value": "button"},
+            "name": {"value": name}, "backendDOMNodeId": 20,
+        })
+    };
+    let provider = Arc::new(FakeProvider::default());
+    provider.page("run-a").await.unwrap();
+    let fake = Arc::clone(&provider.pages.lock().await["run-a"].0);
+    *fake.nodes.lock().unwrap() = Some(links(&[button(&pem)]));
+    let run = |name: &str, args: Value| {
+        let tool = tool(&provider, name);
+        async move {
+            tool.execute_with_context(&context("run-a"), args)
+                .await
+                .unwrap()
+        }
+    };
+    run("browser_snapshot", json!({})).await;
+
+    // When: the page changes and the agent reads what changed.
+    *fake.nodes.lock().unwrap() = Some(links(&[button(&other)]));
+    let changed = run("browser_click", json!({"ref": "e3"})).await;
+    let unchanged = run("browser_click", json!({"ref": "e3"})).await;
+
+    // Then: the change is reported without the old or the new credential.
+    assert_eq!(changed.detail.as_ref().unwrap()["shown"], "changes");
+    let leaked = changed.content.contains(&body) || changed.content.contains(&second);
+    assert!(!leaked, "credential reached the change list");
+    assert!(changed.has_agent_redactions(), "missing producer flag");
+    assert_eq!(unchanged.detail.as_ref().unwrap()["shown"], "unchanged");
+    assert!(!unchanged.has_agent_redactions());
+}
+
+#[tokio::test]
+async fn pages_without_credentials_carry_no_redaction_flag() {
+    let provider = Arc::new(FakeProvider::default());
+    let tool = tool(&provider, "browser_snapshot");
+
+    let result = tool
+        .execute_with_context(&context("run-a"), json!({}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.content,
+        "URL: https://example.test/\n- link \"Docs\" [ref=e5]\n"
+    );
+    assert!(!result.has_agent_redactions());
+    assert!(!result.agent_body_omitted());
+}
+
+#[tokio::test]
+async fn tab_titles_are_redacted_in_the_listing_and_the_detail() {
+    // Given: a tab whose title is a credential and one with a plain title.
+    let (pem, body) = credential();
+    let provider = Arc::new(FakeProvider::default());
+    *provider.tabs.lock().unwrap() = vec![
+        TabInfo {
+            id: "t1".into(),
+            url: "https://example.test/a".into(),
+            title: pem,
+            active: true,
+            opener: None,
+        },
+        TabInfo {
+            id: "t2".into(),
+            url: "https://example.test/b".into(),
+            title: "Plain".into(),
+            active: false,
+            opener: Some("t1".into()),
+        },
+    ];
+
+    // When: the agent lists the tabs.
+    let listed = tool(&provider, "browser_tabs")
+        .execute_with_context(&context("run-a"), json!({}))
+        .await
+        .unwrap();
+
+    // Then: the credential is in neither place, and the flag is set.
+    let detail = listed.detail.as_ref().unwrap();
+    let leaked = listed.content.contains(&body) || detail.to_string().contains(&body);
+    assert!(!leaked, "credential reached the tab list");
+    assert!(listed.has_agent_redactions(), "missing producer flag");
+    assert!(
+        listed
+            .content
+            .contains("t2 https://example.test/b \"Plain\", opened from t1"),
+        "{}",
+        listed.content
+    );
+    assert_eq!(detail["tabs"][1]["title"], "Plain");
+}
+
+#[tokio::test]
+async fn dialog_messages_and_answers_are_redacted_before_the_preview() {
+    // Given: a page whose prompt message and default text hold a credential.
+    let (pem, body) = credential();
+    let provider = Arc::new(FakeProvider::default());
+    let page = provider.page("run-a").await.unwrap();
+
+    // When: the agent accepts a prompt, so the page's default text answers
+    // it, and a long alert follows.
+    page.answer_next_dialog(DialogAnswer {
+        accept: true,
+        prompt_text: None,
+    });
+    let answer = page.on_dialog(
+        browser::agent::DialogKind::Prompt,
+        &format!("Enter {pem}"),
+        Some(&pem),
+    );
+    page.on_dialog(browser::agent::DialogKind::Alert, &"x".repeat(250), None);
+    let listed = tool(&provider, "browser_snapshot")
+        .execute_with_context(&context("run-a"), json!({}))
+        .await
+        .unwrap();
+
+    // Then: the entries hide it, while the page still gets its own default.
+    let leaked = listed.content.contains(&body)
+        || listed.detail.as_ref().unwrap().to_string().contains(&body);
+    assert!(!leaked, "credential reached the dialog entries");
+    assert!(listed.content.contains("Dialogs:\n- prompt \"Enter "));
+    assert!(
+        listed.content.contains("…\" closed\n"),
+        "{}",
+        listed.content
+    );
+    assert_eq!(answer.prompt_text.as_deref(), Some(pem.as_str()));
+}
