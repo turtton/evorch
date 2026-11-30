@@ -49,6 +49,52 @@ fn apply_patch_history_stays_a_function_pair() {
     }
 }
 
+// Mirror runtime::context::push_tool_result without coupling provider tests to runtime.
+#[test]
+fn tool_result_content_preserves_single_text_and_redaction_notice_shapes() {
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_call_id": "ordinary",
+                    "is_error": false,
+                    "content": [{"type": "text", "text": "ordinary tool output"}]
+                },
+                {
+                    "type": "tool_result",
+                    "tool_call_id": "redacted",
+                    "is_error": false,
+                    "content": [
+                        {"type": "text", "text": "output with [REDACTED:github-token]"},
+                        {"type": "text", "text": "Redaction notice: do not treat markers as original values."}
+                    ]
+                }
+            ]
+        }]
+    }))
+    .unwrap();
+
+    let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+
+    assert_eq!(messages[0]["role"], "tool");
+    assert_eq!(messages[0]["tool_call_id"], "ordinary");
+    assert_eq!(messages[0]["content"], "ordinary tool output");
+
+    assert_eq!(messages[1]["role"], "tool");
+    assert_eq!(messages[1]["tool_call_id"], "redacted");
+    assert_eq!(
+        messages[1]["content"],
+        json!([
+            {"type": "text", "text": "output with [REDACTED:github-token]"},
+            {"type": "text", "text": "Redaction notice: do not treat markers as original values."}
+        ])
+    );
+}
+
 #[test]
 fn wire_request_maps_reasoning_effort_when_configured() {
     for effort in [Some("medium"), None] {
