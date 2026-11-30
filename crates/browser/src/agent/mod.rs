@@ -19,7 +19,7 @@ pub use page::{
     Activity, DialogAnswer, DialogKind, Outline, PageAgent, Shown, UploadTarget, View, WaitFor,
     WaitLimits, WaitOutcome, Waited,
 };
-pub use snapshot::{MAX_SNAPSHOT_LINES, Snapshot, render};
+pub use snapshot::{MAX_SNAPSHOT_LINES, Redaction, Snapshot, render};
 
 /// How long one CDP command may take before the agent browser treats it as
 /// stuck. A wait on a silent page gives up after the same time.

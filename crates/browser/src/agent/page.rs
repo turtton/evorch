@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-use super::{AgentError, CdpTarget, Snapshot, keys, snapshot};
+use super::{AgentError, CdpTarget, Redaction, Snapshot, keys, snapshot};
 
 mod wait;
 
@@ -42,6 +42,8 @@ pub struct Outline {
     pub text: String,
     pub refs: BTreeSet<i64>,
     pub shown: Shown,
+    /// What the secret guard changed in the page text of `text`.
+    pub redaction: Redaction,
 }
 
 const BLOCKED_LOG: usize = 16;
@@ -187,14 +189,22 @@ impl PageAgent {
                 .or_else(|| Some(default_prompt.unwrap_or_default().to_owned())),
             _ => None,
         };
+        // The page's message and default text are redacted decoded, before the
+        // preview cuts them and the entry quotes them.
+        let redactor = secret_guard::SecretRedactor::from_env();
+        let message = secret_guard::redact_text_to_fixed_point(&redactor, message).text;
         let mut preview: String = message.chars().take(DIALOG_PREVIEW).collect();
         if message.chars().nth(DIALOG_PREVIEW).is_some() {
             preview.push('…');
         }
+        let preview = secret_guard::quote_redacted(&redactor, &preview).text;
         let outcome = match (kind, &answer.prompt_text) {
             (DialogKind::Alert, _) => "closed".to_owned(),
             (DialogKind::BeforeUnload, _) => "left the page".to_owned(),
-            (_, Some(text)) => format!("answered {text:?}"),
+            (_, Some(text)) => format!(
+                "answered {}",
+                secret_guard::quote_redacted(&redactor, text).text
+            ),
             (_, None) if answer.accept => "accepted".to_owned(),
             (_, None) if defaulted => "dismissed; to accept it, call browser_handle_dialog with accept=true and repeat the action".to_owned(),
             (_, None) => "dismissed".to_owned(),
@@ -205,7 +215,7 @@ impl PageAgent {
             DialogKind::Prompt => "prompt",
             DialogKind::BeforeUnload => "beforeunload",
         };
-        let entry = format!("{name} {preview:?} {outcome}");
+        let entry = format!("{name} {preview} {outcome}");
         let mut log = lock(&self.dialogs);
         if log.len() == DIALOG_LOG {
             log.pop_front();
@@ -274,6 +284,7 @@ impl PageAgent {
         Ok(Snapshot {
             text: outline.text,
             refs: outline.refs,
+            redaction: outline.redaction,
         })
     }
 
@@ -293,8 +304,14 @@ impl PageAgent {
         let url = self.location().await?;
         lock(&self.refs).clone_from(&tree.refs);
         let previous = lock(&self.last).replace(tree.lines.clone());
-        let full = || (snapshot::text(&tree.lines), Shown::Full);
-        let (body, shown) = match view {
+        let full = || {
+            (
+                snapshot::text(&tree.lines),
+                Shown::Full,
+                snapshot::redaction(&tree.lines),
+            )
+        };
+        let (body, shown, redaction) = match view {
             View::Full => full(),
             View::Scoped { root, depth } => {
                 let node = match &root {
@@ -308,7 +325,11 @@ impl PageAgent {
                 };
                 let lines = snapshot::scope(&tree.lines, node, depth)
                     .ok_or_else(|| AgentError::UnknownRef(root.unwrap_or_default()))?;
-                (snapshot::text(&lines), Shown::Scoped)
+                (
+                    snapshot::text(&lines),
+                    Shown::Scoped,
+                    snapshot::redaction(&lines),
+                )
             }
             View::Changes => match previous {
                 None => full(),
@@ -318,6 +339,7 @@ impl PageAgent {
                         (
                             "The outline has not changed since it was last read; its refs still work.\n".to_owned(),
                             Shown::Unchanged,
+                            Redaction::default(),
                         )
                     } else if diff.lines * 2 > tree.lines.len().min(snapshot::MAX_SNAPSHOT_LINES) {
                         full()
@@ -328,6 +350,7 @@ impl PageAgent {
                                 diff.text
                             ),
                             Shown::Changes,
+                            diff.redaction,
                         )
                     }
                 }
@@ -341,6 +364,7 @@ impl PageAgent {
             text,
             refs: tree.refs,
             shown,
+            redaction,
         })
     }
 

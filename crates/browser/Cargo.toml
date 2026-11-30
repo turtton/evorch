@@ -21,6 +21,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = { workspace = true, default-features = false, features = ["jpeg"] }
 sandbox = { path = "../sandbox" }
+secret-guard = { path = "../secret-guard" }
 dunce = "1"
 serde.workspace = true
 serde_json.workspace = true
