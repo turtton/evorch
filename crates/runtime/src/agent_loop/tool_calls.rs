@@ -1108,12 +1108,15 @@ impl LoopState {
                 let mut prepared_wave = Vec::with_capacity(wave.len());
                 let search_usage = Arc::new(std::sync::Mutex::new(Vec::<providers::Usage>::new()));
                 for (index, call) in wave.into_iter().enumerate() {
-                    if let Err(error) = self.validate_execution_mutation().await {
-                        self.finish_error(error.to_string());
-                        return false;
-                    }
+                    let validation = self.validate_execution_mutation().await;
+                    // The fence also rejects an accepted Stop/Cancel. Check the
+                    // interrupt after validation but before treating it as an error.
                     if let Some(kind) = self.interrupted() {
                         self.finish_interrupted(kind);
+                        return false;
+                    }
+                    if let Err(error) = validation {
+                        self.finish_error(error.to_string());
                         return false;
                     }
                     let BatchCall {
