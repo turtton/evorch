@@ -153,13 +153,13 @@ evidence and archived-Waiting retention use this scoped gate. Activation and
 claim reconstruction repeat current capability/catalog checks. Before a claim,
 FULL activation or passive retention, the writer also checks the live intents,
 snapshot headers and inputs of every pending component in the same transaction.
-This is a defensive recheck: storage v88 invalidates an adopted cold TX and
+This is a defensive recheck: storage v89 invalidates an adopted cold TX and
 quarantines its remaining pending components in the **same write** as a
 persistent change to its predecessor evidence. A later release cannot erase
 the verdict. Already activated or passively retained components have consumed
 that evidence; permission and tool mismatches still affect only one component.
 
-| Writer entrance | Table and observed transition (migration `v88.sql`) | Exception or earlier fence |
+| Writer entrance | Table and observed transition (migration `v89.sql`) | Exception or earlier fence |
 |---|---|---|
 | Save/Retire/Stop unregistered, Recovery Stop, snapshot-bundled intent, startup intent cleanup | `resume_intents`: insertion, deletion or revision advance (payload/incarnation writes automatically advance it) | Exact Prepared reservation; successful activation marks the component consumed before writing its successor intent. |
 | Online retention confirmation; offline retention finalization | Shared `write_tombstones` → `run_tombstones`: insertion | Both admission checks hold uncompleted restart evidence before the shared write. The trigger still fences a tombstone at that write boundary. |
@@ -177,7 +177,7 @@ Cold never sets `has_planned_restart_handoff()`; physical handoff, planned boot
 progress and learning restoration keep their planned-only gates.
 
 The proof/lease types and readback are memory-only additions. Storage schema
-v88 adds the triggers without changing stored restart/snapshot payloads or the
+v89 adds the triggers without changing stored restart/snapshot payloads or the
 protocol. Planned exec's peer must support the running storage schema.
 Product blanket cold quarantine and
 signal handling remain unchanged, and only tests obtain cold adoption authority.
