@@ -36,12 +36,27 @@ fn skeleton(value: ValueRef<'_>, budget: usize) -> Result<String, StorageError> 
         _ => Err(invalid()),
     }
 }
-fn replace(value: &mut Value) -> usize {
+/// Replaces long string values. Idle retention (`archived == false`) replaces blob tokens
+/// of 2048 bytes or more; the archived pass replaces any string, inline or token, of
+/// [`ARCHIVED_INLINE_BYTES`] or more (a token is measured by the body it names).
+fn replace(value: &mut Value, archived: bool) -> usize {
     let mut count = 0;
     let mut stack = vec![value];
     while let Some(value) = stack.pop() {
         match value {
-            Value::String(s) if BodyToken::parse(s).is_ok_and(|t| t.byte_len >= 2048) => {
+            Value::String(s)
+                if match BodyToken::parse(s) {
+                    Ok(t) => {
+                        t.byte_len
+                            >= if archived {
+                                ARCHIVED_INLINE_BYTES as u64
+                            } else {
+                                2048
+                            }
+                    }
+                    Err(_) => archived && s.len() >= ARCHIVED_INLINE_BYTES,
+                } =>
+            {
                 *s = REMOVED.into();
                 count += 1;
             }
@@ -54,7 +69,12 @@ fn replace(value: &mut Value) -> usize {
 }
 /// Validate shape without reserializing the typed event: unknown metadata, JSON keys
 /// and omitted fields are retained byte-for-value, rather than dropped by serde.
-fn rewrite(doc: &mut Value, run: &str, subkind: &str) -> Result<bool, StorageError> {
+fn rewrite(
+    doc: &mut Value,
+    run: &str,
+    subkind: &str,
+    archived: bool,
+) -> Result<bool, StorageError> {
     let kind: event_bus::EventKind = serde_json::from_value(doc.clone()).map_err(|_| invalid())?;
     let valid = match kind {
         event_bus::EventKind::Tool(event_bus::ToolEvent::ToolStarted { run_id, .. })
@@ -84,7 +104,7 @@ fn rewrite(doc: &mut Value, run: &str, subkind: &str) -> Result<bool, StorageErr
         &["output", "detail"][..]
     } {
         if let Some(value) = payload.get_mut(*field) {
-            changed += replace(value);
+            changed += replace(value, archived);
         }
     }
     Ok(changed > 0)
@@ -119,11 +139,24 @@ pub(crate) fn apply(conn: &Connection, request: &Request) -> Result<Progress, St
         return Ok(out);
     }
     // LIMIT precedes all Tool/body filtering. No OFFSET and no decompression by SQL.
-    let headers: Vec<(i64,String,Option<String>,i64,i64)> = conn.prepare_cached("SELECT id,kind,subkind,body_format,octet_length(payload) FROM events INDEXED BY idx_events_run_id WHERE run_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?.query_map(params![request.run_id,request.after_event,EVENT_ROWS],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<Result<_,_>>()?;
+    let headers: Vec<(i64,String,Option<String>,i64,i64,String)> = conn.prepare_cached("SELECT id,kind,subkind,body_format,octet_length(payload),typeof(payload) FROM events INDEXED BY idx_events_run_id WHERE run_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?.query_map(params![request.run_id,request.after_event,EVENT_ROWS],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?.collect::<Result<_,_>>()?;
     let count = headers.len();
-    for (id, kind, sub, format, stored) in headers {
+    for (id, kind, sub, format, stored, storage_class) in headers {
+        // Idle retention starts from blob references, so only tokenized rows can matter.
+        // The archived pass also takes inline rows (format 0), but only those that can
+        // hold a string of ARCHIVED_INLINE_BYTES: a plain payload shorter than that
+        // cannot, and a compressed one (BLOB) says nothing about its decoded size. This
+        // header-only test is what keeps an already-rewritten row from being decoded
+        // again on every cycle.
+        let may_match = if request.archived {
+            matches!(format, 0 | 1)
+                && (storage_class == "blob"
+                    || usize::try_from(stored).unwrap_or(usize::MAX) >= ARCHIVED_INLINE_BYTES)
+        } else {
+            format == 1
+        };
         if kind != "Tool"
-            || format != 1
+            || !may_match
             || !matches!(sub.as_deref(), Some("ToolStarted" | "ToolCompleted"))
         {
             out.inspected += 1;
@@ -181,6 +214,7 @@ pub(crate) fn apply(conn: &Connection, request: &Request) -> Result<Progress, St
                 &mut doc,
                 &request.run_id,
                 sub.as_deref().unwrap_or_default(),
+                request.archived,
             )?;
             Ok((doc, changed))
         })();

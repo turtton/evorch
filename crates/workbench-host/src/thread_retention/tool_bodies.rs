@@ -31,17 +31,37 @@ impl AutoArchiveCoordinator {
             return;
         }
         if self.tool_body_run.is_none() {
-            match db.tool_body_candidate(&mut self.tool_body_cursor, now) {
-                Ok(Some(c)) => {
-                    self.tool_body_run = Some((c.thread_id, c.run_id, c.event_id.saturating_sub(1)))
-                }
-                Ok(None) => return,
-                Err(e) => {
-                    report.failure(e);
-                    return;
+            // Two bounded sources take turns: blob references of idle threads, and the
+            // runs of archived threads (the only way to reach inline-only bodies). An
+            // empty source hands its turn to the other one.
+            let first_archived = self.tool_body_archived_turn;
+            self.tool_body_archived_turn = !first_archived;
+            for archived in [first_archived, !first_archived] {
+                let found = if archived {
+                    db.tool_body_archived_candidate(&mut self.tool_body_archived_cursor)
+                        .map(|c| c.map(|c| (c.thread_id, c.run_id, 0)))
+                } else {
+                    db.tool_body_candidate(&mut self.tool_body_cursor, now)
+                        .map(|c| c.map(|c| (c.thread_id, c.run_id, c.event_id.saturating_sub(1))))
+                };
+                match found {
+                    Ok(Some(candidate)) => {
+                        self.tool_body_run = Some(candidate);
+                        self.tool_body_archived = archived;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        report.failure(e);
+                        return;
+                    }
                 }
             }
+            if self.tool_body_run.is_none() {
+                return;
+            }
         }
+        let archived = self.tool_body_archived;
         let (thread, run, after) = self.tool_body_run.clone().unwrap();
         // Consume candidate even when held: a protected run cannot starve the next.
         self.tool_body_run = None;
@@ -87,6 +107,12 @@ impl AutoArchiveCoordinator {
             report.hold("ToolBodyPinned");
             return;
         }
+        // The archive pass needs the archive on both records: the sidebar is what the
+        // user sees, the database flag is what the writer re-reads.
+        if archived && !(sidebar.archived && canonical.archived) {
+            report.hold("ToolBodyNotArchived");
+            return;
+        }
         if sidebar.pin_revision != canonical.pin_revision
             || sidebar.created_at_s.checked_mul(1_000_000_000) != Some(canonical.created_ns)
         {
@@ -130,6 +156,7 @@ impl AutoArchiveCoordinator {
             after_event: after,
             now_ns: now,
             after_days: self.tool_body_days,
+            archived,
         };
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.after_decision.as_mut() {

@@ -195,6 +195,8 @@ Tool の長い表示用本文は、canonical thread（root と子 run 全体）�
 1 週間以上更新のない本文の参照は少なく、必要な thread は pin や eval sample で守れる。
 実行中・入力待ち・未確定 admission・未回答質問・attached/summary の open lane・
 pin・eval sample は保護される（detached lane や未完了 goal だけでは保護しない）。
+archive 済みの thread は上記の保護条件を満たせば 7 日を待たず、256 bytes 以上の
+短い inline 本文もまとめて置換される（`0` ではこの置換も無効）。
 provider 用の run_messages・run_contexts・checkpoint は変更せず、共有 blob も残るため、
 完全な情報消去ではない。参照を外した後の GC と online incremental vacuum は独立して
 進む。[予算・所要時間・停止中の full VACUUM](../storage-maintenance.md#tool-本文の保持期限とオンライン回収) を参照。
