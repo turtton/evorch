@@ -111,7 +111,7 @@ impl ResponsesStreamInterpreter {
         &mut self,
         event: &str,
         response_id: Option<&str>,
-        reason: Option<&str>,
+        reason_class: Option<&'static str>,
         usage: Option<ResponseUsage>,
     ) -> Usage {
         self.usage_reported = usage.is_some();
@@ -119,7 +119,7 @@ impl ResponsesStreamInterpreter {
             tracing::warn!(
                 event,
                 response_id,
-                reason,
+                reason = reason_class,
                 "Responses terminal event に usage がありません。使用量は未報告として扱います"
             );
         }
@@ -319,24 +319,27 @@ impl WireStreamInterpreter for ResponsesStreamInterpreter {
                     .response
                     .incomplete_details
                     .and_then(|details| details.reason);
-                let usage = self.terminal_usage(
-                    "response.incomplete",
-                    event.response.id.as_deref(),
-                    Some(reason.as_deref().unwrap_or("(missing)")),
-                    event.response.usage,
-                );
                 // 未知・欠落の理由も打ち切りであり、正常終了 (Stop/ToolUse) として
                 // runtime に採用させない。部分出力と usage は Other でも保持する。
                 self.discard_tool_calls = !matches!(
                     reason.as_deref(),
                     Some("max_output_tokens" | "content_filter")
                 );
-                let finish_reason = match reason.as_deref() {
-                    Some("max_output_tokens") => FinishReason::Length,
-                    Some("content_filter") => FinishReason::ContentFilter,
-                    Some(reason) => FinishReason::Other(format!("incomplete: {reason}")),
-                    None => FinishReason::Other("incomplete".to_owned()),
+                let (finish_reason, reason_class) = match reason.as_deref() {
+                    Some("max_output_tokens") => (FinishReason::Length, "length"),
+                    Some("content_filter") => (FinishReason::ContentFilter, "content_filter"),
+                    Some(reason) => (
+                        FinishReason::Other(format!("incomplete: {reason}")),
+                        "other",
+                    ),
+                    None => (FinishReason::Other("incomplete".to_owned()), "other"),
                 };
+                let usage = self.terminal_usage(
+                    "response.incomplete",
+                    event.response.id.as_deref(),
+                    Some(reason_class),
+                    event.response.usage,
+                );
                 Ok(FrameInterpretation {
                     events: Vec::new(),
                     completion: Some((usage, finish_reason)),

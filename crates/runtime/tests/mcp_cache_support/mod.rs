@@ -197,7 +197,24 @@ pub struct Project {
     pub storage_config: storage::StorageConfig,
 }
 impl Project {
+    /// A project with a configured, approved server and its secret.
     pub fn new() -> Self {
+        let result = Self::without_server();
+        result.write_config("");
+        result.rotate_secret("secret-generation-one");
+        result.approve();
+        result
+    }
+    /// Adds the fixture server with its secret and approves it, as a user would.
+    #[allow(dead_code)]
+    pub fn add_and_approve_server(&self) {
+        self.write_config("");
+        self.rotate_secret("secret-generation-one");
+        self.approve();
+    }
+    /// A project with no `mcp.toml`, no secret and no approval record at all.
+    #[allow(dead_code)]
+    pub fn without_server() -> Self {
         let directory = test_socket_dir::SplitDir::new();
         std::fs::create_dir_all(directory.path().join(".agents/evorch")).unwrap();
         let approvals =
@@ -219,7 +236,7 @@ impl Project {
             ..Default::default()
         };
         let storage = storage::Storage::open(storage_config.clone()).unwrap();
-        let result = Self {
+        Self {
             directory,
             approvals,
             secrets,
@@ -227,11 +244,7 @@ impl Project {
             service,
             storage,
             storage_config,
-        };
-        result.write_config("");
-        result.rotate_secret("secret-generation-one");
-        result.approve();
-        result
+        }
     }
     pub fn root(&self) -> &Path {
         self.directory.path()

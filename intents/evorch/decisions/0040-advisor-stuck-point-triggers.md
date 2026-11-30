@@ -62,3 +62,5 @@ Orchestrator には、プリセット・key triggers（Intent Gate 内）・dele
 自動テストで次を確かめる。合成した Orchestrator のプロンプトで、各場面が 1 回だけ現れる。Advisor のプロンプトに場面と「検証は実行しない」が入っている。delegate の説明は仕様だけを持ち、起用条件を繰り返さない。
 
 これはプロンプト契約の変更で、モデルが条件どおり Advisor を起用することや、判断やループの収束が良くなることは保証しない。採用後は store で Advisor の起用回数、起用した場面、相談後に再レビューのループが収束したかを追い、効果がなければ見直す。
+
+> [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: Planner / Worker 起点の相談と、最終レビュー 2 アウト時の次の修正発注前相談を定める。

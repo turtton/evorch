@@ -746,3 +746,235 @@ mod retention_series {
         assert_eq!(ids(false), ["live"]);
     }
 }
+
+/// The ledger arm as it was written before it walked distinct children: every request row
+/// of a parent is joined and the duplicates are dropped by the recursion's `UNION`.
+const ROW_BY_ROW_RUNS_OF_THREAD: &str = "WITH RECURSIVE seed(run_id, root_run_id, depth) AS (\
+         SELECT run_id, root_run_id, depth FROM thread_runs WHERE thread_id = ?1 \
+         UNION SELECT run_id, run_id, 0 FROM run_contexts \
+         WHERE parent_run_id IS NULL AND substr(name, 1, 5) = 'chat:' \
+         AND instr(substr(name, 6), ':') > 1 \
+         AND substr(name, 6 + instr(substr(name, 6), ':')) = ?1 \
+         UNION SELECT root_run_id, root_run_id, 0 FROM threads \
+         WHERE thread_id = ?1 AND root_run_id IS NOT NULL\
+     ), tree(run_id, root_run_id, depth) AS (\
+         SELECT run_id, root_run_id, depth FROM seed \
+         UNION SELECT c.run_id, tree.root_run_id, tree.depth + 1 \
+         FROM run_contexts c JOIN tree ON c.parent_run_id = tree.run_id \
+         WHERE tree.depth < ?2 \
+         UNION SELECT u.run_id, tree.root_run_id, tree.depth + 1 \
+         FROM usage_requests u JOIN tree ON u.parent_run_id = tree.run_id \
+         WHERE u.run_id IS NOT NULL AND tree.depth < ?2\
+     ) \
+     SELECT run_id, root_run_id, MIN(depth) AS depth FROM tree \
+     WHERE run_id NOT IN (SELECT run_id FROM run_tombstones) \
+     GROUP BY run_id ORDER BY depth, run_id";
+
+fn row_by_row(conn: &Connection, thread: &str) -> Vec<(String, String, i64)> {
+    conn.prepare(ROW_BY_ROW_RUNS_OF_THREAD)
+        .unwrap()
+        .query_map(params![thread, crate::threads::MAX_RUN_LINKS], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn runs_known_only_from_the_usage_ledger_are_listed_once_at_their_shallowest_depth() {
+    // Given: a thread whose root has a saved child, and ledger-only runs that issued
+    // several requests each: a child of the root, one of the saved child, one below a
+    // ledger-only run, and a saved run that the ledger also places deeper.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    context(conn, "root", "chat:Orchestrator:t", None, "{}", 1);
+    context(conn, "saved", "explore", Some("root"), "{}", 2);
+    context(conn, "elsewhere", "explore", None, "{}", 3);
+    context(conn, "other-root", "chat:Orchestrator:other", None, "{}", 4);
+    let mut id = 0;
+    let mut ledger = |run: Option<&str>, parent: Option<&str>, requests: usize| {
+        for _ in 0..requests {
+            id += 1;
+            conn.execute(
+                "INSERT INTO usage_requests (request_id, at_ns, provider, model, run_id, \
+                 parent_run_id, status) VALUES (?1, 1, 'openai', 'gpt', ?2, ?3, 'ok')",
+                params![format!("req-{id}"), run, parent],
+            )
+            .unwrap();
+        }
+    };
+    ledger(Some("l-root"), Some("root"), 3);
+    ledger(Some("l-saved"), Some("saved"), 2);
+    ledger(Some("l-deep"), Some("l-root"), 2);
+    ledger(Some("saved"), Some("l-deep"), 2);
+    ledger(Some("l-other"), Some("other-root"), 2);
+    ledger(None, Some("root"), 2);
+    ledger(Some("elsewhere"), None, 1);
+    conn.execute(
+        "INSERT INTO run_tombstones(run_id, thread_id, family_key) VALUES ('l-gone', 'x', 'f')",
+        [],
+    )
+    .unwrap();
+    ledger(Some("l-gone"), Some("root"), 1);
+
+    // When / Then: each ledger-only run appears once, a saved run keeps its shallower
+    // depth, requests without a run or a parent add nothing, tombstoned runs are hidden,
+    // and another thread's ledger-only run stays out.
+    let runs = |thread: &str| {
+        database
+            .runs_of_thread(thread)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.run_id, row.root_run_id, i64::from(row.depth)))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ("root", "root", 0),
+        ("l-root", "root", 1),
+        ("saved", "root", 1),
+        ("l-deep", "root", 2),
+        ("l-saved", "root", 2),
+    ]
+    .map(|(run, root, depth)| (run.to_owned(), root.to_owned(), depth));
+    assert_eq!(runs("t"), expected);
+    // And: the listing is what joining every request row gives.
+    for thread in ["t", "other", "missing"] {
+        assert_eq!(runs(thread), row_by_row(conn, thread), "{thread}");
+    }
+}
+
+#[test]
+fn ledger_parent_cycles_and_deep_chains_stop_at_the_link_limit_like_the_row_join() {
+    // Given: ledger-only runs that name each other as parents, and a chain of
+    // ledger-only runs longer than the link limit.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    context(conn, "root", "chat:Orchestrator:t", None, "{}", 1);
+    let links = crate::threads::MAX_RUN_LINKS as usize;
+    let mut edges = vec![
+        ("loop-a".to_owned(), "root".to_owned()),
+        ("loop-a".to_owned(), "loop-b".to_owned()),
+        ("loop-b".to_owned(), "loop-a".to_owned()),
+    ];
+    edges.push(("chain-0".to_owned(), "root".to_owned()));
+    for index in 1..links + 5 {
+        edges.push((format!("chain-{index}"), format!("chain-{}", index - 1)));
+    }
+    for (index, (run, parent)) in edges.iter().enumerate() {
+        for copy in 0..2 {
+            conn.execute(
+                "INSERT INTO usage_requests (request_id, at_ns, provider, model, run_id, \
+                 parent_run_id, status) VALUES (?1, 1, 'openai', 'gpt', ?2, ?3, 'ok')",
+                params![format!("req-{index}-{copy}"), run, parent],
+            )
+            .unwrap();
+        }
+    }
+
+    // When / Then: the same runs at the same depths come back, ending at the link limit.
+    let runs = database
+        .runs_of_thread("t")
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.run_id, row.root_run_id, i64::from(row.depth)))
+        .collect::<Vec<_>>();
+    assert_eq!(runs, row_by_row(conn, "t"));
+    assert!(runs.contains(&("loop-a".into(), "root".into(), 1)));
+    assert!(runs.contains(&("loop-b".into(), "root".into(), 2)));
+    assert!(runs.contains(&(format!("chain-{}", links - 1), "root".into(), links as i64)));
+    assert!(
+        !runs
+            .iter()
+            .any(|(run, ..)| run == &format!("chain-{links}"))
+    );
+}
+
+#[test]
+fn a_run_reached_at_one_depth_from_two_roots_keeps_the_root_the_row_join_gave_it() {
+    // Given: two roots bound to the thread, and runs each of which one root reaches
+    // through its saved context and the other through the ledger.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    for root in ["a", "b"] {
+        context(conn, root, "explore", None, "{}", 1);
+        conn.execute(
+            "INSERT INTO thread_runs (run_id, thread_id, root_run_id, depth) VALUES (?1, 't', ?1, 0)",
+            [root],
+        )
+        .unwrap();
+    }
+    context(conn, "ledger-a", "explore", Some("b"), "{}", 2);
+    request(conn, "req-1", "ledger-a", Some("a"));
+    context(conn, "ledger-b", "explore", Some("a"), "{}", 3);
+    for copy in 0..3 {
+        request(conn, &format!("req-2-{copy}"), "ledger-b", Some("b"));
+    }
+
+    // When / Then: each run keeps the root of the parent the row join queued first.
+    let runs = database
+        .runs_of_thread("t")
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.run_id, row.root_run_id, i64::from(row.depth)))
+        .collect::<Vec<_>>();
+    assert_eq!(runs, row_by_row(conn, "t"));
+    assert!(runs.contains(&("ledger-a".into(), "a".into(), 1)));
+    assert!(runs.contains(&("ledger-b".into(), "a".into(), 1)));
+}
+
+fn vm_steps(conn: &Connection, work: impl FnOnce()) -> u64 {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let steps = Arc::new(AtomicU64::new(0));
+    let count = steps.clone();
+    conn.progress_handler(
+        1,
+        Some(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    work();
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    steps.load(Ordering::Relaxed)
+}
+
+fn listing_cost(requests_per_run: usize) -> u64 {
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    context(conn, "root", "chat:Orchestrator:t", None, "{}", 1);
+    for child in 0..20 {
+        for copy in 0..requests_per_run {
+            request(
+                conn,
+                &format!("req-{child}-{copy}"),
+                &format!("child-{child}"),
+                Some("root"),
+            );
+        }
+    }
+    let mut listed = 0;
+    let steps = vm_steps(conn, || {
+        listed = database.runs_of_thread("t").unwrap().len();
+    });
+    assert_eq!(listed, 21);
+    steps
+}
+
+#[test]
+fn listing_a_thread_does_not_follow_the_number_of_ledger_requests() {
+    // Given / When: the same 20 ledger-only runs with 2 and with 400 requests each.
+    let few = listing_cost(2);
+    let many = listing_cost(400);
+
+    // Then: the work follows the runs, not the 200x more request rows.
+    assert!(few > 0, "the profiler must observe the listing");
+    assert!(
+        many <= few * 2,
+        "200x requests per run changed the VM steps from {few} to {many}"
+    );
+}

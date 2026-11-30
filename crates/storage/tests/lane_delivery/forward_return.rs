@@ -1,4 +1,25 @@
 use super::*;
+use storage::lane_management::*;
+
+fn manage_answer_lane(f: &Fixture, revision: u64, action: LaneManagementAction) {
+    f.h()
+        .apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: format!("manage-{revision}"),
+                lane_id: "lane-1".into(),
+                expected_management_revision: revision,
+                action,
+            },
+            LaneManagementActor::User,
+            Some(LaneAttachGuard {
+                pinned: false,
+                archived: false,
+            }),
+            40,
+        )
+        .unwrap();
+}
+
 fn user_route(f: &Fixture) -> String {
     started(f);
     let r = child_question(f);
@@ -188,8 +209,14 @@ fn user_answer_of_rerouted_question_gives_lead_one_bodyless_reference_that_survi
     assert_eq!(lead[0].source_thread_id, "thread-1");
     assert_eq!(lead[0].destination_thread_id, "lead");
     assert!(!serde_json::to_string(&lead[0]).unwrap().contains("secret"));
-    // The lane alone received the answer; the lead gained neither a recipient
-    // link nor an answer of its own.
+    let mut unrelated = request(10);
+    unrelated.destination_thread_id = "unrelated-lead".into();
+    unrelated.owner.root_run_id = "unrelated-root".into();
+    assert_eq!(
+        f.h().claim_lane_deliveries(unrelated).unwrap(),
+        LaneClaimResult::Empty
+    );
+    // The lead gained neither a recipient link nor an answer of its own.
     let lane = f.h().lane_inbox("thread-1".into(), String::new()).unwrap();
     assert_eq!(lane.len(), 1);
     assert!(matches!(lane[0].kind, LaneNotificationKind::Answer { .. }));
@@ -213,6 +240,39 @@ fn user_answer_of_rerouted_question_gives_lead_one_bodyless_reference_that_survi
     let f = f.reopen();
     assert_eq!(lead_notices(&f), lead);
     assert_eq!(f.count("lane_notifications"), before + 2);
+    let stale = claim(&f.h(), 10);
+    manage_answer_lane(
+        &f,
+        1,
+        LaneManagementAction::SetPolicy {
+            policy: ManagedLanePolicy::Summary,
+        },
+    );
+    assert!(
+        f.h()
+            .lane_delivery_unreceived_user_answers(stale, 11)
+            .is_err()
+    );
+    let current = claim(&f.h(), 41);
+    assert_eq!(
+        current.notifications[0].notification_id,
+        lead[0].notification_id
+    );
+    assert_eq!(current.notifications[0].management_revision, 2);
+    assert_eq!(
+        f.h()
+            .lane_question_routing(id)
+            .unwrap()
+            .unwrap()
+            .management_revision,
+        1
+    );
+    assert_eq!(
+        f.h()
+            .lane_delivery_unreceived_user_answers(current, 42)
+            .unwrap()[&lead[0].notification_id],
+        "secret human words"
+    );
 }
 
 #[test]
@@ -235,6 +295,12 @@ fn lead_reference_is_non_waking_and_delivered_once_after_receipt() {
     f.h()
         .accept_lane_delivery(first.clone(), snapshot(), 12)
         .unwrap();
+    assert!(
+        f.h()
+            .lane_delivery_unreceived_user_answers(first.clone(), 13)
+            .unwrap()
+            .is_empty()
+    );
     f.h().ack_lane_delivery(first.clone(), 13).unwrap();
     f.h().ack_lane_delivery(first, 14).unwrap();
     let mut again = request(20);
@@ -243,6 +309,138 @@ fn lead_reference_is_non_waking_and_delivered_once_after_receipt() {
         f.h().claim_lane_deliveries(again).unwrap(),
         LaneClaimResult::Empty
     );
+}
+
+#[test]
+fn claim_limits_full_answers_before_setting_membership_and_preserves_order() {
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    let answers: std::collections::HashMap<_, _> = (0..5)
+        .map(|n| {
+            let LaneQuestionCreated::Created(q) = f.create(1, n, LaneDeliveryBinding::Bound) else {
+                panic!("question capacity available");
+            };
+            f.h()
+                .mutate_lane_question(mutation(n, LaneQuestionAction::RouteToUser))
+                .unwrap();
+            let text = format!("{n}{}", "\\".repeat(4095));
+            f.h().answer_user_question(&q.id, &text, &host()).unwrap();
+            (q.id, text)
+        })
+        .collect();
+    f.h()
+        .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 50)
+        .unwrap();
+    let queued = lead_notices(&f);
+    assert_eq!(queued.len(), 6);
+    let queued_answers = |batch: &[LaneNotification]| {
+        batch
+            .iter()
+            .filter(|n| matches!(n.kind, LaneNotificationKind::UserAnswered { .. }))
+            .count()
+    };
+    let mut write = snapshot();
+    let mut offset = 0;
+    for (now, expected_answers) in [(60, 3), (70, 2)] {
+        let batch = claim(&f.h(), now);
+        assert_eq!(queued_answers(&batch.notifications), expected_answers);
+        let end = offset + batch.notifications.len();
+        assert_eq!(batch.notifications, queued[offset..end]);
+        let bodies = f
+            .h()
+            .lane_delivery_unreceived_user_answers(batch.clone(), now + 1)
+            .unwrap();
+        assert_eq!(bodies.len(), expected_answers);
+        for notice in &batch.notifications {
+            if let LaneNotificationKind::UserAnswered { question_id, .. } = &notice.kind {
+                assert_eq!(bodies[&notice.notification_id], answers[question_id]);
+            }
+        }
+        let saved = f
+            .h()
+            .accept_lane_delivery(batch.clone(), write.clone(), now + 2)
+            .unwrap()
+            .unwrap();
+        write.expected_snapshot_revision = Some(saved.snapshot_revision);
+        f.h().ack_lane_delivery(batch, now + 3).unwrap();
+        offset = end;
+    }
+    assert_eq!(offset, queued.len());
+    assert_eq!(f.count("host_input_receipts"), 6);
+    assert_eq!(
+        f.h().claim_lane_deliveries(request(80)).unwrap(),
+        LaneClaimResult::Empty
+    );
+}
+
+#[test]
+fn only_the_lead_that_routed_the_question_can_resolve_the_answer() {
+    let f = Fixture::new();
+    let id = user_route(&f);
+    f.sql().execute_batch(
+        "UPDATE threads SET project_id='same-project' WHERE thread_id='thread-1';
+         INSERT INTO threads(thread_id,project_id,root_run_id,chat_role,archived,created_at_ns,updated_at_ns,source)
+         VALUES ('next-lead','same-project','next-root','Orchestrator',0,1,1,'runtime');",
+    ).unwrap();
+    let mut next = snapshot().record;
+    next.run_id = "next-root".into();
+    next.name = "chat:Orchestrator:next-lead".into();
+    f.h().upsert_run_context(&next).unwrap();
+
+    let mut next_request = request(10);
+    next_request.destination_thread_id = "next-lead".into();
+    next_request.owner.root_run_id = "next-root".into();
+    assert_eq!(
+        f.h().claim_lane_deliveries(next_request.clone()).unwrap(),
+        LaneClaimResult::Empty
+    );
+    manage_answer_lane(&f, 1, LaneManagementAction::Detach);
+    manage_answer_lane(
+        &f,
+        2,
+        LaneManagementAction::Reattach {
+            lead_thread_id: "next-lead".into(),
+            expected_lead_root_run_id: "next-root".into(),
+        },
+    );
+    f.h()
+        .answer_user_question(&id, "answer for original routing lead", &host())
+        .unwrap();
+    assert!(lead_notices(&f).is_empty());
+    let LaneClaimResult::Claimed(batch) = f.h().claim_lane_deliveries(next_request).unwrap() else {
+        panic!("current lead receives a reference, not the prior lead's answer");
+    };
+    assert!(matches!(
+        batch.notifications[0].kind,
+        LaneNotificationKind::UserAnswered { .. }
+    ));
+    assert!(
+        f.h()
+            .lane_delivery_unreceived_user_answers(batch, 11)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn detach_fences_an_already_claimed_answer() {
+    let f = Fixture::new();
+    let id = user_route(&f);
+    f.h()
+        .answer_user_question(&id, "answer before detach", &host())
+        .unwrap();
+    let batch = claim(&f.h(), 10);
+    manage_answer_lane(&f, 1, LaneManagementAction::Detach);
+    assert!(
+        f.h()
+            .lane_delivery_unreceived_user_answers(batch, 41)
+            .is_err()
+    );
+    assert_eq!(
+        f.h().claim_lane_deliveries(request(42)).unwrap(),
+        LaneClaimResult::Empty
+    );
+    assert_eq!(f.count("host_input_receipts"), 0);
 }
 
 #[test]

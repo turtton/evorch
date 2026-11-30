@@ -1,7 +1,12 @@
 //! terminal response の usage は任意 (Codex CLI 0.166.0 と同じ)。欠落は黙ってゼロと
 //! 報告せず、インタプリタが「未報告」を呼び出し側へ伝える。
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
 use serde_json::json;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::prelude::*;
 
 use super::{frame, function_call_done, text_delta};
 use crate::ResponsesDialect::{self, Codex, OpenAi};
@@ -49,6 +54,33 @@ fn complete(dialect: ResponsesDialect, frames: Vec<SseFrame>) -> (Usage, FinishR
         }
     }
     panic!("no completion");
+}
+
+#[derive(Clone, Default)]
+struct WarningRecords(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+struct CapturedFields(BTreeMap<String, String>);
+
+impl Visit for CapturedFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningRecords {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+
+        let mut fields = CapturedFields(BTreeMap::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
 }
 
 // Given: response.completed の usage が null / キーなし / response が空
@@ -169,4 +201,40 @@ fn incomplete_without_usage_keeps_its_mapping_and_is_unreported() {
             assert!(!reported, "{details}");
         }
     }
+}
+
+#[test]
+fn incomplete_without_usage_logs_only_the_reason_class() {
+    let upstream_reason = "future_reason_with_untrusted_detail";
+    let records = WarningRecords::default();
+    let subscriber = tracing_subscriber::registry().with(records.clone());
+    // Keep both dispatchers alive for tracing-core's concurrent callsite registration.
+    let _unscoped = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let (usage, finish_reason, reported, _) = tracing::subscriber::with_default(subscriber, || {
+        complete(
+            OpenAi,
+            vec![terminal(
+                "response.incomplete",
+                json!({
+                    "id": "resp_1",
+                    "incomplete_details": {"reason": upstream_reason},
+                    "usage": null
+                }),
+            )],
+        )
+    });
+
+    assert_eq!(
+        finish_reason,
+        FinishReason::Other(format!("incomplete: {upstream_reason}"))
+    );
+    assert_eq!(usage, Usage::default());
+    assert!(!reported);
+
+    let warnings = records.0.lock().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["event"], "response.incomplete");
+    assert_eq!(warnings[0]["reason"], "other");
+    assert!(!format!("{warnings:?}").contains(upstream_reason));
 }
