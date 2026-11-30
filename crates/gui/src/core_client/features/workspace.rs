@@ -69,15 +69,24 @@ pub enum Intent {
     Pin(bool),
 }
 
+/// A page of a listing, and how often it was asked again after a `Busy` refusal.
+#[derive(Debug, Clone, Default)]
+struct Attempt {
+    page: PageRequest,
+    retries: u8,
+}
+
+/// The reads of the sidebar's document carry how often this very read was asked again
+/// after a `Busy` refusal; a new read starts at 0.
 #[derive(Debug, Clone)]
 enum Inflight {
-    Families,
+    Families(Attempt),
     Models(String, u64),
-    Projects,
-    Detail(String),
+    Projects(Attempt),
+    Detail(String, u8),
     Skills(String, u64),
     Command(String),
-    Access(String),
+    Access(String, u8),
     TrustCommand(String),
     ProjectCommand(String),
     Register,
@@ -263,8 +272,10 @@ pub struct WorkspaceFeature {
     /// out of date or NotFound before, takes its turn in the same round.
     detail_cursor: Option<String>,
     refetch_access: BTreeSet<String>,
-    /// How often each read was asked again after a `Busy` refusal, until it is answered.
-    busy_retries: BTreeMap<String, u8>,
+    /// Projects whose access stayed `Busy` through every retry. Like `absent_details`, they
+    /// are not asked for again by a pass of the sidebar until the core reports a change,
+    /// the snapshot is replaced, or the person asks for something on the project.
+    absent_access: BTreeSet<String>,
     /// What the lanes feature can offer in a lane thread's menu; `None` while it cannot.
     lane_menu: Option<super::lanes::LaneMenu>,
     /// What the pull requests feature shows in the rows and menus; `None` while it cannot.
@@ -323,6 +334,7 @@ impl WorkspaceFeature {
     pub fn ask_project(&mut self, project: &str, intent: ProjectIntent) {
         self.notice = None;
         self.confirmation = None;
+        self.absent_access.remove(project);
         self.project_intents.insert(project.to_owned(), intent);
         if self.current_access(project) {
             self.send_project_intent(project);
@@ -411,7 +423,7 @@ impl WorkspaceFeature {
 
     fn tag(&mut self, what: Inflight) -> u64 {
         self.next_tag += 1;
-        if matches!(what, Inflight::Detail(_)) {
+        if matches!(what, Inflight::Detail(..)) {
             self.detail_generations
                 .insert(self.next_tag, self.detail_generation);
         }
@@ -423,6 +435,7 @@ impl WorkspaceFeature {
     /// the core reports, never with one guessed here.
     pub fn ask(&mut self, thread: &str, intent: Intent) {
         self.notice = None;
+        self.absent_details.remove(thread);
         self.intents.insert(thread.to_owned(), intent);
         if self.current_detail(thread) {
             self.send_intent(thread);
@@ -435,6 +448,7 @@ impl WorkspaceFeature {
     /// the core reports for the project's access.
     pub fn ask_trust(&mut self, project: &str, trust: TrustLevel) {
         self.notice = None;
+        self.absent_access.remove(project);
         self.trust_intents.insert(project.to_owned(), trust);
         if self.current_access(project) {
             self.send_trust(project);
@@ -455,18 +469,22 @@ impl WorkspaceFeature {
 
     /// Asks the core for the access of `project` unless that is already on its way.
     pub fn want_access(&mut self, project: &str) {
+        self.ask_access(project, 0);
+    }
+
+    fn ask_access(&mut self, project: &str, retries: u8) {
         if self.current_access(project)
             || self
                 .inflight
                 .values()
-                .any(|f| matches!(f, Inflight::Access(p) if p == project))
+                .any(|f| matches!(f, Inflight::Access(p, _) if p == project))
         {
             return;
         }
         let Ok(id) = workbench_protocol::ids::ProjectId::new(project) else {
             return;
         };
-        let tag = self.tag(Inflight::Access(project.to_owned()));
+        let tag = self.tag(Inflight::Access(project.to_owned(), retries));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::GetProjectAccess(
@@ -502,7 +520,9 @@ impl WorkspaceFeature {
     /// local panes and the conversation's root never queue behind other threads.
     pub fn want_selection(&mut self, selection: &Selection, cache: &Cache) {
         if let Some(project) = &selection.project {
-            self.want_access(project.as_str());
+            if !self.absent_access.contains(project.as_str()) {
+                self.want_access(project.as_str());
+            }
             self.want_model_catalog(project);
             self.want_skills(project);
         }
@@ -517,15 +537,19 @@ impl WorkspaceFeature {
     /// Asks for the details of `thread` while fewer than `cap` detail queries wait, and
     /// says whether it asked.
     fn ask_detail(&mut self, thread: &str, cap: usize) -> bool {
+        self.ask_detail_again(thread, cap, 0)
+    }
+
+    fn ask_detail_again(&mut self, thread: &str, cap: usize, retries: u8) -> bool {
         let waiting = self
             .inflight
             .values()
-            .filter(|f| matches!(f, Inflight::Detail(_)))
+            .filter(|f| matches!(f, Inflight::Detail(..)))
             .count();
         let known = self
             .inflight
             .values()
-            .any(|f| matches!(f, Inflight::Detail(t) if t == thread));
+            .any(|f| matches!(f, Inflight::Detail(t, _) if t == thread));
         if known
             || waiting >= cap
             || self.absent_details.contains(thread)
@@ -536,7 +560,7 @@ impl WorkspaceFeature {
         let Ok(id) = ThreadId::new(thread) else {
             return false;
         };
-        let tag = self.tag(Inflight::Detail(thread.to_owned()));
+        let tag = self.tag(Inflight::Detail(thread.to_owned(), retries));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::GetThreadDetail(
@@ -635,7 +659,12 @@ impl WorkspaceFeature {
     }
 
     fn request_projects(&mut self, page: PageRequest) {
-        let tag = self.tag(Inflight::Projects);
+        self.request_projects_again(Attempt { page, retries: 0 });
+    }
+
+    fn request_projects_again(&mut self, attempt: Attempt) {
+        let page = attempt.page.clone();
+        let tag = self.tag(Inflight::Projects(attempt));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::ListProjects(page)),
@@ -678,7 +707,12 @@ impl WorkspaceFeature {
     }
 
     fn request_families(&mut self, page: PageRequest) {
-        let tag = self.tag(Inflight::Families);
+        self.request_families_again(Attempt { page, retries: 0 });
+    }
+
+    fn request_families_again(&mut self, attempt: Attempt) {
+        let page = attempt.page.clone();
+        let tag = self.tag(Inflight::Families(attempt));
         self.outbox.push(Outgoing::Query(
             tag,
             Query::Workspace(WorkspaceQuery::ListFamilies(page)),
@@ -694,18 +728,13 @@ impl WorkspaceFeature {
         let Some(what) = self.inflight.remove(&tag) else {
             return;
         };
-        if matches!(reply, FeatureReply::Query(Ok(_)))
-            && let Some(key) = busy_retry_key(&what)
-        {
-            self.busy_retries.remove(&key);
-        }
-        if matches!(what, Inflight::Detail(_))
+        if matches!(what, Inflight::Detail(..))
             && self
                 .detail_generations
                 .remove(&tag)
                 .is_some_and(|generation| generation != self.detail_generation)
         {
-            if let Inflight::Detail(thread) = &what
+            if let Inflight::Detail(thread, _) = &what
                 && self.intents.contains_key(thread)
             {
                 self.want_detail(thread);
@@ -734,7 +763,7 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::Families,
+                Inflight::Families(_),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Families(page)))),
             ) => {
                 self.family_pages.extend(page.items);
@@ -761,7 +790,7 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::Projects,
+                Inflight::Projects(_),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Projects(page)))),
             ) => {
                 self.project_pages.extend(page.items);
@@ -776,7 +805,7 @@ impl WorkspaceFeature {
                 self.model.projects = Some(std::mem::take(&mut self.project_pages));
             }
             (
-                Inflight::Access(project),
+                Inflight::Access(project, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ProjectAccess(
                     access,
                 )))),
@@ -847,7 +876,7 @@ impl WorkspaceFeature {
                 }
             }
             (
-                Inflight::Detail(thread),
+                Inflight::Detail(thread, _),
                 FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::ThreadDetail(
                     detail,
                 )))),
@@ -886,36 +915,33 @@ impl WorkspaceFeature {
         }
     }
 
-    /// A read the core refused as `Busy` is only asked again, a few times: the refusal
-    /// says the sidebar is being saved and to read it again, so it is not an error to show.
-    /// A command is never here: it is not sent again, and its refusal is shown.
+    /// A read the core refused as `Busy` is asked again by itself, as the same page of the
+    /// same listing, a few times: the refusal says the sidebar is being saved and to read
+    /// it again, so it is not an error to show. A command is never here: it is not sent
+    /// again, and its refusal is shown.
     fn retry_busy_read(&mut self, what: &Inflight, error: &FeatureError) -> bool {
-        use workbench_protocol::errors::{ErrorCode, RetryAdvice};
-        let Some(key) = busy_retry_key(what) else {
-            return false;
-        };
-        if error.code != Some(ErrorCode::Busy)
-            || error.outcome_unknown
-            || !matches!(error.retry, None | Some(RetryAdvice::SameRequest))
-        {
+        if !busy_refusal(error) {
             return false;
         }
-        let retries = self.busy_retries.entry(key).or_insert(0);
-        if *retries >= MAX_BUSY_RETRIES {
-            return false;
-        }
-        *retries += 1;
         match what {
-            Inflight::Families => {
-                self.family_pages.clear();
-                self.request_families(PageRequest::default());
+            Inflight::Families(attempt) if attempt.retries < MAX_BUSY_RETRIES => {
+                self.request_families_again(Attempt {
+                    page: attempt.page.clone(),
+                    retries: attempt.retries + 1,
+                });
             }
-            Inflight::Projects => {
-                self.project_pages.clear();
-                self.request_projects(PageRequest::default());
+            Inflight::Projects(attempt) if attempt.retries < MAX_BUSY_RETRIES => {
+                self.request_projects_again(Attempt {
+                    page: attempt.page.clone(),
+                    retries: attempt.retries + 1,
+                });
             }
-            Inflight::Access(project) => self.want_access(project),
-            Inflight::Detail(thread) => self.want_detail(thread),
+            Inflight::Access(project, retries) if *retries < MAX_BUSY_RETRIES => {
+                self.ask_access(project, retries + 1);
+            }
+            Inflight::Detail(thread, retries) if *retries < MAX_BUSY_RETRIES => {
+                self.ask_detail_again(thread, usize::MAX, retries + 1);
+            }
             _ => return false,
         }
         true
@@ -925,17 +951,25 @@ impl WorkspaceFeature {
         if self.retry_busy_read(what, error) {
             return;
         }
-        if let Inflight::Detail(thread) = what
-            && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
+        // A read that stayed Busy through every retry ends here: it is shown, and not
+        // asked for again by a pass of the sidebar until the core reports a change.
+        let gave_up = busy_refusal(error);
+        if let Inflight::Detail(thread, _) = what
+            && (gave_up || error.code == Some(workbench_protocol::errors::ErrorCode::NotFound))
         {
             self.absent_details.insert(thread.clone());
         }
-        if matches!(what, Inflight::Families) {
+        if let Inflight::Access(project, _) = what
+            && gave_up
+        {
+            self.absent_access.insert(project.clone());
+        }
+        if matches!(what, Inflight::Families(_)) {
             self.family_pages.clear();
             self.refreshing = false;
-            self.stale = true;
+            self.stale = !gave_up;
         }
-        if matches!(what, Inflight::Projects) {
+        if matches!(what, Inflight::Projects(_)) {
             // The last list (or the snapshot's) stays shown, and the next change the
             // core reports lists the projects again. Asking at once would relist the
             // families and reread every detail on each failure.
@@ -970,15 +1004,13 @@ impl WorkspaceFeature {
     }
 }
 
-/// The reads of the sidebar's own document, which a `Busy` refusal may be retried for.
-fn busy_retry_key(what: &Inflight) -> Option<String> {
-    match what {
-        Inflight::Families => Some("families".into()),
-        Inflight::Projects => Some("projects".into()),
-        Inflight::Access(project) => Some(format!("access:{project}")),
-        Inflight::Detail(thread) => Some(format!("detail:{thread}")),
-        _ => None,
-    }
+/// The core refused with `Busy` and said (or did not say otherwise) that the same request
+/// may be sent again; a request whose outcome is unknown is never one.
+fn busy_refusal(error: &FeatureError) -> bool {
+    use workbench_protocol::errors::{ErrorCode, RetryAdvice};
+    error.code == Some(ErrorCode::Busy)
+        && !error.outcome_unknown
+        && matches!(error.retry, None | Some(RetryAdvice::SameRequest))
 }
 
 fn rejection_text(rejection: &WorkspaceRejection) -> String {
@@ -1022,7 +1054,7 @@ impl Feature for WorkspaceFeature {
         self.forget_skills();
         self.refetch_details.clear();
         self.refetch_access.clear();
-        self.busy_retries.clear();
+        self.absent_access.clear();
         // Replies can queue reads between frames. Keep those not-yet-sent
         // requests with their tags, otherwise want_detail/want_access would
         // wait forever for a request discarded here. A command in this outbox
@@ -1055,6 +1087,7 @@ impl Feature for WorkspaceFeature {
         ) {
             self.detail_generation += 1;
             self.absent_details.clear();
+            self.absent_access.clear();
             self.refetch_details
                 .extend(self.model.details.keys().cloned());
             self.stale = true;
@@ -1108,7 +1141,9 @@ impl Feature for WorkspaceFeature {
             .map(|project| project.id.as_str().to_owned())
             .collect();
         for project in &projects {
-            self.want_access(project);
+            if !self.absent_access.contains(project) {
+                self.want_access(project);
+            }
         }
         let mut requests = Requests::default();
         self.draw_sidebar(ui, ctx, &mut requests);
@@ -1369,6 +1404,112 @@ mod tests {
             Some("the shared sidebar is being saved; read it again")
         );
         assert!(feature.take_outbox().is_empty());
+    }
+
+    // Given: the second page of the family list refused as Busy
+    // When: it is asked again
+    // Then: it is the same page (the same cursor), the first page is kept, and the list
+    //       is complete once that page is answered
+    #[test]
+    fn a_busy_later_page_is_asked_again_with_its_own_cursor() {
+        let mut feature = WorkspaceFeature {
+            stale: true,
+            ..WorkspaceFeature::default()
+        };
+        feature.refresh_if_stale();
+        let Outgoing::Query(first, Query::Workspace(WorkspaceQuery::ListFamilies(_))) =
+            feature.take_outbox().remove(0)
+        else {
+            panic!("the families are listed")
+        };
+        let cursor = workbench_protocol::ids::PageCursor::new("next").unwrap();
+        feature.on_reply(
+            first,
+            FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Families(Page {
+                items: vec![family("a", 0, 0)],
+                next_cursor: Some(cursor.clone()),
+                snapshot_revision: Revision(1),
+            })))),
+        );
+        let mut second = feature.take_outbox();
+        for _ in 0..MAX_BUSY_RETRIES {
+            let Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListFamilies(page))) =
+                second.remove(0)
+            else {
+                panic!("the second page is asked for")
+            };
+            assert_eq!(page.cursor.as_ref(), Some(&cursor));
+            feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+            assert!(feature.notice().is_none());
+            second = feature.take_outbox();
+        }
+        let Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListFamilies(page))) =
+            second.remove(0)
+        else {
+            panic!("the second page is asked for")
+        };
+        assert_eq!(page.cursor.as_ref(), Some(&cursor));
+        feature.on_reply(tag, families(vec![family("b", 0, 0)]));
+        assert_eq!(feature.model.families.len(), 2);
+        assert!(feature.notice().is_none());
+    }
+
+    fn drain_asks(screen: &mut Screen) -> Vec<(u64, Query)> {
+        let asks = screen
+            .frame
+            .actions
+            .iter()
+            .filter_map(|action| match &action.request {
+                super::super::FeatureRequest::Query(query) => Some((action.tag, query.clone())),
+                super::super::FeatureRequest::Command(_) => None,
+            })
+            .collect();
+        screen.frame.actions.clear();
+        asks
+    }
+
+    // Given: a sidebar whose reads (lists, access, detail) the core keeps refusing as Busy
+    // When: every retry is used up and the sidebar is drawn again and again
+    // Then: the refusal is shown and nothing is asked for again by drawing alone, until
+    //       the core reports a change
+    #[test]
+    fn drawing_does_not_ask_again_for_reads_that_stayed_busy() {
+        let mut harness = screen(true);
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("t".into(), summary("t", ThreadState::Idle));
+        harness.state_mut().feature.reset();
+        for _ in 0..=MAX_BUSY_RETRIES {
+            harness.run();
+            let asks = drain_asks(harness.state_mut());
+            assert!(!asks.is_empty());
+            // The model catalog and skills reads are not the sidebar's: they stay unanswered.
+            for (tag, _) in asks
+                .into_iter()
+                .filter(|(_, query)| matches!(query, Query::Workspace(_)))
+            {
+                harness
+                    .state_mut()
+                    .feature
+                    .reply(tag, FeatureReply::Query(Err(busy())));
+            }
+        }
+        assert!(harness.state().feature.notice().is_some());
+        for _ in 0..4 {
+            harness.run();
+            assert!(drain_asks(harness.state_mut()).is_empty());
+        }
+
+        harness
+            .state_mut()
+            .feature
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+        harness.run();
+        assert!(!drain_asks(harness.state_mut()).is_empty());
     }
 
     // Given: a project command the core refused as Busy
@@ -1835,7 +1976,7 @@ mod tests {
         let families = feature
             .inflight
             .iter()
-            .find_map(|(tag, what)| matches!(what, Inflight::Families).then_some(*tag))
+            .find_map(|(tag, what)| matches!(what, Inflight::Families(_)).then_some(*tag))
             .unwrap();
         feature.reply(families, families_reply_empty());
         feature.refresh_if_stale();
