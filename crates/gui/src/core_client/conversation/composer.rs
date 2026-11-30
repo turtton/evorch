@@ -201,8 +201,10 @@ pub(super) fn composer(
     // unrounded text height can be a fraction of a pixel short at a fractional scale, so
     // the viewport is rounded up to a physical pixel at each use: the stored height
     // stays in points, and a scale change or the first estimate needs no special case.
+    // The rounding can step over the cap by up to a pixel, so the cap is applied again
+    // after it; a draft that long scrolls in the viewport either way.
     let pixel = ui.pixels_per_point();
-    let wanted = (stored * pixel).ceil() / pixel;
+    let wanted = ((stored * pixel).ceil() / pixel).min(COMPOSER_MAX_HEIGHT);
     let mut measured = stored;
     let frame = surface_frame(palette().SURFACE_RAISED)
         .corner_radius(R_2XL)
@@ -289,6 +291,12 @@ pub(super) fn composer(
                             )
                         };
                         send |= send_button.clicked();
+                        // A thin bar takes 6 pt of the text's width once the content is taller
+                        // than the viewport. On the pass where a typed character first makes
+                        // it so, that narrows the width the rows were wrapped at and one more
+                        // wraps, so the input would grow for a frame. The bar floats over the
+                        // input's own margin instead, so the width does not depend on it.
+                        ui.spacing_mut().scroll.floating_allocated_width = 0.0;
                         let draft = io.drafts.entry(thread.to_string()).or_default();
                         let input = egui::ScrollArea::vertical()
                             .id_salt("composer-scroll")
