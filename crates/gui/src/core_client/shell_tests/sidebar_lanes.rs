@@ -287,7 +287,7 @@ impl Ask {
                     "management_revision": "1", "routing_revision": "1", "blocking": true,
                     "title": "Which branch should the lane use?",
                     "options": ["main", "next"],
-                    "revision": "2",
+                    "revision": "2", "sequence": "1",
                     "raised_by": {"actor": "agent", "agent_run_id": "run-9", "surface": "none"},
                 }));
                 shared.cache.questions.insert("q-9".into(), question);
