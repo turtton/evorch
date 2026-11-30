@@ -483,7 +483,11 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
             .unwrap_err();
         assert_eq!(failure.code, ErrorCode::InvalidRequest);
         assert_eq!(failure.retry, RetryAdvice::Never);
-        assert!(failure.message.starts_with(expected), "{}", failure.message);
+        if target == 3 {
+            assert_eq!(failure.message, expected);
+        } else {
+            assert!(failure.message.starts_with(expected), "{}", failure.message);
+        }
         for leaked in [f.root().to_str().unwrap(), "target.sh", "/bin/sh"] {
             assert!(!failure.message.contains(leaked), "{}", failure.message);
         }

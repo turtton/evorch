@@ -313,7 +313,9 @@ async fn resolved_target_with_another_protocol_fails_once_and_logs_both_versions
         .find(|line| line.contains("restart resolver did not reach preparation"))
         .unwrap_or_else(|| panic!("no diagnostic in {log}"));
     assert!(
-        line.contains("Workbench protocol mismatch: running core v1, restart target v3."),
+        line.contains(
+            "reason=Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required to use this target."
+        ),
         "{line}"
     );
     for leaked in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {

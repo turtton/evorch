@@ -136,7 +136,8 @@ fn the_panel_and_its_confirmation_read_in_english() {
 #[test]
 fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
     use crate::core_client::features::FeatureRequest;
-    use workbench_protocol::errors::{ErrorCode, RetryAdvice};
+    use workbench_client::ClientError;
+    use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
     const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required to use this target.";
     let mut feature = RestartFeature::default();
     feature.reply(1, targets());
@@ -165,11 +166,14 @@ fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
     assert_eq!(sent.len(), 1, "the confirmed restart is sent once");
 
     window.state_mut().frame.actions.clear();
+    let refused = ClientError::Server(WorkbenchError::new(
+        ErrorCode::InvalidRequest,
+        NOTICE,
+        RetryAdvice::Never,
+    ));
     window.state_mut().feature.reply(
         sent[0],
-        FeatureReply::Command(Err(FeatureError::new(NOTICE)
-            .with_code(ErrorCode::InvalidRequest)
-            .with_retry(RetryAdvice::Never))),
+        FeatureReply::Command(Err(crate::core_client::connection::feature_error(&refused))),
     );
     window.run_steps(3);
 

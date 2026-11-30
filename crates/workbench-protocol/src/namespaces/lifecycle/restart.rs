@@ -6,6 +6,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 mod legacy;
+/// Starts the refusal text of a restart target whose workbench protocol differs
+/// from the running core's; clients show that text as it is.
+pub const PROTOCOL_MISMATCH_PREFIX: &str = "Workbench protocol mismatch:";
 pub use legacy::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
