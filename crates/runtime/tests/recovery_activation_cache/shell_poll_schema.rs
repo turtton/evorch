@@ -17,12 +17,18 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
         .collect()
 }
 
-fn legacy_call() -> ScriptedResponse {
+pub(super) fn legacy_call() -> ScriptedResponse {
     call(
         "old-shell-poll",
         "shell",
         json!({"action":"poll", "job_id":"job-999"}),
     )
+}
+
+pub(super) fn shell() -> Arc<dyn Tool> {
+    Arc::new(tools::Shell::new(Arc::new(
+        sandbox::DirectSandbox::new_unchecked(),
+    )))
 }
 
 /// The shell entry as the provider received it, whatever the wire shape.
@@ -41,6 +47,34 @@ fn parameters(definition: &Value) -> &Value {
     } else {
         &definition["parameters"]
     }
+}
+
+/// The wire itself: the predecessor request carries no max_wait_ms, the
+/// successor's carries it, and nothing else in the catalog changed.
+pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
+    let (before, after) = (&requests[boundary - 1], &requests[boundary]);
+    let before_definition = shell_definition(before);
+    let after_definition = shell_definition(after);
+    assert!(
+        !before_definition.to_string().contains("max_wait_ms"),
+        "the recorded predecessor request must carry the old shell definition"
+    );
+    assert_eq!(
+        parameters(after_definition)["properties"]["max_wait_ms"]["minimum"],
+        100
+    );
+    assert_ne!(before_definition, after_definition);
+    let mut expected_tools = before["tools"].clone();
+    *expected_tools
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| *tool == before_definition)
+        .unwrap() = after_definition.clone();
+    assert_eq!(
+        after["tools"], expected_tools,
+        "only shell's definition changes"
+    );
 }
 
 #[tokio::test]
@@ -63,9 +97,7 @@ async fn non_handoff(wire: Wire) {
         ],
         1_000_000,
         Arc::new(BulkRead),
-        vec![Arc::new(tools::Shell::new(Arc::new(
-            sandbox::DirectSandbox::new_unchecked(),
-        )))],
+        vec![shell()],
         None,
         0.9,
         |_| {},
@@ -80,18 +112,13 @@ async fn non_handoff(wire: Wire) {
         shell_poll: true,
         ..Default::default()
     });
-    let shell = || {
-        vec![Arc::new(tools::Shell::new(Arc::new(
-            sandbox::DirectSandbox::new_unchecked(),
-        ))) as Arc<dyn Tool>]
-    };
     let (old, _, mut old_receiver) = process_with_tools_and_catalog(
         &h,
         &current,
         &storage,
         &config,
         Arc::new(BulkRead),
-        shell(),
+        vec![shell()],
         Some(predecessor),
     );
     let run = old
@@ -119,7 +146,7 @@ async fn non_handoff(wire: Wire) {
         &storage,
         &config,
         Arc::new(BulkRead),
-        shell(),
+        vec![shell()],
         None,
     );
     new.resume_chat(
@@ -149,32 +176,9 @@ async fn non_handoff(wire: Wire) {
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 6);
     let boundary = 3;
-    let (before, after) = (&requests[boundary - 1], &requests[boundary]);
+    let before = &requests[boundary - 1];
 
-    // The wire itself: the predecessor request carries no max_wait_ms, the
-    // successor's carries it, and nothing else in the catalog changed.
-    let before_definition = shell_definition(before);
-    let after_definition = shell_definition(after);
-    assert!(
-        !before_definition.to_string().contains("max_wait_ms"),
-        "the recorded predecessor request must carry the old shell definition"
-    );
-    assert_eq!(
-        parameters(after_definition)["properties"]["max_wait_ms"]["minimum"],
-        1
-    );
-    assert_ne!(before_definition, after_definition);
-    let mut expected_tools = before["tools"].clone();
-    *expected_tools
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|tool| *tool == before_definition)
-        .unwrap() = after_definition.clone();
-    assert_eq!(
-        after["tools"], expected_tools,
-        "only shell's definition changes"
-    );
+    assert_transition(&requests, boundary);
 
     // Sent history, ToolResults, system, settings and affinity are untouched.
     let history = if matches!(wire, Wire::ChatCompletions) {
@@ -224,4 +228,11 @@ async fn non_handoff(wire: Wire) {
         );
     }
     assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+#[tokio::test]
+async fn planned_shell_poll_schema_boundary_keeps_history_and_reuses_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        recover_case(false, true, true, false, wire, SchemaCase::ShellPoll).await;
+    }
 }

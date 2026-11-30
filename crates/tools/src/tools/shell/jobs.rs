@@ -39,12 +39,15 @@ pub(super) const AUTO_YIELD_MS: u64 = 10_000;
 /// How long one poll waits for the job or input unless `max_wait_ms` says
 /// otherwise. It never limits the job itself.
 pub(super) const DEFAULT_POLL_MAX_WAIT_MS: u64 = 30 * 60 * 1000;
+/// A shorter limit would end a poll before it counts as having waited, so a
+/// repeated poll of a quiet job would look stalled.
+pub(super) const MIN_POLL_MAX_WAIT_MS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 // Lines of output a poll that hit its wait limit shows.
 const LIMIT_TAIL_LINES: usize = 8;
 // A poll that blocked at least this long waited for the job rather than
 // immediately re-reading an unchanged result.
-const MEANINGFUL_WAIT: Duration = Duration::from_millis(100);
+const MEANINGFUL_WAIT: Duration = Duration::from_millis(MIN_POLL_MAX_WAIT_MS);
 // Live output events are display-only, so batching keeps the bus quiet
 // without affecting what polls observe.
 const OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(250);
@@ -74,8 +77,10 @@ impl ControlArgs {
         if self.input.is_some() || self.close_stdin {
             return Err(invalid("poll does not accept input or close_stdin"));
         }
-        if self.max_wait_ms == Some(0) {
-            return Err(invalid("max_wait_ms must be at least 1"));
+        if self.max_wait_ms.is_some_and(|ms| ms < MIN_POLL_MAX_WAIT_MS) {
+            return Err(invalid(&format!(
+                "max_wait_ms must be at least {MIN_POLL_MAX_WAIT_MS}"
+            )));
         }
         Ok(())
     }
@@ -411,9 +416,9 @@ impl JobRegistry {
                     .expect("synchronous completion is finalized once")
             } else {
                 state.exposed = true;
-                let (mut result, _) = job.snapshot_locked(&mut state, 0, false, true);
+                let (mut result, _) = job.snapshot_locked(&mut state, 0, false, None, true);
                 if let Some(reason) = reason {
-                    result.content.push_str(&format!("\n{reason} The command was not restarted. Stdin is closed. Continue with shell action:poll, job_id:{} (it waits until the command finishes or new input arrives), or action:stop to cancel. The ten-second boundary releases this shell wait; other tools may still delay the next model request.\n", job.handle));
+                    result.content.push_str(&format!("\n{reason} The command was not restarted. Stdin is closed. Continue with shell action:poll, job_id:{} (it waits until the command finishes or new input arrives, at most 30 minutes by default), or action:stop to cancel. The ten-second boundary releases this shell wait; other tools may still delay the next model request.\n", job.handle));
                 }
                 // Wake event forwarding only once a continuing handle is
                 // exposed. Short synchronous results must not create GUI jobs.
@@ -564,7 +569,7 @@ impl JobRegistry {
             }
             if limit_reached {
                 result.content.push_str(&format!(
-                    "\nPoll wait limit reached after {} ms; the command is still running and was not stopped. Only the last {LIMIT_TAIL_LINES} lines of its output are shown above; omit cursor to continue from the output not yet returned, or pass cursor to re-read. Poll again to keep waiting, or action:stop to cancel.\n",
+                    "\nPoll wait limit reached after {} ms; the command is still running and was not stopped. Only the last {LIMIT_TAIL_LINES} lines of its output are shown above; omit cursor, or pass the returned cursor, to continue with the output not yet shown. Poll again to keep waiting, or action:stop to cancel.\n",
                     waited.as_millis()
                 ));
             }
@@ -1232,11 +1237,12 @@ impl Job {
             {
                 start += index + 1;
             }
-            let tail_cursor = state.output.offset + start as u64;
-            let (result, changed) = self.snapshot_locked(&mut state, tail_cursor, false, false);
+            let tail_start = state.output.offset + start as u64;
+            let (result, changed) =
+                self.snapshot_locked(&mut state, cursor, false, Some(tail_start), false);
             return (result, changed, true);
         }
-        let (result, changed) = self.snapshot_locked(&mut state, cursor, prefer_tail, true);
+        let (result, changed) = self.snapshot_locked(&mut state, cursor, prefer_tail, None, true);
         (result, changed, false)
     }
     fn snapshot_locked(
@@ -1244,6 +1250,10 @@ impl Job {
         state: &mut State,
         cursor: u64,
         prefer_tail: bool,
+        // Shows the log from this offset instead of paging from `cursor`. The
+        // returned cursor stays the paging position, so a short tail never
+        // skips output the caller has not seen.
+        tail_start: Option<u64>,
         acknowledge: bool,
     ) -> (ToolResult, bool) {
         // A kill/drain alone is not an observed outcome. Only a terminal tool
@@ -1258,6 +1268,11 @@ impl Job {
         let mut start = cursor
             .clamp(available_from, total)
             .saturating_sub(available_from) as usize;
+        if let Some(tail_start) = tail_start {
+            start = tail_start
+                .clamp(available_from, total)
+                .saturating_sub(available_from) as usize;
+        }
         if prefer_tail {
             start = start.max(output.text.len().saturating_sub(PREVIEW_BYTES / 2));
             while !output.text.is_char_boundary(start) {
@@ -1278,7 +1293,12 @@ impl Job {
         if let Some((index, _)) = output.text[start..end].match_indices('\n').nth(200) {
             end = start + index + 1;
         }
-        let next_cursor = available_from + end as u64;
+        let shown_end = available_from + end as u64;
+        let next_cursor = if tail_start.is_some() {
+            cursor.clamp(available_from, total)
+        } else {
+            shown_end
+        };
         let completion = state.completion.as_ref();
         let status = completion.map_or("running", |done| done.status);
         let exit_code = completion.and_then(|done| done.exit_code);
@@ -1308,7 +1328,7 @@ impl Job {
         }));
         result.is_error = matches!(status, "failed" | "timed_out" | "cancelled");
         result.note_agent_redactions(
-            output.redacted_in(available_from + start as u64, next_cursor)
+            output.redacted_in(available_from + start as u64, shown_end)
                 || state
                     .artifact_notice
                     .as_ref()
