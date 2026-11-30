@@ -3625,6 +3625,7 @@ mod sidebar_lanes;
 mod branching;
 mod composer;
 mod english_panes;
+mod execution_tabs;
 mod features;
 mod launch_splash;
 mod many_subagents;

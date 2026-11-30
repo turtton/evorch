@@ -362,140 +362,131 @@ impl ShellJobsPanel {
         }
     }
     pub fn render(&mut self, ui: &mut egui::Ui, thread: Option<&ThreadId>, catalog: &JobCatalog) {
-        egui::CollapsingHeader::new("Shell jobs")
-            .id_salt("core-shell-jobs")
-            .default_open(true)
+        let jobs = catalog.newest_first(thread);
+        if jobs.is_empty() {
+            ui.weak("No observed shell jobs");
+            return;
+        }
+        // A selection made in another thread is not this one's, whether the switch or
+        // the `request` that drops it came first in the frame.
+        let current = self
+            .selected
+            .clone()
+            .filter(|key| jobs.iter().any(|(job, _)| *job == key));
+        let mut running = false;
+        egui::ScrollArea::vertical()
+            .id_salt("shell-job-list")
+            .max_height(130.0)
             .show(ui, |ui| {
-                let jobs = catalog.newest_first(thread);
-                if jobs.is_empty() {
-                    ui.weak("No observed shell jobs");
-                    return;
-                }
-                let mut running = false;
-                egui::ScrollArea::vertical()
-                    .id_salt("shell-job-list")
-                    .max_height(130.0)
-                    .show(ui, |ui| {
-                        for (key, job) in jobs {
-                            running |= job.state == ShellJobState::Running;
-                            let palette = crate::theme::tokens::palette();
-                            let selected = self.selected.as_ref() == Some(key);
-                            let font = egui::TextStyle::Button.resolve(ui.style());
-                            let width = ui.available_width();
-                            let row = Row::layout(
-                                ui.ctx(),
-                                &font,
-                                ui.visuals(),
-                                palette.TEXT,
-                                job,
-                                catalog.duration(key),
-                                width,
+                for (key, job) in jobs {
+                    running |= job.state == ShellJobState::Running;
+                    let palette = crate::theme::tokens::palette();
+                    let selected = current.as_ref() == Some(key);
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let width = ui.available_width();
+                    let row = Row::layout(
+                        ui.ctx(),
+                        &font,
+                        ui.visuals(),
+                        palette.TEXT,
+                        job,
+                        catalog.duration(key),
+                        width,
+                    );
+                    let size = egui::vec2(width, row.height().max(ui.spacing().interact_size.y));
+                    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            selected,
+                            &row.label,
+                        )
+                    });
+                    if ui.is_rect_visible(rect) {
+                        let painter = ui.painter();
+                        let round = ui.visuals().widgets.inactive.corner_radius;
+                        if selected {
+                            painter.rect_filled(rect, round, selected_fill(&palette));
+                        } else if response.hovered() {
+                            painter.rect_filled(
+                                rect,
+                                round,
+                                ui.visuals().widgets.hovered.weak_bg_fill,
                             );
-                            let size =
-                                egui::vec2(width, row.height().max(ui.spacing().interact_size.y));
-                            let (rect, response) =
-                                ui.allocate_exact_size(size, egui::Sense::click());
-                            response.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    selected,
-                                    &row.label,
-                                )
-                            });
-                            if ui.is_rect_visible(rect) {
-                                let painter = ui.painter();
-                                let round = ui.visuals().widgets.inactive.corner_radius;
-                                if selected {
-                                    painter.rect_filled(rect, round, selected_fill(&palette));
-                                } else if response.hovered() {
-                                    painter.rect_filled(
-                                        rect,
-                                        round,
-                                        ui.visuals().widgets.hovered.weak_bg_fill,
-                                    );
-                                }
-                                row.paint(painter, rect);
-                                if let Some(stroke) =
-                                    outline(selected, response.has_focus(), &palette)
-                                {
-                                    painter.rect_stroke(
-                                        rect,
-                                        round,
-                                        stroke,
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                            }
-                            if response
-                                .on_hover_text(format!(
-                                    "run {} · {}\n{OBSERVED_NOTE}",
-                                    job.run, job.job_uid
-                                ))
-                                .clicked()
-                            {
-                                self.select(key.clone());
-                            }
                         }
-                    });
-                if running {
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        row.paint(painter, rect);
+                        if let Some(stroke) = outline(selected, response.has_focus(), &palette) {
+                            painter.rect_stroke(rect, round, stroke, egui::StrokeKind::Inside);
+                        }
+                    }
+                    if response
+                        .on_hover_text(format!(
+                            "run {} · {}\n{OBSERVED_NOTE}",
+                            job.run, job.job_uid
+                        ))
+                        .clicked()
+                    {
+                        self.select(key.clone());
+                    }
                 }
-                if let Some((key, job)) = self
-                    .selected
-                    .as_ref()
-                    .and_then(|k| catalog.jobs.get(k).map(|j| (k, j)))
+            });
+        if running {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some((key, job)) = current
+            .as_ref()
+            .and_then(|k| catalog.jobs.get(k).map(|j| (k, j)))
+        {
+            let (status, tone) = status(job);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(tone_color(ui.visuals(), tone), status);
+                if job.state == ShellJobState::Failed
+                    && let Some(code) = job.exit_code
                 {
-                    let (status, tone) = status(job);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(tone_color(ui.visuals(), tone), status);
-                        if job.state == ShellJobState::Failed
-                            && let Some(code) = job.exit_code
-                        {
-                            ui.label(format!("exit {code}"));
-                        }
-                        ui.label(seen(catalog.duration(key)))
-                            .on_hover_text(OBSERVED_NOTE);
-                        ui.label(&job.handle);
-                    });
-                    match job.command.as_deref() {
-                        Some(command) => {
-                            egui::ScrollArea::both()
-                                .id_salt(("shell-job-command", key))
-                                .max_height(100.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(command).monospace())
-                                            .selectable(true)
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                });
-                        }
-                        None => {
-                            ui.weak("command unavailable");
-                        }
-                    }
+                    ui.label(format!("exit {code}"));
                 }
-                if self.selected.is_some() {
-                    if self.tail.gap {
-                        ui.weak("[Earlier output omitted / output gap]");
-                    }
-                    if !self.status.is_empty() {
-                        ui.label(&self.status);
-                    }
+                ui.label(seen(catalog.duration(key)))
+                    .on_hover_text(OBSERVED_NOTE);
+                ui.label(&job.handle);
+            });
+            match job.command.as_deref() {
+                Some(command) => {
                     egui::ScrollArea::both()
-                        .id_salt(("shell-job-output", &self.selected))
-                        .max_height(200.0)
-                        .stick_to_bottom(true)
+                        .id_salt(("shell-job-command", key))
+                        .max_height(100.0)
                         .show(ui, |ui| {
                             ui.add(
-                                egui::Label::new(egui::RichText::new(&self.tail.text).monospace())
+                                egui::Label::new(egui::RichText::new(command).monospace())
                                     .selectable(true)
                                     .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                 }
-            });
+                None => {
+                    ui.weak("command unavailable");
+                }
+            }
+        }
+        if current.is_some() {
+            if self.tail.gap {
+                ui.weak("[Earlier output omitted / output gap]");
+            }
+            if !self.status.is_empty() {
+                ui.label(&self.status);
+            }
+            egui::ScrollArea::both()
+                .id_salt(("shell-job-output", &current))
+                .max_height(200.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.tail.text).monospace())
+                            .selectable(true)
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+        }
     }
 }
 

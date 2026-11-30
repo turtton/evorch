@@ -736,15 +736,6 @@ impl Built {
         shared.cache.shell_jobs.insert(job);
     }
 
-    /// The job list above the output shows how long a running job has run, which changes
-    /// between two captures; it is folded before the screen is captured.
-    fn fold_shell_jobs(&mut self) {
-        if let Some(header) = self.harness.query_by_label_contains("Shell jobs") {
-            header.click();
-            self.harness.run_steps(2);
-        }
-    }
-
     /// Runs frames and answers what the screen asks from the fixture until it asks nothing
     /// more and the workspace feature has what it needs.
     fn settle(&mut self) -> Result<(), String> {
@@ -1048,9 +1039,6 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         set_composing_fixture(&mut built.shared.lock().unwrap());
     }
     built.settle()?;
-    if id == "shell-output" {
-        built.fold_shell_jobs();
-    }
     if id == "settings-models" {
         built.open_model_settings()?;
     }
