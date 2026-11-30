@@ -39,7 +39,16 @@ pub(super) fn configure(command: &mut OsCommand) -> &mut OsCommand {
 }
 
 pub(super) fn scripts(root: &Path) -> (Vec<ScriptedResponse>, force::Release) {
-    let (shell, parent_answer, release) = force::scripts(root);
+    let (shell, _, release) = force::scripts(root);
+    let parent_answer = ScriptedResponse::tool_call(
+        "verify-graph",
+        "mock-model",
+        0,
+        "verify-graph",
+        "list_agents",
+        ["{}"],
+    )
+    .with_gate(release.0.clone());
     let delegate = ScriptedResponse::tool_call("delegate-child", "mock-model", 0, DELEGATE, "delegate", [json!({"target":{"role":"worker"}, "prompt":"Run the shell fixture once and report its result"}).to_string()]);
     (
         vec![
@@ -330,24 +339,26 @@ pub(super) fn assert_graph(
     assert!(results(parent_before, DELEGATE).is_empty());
     let parent_result = results(parent_after, DELEGATE);
     assert_eq!(parent_result.len(), 1);
-    assert_eq!(parent_result[0]["content"], "Done");
-    let delivered = |request: &Value| {
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|message| {
-                message["role"] == "user"
-                    && message["content"].as_str().is_some_and(|text| {
-                        text.contains(&format!("from={child}"))
-                            && text.contains("child finished normally")
-                    })
-            })
-            .count()
-    };
-    assert_eq!(delivered(delivery), 1);
-    assert_eq!(delivered(next), 1);
-    assert_eq!(results(next, DELEGATE), parent_result);
+    let snapshot: Value =
+        serde_json::from_str(parent_result[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(snapshot["run_id"], child);
+    assert_eq!(snapshot["phase"], "Done");
+    assert_eq!(snapshot["output"], "child finished normally");
+    for request in [parent_after, delivery, next] {
+        assert!(
+            !request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(&format!("from={child}")))
+                })
+        );
+        assert_eq!(results(request, DELEGATE), parent_result);
+    }
     force::assert_effect_once(root);
 
     let usage: Vec<(u64, u64)> = serde_json::from_value(before["usage"].clone()).unwrap();

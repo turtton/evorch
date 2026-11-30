@@ -101,6 +101,10 @@ async fn planned_wait_liveness_schema_boundary_and_unchanged_build_reuse() {
 
 #[tokio::test]
 async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_prefix() {
+    non_handoff_catalog(false).await;
+}
+
+pub(super) async fn non_handoff_catalog(child_completion: bool) {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
             wire,
@@ -125,7 +129,8 @@ async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_pref
         };
         let db = storage::Storage::open(config.clone()).unwrap();
         let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-            wait_liveness: true,
+            wait_liveness: !child_completion,
+            child_completion,
             ..Default::default()
         });
         let (old, _model, mut receiver) = process_with_catalog(
@@ -152,6 +157,11 @@ async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_pref
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
+        let old_tools = if child_completion {
+            super::child_completion::old_tools
+        } else {
+            old_tools
+        };
         let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
@@ -178,6 +188,11 @@ async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_pref
             .map(|r| r.body)
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
+        let assert_transition = if child_completion {
+            super::child_completion::assert_transition
+        } else {
+            assert_transition
+        };
         assert_transition(
             wire,
             &requests,

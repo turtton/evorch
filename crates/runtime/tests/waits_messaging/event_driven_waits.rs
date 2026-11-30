@@ -192,9 +192,9 @@ async fn a_reported_nonblocking_question_does_not_turn_waits_into_a_busy_loop() 
     let first: serde_json::Value = serde_json::from_str(&results[0]).unwrap();
     assert_eq!(first["attention_run_ids"], json!(["run-2"]));
     assert_eq!(first["runs"][0]["status"], "still_running");
-    // With the legacy timeout dropped, a single-run wait that only saw the
-    // completion keeps its plain phase result.
-    assert_eq!(results[1], "Done");
+    let second: serde_json::Value = serde_json::from_str(&results[1]).unwrap();
+    assert_eq!(second["runs"][0]["status"], "completed");
+    assert_eq!(second["completed_run_ids"], json!(["run-2"]));
 }
 
 #[tokio::test]

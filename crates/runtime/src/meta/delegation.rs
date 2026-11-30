@@ -166,6 +166,14 @@ pub(super) async fn delegate(
         Ok(child) => child,
         Err(result) => return result,
     };
+    if let Some(id) = state.meta_call_id.clone() {
+        state
+            .delegate_wait_calls
+            .push(crate::quiesce::DelegateWaitCall {
+                tool_call_id: id,
+                child,
+            });
+    }
     // A child may ask for a decision before it can finish. Use the same
     // attention-aware wait exposed to the model, so the parent can answer it.
     let result = super::runs::waiting::wait_for_delegates(
@@ -174,38 +182,25 @@ pub(super) async fn delegate(
         serde_json::json!({"run_id": child.to_string()}),
     )
     .await;
-    if result.result.is_error && state.interrupted() != Some(InterruptKind::Stop) {
+    if result.result.is_error
+        && !state.clean_retired
+        && state.interrupted() != Some(InterruptKind::Stop)
+    {
         cleanup_delegates(runtime, std::iter::once(child)).await;
     }
-    project_direct_wait_result(result)
+    let mut result = project_direct_wait_result(result);
+    if !state.clean_retired {
+        result.observations.foreground = state.take_foreground_completion(child);
+        state.delegate_wait_calls.retain(|call| call.child != child);
+    }
+    result
 }
 
 fn project_direct_wait_result(result: DispatchResult) -> DispatchResult {
-    // Direct dispatch goes through this handler rather than wait_delegates;
-    // both paths return the same output-bearing idle-turn snapshot.
     let project = |content: &str| {
         let snapshot = serde_json::from_str::<serde_json::Value>(content).ok()?;
         let run = snapshot["runs"].as_array()?.first()?;
-        if run["status"] != "turn_completed" {
-            return None;
-        }
-        let mut value = run.clone();
-        // Keep every global observation paired with the fields actually shown.
-        // A simultaneous shell/lane/question event must not be silently ACKed
-        // when the direct delegate flattens its child's idle-turn result.
-        for field in [
-            "inbox_ready",
-            "messages",
-            "user_input_ready",
-            "answer_ready",
-            "question_ids",
-            "attention_question_ids",
-            "events",
-            "shell_jobs",
-        ] {
-            value[field] = snapshot[field].clone();
-        }
-        Some(value)
+        Some(delegate_result_value(&snapshot, run, true))
     };
     if !result.result.is_error
         && let Some(value) = project(&result.result.content)
@@ -296,16 +291,37 @@ pub(crate) fn spawn_delegate(
             },
         );
     }
-    let child = match runtime.delegate_awaited_child(state.caller_run_id(), (role, prompt, config))
-    {
-        Ok(child) => child,
-        Err(runtime_error) => return Err(error(runtime_error.to_string())),
-    };
+    let (child, completion) =
+        match runtime.delegate_awaited_child(state.caller_run_id(), (role, prompt, config)) {
+            Ok(child) => child,
+            Err(runtime_error) => return Err(error(runtime_error.to_string())),
+        };
+    state.foreground_completions.push((child, completion));
     state.emit_delegated(&state.caller_run_id().to_string(), &child.to_string());
     Ok(child)
 }
 
 pub(crate) async fn wait_delegates(
+    state: &mut LoopState,
+    runtime: &AgentRuntime,
+    children: Vec<Result<crate::RunId, DispatchResult>>,
+) -> Vec<DispatchResult> {
+    let spawned: Vec<_> = children
+        .iter()
+        .map(|child| child.as_ref().ok().copied())
+        .collect();
+    let mut results = collect_delegate_results(state, runtime, children).await;
+    if !state.clean_retired {
+        for (child, result) in spawned.into_iter().zip(&mut results) {
+            if let Some(child) = child {
+                result.observations.foreground = state.take_foreground_completion(child);
+            }
+        }
+    }
+    results
+}
+
+async fn collect_delegate_results(
     state: &mut LoopState,
     runtime: &AgentRuntime,
     children: Vec<Result<crate::RunId, DispatchResult>>,
@@ -327,7 +343,7 @@ pub(crate) async fn wait_delegates(
     )
     .await;
     if waited.result.is_error {
-        if state.interrupted() != Some(InterruptKind::Stop) {
+        if !state.clean_retired && state.interrupted() != Some(InterruptKind::Stop) {
             cleanup_delegates(
                 runtime,
                 children
@@ -391,7 +407,7 @@ pub(crate) async fn wait_delegates(
                         .cloned()
                         .collect();
                 }
-                if run.is_some_and(|r| r["status"] == "turn_completed") {
+                if run.is_some_and(is_completed_snapshot) {
                     dispatch.observations.completions = waited
                         .observations
                         .completions
@@ -431,47 +447,49 @@ fn project_delegate_snapshot(
     interrupted: bool,
 ) -> DispatchResult {
     match run {
-        Some(run)
-            if matches!(
-                run["status"].as_str(),
-                Some("completed" | "cancelled" | "stopped" | "failed")
-            ) && run["has_pending_question"] != true
-                && !interrupted =>
-        {
-            success(run["phase"].as_str().unwrap_or("Error"))
-        }
-        Some(run) if run["status"] == "turn_completed" => {
-            let mut value = run.clone();
-            if interrupted {
-                for field in [
-                    "inbox_ready",
-                    "user_input_ready",
-                    "answer_ready",
-                    "question_ids",
-                    "attention_question_ids",
-                    "events",
-                    "shell_jobs",
-                ] {
-                    value[field] = snapshot[field].clone();
-                }
-            }
-            super::serialize(&value)
-        }
-        Some(run) => super::serialize(&serde_json::json!({
-            "run_id": run_id.to_string(),
+        Some(run) => super::serialize(&delegate_result_value(snapshot, run, interrupted)),
+        None => error(format!("missing child wait result for {run_id}")),
+    }
+}
+
+fn is_completed_snapshot(run: &serde_json::Value) -> bool {
+    super::runs::waiting::terminal(run) || run["status"] == "turn_completed"
+}
+
+fn delegate_result_value(
+    snapshot: &serde_json::Value,
+    run: &serde_json::Value,
+    interrupted: bool,
+) -> serde_json::Value {
+    let completed = is_completed_snapshot(run);
+    let mut value = if completed {
+        run.clone()
+    } else {
+        serde_json::json!({
+            "run_id": run["run_id"],
             "phase": run["phase"],
             "needs_user_input": run["needs_user_input"],
             "has_pending_question": run["has_pending_question"],
-            "inbox_ready": snapshot["inbox_ready"],
-            "user_input_ready": snapshot["user_input_ready"],
-            "answer_ready": snapshot["answer_ready"],
-            "question_ids": snapshot["question_ids"],
-            "attention_question_ids": snapshot["attention_question_ids"],
-            "events": snapshot["events"],
-            "shell_jobs": snapshot["shell_jobs"],
-        })),
-        None => error(format!("missing child wait result for {run_id}")),
+        })
+    };
+    if interrupted || !completed {
+        // Keep the payload for every global observation that the delegate can ACK.
+        for field in [
+            "inbox_ready",
+            "messages",
+            "user_input_ready",
+            "answer_ready",
+            "question_ids",
+            "attention_question_ids",
+            "events",
+            "shell_jobs",
+        ] {
+            if let Some(field_value) = snapshot.get(field) {
+                value[field] = field_value.clone();
+            }
+        }
     }
+    value
 }
 
 pub(crate) async fn cleanup_delegates(

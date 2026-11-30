@@ -61,16 +61,19 @@ async fn delegate_uses_explicit_worker_target() {
     let parent =
         runtime.delegate_background(Role::Orchestrator, "ROOT".into(), RunConfig::default());
     assert_eq!(runtime.wait(parent).await, Ok(AgentRunPhase::Done));
-    // Then: the requested role is Worker and the result is the foreground phase.
+    // Then: the Worker result is already in the foreground tool result.
     let children = runtime.list_agents();
     assert_eq!(children.len(), 2);
     assert_eq!(children[1].role_name, "Worker");
     let observed = model.observed().await;
-    assert!(
-        observed
-            .iter()
-            .any(|turn| tool_result(turn, "child") == Some(("Done".into(), false)))
-    );
+    let (result, failed) = observed
+        .iter()
+        .find_map(|turn| tool_result(turn, "child"))
+        .unwrap();
+    assert!(!failed);
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["output"], "child done");
 }
 
 #[tokio::test]

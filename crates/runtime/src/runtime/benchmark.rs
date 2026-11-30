@@ -99,7 +99,7 @@ impl AgentRuntime {
         let runs = lock_runs(&self.shared.runs);
         let entry = runs.get(&run_id).ok_or_else(|| unknown_run(run_id))?;
         // Only awaited children have a parent that is synchronously fenced by wait().
-        if !entry.completion_relayed {
+        if !entry.completion_relay.awaited() {
             return Err(unsupported("background delegation"));
         }
         for (id, other) in runs.iter() {

@@ -5,6 +5,7 @@ use crate::lane_delivery::{LaneDeliveryHost, LaneDeliveryOutcome, LaneDeliveryTa
 use crate::lane_management::{
     LaneHumanContext, LaneManagementAction, LaneManagementContext, LaneManagementRequest,
 };
+use event_bus::{EventKind, LifecycleEvent};
 use storage::lane_delivery::LaneDeliveryNack;
 
 const THREAD: &str = "wait-lane-destination";
@@ -125,6 +126,42 @@ impl Fixture {
         }
     }
 
+    async fn deliver_lane_report(&self) {
+        let driver = self
+            .runtime
+            .bind_lane_delivery_host(Arc::new(Host(LaneDeliveryTarget {
+                root_run_id: self.root,
+                generation: 1,
+                authority: self.authority.clone(),
+            })))
+            .unwrap();
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
+        self.storage
+            .handle()
+            .append_lane_report_with_delivery(
+                self.lane.lane_id.clone(),
+                1,
+                event_bus::LaneReportInput {
+                    status: event_bus::LaneStatus::Ready,
+                    summary: BODY.into(),
+                    artifact_refs: vec![],
+                    artifact_revision: None,
+                    failure_episode: None,
+                    needs_human: false,
+                    question_refs: vec![],
+                    reason_code: None,
+                    producer: event_bus::LaneReportProducer::LaneAgent,
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            self.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+            LaneDeliveryOutcome::Delivered { notifications: 1 }
+        );
+    }
+
     async fn start_wait(&self, input: Value) {
         self.model
             .add_keyed(
@@ -162,7 +199,7 @@ async fn phase_waiting(bus: &EventBus, runtime: &AgentRuntime, run: RunId) {
     }
 }
 
-fn wait_value(messages: &[Message]) -> Value {
+fn tool_result_value(messages: &[Message], id: &str) -> Value {
     let text = messages
         .iter()
         .flat_map(|message| &message.content)
@@ -171,7 +208,7 @@ fn wait_value(messages: &[Message]) -> Value {
                 tool_call_id,
                 content,
                 is_error,
-            } if tool_call_id == "lane-wait" => {
+            } if tool_call_id == id => {
                 assert!(!is_error);
                 match &content[0] {
                     providers::ToolResultContent::Text { text } => Some(text),
@@ -182,6 +219,10 @@ fn wait_value(messages: &[Message]) -> Value {
         })
         .expect("wait result reaches the provider");
     serde_json::from_str(text).unwrap()
+}
+
+fn wait_value(messages: &[Message]) -> Value {
+    tool_result_value(messages, "lane-wait")
 }
 
 fn assert_post_tools_body_once(messages: &[Message]) {
@@ -196,7 +237,7 @@ fn assert_post_tools_body_once(messages: &[Message]) {
                 }
                 ContentBlock::ToolResult { tool_call_id, .. } => {
                     assert!(pending.remove(tool_call_id));
-                    wait_returned |= tool_call_id == "lane-wait";
+                    wait_returned |= matches!(tool_call_id.as_str(), "lane-wait" | "foreground");
                 }
                 ContentBlock::Text { text } if text.contains(BODY) => {
                     assert_eq!(message.role, providers::Role::User);
@@ -224,40 +265,8 @@ async fn real_lane_flush_follows_wait_result_once_in_every_form_including_partia
         };
         // Install through the public host path, but stop its retry worker before
         // source commits: explicit drives are the test's completion barriers.
-        let driver = f
-            .runtime
-            .bind_lane_delivery_host(Arc::new(Host(LaneDeliveryTarget {
-                root_run_id: f.root,
-                generation: 1,
-                authority: f.authority.clone(),
-            })))
-            .unwrap();
-        driver.abort();
-        assert!(driver.await.unwrap_err().is_cancelled());
         f.start_wait(input).await;
-        f.storage
-            .handle()
-            .append_lane_report_with_delivery(
-                f.lane.lane_id.clone(),
-                1,
-                event_bus::LaneReportInput {
-                    status: event_bus::LaneStatus::Ready,
-                    summary: BODY.into(),
-                    artifact_refs: vec![],
-                    artifact_revision: None,
-                    failure_episode: None,
-                    needs_human: false,
-                    question_refs: vec![],
-                    reason_code: None,
-                    producer: event_bus::LaneReportProducer::LaneAgent,
-                },
-                1,
-            )
-            .unwrap();
-        assert_eq!(
-            f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
-            LaneDeliveryOutcome::Delivered { notifications: 1 }
-        );
+        f.deliver_lane_report().await;
         let messages = f.model.wait_for_request(f.wait_request + 1).await;
         let result = wait_value(&messages);
         assert_eq!(result["status"], "ready");
@@ -287,6 +296,110 @@ async fn real_lane_flush_follows_wait_result_once_in_every_form_including_partia
         assert_post_tools_body_once(&later);
         cleanup(&f.runtime).await;
     }
+}
+
+async fn interrupted_foreground_completes_without_wait(idle: bool) {
+    const CHILD: &str = "FOREGROUND-RESULT";
+    const REPORT: &str = "child terminal report after lane interruption";
+    let f = Fixture::new(false).await;
+    let child_gate = Arc::new(Notify::new());
+    let parent_gate = Arc::new(Notify::new());
+    f.model.gate_key(CHILD, child_gate.clone()).await;
+    f.model.gate_key("C9-LEAD", parent_gate.clone()).await;
+    f.model
+        .add_keyed(CHILD, [Ok(text_response(REPORT, FinishReason::Stop))])
+        .await;
+    f.model
+        .add_keyed(
+            "C9-LEAD",
+            [
+                Ok(tool_response(
+                    "foreground",
+                    "delegate",
+                    json!({"target":{"role":"worker"},"prompt":CHILD}),
+                )),
+                Ok(if idle {
+                    text_response("idle after interruption", FinishReason::Stop)
+                } else {
+                    tool_response("later", "list_agents", json!({}))
+                }),
+                Ok(text_response("observed completion", FinishReason::Stop)),
+            ],
+        )
+        .await;
+    f.runtime
+        .send_message(f.root, "start delegate".into())
+        .unwrap();
+    parent_gate.notify_one();
+    f.model.wait_for_request(3).await;
+    let child = f
+        .runtime
+        .list_agents()
+        .into_iter()
+        .find(|run| run.parent_run_id == Some(f.root))
+        .unwrap()
+        .run_id;
+    f.deliver_lane_report().await;
+    let sent = f.model.wait_for_request(4).await;
+    let result = tool_result_value(&sent, "foreground");
+    assert_eq!(result["phase"], "Running");
+    assert_post_tools_body_once(&sent);
+
+    if idle {
+        parent_gate.notify_one();
+        phase_waiting(&f.bus, &f.runtime, f.root).await;
+    }
+    let mailbox = f.runtime.run_mailbox(f.root).unwrap();
+    let version = mailbox.subscribe_version();
+    let before = *version.borrow();
+    let mut events = f.bus.subscribe();
+    child_gate.notify_one();
+    loop {
+        if matches!(&events.recv().await.unwrap().kind,
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to: AgentRunPhase::Done, .. })
+                if run_id == &child.to_string())
+        {
+            break;
+        }
+    }
+    // The terminal publisher keeps the runs lock through enqueue. This lookup
+    // is a publication fence, not a read of (or ACK for) any queued message.
+    assert_eq!(
+        f.runtime.inspect_agent(child).unwrap().phase,
+        AgentRunPhase::Done
+    );
+    assert_ne!(
+        *version.borrow(),
+        before,
+        "child terminal publication did not enqueue a completion"
+    );
+    if !idle {
+        assert_eq!(mailbox.len(), 1);
+        parent_gate.notify_one();
+    }
+    let next = f.model.wait_for_request(5).await;
+    assert_eq!(tool_result_value(&next, "foreground"), result);
+    if !idle {
+        assert!(tool_result_value(&next, "later").is_array());
+    }
+    assert_eq!(
+        next.iter()
+            .flat_map(|m| &m.content)
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains(REPORT)))
+            .count(),
+        1
+    );
+    cleanup(&f.runtime).await;
+}
+
+#[tokio::test]
+async fn foreground_interrupted_by_lane_notifies_running_parent() {
+    interrupted_foreground_completes_without_wait(false).await;
+}
+
+#[tokio::test]
+async fn foreground_interrupted_by_lane_wakes_idle_parent() {
+    interrupted_foreground_completes_without_wait(true).await;
 }
 
 #[tokio::test]

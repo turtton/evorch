@@ -17,7 +17,7 @@ mod lanes;
 mod ledger;
 mod messaging;
 mod observations;
-pub(crate) use observations::Observations;
+pub(crate) use observations::{ChildProgress, Observations};
 mod wait_resume;
 pub(crate) use wait_resume::{RETIRED_REPLY_WAIT, resume_wait};
 mod questions;

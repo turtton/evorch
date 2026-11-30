@@ -15,7 +15,8 @@ pub(crate) use question::QuestionNotice;
 use event_bus::AgentMessage;
 use tokio::sync::watch;
 
-/// [`RunMailbox`] の最大メッセージ保持数。容量超過は [`super::RuntimeError::MailboxFull`] となる。
+/// Capacity shared by explicit messages and question notices. Completion
+/// notices do not consume slots.
 pub const MAILBOX_CAPACITY: usize = 64;
 
 /// [`RunMailbox::try_push`] が受け入れを拒否した理由。
@@ -74,7 +75,13 @@ impl RunMailbox {
             return Err(PushError::Closed);
         }
         let mut queue = self.pending();
-        if queue.len() >= MAILBOX_CAPACITY {
+        if queued.uses_mailbox_slot()
+            && queue
+                .iter()
+                .filter(|message| message.uses_mailbox_slot())
+                .count()
+                >= MAILBOX_CAPACITY
+        {
             return Err(PushError::Full);
         }
         queue.push_back(queued);
@@ -165,6 +172,16 @@ impl RunMailbox {
         self.drain_queued_matching(|queued| queued.question_notice().is_some())
     }
 
+    pub(crate) fn drain_completion_notices(&self) -> Vec<QueuedMessage> {
+        self.drain_queued_matching(|queued| queued.completion_notice().is_some())
+    }
+
+    pub(crate) fn has_completion(&self, notice: &CompletionNotice) -> bool {
+        self.pending()
+            .iter()
+            .any(|queued| queued.matches_completion(notice))
+    }
+
     fn drain_queued_matching(
         &self,
         predicate: impl Fn(&QueuedMessage) -> bool,
@@ -181,7 +198,9 @@ impl RunMailbox {
         }
         *queue = remaining;
         drop(queue);
-        self.version.send_modify(|value| *value += 1);
+        if !matched.is_empty() {
+            self.version.send_modify(|value| *value += 1);
+        }
         matched
     }
 

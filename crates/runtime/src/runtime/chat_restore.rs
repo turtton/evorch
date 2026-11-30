@@ -17,6 +17,7 @@ pub(super) enum RunContinuation {
     /// The first root run of a new chat thread, which records the thread's start state.
     FreshThread(String),
     Awaited,
+    Foreground(Arc<AtomicBool>),
     Handoff(RunHandoff),
     /// History reused by a host chat entry point alongside a new human prompt.
     /// The restored state itself supplies no review authorization.

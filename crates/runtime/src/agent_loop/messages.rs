@@ -128,6 +128,10 @@ impl LoopState {
         self.inject_messages(self.task.mailbox.drain_question_notices());
     }
 
+    pub(super) fn inject_completion_notices(&mut self) {
+        self.inject_messages(self.task.mailbox.drain_completion_notices());
+    }
+
     pub(super) fn inject_parent_messages(&mut self) {
         let Some(parent) = self.task.parent else {
             return;
@@ -141,17 +145,24 @@ impl LoopState {
     }
 
     pub(super) fn inject_messages(&mut self, messages: Vec<crate::mailbox::QueuedMessage>) {
-        if messages.is_empty() {
+        if messages.iter().all(|queued| queued.observed()) {
             return;
         }
         self.begin_internal_input();
         for queued in messages {
+            if queued.observed() {
+                continue;
+            }
             if let Some(notice) = queued.question_notice() {
                 self.reported_questions.insert(notice.id.clone());
             }
             self.context
                 .push_user(&format_agent_message(&queued.message));
             self.observe_parent_input(&queued.message.sender_run_id);
+            if let Some(notice) = queued.completion_notice() {
+                crate::meta::ChildProgress::new(&notice.child.to_string(), Some(notice.generation))
+                    .presented(&mut self.budget);
+            }
             if let Some(runtime) = self.runtime() {
                 runtime.observe_queued_message(&queued);
             }

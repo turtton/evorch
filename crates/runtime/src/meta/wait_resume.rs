@@ -30,6 +30,11 @@ pub(crate) async fn resume_wait(
             state.delegate_wait_calls = calls.clone();
             let mut children = Vec::with_capacity(calls.len());
             for call in calls {
+                if let Some(completion) =
+                    runtime.bind_recovered_delegate(state.caller_run_id(), call.child)
+                {
+                    state.foreground_completions.push((call.child, completion));
+                }
                 children.push(Ok::<_, DispatchResult>(call.child));
             }
             let results = super::delegation::wait_delegates(state, runtime, children).await;

@@ -66,11 +66,10 @@ async fn queued_child_and_its_parent_notice_preserve_the_parent_wire_prefix() {
         );
         h.mock.enqueue(vec![
             text_response("queued child complete"),
-            text_response("parent ready"),
-            text_response("parent complete"),
             // A completion received in the tool batch is observed after its
-            // ordinary response, before the later human input.
+            // ToolResult in the same request, before the later human input.
             text_response("after the child notice"),
+            text_response("parent complete"),
         ]);
         h.runtime.cancel_restart_quiesce(&attempt).unwrap();
         // Only the child can reach the provider while the parent's read is held.
@@ -96,16 +95,35 @@ async fn queued_child_and_its_parent_notice_preserve_the_parent_wire_prefix() {
             .filter(|request| request.path == wire.path())
             .map(|request| request.body)
             .collect::<Vec<_>>();
-        assert_eq!(requests.len(), 5, "one child request, four parent requests");
-        requests.remove(1);
         assert_eq!(
-            requests[2]
-                .to_string()
-                .matches("queued child complete")
-                .count(),
-            1,
-            "the child completion must be appended exactly once"
+            requests.len(),
+            4,
+            "one child request, three parent requests"
         );
+        requests.remove(1);
+        assert!(!requests[0].to_string().contains("queued child complete"));
+        for request in &requests[1..] {
+            let raw = request.to_string();
+            assert_eq!(raw.matches("queued child complete").count(), 1);
+            let history = request
+                .get("messages")
+                .or_else(|| request.get("input"))
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let result = history
+                .iter()
+                .position(|m| {
+                    m["tool_call_id"] == "call-0"
+                        || m["type"] == "function_call_output" && m["call_id"] == "call-0"
+                })
+                .unwrap();
+            let notice = history
+                .iter()
+                .position(|m| m.to_string().contains("queued child complete"))
+                .unwrap();
+            assert!(notice > result);
+        }
         assert_eq!(h.mock.remaining_scripts(), 0);
         verify_trace_of(&h, parent, &events, 0, &requests);
         h.runtime

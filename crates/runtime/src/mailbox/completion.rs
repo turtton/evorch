@@ -90,6 +90,25 @@ impl QueuedMessage {
         self.message
     }
 
+    pub(crate) fn completion_notice(&self) -> Option<&CompletionNotice> {
+        match &self.origin {
+            MessageOrigin::CompletionNotice(notice) => Some(notice),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches_completion(&self, candidate: &CompletionNotice) -> bool {
+        self.completion_notice().is_some_and(|notice| {
+            notice.recipient == candidate.recipient
+                && notice.child == candidate.child
+                && notice.generation == candidate.generation
+        })
+    }
+
+    pub(crate) fn uses_mailbox_slot(&self) -> bool {
+        self.completion_notice().is_none() && !self.observed()
+    }
+
     pub(crate) fn observed(&self) -> bool {
         match &self.origin {
             MessageOrigin::Explicit => false,

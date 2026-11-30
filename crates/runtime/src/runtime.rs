@@ -19,6 +19,8 @@ pub use chat_restore::ChatResumeObservation;
 mod child_renewal;
 mod clean_stop;
 mod completion_relay;
+use completion_relay::CompletionRelay;
+pub(crate) use completion_relay::ForegroundCompletion;
 mod disposal_authority;
 mod disposal_support;
 mod follow_up_recovery;
@@ -409,7 +411,7 @@ pub(crate) struct RunEntry {
     pub(crate) config: RunConfig,
     pub(crate) parent: Option<RunId>,
     escalated_from: Option<RunId>,
-    completion_relayed: bool,
+    completion_relay: CompletionRelay,
     completion_notice: Arc<crate::mailbox::CompletionNotice>,
     terminal_reason: Option<String>,
     idle_turn: Option<output::IdleTurn>,
@@ -1982,7 +1984,11 @@ impl AgentRuntime {
             return None;
         }
         debug_assert!(!intents.get(&run_id).is_some_and(|i| i.cancelled) || execution.cancelled());
-        let completion_relayed = matches!(continuation, RunContinuation::Awaited);
+        let completion_relay = match &continuation {
+            RunContinuation::Awaited => CompletionRelay::Suppressed,
+            RunContinuation::Foreground(active) => CompletionRelay::Foreground(active.clone()),
+            _ => CompletionRelay::Automatic,
+        };
         let history_only = matches!(continuation, RunContinuation::Resume { .. });
         let original_prompt = prompt.clone();
         let mut start_thread = None;
@@ -1992,7 +1998,7 @@ impl AgentRuntime {
                 start_thread = Some(thread_id);
                 (None, None)
             }
-            RunContinuation::Awaited => (None, None),
+            RunContinuation::Awaited | RunContinuation::Foreground(_) => (None, None),
             RunContinuation::Handoff(mut handoff) => {
                 let restored = handoff.restored.take();
                 (Some(handoff), restored)
@@ -2231,7 +2237,7 @@ impl AgentRuntime {
             config: config.clone(),
             parent,
             escalated_from,
-            completion_relayed,
+            completion_relay,
             completion_notice: crate::mailbox::CompletionNotice::new(
                 parent,
                 run_id,
@@ -3584,7 +3590,7 @@ impl AgentRuntime {
             }
             let entry = runs.get_mut(&run_id).expect("checked idle run");
             // Stop is not a new child completion and must never wake the parent.
-            entry.completion_relayed = true;
+            entry.completion_relay = CompletionRelay::Suppressed;
             entry.user_inbox.seal_serialized();
         }
         if !runs.contains_key(&run_id)
@@ -3612,7 +3618,8 @@ impl AgentRuntime {
             {
                 admission.cancelled = true;
                 if runs.get(&target).is_some_and(|entry| {
-                    !entry.completion_relayed && Arc::ptr_eq(&entry.execution, &admission.execution)
+                    entry.completion_relay.may_relay()
+                        && Arc::ptr_eq(&entry.execution, &admission.execution)
                 }) {
                     admission
                         .execution
@@ -3638,7 +3645,7 @@ impl AgentRuntime {
                     }
                     continue;
                 }
-                if !entry.completion_relayed {
+                if entry.completion_relay.may_relay() {
                     entry
                         .execution
                         .track_terminal_dispatch(self.shared.dispatch_tails.register(true)?);

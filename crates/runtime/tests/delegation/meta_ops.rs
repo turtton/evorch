@@ -129,10 +129,10 @@ async fn orchestrator_dispatches_remaining_runtime_meta_operations() {
             })
         })
         .expect("orchestrator final model turn");
-    assert_eq!(
-        tool_result(final_turn, "delegate"),
-        Some(("Done".to_string(), false))
-    );
+    let (delegate, failed) = tool_result(final_turn, "delegate").unwrap();
+    assert!(!failed);
+    let delegate: serde_json::Value = serde_json::from_str(&delegate).unwrap();
+    assert_eq!(delegate["status"], "completed");
     assert_eq!(
         tool_result(final_turn, "spawn-interactive"),
         Some(("run-3".to_string(), false))

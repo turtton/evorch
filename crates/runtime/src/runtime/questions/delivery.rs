@@ -76,7 +76,7 @@ impl AgentRuntime {
             .unwrap_or_default()
     }
 
-    pub(crate) fn close_question_mailbox(&self, parent: RunId, mailbox: &crate::RunMailbox) {
+    pub(crate) fn close_notification_mailbox(&self, parent: RunId, mailbox: &crate::RunMailbox) {
         #[cfg(test)]
         if let Ok(execution) = self.execution_snapshot(parent) {
             self.execution_hook(
@@ -89,9 +89,26 @@ impl AgentRuntime {
         mailbox.close();
         let runs = lock_runs(&self.shared.runs);
         let pending = mailbox.drain_question_notices();
-        let retry = !pending.is_empty();
+        let mut retry = !pending.is_empty();
         for queued in pending {
             self.hold_queued_message(parent, queued);
+        }
+        let completions = mailbox.drain_completion_notices();
+        if !completions.is_empty()
+            && runs
+                .get(&parent)
+                .is_some_and(|entry| !entry.execution.cancelled())
+        {
+            // These messages already emitted Delivered when queued. Moving them
+            // across the close fence must not emit a second delivery event.
+            self.shared
+                .held_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(parent)
+                .or_default()
+                .splice(0..0, completions);
+            retry = true;
         }
         drop(runs);
         if retry {

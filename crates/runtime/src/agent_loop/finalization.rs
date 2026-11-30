@@ -4,6 +4,9 @@ use event_bus::LifecycleEvent;
 
 impl LoopState {
     pub(super) async fn finalize_clean_retirement(&mut self) {
+        for (_, completion) in self.foreground_completions.drain(..) {
+            completion.retire();
+        }
         if let Some(lease) = &self.mcp_lease {
             lease
                 .shutdown(tools::mcp::transport::ShutdownReason::Completed)
