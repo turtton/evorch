@@ -854,7 +854,7 @@ impl Projection {
                 .conversation_query(query, q)
                 .map(QueryReply::Conversation),
             Query::Workspace(q) => self.workspace_query(query, q).map(QueryReply::Workspace),
-            Query::Execution(q) => self.execution_query(query, q).map(QueryReply::Execution),
+            Query::Execution(q) => self.execution_query(q).map(QueryReply::Execution),
             Query::Questions(q) => self.questions_query(query, q).map(QueryReply::Questions),
             Query::Approvals(q) => self.approvals_query(query, q).map(QueryReply::Approvals),
             Query::Lifecycle(q) => self.lifecycle_query(q).map(QueryReply::Lifecycle),
@@ -904,8 +904,7 @@ impl Projection {
         match &mut key {
             Query::Workspace(WorkspaceQuery::ListProjects(p)) => p.cursor = None,
             Query::Workspace(WorkspaceQuery::ListThreads(q)) => q.page.cursor = None,
-            Query::Execution(ExecutionQuery::ListRuns(q))
-            | Query::Conversation(ConversationQuery::GetInputReceipts(q)) => q.page.cursor = None,
+            Query::Conversation(ConversationQuery::GetInputReceipts(q)) => q.page.cursor = None,
             Query::Questions(QuestionsQuery::ListQuestions(q))
             | Query::Approvals(ApprovalsQuery::ListApprovals(q)) => q.page.cursor = None,
             _ => {}
@@ -987,11 +986,7 @@ impl Projection {
     // As for `workspace_query`: the execution area's later operations belong to
     // its host service.
     #[allow(irrefutable_let_patterns)]
-    fn execution_query(
-        &self,
-        query: &Query,
-        q: &ExecutionQuery,
-    ) -> Result<ExecutionReply, WorkbenchError> {
+    fn execution_query(&self, q: &ExecutionQuery) -> Result<ExecutionReply, WorkbenchError> {
         if let ExecutionQuery::ReadShellOutput(q) = q {
             return self
                 .state
@@ -1004,18 +999,26 @@ impl Projection {
         let ExecutionQuery::ListRuns(q) = q else {
             return Err(area_owned());
         };
+        let mut without_cursor = q.clone();
+        without_cursor.page.cursor = None;
+        let key = Query::Execution(ExecutionQuery::ListRuns(without_cursor));
         self.with_models(|m| {
-            Ok(ExecutionReply::Runs(
-                self.page_of(
-                    query,
-                    m.runs
-                        .values()
-                        .filter(|r| r.thread == q.thread)
-                        .cloned()
-                        .collect(),
-                    &q.page,
-                )?,
-            ))
+            let runs: Vec<_> = m.runs.values().filter(|r| r.thread == q.thread).collect();
+            let structure: Vec<_> = runs
+                .iter()
+                .map(|&run| RunSummary {
+                    context: None,
+                    revision: Revision(0),
+                    ..run.clone()
+                })
+                .collect();
+            let values: Vec<_> = runs.into_iter().cloned().collect();
+            Ok(ExecutionReply::Runs(self.pager.page(
+                &serde_json::to_string(&key).unwrap(),
+                &values,
+                &q.page,
+                queries::revision(&structure),
+            )?))
         })
     }
 

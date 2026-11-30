@@ -107,6 +107,7 @@ impl LoopState {
                     .saturating_add(tokens(message).saturating_sub(outputs));
             }
         }
+        self.observe_context_usage(projected_tokens, window_tokens);
         self.note_activity(RunActivity::Model);
         self.shared
             .bus
@@ -116,5 +117,14 @@ impl LoopState {
                 activity: RunActivity::Model,
                 context: Some(context),
             }));
+    }
+
+    pub(super) fn observe_context_usage(&self, used_tokens: u64, window_tokens: u64) {
+        self.task
+            .publication
+            .set_context_usage(crate::RunContextUsage {
+                used_tokens,
+                window_tokens,
+            });
     }
 }

@@ -49,6 +49,10 @@ impl Read {
         self.generation
     }
 
+    pub(super) fn matches(&self, generation: u64, id: &OperationId) -> bool {
+        generation == self.generation && self.id.as_ref() == Some(id)
+    }
+
     /// Start a new read of `area`: a fresh operation id, and the generation the
     /// answers to this ask must carry.
     pub fn begin(&mut self, area: &str) -> OperationId {
@@ -97,7 +101,7 @@ impl Read {
         view: &OperationView,
         data: Option<T>,
     ) -> Option<T> {
-        if generation != self.generation || self.id.as_ref() != Some(&view.operation_id) {
+        if !self.matches(generation, &view.operation_id) {
             return None;
         }
         match view.state {
@@ -132,6 +136,17 @@ impl Read {
             self.phase = Phase::Failed(message);
         }
     }
+}
+
+/// Whether to retry a scoped ledger read without another usage notice.
+pub(super) fn retry_usage(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::LimitExceeded
+            | ErrorCode::Busy
+            | ErrorCode::Draining
+            | ErrorCode::StorageUnavailable
+    )
 }
 
 fn failure_text(code: ErrorCode) -> String {

@@ -12,6 +12,7 @@ fn models() -> Models {
                 parent_run: None,
                 role: RunRole::Worker,
                 phase: RunPhase::Running,
+                context: None,
                 revision: Revision(1),
             },
         );

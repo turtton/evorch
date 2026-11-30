@@ -238,6 +238,14 @@ pub struct WorkspaceInspection {
     pub active_root: Option<PathBuf>,
 }
 
+/// Occupancy of the most recent model request in the current execution.
+/// This is a display observation, not part of the run summary sent to agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+}
+
 /// AgentRun の要約 (一覧表示用 DTO)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentSummary {

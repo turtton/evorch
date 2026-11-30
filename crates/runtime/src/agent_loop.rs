@@ -1587,6 +1587,17 @@ impl LoopState {
                 }
                 self.last_provider_input = Some(input);
             }
+            if let Ok(response) = &completion
+                && response.usage_reported
+            {
+                let usage = response.usage;
+                self.observe_context_usage(
+                    usage
+                        .context_tokens
+                        .unwrap_or_else(|| usage.input_tokens.saturating_add(usage.output_tokens)),
+                    window,
+                );
+            }
             self.activity(event_bus::RunActivity::Idle);
             let response = match completion {
                 Ok(response) => {

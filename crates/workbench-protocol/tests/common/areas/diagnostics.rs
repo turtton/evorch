@@ -95,12 +95,17 @@ pub fn samples() -> AreaSamples {
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "thread": "thr-1",
                     "total": {"totals": totals(), "incomplete": false},
-                    "conversation": {"totals": totals(), "incomplete": true}}}),
+                    "conversation": {"totals": totals(), "incomplete": true},
+                    "current_root_latest": {"run": "run-1", "latest": {
+                        "tokens_per_second_x10": 333, "ttft_ms": 840}},
+                    "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200}}}),
             ),
             reply(
                 "run_usage",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
-                    "run": "run-1", "total": {"totals": totals(), "incomplete": false}}}),
+                    "run": "run-1", "total": {"totals": totals(), "incomplete": false},
+                    "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
+                    "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200}}}),
             ),
             reply(
                 "live_usage",
