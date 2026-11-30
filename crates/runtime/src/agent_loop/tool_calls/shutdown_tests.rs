@@ -53,6 +53,7 @@ struct CountedTool {
     name: &'static str,
     scoped: bool,
     calls: Arc<AtomicUsize>,
+    extra_bytes: usize,
 }
 
 #[async_trait::async_trait]
@@ -78,7 +79,10 @@ impl Tool for CountedTool {
 
     async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolResult::error("actual first failure"))
+        Ok(ToolResult::error(format!(
+            "actual first failure{}",
+            "a".repeat(self.extra_bytes)
+        )))
     }
 }
 
@@ -89,21 +93,40 @@ async fn run_shutdown_call(
     early: bool,
 ) -> Vec<ToolResultContent> {
     const ID: &str = "original-call";
-    let args = json!({"url":"https://example.com/docs"});
-    state.context.push_assistant(Message {
-        role: MessageRole::Assistant,
-        content: vec![ContentBlock::ToolUse {
-            id: ID.into(),
-            name: name.into(),
-            input: args.clone(),
-        }],
-    });
     let model = state.shared.model.clone();
     let invocation = crate::AgentInvocationContext::default();
-    let work = state.execute_tools(vec![(ID.into(), name.into(), args)], &invocation, &*model);
+    let batch = provider_batch(state, ID, name, [json!({"url":"https://example.com/docs"})]);
+    let work = state.execute_tools(batch, &invocation, &*model);
     assert!(fence_approval(registry, name, ID, early, work).await);
     assert!(!state.context.unproven_shutdown);
-    let results: Vec<_> = state
+    let results = call_results(state, ID);
+    assert_eq!(results.len(), 1);
+    results.into_iter().next().unwrap()
+}
+
+fn provider_batch(
+    state: &mut LoopState,
+    id: &str,
+    name: &str,
+    args: impl IntoIterator<Item = Value>,
+) -> Vec<(String, String, Value)> {
+    let calls: Vec<_> = args
+        .into_iter()
+        .map(|input| (id.to_owned(), name.to_owned(), input))
+        .collect();
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: calls
+            .iter()
+            .cloned()
+            .map(|(id, name, input)| ContentBlock::ToolUse { id, name, input })
+            .collect(),
+    });
+    calls
+}
+
+fn call_results(state: &LoopState, id: &str) -> Vec<Vec<ToolResultContent>> {
+    state
         .context
         .messages
         .iter()
@@ -114,15 +137,13 @@ async fn run_shutdown_call(
                 content,
                 is_error,
             } => {
-                assert_eq!(tool_call_id, ID);
+                assert_eq!(tool_call_id, id);
                 assert!(is_error);
                 Some(content.clone())
             }
             _ => None,
         })
-        .collect();
-    assert_eq!(results.len(), 1);
-    results.into_iter().next().unwrap()
+        .collect()
 }
 
 #[tokio::test]
@@ -141,6 +162,7 @@ async fn shutdown_network_scope_gate() {
                     name,
                     scoped,
                     calls: calls.clone(),
+                    extra_bytes: 0,
                 }))
                 .unwrap();
             executor.set_policy(
@@ -182,8 +204,7 @@ async fn shutdown_network_scope_gate() {
     }
 }
 
-#[tokio::test]
-async fn shutdown_join_binds_retry_result_to_original_provider_call() {
+async fn assert_joined_retry(extra_bytes: usize) -> Vec<ToolResultContent> {
     let (_cancel, rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
     let (runtime, mut state) = super::super::delegate_cleanup_tests::started_fixture(rx).await;
     let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
@@ -194,6 +215,7 @@ async fn shutdown_join_binds_retry_result_to_original_provider_call() {
             name: "counter",
             scoped: false,
             calls: calls.clone(),
+            extra_bytes,
         }))
         .unwrap();
     executor.set_policy(
@@ -215,20 +237,49 @@ async fn shutdown_join_binds_retry_result_to_original_provider_call() {
         .unwrap();
 
     let results = run_shutdown_call(&mut state, &registry, "counter", false).await;
-    assert_eq!(
-        results,
-        [ToolResultContent::Text {
-            text: format!("actual first failure\n{}", tools::result::BEFORE_RETRY),
-        }]
-    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.context.provenance.shutdown_dispatch_joins.len(), 1);
     assert_eq!(state.context.provenance.lifecycle_receipts.len(), 1);
     let receipt = &state.context.provenance.lifecycle_receipts[0];
     assert_eq!(receipt.call_id, "original-call");
     assert!(receipt.after_dispatch.is_some());
+    assert!(crate::restore::persist_checkpoint(&state).is_ok());
     runtime.cancel(state.task.run_id).unwrap();
     runtime.wait(state.task.run_id).await.unwrap();
+    results
+}
+
+#[tokio::test]
+async fn shutdown_join_binds_retry_result_to_original_provider_call() {
+    assert_eq!(
+        assert_joined_retry(0).await,
+        [ToolResultContent::Text {
+            text: format!("actual first failure\n{}", tools::result::BEFORE_RETRY),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn retry_shutdown_notice_survives_capture_limit_in_provider_result() {
+    let results = assert_joined_retry(tools::output::CAPTURE_BYTES + 8192).await;
+    let [ToolResultContent::Text { text }] = results.as_slice() else {
+        panic!("expected bounded preview and notice in the original call result");
+    };
+    assert!(text.len() <= tools::output::PREVIEW_BYTES + 2048);
+    assert!(text.lines().any(|line| line == tools::result::BEFORE_RETRY));
+    let artifact = tools::output::artifact_reference(text).expect("capture artifact");
+    assert!(artifact.contains("prefix only: capture limit reached"));
+    let path = artifact
+        .strip_prefix("[Output artifact: ")
+        .unwrap()
+        .split("; captured ")
+        .next()
+        .unwrap();
+    let captured = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(captured.len(), tools::output::CAPTURE_BYTES);
+    assert!(captured.starts_with("actual first failure"));
+    assert!(!captured.contains(tools::result::BEFORE_RETRY));
 }
 
 struct TestSandbox(Arc<AtomicUsize>);
@@ -326,6 +377,163 @@ async fn shutdown_shell_network_escalation() {
 #[tokio::test]
 async fn inner_shutdown_does_not_request_retry_approval() {
     shutdown_shell_start("unsandboxed", ApprovalMode::OnFailure).await;
+}
+
+async fn assert_shell_shutdown_evidence(duplicate: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (_cancel, rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    let (runtime, mut state) = super::super::delegate_cleanup_tests::started_fixture(rx).await;
+    let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
+    let (executor, launches) =
+        shell_and_file_executor(runtime.shared.bus.clone(), root.path(), ApprovalMode::Never);
+    state.shared.executor = Arc::new(executor);
+    state
+        .policy
+        .capabilities
+        .allowed_tools
+        .insert("shell".into());
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let first_args = json!({
+        "action":null, "command":"printf ran > effect",
+        "sandbox_access":"network", "justification":"local fixture",
+    });
+    let mut args = vec![first_args.clone()];
+    if duplicate {
+        let mut other = first_args.clone();
+        other["command"] = json!("printf other > effect");
+        args.push(other);
+    }
+    let calls = provider_batch(&mut state, "same-id", "shell", args);
+    let model = state.shared.model.clone();
+    let invocation = crate::AgentInvocationContext::default();
+    let work = state.execute_tools(calls, &invocation, &*model);
+    assert!(fence_approval(&registry, "shell", "same-id", false, work).await);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    assert!(!root.path().join("effect").exists());
+    assert_eq!(state.context.unproven_shutdown, duplicate);
+    let provenance = &state.context.provenance;
+    assert_eq!(
+        provenance.shutdown_dispatch_joins.len(),
+        usize::from(!duplicate)
+    );
+    assert_eq!(provenance.lifecycle_receipts.len(), usize::from(!duplicate));
+    if !duplicate {
+        assert!(provenance.lifecycle_receipts[0].after_dispatch.is_some());
+        let saved = crate::restore::persist_checkpoint(&state).expect("validate joined wave");
+        assert!(!matches!(
+            saved,
+            crate::checkpoint::SnapshotReference::None {
+                reason: crate::checkpoint::SnapshotNoneReason::Skipped
+            }
+        ));
+    }
+    assert_eq!(
+        call_results(&state, "same-id").len(),
+        1 + usize::from(duplicate)
+    );
+    assert!(
+        state
+            .context
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|block| {
+                matches!(block, ContentBlock::ToolUse { input, .. } if input == &first_args)
+            })
+    );
+    runtime.cancel(state.task.run_id).unwrap();
+    runtime.wait(state.task.run_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_shell_null_action_issues_a_verified_start_join() {
+    assert_shell_shutdown_evidence(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_duplicate_tool_use_id_does_not_issue_join_evidence() {
+    assert_shell_shutdown_evidence(true).await;
+}
+
+#[tokio::test]
+async fn shutdown_inside_approved_shell_retry_preserves_first_failure_without_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let (_cancel, rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    let (runtime, mut state) = super::super::delegate_cleanup_tests::started_fixture(rx).await;
+    let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
+    let (executor, launches) = shell_and_file_executor(
+        runtime.shared.bus.clone(),
+        root.path(),
+        ApprovalMode::OnFailure,
+    );
+    state.shared.executor = Arc::new(executor);
+    state
+        .policy
+        .capabilities
+        .allowed_tools
+        .insert("shell".into());
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    let calls = provider_batch(
+        &mut state,
+        "retry",
+        "shell",
+        [json!({
+            "command":"printf 'first shell failure\\n'; exit 7",
+            "sandbox_access":"network", "justification":"local fixture",
+        })],
+    );
+    let model = state.shared.model.clone();
+    let invocation = crate::AgentInvocationContext::default();
+    let mut changes = registry.subscribe();
+    {
+        let work = state.execute_tools(calls, &invocation, &*model);
+        tokio::pin!(work);
+        let decide = async {
+            for (expected_launches, approve) in [(0, true), (1, true), (1, false)] {
+                let pending = loop {
+                    let update = changes.recv().await.unwrap();
+                    if update.state == ApprovalState::Pending {
+                        break update;
+                    }
+                    assert_eq!(update.state, ApprovalState::Approved);
+                };
+                assert_eq!(pending.call_id, "retry");
+                assert_eq!(launches.load(Ordering::SeqCst), expected_launches);
+                if approve {
+                    registry
+                        .resolve_presented(&pending.id.value, true, ApprovalProvenance::CLI)
+                        .unwrap();
+                } else {
+                    let _ = registry.fence_for_shutdown();
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut work => panic!("completed before the retry's escalation wait: {result:?}"),
+            () = decide => {}
+        }
+        assert!(work.await);
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let results = call_results(&state, "retry");
+    let [content] = results.as_slice() else {
+        panic!("expected exactly one result");
+    };
+    let [ToolResultContent::Text { text }] = content.as_slice() else {
+        panic!("expected shell text");
+    };
+    assert!(text.contains("first shell failure"));
+    assert!(text.lines().any(|line| line == tools::result::DURING_RETRY));
+    assert!(state.context.unproven_shutdown);
+    assert!(state.context.provenance.lifecycle_receipts.is_empty());
+    assert!(state.context.provenance.shutdown_dispatch_joins.is_empty());
+    assert!(crate::restore::persist_checkpoint(&state).is_err());
+    runtime.cancel(state.task.run_id).unwrap();
+    runtime.wait(state.task.run_id).await.unwrap();
 }
 
 #[tokio::test]

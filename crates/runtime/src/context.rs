@@ -356,25 +356,27 @@ impl AgentContext {
                 )
                 .text,
             });
+        let text = match result.delivery_content() {
+            std::borrow::Cow::Borrowed(_) => result.content,
+            std::borrow::Cow::Owned(text) => text,
+        };
         self.messages.push(Message {
             role: MessageRole::User,
             content: vec![ContentBlock::ToolResult {
                 tool_call_id: tool_call_id.into(),
-                content: std::iter::once(ToolResultContent::Text {
-                    text: result.content,
-                })
-                .chain(notice)
-                .chain(
-                    result
-                        .images
-                        .into_iter()
-                        .map(|image| ToolResultContent::Image {
-                            media_type: image.media_type,
-                            data: image.data,
-                            source: image.path.map(|path| path.display().to_string()),
-                        }),
-                )
-                .collect(),
+                content: std::iter::once(ToolResultContent::Text { text })
+                    .chain(notice)
+                    .chain(
+                        result
+                            .images
+                            .into_iter()
+                            .map(|image| ToolResultContent::Image {
+                                media_type: image.media_type,
+                                data: image.data,
+                                source: image.path.map(|path| path.display().to_string()),
+                            }),
+                    )
+                    .collect(),
                 is_error: result.is_error,
             }],
         });

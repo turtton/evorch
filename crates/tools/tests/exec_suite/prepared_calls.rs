@@ -175,16 +175,21 @@ async fn shutdown_approval_case(kind: sandbox::approval::ApprovalWaitKind) {
             work.await
         };
         let proof = if retry {
-            let mut result = result.unwrap();
+            let result = result.unwrap();
             assert!(result.is_error);
             assert!(result.content.contains("first attempt"));
             assert!(
                 result
-                    .content
+                    .delivery_content()
                     .lines()
                     .any(|line| line == tools::result::BEFORE_RETRY)
             );
-            result.take_retry_interruption().expect("retry evidence")
+            let Some(tools::result::RetryInterruption::BeforeRetry(proof)) =
+                result.retry_interruption()
+            else {
+                panic!("expected retry evidence");
+            };
+            proof.clone()
         } else {
             let ToolError::ApprovalShutdown(proof) = result.unwrap_err() else {
                 panic!("expected typed shutdown");

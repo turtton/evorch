@@ -665,6 +665,7 @@ enum ReadyCall {
         proof: Box<sandbox::approval::ApprovalShutdown>,
         joined: Option<lifecycle::JoinedToolTask>,
     },
+    UnprovenShutdown(ToolResult),
 }
 
 impl ReadyCall {
@@ -681,18 +682,19 @@ impl ReadyCall {
                 },
                 _ => Self::Failed(error),
             },
-            Self::Executed(mut result) => {
-                if let Some(proof) = result.take_retry_interruption() {
-                    Self::ApprovalShutdown {
-                        proof,
+            Self::Executed(result) => {
+                use tools::result::RetryInterruption;
+                match result.retry_interruption() {
+                    Some(RetryInterruption::BeforeRetry(proof)) => Self::ApprovalShutdown {
+                        proof: proof.clone(),
                         joined: Some(lifecycle::JoinedToolTask {
                             id,
                             original_call_digest,
                             result,
                         }),
-                    }
-                } else {
-                    Self::Executed(result)
+                    },
+                    Some(RetryInterruption::DuringRetry) => Self::UnprovenShutdown(result),
+                    None => Self::Executed(result),
                 }
             }
             other => other,
@@ -1304,6 +1306,12 @@ impl LoopState {
                 // wave's results are recorded.
                 let mut stalled = None;
                 for (_, id, name, input, ready) in completed {
+                    if let ReadyCall::UnprovenShutdown(result) = ready {
+                        self.context.unproven_shutdown = true;
+                        self.context.push_tool_result(id, result);
+                        self.publish_message_count();
+                        continue;
+                    }
                     if let ReadyCall::ApprovalShutdown { proof, joined } = ready {
                         self.record_shutdown_approval(id, &name, &proof, provider_batch, joined);
                         continue;

@@ -399,7 +399,8 @@ impl ShutdownDispatchJoin {
                 let matches = match operation {
                     ShutdownOperation::ShellStart => {
                         name == "shell"
-                            && (action.is_none()
+                            // Shell drops null optional arguments before execution.
+                            && (action.is_none_or(serde_json::Value::is_null)
                                 || action.and_then(serde_json::Value::as_str) == Some("start"))
                     }
                     ShutdownOperation::ShellStdinOrClose => {

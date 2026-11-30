@@ -95,12 +95,12 @@ impl WaveInterrupts {
 
 impl LoopState {
     pub(super) fn original_tool_use(&self, batch: usize, id: &str) -> Option<&ContentBlock> {
-        self.context
-            .messages
-            .get(batch)?
-            .content
-            .iter()
-            .find(|block| matches!(block, ContentBlock::ToolUse { id: call, .. } if call == id))
+        let mut uses =
+            self.context.messages.get(batch)?.content.iter().filter(
+                |block| matches!(block, ContentBlock::ToolUse { id: call, .. } if call == id),
+            );
+        let call = uses.next()?;
+        uses.next().is_none().then_some(call)
     }
 
     fn shutdown_approval_owner(&self, id: &str, proof: &ApprovalShutdown) -> Option<u64> {
@@ -141,7 +141,13 @@ impl LoopState {
             ApprovalWaitKind::Retry => Some(FirstAttemptCompletedRetryInterrupted),
         };
         let execution_attempt = self.shutdown_approval_owner(&id, proof);
-        if outcome.is_none() && joined.is_none() && execution_attempt.is_some() {
+        if outcome.is_none()
+            && joined.is_none()
+            && execution_attempt.is_some()
+            && batch
+                .and_then(|index| self.original_tool_use(index, &id))
+                .is_some()
+        {
             self.record_skipped_lifecycle_call(id, name, LifecycleInterrupt::Shutdown);
             return;
         }

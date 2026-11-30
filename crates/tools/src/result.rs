@@ -1,5 +1,7 @@
 //! ツール実行結果の型を定義します。
 
+use std::borrow::Cow;
+
 use crate::origin::ContentOrigin;
 use secret_guard::SecretRedactor;
 
@@ -13,6 +15,16 @@ pub const REDACTION_NOTICE: &str = "This tool result may have contained informat
 pub const BEFORE_EFFECT: &str = "Interrupted by shutdown before the protected operation ran.";
 pub const BEFORE_RETRY: &str =
     "The first attempt ran; shutdown ended the wait for approval to retry. No retry ran.";
+pub const DURING_RETRY: &str =
+    "The first attempt ran; shutdown interrupted a protected operation during the approved retry.";
+
+/// In-process outcome. A protected operation being skipped inside an approved
+/// retry does not prove that the original call (which ran once) was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryInterruption {
+    BeforeRetry(Box<sandbox::approval::ApprovalShutdown>),
+    DuringRetry,
+}
 
 /// ツール実行の結果。
 ///
@@ -51,7 +63,7 @@ pub struct ToolResult {
     agent_body_bounded: bool,
     // Separate from the legacy live capture so owner-facing events stay unchanged.
     agent_capture: Option<Box<ToolResult>>,
-    retry_interrupted: Option<Box<sandbox::approval::ApprovalShutdown>>,
+    retry_interrupted: Option<RetryInterruption>,
     /// Some producers append compact JSON on the final line. Do not try to
     /// parse arbitrary file/command output as JSON.
     structured_line: Option<usize>,
@@ -92,14 +104,24 @@ pub struct CutOffTold {
 }
 
 impl ToolResult {
-    pub(crate) fn interrupt_retry(&mut self, shutdown: sandbox::approval::ApprovalShutdown) {
-        self.content.push('\n');
-        self.content.push_str(BEFORE_RETRY);
-        self.retry_interrupted = Some(Box::new(shutdown));
+    pub(crate) fn with_retry_interruption(mut self, interruption: RetryInterruption) -> Self {
+        self.retry_interrupted = Some(interruption);
+        self
     }
 
-    pub fn take_retry_interruption(&mut self) -> Option<Box<sandbox::approval::ApprovalShutdown>> {
-        self.retry_interrupted.take()
+    pub fn retry_interruption(&self) -> Option<&RetryInterruption> {
+        self.retry_interrupted.as_ref()
+    }
+
+    /// Deliver the explanation outside captured output, after normalizing or
+    /// replacing the preview. Reserve room for it inside the result ceiling.
+    pub fn delivery_content(&self) -> Cow<'_, str> {
+        let notice = match &self.retry_interrupted {
+            Some(RetryInterruption::BeforeRetry(_)) => BEFORE_RETRY,
+            Some(RetryInterruption::DuringRetry) => DURING_RETRY,
+            None => return Cow::Borrowed(&self.content),
+        };
+        Cow::Owned(crate::output::with_retry_notice(&self.content, notice))
     }
 
     pub fn has_agent_redactions(&self) -> bool {
