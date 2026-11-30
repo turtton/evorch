@@ -741,6 +741,25 @@ fn pause_with(
     Ok(status)
 }
 
+/// Ends the durable WAL wait only while `lease` still holds the index lease.
+/// The lease is re-read inside the IMMEDIATE transaction that clears the wait:
+/// a check made earlier on another transaction can be overtaken by a successor
+/// that took the lease and recorded its own wait start, which this must not
+/// erase. Returns `false`, changing nothing, when `lease` is no longer held.
+pub(super) fn clear_wait_if_owner(
+    conn: &Connection,
+    lease: &IndexLease,
+    now_ns: i64,
+) -> Result<bool, StorageError> {
+    immediate(conn, |conn| {
+        if !lease::is_valid(conn, lease, now_ns)? {
+            return Ok(false);
+        }
+        wait::clear_since(conn)?;
+        Ok(true)
+    })
+}
+
 /// A parked WAL wait does no write work before its scheduled probe. The start
 /// is durable; all other fields are reconstructed on owner handoff/restart.
 fn wal_wait_step(
@@ -827,7 +846,10 @@ fn wal_wait_step(
             && adjustment_phase(env.conn, rt)?.is_none()
             && next_work(env.conn)?.is_none()
         {
-            immediate(env.conn, wait::clear_since)?;
+            if !clear_wait_if_owner(env.conn, lease, rt.admission_now_ns(now_ns))? {
+                rt.ready = None;
+                return Ok(Some(Action::LeaseLost));
+            }
             rt.wal_wait = None;
             rt.paused_growth = None;
         }
