@@ -778,6 +778,36 @@ fn lowering_coefficients_and_budget_keeps_every_run_that_fits_after_reaccounting
     }
 }
 
+/// Rewrites the store as accounting version 1 left it: each indexed run is
+/// charged an extra `ceil(text * 2387 / 1000)` for the trigram table that no
+/// longer exists, and the applied version is the previous one.
+fn charge_as_previous_accounting(fx: &Fixture, runs: &[String]) {
+    let previous = ACCOUNTING_VERSION - 1;
+    for run in runs {
+        let (text, charged): (u64, u64) = fx
+            .conn()
+            .query_row(
+                "SELECT text_bytes, charged_bytes FROM thread_index_runs WHERE run_id = ?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        fx.conn()
+            .execute(
+                "UPDATE thread_index_runs SET charged_bytes = ?2, accounting_version = ?3, \
+                 indexed_accounting_version = ?3 WHERE run_id = ?1",
+                rusqlite::params![run, charged + (text * 2387).div_ceil(1000), previous],
+            )
+            .unwrap();
+    }
+    fx.conn()
+        .execute(
+            "UPDATE thread_index_state SET accounting_version = ?1 WHERE id = 1",
+            [previous],
+        )
+        .unwrap();
+}
+
 #[test]
 fn a_store_charged_with_the_dropped_fts_term_is_reaccounted_in_place_without_eviction() {
     let mut fx = Fixture::new(512 * MIB);
@@ -794,32 +824,7 @@ fn a_store_charged_with_the_dropped_fts_term_is_reaccounted_in_place_without_evi
     let current: Vec<u64> = runs.iter().map(|run| fx.row(run).charged).collect();
     assert!(current.iter().all(|charge| *charge > 0));
 
-    // Rewrite the store as version 1 left it: the same runs, each charged an
-    // extra ceil(text * 2387 / 1000) for the trigram table that no longer exists.
-    let previous = ACCOUNTING_VERSION - 1;
-    for (run, charge) in runs.iter().zip(&current) {
-        let text: u64 = fx
-            .conn()
-            .query_row(
-                "SELECT text_bytes FROM thread_index_runs WHERE run_id = ?1",
-                [run],
-                |row| row.get(0),
-            )
-            .unwrap();
-        fx.conn()
-            .execute(
-                "UPDATE thread_index_runs SET charged_bytes = ?2, accounting_version = ?3, \
-                 indexed_accounting_version = ?3 WHERE run_id = ?1",
-                rusqlite::params![run, charge + (text * 2387).div_ceil(1000), previous],
-            )
-            .unwrap();
-    }
-    fx.conn()
-        .execute(
-            "UPDATE thread_index_state SET accounting_version = ?1 WHERE id = 1",
-            [previous],
-        )
-        .unwrap();
+    charge_as_previous_accounting(&fx, &runs);
     // The budget holds the re-accounted total but not the old one, so a run
     // would be evicted if the old charges were kept.
     let budget = current.iter().sum::<u64>() + 1;
@@ -834,6 +839,36 @@ fn a_store_charged_with_the_dropped_fts_term_is_reaccounted_in_place_without_evi
         let row = fx.row(run);
         assert_eq!(row.state, "indexed");
         assert_eq!(row.charged, *charge);
+    }
+}
+
+#[test]
+fn a_reindex_requested_before_the_accounting_adjustment_settles_still_reindexes_every_run() {
+    // Given: runs indexed under the previous accounting version, not yet re-accounted.
+    let mut fx = Fixture::new(512 * MIB);
+    let runs = indexed_runs(&mut fx, 3);
+    charge_as_previous_accounting(&fx, &runs);
+
+    // When: a request is registered before the adjustment step ran, and the owner
+    // drives both the adjustment and the request to the end.
+    let submitted = fx
+        .control(4 * S)
+        .submit_request(&all(), &cli(), 4 * S, HOUR)
+        .unwrap();
+    let LeaseResult::Acquired(lease) = submitted.lease else {
+        panic!("the lease is the request's own");
+    };
+    assert_eq!(fx.drive(&lease, 5 * S), idle());
+
+    // Then: every target was re-indexed; the version change alone is no gap.
+    let ReindexResult::Completed { summary, .. } = terminal(&mut fx, &submitted.request_id, 6 * S)
+    else {
+        panic!("a request over runs that only needed re-accounting completes without gaps");
+    };
+    assert_eq!((summary.target_count, summary.succeeded), (3, 3));
+    for run in &runs {
+        assert_eq!(fx.row(run).state, "indexed");
+        assert_eq!(fx.row(run).charged, fx.charge(run));
     }
 }
 
@@ -3845,9 +3880,15 @@ fn partial_registration(
     while !fx.control(now).discover_batch(now).unwrap() {}
     let mut cursor = None;
     for _ in 0..batches {
-        cursor = super::requests::freeze_batch(fx.conn(), &request_id, cursor.as_ref(), 2)
-            .unwrap()
-            .next;
+        cursor = super::requests::freeze_batch(
+            fx.conn(),
+            &request_id,
+            cursor.as_ref(),
+            2,
+            DEFAULT_ACCOUNTING_POLICY,
+        )
+        .unwrap()
+        .next;
     }
     (request_id, cursor)
 }
@@ -3891,8 +3932,14 @@ fn registration_resumes_at_each_batch_boundary_and_publishes_once() {
     // Each batch is its own committed transaction; the cursor alone resumes the scan.
     let mut frozen = 2;
     while cursor.is_some() {
-        let batch =
-            super::requests::freeze_batch(fx.conn(), &request_id, cursor.as_ref(), 2).unwrap();
+        let batch = super::requests::freeze_batch(
+            fx.conn(),
+            &request_id,
+            cursor.as_ref(),
+            2,
+            DEFAULT_ACCOUNTING_POLICY,
+        )
+        .unwrap();
         frozen += batch.targets;
         cursor = batch.next;
     }
@@ -4015,9 +4062,15 @@ fn a_target_frozen_before_a_later_registration_follows_the_new_generation() {
     let (fast, fast_targets) = super::requests::submit_for_test(fx.conn(), &all(), 5 * S).unwrap();
     assert_eq!(fast_targets, 4);
     while cursor.is_some() {
-        cursor = super::requests::freeze_batch(fx.conn(), &slow, cursor.as_ref(), 2)
-            .unwrap()
-            .next;
+        cursor = super::requests::freeze_batch(
+            fx.conn(),
+            &slow,
+            cursor.as_ref(),
+            2,
+            DEFAULT_ACCOUNTING_POLICY,
+        )
+        .unwrap()
+        .next;
     }
     let submitted = fx
         .control(6 * S)
@@ -4051,7 +4104,8 @@ fn freeze_batch_cost(fx: &Fixture, request_id: &str, cursor: Option<&FreezeCurso
             }),
         )
         .unwrap();
-    super::requests::freeze_batch(fx.conn(), request_id, cursor, 2).unwrap();
+    super::requests::freeze_batch(fx.conn(), request_id, cursor, 2, DEFAULT_ACCOUNTING_POLICY)
+        .unwrap();
     fx.conn().progress_handler(0, None::<fn() -> bool>).unwrap();
     steps.load(Ordering::Relaxed)
 }

@@ -32,8 +32,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::lease;
 use crate::StorageError;
 use crate::thread_index::{
-    IndexBlockedReason, IndexTarget, ReindexRequest, ReindexResult, RequestFailure,
-    RequestGapCount, RequestGapReason, RequestProgress, RequestStatus, RequestSummary,
+    AccountingPolicy, IndexBlockedReason, IndexTarget, ReindexRequest, ReindexResult,
+    RequestFailure, RequestGapCount, RequestGapReason, RequestProgress, RequestStatus,
+    RequestSummary,
 };
 
 /// `last_error_code` written next to `evicted_reason = 'oversized'`.
@@ -173,11 +174,17 @@ fn registering_request(
 /// Freezes the next batch of targets in one short transaction. A failed batch
 /// commits nothing, so retrying it with the same cursor is exact; a batch that
 /// is repeated after it committed cannot add a target twice (the cursor moved).
+///
+/// A frozen run is first brought to the `accounting` version (the stored totals
+/// are re-charged, as the adjustment step would): a target frozen at a stale
+/// accounting version would otherwise settle as `version_superseded` when the
+/// adjustment step reaches the run, before its text was re-indexed.
 pub(crate) fn freeze_batch(
     conn: &Connection,
     request_id: &str,
     cursor: Option<&FreezeCursor>,
     limit: usize,
+    accounting: AccountingPolicy,
 ) -> Result<FrozenBatch, StorageError> {
     immediate(conn, |conn| {
         let request = registering_request(conn, request_id)?;
@@ -237,6 +244,7 @@ pub(crate) fn freeze_batch(
                 "evicted" if !request.include_evicted => continue,
                 _ => {}
             }
+            super::work::reaccount_run(conn, &run_id, accounting)?;
             // R2 "明示 reindex": back to pending, attempts reset, new generation.
             conn.execute(
                 "UPDATE thread_index_runs SET state = 'pending', attempt_count = 0, \
@@ -864,7 +872,13 @@ pub(crate) fn submit_for_test(
     let mut cursor = None;
     let mut targets = 0;
     loop {
-        let batch = freeze_batch(conn, &request_id, cursor.as_ref(), FREEZE_BATCH)?;
+        let batch = freeze_batch(
+            conn,
+            &request_id,
+            cursor.as_ref(),
+            FREEZE_BATCH,
+            crate::thread_index::DEFAULT_ACCOUNTING_POLICY,
+        )?;
         targets += batch.targets;
         cursor = batch.next;
         if cursor.is_none() {

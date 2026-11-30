@@ -264,8 +264,14 @@ impl Control<'_> {
         request_id: &str,
         cursor: Option<&requests::FreezeCursor>,
     ) -> Result<requests::FrozenBatch, RequestFailure> {
-        requests::freeze_batch(self.env.conn, request_id, cursor, requests::FREEZE_BATCH)
-            .map_err(persistence)
+        requests::freeze_batch(
+            self.env.conn,
+            request_id,
+            cursor,
+            requests::FREEZE_BATCH,
+            self.rt.accounting,
+        )
+        .map_err(persistence)
     }
 
     fn policy(&mut self) -> Result<Policy, StorageError> {

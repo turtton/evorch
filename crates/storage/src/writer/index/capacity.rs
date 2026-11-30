@@ -58,10 +58,11 @@ pub(crate) struct CapacityPolicy {
 /// The per-mille coefficients multiply the *logical charge*. Accounting
 /// version 2 no longer includes the FTS term, so the planned growth for the
 /// same run is now smaller (about 30% of the old value for text-dominated
-/// runs). The coefficients are deliberately not changed: 1.5 pages written per
-/// charged page (and 7 per page freed) still exceed what the remaining
-/// block-row and index writes need, since the charge now approximates the
-/// bytes actually stored.
+/// runs). The coefficients are deliberately not changed: they also cover the
+/// block-row and index page rewrites, and the charge now approximates the bytes
+/// actually stored. Whether 1.5 pages written per charged page (7 per page
+/// freed) is still a sufficient bound without FTS has NOT been re-measured; it
+/// needs a measurement on a real store after the FTS removal.
 pub(crate) const MEASURED_POLICY: CapacityPolicy = CapacityPolicy {
     // Re-saving the largest snapshot (9.68 MB JSON): WAL 9,986,912 + main
     // file 9,846,784 + SHM 32,768.
