@@ -113,15 +113,21 @@ impl ToolResult {
         self.retry_interrupted.as_ref()
     }
 
+    pub(crate) fn retry_notice(&self) -> Option<&'static str> {
+        match &self.retry_interrupted {
+            Some(RetryInterruption::BeforeRetry(_)) => Some(BEFORE_RETRY),
+            Some(RetryInterruption::DuringRetry) => Some(DURING_RETRY),
+            None => None,
+        }
+    }
+
     /// Deliver the explanation outside captured output, after normalizing or
     /// replacing the preview. Reserve room for it inside the result ceiling.
     pub fn delivery_content(&self) -> Cow<'_, str> {
-        let notice = match &self.retry_interrupted {
-            Some(RetryInterruption::BeforeRetry(_)) => BEFORE_RETRY,
-            Some(RetryInterruption::DuringRetry) => DURING_RETRY,
-            None => return Cow::Borrowed(&self.content),
-        };
-        Cow::Owned(crate::output::with_retry_notice(&self.content, notice))
+        match self.retry_notice() {
+            Some(notice) => Cow::Owned(crate::output::with_retry_notice(&self.content, notice)),
+            None => Cow::Borrowed(&self.content),
+        }
     }
 
     pub fn has_agent_redactions(&self) -> bool {
@@ -287,10 +293,14 @@ impl ToolResult {
         self.use_agent_capture();
         let redactor = SecretRedactor::from_env();
         self.redact_with(&redactor, escape_structured_markers);
-        if self.content.len() <= original_len && !self.has_agent_redactions() {
+        let needs_recheck = self.content.len() > original_len || self.has_agent_redactions();
+        if !needs_recheck && self.retry_notice().is_none() {
             return self;
         }
-        let oversized_body = crate::output::exceeds_result_limit(&self.content);
+        let oversized_body = crate::output::exceeds_delivery_limit(&self);
+        if !needs_recheck && !oversized_body {
+            return self;
+        }
         let oversized_detail = self
             .detail
             .as_ref()

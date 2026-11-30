@@ -56,6 +56,8 @@ struct CountedTool {
     extra_bytes: usize,
 }
 
+const FIRST_FAILURE: &str = "actual first failure";
+
 #[async_trait::async_trait]
 impl Tool for CountedTool {
     fn name(&self) -> &'static str {
@@ -80,7 +82,7 @@ impl Tool for CountedTool {
     async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ToolResult::error(format!(
-            "actual first failure{}",
+            "{FIRST_FAILURE}{}",
             "a".repeat(self.extra_bytes)
         )))
     }
@@ -146,6 +148,34 @@ fn call_results(state: &LoopState, id: &str) -> Vec<Vec<ToolResultContent>> {
         .collect()
 }
 
+fn install_counted_tool(
+    state: &mut LoopState,
+    name: &'static str,
+    scoped: bool,
+    mode: ApprovalMode,
+    extra_bytes: usize,
+) -> Arc<AtomicUsize> {
+    let bus = state.shared.bus.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut executor = ToolExecutor::new(bus.clone());
+    executor
+        .register(Arc::new(CountedTool {
+            name,
+            scoped,
+            calls: calls.clone(),
+            extra_bytes,
+        }))
+        .unwrap();
+    executor.set_policy(ApprovalPolicy::standard(mode).with_override(name, PolicyDecision::Ask));
+    executor.set_approval_gate(ApprovalGate::new(bus, Duration::from_secs(60)));
+    state.shared.executor = Arc::new(executor);
+    state.policy.capabilities.allowed_tools.insert(name.into());
+    state
+        .transition(event_bus::AgentRunPhase::Running, None)
+        .unwrap();
+    calls
+}
+
 #[tokio::test]
 async fn shutdown_network_scope_gate() {
     for (name, scoped) in [("web_fetch", false), ("mcp_fixture", true)] {
@@ -155,25 +185,7 @@ async fn shutdown_network_scope_gate() {
                 super::super::delegate_cleanup_tests::started_fixture(rx).await;
             let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
             let mut events = runtime.shared.bus.subscribe();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut executor = ToolExecutor::new(runtime.shared.bus.clone());
-            executor
-                .register(Arc::new(CountedTool {
-                    name,
-                    scoped,
-                    calls: calls.clone(),
-                    extra_bytes: 0,
-                }))
-                .unwrap();
-            executor.set_policy(
-                ApprovalPolicy::standard(ApprovalMode::OnRequest)
-                    .with_override(name, PolicyDecision::Ask),
-            );
-            state.shared.executor = Arc::new(executor);
-            state.policy.capabilities.allowed_tools.insert(name.into());
-            state
-                .transition(event_bus::AgentRunPhase::Running, None)
-                .unwrap();
+            let calls = install_counted_tool(&mut state, name, scoped, ApprovalMode::OnRequest, 0);
 
             let results = run_shutdown_call(&mut state, &registry, name, early).await;
             assert_eq!(
@@ -204,37 +216,46 @@ async fn shutdown_network_scope_gate() {
     }
 }
 
+#[tokio::test]
+async fn shutdown_duplicate_tool_use_id_before_dispatch_does_not_issue_receipts() {
+    let (_cancel, rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
+    let (runtime, mut state) = super::super::delegate_cleanup_tests::started_fixture(rx).await;
+    let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
+    let name = "web_fetch";
+    let calls = install_counted_tool(&mut state, name, false, ApprovalMode::OnRequest, 0);
+    let batch = provider_batch(
+        &mut state,
+        "same-id",
+        name,
+        [
+            json!({"url":"https://example.com/docs"}),
+            json!({"url":"https://example.com/other"}),
+        ],
+    );
+    let model = state.shared.model.clone();
+    let invocation = crate::AgentInvocationContext::default();
+    let work = state.execute_tools(batch, &invocation, &*model);
+    assert!(fence_approval(&registry, name, "same-id", false, work).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(call_results(&state, "same-id").len(), 2);
+    assert!(state.context.provenance.lifecycle_receipts.is_empty());
+    assert!(state.context.provenance.shutdown_dispatch_joins.is_empty());
+    assert!(state.context.unproven_shutdown);
+    runtime.cancel(state.task.run_id).unwrap();
+    runtime.wait(state.task.run_id).await.unwrap();
+}
+
 async fn assert_joined_retry(extra_bytes: usize) -> Vec<ToolResultContent> {
     let (_cancel, rx) = tokio::sync::watch::channel(crate::RunInterrupt::None);
     let (runtime, mut state) = super::super::delegate_cleanup_tests::started_fixture(rx).await;
     let registry = ApprovalRegistry::for_bus(&runtime.shared.bus);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut executor = ToolExecutor::new(runtime.shared.bus.clone());
-    executor
-        .register(Arc::new(CountedTool {
-            name: "counter",
-            scoped: false,
-            calls: calls.clone(),
-            extra_bytes,
-        }))
-        .unwrap();
-    executor.set_policy(
-        ApprovalPolicy::standard(ApprovalMode::OnFailure)
-            .with_override("counter", PolicyDecision::Ask),
+    let calls = install_counted_tool(
+        &mut state,
+        "counter",
+        false,
+        ApprovalMode::OnFailure,
+        extra_bytes,
     );
-    executor.set_approval_gate(ApprovalGate::new(
-        runtime.shared.bus.clone(),
-        Duration::from_secs(60),
-    ));
-    state.shared.executor = Arc::new(executor);
-    state
-        .policy
-        .capabilities
-        .allowed_tools
-        .insert("counter".into());
-    state
-        .transition(event_bus::AgentRunPhase::Running, None)
-        .unwrap();
 
     let results = run_shutdown_call(&mut state, &registry, "counter", false).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -269,6 +290,37 @@ async fn retry_shutdown_notice_survives_capture_limit_in_provider_result() {
     assert!(text.lines().any(|line| line == tools::result::BEFORE_RETRY));
     let artifact = tools::output::artifact_reference(text).expect("capture artifact");
     assert!(artifact.contains("prefix only: capture limit reached"));
+    let captured = take_artifact(artifact);
+    assert_eq!(captured.len(), tools::output::CAPTURE_BYTES);
+    assert!(captured.starts_with(FIRST_FAILURE));
+    assert!(!captured.contains(tools::result::BEFORE_RETRY));
+}
+
+#[tokio::test]
+async fn retry_shutdown_notice_overflow_captures_the_complete_first_result() {
+    let limit = tools::output::PREVIEW_BYTES + 2048;
+    let notice = tools::result::BEFORE_RETRY;
+    let extra = limit - FIRST_FAILURE.len() - notice.len() - 1;
+    // With the newline and notice, the first case exactly fits. One extra
+    // byte in the first result must trigger capture, not silently trim it.
+    for (extra, should_capture) in [(extra, false), (extra + 1, true)] {
+        let original = format!("{FIRST_FAILURE}{}", "a".repeat(extra));
+        let results = assert_joined_retry(extra).await;
+        let [ToolResultContent::Text { text }] = results.as_slice() else {
+            panic!("expected one result for the original call");
+        };
+        assert!(text.len() <= limit);
+        assert!(text.lines().any(|line| line == notice));
+        if should_capture {
+            let artifact = tools::output::artifact_reference(text).expect("full output artifact");
+            assert_eq!(take_artifact(artifact), original);
+        } else {
+            assert_eq!(text, &format!("{original}\n{notice}"));
+        }
+    }
+}
+
+fn take_artifact(artifact: &str) -> String {
     let path = artifact
         .strip_prefix("[Output artifact: ")
         .unwrap()
@@ -277,9 +329,7 @@ async fn retry_shutdown_notice_survives_capture_limit_in_provider_result() {
         .unwrap();
     let captured = std::fs::read_to_string(path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert_eq!(captured.len(), tools::output::CAPTURE_BYTES);
-    assert!(captured.starts_with("actual first failure"));
-    assert!(!captured.contains(tools::result::BEFORE_RETRY));
+    captured
 }
 
 struct TestSandbox(Arc<AtomicUsize>);

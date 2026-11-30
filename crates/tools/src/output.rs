@@ -327,7 +327,7 @@ pub(crate) fn limit_result_with_structured_escaping(
         .detail
         .as_ref()
         .is_some_and(|detail| detail.get("output_artifact").is_some());
-    if exceeds_result_limit(&result.content) {
+    if exceeds_delivery_limit(&result) {
         if already_cut {
             // Only a long reference can push it over the ceiling. Drop the head of the
             // preview, so the reference at its end survives.
@@ -387,14 +387,28 @@ pub(crate) fn limit_result_with_structured_escaping(
     result
 }
 
-pub(crate) fn exceeds_result_limit(text: &str) -> bool {
+fn exceeds_result_limit(text: &str) -> bool {
     text.len() > RESULT_BYTES || text.lines().count() > RESULT_LINES
+}
+
+pub(crate) fn exceeds_delivery_limit(result: &ToolResult) -> bool {
+    let body = &result.content;
+    match result.retry_notice() {
+        // Test the same budget as delivery, but capture only the first
+        // attempt's output; the explanation is not part of that output.
+        Some(notice) => retry_preview(body, notice).len() < body.len(),
+        None => exceeds_result_limit(body),
+    }
+}
+
+fn retry_preview<'a>(body: &'a str, notice: &str) -> &'a str {
+    tail_within(body, RESULT_BYTES - notice.len() - 1, RESULT_LINES - 2)
 }
 
 pub(crate) fn with_retry_notice(preview: &str, notice: &str) -> String {
     // Trim only the displayed preview, not the stored artifact. Leave the
     // artifact reference at the end where readers expect it.
-    let kept = tail_within(preview, RESULT_BYTES - notice.len() - 1, RESULT_LINES - 2);
+    let kept = retry_preview(preview, notice);
     if let Some(reference) = artifact_reference(kept) {
         let before = &kept[..kept.len() - reference.len()];
         format!("{before}{notice}\n{reference}")
