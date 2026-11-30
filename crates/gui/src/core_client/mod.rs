@@ -7,6 +7,7 @@ pub mod branches;
 pub mod cache;
 mod composing;
 mod disconnect_log;
+mod find;
 pub mod restart;
 use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;
@@ -1188,6 +1189,35 @@ impl CoreClientScreen {
         // Ctrl+K, and while the search is open every key belongs to it, not to the chords.
         self.thread_search
             .begin_frame(ui.ctx(), self.project.as_ref());
+        let find_target = if self.thread_search.is_open()
+            || self.local.terminals.focused
+            || features::browser::page_has_focus(ui.ctx())
+        {
+            None
+        } else {
+            let focused = self.dock.find_active_focused().map(|(_, tab)| *tab);
+            match focused {
+                Some(shell::CoreTab::Run(id)) => self
+                    .run_tabs
+                    .get(id)
+                    .map(|tab| find::Target::Run(tab.run.clone())),
+                _ => self
+                    .selected
+                    .clone()
+                    .filter(|thread| {
+                        self.project.as_ref().is_none_or(|project| {
+                            shared.new_conversations.get(project) != Some(thread)
+                        })
+                    })
+                    .map(find::Target::Thread),
+            }
+        };
+        let opens_in_conversation = matches!(find_target, Some(find::Target::Thread(_)));
+        if self.conversation.find_begin_frame(ui.ctx(), find_target) == find::Change::Opened
+            && opens_in_conversation
+        {
+            effects.push(shell::Effect::Open(shell::CoreTab::Conversation));
+        }
         // The core is asked to search the text of the project's threads for the query
         // the modal holds; closing the modal, a blank query or a lost connection drops it.
         let search_scope = shared

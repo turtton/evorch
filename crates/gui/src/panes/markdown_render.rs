@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::Ui;
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer, TextMarksFn};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::theme::tokens::palette;
@@ -117,7 +117,7 @@ pub fn render_markdown_with_base(
     base: Option<&Path>,
     root: Option<&Path>,
 ) {
-    render(ui, source, id_salt, base, root, false);
+    render(ui, source, id_salt, base, root, false, None);
 }
 
 fn link_base_id() -> egui::Id {
@@ -144,6 +144,18 @@ pub fn render_markdown_in_workspace(
     id_salt: &str,
     workspace: Option<&Path>,
 ) {
+    render_markdown_in_workspace_marked(ui, source, id_salt, workspace, None);
+}
+
+/// [`render_markdown_in_workspace`] whose drawn text is offered to `marks`, piece by piece
+/// in drawing order, to be drawn with a background (search hits).
+pub fn render_markdown_in_workspace_marked(
+    ui: &mut Ui,
+    source: &str,
+    id_salt: &str,
+    workspace: Option<&Path>,
+    marks: Option<&TextMarksFn<'_>>,
+) {
     render(
         ui,
         source,
@@ -151,6 +163,7 @@ pub fn render_markdown_in_workspace(
         workspace,
         workspace,
         workspace.is_none(),
+        marks,
     );
 }
 
@@ -161,6 +174,7 @@ fn render(
     base: Option<&Path>,
     root: Option<&Path>,
     missing_workspace: bool,
+    marks: Option<&TextMarksFn<'_>>,
 ) {
     super::file_viewer::install_image_loader(ui.ctx());
     let commands_before = ui.ctx().output(|output| output.commands.len());
@@ -209,6 +223,7 @@ fn render(
         CommonMarkViewer::new()
             .link_menu_fn(Some(&link_menu))
             .link_filter_fn(Some(&super::web_link::is_clickable_link))
+            .text_marks_fn(marks)
             .render_html_fn(Some(&move |ui, html| {
                 if let Some((id, Block::Table(table))) =
                     html_blocks.blocks.iter().find(|(id, _)| html.trim() == id)
@@ -219,6 +234,7 @@ fn render(
                         table,
                         ui.available_width().min(width),
                         &table_link_menu,
+                        marks,
                     );
                     ui.end_row();
                 } else if let Some((id, Block::Code(block))) =
@@ -251,7 +267,7 @@ fn render(
                                                 (natural_width + crate::theme::tokens::SP_4)
                                                     .max(width),
                                             );
-                                            CommonMarkViewer::new().show(
+                                            CommonMarkViewer::new().text_marks_fn(marks).show(
                                                 ui,
                                                 &mut CommonMarkCache::default(),
                                                 block,
@@ -265,6 +281,7 @@ fn render(
                 } else {
                     CommonMarkViewer::new()
                         .link_filter_fn(Some(&super::web_link::is_clickable_link))
+                        .text_marks_fn(marks)
                         .show(ui, &mut CommonMarkCache::default(), html);
                 }
             }))

@@ -61,6 +61,9 @@ pub struct Cache {
     /// ([`Self::regains`]), so the view gets back what it showed.
     reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
+    /// The bodies (by id) whose read failed and have not been read since: not read yet, but
+    /// not on their way either ([`Self::body_failed`]).
+    body_failed: std::collections::BTreeSet<String>,
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
     pub live_tools: LiveTools,
@@ -406,6 +409,27 @@ impl Cache {
         self.older_failed.contains(id)
     }
 
+    /// The body `id` is read.
+    pub fn body_read(&mut self, id: &str, text: String) {
+        self.body_failed.remove(id);
+        self.bodies.insert(id.into(), text);
+    }
+
+    /// The read of the body `id` failed. It is read again when the person retries.
+    pub fn body_failed(&mut self, id: &str) {
+        self.body_failed.insert(id.into());
+    }
+
+    /// A read of the body `id` that failed is made again: it is on its way once more.
+    pub fn body_retrying(&mut self, id: &str) {
+        self.body_failed.remove(id);
+    }
+
+    /// The body `id` is on its way: asked for, and neither read nor failed.
+    pub fn body_in_flight(&self, id: &str) -> bool {
+        !self.bodies.contains_key(id) && !self.body_failed.contains(id)
+    }
+
     /// The first page of a wanted `run` could not be read. Its tab offers to read it
     /// again rather than [`Self::want_run`] asking every frame for what keeps failing.
     pub fn run_failed(&mut self, run: &str) {
@@ -570,6 +594,22 @@ fn messages_key_in_page(message: &CommittedMessage, page: &[CommittedMessage]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: a body that is asked for
+    // When: its read fails, is tried again, and succeeds
+    // Then: it is on its way, not while it is failed, on its way again during the retry, and not
+    //       once it is read
+    #[test]
+    fn a_body_is_in_flight_until_it_fails_and_again_while_it_is_retried() {
+        let mut cache = Cache::default();
+        assert!(cache.body_in_flight("b"));
+        cache.body_failed("b");
+        assert!(!cache.body_in_flight("b"));
+        cache.body_retrying("b");
+        assert!(cache.body_in_flight("b"));
+        cache.body_read("b", "text".into());
+        assert!(!cache.body_in_flight("b"));
+    }
     use workbench_protocol::{
         namespaces::ConversationEvent,
         wire::{InstanceEpoch, Revision, Sequence},

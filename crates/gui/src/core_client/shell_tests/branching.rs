@@ -1522,3 +1522,55 @@ fn a_branch_does_not_offer_older_retry_while_its_newest_page_is_read_again() {
     screen.harness.run_steps(3);
     assert!(!shows(&screen, "Could not read earlier messages"));
 }
+
+// Given: a branch of the first of three turns, whose parent holds "question" in every turn
+// When: the find bar searches "question" in the branch, and in the parent
+// Then: the branch counts only the turns through its branch point (the parent's later turns
+//       are not its text), the parent counts all three, and neither shows the other's hits
+#[test]
+fn find_counts_what_the_branch_inherited_and_not_what_came_after_the_point() {
+    let (mut screen, core) = world(&[("thr-branch-f", "thr-1", "run-1", 2)], &[], 100);
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert("run-1".into(), run("run-1", "thr-1", "orchestrator"));
+    select(&mut screen, "thr-branch-f");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    screen
+        .harness
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label(crate::core_client::find::QUERY_LABEL)
+        .type_text("question");
+    drive(&mut screen, &core, &mut ledger);
+    let find = &screen.harness.state().conversation.find;
+    assert_eq!(find.count(), 1, "only the first turn is the branch's");
+    assert!(
+        find.drawn().iter().all(|mark| mark.text == "question"),
+        "{:?}",
+        find.drawn()
+    );
+
+    select(&mut screen, "thr-1");
+    drive(&mut screen, &core, &mut ledger);
+    assert!(
+        !screen.harness.state().conversation.find.is_open(),
+        "the bar is the branch's and closes with it"
+    );
+    screen
+        .harness
+        .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label(crate::core_client::find::QUERY_LABEL)
+        .type_text("question");
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(screen.harness.state().conversation.find.count(), 3);
+}

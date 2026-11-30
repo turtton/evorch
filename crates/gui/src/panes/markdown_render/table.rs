@@ -6,7 +6,7 @@
 //! a readable minimum fall back to a local horizontal scroller.
 
 use egui::{Align, Layout, Stroke, Ui, epaint::RectShape};
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer, RenderLinkMenuFn};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer, RenderLinkMenuFn, TextMarksFn};
 
 use crate::theme::tokens::{SP_1, SP_2, palette};
 
@@ -93,6 +93,7 @@ pub(super) fn show(
     table: &Table,
     width: f32,
     link_menu: &RenderLinkMenuFn,
+    marks: Option<&TextMarksFn<'_>>,
 ) {
     let columns = table.columns();
     if columns == 0 {
@@ -124,7 +125,7 @@ pub(super) fn show(
                 .horizontal_top(|ui| {
                     for (column, column_width) in widths.iter().enumerate() {
                         let cell = row.get(column).map_or("", String::as_str);
-                        show_cell(ui, cell, *column_width, index == 0, link_menu);
+                        show_cell(ui, cell, *column_width, index == 0, link_menu, marks);
                     }
                 })
                 .response;
@@ -166,7 +167,14 @@ pub(super) fn show(
     }
 }
 
-fn show_cell(ui: &mut Ui, source: &str, width: f32, header: bool, link_menu: &RenderLinkMenuFn) {
+fn show_cell(
+    ui: &mut Ui,
+    source: &str,
+    width: f32,
+    header: bool,
+    link_menu: &RenderLinkMenuFn,
+    marks: Option<&TextMarksFn<'_>>,
+) {
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(width);
         egui::Frame::new()
@@ -180,6 +188,7 @@ fn show_cell(ui: &mut Ui, source: &str, width: f32, header: bool, link_menu: &Re
                 CommonMarkViewer::new()
                     .link_menu_fn(Some(link_menu))
                     .link_filter_fn(Some(&crate::panes::web_link::is_clickable_link))
+                    .text_marks_fn(marks)
                     .show(ui, &mut CommonMarkCache::default(), source);
             });
     });

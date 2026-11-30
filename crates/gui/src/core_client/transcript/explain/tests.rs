@@ -88,6 +88,7 @@ impl Driver {
                         base: None,
                         chips: None,
                         branch: None,
+                        find: None,
                     },
                     |_| {},
                     |_, _| {},
