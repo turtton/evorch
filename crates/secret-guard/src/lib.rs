@@ -159,7 +159,7 @@ impl SecretRedactor {
         for &(prefix, label, minimum, body) in PREFIX_RULES {
             collect_spans(
                 text,
-                |text, from| scan_prefixed(text, from, prefix, minimum, body),
+                |text, from, boundary| scan_prefixed(text, from, prefix, minimum, body, boundary),
                 SecretRule::ApiKeyShape(label),
                 &mut spans,
             );
@@ -189,7 +189,6 @@ impl SecretRedactor {
             offset = end;
         }
         // Merge overlapping matches (e.g. a configured key inside a PEM block).
-        // Every matcher scans forward, avoiding quadratic rescans for secret-heavy logs.
         spans.sort_unstable_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
         let mut merged: Vec<(usize, usize, SecretRule)> = Vec::new();
         for (start, end, rule) in spans {
@@ -374,14 +373,33 @@ fn render(text: &str, spans: &[(usize, usize, SecretRule)], skip: usize) -> (Red
     )
 }
 
+#[derive(Clone, Copy)]
+enum ShapeBoundary {
+    Legacy,
+    JsonEscape,
+}
+
 fn collect_spans<'a>(
     text: &'a str,
-    matcher: impl Fn(&'a str, usize) -> Option<(usize, &'a str)>,
+    matcher: impl Fn(&'a str, usize, ShapeBoundary) -> Option<(usize, &'a str)>,
     rule: SecretRule,
     spans: &mut Vec<(usize, usize, SecretRule)>,
 ) {
+    // Preserve the coverage from before #998. An escape-aware match can
+    // consume text that the legacy scan needed to confirm an earlier copy.
     let mut offset = 0;
-    while let Some((start, matched)) = matcher(text, offset) {
+    while let Some((_, matched)) = matcher(&text[offset..], 0, ShapeBoundary::Legacy) {
+        let start = offset
+            + text[offset..]
+                .find(matched)
+                .expect("matched credential exists");
+        let end = start + matched.len();
+        spans.push((start, end, rule));
+        offset = end;
+    }
+
+    let mut offset = 0;
+    while let Some((start, matched)) = matcher(text, offset, ShapeBoundary::JsonEscape) {
         let end = start + matched.len();
         // A boundary-confirmed spelling is also sensitive where it occurred
         // earlier inside a word. Visit the preceding window only once.
@@ -424,9 +442,10 @@ const fn base64url(byte: u8) -> bool {
 }
 
 /// Preserve the original left context even when a scan resumes from an offset.
-fn has_token_boundary(text: &str, index: usize) -> bool {
+fn has_token_boundary(text: &str, index: usize, boundary: ShapeBoundary) -> bool {
     let before = &text.as_bytes()[..index];
-    !before.last().is_some_and(u8::is_ascii_alphanumeric) || ends_in_non_word_escape(before)
+    !before.last().is_some_and(u8::is_ascii_alphanumeric)
+        || (matches!(boundary, ShapeBoundary::JsonEscape) && ends_in_non_word_escape(before))
 }
 
 /// Recognize a JSON escape at the end of arbitrary text, without parsing it.
@@ -467,10 +486,11 @@ fn scan_prefixed<'a>(
     prefix: &str,
     min_body: usize,
     body_char: fn(u8) -> bool,
+    boundary: ShapeBoundary,
 ) -> Option<(usize, &'a str)> {
     for (relative, _) in text[from..].match_indices(prefix) {
         let index = from + relative;
-        if !has_token_boundary(text, index) {
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let body_start = index + prefix.len();
@@ -543,27 +563,34 @@ const PREFIX_RULES: &[Rule] = &[
 
 fn detect_key_shape(text: &str) -> Option<(SecretRule, &str)> {
     for (prefix, label, min_body, body_char) in PREFIX_RULES {
-        if let Some((_, matched)) = scan_prefixed(text, 0, prefix, *min_body, *body_char) {
+        if let Some((_, matched)) = scan_prefixed(
+            text,
+            0,
+            prefix,
+            *min_body,
+            *body_char,
+            ShapeBoundary::JsonEscape,
+        ) {
             return Some((SecretRule::ApiKeyShape(label), matched));
         }
     }
-    if let Some((_, matched)) = detect_slack_token(text, 0) {
+    if let Some((_, matched)) = detect_slack_token(text, 0, ShapeBoundary::JsonEscape) {
         return Some((SecretRule::ApiKeyShape("slack-token"), matched));
     }
     if let Some(matched) = detect_private_key_block(text) {
         return Some((SecretRule::ApiKeyShape("private-key-block"), matched));
     }
-    if let Some((_, matched)) = detect_jwt(text, 0) {
+    if let Some((_, matched)) = detect_jwt(text, 0, ShapeBoundary::JsonEscape) {
         return Some((SecretRule::ApiKeyShape("jwt"), matched));
     }
     None
 }
 
 /// Slack token 形状 `xox[baprs]-...` を検出します。
-fn detect_slack_token(text: &str, from: usize) -> Option<(usize, &str)> {
+fn detect_slack_token(text: &str, from: usize, boundary: ShapeBoundary) -> Option<(usize, &str)> {
     for (relative, _) in text[from..].match_indices("xox") {
         let index = from + relative;
-        if !has_token_boundary(text, index) {
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let bytes = &text.as_bytes()[index..];
@@ -617,10 +644,10 @@ fn detect_private_key_block(text: &str) -> Option<&str> {
 }
 
 /// JWT 形状（`eyJ` 始まりの三区分 base64url）を検出します。
-fn detect_jwt(text: &str, from: usize) -> Option<(usize, &str)> {
+fn detect_jwt(text: &str, from: usize, boundary: ShapeBoundary) -> Option<(usize, &str)> {
     for (relative, _) in text[from..].match_indices("eyJ") {
         let index = from + relative;
-        if !has_token_boundary(text, index) {
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let bytes = &text.as_bytes()[index..];
