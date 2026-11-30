@@ -3,6 +3,7 @@
 use super::*;
 use crate::{RunStore, restore::RestoredState};
 use storage::recovery::restart::{
+    RestartPhase,
     clean_stop::{ColdBoot, GenuineSeal},
     tools::RestartToolsEvidence,
 };
@@ -196,11 +197,10 @@ impl AgentRuntime {
                     })
                     .map_err(error)?;
                 if !current.is_some_and(|(current, archived)| {
-                    current.lineage == thread.lineage
-                        && current.project_id == thread.project_id
-                        && current.project_root == thread.project_root
+                    thread.same_authority_scope(&current)
                         && (if archived {
-                            current.archive_revision == thread.archive_revision
+                            tx.phase != RestartPhase::Adopted
+                                && current.archive_revision == thread.archive_revision
                         } else {
                             current.archive_revision > thread.archive_revision
                         })

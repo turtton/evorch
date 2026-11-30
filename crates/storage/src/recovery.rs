@@ -147,6 +147,7 @@ pub(crate) enum Written {
     Claimed(RecoveryClaim),
     Validated(Box<prepared::PreparedClaimEvidence>),
     Released(RecoveryReleaseOutcome),
+    ColdPublicationRefused(String),
 }
 
 fn invalid(reason: &str) -> StorageError {
@@ -478,12 +479,29 @@ pub(crate) fn write_after_barrier(
                 id,
                 expected_revision,
                 mutation,
-            } => Written::Restart(Box::new(restart::mutate(
-                &tx,
-                &id,
-                expected_revision,
-                mutation,
-            )?)),
+            } => {
+                let refusal = if let restart::RestartMutation::RetainArchivedWaiting {
+                    graph, ..
+                } = &mutation
+                {
+                    restart::clean_stop::guard_publication(
+                        &tx,
+                        &graph.manifest.manifest_id,
+                        Some(&id),
+                    )?
+                } else {
+                    None
+                };
+                match refusal {
+                    Some(reason) => Written::ColdPublicationRefused(reason),
+                    None => Written::Restart(Box::new(restart::mutate(
+                        &tx,
+                        &id,
+                        expected_revision,
+                        mutation,
+                    )?)),
+                }
+            }
             Write::GraphProgress(request) => {
                 Written::GraphProgress(graph_progress::write(&tx, &request)?)
             }
@@ -501,8 +519,23 @@ pub(crate) fn write_after_barrier(
                 commit(&tx, &id)?;
                 Written::Saved
             }
-            Write::Claim(request) => Written::Claimed(prepare_claim(&tx, &request)?),
-            Write::Activate(request) => Written::Claimed(activation::activate(&tx, &request)?),
+            Write::Claim(request) => {
+                match restart::clean_stop::guard_publication(&tx, &request.manifest_id, None)? {
+                    Some(reason) => Written::ColdPublicationRefused(reason),
+                    None => Written::Claimed(prepare_claim(&tx, &request)?),
+                }
+            }
+            Write::Activate(request) => {
+                let manifest: String = tx.query_row(
+                    "SELECT manifest_id FROM recovery_claims WHERE claim_id=?1",
+                    [&request.claim_id],
+                    |row| row.get(0),
+                )?;
+                match restart::clean_stop::guard_publication(&tx, &manifest, None)? {
+                    Some(reason) => Written::ColdPublicationRefused(reason),
+                    None => Written::Claimed(activation::activate(&tx, &request)?),
+                }
+            }
             Write::Release { claim_id, reason } => {
                 Written::Released(prepared::release(&tx, &claim_id, &reason)?)
             }
@@ -551,7 +584,12 @@ pub(crate) fn write_after_barrier(
     if let Err(error) = conn.pragma_update(None, "synchronous", previous) {
         tracing::warn!(%error,"recovery retained FULL synchronous mode");
     }
-    result
+    match result {
+        Ok(Written::ColdPublicationRefused(reason)) => {
+            Err(StorageError::RecoveryGraphConflict(reason))
+        }
+        other => other,
+    }
 }
 fn prepare(conn: &Connection, record: &RecoveryManifestRecord) -> Result<(), StorageError> {
     if record.schema_version != 2

@@ -409,6 +409,11 @@ impl AgentRuntime {
         #[cfg(feature = "recovery-test-support")]
         self.recovery_activation_probe(RecoveryActivationBoundary::BeforeFullAck)?;
         if let Err(write_error) = store.handle.activate_recovery_claim(request) {
+            if self.shared.cold_adoption.get().is_some()
+                && matches!(write_error, storage::StorageError::RecoveryGraphConflict(_))
+            {
+                return Err(error(write_error));
+            }
             self.supervise_activation(
                 reservation_slot
                     .take()

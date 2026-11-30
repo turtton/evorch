@@ -7,9 +7,12 @@ use core_instance::{ConfigIdentity, Instance, LaunchGuard};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use storage::recovery::restart::{
-    RestartMetadata, RestartMutation, RestartPhase, RestartPurpose,
+    RestartDisposition, RestartMetadata, RestartMutation, RestartPhase, RestartPurpose,
+    RestartTransaction,
     clean_stop::{GenuineSeal, Inventory, SealCommit},
 };
+
+const FIXTURE_BUDGET: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct ColdFixture {
     old: Fixture,
@@ -23,6 +26,17 @@ struct ArchiveModel(Arc<super::fixture::GateModel>);
 
 #[async_trait::async_trait]
 impl crate::AgentModel for ArchiveModel {
+    fn validate_checkpoint_compatibility(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: crate::Role,
+        pins: &[crate::RoutePinRecord],
+        input: Option<&ProviderInput>,
+    ) -> Result<(), crate::RuntimeError> {
+        self.0
+            .validate_checkpoint_compatibility(invocation, role, pins, input)
+    }
+
     fn selected_model(&self, role: crate::Role, preference: Option<&str>) -> String {
         self.0.selected_model(role, preference)
     }
@@ -38,7 +52,8 @@ impl crate::AgentModel for ArchiveModel {
         messages: &[providers::Message],
         tools: &[providers::ToolSpec],
     ) -> Result<providers::ChatResponse, crate::RuntimeError> {
-        let mut response = self.0.complete(invocation, role, messages, tools).await?;
+        let tools = crate::edit_tools::for_model(self, tools);
+        let mut response = self.0.complete(invocation, role, messages, &tools).await?;
         response.finish_reason = providers::FinishReason::Stop;
         response.message.content = vec![providers::ContentBlock::Text {
             text: "Waiting for input".into(),
@@ -138,7 +153,7 @@ impl ColdFixture {
                 .mutate_restart(id.into(), Some(tx.revision), mutation)
                 .unwrap();
         }
-        let commit = SealCommit::new(Instant::now() + Duration::from_secs(75));
+        let commit = SealCommit::new(Instant::now() + FIXTURE_BUDGET);
         writer.barrier_for_clean_stop(&commit).unwrap();
         writer
             .mutate_restart(
@@ -172,15 +187,20 @@ impl ColdFixture {
         run: RunId,
         policy: ResumePolicy,
         id: &str,
-    ) -> storage::recovery::restart::RestartTransaction {
+    ) -> RestartTransaction {
+        self.capture_runs(BTreeMap::from([(run, policy)]), id).await
+    }
+
+    async fn capture_runs(
+        &mut self,
+        runs: BTreeMap<RunId, ResumePolicy>,
+        id: &str,
+    ) -> RestartTransaction {
         let attempt = self.old.runtime.begin_clean_stop().unwrap();
         self.old.runtime.wait_quiesced().await.unwrap();
         self.old
             .runtime
-            .interrupt_clean_stop(
-                &attempt,
-                tokio::time::Instant::now() + Duration::from_secs(75),
-            )
+            .interrupt_clean_stop(&attempt, tokio::time::Instant::now() + FIXTURE_BUDGET)
             .unwrap();
         let capture = self
             .old
@@ -197,12 +217,11 @@ impl ColdFixture {
                 RestartMutation::Create(Box::new(self.metadata(id))),
             )
             .unwrap();
-        let tx = self
-            .old
-            .runtime
-            .write_clean_stop_capture(
-                &capture,
-                &BTreeMap::from([(
+        let count = runs.len();
+        let recipes = runs
+            .into_iter()
+            .map(|(run, policy)| {
+                (
                     run,
                     RecoveryRecipe {
                         settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
@@ -212,23 +231,31 @@ impl ColdFixture {
                         lane: None,
                         descriptor: None,
                     },
-                )]),
-                &BTreeSet::new(),
-                tx,
-            )
+                )
+            })
+            .collect();
+        let tx = self
+            .old
+            .runtime
+            .write_clean_stop_capture(&capture, &recipes, &BTreeSet::new(), tx)
             .unwrap();
-        assert_eq!(tx.expected.len(), 1, "{tx:?}");
+        assert_eq!(tx.expected.len(), count, "{tx:?}");
         tx
     }
 
     async fn seal_run(&mut self, run: RunId, policy: ResumePolicy) -> GenuineSeal {
         let tx = self.capture_run(run, policy, "initial").await;
+        self.seal_capture(tx)
+    }
+
+    fn seal_capture(&mut self, tx: RestartTransaction) -> GenuineSeal {
+        let id = tx.metadata.restart_id;
         let writer = self.old._storage.handle();
-        let commit = SealCommit::new(Instant::now() + Duration::from_secs(75));
+        let commit = SealCommit::new(Instant::now() + FIXTURE_BUDGET);
         writer.barrier_for_clean_stop(&commit).unwrap();
         writer
             .mutate_restart(
-                "initial".into(),
+                id.clone(),
                 Some(tx.revision),
                 RestartMutation::SealCleanStop {
                     capture_digest: tx.manifest_digest.unwrap(),
@@ -238,10 +265,7 @@ impl ColdFixture {
             .unwrap();
         let seal = self
             .db()
-            .read_clean_stop_seal(
-                "initial",
-                *storage::supported_schema_versions().unwrap().end(),
-            )
+            .read_clean_stop_seal(&id, *storage::supported_schema_versions().unwrap().end())
             .unwrap();
         self.old._storage = storage::Storage::open(self.old.config.clone()).unwrap();
         self.runtime = Self::runtime(&self.old);
@@ -381,31 +405,122 @@ async fn cold_activation_rechecks_current_authority_without_publishing_a_task() 
 }
 
 #[tokio::test]
-async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
+async fn cold_full_activation_rejects_the_whole_pending_cut_after_prepared_sibling_stop() {
+    for stop in [false, true] {
+        let mut f = ColdFixture::new();
+        let a = f.old.start();
+        let b = f.old.start();
+        let tx = f
+            .capture_runs(
+                BTreeMap::from([(a, ResumePolicy::CoreOwned), (b, ResumePolicy::CoreOwned)]),
+                "siblings",
+            )
+            .await;
+        let seal = f.seal_capture(tx);
+        let boot = f.boot(&f.runtime, 2);
+        f.runtime.adopt_clean_restart(boot, seal).unwrap();
+        let plan = f.runtime.recovery_plan().unwrap();
+        assert_eq!(plan.components.len(), 2);
+        let prepare = |run| {
+            let component = plan.components.iter().find(|c| c.runs == [run]).unwrap();
+            let (startup, root) = f.startup();
+            f.runtime
+                .prepare_component(component, startup, &root)
+                .unwrap()
+        };
+        let a_claim = prepare(a);
+        let mut b_claim = prepare(b);
+        f.runtime
+            .restore_relations_and_continuations(&mut b_claim)
+            .unwrap();
+        let reservation = f
+            .runtime
+            .reserve_automatic_activation(&b_claim.claim().manifest_id)
+            .unwrap();
+        if stop {
+            f.runtime.stop(a, crate::StopScope::SelfOnly).unwrap();
+            let observed = f
+                .db()
+                .recovery_claim_snapshot(&a_claim.claim().claim_id)
+                .unwrap();
+            let intent = ResumeIntent::decode(observed.intents[0].intent.clone().unwrap()).unwrap();
+            assert_eq!(intent.stop_reason, Some(StopReason::OperatorStopped));
+        }
+        let activated =
+            f.runtime
+                .activate_component(b_claim, ColdFixture::authority(b), reservation);
+        let current = f.db().restart_transaction("siblings").unwrap().unwrap();
+        if stop {
+            let Err(rejected) = activated else {
+                panic!("stopped sibling did not fence activation")
+            };
+            assert!(
+                rejected.to_string().contains("transaction needs attention"),
+                "{rejected}"
+            );
+            assert_eq!(current.phase, RestartPhase::Invalidated);
+            assert!(
+                current
+                    .components
+                    .iter()
+                    .all(|c| c.disposition == RestartDisposition::Quarantined)
+            );
+            assert!(
+                f.db()
+                    .recovery_claims()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.state == RecoveryClaimState::Prepared)
+            );
+            assert!(f.runtime.list_agents().is_empty());
+            assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
+        } else {
+            let (runs, active) = activated.unwrap();
+            assert_eq!(runs, [b]);
+            assert_eq!(current.phase, RestartPhase::Adopted);
+            active.release();
+            f.old.model.entered.notified().await;
+            assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
+            f.runtime.cancel(b).unwrap();
+            f.runtime.wait(b).await.unwrap();
+        }
+    }
+}
+
+async fn captured_archived_waiting() -> (
+    ColdFixture,
+    RunId,
+    storage::recovery::restart::ArchivedWaitingThread,
+    GenuineSeal,
+    crate::RunConfig,
+) {
     let mut f = ColdFixture::new();
     let executor = f.old.runtime.shared.executor.lock().unwrap().clone();
     f.old.runtime = AgentRuntime::new(
         f.old.runtime.shared.bus.clone(),
-        executor,
+        executor.clone(),
         Arc::new(ArchiveModel(f.old.model.clone())),
     )
     .with_run_store(RunStore::open(&f.old.config, f.old._storage.handle()).unwrap());
     let project = f.old._dir.path().canonicalize().unwrap();
     let mut events = f.old.runtime.shared.bus.subscribe();
+    let config = crate::RunConfig {
+        project_root: Some(project.clone()),
+        conversation: true,
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
     let run = f
         .old
         .runtime
         .delegate_chat(
             "cold-archive",
-            crate::Role::Orchestrator,
+            // Keep this fixture independent of the goal-bound plan tools
+            // attached to normal Orchestrator/Worker chats.
+            crate::Role::Reviewer,
             "work".into(),
-            crate::RunConfig {
-                project_root: Some(project.clone()),
-                conversation: true,
-                interactive: true,
-                keep_alive: true,
-                ..Default::default()
-            },
+            config.clone(),
         )
         .unwrap();
     f.old.model.entered.notified().await;
@@ -456,6 +571,15 @@ async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
             },
         )
         .await;
+    let bus = Arc::new(event_bus::EventBus::new(256));
+    f.runtime = AgentRuntime::new(bus, executor, Arc::new(ArchiveModel(f.old.model.clone())))
+        .with_run_store(RunStore::open(&f.old.config, f.old._storage.handle()).unwrap());
+    (f, run, thread, seal, config)
+}
+
+#[tokio::test]
+async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
+    let (f, run, thread, seal, _) = captured_archived_waiting().await;
     let boot = f.boot(&f.runtime, 2);
     let storage_boot = boot.storage_evidence().clone();
     let readback_seal = f
@@ -513,6 +637,114 @@ async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
     drop(reservation);
     f.runtime.cancel(run).unwrap();
     assert!(f.runtime.retained_waiting_family("cold-archive").is_empty());
+}
+
+#[tokio::test]
+async fn cold_waiting_rechecks_archive_at_full_activation_and_runs_after_unarchive() {
+    let (f, run, thread, seal, config) = captured_archived_waiting().await;
+    let boot = f.boot(&f.runtime, 2);
+    f.runtime.adopt_clean_restart(boot, seal).unwrap();
+    let plan = f.runtime.recovery_plan().unwrap();
+    assert_eq!(plan.components.len(), 1);
+    let component = &plan.components[0];
+    let write_archive = {
+        let writer = f.old._storage.handle();
+        let thread = thread.clone();
+        move |archived, revision| {
+            writer
+                .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                    thread_id: thread.thread_id.clone(),
+                    root_run_id: Some(thread.root_run_id.clone()),
+                    project_id: Some(thread.project_id.clone()),
+                    project_root: Some(thread.project_root.clone()),
+                    archived: Some(archived),
+                    archive_revision: revision,
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+    };
+    let (startup, root) = f.startup();
+    assert!(
+        f.runtime
+            .prepare_component(component, startup, &root)
+            .is_err()
+    );
+    assert!(f.db().recovery_claims().unwrap().is_empty());
+    write_archive(false, 2);
+    let (startup, root) = f.startup();
+    let mut paused = f
+        .runtime
+        .prepare_component(component, startup, &root)
+        .unwrap();
+    let claim = paused.claim().clone();
+    let authority = || crate::CurrentRecoveryAuthority {
+        members: BTreeMap::from([(run, config.clone())]),
+    };
+    f.runtime
+        .restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    let rearchive = write_archive.clone();
+    f.runtime.on_execution(
+        crate::runtime::HookPoint::RecoveryBeforeActivation,
+        &f.runtime.execution_snapshot(run).unwrap(),
+        move || rearchive(true, 3),
+    );
+    let reservation = f
+        .runtime
+        .reserve_automatic_activation(&component.manifest_id)
+        .unwrap();
+    let Err(rejected) = f
+        .runtime
+        .activate_component(paused, authority(), reservation)
+    else {
+        panic!("archived Waiting became runnable");
+    };
+    assert!(
+        rejected
+            .to_string()
+            .contains("requires current unarchived authority"),
+        "{rejected}"
+    );
+    drop(rejected);
+    assert_eq!(
+        f.db().recovery_claims().unwrap(),
+        std::slice::from_ref(&claim)
+    );
+    assert!(f.runtime.list_agents().is_empty());
+    assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
+    write_archive(false, 4);
+    let (startup, root) = f.startup();
+    let proof = f
+        .old
+        ._storage
+        .handle()
+        .validate_prepared_claim(claim.claim_id.clone(), &startup, &root)
+        .unwrap();
+    let mut paused = f
+        .runtime
+        .adopt_prepared_claim(proof, startup, &root, &authority())
+        .unwrap();
+    f.runtime
+        .restore_relations_and_continuations(&mut paused)
+        .unwrap();
+    let reservation = f
+        .runtime
+        .reserve_automatic_activation(&component.manifest_id)
+        .unwrap();
+    let (runs, active) = f
+        .runtime
+        .activate_component(paused, authority(), reservation)
+        .unwrap();
+    assert_eq!(runs, [run]);
+    active.release();
+    f.runtime
+        .send_message(run, "after unarchive".into())
+        .unwrap();
+    f.old.model.entered.notified().await;
+    assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 2);
+    f.runtime.cancel(run).unwrap();
+    f.runtime.wait(run).await.unwrap();
 }
 
 #[tokio::test]

@@ -150,9 +150,17 @@ seal. A fresh boot cannot recover the ACK merely by matching epoch/build.
 The resulting authority covers only pending manifests in that transaction.
 Claim preparation/reconstruction, FULL activation, restored follow-ups, tools
 evidence and archived-Waiting retention use this scoped gate. Activation and
-claim reconstruction repeat current capability/catalog checks. Passive archive
-publication still follows durable CAS/readback, with no executable claim or
-provider request. The existing graph-owned lane exclusion scan remains in place.
+claim reconstruction repeat current capability/catalog checks. Before a claim,
+FULL activation or passive retention, the writer also checks the live intents,
+snapshot headers and inputs of every pending component in the same transaction.
+A matching Prepared claim accounts for its own revision increment; Stop or
+other stale evidence quarantines the whole remaining cut, not just its component.
+Already disposed components can legitimately have changed their old intents.
+The writer permits executable recovery of an archived-at-capture Waiting root
+only with a newer, currently unarchived thread in the same authority scope.
+Passive archive publication follows durable CAS/readback, with no executable
+claim or provider request. The existing graph-owned lane exclusion scan remains
+in place.
 Cold never sets `has_planned_restart_handoff()`; physical handoff, planned boot
 progress and learning restoration keep their planned-only gates.
 
