@@ -135,7 +135,7 @@ fn a_project_lists_the_skills_its_messages_can_mention() {
 fn a_repository_skill_is_listed_for_its_project_only() {
     let world = world(1, "d");
     write_skill(
-        &world.project_root.join(".evorch/skills"),
+        &world.project_root.join(".agents/evorch/skills"),
         "repo-only",
         "in the repo",
     );

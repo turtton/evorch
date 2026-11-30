@@ -153,7 +153,7 @@ async fn preflight_checks_candidate_child_roles_before_starting_any_baseline() {
         toml::to_string(&config).unwrap(),
     )
     .unwrap();
-    let project_config = fixture.recorded.source.root().join(".evorch");
+    let project_config = fixture.recorded.source.root().join(".agents/evorch");
     std::fs::create_dir_all(&project_config).unwrap();
     std::fs::write(
         project_config.join("config.toml"),
@@ -1398,9 +1398,9 @@ async fn the_project_layer_is_read_from_the_rebuilt_start_not_the_live_checkout(
     )
     .unwrap();
     let live_root = fixture.recorded.source.root();
-    std::fs::create_dir_all(live_root.join(".evorch")).unwrap();
+    std::fs::create_dir_all(live_root.join(".agents/evorch")).unwrap();
     std::fs::write(
-        live_root.join(".evorch/config.toml"),
+        live_root.join(".agents/evorch/config.toml"),
         "role_profile = 'post_capture'\n",
     )
     .unwrap();

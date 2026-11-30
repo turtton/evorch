@@ -848,7 +848,7 @@ fn benchmark_through_the_cli_records_replays_and_reports_without_touching_the_se
     ]);
     let work = install.home.join("benchmark");
     let fixture = work.join("fixture");
-    std::fs::create_dir_all(fixture.join(".evorch")).unwrap();
+    std::fs::create_dir_all(fixture.join(".agents/evorch")).unwrap();
     std::fs::write(fixture.join("answer.txt"), "initial checkpoint contents").unwrap();
     std::fs::write(fixture.join("verify.sh"), "grep -qx good answer.txt\n").unwrap();
     std::fs::write(fixture.join(".gitignore"), "ignored.txt\n").unwrap();

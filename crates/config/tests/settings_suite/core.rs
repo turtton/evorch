@@ -14,9 +14,9 @@ fn core_and_web_are_opt_in_trusted_settings_and_strictly_typed() {
     assert_eq!(defaults.web.port, 7878);
     assert_eq!(defaults.core.idle_grace_secs, 60);
     std::fs::create_dir_all(dir.path().join("user")).unwrap();
-    std::fs::create_dir_all(dir.path().join("project/.evorch")).unwrap();
+    std::fs::create_dir_all(dir.path().join("project/.agents/evorch")).unwrap();
     std::fs::write(
-        dir.path().join("project/.evorch/config.toml"),
+        dir.path().join("project/.agents/evorch/config.toml"),
         "[web]\nenabled = true\n",
     )
     .unwrap();
@@ -44,14 +44,14 @@ fn restart_allowlist_is_local_file_only_and_reloaded() {
     let user = dir.path().join("user");
     let project = dir.path().join("project");
     std::fs::create_dir_all(&user).unwrap();
-    std::fs::create_dir_all(project.join(".evorch")).unwrap();
+    std::fs::create_dir_all(project.join(".agents/evorch")).unwrap();
     std::fs::write(
         user.join("config.toml"),
         "[core.restart.targets.next]\npath='/local/core'\n",
     )
     .unwrap();
     std::fs::write(
-        project.join(".evorch/config.toml"),
+        project.join(".agents/evorch/config.toml"),
         "[core.restart.targets.next]\npath='/project/injected'\n",
     )
     .unwrap();

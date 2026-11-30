@@ -916,7 +916,7 @@ async fn the_shown_models_and_the_approved_digest_follow_the_rebuilt_start_and_e
     let before = shown_summary(&fixture, None).await;
 
     // When: the live checkout selects a role profile after the thread's start was recorded.
-    let live = fixture.project().join(".evorch");
+    let live = fixture.project().join(".agents/evorch");
     std::fs::create_dir_all(&live).unwrap();
     std::fs::write(live.join("config.toml"), "role_profile = 'post_capture'\n").unwrap();
     let after = shown_summary(&fixture, None).await;
