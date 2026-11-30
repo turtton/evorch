@@ -194,6 +194,18 @@ pub async fn finish(
         tracer.exited(),
     )
     .await?;
+    let helper = guard["identity"]["pid"]
+        .as_i64()
+        .ok_or_else(|| io::Error::other("guard PID missing"))?;
+    let root = guard["target_root"]
+        .as_i64()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::other("guard root PID missing or invalid"))?;
+    let trace = fs::read_to_string(prefix.with_extension(helper.to_string()))?;
+    let reap = report_reap_order(cell, helper, root, &trace, |value| {
+        super::evidence::emit(cell, "reap-order", value)
+    });
     if let Some(worker) = worker {
         let tids = assert_no_process_spawn(prefix, worker, true)?;
         let logs = read_logs(prefix)?;
@@ -217,17 +229,40 @@ pub async fn finish(
             &serde_json::json!({"worker_pid":worker,"tracer":tracer.identity,"trace":trace}),
         )?;
     }
-    let helper = guard["identity"]["pid"]
-        .as_i64()
-        .ok_or_else(|| io::Error::other("guard PID missing"))?;
-    let root = guard["target_root"]
-        .as_i64()
-        .ok_or_else(|| io::Error::other("guard root missing"))?;
-    let trace = fs::read_to_string(prefix.with_extension(helper.to_string()))?;
+    reap
+}
+
+fn report_reap_order(
+    cell: &str,
+    helper: i64,
+    root: i32,
+    trace: &str,
+    report: impl FnOnce(&serde_json::Value) -> io::Result<()>,
+) -> io::Result<()> {
+    report(&serde_json::json!({"helper_pid":helper,"root_pid":root,"trace":trace}))?;
     let lines: Vec<_> = trace.lines().collect();
+    let call = format!("wait4({root},");
+    let mut unfinished = false;
     let reap = lines
         .iter()
-        .position(|line| line.starts_with(&format!("wait4({root},")))
+        .position(|line| {
+            let matches_root = if line.starts_with("<... wait4 resumed>") {
+                std::mem::take(&mut unfinished)
+            } else if line.starts_with("wait4(") {
+                let matches_root = line.starts_with(&call);
+                unfinished = matches_root && line.ends_with("<unfinished ...>");
+                matches_root
+            } else {
+                false
+            };
+            // The guard's final waitpid uses options 0, not a wait that can
+            // report a stop/continue as a successful wait for this PID.
+            matches_root
+                && line
+                    .rsplit_once(" = ")
+                    .is_some_and(|(args, _)| args.trim_end().ends_with(", 0, NULL)"))
+                && call_result(line) == Some(root)
+        })
         .ok_or_else(|| io::Error::other("guard has no final root reap"))?;
     let signal = format!("kill(-{root}, SIGKILL)");
     check(
@@ -248,11 +283,65 @@ pub async fn finish(
             "PTY hangup raced the owner-death observation",
         )?;
     }
-    super::evidence::emit(
-        cell,
-        "reap-order",
-        &serde_json::json!({"helper_pid":helper,"root_pid":root,"trace":trace}),
-    )
+    Ok(())
+}
+
+pub fn reap_control() -> io::Result<()> {
+    const KILL: &str = "kill(-42, SIGKILL) = 0\n";
+    const REAP: &str = "wait4(42, [{WIFSIGNALED(s) && WTERMSIG(s) == SIGKILL}], 0, NULL) = 42\n";
+    const ECHILD: &str = "wait4(42, 0x123, 0, NULL) = -1 ECHILD (No child processes)\n";
+    let cases = [
+        ("ECHILD", format!("{KILL}{ECHILD}"), false),
+        ("earlier failed wait", format!("{ECHILD}{KILL}{REAP}"), true),
+        (
+            "zero return",
+            format!("{KILL}wait4(42, [], WNOHANG, NULL) = 0\n"),
+            false,
+        ),
+        (
+            "wrong return PID",
+            format!("{KILL}wait4(42, NULL, 0, NULL) = 43\n"),
+            false,
+        ),
+        (
+            "unfinished",
+            format!("{KILL}wait4(42, <unfinished ...>\n"),
+            false,
+        ),
+        (
+            "resumed",
+            format!("{KILL}wait4(42, <unfinished ...>\n<... wait4 resumed>NULL, 0, NULL) = 42\n"),
+            true,
+        ),
+        (
+            "orphan resume",
+            format!("{KILL}<... wait4 resumed>NULL, 0, NULL) = 42\n"),
+            false,
+        ),
+        (
+            "stop",
+            format!(
+                "{KILL}wait4(42, [{{WIFSTOPPED(s) && WSTOPSIG(s) == SIGSTOP}}], WUNTRACED, NULL) = 42\n"
+            ),
+            false,
+        ),
+        ("signal after reap", format!("{KILL}{REAP}{KILL}"), false),
+    ];
+    let mut failures = Vec::new();
+    for (case, trace, valid) in cases {
+        let mut saved = None;
+        let result = report_reap_order("shell", 77, 42, &trace, |value| {
+            saved = Some(value.clone());
+            Ok(())
+        });
+        if result.is_ok() != valid {
+            failures.push(format!("{case}: unexpected verdict {result:?}"));
+        }
+        if !saved.is_some_and(|value| value["trace"] == trace) {
+            failures.push(format!("{case}: raw trace not saved"));
+        }
+    }
+    check(failures.is_empty(), failures.join("; "))
 }
 
 /// Fixture body (`--thread-fixture <spawn|thread> js-worker`): only a thread
