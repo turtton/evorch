@@ -91,6 +91,8 @@ pub struct Shared {
     /// Changes with the selected project/thread, even if the user returns to
     /// the same conversation before the connection drains its queue.
     pub conversation_selection_epoch: u64,
+    /// The conversation to refresh alongside a replacement projection.
+    pub selected_thread: Option<ThreadId>,
     /// What the window says until the first projection is in (see `launch_progress`).
     pub launch: launch_progress::LaunchProgress,
     /// The branch being created from a completed turn, and why the last one was refused.
@@ -784,6 +786,7 @@ fn apply_navigation(
     if previous.0 != *project || previous.1 != *selected {
         shared.conversation_selection_epoch += 1;
     }
+    shared.selected_thread.clone_from(selected);
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }

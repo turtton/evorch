@@ -4,6 +4,8 @@
 mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
+#[cfg(test)]
+mod history_refresh_tests;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -179,7 +181,7 @@ pub async fn snapshot(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
 ) -> Result<Cache, String> {
-    snapshot_delivering(client, subscription)
+    snapshot_delivering(client, subscription, None)
         .await
         .map(|(cache, _)| cache)
         .map_err(|fault| fault.to_string())
@@ -216,11 +218,70 @@ impl From<&str> for SnapshotFault {
     }
 }
 
+#[derive(Default)]
+struct SnapshotEvents {
+    frames: Vec<EventEnvelope>,
+    bytes: usize,
+}
+
+impl SnapshotEvents {
+    fn buffer(&mut self, event: EventEnvelope) -> Result<(), SnapshotFault> {
+        if event.event.ends_subscription() {
+            self.frames.push(event);
+            return Err(SnapshotFault::Ended(std::mem::take(&mut self.frames)));
+        }
+        self.bytes += serde_json::to_vec(&event).map_err(|e| e.to_string())?.len();
+        if self.frames.len() >= SNAPSHOT_BUFFER_EVENTS || self.bytes > SNAPSHOT_BUFFER_BYTES {
+            return Err("snapshot event buffer overflow; resync required".into());
+        }
+        self.frames.push(event);
+        Ok(())
+    }
+
+    async fn query(
+        &mut self,
+        client: &WorkbenchClient,
+        stream: &mut Subscription,
+        query: Query,
+    ) -> Result<Result<QueryReply, ClientError>, SnapshotFault> {
+        let query = client.query(query);
+        tokio::pin!(query);
+        loop {
+            tokio::select! {
+                biased;
+                event = stream.next() => {
+                    self.buffer(event.ok_or("subscription ended while reading the session")?)?;
+                }
+                reply = &mut query => return Ok(reply),
+            }
+        }
+    }
+}
+
+fn history_query(
+    thread: ThreadId,
+    run: Option<RunId>,
+    cursor: Option<workbench_protocol::ids::PageCursor>,
+) -> Query {
+    Query::Conversation(ConversationQuery::ReadCommittedHistory(
+        ReadCommittedHistory {
+            thread,
+            run,
+            direction: HistoryDirection::Backward,
+            page: PageRequest {
+                cursor,
+                ..Default::default()
+            },
+        },
+    ))
+}
+
 /// [`snapshot`], and the events that arrived while it was being read and apply
 /// after it (the features rebuild from them).
 async fn snapshot_delivering(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
+    history: Option<&ThreadId>,
 ) -> Result<(Cache, Vec<UiEvent>), SnapshotFault> {
     let started = subscription.started().clone();
     let mut cache = Cache::default();
@@ -228,8 +289,7 @@ async fn snapshot_delivering(
         return Err("snapshot was required but the core returned replay".into());
     };
     let mut page = started.initial_page.ok_or("snapshot has no initial page")?;
-    let mut buffered = Vec::<EventEnvelope>::new();
-    let mut bytes = 0;
+    let mut buffered = SnapshotEvents::default();
     let mut visited = BTreeSet::new();
     loop {
         for item in page.items {
@@ -241,50 +301,17 @@ async fn snapshot_delivering(
         if !visited.insert(cursor.to_string()) {
             return Err("snapshot cursor repeated".into());
         }
-        let next = client.query(Query::Projection(ProjectionQuery::ReadSnapshot(
-            ReadSnapshot {
-                snapshot_id: id.clone(),
-                page: PageRequest {
-                    cursor: Some(cursor),
-                    ..Default::default()
-                },
+        let query = Query::Projection(ProjectionQuery::ReadSnapshot(ReadSnapshot {
+            snapshot_id: id.clone(),
+            page: PageRequest {
+                cursor: Some(cursor),
+                ..Default::default()
             },
-        )));
-        tokio::pin!(next);
-        let reply = loop {
-            tokio::select! {
-                reply = &mut next => match reply {
-                    Ok(reply) => break reply,
-                    Err(error) => {
-                        // The query fails when the connection closes, and the core's
-                        // goodbye was queued before that: read it before reporting
-                        // the failure, as the select may have chosen this branch.
-                        while let Ok(Some(event)) =
-                            tokio::time::timeout(std::time::Duration::ZERO, subscription.next()).await
-                        {
-                            let ends = event.event.ends_subscription();
-                            buffered.push(event);
-                            if ends {
-                                return Err(SnapshotFault::Ended(buffered));
-                            }
-                        }
-                        return Err(SnapshotFault::Failed(error.to_string()));
-                    }
-                },
-                event = subscription.next() => {
-                    let event = event.ok_or("subscription ended while paging snapshot")?;
-                    if event.event.ends_subscription() {
-                        buffered.push(event);
-                        return Err(SnapshotFault::Ended(buffered));
-                    }
-                    bytes += serde_json::to_vec(&event).map_err(|e| e.to_string())?.len();
-                    if buffered.len() >= SNAPSHOT_BUFFER_EVENTS || bytes > SNAPSHOT_BUFFER_BYTES {
-                        return Err("snapshot event buffer overflow; resync required".into());
-                    }
-                    buffered.push(event);
-                }
-            }
-        };
+        }));
+        let reply = buffered
+            .query(client, subscription, query)
+            .await?
+            .map_err(|error| error.to_string())?;
         match reply {
             QueryReply::Projection(ProjectionReply::Snapshot(snapshot))
                 if snapshot.snapshot_id == id && snapshot.high_water == started.high_water =>
@@ -294,9 +321,29 @@ async fn snapshot_delivering(
             _ => return Err("snapshot cut changed while paging".into()),
         }
     }
+    // The snapshot has no messages. Keep the previous view on screen until this
+    // first page settles, but never copy its messages, bodies or cursors into the
+    // new cut: a resync may follow a deletion or a rewrite.
+    if let Some(thread) = history.filter(|thread| cache.threads.contains_key(thread.as_str())) {
+        let reply = buffered
+            .query(
+                client,
+                subscription,
+                history_query(thread.clone(), None, None),
+            )
+            .await?;
+        match reply {
+            Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => {
+                cache.history_page(thread.as_str(), page, false);
+            }
+            _ => cache.history_failed(thread.as_str()),
+        }
+    }
     cache.at(started.high_water);
     let mut delivered = Vec::new();
-    for event in buffered {
+    // The page can already include some of the committed events. Apply these after
+    // the replacement page so their identities are upserted, not overwritten by it.
+    for event in buffered.frames {
         if !cache.event_delivering(event, |event| delivered.push(event.clone())) {
             return Err("snapshot epoch changed; resync required".into());
         }
@@ -421,15 +468,16 @@ pub async fn serve(
                 Some(opened) => Ok(opened),
                 None => {
                     launch_progress::note(&shared, &ctx, LaunchProgress::reading_state);
-                    open_session(&client).await
+                    open_session(&client, history_to_restore(&shared).as_ref()).await
                 }
             };
-            let mut stream = match opened {
+            let (mut stream, prefetched_history) = match opened {
                 Ok(Opened {
                     stream,
                     capabilities,
                     cache,
                     delivered,
+                    history,
                 }) => {
                     update(&shared, &ctx, |s| {
                         s.begin_session(cache, capabilities, &delivered, std::mem::take(&mut held));
@@ -438,7 +486,10 @@ pub async fn serve(
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
                     ended_by = None;
-                    stream
+                    if let Some(thread) = &history {
+                        queue::read_receipts(&client, &shared, &ctx, thread.clone()).await;
+                    }
+                    (stream, history)
                 }
                 Err(failure @ (OpenFailed::Subscribe(_) | OpenFailed::Snapshot(_))) => {
                     let (stage, error) = match failure {
@@ -528,14 +579,25 @@ pub async fn serve(
                             }
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
                             Action::History(thread, run, older) => {
+                                let id = run.as_ref().map_or(thread.as_str(), RunId::as_str);
                                 let cursor = if older {
-                                    let state = shared.lock().unwrap();
-                                    match &run { None => state.cache.older.get(thread.as_str()), Some(run) => state.cache.run_older.get(run.as_str()) }.cloned().flatten()
-                                } else { None };
-                                let reply = client.query(Query::Conversation(ConversationQuery::ReadCommittedHistory(ReadCommittedHistory {
-                                    thread: thread.clone(), run: run.clone(), direction: HistoryDirection::Backward,
-                                    page: PageRequest { cursor, ..Default::default() },
-                                }))).await;
+                                    let mut state = shared.lock().unwrap();
+                                    if !state.cache.older_loading(id) { continue; }
+                                    let cursor = match &run { None => state.cache.older.get(id), Some(_) => state.cache.run_older.get(id) }.cloned().flatten();
+                                    if cursor.is_none() {
+                                        state.cache.older_not_asked(id);
+                                        continue;
+                                    }
+                                    cursor
+                                } else {
+                                    // A first read queued for the old cut cannot replace the
+                                    // page we already fetched for this one. A new request is
+                                    // marked loading by enqueue (including an explicit retry).
+                                    if run.is_none() && prefetched_history.as_ref() == Some(&thread)
+                                        && !shared.lock().unwrap().cache.history_loading(id) { continue; }
+                                    None
+                                };
+                                let reply = client.query(history_query(thread.clone(), run.clone(), cursor)).await;
                                 match reply {
                                     Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => update(&shared, &ctx, |s| match &run { None => s.cache.history_page(thread.as_str(), page, older), Some(run) => s.cache.run_history_page(run.as_str(), page, older) }),
                                     other => update(&shared, &ctx, |s| {
@@ -807,6 +869,8 @@ struct Opened {
     capabilities: Vec<workbench_protocol::handshake::Capability>,
     cache: Cache,
     delivered: Vec<UiEvent>,
+    /// The selected thread whose history already settled while opening the cut.
+    history: Option<ThreadId>,
 }
 
 enum OpenFailed {
@@ -819,7 +883,25 @@ enum OpenFailed {
     Ended(Vec<EventEnvelope>),
 }
 
-async fn open_session(client: &WorkbenchClient) -> Result<Opened, OpenFailed> {
+fn history_to_restore(shared: &Arc<Mutex<Shared>>) -> Option<ThreadId> {
+    let shared = shared.lock().unwrap();
+    shared
+        .selected_thread
+        .as_ref()
+        .filter(|thread| {
+            shared
+                .cache
+                .history
+                .get(thread.as_str())
+                .is_some_and(|messages| !messages.is_empty())
+        })
+        .cloned()
+}
+
+async fn open_session(
+    client: &WorkbenchClient,
+    history: Option<&ThreadId>,
+) -> Result<Opened, OpenFailed> {
     let mut stream = client
         .subscribe(Subscribe {
             scope: SubscriptionScope::All,
@@ -828,17 +910,21 @@ async fn open_session(client: &WorkbenchClient) -> Result<Opened, OpenFailed> {
         .await
         .map_err(|e| OpenFailed::Subscribe(e.to_string()))?;
     let capabilities = client.server_hello().capabilities.clone();
-    let (cache, delivered) = snapshot_delivering(client, &mut stream)
+    let (cache, delivered) = snapshot_delivering(client, &mut stream, history)
         .await
         .map_err(|fault| match fault {
             SnapshotFault::Failed(error) => OpenFailed::Snapshot(error),
             SnapshotFault::Ended(events) => OpenFailed::Ended(events),
         })?;
+    let history = history
+        .filter(|thread| !cache.want_history(thread.as_str()))
+        .cloned();
     Ok(Opened {
         stream,
         capabilities,
         cache,
         delivered,
+        history,
     })
 }
 
@@ -883,12 +969,15 @@ async fn wait_for_successor(
                 s.status = text::reconnect(view.stage, view.remaining);
             });
         },
-        |core| async move {
-            let core_launcher::ConnectedCore { client, endpoint } = core;
-            match open_session(&client).await {
-                Ok(opened) => Ok((core_launcher::ConnectedCore { client, endpoint }, opened)),
-                Err(OpenFailed::Subscribe(error) | OpenFailed::Snapshot(error)) => Err(error),
-                Err(OpenFailed::Ended(_)) => Err("the core ended the subscription".into()),
+        |core| {
+            let history = history_to_restore(shared);
+            async move {
+                let core_launcher::ConnectedCore { client, endpoint } = core;
+                match open_session(&client, history.as_ref()).await {
+                    Ok(opened) => Ok((core_launcher::ConnectedCore { client, endpoint }, opened)),
+                    Err(OpenFailed::Subscribe(error) | OpenFailed::Snapshot(error)) => Err(error),
+                    Err(OpenFailed::Ended(_)) => Err("the core ended the subscription".into()),
+                }
             }
         },
     );
