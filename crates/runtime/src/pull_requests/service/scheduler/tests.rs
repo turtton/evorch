@@ -1,8 +1,8 @@
 //! Fetch requests must survive until the right flight can serve them.
 
 use super::super::flight::FlightOutcome;
-use super::super::tests::{Process, World, enabled, key, open_passing, titled};
-use super::super::{ReviewRefresh, StageGate};
+use super::super::tests::{Process, REPOSITORY, World, enabled, key, open_passing, titled};
+use super::super::{DerivedThreadKind, ReviewRefresh, StageGate};
 use super::*;
 use crate::pull_requests::checkout::Checkout;
 use crate::pull_requests::{CheckoutResolution, FetchError, FetchGate, FetchedPullRequest};
@@ -396,6 +396,161 @@ async fn review_fetch_satisfies_a_registered_refresh_but_not_an_uncovered_link()
         inner.round().await;
         assert!(current_flight(inner).is_none());
     }
+}
+
+// The command that stored a link resumes only after the link was unlinked: the ended link is not
+// asked for again, so the plan that still lists it starts nothing.
+#[tokio::test(start_paused = true)]
+async fn a_late_registration_does_not_revive_a_link_that_has_ended() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("a", 1);
+    let first_answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let first = current_flight(inner).unwrap();
+    let finish = seal_fetch(inner, first_answer).await;
+
+    let (stored, resume) = pause_at(inner, Stage::LinkStored);
+    let (registered, _) = pause_at(inner, Stage::LinkRegistered);
+    let revision = process.state("b").lifecycle_revision;
+    let linking = tokio::spawn({
+        let service = process.service.clone();
+        async move {
+            service
+                .link("b", &format!("{REPOSITORY}#1"), revision)
+                .await
+                .unwrap()
+        }
+    });
+    stored.await.unwrap();
+    let late = process.state("b").active_link.unwrap();
+    let (planned, apply) = pause_at(inner, Stage::Planned);
+    let old_round = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.round().await }
+    });
+    planned.await.unwrap();
+    unlink(&process, &late).await;
+    resume.send(()).unwrap();
+    registered.await.unwrap();
+    linking.await.unwrap();
+
+    finish.send(()).unwrap();
+    wait_for_merged(&first).await;
+    apply.send(()).unwrap();
+    old_round.await.unwrap();
+    assert!(
+        current_flight(inner).is_none(),
+        "the ended link must not be fetched for"
+    );
+    assert_eq!(process.source.calls().len(), 1);
+}
+
+// The refresh was met by another thread's fetch between the round's decision and its start: that
+// fetch is the one the person asked for, and nothing more is started for it.
+#[tokio::test(start_paused = true)]
+async fn a_round_does_not_start_a_fetch_that_was_served_since_it_decided() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("a", 1);
+    process.link_directly("b", 1);
+    let first_answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let first = current_flight(inner).unwrap();
+    finish_fetch(&first, first_answer).await;
+    process.service.refresh("a").await.unwrap();
+
+    let (decided, start) = pause_at(inner, Stage::StartPlanned);
+    let round = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.round().await }
+    });
+    decided.await.unwrap();
+    let review_answer = process.source.push_gate(&key(1));
+    let review = review(&process, "b");
+    review_answer.arrived().await;
+    review_answer.release_ok(merged());
+    assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
+    start.send(()).unwrap();
+    round.await.unwrap();
+    assert!(
+        current_flight(inner).is_none(),
+        "the review's fetch served the refresh"
+    );
+    assert_eq!(process.source.calls().len(), 2);
+}
+
+// A child waiting for the pull request needs a fetch even when the threads' reason is gone.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_child_is_started_even_when_the_threads_reason_is_gone() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("a", 1);
+    let first_answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let first = current_flight(inner).unwrap();
+    finish_fetch(&first, first_answer).await;
+    process.service.refresh("a").await.unwrap();
+    let child_answer = process.source.push_gate(&key(1));
+    process
+        .service
+        .inherit("a", "c", DerivedThreadKind::Escalation)
+        .await
+        .unwrap();
+
+    let (decided, start) = pause_at(inner, Stage::StartPlanned);
+    let round = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.round().await }
+    });
+    decided.await.unwrap();
+    inner.lock().requests.clear();
+    start.send(()).unwrap();
+    round.await.unwrap();
+    let flight = current_flight(inner).expect("the child's wait is its own reason to fetch");
+    finish_fetch(&flight, child_answer).await;
+}
+
+// The inherited link was stored, and a flight that delivers to it started before the command
+// asked for its first fetch: that flight serves it.
+#[tokio::test(start_paused = true)]
+async fn an_inherited_link_served_by_a_running_flight_is_not_requested_again() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("p", 1);
+    let resolve_answer = process.source.push_gate(&key(1));
+    let review_answer = process.source.push_gate(&key(1));
+    process
+        .service
+        .inherit("p", "c", DerivedThreadKind::Escalation)
+        .await
+        .unwrap();
+    let (stored, resume) = pause_at(inner, Stage::LinkStored);
+    let (registered, _) = pause_at(inner, Stage::LinkRegistered);
+    inner.round().await;
+    resolve_answer.arrived().await;
+    resolve_answer.release_ok(open_passing(1));
+    stored.await.unwrap();
+    assert!(process.state("c").active_link.is_some());
+
+    let review = review(&process, "c");
+    let finish = seal_fetch(inner, review_answer).await;
+    let second = current_flight(inner).unwrap();
+    resume.send(()).unwrap();
+    registered.await.unwrap();
+    finish.send(()).unwrap();
+    wait_for_merged(&second).await;
+    assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
+    inner.round().await;
+    assert!(
+        current_flight(inner).is_none(),
+        "the review's flight already delivered to the inherited link"
+    );
+    assert_eq!(process.source.calls().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

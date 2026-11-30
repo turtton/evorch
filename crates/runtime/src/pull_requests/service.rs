@@ -227,6 +227,10 @@ pub(crate) struct State {
     /// request stays until a flight is started or joined that serves it, and is dropped only
     /// there (or when its link ends), never by a round that merely planned it.
     pub(crate) requests: HashSet<(Target, RequestReason)>,
+    /// For each thread, the newest of its links that was seen to end. A link made before it is
+    /// over, so a request that arrives late for it (its command resumed after the unlink) is
+    /// refused instead of reviving it.
+    ended: HashMap<String, u64>,
     /// Head attribution is intentionally process-local (restart means unknown).
     attribution: policy::Attribution,
     /// In-flight log preparation; never a second delivery queue.
@@ -264,6 +268,39 @@ impl State {
         });
     }
 
+    /// A flight of `key` that is under way takes `interests` and, with them, what it serves.
+    pub(crate) fn join_flight(
+        &mut self,
+        key: &PullRequestKey,
+        flight: &Flight,
+        interests: Vec<Interest>,
+    ) {
+        flight.join(interests);
+        self.settle_requests(key, flight);
+    }
+
+    /// Registers a request unless its link is already over.
+    fn register(&mut self, target: Target, reason: RequestReason) {
+        let over = self
+            .ended
+            .get(&target.thread_id)
+            .is_some_and(|ended| target.link_id <= *ended);
+        if !over {
+            self.requests.insert((target, reason));
+        }
+    }
+
+    /// Asks for the first fetch of a link, unless a flight that is under way already serves it.
+    pub(crate) fn request_initial_link(&mut self, target: Target) {
+        let covered = self
+            .flights
+            .get(&target.key)
+            .is_some_and(|flight| flight.covers(target.clone()));
+        if !covered {
+            self.register(target, RequestReason::InitialLink);
+        }
+    }
+
     /// Whether any request was made for one of `targets`.
     fn requested(&self, targets: &[Target]) -> bool {
         self.requests
@@ -274,6 +311,8 @@ impl State {
     fn forget_requests_of(&mut self, link: &storage::pull_requests::PullRequestLink) {
         let ended = Target::of(link);
         self.requests.retain(|(target, _)| *target != ended);
+        let newest = self.ended.entry(ended.thread_id).or_default();
+        *newest = (*newest).max(ended.link_id);
     }
 }
 
@@ -294,6 +333,15 @@ pub(crate) enum Stage {
     /// An asynchronous PR preparation has released its single-flight slot.
     #[cfg(test)]
     PrPreparationFinished,
+    /// A link is stored and its command has not yet asked for its first fetch.
+    #[cfg(test)]
+    LinkStored,
+    /// A link's first fetch was asked for.
+    #[cfg(test)]
+    LinkRegistered,
+    /// The scheduler found what to start and has not yet registered the flights.
+    #[cfg(test)]
+    StartPlanned,
 }
 
 #[cfg(test)]
@@ -421,11 +469,6 @@ impl Inner {
         self.wake.notify_one();
     }
 
-    pub(crate) fn request(&self, target: Target, reason: RequestReason) {
-        self.lock().requests.insert((target, reason));
-        self.wake.notify_one();
-    }
-
     /// Pins the parent's active link for `child_thread_id`. Blocks on the database.
     pub(crate) fn pin_inheritance(
         &self,
@@ -532,6 +575,8 @@ impl Inner {
                 Ok(receipt)
             })
             .await??;
+        #[cfg(test)]
+        self.wait_at_stage(Stage::LinkStored).await;
         {
             let mut state = self.lock();
             let link = &receipt.link;
@@ -543,16 +588,11 @@ impl Inner {
             }
             // A round can see the stored link before this command resumes. If its flight
             // already serves this link, don't queue another fetch that could outlive it.
-            let target = Target::of(link);
-            let covered = state
-                .flights
-                .get(&link.key)
-                .is_some_and(|flight| flight.covers(target.clone()));
-            if !covered {
-                state.requests.insert((target, RequestReason::InitialLink));
-            }
+            state.request_initial_link(Target::of(link));
         }
         self.wake.notify_one();
+        #[cfg(test)]
+        self.wait_at_stage(Stage::LinkRegistered).await;
         Ok(receipt)
     }
 
@@ -850,9 +890,7 @@ impl PullRequestService {
             if let Some(flight) = state.flights.get(&link.key) {
                 flight.request_refresh();
             } else {
-                state
-                    .requests
-                    .insert((Target::of(&link), RequestReason::ExplicitRefresh));
+                state.register(Target::of(&link), RequestReason::ExplicitRefresh);
             }
         }
         inner.wake.notify_one();

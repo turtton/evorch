@@ -2,7 +2,7 @@
 //! the commit, and the delivery to the threads that are still entitled to it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use event_bus::{Event, PullRequestChangedField, PullRequestEvent, PullRequestFetchStatus};
@@ -14,7 +14,7 @@ use storage::pull_requests::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{Inner, KeyState, PullRequestError, RequestReason, Stage};
+use super::{Inner, KeyState, PullRequestError, Stage, State};
 use crate::pull_requests::checkout::{CheckoutMiss, CheckoutResolution};
 use crate::pull_requests::diff::{self, FactsChange};
 use crate::pull_requests::{FetchError, FetchedPullRequest};
@@ -157,17 +157,38 @@ impl Inner {
         key: PullRequestKey,
         interests: Vec<Interest>,
     ) -> Arc<Flight> {
-        let mut state = self.lock();
+        let state = self.lock();
+        self.start_locked(state, key, interests)
+    }
+
+    /// [`Self::start_or_join`] when `wanted` still holds. It is judged under the state lock that
+    /// registers the flight, so nothing can change between the judgement and the start.
+    pub(crate) fn start_if(
+        self: &Arc<Self>,
+        key: PullRequestKey,
+        interests: Vec<Interest>,
+        wanted: impl FnOnce(&State) -> bool,
+    ) -> Option<Arc<Flight>> {
+        let state = self.lock();
+        if !wanted(&state) {
+            return None;
+        }
+        Some(self.start_locked(state, key, interests))
+    }
+
+    fn start_locked(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, State>,
+        key: PullRequestKey,
+        interests: Vec<Interest>,
+    ) -> Arc<Flight> {
         if *self.shutdown.borrow() {
             let flight = Arc::new(Flight::new(interests));
             flight.outcome.send_replace(Some(FlightOutcome::Discarded));
             return flight;
         }
-        // Requests are settled here, under the same lock that registers or joins the flight, so
-        // a request is dropped only when this flight really serves it.
         if let Some(flight) = state.flights.get(&key).cloned() {
-            flight.join(interests);
-            state.settle_requests(&key, &flight);
+            state.join_flight(&key, &flight, interests);
             return flight;
         }
         let flight = Arc::new(Flight::new(interests));
@@ -732,7 +753,12 @@ impl Inner {
                     })
                     .await??;
                 if let InheritanceResolution::Applied { link, .. } = &resolution {
-                    self.request(Target::of(link), RequestReason::InitialLink);
+                    #[cfg(test)]
+                    self.wait_at_stage(Stage::LinkStored).await;
+                    self.lock().request_initial_link(Target::of(link));
+                    self.wake.notify_one();
+                    #[cfg(test)]
+                    self.wait_at_stage(Stage::LinkRegistered).await;
                 }
                 Ok(resolution)
             }
