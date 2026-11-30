@@ -383,6 +383,15 @@ fn collect_spans<'a>(
     let mut offset = 0;
     while let Some((start, matched)) = matcher(text, offset) {
         let end = start + matched.len();
+        // A boundary-confirmed spelling is also sensitive where it occurred
+        // earlier inside a word. Visit the preceding window only once.
+        for (relative, _) in text[offset..end].match_indices(matched) {
+            let earlier = offset + relative;
+            if earlier == start {
+                break;
+            }
+            spans.push((earlier, earlier + matched.len(), rule));
+        }
         spans.push((start, end, rule));
         offset = end;
     }
@@ -798,6 +807,28 @@ fn json_escaped_known_values_are_protected_in_console_text() {
 
 #[cfg(test)]
 #[test]
+fn a_confirmed_shape_also_masks_the_earlier_identical_spelling() {
+    let guard = SecretRedactor::with_known_values([]);
+    let sample = ["gh", "p_", &"G".repeat(36)].concat();
+    let word = format!("word{sample}");
+    let rule = SecretRule::ApiKeyShape("github-token");
+    assert_eq!(guard.detect(&word), None);
+    assert!(guard.redact(&word).text == word);
+
+    let input = format!("{word} other {sample}!");
+    let expected = "word[REDACTED:github-token] other [REDACTED:github-token]!";
+    assert_eq!(guard.detect(&input), Some(rule));
+    assert!(
+        guard.redact(&input).text == expected,
+        "a confirmed spelling was left visible earlier in the result"
+    );
+    assert_eq!(guard.redaction_counts(&input), [(rule, 2)]);
+    let shown = guard.redact_streaming_after(&input, "word".len() + 5);
+    assert!(shown.text == " other [REDACTED:github-token]!" && shown.count == 2);
+}
+
+#[cfg(test)]
+#[test]
 fn token_shapes_use_the_same_escaped_boundary_for_detection_and_replacement() {
     let guard = SecretRedactor::with_known_values([]);
     let github = ["gh", "p_", &"G".repeat(36)].concat();
@@ -831,14 +862,13 @@ fn token_shapes_use_the_same_escaped_boundary_for_detection_and_replacement() {
             assert!(guard.detect(&input).is_none() && guard.redaction_counts(&input).is_empty());
             assert!(guard.redact(&input).text == input);
         }
-        // Do not rediscover an earlier identical spelling with a false boundary.
+        // Once the spelling is confirmed at a valid boundary, mask its earlier copy too.
         let input = format!(r"word{sample} \n{sample}\t{sample}\u001F{sample}!");
-        let expected = format!(r"word{sample} \n{marker}\t{marker}\u001F{marker}!");
+        let expected = format!(r"word{marker} \n{marker}\t{marker}\u001F{marker}!");
         assert!(guard.redact(&input).text == expected);
-        assert_eq!(guard.redaction_counts(&input), [(rule, 3)]);
+        assert_eq!(guard.redaction_counts(&input), [(rule, 4)]);
     }
-    // A fixed-length match ending immediately before another prefix is not a
-    // new word boundary, even though the scanner resumes at that offset.
+    // Without a delimiter the two bodies form one continuous match.
     let access_key = ["AK", "IA", &"A".repeat(16)].concat();
     let input = format!("{access_key}{access_key}");
     assert_eq!(guard.redact(&input).count, 1);
