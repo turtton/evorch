@@ -436,10 +436,12 @@ pub(crate) fn runs_of_thread(
     //
     // A saved context links to its children through `run_contexts`. An unsaved run is
     // known only from the usage ledger, which holds one row per request, so a delegated
-    // run appears many times. The ledger is therefore not joined row by row: a cursor
-    // row (`kind` 1) stands for the children of `run_id` up to `last`, and each step
-    // seeks the next larger child in `idx_usage_requests_parent`, emitting it as a
-    // tree row (`kind` 0). The work follows the number of runs, not of requests.
+    // run appears many times. The ledger is therefore not joined row by row: the distinct
+    // children of a run are listed by seeking the next larger `run_id` under its
+    // `parent_run_id` in `idx_usage_requests_parent_run`, so the work follows the number
+    // of runs, not of requests. The children of a run are queued together, in the place
+    // the row join queued them, so a run reached at the same depth from different roots
+    // keeps the root it always had.
     let mut statement = conn.prepare_cached(
         "WITH RECURSIVE seed(run_id, root_run_id, depth) AS (\
              SELECT run_id, root_run_id, depth FROM thread_runs WHERE thread_id = ?1 \
@@ -449,23 +451,26 @@ pub(crate) fn runs_of_thread(
              AND substr(name, 6 + instr(substr(name, 6), ':')) = ?1 \
              UNION SELECT root_run_id, root_run_id, 0 FROM threads \
              WHERE thread_id = ?1 AND root_run_id IS NOT NULL\
-         ), tree(run_id, root_run_id, depth, kind, last) AS (\
-             SELECT run_id, root_run_id, depth, 0, NULL FROM seed \
-             UNION SELECT c.run_id, tree.root_run_id, tree.depth + 1, 0, NULL \
+         ), tree(run_id, root_run_id, depth) AS (\
+             SELECT run_id, root_run_id, depth FROM seed \
+             UNION SELECT c.run_id, tree.root_run_id, tree.depth + 1 \
              FROM run_contexts c JOIN tree ON c.parent_run_id = tree.run_id \
-             WHERE tree.kind = 0 AND tree.depth < ?2 \
-             UNION SELECT tree.run_id, tree.root_run_id, tree.depth, 1, \
-             (SELECT MIN(u.run_id) FROM usage_requests u WHERE u.parent_run_id = tree.run_id) \
-             FROM tree WHERE tree.kind = 0 AND tree.depth < ?2 \
-             UNION SELECT tree.last, tree.root_run_id, tree.depth + 1, 0, NULL \
-             FROM tree WHERE tree.kind = 1 AND tree.last IS NOT NULL \
-             UNION SELECT tree.run_id, tree.root_run_id, tree.depth, 1, \
-             (SELECT MIN(u.run_id) FROM usage_requests u \
-              WHERE u.parent_run_id = tree.run_id AND u.run_id > tree.last) \
-             FROM tree WHERE tree.kind = 1 AND tree.last IS NOT NULL\
+             WHERE tree.depth < ?2 \
+             UNION SELECT child.value, tree.root_run_id, tree.depth + 1 \
+             FROM tree, json_each((\
+                 WITH RECURSIVE ledger_children(run_id) AS (\
+                     SELECT MIN(u.run_id) FROM usage_requests u \
+                     WHERE u.parent_run_id = tree.run_id \
+                     UNION ALL SELECT (SELECT MIN(u.run_id) FROM usage_requests u \
+                         WHERE u.parent_run_id = tree.run_id AND u.run_id > ledger_children.run_id) \
+                     FROM ledger_children WHERE ledger_children.run_id IS NOT NULL\
+                 ) \
+                 SELECT json_group_array(run_id) FROM ledger_children WHERE run_id IS NOT NULL\
+             )) child \
+             WHERE tree.depth < ?2\
          ) \
-         SELECT run_id, root_run_id, MIN(depth) AS depth FROM tree WHERE kind = 0 \
-         AND run_id NOT IN (SELECT run_id FROM run_tombstones) \
+         SELECT run_id, root_run_id, MIN(depth) AS depth FROM tree \
+         WHERE run_id NOT IN (SELECT run_id FROM run_tombstones) \
          GROUP BY run_id ORDER BY depth, run_id",
     )?;
     let rows = statement.query_map(params![thread_id, MAX_RUN_LINKS], |row| {

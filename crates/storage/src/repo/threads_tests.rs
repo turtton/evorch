@@ -889,3 +889,92 @@ fn ledger_parent_cycles_and_deep_chains_stop_at_the_link_limit_like_the_row_join
             .any(|(run, ..)| run == &format!("chain-{links}"))
     );
 }
+
+#[test]
+fn a_run_reached_at_one_depth_from_two_roots_keeps_the_root_the_row_join_gave_it() {
+    // Given: two roots bound to the thread, and runs each of which one root reaches
+    // through its saved context and the other through the ledger.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    for root in ["a", "b"] {
+        context(conn, root, "explore", None, "{}", 1);
+        conn.execute(
+            "INSERT INTO thread_runs (run_id, thread_id, root_run_id, depth) VALUES (?1, 't', ?1, 0)",
+            [root],
+        )
+        .unwrap();
+    }
+    context(conn, "ledger-a", "explore", Some("b"), "{}", 2);
+    request(conn, "req-1", "ledger-a", Some("a"));
+    context(conn, "ledger-b", "explore", Some("a"), "{}", 3);
+    for copy in 0..3 {
+        request(conn, &format!("req-2-{copy}"), "ledger-b", Some("b"));
+    }
+
+    // When / Then: each run keeps the root of the parent the row join queued first.
+    let runs = database
+        .runs_of_thread("t")
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.run_id, row.root_run_id, i64::from(row.depth)))
+        .collect::<Vec<_>>();
+    assert_eq!(runs, row_by_row(conn, "t"));
+    assert!(runs.contains(&("ledger-a".into(), "a".into(), 1)));
+    assert!(runs.contains(&("ledger-b".into(), "a".into(), 1)));
+}
+
+fn vm_steps(conn: &Connection, work: impl FnOnce()) -> u64 {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let steps = Arc::new(AtomicU64::new(0));
+    let count = steps.clone();
+    conn.progress_handler(
+        1,
+        Some(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    work();
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    steps.load(Ordering::Relaxed)
+}
+
+fn listing_cost(requests_per_run: usize) -> u64 {
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    context(conn, "root", "chat:Orchestrator:t", None, "{}", 1);
+    for child in 0..20 {
+        for copy in 0..requests_per_run {
+            request(
+                conn,
+                &format!("req-{child}-{copy}"),
+                &format!("child-{child}"),
+                Some("root"),
+            );
+        }
+    }
+    let mut listed = 0;
+    let steps = vm_steps(conn, || {
+        listed = database.runs_of_thread("t").unwrap().len();
+    });
+    assert_eq!(listed, 21);
+    steps
+}
+
+#[test]
+fn listing_a_thread_does_not_follow_the_number_of_ledger_requests() {
+    // Given / When: the same 20 ledger-only runs with 2 and with 400 requests each.
+    let few = listing_cost(2);
+    let many = listing_cost(400);
+
+    // Then: the work follows the runs, not the 200x more request rows.
+    assert!(few > 0, "the profiler must observe the listing");
+    assert!(
+        many <= few * 2,
+        "200x requests per run changed the VM steps from {few} to {many}"
+    );
+}

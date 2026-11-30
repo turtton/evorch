@@ -156,7 +156,7 @@ const EXPECTED_TABLES: [&str; 139] = [
     "conversation_plan_history",
 ];
 
-const EXPECTED_INDICES: [&str; 116] = [
+const EXPECTED_INDICES: [&str; 117] = [
     "pr_auto_fix_destination",
     "lane_recovery_destination",
     "lane_recovery_saved_root",
@@ -238,6 +238,7 @@ const EXPECTED_INDICES: [&str; 116] = [
     "idx_thread_runs_thread_run",
     "idx_run_contexts_parent",
     "idx_usage_requests_parent",
+    "idx_usage_requests_parent_run",
     "idx_thread_start_states_captured",
     "review_evidence_id",
     "review_evidence_target",
