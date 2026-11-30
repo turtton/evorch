@@ -118,3 +118,24 @@ fn for_run_searches_both_run_indexes_instead_of_scanning_questions() {
         );
     }
 }
+
+#[test]
+fn for_run_ordered_numbers_questions_in_the_order_they_were_stored_across_runs() {
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    ask(conn, "z-first", "run-a", "run-a");
+    ask(conn, "m-second", "run-b", "run-b");
+    ask(conn, "a-third", "run-a", "run-a");
+    link(conn, "m-second", "run-a");
+
+    let ordered = for_run_ordered(conn, "run-a").unwrap();
+    let ids: Vec<_> = ordered.iter().map(|(_, q)| q.id.as_str()).collect();
+    assert_eq!(ids, ["z-first", "m-second", "a-third"]);
+    let orders: Vec<_> = ordered.iter().map(|(order, _)| *order).collect();
+    assert!(
+        orders.windows(2).all(|pair| pair[0] < pair[1]),
+        "{orders:?}"
+    );
+    let other_run = for_run_ordered(conn, "run-b").unwrap();
+    assert_eq!(other_run[0].0, orders[1], "one question, one order key");
+}

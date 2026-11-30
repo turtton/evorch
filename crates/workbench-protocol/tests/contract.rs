@@ -74,7 +74,7 @@ fn version_mismatch_is_rejected_with_a_direction() {
     let hello = client_hello();
     let newer_core = negotiate(
         &hello,
-        &offer(&core, &[ProtocolVersion(3)], &Capability::ALL),
+        &offer(&core, &[ProtocolVersion(4)], &Capability::ALL),
     )
     .unwrap_err();
     assert_eq!(newer_core.reason, RejectReason::UnsupportedVersion);
@@ -82,7 +82,7 @@ fn version_mismatch_is_rejected_with_a_direction() {
         newer_core.recommended_action,
         RecommendedAction::UpgradeClient
     );
-    assert_eq!(newer_core.supported_versions, [ProtocolVersion(3)]);
+    assert_eq!(newer_core.supported_versions, [ProtocolVersion(4)]);
 
     let mut newer_client = client_hello();
     newer_client.supported_versions = vec![ProtocolVersion(5)];
@@ -829,6 +829,59 @@ fn a_question_answer_is_bounded_on_every_received_path() {
         ..agent()
     });
     assert!(incoherent.validate().is_err());
+}
+
+// Given: a question title the core stores (up to 2,048 bytes), ending in a Japanese word
+// When: it travels in a query reply, a snapshot or an event, at and past the limit
+// Then: titles beyond the 1,024-byte general title limit up to 2,048 bytes are carried
+//       whole on every path, and 2,049 bytes is refused on every path
+#[test]
+fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path() {
+    let limits = WireLimits::default();
+    let frames = |q: QuestionView| {
+        vec![
+            reply_frame(ReplyPayload::Query(QueryReply::Questions(
+                QuestionsReply::Questions(one_page(q.clone())),
+            ))),
+            reply_frame(ReplyPayload::SubscriptionStarted(SubscriptionStarted {
+                subscription_id: sub(),
+                snapshot_id: None,
+                high_water: cursor(7, 1),
+                initial_page: Some(one_page(SnapshotItem::Question(q.clone()))),
+            })),
+            ServerFrame::Event(Box::new(event_envelope(UiEvent::Questions(
+                QuestionsEvent::QuestionChanged { question: q },
+            )))),
+        ]
+    };
+    let titled = |title: String| {
+        let mut q = question(QuestionTarget::User);
+        q.title = title;
+        q
+    };
+    let word = "終端";
+    const { assert!(MAX_QUESTION_TITLE_BYTES > MAX_TITLE_BYTES) };
+    for len in [MAX_TITLE_BYTES + 1, MAX_QUESTION_TITLE_BYTES] {
+        let ascii = format!("{}{word}", "x".repeat(len - word.len()));
+        // Mostly Japanese, three bytes a character, ending in an ASCII ID and the word.
+        let japanese = format!(
+            "{}ID{word}",
+            "あ".repeat((len - "ID".len() - word.len()) / 3)
+        );
+        for title in [ascii, japanese] {
+            assert_eq!(title.len(), len);
+            for frame in frames(titled(title)) {
+                frame.validate(&limits).unwrap();
+            }
+        }
+    }
+    let too_long = format!(
+        "{}{word}",
+        "x".repeat(MAX_QUESTION_TITLE_BYTES + 1 - word.len())
+    );
+    for frame in frames(titled(too_long)) {
+        assert!(frame.validate(&limits).is_err());
+    }
 }
 
 #[test]

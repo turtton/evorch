@@ -353,6 +353,7 @@ fn populated() -> Shared {
         "title": "Should an invalid `next` fall back to /home or to /?",
         "options": ["/home", "/"],
         "revision": "2",
+        "sequence": "1",
         "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
     }));
     cache.questions.insert("q-1".into(), question);
@@ -3558,6 +3559,7 @@ mod launch_splash;
 mod many_subagents;
 mod new_chat;
 mod pull_requests;
+mod questions;
 mod queued_inputs;
 mod read_panes;
 mod side_commands;
@@ -3580,6 +3582,7 @@ fn a_lane_question_routed_to_its_lead_is_not_offered_to_the_person() {
         "title": "Which redirect test matrix should the lane cover?",
         "options": [],
         "revision": "2",
+        "sequence": "1",
         "raised_by": {"actor": "agent", "agent_run_id": "run-4", "surface": "none"},
     }));
     screen

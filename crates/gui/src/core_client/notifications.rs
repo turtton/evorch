@@ -269,6 +269,7 @@ mod tests {
             "target": {"type": "user"},
             "management_revision": "1", "routing_revision": "1", "blocking": true,
             "title": "Which redirect?", "options": [], "revision": "1",
+            "sequence": "1",
             "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
         }));
         cache.questions.insert("q-1".into(), question);

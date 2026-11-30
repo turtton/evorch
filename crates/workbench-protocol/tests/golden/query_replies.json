@@ -288,6 +288,7 @@
             },
             "revision": "5",
             "routing_revision": "1",
+            "sequence": "1",
             "target": {
               "type": "user"
             },

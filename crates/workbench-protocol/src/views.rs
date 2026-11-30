@@ -13,11 +13,13 @@ use crate::ids::{
 };
 use crate::limits::{
     MAX_INLINE_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS, MAX_PAGE_SIZE,
-    MAX_TEXT_BYTES, MAX_TITLE_BYTES, MIN_BODY_CHUNK_BYTES,
+    MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES, MIN_BODY_CHUNK_BYTES,
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::validation::{ValidationError, check_bytes, check_count, check_text};
-use crate::wire::{ByteOffset, InstanceEpoch, MessageCount, Revision, Sequence, UnixMillis};
+use crate::wire::{
+    ByteOffset, InstanceEpoch, MessageCount, QuestionOrder, Revision, Sequence, UnixMillis,
+};
 use serde::{Deserialize, Serialize};
 
 /// One page of a listing.
@@ -204,6 +206,10 @@ pub struct QuestionView {
     pub cancelled: bool,
     /// The revision `AnswerUserQuestion` must quote.
     pub revision: Revision,
+    /// Creation order in the core: a question created later has a larger value, across
+    /// every run and thread. It is an ordering key only (neither an ID nor a count) and is
+    /// unchanged by routing, answers and reconnects.
+    pub sequence: QuestionOrder,
     /// Who raised the question: an agent run.
     pub raised_by: Provenance,
 }
@@ -216,7 +222,7 @@ impl QuestionView {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         // Agent-authored text: bounded, not restricted to a character set.
-        check_bytes("title", &self.title, MAX_TITLE_BYTES, true)?;
+        check_bytes("title", &self.title, MAX_QUESTION_TITLE_BYTES, true)?;
         check_count("options", self.options.len(), MAX_OPTIONS)?;
         self.options
             .iter()
