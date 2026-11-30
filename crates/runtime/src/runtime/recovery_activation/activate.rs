@@ -18,7 +18,7 @@ impl AgentRuntime {
         authority: &CurrentRecoveryAuthority,
         models: &RecoveryModels,
     ) -> Result<(), RuntimeError> {
-        if !self.has_planned_restart_handoff() {
+        if !self.has_restart_adoption() {
             return Ok(());
         }
         for source in &paused.sources {
@@ -113,7 +113,7 @@ impl AgentRuntime {
             .expect("activation owns its reservation");
         reservation.validate(self, &paused.claim.manifest_id)?;
         let _dispatch = self.dispatch_registration_guard()?;
-        self.require_planned_manifest(&paused.claim.manifest_id)?;
+        self.require_recovery_manifest(&paused.claim.manifest_id)?;
         if !Weak::ptr_eq(&paused.runtime, &Arc::downgrade(&self.shared)) {
             return Err(error("foreign paused recovery component"));
         }
@@ -135,6 +135,7 @@ impl AgentRuntime {
             return Err(error("current authority membership mismatch"));
         }
         models.validate_members(self, &resume)?;
+        self.validate_adopted_clean_component(&paused.claim.manifest_id, &authority, &models)?;
         let gates = ids
             .iter()
             .map(|id| self.stop_restore_gate(*id))
@@ -190,8 +191,8 @@ impl AgentRuntime {
             .handle
             .validate_recovery_claim(paused.claim.claim_id.clone())
             .map_err(error)?;
-        let captured = if self.has_planned_restart_handoff() {
-            Some(self.read_adopted_restart(false)?)
+        let captured = if self.has_restart_adoption() {
+            Some(self.read_adopted_recovery(false)?)
         } else {
             None
         };
@@ -244,9 +245,9 @@ impl AgentRuntime {
                 let mut restored =
                     RestoredState::from_recovery_bundle(bundle, &source.record.waits)?;
                 if restored.plan_notice == crate::conversation_plan::notice::PlanNotice::Pending
-                    && self.has_planned_restart_handoff()
+                    && self.has_restart_adoption()
                 {
-                    let tx = self.read_adopted_restart(true)?;
+                    let tx = self.read_adopted_recovery(true)?;
                     let evidence = store
                         .with_database(|db| {
                             db.restart_tools_evidence(
@@ -408,6 +409,11 @@ impl AgentRuntime {
         #[cfg(feature = "recovery-test-support")]
         self.recovery_activation_probe(RecoveryActivationBoundary::BeforeFullAck)?;
         if let Err(write_error) = store.handle.activate_recovery_claim(request) {
+            if self.shared.cold_adoption.get().is_some()
+                && matches!(write_error, storage::StorageError::RecoveryGraphConflict(_))
+            {
+                return Err(error(write_error));
+            }
             self.supervise_activation(
                 reservation_slot
                     .take()

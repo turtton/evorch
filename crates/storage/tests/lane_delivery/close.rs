@@ -477,6 +477,7 @@ fn opening_a_v84_close_never_turns_it_into_an_archive_even_on_retry() {
     {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../../undo/undo_v89.sql"),
             include_str!("../../undo/undo_v88.sql"),
             include_str!("../../undo/undo_v87.sql"),
             include_str!("../../undo/undo_v86.sql"),
