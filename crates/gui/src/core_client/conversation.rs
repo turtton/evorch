@@ -184,6 +184,7 @@ impl ConversationPane {
 
 pub struct ConversationIo<'a> {
     pub cache: &'a Cache,
+    pub held_transcript: Option<&'a Cache>,
     pub connected: bool,
     pub drafts: &'a mut BTreeMap<String, Draft>,
     pub attachment_drafts: &'a BTreeMap<String, Vec<ClientAttachmentDraft>>,
@@ -720,11 +721,11 @@ fn thread_transcript(
         });
     }
     let answers = &mut pane.answers;
-    transcript::transcript(
+    transcript::render_transcript(
         ui,
         &mut pane.requested_bodies,
         TranscriptView {
-            cache: io.cache,
+            cache: io.held_transcript.unwrap_or(io.cache),
             scope: Scope::Thread(thread),
             base: io.link_base,
             chips,
@@ -755,6 +756,7 @@ fn thread_transcript(
             }
         },
         effects,
+        io.held_transcript.is_some(),
     );
 }
 

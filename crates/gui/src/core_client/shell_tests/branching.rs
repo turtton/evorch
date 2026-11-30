@@ -11,7 +11,9 @@ use workbench_protocol::ids::PageCursor;
 use workbench_protocol::namespaces::ConversationCommand;
 use workbench_protocol::namespaces::workspace::WorkspaceEvent;
 
+use super::history_refresh::replace_with_snapshot;
 use super::*;
+use egui_kittest::kittest::NodeT;
 
 const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
 const BRANCH: &str = "ここから分岐";
@@ -591,6 +593,126 @@ fn an_old_branch_point_is_found_by_reading_older_pages_by_itself() {
     assert!(shows(&screen, "one reply"));
     assert!(!shows(&screen, "two question"));
     assert!(!shows(&screen, "three reply"));
+}
+
+fn displaying_only_inherited_history() -> (Screen, Core) {
+    let (mut screen, core) = world(&[("fork", "thr-1", "run-1", 2)], &[], 100);
+    select(&mut screen, "fork");
+    drive(&mut screen, &core, &mut Ledger::default());
+    assert!(shows(&screen, "one reply"));
+    (screen, core)
+}
+
+#[test]
+fn refresh_keeps_inherited_messages_past_sixteen_pages_and_a_boundary_only_page() {
+    let (mut screen, mut core) = displaying_only_inherited_history();
+    core.page = 1;
+    // The parent grew since the last cut. One-row pages put the branch point on a
+    // different page from its reply, beyond even the previous sixteen-page limit.
+    let mut parent = turn("thr-1", "run-1", 0, "refreshed", 2);
+    parent.extend((3..22).map(|i| row("thr-1", "run-1", i, "assistant", "after fork", None)));
+    let pages_to_the_point = parent.len() - 2;
+    core.rows.insert("thr-1".into(), parent);
+    replace_with_snapshot(&screen, |_| {});
+
+    let ask = |screen: &mut Screen, expected: &str, earlier: bool| {
+        let reads: Vec<_> = screen
+            .settle()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::History(thread, None, older) => Some((thread.to_string(), older)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shows(screen, "one reply"),
+            "waiting for {expected}, {reads:?}"
+        );
+        assert!(!shows(screen, "refreshed reply"));
+        assert_eq!(reads, [(expected.into(), earlier)]);
+        assert!(
+            screen
+                .harness
+                .get_by_label(BRANCH)
+                .accesskit_node()
+                .is_disabled()
+        );
+        core.answer(screen, &ThreadId::new(expected).unwrap(), earlier);
+    };
+    ask(&mut screen, "fork", false);
+    for count in 0..pages_to_the_point {
+        ask(&mut screen, "thr-1", count != 0);
+    }
+    // The point is now present, but even its branch footer is not a replacement for
+    // the inherited reply. The next page must come without scrolling the old cut.
+    ask(&mut screen, "thr-1", true);
+    screen.settle();
+    assert!(!shows(&screen, "one reply"));
+    assert!(shows(&screen, "refreshed reply"));
+    assert!(!shows(&screen, "after fork"));
+    assert!(
+        !screen
+            .harness
+            .get_by_label(BRANCH)
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn refresh_does_not_keep_history_from_a_deleted_parent() {
+    let (mut screen, core) = displaying_only_inherited_history();
+    replace_with_snapshot(&screen, |cache| {
+        cache.threads.remove("thr-1");
+    });
+    let initial = screen.settle();
+    assert!(!shows(&screen, "one reply"));
+    assert!(
+        !initial
+            .iter()
+            .any(|a| matches!(a, Action::History(t, _, _) if t.as_str() == "thr-1"))
+    );
+    read_first_page(&screen, &core, "fork");
+    screen.settle();
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("継承した履歴を読めません")
+            .is_some()
+    );
+    assert!(!shows(&screen, "one reply"));
+}
+
+#[test]
+fn refresh_releases_inherited_rows_on_a_failed_parent_read() {
+    let (mut screen, mut core) = displaying_only_inherited_history();
+    core.page = 1;
+    replace_with_snapshot(&screen, |_| {});
+    screen.settle();
+    read_first_page(&screen, &core, "fork");
+    screen.settle();
+    read_first_page(&screen, &core, "thr-1");
+    assert!(
+        screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(t, None, true) if t.as_str() == "thr-1"))
+    );
+    assert!(shows(&screen, "one reply"));
+    screen.shared.lock().unwrap().cache.older_failed("thr-1");
+    assert!(
+        !screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(..)))
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("継承した履歴を読めません")
+            .is_some()
+    );
+    assert!(!shows(&screen, "one reply"));
 }
 
 // Given: a branch whose point is found in the parent's second older page, which still has older
