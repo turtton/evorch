@@ -1194,3 +1194,146 @@ fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_a
     drop(shared);
     assert!(!shows(&screen, "Could not read earlier messages"));
 }
+// Given: a branch whose own history was read back by scrolling until an older page was refused
+//        because its cursor went stale (the core accepting only the cursors of the newest page
+//        it last sent), the parent not being read further
+// When: Retry is pressed
+// Then: the branch is read again from its newest page rather than with the stale cursor, and
+//       the pages in between are read back by themselves to the oldest row held before, then
+//       the page whose read failed is read again (nothing being scrolled)
+#[test]
+fn a_failed_older_read_of_a_branchs_own_history_is_retried_from_the_newest_page_and_read_back() {
+    let tall = "line\n".repeat(120);
+    let rows: Vec<_> = (0..3)
+        .flat_map(|turn| {
+            let first = turn * 3;
+            [
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first,
+                    "user",
+                    &format!("q{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first + 1,
+                    "assistant",
+                    &format!("{tall}a{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first + 2,
+                    "turn_boundary",
+                    "",
+                    Some(first + 2),
+                ),
+            ]
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-c", "thr-1", "run-1", 5)],
+        &[("thr-branch-c", rows)],
+        2,
+    );
+    select(&mut screen, "thr-branch-c");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(
+        ledger.reads.contains(&("thr-branch-c".to_owned(), false)),
+        "{:?}",
+        ledger.reads
+    );
+    // Scrolling read older pages back to row 3; the next one is refused.
+    let child = ThreadId::new("thr-branch-c").unwrap();
+    while screen.shared.lock().unwrap().cache.history["thr-branch-c"]
+        .first()
+        .unwrap()
+        .index
+        .get()
+        > 3
+    {
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .older_asked("thr-branch-c");
+        core.answer(&screen, &child, true);
+    }
+    let stale = {
+        let _ = screen.settle();
+        let mut shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-branch-c"]
+                .first()
+                .unwrap()
+                .index
+                .get(),
+            3
+        );
+        shared.cache.older_asked("thr-branch-c");
+        shared.cache.older_failed("thr-branch-c");
+        shared.cache.older["thr-branch-c"].clone().unwrap()
+    };
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Could not read earlier messages");
+    screen.harness.get_by_label("Retry").click();
+
+    // The cursors a newest page came with are valid until the next newest page.
+    let mut stale = Some(stale);
+    let mut again = Vec::new();
+    for _ in 0..40 {
+        let mut answered = false;
+        for action in screen.settle() {
+            let Action::History(thread, None, older) = action else {
+                continue;
+            };
+            again.push((thread.to_string(), older));
+            answered = true;
+            let refused = older && {
+                let shared = screen.shared.lock().unwrap();
+                shared.cache.older.get(thread.as_str()).cloned().flatten() == stale
+            };
+            if refused {
+                let mut shared = screen.shared.lock().unwrap();
+                shared.cache.older_failed(thread.as_str());
+            } else {
+                if !older {
+                    stale = None;
+                }
+                core.answer(&screen, &thread, older);
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    screen.harness.run_steps(2);
+    let branch = |older| ("thr-branch-c".to_owned(), older);
+    assert_eq!(
+        again,
+        [branch(false), branch(true), branch(true), branch(true)],
+        "the newest page, the pages back to row 3, and the page that failed"
+    );
+    {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-branch-c"]
+                .first()
+                .unwrap()
+                .index
+                .get(),
+            1,
+            "the page whose read failed (rows 1 and 2) is read again without any scrolling"
+        );
+        assert!(!shared.cache.regains("thr-branch-c"));
+    }
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}
