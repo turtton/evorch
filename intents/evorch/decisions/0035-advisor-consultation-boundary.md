@@ -53,3 +53,5 @@ Context inspector は旧名も Advisor として表示する。新規設定・GU
 GUI の表示、Advisor/Reviewer の用途案内を自動テストする。
 この変更はプロンプト契約を明確にするもので、モデルが常に契約どおり振る舞うことや判断品質の向上を保証しない。
 モデル挙動 A/B は別途評価する。
+
+> [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: Advisor の担当を要件整理・拡張案と最適化にも広げる。助言のみで合否判定をしない境界は維持する。

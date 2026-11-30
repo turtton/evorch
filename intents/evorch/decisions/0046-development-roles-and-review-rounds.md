@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed。次の決定を継承・改訂する。
+Accepted。次の決定を継承・改訂する。
 
 - [ADR 0002](0002-role-capability-boundaries.md)：role を runtime の権限境界とする原則を継承する。Planner に、workspace を変更せず、自 run の scratch で計画・試作を書き、試作を実行する権限を追加する。計画の改訂ごとに別 context の Reviewer を起動する要件は緩めるが、実装者と最終 Reviewer は引き続き分離する。
 - [ADR 0030](0030-role-model-chains.md)：経路プールとモデルチェーンの二層を維持する。ただし最終レビューに限り、Reviewer 自身の binding ではなく、対象 Worker の binding にある対抗候補列をモデル選択に使う。
@@ -58,6 +58,8 @@ evorch の lane **23 thread（審査あり 20、比較 3）**を調べた。plan
 | Worker の定型作業 | `quick` | Haiku または Luna |
 | Advisor の要件整理・拡張案 | `requirements` | Fable |
 | Advisor の最適化・仮説の切り分け | `optimization` | Astra |
+
+各 category へのモデル割り当てと category の分け方自体は、eval による検証を前提とした暫定のものであり、結果に応じて見直す。
 
 Planner は **role の base binding のみ**を使う。Planner の category も各 category の `-lite` 版も今回は設けず、独立に選ぶ必要が生じたときに追加する。初版で費用を替えたい場合は、用途に合う `quick` を選ぶか、binding / role profile でモデルと effort を選ぶ。障害時の fallback に費用選択を兼ねさせない。
 
@@ -178,7 +180,7 @@ PR1 は enum・順序・選択説明、PR2 は Planner の提出モード・編�
 | C3　最終レビュー | R1 で主担当を固定。設定候補のみを使い、枯渇時は停止。同一受入単位の不合格 2 回で Advisor に相談し、R3 不合格は未受入停止 |
 | C4　Planner の試作 | git 不要。既存編集ツールと隔離 shell で自 run の管理済み scratch にのみ書込み、計画を `submit_plan` で確定する。workspace・追加ディレクトリは RO。既存 cleanup を使い、即時削除・草稿の永続保存は保証しない |
 
-C1〜C4 の選択は回答済み。前草案の「専用書込み操作・shell なし」から**PR2 の権限設計が変わる**ため、この文書は改訂内容の確認まで Proposed とする。
+C1〜C4 の選択は回答済み。前草案の「専用書込み操作・shell なし」から**PR2 の権限設計が変わる**ため、改訂内容はユーザーが確認し、Accepted とした。
 
 ## 付録 C. plan-review 実績の集計根拠
 
