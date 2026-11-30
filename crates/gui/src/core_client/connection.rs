@@ -993,11 +993,25 @@ async fn reconcile_uncertain(
     }
 }
 
-fn feature_error(error: &ClientError) -> FeatureError {
-    let refused = FeatureError::new(error.to_string());
+pub(crate) fn feature_error(error: &ClientError) -> FeatureError {
+    use workbench_protocol::{
+        errors::ErrorCode, namespaces::lifecycle::restart::PROTOCOL_MISMATCH_PREFIX,
+    };
     match error {
-        ClientError::Server(server) => refused.with_code(server.code).with_retry(server.retry),
-        _ => refused,
+        // The core's own sentence says what to do; the client's
+        // "core refused the request: InvalidRequest:" framing would bury it.
+        ClientError::Server(server)
+            if server.code == ErrorCode::InvalidRequest
+                && server.message.starts_with(PROTOCOL_MISMATCH_PREFIX) =>
+        {
+            FeatureError::new(server.message.clone())
+                .with_code(server.code)
+                .with_retry(server.retry)
+        }
+        ClientError::Server(server) => FeatureError::new(error.to_string())
+            .with_code(server.code)
+            .with_retry(server.retry),
+        _ => FeatureError::new(error.to_string()),
     }
 }
 
@@ -1498,6 +1512,27 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_protocol_mismatch_refusal_is_shown_without_the_clients_framing() {
+        use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
+        const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required to use this target.";
+        let mismatch = ClientError::Server(WorkbenchError::new(
+            ErrorCode::InvalidRequest,
+            NOTICE,
+            RetryAdvice::Never,
+        ));
+        let shown = feature_error(&mismatch);
+        assert_eq!(shown.message, NOTICE);
+        assert_eq!(shown.code, Some(ErrorCode::InvalidRequest));
+        assert_eq!(shown.retry, Some(RetryAdvice::Never));
+        let other = ClientError::Server(WorkbenchError::new(
+            ErrorCode::InvalidRequest,
+            "restart target executable or handoff format is incompatible",
+            RetryAdvice::Never,
+        ));
+        assert_eq!(feature_error(&other).message, other.to_string());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_binding_query_times_out_and_its_late_reply_is_not_used_for_the_next_query() {

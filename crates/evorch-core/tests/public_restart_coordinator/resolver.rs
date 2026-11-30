@@ -273,6 +273,58 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
 }
 
 #[tokio::test]
+async fn resolved_target_with_another_protocol_fails_once_and_logs_both_versions() {
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let f = Fixture::new().await;
+    let mut build = Build::install(&f, &format!("printf '%s\\n' '{}'", f.root().display()));
+    f.describe_target_protocol(3);
+    let request = f.request("resolved-protocol").await;
+    result(&f, request.clone()).await.unwrap();
+    build.started().await;
+    build.finish().await;
+    f.service.wait_operation_inactive("resolved-protocol").await;
+    let receipt = result(&f, request).await.unwrap().into_receipt();
+    assert_eq!(receipt.outcome, AdminOutcome::Failed);
+    assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+    assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
+    f.assert_running_untouched();
+    assert_eq!(build.count(), 1, "no fallback or second resolver run");
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let line = log
+        .lines()
+        .find(|line| line.contains("restart resolver did not reach preparation"))
+        .unwrap_or_else(|| panic!("no diagnostic in {log}"));
+    assert!(
+        line.contains(
+            "reason=Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required to use this target."
+        ),
+        "{line}"
+    );
+    for leaked in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {
+        assert!(!line.contains(leaked), "{line}");
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_another_spawn() {
     let mut f = Fixture::new().await;
     let mut build = Build::valid(&f);

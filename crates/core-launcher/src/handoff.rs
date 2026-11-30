@@ -25,6 +25,24 @@ mod supervisor;
 #[path = "handoff_targets.rs"]
 pub mod targets;
 
+/// The workbench protocol versions of a refused handoff target. Carried inside
+/// the `io::Error` returned by [`HandoffDescription::require`]; recover it with
+/// [`ProtocolMismatch::of`] rather than by reading the error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("workbench protocol mismatch: required v{required}, target v{target}")]
+pub struct ProtocolMismatch {
+    /// The running core's version.
+    pub required: u32,
+    /// The version the target describes.
+    pub target: u32,
+}
+
+impl ProtocolMismatch {
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaRange {
@@ -100,12 +118,23 @@ impl HandoffDescription {
         protocol: u32,
         platform: &str,
     ) -> io::Result<()> {
+        // A protocol difference is the one cause a person can act on (a cold
+        // restart), so it is carried as a typed cause. It wins over any other
+        // difference found at the same time; the target is refused either way.
+        if self.protocol != protocol {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                ProtocolMismatch {
+                    required: protocol,
+                    target: self.protocol,
+                },
+            ));
+        }
         if self.handoff_format != handoff
             || self.restart_format != restart
             || self.snapshot_format != snapshot
             || schema < self.schema.minimum
             || schema > self.schema.maximum
-            || self.protocol != protocol
             || self.platform != platform
         {
             return Err(io::Error::new(
@@ -401,5 +430,76 @@ mod tests {
         assert!(d.require(1, 7, 9, 4, 6, &d.platform).is_err());
         assert!(d.require(1, 7, 2, 4, 9, &d.platform).is_err());
         assert!(d.require(1, 7, 2, 4, 6, "other").is_err());
+    }
+
+    fn described(protocol: u32) -> HandoffDescription {
+        HandoffDescription::for_running(
+            1,
+            7,
+            2,
+            SchemaRange {
+                minimum: 3,
+                maximum: 5,
+            },
+            protocol,
+            "catalog".into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn protocol_mismatch_names_both_versions_in_the_right_direction() {
+        // The target describes v3: a running core that requires v2 is behind
+        // it, and one that requires v4 is ahead of it. `required` is always the
+        // running core's number.
+        let target = described(3);
+        target
+            .require(1, 7, 2, 4, 3, &target.platform)
+            .expect("equal protocol is compatible");
+        for (required, expected) in [(2, 3), (4, 3)] {
+            let error = target
+                .require(1, 7, 2, 4, required, &target.platform)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                ProtocolMismatch::of(&error),
+                Some(ProtocolMismatch {
+                    required,
+                    target: expected
+                })
+            );
+        }
+        // Another difference at the same time does not hide the protocol one.
+        let error = target.require(9, 7, 2, 4, 2, "other").unwrap_err();
+        assert_eq!(
+            ProtocolMismatch::of(&error),
+            Some(ProtocolMismatch {
+                required: 2,
+                target: 3
+            })
+        );
+    }
+
+    #[test]
+    fn other_mismatches_and_broken_descriptions_carry_no_protocol_cause() {
+        let target = described(3);
+        for error in [
+            target.require(9, 7, 2, 4, 3, &target.platform).unwrap_err(),
+            target.require(1, 8, 2, 4, 3, &target.platform).unwrap_err(),
+            target.require(1, 7, 9, 4, 3, &target.platform).unwrap_err(),
+            target.require(1, 7, 2, 6, 3, &target.platform).unwrap_err(),
+            target.require(1, 7, 2, 4, 3, "other").unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(ProtocolMismatch::of(&error), None);
+        }
+        // A description with an invalid protocol never reaches `require`: it is
+        // refused as broken, without a protocol diagnostic.
+        let mut broken = described(3);
+        broken.protocol = 0;
+        let error = broken.validate().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(ProtocolMismatch::of(&error), None);
+        assert_eq!(ProtocolMismatch::of(&io::Error::other("unrelated")), None);
     }
 }
