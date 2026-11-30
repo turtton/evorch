@@ -157,7 +157,10 @@ async fn automatic_compaction_records_catalog_window_through_live_runtime() {
     assert!((24_000..150_000).contains(&estimated_tokens_before));
 }
 
-async fn models_dev_catalog_with_claude_window(window: u64) -> Arc<catalog::ModelCatalog> {
+const CURSOR_MODEL: &str = "claude-opus-5-5-high";
+
+/// A fresh models.dev cache that gives `anthropic/claude-opus-5-5` the window `window`.
+fn models_dev_cache(window: u64) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -168,11 +171,45 @@ async fn models_dev_catalog_with_claude_window(window: u64) -> Arc<catalog::Mode
             "limit": {"context": window, "output": 64_000}}}},
     }});
     std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
-    Arc::new(
-        catalog::ModelCatalog::load_or_refresh(dir.path())
-            .await
-            .unwrap(),
-    )
+    dir
+}
+
+fn cursor_config() -> config::Config {
+    config::Config {
+        providers: BTreeMap::from([(
+            "local".to_owned(),
+            config::ProviderProfileConfig {
+                provider_type: config::ProviderTypeConfig::Cursor,
+                models: vec![config::ModelEntryConfig::enabled(CURSOR_MODEL)],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    }
+}
+
+/// A model on a Cursor profile whose model models.dev puts at 1M but Cursor's docs at
+/// 300K, built the way a composition does, with nothing loaded yet.
+fn cursor_model(cache: Option<&tempfile::TempDir>) -> RoutedModel {
+    let config = cursor_config();
+    let (mut model, _) = routed_model(Ok(response()), CURSOR_MODEL, None);
+    model.provider_configs = config.providers.clone();
+    model.configured_windows = configured_windows(&config);
+    model.metadata_catalog_dir = cache.map(|cache| cache.path().to_owned());
+    model
+}
+
+/// A summary input estimated between the docs window and the models.dev window.
+fn summary_input() -> Vec<Message> {
+    let history = vec![Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "history ".repeat(200_000),
+        }],
+    }];
+    let needed = crate::compaction::estimator::estimate_tokens(&history);
+    assert!((300_000..1_000_000).contains(&needed), "{needed}");
+    history
 }
 
 async fn summarize(
@@ -194,55 +231,60 @@ async fn summarize(
         .await
 }
 
+fn cursor_route() -> routing::ResolvedRoute {
+    routing::ResolvedRoute {
+        profile: "local".into(),
+        model_id: CURSOR_MODEL.into(),
+    }
+}
+
 #[tokio::test]
-async fn summary_candidates_use_models_dev_before_cursor_docs() {
-    // Given: a Cursor profile whose model models.dev puts at 1M but Cursor's docs at 300K,
-    // and a summary input estimated between the two.
-    let model_id = "claude-opus-5-5-high";
-    let config = config::Config {
-        providers: BTreeMap::from([(
-            "local".to_owned(),
-            config::ProviderProfileConfig {
-                provider_type: config::ProviderTypeConfig::Cursor,
-                models: vec![config::ModelEntryConfig::enabled(model_id)],
+async fn summary_loads_models_dev_before_choosing_candidates() {
+    // Given: nothing has loaded models.dev yet (a restored conversation summarizing
+    // first), and the cache on disk puts the model at 1M.
+    let cache = models_dev_cache(1_000_000);
+    let model = cursor_model(Some(&cache));
+    assert!(model.metadata_catalog.get().is_none());
+    // When/Then: the summary reads the cache before filtering, so the 300K docs figure
+    // never excludes the only candidate, and the configured windows hold neither.
+    assert!(model.configured_windows.is_empty());
+    assert_eq!(summarize(&model, &summary_input()).await, Ok(response()));
+    assert_eq!(model.context_window(&cursor_route()), Some(1_000_000));
+}
+
+#[tokio::test]
+async fn summary_loads_models_dev_after_a_published_generation_and_admission() {
+    // Given: the generation is published (as a recovery does) and the run is admitted,
+    // which pins that generation without touching the shared models.dev cell.
+    let cache = models_dev_cache(1_000_000);
+    let model = cursor_model(Some(&cache));
+    let published = Arc::new(
+        catalog::ModelCatalog::load_or_refresh(cache.path())
+            .await
+            .unwrap(),
+    );
+    model.publish_model_catalog(published);
+    model
+        .admit(
+            &AgentInvocationContext {
+                run_id: "run".into(),
                 ..Default::default()
             },
-        )]),
-        ..Default::default()
-    };
-    let history = [Message {
-        role: MessageRole::User,
-        content: vec![ContentBlock::Text {
-            text: "history ".repeat(200_000),
-        }],
-    }];
-    let needed = crate::compaction::estimator::estimate_tokens(&history);
-    assert!((300_000..1_000_000).contains(&needed), "{needed}");
-    let route = routing::ResolvedRoute {
-        profile: "local".into(),
-        model_id: model_id.into(),
-    };
-    let build = |catalog: Option<Arc<catalog::ModelCatalog>>| {
-        let (mut model, _) = routed_model(Ok(response()), model_id, None);
-        model.provider_configs = config.providers.clone();
-        model.configured_windows = configured_windows(&config);
-        if let Some(catalog) = catalog {
-            model.metadata_catalog = tokio::sync::OnceCell::new_with(Some(Some(catalog)));
-        }
-        model
-    };
+            Role::Worker,
+        )
+        .await
+        .unwrap();
+    assert!(model.metadata_catalog.get().is_none());
+    // When/Then: the summary still sizes candidates from models.dev.
+    assert_eq!(summarize(&model, &summary_input()).await, Ok(response()));
+}
 
-    // When: models.dev data is loaded.
-    let model = build(Some(models_dev_catalog_with_claude_window(1_000_000).await));
-    // Then: its window outranks the docs figure, the configured windows hold neither, and
-    // the only candidate stays eligible for the summary.
-    assert!(model.configured_windows.is_empty());
-    assert_eq!(model.context_window(&route), Some(1_000_000));
-    assert_eq!(summarize(&model, &history).await, Ok(response()));
-
-    // When: models.dev data is unavailable.
-    let model = build(None);
-    // Then: Cursor's docs table backs it up, and the candidate is too small.
-    assert_eq!(model.context_window(&route), Some(300_000));
-    assert!(summarize(&model, &history).await.is_err());
+#[tokio::test]
+async fn summary_falls_back_to_cursor_docs_only_without_models_dev() {
+    // Given: models.dev is known to be unavailable.
+    let mut model = cursor_model(None);
+    model.metadata_catalog = tokio::sync::OnceCell::new_with(Some(None));
+    // When/Then: Cursor's 300K docs window backs it up, and the candidate is too small.
+    assert_eq!(model.context_window(&cursor_route()), Some(300_000));
+    assert!(summarize(&model, &summary_input()).await.is_err());
 }

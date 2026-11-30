@@ -536,3 +536,26 @@ async fn models_of_another_kind_never_join_a_pool() {
     );
     assert!(plan.conflicts.is_empty());
 }
+
+#[tokio::test]
+async fn anthropic_profiles_group_bare_and_prefixed_names_alike() {
+    // Given: a model several providers carry, so only the provider type can place it.
+    let catalog = catalog(serde_json::json!({
+        "anthropic": models([canonical("claude-opus-5-5", "anthropic/claude-opus-5-5")]),
+        "reseller": models([canonical("claude-opus-5-5", "reseller/claude-opus-5-5")]),
+    }))
+    .await;
+    let profile = provider(ProviderTypeConfig::Anthropic, &["claude-opus-5-5"]);
+
+    // When/Then: bare and prefixed spellings share one identity.
+    let canonical_of =
+        |model: &str| group_key("work", &profile, model, &catalog).map(|key| key.canonical);
+    assert_eq!(
+        canonical_of("claude-opus-5-5").as_deref(),
+        Some("anthropic/claude-opus-5-5")
+    );
+    assert_eq!(
+        canonical_of("anthropic/claude-opus-5-5").as_deref(),
+        Some("anthropic/claude-opus-5-5")
+    );
+}

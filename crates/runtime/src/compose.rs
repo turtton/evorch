@@ -535,7 +535,7 @@ impl RoutedModel {
     /// `agents.roles.compactor` のチェーンがあればそれを、なければ実行中ロールのチェーンを使い、
     /// context window が入力より大きいメンバーだけを残す。run のピン先が残っていればそこから
     /// 始めるが、要約の結果でピンは動かさない。
-    fn resolve_summary_invocation(
+    async fn resolve_summary_invocation(
         &self,
         router: &routing::Router,
         invocation: &AgentInvocationContext,
@@ -572,6 +572,10 @@ impl RoutedModel {
         let resolution_error = |error| route_resolution_error(error, role, category, &models);
         let chain = router.chain(key, &models).map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
+        // Candidates are sized against models.dev, which must be loaded before the filter
+        // (a restored conversation may summarize before any request has loaded it). This
+        // reads the shared cell only; the output-limit generation pins are left alone.
+        self.metadata_catalog().await;
         let chain = chain.filtered(|member| {
             self.context_window(&member.target)
                 .is_none_or(|window| window > needed)
@@ -881,7 +885,8 @@ impl RoutedModel {
             pin_on_success,
             pinned_before,
         } = if summary {
-            self.resolve_summary_invocation(&router, invocation, role, messages, tools)?
+            self.resolve_summary_invocation(&router, invocation, role, messages, tools)
+                .await?
         } else {
             self.resolve_invocation_with_router(invocation, role, &router)?
         };

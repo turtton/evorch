@@ -200,7 +200,7 @@ const fn flat(input: f64, cache_read: f64, output: f64) -> Tiered {
 }
 
 /// Cursor docs にある context window の予備表。context window は models.dev で引けなかった
-/// モデルにだけ使う (料金は docs が優先)。
+/// モデルにだけ使い、`metadata_ref` で明示参照したモデルには使わない (料金は docs が優先)。
 ///
 /// 出典: <https://cursor.com/docs/models-and-pricing> の "Cursor models" /
 /// "Model pricing" の表と、各モデルの <https://cursor.com/docs/models/> ページ
