@@ -70,7 +70,10 @@ fn parts<'a>(agents: &'a AgentsConfig, address: &str) -> Option<RoleParts<'a>> {
         "reviewer" => (&agents.reviewer.base, Some(&agents.reviewer.categories)),
         "roles.web_researcher" => (&agents.roles.web_researcher, None),
         "roles.planner" => (&agents.roles.planner, None),
-        "roles.advisor" => (&agents.roles.advisor, None),
+        "roles.advisor" => (
+            &agents.roles.advisor.base,
+            Some(&agents.roles.advisor.categories),
+        ),
         "roles.multimodal_looker" => (&agents.roles.multimodal_looker, None),
         "roles.evaluator" => (&agents.roles.evaluator, None),
         "roles.compactor" => (&agents.roles.compactor, None),
@@ -95,7 +98,10 @@ fn parts_mut<'a>(agents: &'a mut AgentsConfig, address: &str) -> Option<RolePart
         ),
         "roles.web_researcher" => (&mut agents.roles.web_researcher, None),
         "roles.planner" => (&mut agents.roles.planner, None),
-        "roles.advisor" => (&mut agents.roles.advisor, None),
+        "roles.advisor" => (
+            &mut agents.roles.advisor.base,
+            Some(&mut agents.roles.advisor.categories),
+        ),
         "roles.multimodal_looker" => (&mut agents.roles.multimodal_looker, None),
         "roles.evaluator" => (&mut agents.roles.evaluator, None),
         "roles.compactor" => (&mut agents.roles.compactor, None),

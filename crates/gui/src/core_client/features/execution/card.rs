@@ -1,14 +1,21 @@
 //! One run of the Execution tab, drawn as a card of the Subagents column.
+use crate::core_client::features::diagnostics::{
+    cost_hint, cost_text,
+    metrics::{CACHE_HINT, RATE_HINT, TTFT_HINT, cache_text, context_metric, rate_text, ttft_text},
+};
 use crate::panes::run_card_widgets::{
     RunCardHeader, open_pane_button, role_label, run_card as card, run_card_header, stop_run_button,
 };
 use crate::panes::tab_attention::run_phase;
 use crate::theme::text::muted;
 use crate::theme::tokens::{palette, phase_color, phase_label};
-use crate::theme::widgets::ghost;
+use crate::theme::widgets::{ghost, metric_detailed};
 use workbench_protocol::{
-    namespaces::execution::{RunDetail, RunLifecycle, RunSource},
-    views::{RunPhase, RunRole},
+    namespaces::{
+        diagnostics::RunUsage,
+        execution::{RunDetail, RunLifecycle, RunSource},
+    },
+    views::{RunContextUsage, RunPhase, RunRole},
 };
 
 const DRILL_HINT: &str = "Show this run's subagents";
@@ -20,7 +27,38 @@ pub(super) enum CardAction {
     Stop,
 }
 
-pub(super) fn run_card(ui: &mut egui::Ui, run: &RunDetail) -> Option<CardAction> {
+fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunContextUsage>) {
+    let total = usage.map(|usage| &usage.total);
+    let latest = usage.map_or_else(Default::default, |usage| usage.latest);
+    let average = usage.map_or_else(Default::default, |usage| usage.average);
+    let averages = format!(
+        "Run averages (retained observations): {} · TTFT {}",
+        rate_text(average.tokens_per_second_x10),
+        ttft_text(average.ttft_ms)
+    );
+    let (ctx, ctx_hint) = context_metric(context);
+    ui.horizontal_wrapped(|ui| {
+        let show = |ui: &mut egui::Ui, label: &str, hint: &str| {
+            metric_detailed(ui, label, &format!("{hint}\n{averages}"), false);
+        };
+        show(ui, &cost_text(total), &cost_hint("Run cost", total));
+        show(ui, &cache_text(total), CACHE_HINT);
+        show(ui, &rate_text(latest.tokens_per_second_x10), RATE_HINT);
+        show(
+            ui,
+            &format!("TTFT {}", ttft_text(latest.ttft_ms)),
+            TTFT_HINT,
+        );
+        show(ui, &ctx, &ctx_hint);
+    });
+}
+
+pub(super) fn run_card(
+    ui: &mut egui::Ui,
+    run: &RunDetail,
+    usage: Option<&RunUsage>,
+    context: Option<RunContextUsage>,
+) -> (Option<CardAction>, bool) {
     let id = run.summary.id.as_str();
     let drillable = run.child_count > 0;
     let status = format!(
@@ -40,25 +78,30 @@ pub(super) fn run_card(ui: &mut egui::Ui, run: &RunDetail) -> Option<CardAction>
         model: &model,
         model_hover: None,
     };
-    card(ui, id, |ui| {
-        let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
-        ui.horizontal_wrapped(|ui| {
-            if open_pane_button(ui) {
-                action = Some(CardAction::Open);
-            }
-            if drillable
-                && ui
-                    .add(ghost(muted(format!("Subagents ({})", run.child_count))))
-                    .clicked()
-            {
-                action = Some(CardAction::Drill);
-            }
-            if stop_run_button(ui, id, is_stoppable(run)) {
-                action = Some(CardAction::Stop);
-            }
-        });
-        action
-    })
+    let row = ui.scope(|ui| {
+        card(ui, id, |ui| {
+            let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
+            metrics(ui, usage, context);
+            ui.horizontal_wrapped(|ui| {
+                if open_pane_button(ui) {
+                    action = Some(CardAction::Open);
+                }
+                if drillable
+                    && ui
+                        .add(ghost(muted(format!("Subagents ({})", run.child_count))))
+                        .clicked()
+                {
+                    action = Some(CardAction::Drill);
+                }
+                if stop_run_button(ui, id, is_stoppable(run)) {
+                    action = Some(CardAction::Stop);
+                }
+            });
+            action
+        })
+    });
+    let visible = ui.is_visible() && ui.clip_rect().intersect(row.response.rect).is_positive();
+    (row.inner, visible)
 }
 
 /// Whether Stop is offered: only a run the runtime still holds and that is
@@ -104,4 +147,55 @@ fn model_line(model: Option<&str>) -> String {
         .and_then(|model| model.split_once('/'))
         .map_or("unknown", |(provider, _)| provider);
     format!("{} · {provider}", model.unwrap_or("unknown"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use workbench_protocol::{
+        ids::RunId,
+        namespaces::diagnostics::{RequestTiming, UsageTotals, UsageValue},
+    };
+
+    #[test]
+    fn a_wrapped_metric_row_shows_latest_values_and_hovers_the_same_reply_for_averages() {
+        let usage = RunUsage {
+            run: RunId::new("child").unwrap(),
+            total: UsageValue {
+                totals: UsageTotals {
+                    input_tokens: 100,
+                    cache_read_tokens: 30,
+                    ..Default::default()
+                },
+                incomplete: false,
+            },
+            latest: RequestTiming {
+                tokens_per_second_x10: Some(333),
+                ttft_ms: Some(840),
+            },
+            average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ttft_ms: Some(1_200),
+            },
+        };
+        let context = RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(230.0, 220.0))
+            .build_ui(|ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                metrics(ui, Some(&usage), Some(context));
+            });
+        harness.run();
+        harness.get_by_label("cache 30.0%");
+        harness.get_by_label("TTFT 840ms");
+        harness.get_by_label("ctx 25%");
+        assert!(harness.query_by_label("50.0 tok/s").is_none());
+        harness.get_by_label("33.3 tok/s").hover();
+        harness.run();
+        harness.get_by_label_contains("50.0 tok/s · TTFT 1.2s");
+    }
 }

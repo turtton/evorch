@@ -150,6 +150,71 @@ fn run_detail(result: &tools::ToolResult) -> Value {
 }
 
 #[tokio::test]
+async fn console_object_after_an_escaped_newline_is_protected_in_delivery() {
+    let result = run_code(
+        &fixture(direct_launcher()),
+        r#"
+        const sample = ["gh", "p_", "Q".repeat(36)].join("");
+        const object = { nested: ["\n" + sample] };
+        console.log("before", object, "after");
+        console.log("stringified", JSON.stringify(object));
+        console.log("pretty", JSON.stringify(object, null, 2));
+        "#,
+        None,
+    )
+    .await;
+
+    assert!(!result.is_error, "the worker must succeed");
+    assert!(
+        !result.content.contains(&"Q".repeat(36)),
+        "the shape after a JSON newline escape survived in the delivered console"
+    );
+    let marker = "[REDACTED:github-token]";
+    let line = format!(r#"{{"nested":["\n{marker}"]}}"#);
+    assert!(
+        result.content.starts_with(&format!(
+            "before {line} after\nstringified {line}\npretty {{\n  \"nested\": [\n    \"\\n{marker}\"\n  ]\n}}\n"
+        )),
+        "console text outside the matched spans must keep its original formatting"
+    );
+    assert!(result.has_agent_redactions() && !result.agent_body_omitted());
+}
+
+#[tokio::test]
+async fn ordinary_console_display_is_preserved_without_parsing_it_as_json() {
+    let result = run_code(
+        &fixture(direct_launcher()),
+        r#"
+        const cycle = {};
+        cycle.self = cycle;
+        const error = new Error("ordinary error");
+        error.stack = "Error: ordinary error\n    at sample";
+        let serializations = 0;
+        let deep = 0;
+        for (let i = 0; i < 200; i++) deep = [deep];
+        print("before", { value: "\ud800" }, deep, cycle, error, "after");
+        print();
+        console.log({ toJSON() { serializations++; return "ordinary"; } });
+        return serializations;
+        "#,
+        None,
+    )
+    .await;
+
+    let deep = format!("{}0{}", "[".repeat(200), "]".repeat(200));
+    let expected = format!(
+        "before {{\"value\":\"\\ud800\"}} {deep} [object Object] Error: ordinary error\n    at sample after\n\n\"ordinary\"\n=> 1\n"
+    );
+    assert!(!result.is_error);
+    assert!(
+        result.content.starts_with(&expected),
+        "the ordinary display bytes changed"
+    );
+    assert!(!result.has_agent_redactions() && !result.agent_body_omitted());
+    assert!(run_detail(&result)["limit_hit"].is_null());
+}
+
+#[tokio::test]
 async fn tools_read_returns_the_normalised_first_page_and_a_continuation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("long.txt");

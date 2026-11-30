@@ -1513,7 +1513,6 @@ impl LoopState {
                     return;
                 }
             }
-            self.publish_context(&visible_messages, estimated, window);
             if let Some(runtime) = self.runtime() {
                 match runtime.goal_model_request(
                     self.task.run_id,
@@ -1548,6 +1547,7 @@ impl LoopState {
             {
                 return;
             }
+            self.publish_context(&visible_messages, estimated, window);
             self.provider_request_started = true;
             let completion = tokio::select! {
                 biased;
@@ -1583,6 +1583,17 @@ impl LoopState {
                     self.input_selection_transition = None;
                 }
                 self.last_provider_input = Some(input);
+            }
+            if let Ok(response) = &completion
+                && response.usage_reported
+            {
+                let usage = response.usage;
+                self.observe_context_usage(
+                    usage
+                        .context_tokens
+                        .unwrap_or_else(|| usage.input_tokens.saturating_add(usage.output_tokens)),
+                    window,
+                );
             }
             self.activity(event_bus::RunActivity::Idle);
             let response = match completion {

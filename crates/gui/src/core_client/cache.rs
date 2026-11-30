@@ -207,7 +207,7 @@ impl Cache {
 
     /// False means this projection cannot be continued and needs a fresh cut.
     pub fn event(&mut self, envelope: EventEnvelope) -> bool {
-        self.event_delivering(envelope, |_| {})
+        self.event_delivering(envelope, |_, _| {})
     }
 
     /// Like [`Self::event`], and hands a delivered (not duplicate) event to
@@ -216,7 +216,7 @@ impl Cache {
     pub fn event_delivering(
         &mut self,
         envelope: EventEnvelope,
-        deliver: impl FnOnce(&UiEvent),
+        deliver: impl FnOnce(&UiEvent, bool),
     ) -> bool {
         if envelope.event.ends_subscription() {
             self.composing.clear();
@@ -228,12 +228,27 @@ impl Cache {
         };
         match cursor.observe(envelope.cursor) {
             CursorDecision::Duplicate => return true,
-            CursorDecision::Deliver => deliver(&envelope.event),
+            CursorDecision::Deliver => {}
             CursorDecision::EpochMismatch => {
                 self.composing.clear();
                 return false;
             }
         }
+        let context_only = match &envelope.event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                self.runs.get(run.id.as_str()).is_some_and(|old| {
+                    old.context != run.context
+                        && *old
+                            == RunSummary {
+                                context: old.context,
+                                revision: old.revision,
+                                ..run.clone()
+                            }
+                })
+            }
+            _ => false,
+        };
+        deliver(&envelope.event, context_only);
         match envelope.event {
             UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { .. }) => (),
             UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
@@ -754,6 +769,61 @@ mod tests {
             event,
         });
         assert!(delivered);
+    }
+
+    #[test]
+    fn only_a_delivered_context_delta_of_a_known_run_is_context_only() {
+        use workbench_protocol::ids::SubscriptionId;
+
+        let mut cache = Cache::default();
+        cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+        let run = RunSummary {
+            id: RunId::new("run-1").unwrap(),
+            thread: ThreadId::new("thread").unwrap(),
+            parent_run: None,
+            role: RunRole::Worker,
+            phase: RunPhase::Running,
+            context: None,
+            revision: Revision(1),
+        };
+        let envelope = |sequence, epoch, run| EventEnvelope {
+            subscription_id: SubscriptionId::new("sub").unwrap(),
+            caused_by_request_id: None,
+            cursor: EventCursor {
+                core_epoch: InstanceEpoch(epoch),
+                sequence: Sequence(sequence),
+            },
+            event: UiEvent::Execution(ExecutionEvent::RunChanged { run }),
+        };
+        let mut deliver = |e, expected| {
+            let mut classification = None;
+            let valid =
+                cache.event_delivering(e, |_, context_only| classification = Some(context_only));
+            assert_eq!(classification, expected);
+            valid
+        };
+        assert!(deliver(envelope(1, 1, run.clone()), Some(false)));
+        let updated = RunSummary {
+            context: Some(RunContextUsage {
+                used_tokens: 3_000,
+                window_tokens: 12_000,
+            }),
+            revision: Revision(2),
+            ..run
+        };
+        assert!(deliver(envelope(2, 1, updated.clone()), Some(true)));
+        assert!(deliver(envelope(2, 1, updated.clone()), None));
+        assert!(!deliver(envelope(3, 2, updated.clone()), None));
+        let terminal = RunSummary {
+            phase: RunPhase::Done,
+            context: None,
+            ..updated
+        };
+        assert!(deliver(envelope(3, 1, terminal.clone()), Some(false)));
+        assert_eq!(cache.runs.get("run-1"), Some(&terminal));
     }
 
     fn started(call: &str) -> UiEvent {

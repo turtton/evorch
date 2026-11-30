@@ -171,6 +171,37 @@ async fn ac15_cancelled_old_token_stays_fenced_but_resumed_execution_can_publish
     assert_eq!(*b.cancel_tx.borrow(), RunInterrupt::None);
 }
 
+#[tokio::test]
+async fn late_context_observation_cannot_cross_a_resumed_incarnation() {
+    let (runtime, _storage, _dir) = fixture();
+    let run = terminal(&runtime, None, Role::Worker).await;
+    assert!(runtime.run_context_usage(run).is_some());
+    let old = runtime.execution_snapshot(run).unwrap().publication();
+    let mut events = runtime.event_bus().subscribe();
+
+    runtime
+        .continue_goal(run, "new request".into(), RunConfig::default())
+        .unwrap();
+    assert_eq!(runtime.run_context_usage(run), None);
+    old.set_context_usage(crate::RunContextUsage {
+        used_tokens: 3_000,
+        window_tokens: 12_000,
+    });
+    assert_eq!(runtime.run_context_usage(run), None);
+    loop {
+        if let event_bus::EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            break;
+        }
+    }
+    let latest = runtime.run_context_usage(run).unwrap();
+    assert_ne!(latest, old.context_usage().unwrap());
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
+}
+
 struct AdmissionModel;
 #[async_trait::async_trait]
 impl AgentModel for AdmissionModel {

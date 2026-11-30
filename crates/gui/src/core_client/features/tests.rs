@@ -328,6 +328,7 @@ fn events_reach_only_the_feature_owning_their_namespace() {
         thread: ThreadId::new("t").unwrap(),
         parent_run: None,
         role: RunRole::Worker,
+        context: None,
         phase: RunPhase::Running,
         revision: Revision(1),
     };

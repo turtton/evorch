@@ -471,6 +471,16 @@ mod tests {
             format!("first line\nsecond line and a{CUT_MARKER}")
         );
     }
+
+    #[test]
+    fn an_ordinary_diagnostic_with_an_even_number_of_backslashes_is_unchanged() {
+        let suffix = ["gh", "p_", &"D".repeat(36)].concat();
+        let input = format!(r"lookup label: \\u000a{suffix}");
+        let out = bounded(&input);
+        assert!(out.text == input && !out.truncated);
+        assert_eq!(out.total_bytes, input.len() as u64);
+    }
+
     use std::sync::{
         Condvar,
         atomic::{AtomicUsize, Ordering},

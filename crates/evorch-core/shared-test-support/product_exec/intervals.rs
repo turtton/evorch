@@ -166,7 +166,7 @@ pub fn cold_spawn_to_ready(rec: &mut Recorder, n: usize, artifact: &ProductArtif
         }
     };
     let started = product.started;
-    let ready = product.wait_ready();
+    let ready = product.wait_ready_event();
     let (d, o) = match &ready {
         Ok(r) => (r.at.saturating_duration_since(started), Outcome::Ok),
         Err(e) => (started.elapsed(), Outcome::Failed(format!("{e}"))),

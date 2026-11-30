@@ -4107,6 +4107,15 @@ impl AgentRuntime {
         self.wait(run_id).await
     }
 
+    /// In-memory context observation for the current execution, if it made a request.
+    pub fn run_context_usage(&self, run_id: RunId) -> Option<crate::RunContextUsage> {
+        self.entry(run_id)
+            .ok()?
+            .execution
+            .publication()
+            .context_usage()
+    }
+
     /// 登録済み run の要約を ID 順で返す。
     pub fn list_agents(&self) -> Vec<AgentSummary> {
         let runs = lock_runs(&self.shared.runs);

@@ -466,6 +466,224 @@ fn stored() -> (
     (dir, store, bus, runtime)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_updates_the_projection_and_snapshot_without_invalidating_run_cursors() {
+    use crate::areas::execution::ExecutionArea;
+    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunScope};
+    use workbench_protocol::queries::ThreadQuery;
+
+    struct HeldRequest {
+        resolving: tokio::sync::Notify,
+        window: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        complete: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl AgentModel for HeldRequest {
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "test-model".into()
+        }
+        fn catalog_context_window(&self, _: &str) -> Option<u64> {
+            let gate = self.window.lock().unwrap().take();
+            if let Some(gate) = gate {
+                // Stop immediately before the request estimate, with the run
+                // already Running. Dropping the sender also frees this worker.
+                self.resolving.notify_one();
+                let _ = gate.recv();
+            }
+            Some(12_000)
+        }
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[Message],
+            _: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            self.complete.notified().await;
+            Ok(ChatResponse {
+                message: Message {
+                    role: providers::Role::Assistant,
+                    content: vec![providers::ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                },
+                usage_reported: true,
+                usage: providers::Usage {
+                    context_tokens: Some(3_000),
+                    ..Default::default()
+                },
+                finish_reason: providers::FinishReason::Stop,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("context.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let (advance, held) = std::sync::mpsc::channel();
+    let model = Arc::new(HeldRequest {
+        resolving: Default::default(),
+        window: Mutex::new(Some(held)),
+        complete: Default::default(),
+    });
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        model.clone(),
+    )
+    .with_sequential_run_ids()
+    .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    let historic = runtime.reserve_run_id();
+    let projects = vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())];
+    store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some("project".into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let handle = tokio::runtime::Handle::current();
+    let p = Projection::new(runtime.clone(), &handle, Default::default());
+    p.configure_projects(projects.clone(), Default::default())
+        .unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let run = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "hello".into(),
+            runtime::RunConfig {
+                project_root: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    model.resolving.notified().await;
+    let id = RunId::new(run.to_string()).unwrap();
+    store
+        .handle()
+        .upsert_run_context(&storage::RunContextRecord {
+            run_id: historic.to_string(),
+            role: "worker".into(),
+            name: "old root".into(),
+            parent_run_id: None,
+            config_json: r#"{"thread_id":"thread"}"#.into(),
+            messages_json: "[]".into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: false,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        })
+        .unwrap();
+
+    let thread = ThreadId::new("thread").unwrap();
+    let query = |cursor| {
+        Query::Execution(ExecutionQuery::ListRuns(ThreadQuery {
+            thread: thread.clone(),
+            page: PageRequest { limit: 1, cursor },
+        }))
+    };
+    let execution = ExecutionArea::with_runtime(runtime.clone());
+    let detail = |cursor| {
+        let q = ExecutionQuery::ListRunDetails(RunDetailsQuery {
+            thread: thread.clone(),
+            scope: RunScope::Roots,
+            page: PageRequest { limit: 1, cursor },
+        });
+        match execution.query(&Query::Execution(q.clone()), &q) {
+            Ok(QueryReply::Execution(ExecutionReply::RunDetails(page))) => Ok(page),
+            Err(error) => Err(error),
+            other => panic!("{other:?}"),
+        }
+    };
+    let runs = |cursor| match p.query(&query(cursor)) {
+        Ok(QueryReply::Execution(ExecutionReply::Runs(page))) => Ok(page),
+        Err(error) => Err(error),
+        other => panic!("{other:?}"),
+    };
+    let first = runs(None).unwrap();
+    let first_detail = detail(None).unwrap();
+    assert!(first.items[0].context.is_none());
+    assert!(first_detail.items[0].summary.context.is_none());
+    let next = first.next_cursor.unwrap();
+    let next_detail = first_detail.next_cursor.unwrap();
+    assert_eq!(
+        detail(Some(next.clone())).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    advance.send(()).unwrap();
+    let changed = loop {
+        if let UiEvent::Execution(ExecutionEvent::RunChanged { run }) =
+            sub.recv().await.unwrap().event
+            && run.id == id
+            && run.context.is_some()
+        {
+            break run;
+        }
+    };
+    let second = runs(Some(next.clone())).unwrap();
+    assert_eq!(second.items, [changed]);
+    assert_ne!(first.items[0].id, second.items[0].id);
+    assert_eq!(first.snapshot_revision, second.snapshot_revision);
+    let second_detail = detail(Some(next_detail.clone())).unwrap();
+    assert_ne!(
+        first_detail.items[0].summary.id,
+        second_detail.items[0].summary.id
+    );
+    assert!(second_detail.items[0].summary.context.is_none());
+
+    model.complete.notify_one();
+    assert_eq!(
+        runtime.wait(run).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    assert_eq!(runs(Some(next)).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(
+        detail(Some(next_detail)).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let cut_run = |p: &Projection| {
+        p.subscribe_with_snapshot(&all(None))
+            .unwrap()
+            .started
+            .initial_page
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                SnapshotItem::Run(summary) if summary.id == id => Some(summary),
+                _ => None,
+            })
+            .expect("the run is in the snapshot")
+    };
+    assert_eq!(
+        cut_run(&p).context,
+        Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000
+        })
+    );
+    let bus = Arc::new(EventBus::new(64));
+    let cold_runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(NoModel),
+    )
+    .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    let reconnected = Projection::new(cold_runtime, &handle, Default::default());
+    reconnected
+        .configure_projects(projects, Default::default())
+        .unwrap();
+    assert!(cut_run(&reconnected).context.is_none());
+}
+
 /// Diagnostic only: wall time is reported, never a correctness assertion.
 /// 250 threads / 5,000 total runs mirrors the profiling report, without opening
 /// the operator's database. Run with --ignored --nocapture in a release build.
@@ -2067,6 +2285,7 @@ async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event()
             parent_run: None,
             role: RunRole::Worker,
             phase: RunPhase::Running,
+            context: None,
             revision: Revision(1),
         },
     );
@@ -2197,6 +2416,7 @@ async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_
                 parent_run: None,
                 role: RunRole::Worker,
                 phase: RunPhase::Running,
+                context: None,
                 revision: Revision(1),
             },
         );

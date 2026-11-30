@@ -16,6 +16,15 @@ const OTHER_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const TOKEN: &str = "ghp_A1b2C3d4E5A1b2C3d4E5A1b2C3d4E5A1b2C3d4E5";
 const CLOSING: &str = "</ci-log-data>";
 
+#[test]
+fn a_cut_log_keeps_an_ordinary_suffix_after_an_invalid_escape() {
+    let line = format!(r"progress: \z{}{}part", "gh", "p_");
+    let input = format!("{line}\n[unretained");
+    let cleaned = clean_log(input.as_bytes(), true);
+    assert_eq!(cleaned.redactions, 0);
+    assert!(cleaned.lines == [line]);
+}
+
 fn key() -> PullRequestKey {
     PullRequestKey::github("turtton/evorch", 481).unwrap()
 }

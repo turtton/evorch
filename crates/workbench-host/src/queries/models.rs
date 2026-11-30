@@ -143,6 +143,7 @@ pub(crate) fn collect(
                                 parent_run: meta.parent_run_id.and_then(|id| RunId::new(id).ok()),
                                 role: role(&meta.role),
                                 phase: saved_phase(&meta.terminal_phase),
+                                context: None,
                                 revision: Revision(0),
                             };
                             summary.revision = revision(&summary);
@@ -243,6 +244,12 @@ pub(crate) fn collect(
                         .and_then(|r| RunId::new(r.to_string()).ok()),
                     role: role(&agent.role_name),
                     phase: phase(agent.phase),
+                    context: runtime
+                        .run_context_usage(agent.run_id)
+                        .map(|usage| RunContextUsage {
+                            used_tokens: usage.used_tokens,
+                            window_tokens: usage.window_tokens,
+                        }),
                     revision: Revision(0),
                 };
                 summary.revision = revision(&summary);

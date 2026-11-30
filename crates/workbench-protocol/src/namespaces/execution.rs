@@ -109,6 +109,7 @@ pub enum RunTerminalReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunDetail {
+    /// The detail listing does not include live context: `summary.context` is always absent.
     pub summary: RunSummary,
     /// Display name (the delegated agent's name, else the role).
     pub name: String,

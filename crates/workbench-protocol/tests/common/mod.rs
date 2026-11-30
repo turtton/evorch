@@ -416,6 +416,10 @@ pub fn run_summary() -> RunSummary {
         parent_run: Some(RunId::new("run-0").unwrap()),
         role: RunRole::Worker,
         phase: RunPhase::WaitingForApproval,
+        context: Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        }),
         revision: Revision(3),
     }
 }

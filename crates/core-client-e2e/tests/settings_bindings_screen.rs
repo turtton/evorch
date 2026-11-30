@@ -388,15 +388,15 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     choose(&mut window, "Role route", "steady");
     window.get_by_role_and_label(Role::Button, "Worker").click();
     window.run_steps(2);
-    click(&mut window, "Edit category deep");
-    choose(&mut window, "deep route", "steady");
+    click(&mut window, "Edit category wide");
+    choose(&mut window, "wide route", "steady");
     click(&mut window, "Save role");
     until(&mut window, |w| shows(w, "Worker saved")).await;
     // The save and its view are in: the Worker is no longer a draft, the Explorer still is.
     until(&mut window, |w| shows(w, "1 other role unsaved")).await;
     let config = written(&root);
     assert_eq!(
-        config.agents.worker.categories["deep"].models[0].route,
+        config.agents.worker.categories["wide"].models[0].route,
         "steady"
     );
     assert_eq!(
@@ -413,7 +413,7 @@ async fn routing_agent_roles_and_profiles_are_saved_by_typed_commands() {
     let config = written(&root);
     assert_eq!(config.agents.explorer.models[0].route, "steady");
     assert_eq!(
-        config.agents.worker.categories["deep"].models[0].route, "steady",
+        config.agents.worker.categories["wide"].models[0].route, "steady",
         "saving the Explorer kept the Worker's saved category"
     );
 

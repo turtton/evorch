@@ -340,7 +340,7 @@ async fn disabled_run_js_is_hidden_and_rejected() {
 
 #[tokio::test]
 async fn run_js_outside_the_scopes_is_hidden_and_rejected() {
-    // Given: run_js switched on with the default scopes (worker:deep, worker:high-reasoning).
+    // Given: run_js switched on with the default scopes (worker:wide, worker:focused).
     let fixture = fixture(
         worker("exit 0"),
         None,
@@ -369,7 +369,7 @@ async fn run_js_outside_the_scopes_is_hidden_and_rejected() {
 
 #[tokio::test]
 async fn run_js_is_offered_and_runs_for_a_scoped_category() {
-    // Given: the default scopes and a Worker delegated with category `deep`.
+    // Given: the default scopes and a Worker delegated with category `wide`.
     let fixture = fixture(
         worker("printf '%s\n' '{\"type\":\"done\",\"value\":\"ok\"}'"),
         None,
@@ -384,7 +384,7 @@ async fn run_js_is_offered_and_runs_for_a_scoped_category() {
         Role::Worker,
         "work".into(),
         RunConfig {
-            category: Some("deep".into()),
+            category: Some("wide".into()),
             ..RunConfig::default()
         },
     );

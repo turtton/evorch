@@ -31,6 +31,7 @@ mod side_commands;
 
 pub use side_commands::{BtwCardView, CardState};
 
+use super::diagnostics::DiagnosticsFeature;
 use super::layout::{end_of_list, main_list};
 use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
@@ -642,7 +643,14 @@ impl ExecutionFeature {
         });
     }
 
-    fn draw_runs(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>, thread: &ThreadId) {
+    fn draw_runs(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        thread: &ThreadId,
+        diagnostics: Option<&DiagnosticsFeature>,
+        visible: &mut BTreeSet<RunId>,
+    ) {
         if !self.path.is_empty() {
             self.draw_path(ui);
         }
@@ -660,7 +668,18 @@ impl ExecutionFeature {
         let failure = self.runs_failure;
         main_list(ui, "execution-runs", |ui| {
             for run in runs {
-                match card::run_card(ui, run) {
+                let id = &run.summary.id;
+                let context = ctx
+                    .cache()
+                    .runs
+                    .get(id.as_str())
+                    .and_then(|run| run.context);
+                let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
+                let (action, in_view) = card::run_card(ui, run, usage, context);
+                if in_view {
+                    visible.insert(id.clone());
+                }
+                match action {
                     Some(card::CardAction::Drill) => drill = Some(run.summary.id.clone()),
                     Some(card::CardAction::Stop) => stop = Some(run.summary.id.clone()),
                     Some(card::CardAction::Open) => {
@@ -688,6 +707,7 @@ impl ExecutionFeature {
             drill = drill.or_else(|| self.draw_earlier_roots(ui, ctx.cache(), thread));
         }
         if let Some(run) = drill {
+            visible.clear();
             self.drill_into(run);
         }
         if open.is_some() {
@@ -1109,15 +1129,7 @@ impl Feature for ExecutionFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        let Some(thread) = self.thread.clone().filter(|_| self.root.is_some()) else {
-            no_runs(ui);
-            return;
-        };
-        self.request_runs(ctx);
-        if !self.status.is_empty() {
-            ui.label(&self.status);
-        }
-        self.draw_runs(ui, ctx, &thread);
+        self.render_agents(ui, ctx, None, &mut BTreeSet::new());
     }
 
     fn as_execution(&self) -> Option<&ExecutionFeature> {
@@ -1126,6 +1138,26 @@ impl Feature for ExecutionFeature {
 
     fn as_execution_mut(&mut self) -> Option<&mut ExecutionFeature> {
         Some(self)
+    }
+}
+
+impl ExecutionFeature {
+    pub(super) fn render_agents(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut FeatureContext<'_>,
+        diagnostics: Option<&DiagnosticsFeature>,
+        visible: &mut BTreeSet<RunId>,
+    ) {
+        let Some(thread) = self.thread.clone().filter(|_| self.root.is_some()) else {
+            no_runs(ui);
+            return;
+        };
+        self.request_runs(ctx);
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+        }
+        self.draw_runs(ui, ctx, &thread, diagnostics, visible);
     }
 }
 

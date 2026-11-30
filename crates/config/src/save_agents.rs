@@ -1,5 +1,6 @@
 //! `agents` セクションの安全な書き戻し。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use toml_edit::{Array, InlineTable, Item, Table, value};
@@ -38,35 +39,54 @@ pub(crate) fn agents_document_table(agents: &AgentsConfig) -> Table {
             &agents.reviewer.categories,
         ),
     ] {
-        let mut table = binding_table(base);
-        if !bindings.is_empty() {
-            let mut categories = Table::new();
-            for (name, binding) in bindings {
-                categories.insert(name, Item::Table(category_table(binding)));
-            }
-            table.insert("categories", Item::Table(categories));
-        }
+        let table = categorized_table(base, bindings);
         if !table.is_empty() {
             agents_table.insert(role, Item::Table(table));
         }
     }
 
     let mut roles = Table::new();
-    for (name, binding) in [
-        ("web_researcher", &agents.roles.web_researcher),
-        ("planner", &agents.roles.planner),
-        ("advisor", &agents.roles.advisor),
-        ("multimodal_looker", &agents.roles.multimodal_looker),
-        ("evaluator", &agents.roles.evaluator),
-        ("compactor", &agents.roles.compactor),
-        ("image_generator", &agents.roles.image_generator),
+    for (name, binding, categories) in [
+        ("web_researcher", &agents.roles.web_researcher, None),
+        ("planner", &agents.roles.planner, None),
+        (
+            "advisor",
+            &agents.roles.advisor.base,
+            Some(&agents.roles.advisor.categories),
+        ),
+        ("multimodal_looker", &agents.roles.multimodal_looker, None),
+        ("evaluator", &agents.roles.evaluator, None),
+        ("compactor", &agents.roles.compactor, None),
+        ("image_generator", &agents.roles.image_generator, None),
     ] {
-        insert_binding(&mut roles, name, binding);
+        let table = match categories {
+            Some(categories) => categorized_table(binding, categories),
+            None => binding_table(binding),
+        };
+        if !table.is_empty() {
+            roles.insert(name, Item::Table(table));
+        }
     }
     if !roles.is_empty() {
         agents_table.insert("roles", Item::Table(roles));
     }
     agents_table
+}
+
+/// ロール直下のバインディングと、あればカテゴリ別のバインディングを 1 つのテーブルにする。
+fn categorized_table(
+    base: &RoleBindingConfig,
+    categories: &BTreeMap<String, CategoryBindingConfig>,
+) -> Table {
+    let mut table = binding_table(base);
+    if !categories.is_empty() {
+        let mut items = Table::new();
+        for (name, binding) in categories {
+            items.insert(name, Item::Table(category_table(binding)));
+        }
+        table.insert("categories", Item::Table(items));
+    }
+    table
 }
 
 fn insert_binding(table: &mut Table, name: &str, binding: &RoleBindingConfig) {

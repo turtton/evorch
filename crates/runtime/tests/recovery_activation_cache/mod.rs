@@ -5,6 +5,7 @@ use runtime::{AgentModel, CurrentRecoveryAuthority};
 use std::collections::BTreeMap;
 
 mod apply_patch_description;
+mod category_schema;
 mod child_completion;
 #[cfg(target_os = "linux")]
 mod cold_chat;
@@ -33,6 +34,8 @@ enum SchemaCase {
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
+    Categories,
+    CategoriesUnchanged,
     ApplyPatchDescription,
     ApplyPatchDescriptionUnchanged,
     ShellPoll,
@@ -119,6 +122,50 @@ fn process_with_tools_and_catalog(
     extra_tools: Vec<Arc<dyn Tool>>,
     predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
 ) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
+    process_with_prompts(
+        h,
+        current,
+        storage,
+        config,
+        read,
+        extra_tools,
+        predecessor,
+        contract_prompts(),
+    )
+}
+
+/// The process of the build a restart moves to: its catalog carries other system text than the
+/// build that sent the history, so what a restored run sends shows which of them it used.
+pub(super) fn successor_process_with_read(
+    h: &Harness,
+    current: &Config,
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+    read: Arc<dyn Tool>,
+) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
+    process_with_prompts(
+        h,
+        current,
+        storage,
+        config,
+        read,
+        Vec::new(),
+        None,
+        successor_prompts(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_with_prompts(
+    h: &Harness,
+    current: &Config,
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+    read: Arc<dyn Tool>,
+    extra_tools: Vec<Arc<dyn Tool>>,
+    predecessor: Option<Arc<wait_schema::PredecessorCatalog>>,
+    prompts: Arc<SystemPromptCatalog>,
+) -> (AgentRuntime, Arc<dyn AgentModel>, EventReceiver) {
     let bus = Arc::new(EventBus::new(1024));
     let receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
@@ -153,7 +200,7 @@ fn process_with_tools_and_catalog(
     };
     let runtime = AgentRuntime::new(bus, Arc::new(executor), execution)
         .with_run_store(runtime::RunStore::open(config, storage.handle()).unwrap())
-        .with_system_prompts(contract_prompts())
+        .with_system_prompts(prompts)
         .with_compaction(current.compaction.clone());
     runtime.reload_model_settings(current);
     runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
@@ -248,6 +295,7 @@ async fn recover_case(
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
+    let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
         schema_case,
         SchemaCase::ApplyPatchDescription | SchemaCase::ApplyPatchDescriptionUnchanged
@@ -266,6 +314,7 @@ async fn recover_case(
         || output_attachments
         || question_listing
         || lane_send
+        || categories
         || apply_patch_description_change
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
@@ -273,7 +322,9 @@ async fn recover_case(
     let orchestrator = (schema_change && !apply_patch_description && !shell_poll)
         || matches!(
             schema_case,
-            SchemaCase::LaneSendUnchanged | SchemaCase::ChildCompletionUnchanged
+            SchemaCase::LaneSendUnchanged
+                | SchemaCase::CategoriesUnchanged
+                | SchemaCase::ChildCompletionUnchanged
         );
     let mut script = if tools_case {
         vec![
@@ -309,6 +360,9 @@ async fn recover_case(
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
+    }
+    if categories {
+        script.insert(0, category_schema::legacy_call());
     }
     if wait_schema {
         // The successor rejects this retired call, but its historical name, input,
@@ -374,6 +428,7 @@ async fn recover_case(
             output_attachments,
             question_listing,
             lane_send,
+            categories,
             wait_liveness,
             child_completion,
             apply_patch_description,
@@ -592,7 +647,7 @@ async fn recover_case(
     if changed_settings {
         current.agents.worker.base.generation.temperature = Some(0.75);
     }
-    let (mut restarted, model, mut events) = process_with_tools_and_catalog(
+    let (mut restarted, model, mut events) = process_with_prompts(
         &h,
         &current,
         &storage,
@@ -603,6 +658,7 @@ async fn recover_case(
         }),
         extra_tools,
         None,
+        successor_prompts(),
     );
     let fixture_db = storage::Database::open(&config).unwrap();
     let proof = support::inherited_fixture_proof(&fixture_db, &storage.handle())
@@ -662,6 +718,7 @@ async fn recover_case(
             || child_completion
             || question_listing
             || lane_send
+            || categories
             || shell_poll
         {
             wait_schema::assert_evidence(&evidence);
@@ -734,6 +791,7 @@ async fn recover_case(
                 || child_completion
                 || question_listing
                 || lane_send
+                || categories
                 || shell_poll
             {
                 wait_schema::assert_evidence(&saved);
@@ -858,7 +916,7 @@ async fn recover_case(
             .unwrap();
         let descriptor: Value = serde_json::from_str(&saved.config_json).unwrap();
         assert_eq!(descriptor["plan_notice"], "deferred");
-        let (fresh, _, fresh_events) = process_with_read(
+        let (fresh, _, fresh_events) = successor_process_with_read(
             &h,
             &current,
             &storage,
@@ -977,6 +1035,29 @@ async fn recover_case(
             );
         }
     }
+    if matches!(schema_case, SchemaCase::CategoriesUnchanged) {
+        for request in &requests {
+            let tools = request["tools"].to_string();
+            assert!(
+                tools.contains("\"delegate\"") && tools.contains("focused"),
+                "the unchanged control must carry the current delegate categories"
+            );
+        }
+    }
+    if categories {
+        category_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
     if wait_schema {
         wait_schema::assert_transition(
             h.wire,
@@ -1086,6 +1167,7 @@ async fn recover_case(
             apply_patch_description::assert_unchanged(&requests, after_index);
         }
     }
+    assert_system_kept(&requests);
     for key in [
         "model",
         "temperature",
@@ -1133,6 +1215,22 @@ async fn recover_case(
         assert_eq!(
             pair[1].1, pair[0].0,
             "successor must reuse the path-bearing prefix, including the real read result"
+        );
+    }
+}
+
+/// Every request, before and after the restart, carries the system text the sent history was
+/// built with; the successor build's text is on none of them.
+pub(super) fn assert_system_kept(requests: &[Value]) {
+    for request in requests {
+        let wire = request.to_string();
+        assert!(
+            wire.contains(CONTRACT_BASELINE),
+            "the sent system text is kept"
+        );
+        assert!(
+            !wire.contains(SUCCESSOR_BASELINE),
+            "the successor build's system text must not reach a restored run"
         );
     }
 }

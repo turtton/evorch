@@ -138,6 +138,7 @@ pub(super) async fn check(
                 let categories = match role.role.as_str() {
                     "worker" => Some(&config.agents.worker.categories),
                     "reviewer" => Some(&config.agents.reviewer.categories),
+                    "roles.advisor" => Some(&config.agents.roles.advisor.categories),
                     _ => None,
                 };
                 for category in categories

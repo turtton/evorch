@@ -96,6 +96,8 @@ pub mod workspace;
 
 mod layout;
 
+use std::{collections::BTreeSet, time::Instant};
+
 use super::cache::Cache;
 use data::{DataAction, DataInbox, DataNotice, DataPayload, DataRequest, DataSource};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
@@ -103,7 +105,7 @@ use workbench_protocol::{
     commands::{Command, CommandReply},
     events::UiEvent,
     handshake::Capability,
-    ids::{ProjectId, ThreadId},
+    ids::{ProjectId, RunId, ThreadId},
     queries::{Query, QueryReply},
 };
 
@@ -533,7 +535,7 @@ pub trait Feature: Send {
         None
     }
 
-    /// The diagnostics feature itself, for a test that must not wait out the gap between two reads.
+    /// The diagnostics feature itself, which owns the dock's metric reads.
     fn as_diagnostics_mut(&mut self) -> Option<&mut diagnostics::DiagnosticsFeature> {
         None
     }
@@ -789,6 +791,7 @@ impl Features {
             frame: FeatureFrame::default(),
             drawn: Vec::new(),
             fronted: Vec::new(),
+            visible_cards: BTreeSet::new(),
             selector_drawn: false,
             minimized,
         }
@@ -1202,6 +1205,7 @@ pub struct DockPass<'a> {
     frame: FeatureFrame,
     drawn: Vec<FeatureId>,
     fronted: Vec<FeatureId>,
+    visible_cards: BTreeSet<RunId>,
     selector_drawn: bool,
     minimized: bool,
 }
@@ -1243,6 +1247,18 @@ impl<'a> DockPass<'a> {
         self.features.iter_mut().find_map(|f| f.as_execution_mut())
     }
 
+    pub(super) fn observe_usage_root(&mut self, root: Option<&RunId>) {
+        if !self.minimized
+            && self.is_available(FeatureId::Diagnostics)
+            && let Some(diagnostics) = self
+                .features
+                .iter_mut()
+                .find_map(|f| f.as_diagnostics_mut())
+        {
+            diagnostics.observe_root(self.view.selection.thread.as_ref(), root);
+        }
+    }
+
     /// The lanes feature while it is available.
     pub fn lanes(&self) -> Option<&lanes::LanesFeature> {
         self.is_available(FeatureId::Lanes)
@@ -1266,9 +1282,15 @@ impl<'a> DockPass<'a> {
         if self.minimized || self.drawn.contains(&feature) || !self.is_available(feature) {
             return false;
         }
-        let Some(entry) = self.features.iter_mut().find(|f| f.id() == feature) else {
+        let Some(index) = self.features.iter().position(|f| f.id() == feature) else {
             return false;
         };
+        let read_metrics =
+            feature == FeatureId::Execution && self.is_available(FeatureId::Diagnostics);
+        let (before, rest) = self.features.split_at_mut(index);
+        let (entry, after) = rest
+            .split_first_mut()
+            .expect("feature index was just found");
         self.drawn.push(feature);
         self.expanded.insert(feature, true);
         let visibility = Visibility {
@@ -1283,7 +1305,21 @@ impl<'a> DockPass<'a> {
             data: self.data,
         };
         maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
-        layout::in_tab(ui, |ui| entry.render(ui, &mut ctx));
+        layout::in_tab(ui, |ui| {
+            if let Some(execution) = entry.as_execution_mut() {
+                let diagnostics = read_metrics
+                    .then(|| {
+                        before
+                            .iter()
+                            .chain(after.iter())
+                            .find_map(|f| f.as_diagnostics())
+                    })
+                    .flatten();
+                execution.render_agents(ui, &mut ctx, diagnostics, &mut self.visible_cards);
+            } else {
+                entry.render(ui, &mut ctx);
+            }
+        });
         true
     }
 
@@ -1359,6 +1395,27 @@ impl<'a> DockPass<'a> {
                 self.selection_changed,
                 visibility,
             );
+        }
+        // Thread usage has already had a chance to claim a read before the
+        // viewport fills any newly available card slots.
+        if self.is_available(FeatureId::Diagnostics)
+            && let Some(diagnostics) = self
+                .features
+                .iter_mut()
+                .find_map(|f| f.as_diagnostics_mut())
+        {
+            let mut ctx = FeatureContext {
+                feature: FeatureId::Diagnostics,
+                view: self.view,
+                frame: &mut self.frame,
+                data: self.data,
+            };
+            let now = Instant::now();
+            let card_wake = diagnostics.keep_card_usage(&mut ctx, self.visible_cards, now);
+            let thread_wake = diagnostics.thread_usage_wake_in(now);
+            if let Some(wait) = card_wake.into_iter().chain(thread_wake).min() {
+                ui.ctx().request_repaint_after(wait);
+            }
         }
         self.frame
     }

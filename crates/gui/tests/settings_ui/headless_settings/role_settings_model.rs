@@ -146,7 +146,7 @@ fn seeding_keeps_every_binding_and_an_unrouted_name_is_allowed() {
     compactor.binding.preset = Some("compactor-preset".into());
     compactor.binding.generation.max_tokens = Some(4096);
     let mut worker = role("worker", &[]);
-    worker.categories = vec![category("quick", &[]), category("deep", &[])];
+    worker.categories = vec![category("quick", &[]), category("wide", &[])];
     worker.categories[0].binding.generation.temperature = Some("0.25".into());
     let roles = vec![
         compactor.clone(),
