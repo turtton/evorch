@@ -1,4 +1,9 @@
+use super::terminal_retirement::{
+    allow_retirement, install_retirement_failure, restored_events, store,
+};
 use super::*;
+use crate::quiesce::QuiesceState;
+use crate::runtime::cancellation::HookPoint;
 use providers::{ContentBlock, Message};
 use std::sync::atomic::AtomicUsize;
 
@@ -42,6 +47,7 @@ fn outcome_notices(messages: &[Message], call_id: &str) -> usize {
 
 #[derive(Default)]
 struct RetryModel {
+    admissions: AtomicUsize,
     reject: AtomicBool,
     panic_admission: AtomicBool,
     fail_completion: AtomicBool,
@@ -62,6 +68,7 @@ impl AgentModel for RetryModel {
     }
 
     async fn admit(&self, _: &crate::AgentInvocationContext, _: Role) -> Result<(), RuntimeError> {
+        self.admissions.fetch_add(1, Ordering::Relaxed);
         if self.hold.load(Ordering::Relaxed) {
             self.entered.notify_one();
             self.release.notified().await;
@@ -122,6 +129,354 @@ pub(super) async fn waiting(runtime: &AgentRuntime, run: RunId) {
     while *phase.borrow_and_update() != AgentRunPhase::Waiting {
         phase.changed().await.unwrap();
     }
+}
+
+struct RestoreAttempt {
+    fixture: Fixture,
+    model: Arc<RetryModel>,
+    run: RunId,
+    old: Arc<crate::runtime::cancellation::ExecutionControl>,
+    current: Arc<crate::runtime::cancellation::ExecutionControl>,
+    conn: rusqlite::Connection,
+}
+
+impl RestoreAttempt {
+    async fn held_followup() -> Self {
+        let model = Arc::new(RetryModel::default());
+        let fixture = Fixture::with_model(model.clone());
+        let runtime = &fixture.runtime;
+        let run = fixture.terminal().await;
+        let old = runtime.execution_snapshot(run).unwrap();
+        model.hold.store(true, Ordering::Relaxed);
+        runtime
+            .continue_goal(
+                run,
+                "accepted before rejection".into(),
+                RunConfig::default(),
+            )
+            .unwrap();
+        held(&model).await;
+        let current = runtime.execution_snapshot(run).unwrap();
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(Arc::ptr_eq(&runtime.entry(run).unwrap().execution, &old));
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3")).unwrap();
+        Self {
+            fixture,
+            model,
+            run,
+            old,
+            current,
+            conn,
+        }
+    }
+
+    fn intent(&self) -> crate::quiesce::ResumeIntent {
+        let intent = self
+            .fixture
+            .runtime
+            .resume_intents()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(intent.run_id, self.run);
+        intent
+    }
+
+    fn assert_unregistered_and_active(&self) {
+        let runtime = &self.fixture.runtime;
+        assert!(Arc::ptr_eq(
+            &runtime.entry(self.run).unwrap().execution,
+            &self.old
+        ));
+        assert!(Arc::ptr_eq(
+            &runtime.execution_snapshot(self.run).unwrap(),
+            &self.current
+        ));
+        let intent = self.intent();
+        assert_eq!(intent.incarnation, self.current.publication().incarnation());
+        assert!(intent.active);
+    }
+
+    async fn reject_with_failed_retirement() -> Self {
+        let attempt = Self::held_followup().await;
+        let runtime = &attempt.fixture.runtime;
+        let run = attempt.run;
+        install_retirement_failure(
+            &attempt.conn,
+            run,
+            &attempt.current.publication().incarnation(),
+        );
+        attempt.model.reject.store(true, Ordering::Relaxed);
+        attempt.model.release.notify_one();
+        assert!(matches!(
+            runtime.wait_admission(run).await,
+            Err(RuntimeError::Model { reason }) if reason == "rejected"
+        ));
+        attempt.assert_unregistered_and_active();
+        assert!(
+            runtime
+                .shared
+                .quiesce
+                .has_pending_active_retirement(run, &attempt.current.publication().incarnation())
+        );
+        assert!(matches!(
+            runtime.quiesce_state(),
+            QuiesceState::Failed { .. }
+        ));
+        let snapshot = saved(&attempt.fixture, run);
+        assert!(snapshot.restorable);
+        assert!(descriptor(&snapshot).admission_reservation_id.is_none());
+        attempt
+    }
+}
+
+#[tokio::test]
+async fn resume_retries_unregistered_admission_retirement() {
+    retry_unregistered_admission_retirement(false).await;
+}
+
+#[tokio::test]
+async fn followup_retries_unregistered_admission_retirement() {
+    retry_unregistered_admission_retirement(true).await;
+}
+
+async fn retry_unregistered_admission_retirement(followup: bool) {
+    let attempt = RestoreAttempt::reject_with_failed_retirement().await;
+    let runtime = &attempt.fixture.runtime;
+    let run = attempt.run;
+    let store = store(&attempt.fixture);
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let inputs = || {
+        store
+            .with_database(|db| db.host_input_receipts_for_run(&run.to_string()))
+            .unwrap()
+    };
+    let before_inputs = inputs();
+    let before_calls = attempt.model.admissions.load(Ordering::Relaxed);
+    let failed = runtime.quiesce_state();
+    let mut events = runtime.shared.bus.subscribe();
+    let retry = || {
+        if followup {
+            runtime.continue_goal(run, "accepted after recovery".into(), RunConfig::default())
+        } else {
+            runtime.resume_chat_observed(
+                run,
+                RunConfig::default(),
+                runtime.observe_chat_resume(run),
+            )
+        }
+    };
+
+    let error = retry().unwrap_err().to_string();
+    assert!(error.contains("database or disk is full"), "{error}");
+    attempt.assert_unregistered_and_active();
+    assert_eq!(store.restore_bundle(run).unwrap().unwrap(), bundle);
+    assert_eq!(inputs(), before_inputs);
+    assert_eq!(
+        attempt.model.admissions.load(Ordering::Relaxed),
+        before_calls
+    );
+    assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 0);
+
+    allow_retirement(&attempt.conn);
+    attempt.model.hold.store(false, Ordering::Relaxed);
+    attempt.model.reject.store(false, Ordering::Relaxed);
+    assert_eq!(retry().unwrap(), run);
+    runtime.wait_admission(run).await.unwrap();
+    waiting(runtime, run).await;
+    let successor = runtime.execution_snapshot(run).unwrap();
+    assert!(!Arc::ptr_eq(&successor, &attempt.current));
+    assert!(Arc::ptr_eq(
+        &successor,
+        &runtime.entry(run).unwrap().execution
+    ));
+    assert_eq!(
+        attempt.intent().incarnation,
+        successor.publication().incarnation()
+    );
+    assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 1);
+    assert_eq!(runtime.quiesce_state(), failed);
+    assert_eq!(
+        attempt.model.admissions.load(Ordering::Relaxed),
+        before_calls + 1
+    );
+    let history: Vec<Message> =
+        serde_json::from_str(&saved(&attempt.fixture, run).messages_json).unwrap();
+    let count = |text: &str| {
+        history
+            .iter()
+            .filter(|message| message.role == providers::Role::User)
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::Text { text: body } if body == text))
+            .count()
+    };
+    assert_eq!(count("accepted before rejection"), 1);
+    assert_eq!(count("accepted after recovery"), usize::from(followup));
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_replacement_reservation_cannot_retire_the_same_execution() {
+    let attempt = RestoreAttempt::reject_with_failed_retirement().await;
+    let runtime = &attempt.fixture.runtime;
+    let run = attempt.run;
+    allow_retirement(&attempt.conn);
+    let result = || {
+        runtime.shared.admissions.lock().unwrap()[&run]
+            .result
+            .clone()
+    };
+    let rejected = result();
+    runtime.fail_admission(
+        run,
+        None,
+        &RunConfig::default(),
+        RuntimeError::Model {
+            reason: "different reservation".into(),
+        },
+    );
+    assert!(!rejected.same_channel(&result()));
+    assert!(matches!(
+        runtime.wait_admission(run).await,
+        Err(RuntimeError::Model { reason }) if reason == "different reservation"
+    ));
+    attempt.assert_unregistered_and_active();
+    let store = store(&attempt.fixture);
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let (validated, mut reached) = tokio::sync::oneshot::channel();
+    runtime.on_execution(
+        HookPoint::RootRestoreValidated,
+        &attempt.current,
+        move || {
+            validated.send(()).unwrap();
+        },
+    );
+    let mut events = runtime.shared.bus.subscribe();
+
+    let error = runtime
+        .resume_chat(run, RunConfig::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("still active"), "{error}");
+    reached.try_recv().unwrap();
+    attempt.assert_unregistered_and_active();
+    assert_eq!(store.restore_bundle(run).unwrap().unwrap(), bundle);
+    assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 0);
+}
+
+#[tokio::test]
+async fn pending_admission_owns_the_active_intent_until_registration() {
+    let attempt = RestoreAttempt::held_followup().await;
+    let runtime = &attempt.fixture.runtime;
+    let run = attempt.run;
+    let intent = attempt.intent();
+    let store = store(&attempt.fixture);
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let mut events = runtime.shared.bus.subscribe();
+    assert!(runtime.resume_chat(run, RunConfig::default()).is_err());
+    attempt.assert_unregistered_and_active();
+    assert_eq!(attempt.intent(), intent);
+    assert_eq!(store.restore_bundle(run).unwrap().unwrap(), bundle);
+    attempt.model.release.notify_one();
+    runtime.wait_admission(run).await.unwrap();
+    waiting(runtime, run).await;
+    assert!(Arc::ptr_eq(
+        &runtime.entry(run).unwrap().execution,
+        &attempt.current
+    ));
+    assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 1);
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_provider_refusal_cannot_authorize_retirement_retry() {
+    for cancel in [false, true] {
+        let attempt = RestoreAttempt::held_followup().await;
+        let runtime = &attempt.fixture.runtime;
+        let run = attempt.run;
+        install_retirement_failure(
+            &attempt.conn,
+            run,
+            &attempt.current.publication().incarnation(),
+        );
+        let interrupt = runtime.clone();
+        runtime.on_execution(HookPoint::AdmissionFailed, &attempt.current, move || {
+            if cancel {
+                interrupt.cancel(run).unwrap();
+            } else {
+                interrupt.stop(run, StopScope::SelfOnly).unwrap();
+            }
+        });
+        let mut events = runtime.shared.bus.subscribe();
+        attempt.model.reject.store(true, Ordering::Relaxed);
+        attempt.model.release.notify_one();
+        assert!(matches!(
+            runtime.wait_admission(run).await,
+            Err(RuntimeError::RunTerminated { .. })
+        ));
+        attempt.assert_unregistered_and_active();
+        allow_retirement(&attempt.conn);
+        let store = store(&attempt.fixture);
+        let bundle = store.restore_bundle(run).unwrap().unwrap();
+
+        let error = runtime
+            .resume_chat(run, RunConfig::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still active"), "{error}");
+        attempt.assert_unregistered_and_active();
+        assert_eq!(store.restore_bundle(run).unwrap().unwrap(), bundle);
+        assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 0);
+    }
+}
+
+#[tokio::test]
+async fn first_retry_refuses_a_replacement_intent_without_modifying_it() {
+    let attempt = RestoreAttempt::reject_with_failed_retirement().await;
+    let runtime = &attempt.fixture.runtime;
+    let run = attempt.run;
+    let mut replacement = attempt.intent();
+    let expected = replacement.incarnation.clone();
+    replacement.incarnation = runtime.reserve_run_id().to_string();
+    attempt
+        .fixture
+        .storage
+        .handle()
+        .save_resume_intent(
+            storage::resume_intent::ResumeIntentRecord {
+                run_id: run.to_string(),
+                incarnation: replacement.incarnation.clone(),
+                payload: serde_json::to_string(&replacement).unwrap(),
+            },
+            Some(expected),
+        )
+        .unwrap();
+    let store = store(&attempt.fixture);
+    let revision = || {
+        store
+            .with_database(|db| db.resume_intent_revision(&run.to_string()))
+            .unwrap()
+    };
+    let before_revision = revision();
+    let bundle = store.restore_bundle(run).unwrap().unwrap();
+    let before_calls = attempt.model.admissions.load(Ordering::Relaxed);
+    let mut events = runtime.shared.bus.subscribe();
+
+    let error = runtime
+        .resume_chat(run, RunConfig::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stale resume intent incarnation"), "{error}");
+    assert_eq!(attempt.intent(), replacement);
+    assert_eq!(revision(), before_revision);
+    assert_eq!(store.restore_bundle(run).unwrap().unwrap(), bundle);
+    assert_eq!(
+        attempt.model.admissions.load(Ordering::Relaxed),
+        before_calls
+    );
+    assert_eq!(restored_events(&events.drain_pending_snapshot(), run), 0);
 }
 
 #[tokio::test]
