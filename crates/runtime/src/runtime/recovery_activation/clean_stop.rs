@@ -2,6 +2,7 @@
 //! and the ordinary recovery activation checks must run before publication.
 use super::*;
 use crate::{RunStore, restore::RestoredState};
+use std::collections::BTreeMap;
 use storage::recovery::restart::{
     RestartPhase,
     clean_stop::{ColdBoot, GenuineSeal},
@@ -15,6 +16,11 @@ pub enum ColdComponentRejection {
         reason: RuntimeError,
     },
     ComponentNeedsAttention(RuntimeError),
+}
+
+enum PlanBindings<'a> {
+    Preview(&'a BTreeMap<RunId, String>),
+    Live,
 }
 
 impl AgentRuntime {
@@ -42,6 +48,7 @@ impl AgentRuntime {
             manifest_id,
             authority,
             models,
+            PlanBindings::Live,
             store,
             &tx,
         )?;
@@ -66,8 +73,10 @@ impl AgentRuntime {
     }
 
     /// Uses current configuration and concrete model pins, not a RunConfig or
-    /// catalog recovered from the old graph. Neither success nor the returned
-    /// tool comparisons authorizes activation or installs planned proof.
+    /// catalog recovered from the old graph. `current_roots` is the host's
+    /// independently checked binding for each thread-bound executable root
+    /// of this component. It projects the catalog without publishing a binding.
+    /// Neither the map nor the returned comparisons authorizes activation.
     pub fn validate_clean_stop_component(
         &self,
         boot: &ColdBoot,
@@ -75,6 +84,7 @@ impl AgentRuntime {
         manifest_id: &str,
         authority: &CurrentRecoveryAuthority,
         models: &RecoveryModels,
+        current_roots: &BTreeMap<RunId, String>,
     ) -> Result<Vec<RestartToolsEvidence>, ColdComponentRejection> {
         let reject = |reason| ColdComponentRejection::TransactionNeedsAttention {
             restart_id: seal.id().into(),
@@ -99,6 +109,7 @@ impl AgentRuntime {
             manifest_id,
             authority,
             models,
+            PlanBindings::Preview(current_roots),
             store,
             &tx,
         );
@@ -118,6 +129,7 @@ impl AgentRuntime {
         manifest_id: &str,
         authority: &CurrentRecoveryAuthority,
         models: &RecoveryModels,
+        bindings: PlanBindings<'_>,
         store: &RunStore,
         tx: &storage::recovery::restart::RestartTransaction,
     ) -> Result<Vec<RestartToolsEvidence>, RuntimeError> {
@@ -142,6 +154,16 @@ impl AgentRuntime {
             .collect::<BTreeSet<_>>();
         if expected != authority.members.keys().copied().collect() {
             return Err(error("cold authority membership mismatch"));
+        }
+        let sealed_roots = records
+            .iter()
+            .filter(|r| expected.contains(&r.run_id) && r.parent.is_none() && r.run_id == r.root)
+            .filter_map(|r| r.thread.as_ref().map(|thread| (r.run_id, thread.clone())))
+            .collect::<BTreeMap<_, _>>();
+        if let PlanBindings::Preview(current_roots) = &bindings
+            && *current_roots != &sealed_roots
+        {
+            return Err(error("cold preview root bindings differ from the seal"));
         }
         models.validate_members(self, &expected)?;
         let mut checks = Vec::new();
@@ -222,6 +244,33 @@ impl AgentRuntime {
             let Some(config) = authority.members.get(&record.run_id) else {
                 continue;
             };
+            let sealed_root = sealed_roots.get(&record.run_id).map(String::as_str);
+            let plan_thread_bound = match bindings {
+                PlanBindings::Preview(_) => {
+                    let goals = self.goal_lock();
+                    if goals
+                        .roots
+                        .get(&record.run_id)
+                        .is_some_and(|thread| Some(thread.as_str()) != sealed_root)
+                        || sealed_root.is_some_and(|thread| {
+                            goals
+                                .roots
+                                .iter()
+                                .any(|(root, bound)| *root != record.run_id && bound == thread)
+                        })
+                    {
+                        return Err(error("cold preview conflicts with a live root binding"));
+                    }
+                    sealed_root.is_some()
+                }
+                PlanBindings::Live => {
+                    let live_root = self.goal_thread(record.run_id);
+                    if live_root.as_deref() != sealed_root {
+                        return Err(error("cold live root binding differs from the seal"));
+                    }
+                    live_root.is_some()
+                }
+            };
             self.validate_recovery_config(record, config)?;
             let model = models.current(self, record.run_id, config)?;
             let role = Role::from_name(&record.role).map_err(error)?;
@@ -271,6 +320,7 @@ impl AgentRuntime {
                 &model,
                 state.as_ref().and_then(|s| s.mcp_snapshot.as_ref()),
                 state.as_ref().and_then(|s| s.tool_descriptions.as_ref()),
+                plan_thread_bound,
                 // The model check above verified this choice against the
                 // reconstructed route pins, without installing them in the live model.
                 Some(input.edit_tool),

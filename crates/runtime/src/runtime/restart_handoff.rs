@@ -495,6 +495,7 @@ impl AgentRuntime {
             model,
             mcp,
             descriptions,
+            self.goal_thread(run).is_some(),
             None,
         )?;
         let evidence =
@@ -518,6 +519,7 @@ impl AgentRuntime {
         model: &Arc<dyn AgentModel>,
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
+        plan_thread_bound: bool,
         validated_edit: Option<config::EditToolConfig>,
     ) -> Result<
         (
@@ -538,11 +540,8 @@ impl AgentRuntime {
         let mut policy = self
             .execution_policy(role)
             .for_run_config(config, parent.is_none())
-            .with_image_generation(model.image_generation_enabled());
-        if self.goal_thread(run).is_none() {
-            policy.capabilities.allowed_tools.remove("plan_read");
-            policy.capabilities.allowed_tools.remove("plan_update");
-        }
+            .with_image_generation(model.image_generation_enabled())
+            .with_plan_thread_binding(plan_thread_bound);
         if let Some(snapshot) = mcp {
             crate::agent_loop::tool_catalog::allow_saved_mcp_tools(&mut policy, snapshot);
         }

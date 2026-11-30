@@ -410,6 +410,12 @@ default_model = "restart-fixture"
         runs.push(run);
     }
     let [first, second]: [RunId; 2] = runs.try_into().unwrap();
+    let roots = |run| {
+        std::collections::BTreeMap::from([(
+            run,
+            if run == first { "first" } else { "second" }.into(),
+        )])
+    };
     let sent =
         runtime::AgentModel::checkpoint_provider_input(&*model, &second.to_string()).unwrap();
     assert!(
@@ -476,7 +482,14 @@ default_model = "restart-fixture"
             )]),
         };
         let models = runtime.pin_recovery_models(&authority);
-        runtime.validate_clean_stop_component(&boot, &seal, &manifest_id, &authority, &models)
+        runtime.validate_clean_stop_component(
+            &boot,
+            &seal,
+            &manifest_id,
+            &authority,
+            &models,
+            &roots(run),
+        )
     };
     assert!(matches!(
         verify(first, true),
@@ -544,7 +557,8 @@ default_model = "restart-fixture"
             let models = successor.pin_recovery_models(&authority);
             assert!(matches!(
                 successor.validate_clean_stop_component(
-                    &boot, &seal, &format!("{}/{}", meta.capture_id, run), &authority, &models
+                    &boot, &seal, &format!("{}/{}", meta.capture_id, run), &authority, &models,
+                    &roots(run),
                 ),
                 Err(runtime::ColdComponentRejection::TransactionNeedsAttention { restart_id, reason })
                     if restart_id == seal.id()

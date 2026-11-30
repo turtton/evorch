@@ -48,6 +48,14 @@ pub struct ExecutionPolicy {
 }
 
 impl ExecutionPolicy {
+    pub(crate) fn with_plan_thread_binding(mut self, bound: bool) -> Self {
+        if !bound {
+            self.capabilities.allowed_tools.remove("plan_read");
+            self.capabilities.allowed_tools.remove("plan_update");
+        }
+        self
+    }
+
     /// A category or name alone never grants the tools of an internal stage.
     /// `is_root` must come from the runtime's task parent, not model-supplied data.
     pub fn for_run_config(mut self, config: &crate::RunConfig, is_root: bool) -> Self {
