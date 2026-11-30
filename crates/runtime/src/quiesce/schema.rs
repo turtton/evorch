@@ -82,13 +82,17 @@ pub struct ResumeIntent {
 }
 
 impl ResumeIntent {
-    /// Safe because no inactive intent resumes from its messages; re-admission reuses only settings.
-    pub(crate) fn release_inactive_provider_messages(&mut self) {
-        if !self.active
-            && let Some(input) = &mut self.provider_input
-        {
+    /// Re-admission loads history and compactions from the run-context snapshot,
+    /// not from the intent. Keep tools: capture and cache diagnostics use the
+    /// exact previously sent catalog, including for terminal graph members.
+    pub(crate) fn release_inactive_payloads(&mut self) {
+        if self.active {
+            return;
+        }
+        if let Some(input) = &mut self.provider_input {
             input.request.messages = Vec::new();
         }
+        self.compactions = Vec::new();
     }
     pub(crate) fn decode(row: storage::resume_intent::ResumeIntentRecord) -> Result<Self, String> {
         let intent: Self = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;

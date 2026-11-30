@@ -491,7 +491,7 @@ impl Coordinator {
         let mut intent = old.clone();
         change(&mut intent);
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads();
         }
         if *old == intent {
             return Ok(());
@@ -638,7 +638,7 @@ impl Coordinator {
             }
         }
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads();
         }
         if *old == intent {
             return Ok(ResumeIntentWriteOutcome::Saved);

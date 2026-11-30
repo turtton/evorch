@@ -1,12 +1,73 @@
 //! Reconnection is not a prompt replacement boundary.
 use super::*;
 
+fn release_recovery_claim(
+    storage: &storage::Storage,
+    config: &storage::StorageConfig,
+    intent: &runtime::quiesce::ResumeIntent,
+) {
+    use storage::recovery::{RecoveryClaimRequest, RecoveryManifestRecord, RecoveryMemberRecord};
+    let runtime::checkpoint::SnapshotReference::RunContext { receipt } =
+        &intent.checkpoint.as_ref().unwrap().snapshot
+    else {
+        panic!("fixture requires a durable run-context checkpoint");
+    };
+    let id = intent.run_id.to_string();
+    let revision = storage::Database::open(config)
+        .unwrap()
+        .resume_intent_revision(&id)
+        .unwrap()
+        .unwrap();
+    let handle = storage.handle();
+    // Exercise the released-claim Continue CAS, not automatic graph activation.
+    handle
+        .prepare_recovery_manifest(RecoveryManifestRecord {
+            manifest_id: "cache-retirement".into(),
+            schema_version: 2,
+            committed: false,
+            superseded: false,
+            edges: vec![],
+            members: vec![RecoveryMemberRecord {
+                run_id: id.clone(),
+                incarnation: intent.incarnation.clone(),
+                intent_revision: revision,
+                resume: true,
+                snapshot: Some(receipt.clone()),
+                record_json: "{}".into(),
+            }],
+        })
+        .unwrap();
+    handle
+        .commit_recovery_manifest("cache-retirement".into())
+        .unwrap();
+    handle
+        .claim_recovery_manifest(RecoveryClaimRequest {
+            claim_id: "cache-claim".into(),
+            manifest_id: "cache-retirement".into(),
+            incarnations: vec![(id, "unpublished-incarnation".into())],
+        })
+        .unwrap();
+    handle
+        .release_recovery_claim("cache-claim".into(), "manual Continue".into())
+        .unwrap();
+}
+
 #[tokio::test]
 async fn safe_point_checkpoint_reuses_exact_prefix_after_reconnection() {
+    assert_safe_point_cache(false).await;
+}
+
+#[tokio::test]
+async fn released_inactive_compactions_reuse_exact_prefix_after_manual_recovery() {
+    assert_safe_point_cache(true).await;
+}
+
+async fn assert_safe_point_cache(retire: bool) {
+    let compact_cases: &[bool] = if retire { &[true] } else { &[false, true] };
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        for compact in [false, true] {
+        for &compact in compact_cases {
             eprintln!(
-                "safe-point cache fixture: {}, compact={compact}",
+                "safe-point cache fixture: {}, compact={compact}, retire={retire}",
                 wire.provider_type()
             );
             let mut script = if compact {
@@ -35,6 +96,9 @@ async fn safe_point_checkpoint_reuses_exact_prefix_after_reconnection() {
                         "safe-point-opaque-prefix",
                     ),
                 );
+            }
+            if retire {
+                script.push(text_response("fourth"));
             }
             let mut harness = harness_with_wire(
                 wire,
@@ -92,14 +156,16 @@ async fn safe_point_checkpoint_reuses_exact_prefix_after_reconnection() {
                 );
             }
             harness.runtime.quiesce().await.unwrap();
-            harness
-                .runtime
-                .send_user_input(
-                    run,
-                    "pending across restart".into(),
-                    Some("pending-safe-point".into()),
-                )
-                .unwrap();
+            if !retire {
+                harness
+                    .runtime
+                    .send_user_input(
+                        run,
+                        "pending across restart".into(),
+                        Some("pending-safe-point".into()),
+                    )
+                    .unwrap();
+            }
             let intent = harness
                 .runtime
                 .resume_intents()
@@ -134,11 +200,45 @@ async fn safe_point_checkpoint_reuses_exact_prefix_after_reconnection() {
             let round_trip: runtime::quiesce::ResumeIntent =
                 serde_json::from_str(&serde_json::to_string(&intent).unwrap()).unwrap();
             assert_eq!(round_trip, intent);
-            // The old task stays parked (like a process that has stopped executing).
-            // A fresh runtime has no live handles or admission of the old incarnation.
+            // In the active case the old task stays parked, as at a restart.
+            // In the retired case Stop must persist an inactive intent before Continue.
             let old = harness.runtime.clone();
+            if retire {
+                release_recovery_claim(&storage, &config, &intent);
+                old.stop(run, runtime::StopScope::SelfOnly).unwrap();
+                events.extend(
+                    through_phase(&mut harness.receiver, run, AgentRunPhase::Stopped).await,
+                );
+                old.wait(run).await.unwrap();
+            }
             restart_runtime(&mut harness, &config, &storage);
-            harness.runtime.resume_chat(run, run_config).unwrap();
+            if retire {
+                let inactive = harness
+                    .runtime
+                    .resume_intents()
+                    .unwrap()
+                    .into_iter()
+                    .find(|intent| intent.run_id == run)
+                    .unwrap();
+                assert!(!inactive.active);
+                assert_eq!(inactive.incarnation, intent.incarnation);
+                assert!(inactive.compactions.is_empty());
+                let mut expected = saved.clone();
+                expected.request.messages.clear();
+                assert_eq!(inactive.provider_input.as_ref(), Some(&expected));
+                let restored_record = storage::Database::open(&config)
+                    .unwrap()
+                    .run_context(&run.to_string())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(restored_record.checkpoints_json, record.checkpoints_json);
+                harness
+                    .runtime
+                    .continue_goal(run, "continue after retirement".into(), run_config)
+                    .unwrap();
+            } else {
+                harness.runtime.resume_chat(run, run_config).unwrap();
+            }
             events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
             harness
                 .runtime
@@ -172,17 +272,25 @@ async fn safe_point_checkpoint_reuses_exact_prefix_after_reconnection() {
                 .into_iter()
                 .find(|intent| intent.run_id == run)
                 .unwrap();
-            assert!(
-                resumed
-                    .inputs
-                    .iter()
-                    .any(|input| input.id == "pending-safe-point"
-                        && input.text == "pending across restart")
-            );
+            if retire {
+                assert!(resumed.active);
+                assert_ne!(resumed.incarnation, intent.incarnation);
+                assert_eq!(resumed.compactions, intent.compactions);
+            } else {
+                assert!(
+                    resumed
+                        .inputs
+                        .iter()
+                        .any(|input| input.id == "pending-safe-point"
+                            && input.text == "pending across restart")
+                );
+            }
             harness.runtime.cancel(run).unwrap();
             harness.runtime.wait(run).await.unwrap();
-            old.cancel(run).unwrap();
-            old.wait(run).await.unwrap();
+            if !retire {
+                old.cancel(run).unwrap();
+                old.wait(run).await.unwrap();
+            }
         }
     }
 }
