@@ -1371,12 +1371,21 @@ fn type_with_stable_height(
 // Given: a window at a fractional scale (1.5), where the input's one-row height is not a
 //        whole number of pixels, and the cursor in the empty input
 // When: characters are typed one at a time until the text wraps, at several window widths
+//       (including those where the bar's width would have wrapped a row for one frame)
 //       and from the first frame (no earlier measurement of the input is stored)
 // Then: after each character the input's height does not change from frame to frame; a
 //       row that ends exactly at the right edge does not wrap and unwrap
 #[test]
 fn the_composer_input_height_is_stable_when_text_reaches_the_right_edge() {
-    for (width, glyph, typed) in [(900.0, "a", 45), (906.0, "あ", 45), (2400.0, "a", 90)] {
+    // 915 and 930 are widths where the row that wraps is one the vertical bar's 6 pt would
+    // have narrowed: the third and the 43rd 'a' used to grow the input for a frame.
+    for (width, glyph, typed) in [
+        (900.0, "a", 45),
+        (906.0, "あ", 45),
+        (915.0, "a", 8),
+        (930.0, "a", 50),
+        (2400.0, "a", 90),
+    ] {
         let heights = type_with_stable_height(width, (1.5, 1.5), glyph, (0, typed));
         assert!(
             heights.len() >= 2,
@@ -1393,4 +1402,42 @@ fn the_composer_input_height_is_stable_when_text_reaches_the_right_edge() {
 fn the_composer_input_height_is_stable_after_the_scale_changes() {
     let heights = type_with_stable_height(1100.0, (1.0, 1.5), "a", (1, 40));
     assert!(heights.len() >= 2, "the text wrapped: {heights:?}");
+}
+
+// Given: a window at scale 1.125, where the cap of 180 pt is 202.5 pixels, so rounding it up
+//        to a whole pixel gives 180.44 pt
+// When: a draft far taller than the cap is shown
+// Then: the viewport (the input's top to the bottom of Send, which sits at the row's bottom)
+//       is no taller than the cap, and the draft fills it up to the cap
+#[test]
+fn the_composer_viewport_stays_within_the_cap_at_a_fractional_scale() {
+    use crate::theme::tokens::COMPOSER_MAX_HEIGHT;
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.harness.set_pixels_per_point(1.125);
+    screen.settle();
+    screen.shared.lock().unwrap().drafts.insert(
+        "thr-1".into(),
+        crate::core_client::Draft {
+            text: "line\n".repeat(80),
+            revision: 1,
+            ..Default::default()
+        },
+    );
+    screen.harness.run_steps(6);
+    let harness = &screen.harness;
+    let input = harness.get_by_label("Message").rect();
+    let send = harness
+        .query_by_label("Queue")
+        .or_else(|| harness.query_by_label("Send"))
+        .expect("Queue or Send is drawn")
+        .rect();
+    let viewport = send.max.y - input.min.y;
+    assert!(
+        viewport <= COMPOSER_MAX_HEIGHT + 0.05,
+        "the viewport is {viewport} pt, over the cap of {COMPOSER_MAX_HEIGHT}: {input:?} {send:?}"
+    );
+    assert!(
+        viewport > COMPOSER_MAX_HEIGHT - 1.0,
+        "the draft fills the viewport up to the cap: {viewport}"
+    );
 }
