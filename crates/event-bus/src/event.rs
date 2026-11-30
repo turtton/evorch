@@ -1674,7 +1674,7 @@ pub enum ProviderEvent {
         /// キャッシュ書き込みトークン数 ([`UsageEvent::Usage`] と同値)。
         cache_write_tokens: u64,
         /// canonical finish reason (snake_case: `stop` / `length` /
-        /// `tool_use` / `content_filter`)。
+        /// `tool_use` / `content_filter` / `other`)。
         finish_reason: String,
         /// 観測相関用の実行 ID。
         ///

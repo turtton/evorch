@@ -8,8 +8,8 @@ use event_bus::{DiagnosticEvent, EventBus, EventKind, ProviderEvent, UsageEvent}
 use futures_util::StreamExt;
 use providers::provider::openai_compatible::OpenAiCompatibleClient;
 use providers::{
-    ChatRequest, ContentBlock, Message, ObservationContext, ProviderAuth, ProviderClient,
-    ProviderError, Role, StreamEvent,
+    AttemptLog, AttemptOutcome, ChatRequest, ContentBlock, FinishReason, Message,
+    ObservationContext, ProviderAuth, ProviderClient, ProviderError, Role, StreamEvent,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -514,6 +514,194 @@ async fn a_gateway_chat_without_usage_succeeds_unreported_and_a_generic_endpoint
                 ),
                 usize::from(!has_usage),
                 "{name}: missing diagnostic"
+            );
+        }
+    }
+}
+
+// Sentinels are deliberately not key-shaped: a redactor cannot hide them, only a fixed label can.
+const UPSTREAM_REASON: &str = "UPSTREAM_REASON_958";
+const UPSTREAM_CALL: &str = "UPSTREAM_CALL_958";
+const UPSTREAM_TOOL: &str = "UPSTREAM_TOOL_958";
+const PRIVATE_ARGS: &str = "PRIVATE_ARG_958";
+
+fn request_with_log(log: &AttemptLog) -> ChatRequest {
+    let mut request = request();
+    request.observation.as_mut().unwrap().attempts = Some(log.clone());
+    request
+}
+
+/// The completed finish-reason label on the bus and in the attempt log for one request.
+fn completed_labels(
+    events: &mut event_bus::EventReceiver,
+    log: &AttemptLog,
+) -> (Vec<String>, Vec<String>) {
+    let on_bus = events
+        .drain_pending_snapshot()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted { finish_reason, .. }) => {
+                Some(finish_reason)
+            }
+            _ => None,
+        })
+        .collect();
+    let in_log = log
+        .snapshot()
+        .into_iter()
+        .filter_map(|record| match record.outcome {
+            AttemptOutcome::Completed { finish_reason } => Some(finish_reason),
+            _ => None,
+        })
+        .collect();
+    (on_bus, in_log)
+}
+
+fn sse_body(chunks: &[String]) -> String {
+    let mut body: String = chunks
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect();
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+async fn mount_all(server: &MockServer, content_type: &str, body: &str) {
+    for (_, _, route) in clients(server, None) {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", content_type)
+                    .set_body_string(body),
+            )
+            .mount(server)
+            .await;
+    }
+}
+
+// Given: a gateway or generic endpoint that ends a send or a stream with an unknown finish reason
+// When: the attempt completes
+// Then: the event and the attempt log both say `other` and never the upstream text, while the
+//       caller still receives the original reason
+#[tokio::test]
+async fn an_unknown_finish_reason_is_observed_as_other_but_returned_as_sent() {
+    let json = format!(
+        r#"{{"id":"c1","choices":[{{"index":0,"message":{{"role":"assistant","content":"ok"}},"finish_reason":"{UPSTREAM_REASON}"}}],"usage":{{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}}}"#
+    );
+    let sse = sse_body(&[
+        format!(
+            r#"{{"id":"c1","choices":[{{"index":0,"delta":{{"role":"assistant","content":"ok"}},"finish_reason":"{UPSTREAM_REASON}"}}]}}"#
+        ),
+        r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#
+            .to_string(),
+    ]);
+    for (streaming, content_type, body) in [
+        (false, "application/json", json),
+        (true, "text/event-stream", sse),
+    ] {
+        let server = MockServer::start().await;
+        mount_all(&server, content_type, &body).await;
+        let bus = Arc::new(EventBus::new(64));
+        let mut events = bus.subscribe();
+        for (name, client, _) in clients(&server, Some(bus.clone())) {
+            let log = AttemptLog::default();
+            let auth = ProviderAuth::new(KEY);
+            let response = if streaming {
+                let collected: Vec<_> = client
+                    .stream(&auth, &request_with_log(&log))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+                collected
+                    .into_iter()
+                    .find_map(|event| match event.unwrap() {
+                        StreamEvent::Completed { response } => Some(response),
+                        _ => None,
+                    })
+                    .expect("the stream completes")
+            } else {
+                client.send(&auth, &request_with_log(&log)).await.unwrap()
+            };
+            assert_eq!(
+                response.finish_reason,
+                FinishReason::Other(UPSTREAM_REASON.into()),
+                "{name} streaming={streaming}: the caller keeps the original reason"
+            );
+            let (on_bus, in_log) = completed_labels(&mut events, &log);
+            assert_eq!(on_bus, ["other"], "{name} streaming={streaming}: event");
+            assert_eq!(
+                in_log,
+                ["other"],
+                "{name} streaming={streaming}: attempt log"
+            );
+        }
+    }
+}
+
+// Given: a stream whose tool call has an upstream id and name and arguments that are not JSON
+// When: a gateway or generic endpoint completes it
+// Then: the single malformed-arguments diagnostic carries no id, name or arguments text but keeps
+//       the length, digest and local request id, and the caller still gets the call and its id
+#[tokio::test]
+async fn a_malformed_tool_call_diagnostic_carries_no_upstream_identifier() {
+    let call = serde_json::json!({
+        "id": "c1",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+            "index": 0,
+            "id": UPSTREAM_CALL,
+            "type": "function",
+            "function": {"name": UPSTREAM_TOOL, "arguments": format!("{{\"{PRIVATE_ARGS}\": ")},
+        }]}, "finish_reason": "tool_calls"}],
+    });
+    let body = sse_body(&[
+        call.to_string(),
+        r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#
+            .to_string(),
+    ]);
+    let server = MockServer::start().await;
+    mount_all(&server, "text/event-stream", &body).await;
+    let bus = Arc::new(EventBus::new(64));
+    let mut events = bus.subscribe();
+    for (name, client, _) in clients(&server, Some(bus.clone())) {
+        let response = drain(&client).await;
+        assert!(
+            matches!(
+                &response.message.content[..],
+                [ContentBlock::ToolUse { id, name: tool, .. }]
+                    if id == UPSTREAM_CALL && tool == UPSTREAM_TOOL
+            ),
+            "{name}: the caller keeps the call: {:?}",
+            response.message.content
+        );
+        let diagnostics: Vec<DiagnosticEvent> = events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Diagnostic(diagnostic)
+                    if diagnostic.code
+                        == event_bus::event::diagnostic_codes::TOOL_ARGUMENTS_MALFORMED =>
+                {
+                    Some(diagnostic)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "{name}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.call_id, None, "{name}");
+        for sentinel in [UPSTREAM_CALL, UPSTREAM_TOOL, PRIVATE_ARGS] {
+            assert!(
+                !format!("{diagnostic:?}").contains(sentinel),
+                "{name}: {sentinel} leaked: {diagnostic:?}"
+            );
+        }
+        for kept in ["request_id=", "arguments_len=", "arguments_sha256="] {
+            assert!(
+                diagnostic.detail.contains(kept),
+                "{name}: {}",
+                diagnostic.detail
             );
         }
     }
