@@ -529,8 +529,8 @@ pub async fn serve(
                             Action::ShellOutput { projection, request } => shell_output::read(&client, &shared, &ctx, projection, request).await,
                             Action::Body(id) => {
                                 match body(&client, id.clone()).await {
-                                    Ok(text) => update(&shared, &ctx, |s| { s.cache.bodies.insert(id.to_string(), text); }),
-                                    Err(e) => update(&shared, &ctx, |s| s.status = e),
+                                    Ok(text) => update(&shared, &ctx, |s| s.cache.body_read(id.as_str(), text)),
+                                    Err(e) => update(&shared, &ctx, |s| { s.cache.body_failed(id.as_str()); s.status = e; }),
                                 }
                             }
                             Action::ApprovalInput(approval) => {

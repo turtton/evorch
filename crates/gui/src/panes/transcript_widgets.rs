@@ -25,15 +25,7 @@ pub fn user_bubble(
             .show(ui, |ui| {
                 ui.set_max_width(max_width);
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    let label = if marks.is_empty() {
-                        egui::Label::new(egui::RichText::new(text).color(palette().TEXT))
-                    } else {
-                        egui::Label::new(marked_job(ui, text, &marks))
-                    };
-                    let response = ui.add(label.wrap());
-                    if marks.iter().any(|mark| mark.reveal) {
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
+                    let response = marked_label(ui, text, &marks);
                     let label = format!("You: {text}");
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
@@ -56,6 +48,33 @@ pub fn user_bubble(
                 });
             });
     });
+}
+
+/// `text` as a wrapped label in the body style, with the background of each of `marks` (byte
+/// ranges of `text`). The mark that asks for it is scrolled into view itself, at its place in
+/// the wrapped text, not the label, which may be taller than the view.
+pub fn marked_label(
+    ui: &mut Ui,
+    text: &str,
+    marks: &[egui_commonmark::TextMark],
+) -> egui::Response {
+    if marks.is_empty() {
+        return ui.add(egui::Label::new(egui::RichText::new(text).color(palette().TEXT)).wrap());
+    }
+    let wrap_width = ui.available_width();
+    let job = marked_job(ui, text, marks);
+    let response = ui.add(egui::Label::new(job.clone()).wrap());
+    if let Some(mark) = marks.iter().find(|mark| mark.reveal) {
+        let mut laid_out = job;
+        laid_out.wrap.max_width = wrap_width;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(laid_out));
+        let chars = text[..mark.range.start.min(text.len())].chars().count();
+        let place = galley
+            .pos_from_cursor(egui::text::CCursor::new(chars))
+            .translate(response.rect.min.to_vec2());
+        ui.scroll_to_rect(place, Some(egui::Align::Center));
+    }
+    response
 }
 
 /// `text` as a layout job in the bubble's text style, with the background of each mark.

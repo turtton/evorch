@@ -374,26 +374,46 @@ fn mark_job(job: &mut LayoutJob, marks: &[crate::TextMark]) {
     if marks.is_empty() {
         return;
     }
+    // The marks come in text order and do not overlap (a viewer's hits are found left to
+    // right), and so do the sections: one sweep over both, never looking back at a mark
+    // that ended before the section at hand. An unordered set is put in order first.
+    let mut ordered;
+    let marks = if marks.windows(2).all(|pair| pair[0].range.start <= pair[1].range.start) {
+        marks
+    } else {
+        ordered = marks.to_vec();
+        ordered.sort_by_key(|mark| mark.range.start);
+        &ordered[..]
+    };
+    let mut ahead = 0;
     let mut sections = Vec::with_capacity(job.sections.len() + 2 * marks.len());
     for section in std::mem::take(&mut job.sections) {
         let (first, last) = (
             usize::from(section.byte_range.start),
             usize::from(section.byte_range.end),
         );
+        while marks.get(ahead).is_some_and(|mark| mark.range.end <= first) {
+            ahead += 1;
+        }
         let mut at = first;
-        let mut cuts: Vec<usize> = marks
+        let mut cuts: Vec<usize> = marks[ahead..]
             .iter()
+            .take_while(|mark| mark.range.start < last)
             .flat_map(|mark| [mark.range.start, mark.range.end])
             .filter(|cut| *cut > first && *cut < last)
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
         cuts.push(last);
+        let mut covering = ahead;
         for cut in cuts {
             let mut format = section.format.clone();
+            while marks.get(covering).is_some_and(|mark| mark.range.end <= at) {
+                covering += 1;
+            }
             if let Some(mark) = marks
-                .iter()
-                .find(|mark| mark.range.start <= at && at < mark.range.end)
+                .get(covering)
+                .filter(|mark| mark.range.start <= at && at < mark.range.end)
             {
                 format.background = mark.fill;
             }

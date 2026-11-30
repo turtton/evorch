@@ -147,3 +147,36 @@ fn the_current_hit_survives_hits_appearing_before_it() {
     frame(&mut find, &[("a", &one), ("b", &one)]);
     assert_eq!(find.position(), Some((2, 2)));
 }
+
+// Given: a message drawn in many pieces, each with several hits among multi-byte chars, and a
+//        hit that runs over the end of one piece into the next
+// Then: every piece's marks name the hits' text at its own byte offsets
+#[test]
+fn many_hits_in_many_pieces_are_marked_at_their_byte_offsets() {
+    let mut find = opened("éa");
+    let pieces: Vec<String> = (0..300).map(|n| format!("éa{n}日éa é")).collect();
+    let mut drawn: Vec<TextPiece<'_>> = pieces.iter().map(|piece| text(piece)).collect();
+    drawn.push(text("é"));
+    drawn.push(text("a tail"));
+    frame(&mut find, &[("m", &drawn)]);
+    assert_eq!(find.count(), 300 * 2 + 1);
+
+    let frame = find.frame(&thread()).expect("a frame while searching");
+    let marker = frame.marker("m".to_owned());
+    let mut named = 0;
+    for piece in &drawn {
+        let TextPiece::Text(shown) = piece else {
+            unreachable!()
+        };
+        let marks = marker.marks(*piece);
+        for mark in &marks {
+            let marked = &shown[mark.range.clone()];
+            assert!(
+                matches!(marked, "éa" | "é" | "a"),
+                "a mark names a part of a hit: {marked:?}"
+            );
+            named += marked.chars().count();
+        }
+    }
+    assert_eq!(named, (300 * 2 + 1) * 2);
+}

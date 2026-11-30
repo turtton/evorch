@@ -117,6 +117,9 @@ pub(super) struct Find {
     /// The field held the cursor in the last frame it was drawn: Esc clears egui's focus before
     /// the frame, so it cannot be asked then.
     field_focused: bool,
+    /// The bar was drawn in the last frame: Esc closes a bar that is on screen wherever the
+    /// cursor is.
+    bar_shown: bool,
     focus_pending: bool,
     hits: Vec<Hit>,
     /// What the hits were found in: the text searched for and the text drawn.
@@ -224,12 +227,17 @@ impl Find {
     /// Before the dock is drawn. Ctrl+F (Cmd+F on macOS) opens the bar for `open_for`, unless
     /// that is `None` (a terminal or a page has the keys, a modal is up): the key is then left
     /// where it is. While the bar's field has the focus, Enter, Shift+Enter and Esc are the bar's
-    /// and leave the frame's input, so Esc does not stop the chat nor close a completion.
+    /// and leave the frame's input, so Esc does not stop the chat nor close a completion. Esc is
+    /// also the bar's while the bar is on screen and the cursor is elsewhere (the composer, where
+    /// it would stop the chat), unless another modal or popup, a conversion in progress, or a
+    /// terminal or page (`open_for` is `None`) has it.
     pub(super) fn begin_frame(&mut self, ctx: &egui::Context, open_for: Option<Target>) -> Change {
         let (for_ime, composing) =
             ctx.input(|input| super::thread_search::ime_keys(&input.events, self.composing));
         self.composing = composing;
         let modal = ctx.memory(|memory| memory.top_modal_layer()).is_some();
+        let shown = std::mem::take(&mut self.bar_shown);
+        let keys_free = open_for.is_some() && !modal && !egui::Popup::is_any_open(ctx);
         let mut change = Change::None;
         if let Some(target) = open_for
             && !modal
@@ -244,14 +252,23 @@ impl Find {
             self.focus_pending = true;
             change = Change::Opened;
         }
-        if !self.open || for_ime || !self.field_focused {
+        if !self.open || for_ime {
             return change;
         }
-        let keys = ctx.input_mut(|input| Keys {
-            previous: input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter),
-            next: input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-        });
+        let keys = if self.field_focused {
+            ctx.input_mut(|input| Keys {
+                previous: input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter),
+                next: input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            })
+        } else if shown && keys_free {
+            ctx.input_mut(|input| Keys {
+                escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                ..Keys::default()
+            })
+        } else {
+            return change;
+        };
         if keys.escape {
             let target = self.target.clone();
             self.close();
@@ -272,6 +289,7 @@ impl Find {
             return Change::None;
         }
         let mut closed = false;
+        self.bar_shown = true;
         let label = self.count_label();
         let searching = self.seek.is_some();
         egui::Frame::new()
@@ -587,6 +605,11 @@ impl FindFrame {
         self.scope.set(scope);
     }
 
+    /// A message drawn so far scrolled the current hit into view.
+    pub(super) fn revealed(&self) -> bool {
+        self.revealed.get()
+    }
+
     /// The marker of the message drawn as `message`.
     pub(super) fn marker(&self, message: String) -> Marker<'_> {
         Marker {
@@ -594,6 +617,7 @@ impl FindFrame {
             ranges: self.marks.get(&message).map_or(&[], Vec::as_slice),
             message,
             at: Cell::new(0),
+            next: Cell::new(0),
             text: RefCell::new(String::new()),
             revealed: Cell::new(false),
         }
@@ -607,8 +631,43 @@ pub(super) struct Marker<'f> {
     ranges: &'f [MarkRange],
     /// Chars of the message's text drawn so far.
     at: Cell<usize>,
+    /// The first of `ranges` that may reach text not drawn yet: the ranges are in text order
+    /// and do not overlap, so what ended before the piece at hand is never looked at again.
+    next: Cell<usize>,
     text: RefCell<String>,
     revealed: Cell<bool>,
+}
+
+/// Byte offsets of char indices in one text, asked for in non-decreasing order, so that a
+/// text with many marks is walked once.
+struct ByteOffsets<'t> {
+    text: &'t str,
+    chars: std::str::CharIndices<'t>,
+    seen: usize,
+    byte: usize,
+}
+
+impl<'t> ByteOffsets<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            chars: text.char_indices(),
+            seen: 0,
+            byte: 0,
+        }
+    }
+
+    fn at(&mut self, chars: usize) -> usize {
+        debug_assert!(chars >= self.seen, "offsets are asked for in order");
+        while self.seen < chars {
+            self.seen += 1;
+            self.byte = self
+                .chars
+                .next()
+                .map_or(self.text.len(), |(at, c)| at + c.len_utf8());
+        }
+        self.byte
+    }
 }
 
 pub(super) fn current_fill() -> Color32 {
@@ -635,32 +694,36 @@ impl Marker<'_> {
             return Vec::new();
         }
         let end = start + len;
-        let byte = |chars: usize| {
-            text.char_indices()
-                .nth(chars)
-                .map_or(text.len(), |(at, _)| at)
-        };
-        let mut marks = Vec::new();
-        for range in self
+        let mut first = self.next.get();
+        while self
             .ranges
+            .get(first)
+            .is_some_and(|range| range.chars.end <= start)
+        {
+            first += 1;
+        }
+        self.next.set(first);
+        let mut offsets = ByteOffsets::new(text);
+        let mut marks = Vec::new();
+        for range in self.ranges[first..]
             .iter()
-            .filter(|range| range.chars.start < end && range.chars.end > start)
+            .take_while(|range| range.chars.start < end)
         {
             let reveal = range.current && self.frame.reveal && !self.revealed.replace(true);
             if reveal {
                 self.frame.revealed.set(true);
             }
-            let from = range.chars.start.max(start) - start;
-            let to = range.chars.end.min(end) - start;
+            let from = offsets.at(range.chars.start.max(start) - start);
+            let to = offsets.at(range.chars.end.min(end) - start);
             #[cfg(test)]
             self.frame.drawn.borrow_mut().push(Drawn {
                 message: self.message.clone(),
-                text: text[byte(from)..byte(to)].to_owned(),
+                text: text[from..to].to_owned(),
                 current: range.current,
                 revealed: reveal,
             });
             marks.push(TextMark {
-                range: byte(from)..byte(to),
+                range: from..to,
                 fill: if range.current {
                     current_fill()
                 } else {

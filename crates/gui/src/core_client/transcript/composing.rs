@@ -1,8 +1,12 @@
 use super::{Cache, Scope};
+use crate::core_client::find::FindFrame;
+use crate::panes::transcript_widgets::marked_label;
 use crate::theme::{text::muted, tokens::SP_2};
 use egui::{Label, Ui};
+use egui_commonmark::TextPiece;
+use workbench_protocol::ids::RunId;
 
-pub(super) fn shown<'a>(cache: &'a Cache, scope: Scope<'_>) -> Vec<&'a str> {
+pub(super) fn shown<'a>(cache: &'a Cache, scope: Scope<'_>) -> Vec<(&'a RunId, &'a str)> {
     cache
         .composing
         .iter()
@@ -20,15 +24,36 @@ pub(super) fn shown<'a>(cache: &'a Cache, scope: Scope<'_>) -> Vec<&'a str> {
                     run: selected_run,
                 } => thread == selected && run == selected_run,
             };
-            in_scope.then_some(text)
+            in_scope.then_some((run, text))
         })
         .collect()
 }
 
-pub(super) fn rows(ui: &mut Ui, previews: &[&str]) {
-    for text in previews {
+/// What the search names the preview of `run` by: the preview is the text of its run's
+/// reply until the reply is committed, when the committed message takes its place.
+fn key(run: &RunId) -> String {
+    format!("composing/{run}")
+}
+
+/// The previews, each as the text the search sees: a preview shown is searched like the
+/// message it becomes, and is not counted again once that is committed (the preview is gone).
+pub(super) fn rows(ui: &mut Ui, previews: &[(&RunId, &str)], find: Option<&FindFrame>) {
+    for (run, text) in previews {
         ui.label(muted("Composing…"));
-        ui.add(Label::new(*text).wrap());
+        match find {
+            Some(find) => {
+                let marker = find.marker(key(run));
+                let marks = marker.marks(TextPiece::Text(text));
+                if marks.is_empty() {
+                    ui.add(Label::new(*text).wrap());
+                } else {
+                    marked_label(ui, text, &marks);
+                }
+            }
+            None => {
+                ui.add(Label::new(*text).wrap());
+            }
+        }
         ui.add_space(SP_2);
     }
 }

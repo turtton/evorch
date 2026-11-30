@@ -73,7 +73,7 @@ fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
 
 impl Screen {
     // A fixed number of frames: some panes poll, so the queue never runs dry.
-    fn serve(&mut self, core: &mut dyn FnMut(&mut Shared, Action)) {
+    pub(super) fn serve(&mut self, core: &mut dyn FnMut(&mut Shared, Action)) {
         for _ in 0..24 {
             self.harness.run_steps(1);
             while let Ok(action) = self.actions.try_recv() {
@@ -183,7 +183,7 @@ fn answer_artifacts(shared: &mut Shared, action: &Action) -> bool {
     true
 }
 
-fn open_the_report(screen: &mut Screen) {
+pub(super) fn open_the_report(screen: &mut Screen) {
     screen.open_feature(FeatureId::Artifacts, &mut |shared, action| {
         answer_artifacts(shared, &action);
     });
@@ -224,7 +224,7 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
 }
 
 #[derive(Default)]
-struct Renderer {
+pub(super) struct Renderer {
     serial: u64,
     states: HashMap<String, RendererOperationState>,
     tabs: Vec<RendererTab>,
@@ -295,7 +295,7 @@ impl Renderer {
         }
     }
 
-    fn serve(&mut self, shared: &mut Shared, action: Action) {
+    pub(super) fn serve(&mut self, shared: &mut Shared, action: Action) {
         if answer_artifacts(shared, &action) {
             return;
         }

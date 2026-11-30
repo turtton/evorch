@@ -350,6 +350,229 @@ fn a_hit_deep_in_a_code_block_is_scrolled_to() {
     );
 }
 
+/// The height on screen of the line the current hit is on, from what the last frame painted.
+fn current_mark_y(screen: &Screen) -> Option<f32> {
+    fn search(shape: &egui::epaint::Shape, found: &mut Option<f32>) {
+        match shape {
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| search(s, found)),
+            egui::epaint::Shape::Text(text) => {
+                let job = &text.galley.job;
+                for section in &job.sections {
+                    if section.format.background == find::current_fill() {
+                        let chars = job.text[..usize::from(section.byte_range.start)]
+                            .chars()
+                            .count();
+                        let rect = text.galley.pos_from_cursor(egui::text::CCursor::new(chars));
+                        *found = Some(text.pos.y + rect.center().y);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    for clipped in &screen.harness.output().shapes {
+        search(&clipped.shape, &mut found);
+    }
+    found
+}
+
+/// Whether `y` is in the part of the window the transcript is drawn in.
+fn in_transcript(screen: &mut Screen, y: f32) -> bool {
+    let composer = screen.harness.get_by_label("Message").rect().top();
+    (0.0..composer).contains(&y)
+}
+
+// Given: one long user message, taller than the view, with a hit near its start and one near
+//        its end
+// When: the text is typed, Enter moves to the second hit, and Shift+Enter back
+// Then: the line of the current hit is on screen each time: the view goes to the hit inside the
+//       message, not to the middle of the message
+#[test]
+fn a_hit_deep_in_one_long_user_message_is_scrolled_to() {
+    let body: String = (0..160)
+        .map(|line| match line {
+            3 => "line 3 has the needle\n".to_owned(),
+            150 => "line 150 has the needle\n".to_owned(),
+            _ => format!("line {line} is only filler\n"),
+        })
+        .collect();
+    let mut screen = thread_of(vec![
+        message(0, "user", &body),
+        message(1, "assistant", "done"),
+    ]);
+    screen.harness.run_steps(4);
+    open(&mut screen);
+    type_query(&mut screen, "needle");
+    assert_eq!(find(&screen).position(), Some((1, 2)));
+    screen.harness.run_steps(6);
+    let first = current_mark_y(&screen).expect("the current hit is painted");
+    assert!(in_transcript(&mut screen, first), "the first hit: {first}");
+
+    enter(&mut screen);
+    screen.harness.run_steps(6);
+    assert_eq!(find(&screen).position(), Some((2, 2)));
+    let second = current_mark_y(&screen).expect("the current hit is painted");
+    assert!(
+        in_transcript(&mut screen, second),
+        "the second hit: {second}"
+    );
+
+    shift_enter(&mut screen);
+    screen.harness.run_steps(6);
+    assert_eq!(find(&screen).position(), Some((1, 2)));
+    let back = current_mark_y(&screen).expect("the current hit is painted");
+    assert!(
+        in_transcript(&mut screen, back),
+        "back at the first: {back}"
+    );
+}
+
+// Given: a long conversation with an older page, whose only hit is near the top of what is read
+// When: the text is typed, the bar is closed, the view goes to the end, and Ctrl+F opens the bar
+//       again (it keeps the text); then the person scrolls up, and Enter is pressed at the hit
+// Then: the search scrolls to the hit but reads no older page by itself, as with the first
+//       search; scrolling by the person reads one, and so does Enter on the last hit
+#[test]
+fn scrolling_to_a_hit_near_the_top_does_not_read_older_pages_by_itself() {
+    let mut screen = screen_with_cache(long_thread(30, &[(2, "with a rare-top-token")]), |cache| {
+        cache
+            .older
+            .insert("thr-1".into(), Some(PageCursor::new("c1").unwrap()));
+    });
+    screen.harness.run_steps(4);
+    assert_eq!(older_reads(&frames(&mut screen)), 0);
+
+    open(&mut screen);
+    type_query(&mut screen, "rare-top-token");
+    let typed = frames(&mut screen);
+    assert_eq!(find(&screen).position(), Some((1, 1)));
+    let near_top = screen.harness.get_by_label_contains("entry-00").rect();
+    assert!(
+        window().contains_rect(near_top),
+        "the oldest row read is in view, so the older row above it is: {near_top:?}"
+    );
+    assert_eq!(
+        older_reads(&typed),
+        0,
+        "the hit is scrolled to, nothing is read"
+    );
+
+    press(&mut screen, Modifiers::NONE, Key::Escape);
+    screen
+        .harness
+        .get_by_label_contains("entry-29")
+        .scroll_to_me();
+    screen.harness.run_steps(6);
+    assert_eq!(older_reads(&frames(&mut screen)), 0);
+    open(&mut screen);
+    let reopened = frames(&mut screen);
+    assert_eq!(find(&screen).position(), Some((1, 1)));
+    assert!(
+        window().contains_rect(screen.harness.get_by_label_contains("entry-00").rect()),
+        "the first hit is scrolled to again"
+    );
+    assert_eq!(
+        older_reads(&reopened),
+        0,
+        "opening the bar again reads no older page"
+    );
+
+    let at = screen
+        .harness
+        .get_by_label_contains("entry-00")
+        .rect()
+        .center();
+    screen.harness.event(egui::Event::PointerMoved(at));
+    screen.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 40.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    screen.harness.run_steps(4);
+    assert_eq!(
+        older_reads(&frames(&mut screen)),
+        1,
+        "the person scrolling near the top reads the older page, as before"
+    );
+}
+
+// Given: a reply that is being composed, with a hit in the preview shown
+// When: the text is typed, the preview grows with another hit, and then the reply is committed
+// Then: the hits in the preview are counted and painted; the commit does not count them twice
+#[test]
+fn a_reply_being_composed_is_searched_and_not_counted_twice_once_committed() {
+    let thread = ThreadId::new("thr-1").unwrap();
+    let run = RunId::new("run-1").unwrap();
+    let mut screen = screen_with_cache(vec![message(0, "user", "write the answer")], |cache| {
+        cache.composing.replace(
+            ThreadId::new("thr-1").unwrap(),
+            RunId::new("run-1").unwrap(),
+            Some("drafting a needle".into()),
+        );
+    });
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Composing…");
+    open(&mut screen);
+    type_query(&mut screen, "needle");
+    assert_eq!(find(&screen).position(), Some((1, 1)));
+    assert_eq!(painted(&screen), [("needle".to_owned(), true)]);
+
+    screen.shared.lock().unwrap().cache.composing.replace(
+        thread.clone(),
+        run.clone(),
+        Some("drafting a needle, and another needle".into()),
+    );
+    frames(&mut screen);
+    assert_eq!(find(&screen).count(), 2);
+    assert_eq!(painted(&screen).len(), 2);
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.composing.replace(thread, run, None);
+        shared.cache.history.get_mut("thr-1").unwrap().push(message(
+            1,
+            "assistant",
+            "drafting a needle, and another needle",
+        ));
+    }
+    frames(&mut screen);
+    assert!(screen.harness.query_by_label("Composing…").is_none());
+    assert_eq!(
+        find(&screen).count(),
+        2,
+        "the committed reply is the same two hits"
+    );
+    assert_eq!(painted(&screen).len(), 2);
+}
+
+// Given: a reply whose body could not be read, and an older page
+// When: the text is typed and Enter is pressed
+// Then: the older page is read: a body that failed is not on its way, so it does not hold the
+//       search back
+#[test]
+fn a_body_that_failed_to_read_does_not_stop_the_search_reading_older_pages() {
+    let body: CommittedMessage = view(json!({
+        "thread": "thr-1", "run": "run-1", "index": "30", "role": "assistant",
+        "content": {"type": "body", "payload": {"body_id": "body-1", "total_bytes": "2048"}},
+    }));
+    let mut thread = long_thread(30, &[]);
+    thread.push(body);
+    let mut screen = screen_with_cache(thread, |cache| {
+        cache
+            .older
+            .insert("thr-1".into(), Some(PageCursor::new("c1").unwrap()));
+        cache.body_failed("body-1");
+    });
+    screen.harness.run_steps(4);
+    open(&mut screen);
+    type_query(&mut screen, "ancient");
+    assert!(!find(&screen).scope().in_flight);
+    enter(&mut screen);
+    assert_eq!(older_reads(&frames(&mut screen)), 1);
+}
+
 // Given: a long conversation with an older page that holds the only hit, and the bar open
 // When: Ctrl+F is pressed and the text typed, then Enter is pressed
 // Then: opening and typing read nothing; the count says nothing is found yet; Enter reads the
@@ -521,11 +744,11 @@ fn enter_waits_for_a_body_in_flight_and_lands_on_its_hit() {
 }
 
 // Given: a composer with a draft, in a thread whose run Esc would stop
-// When: Ctrl+F opens the bar, a text is typed and Esc is pressed
+// When: Ctrl+F opens the bar, a text is typed and Esc is pressed (with the cursor in the bar's
+//       field, or back in the composer with the bar still on screen)
 // Then: Esc only closes the bar: no command leaves, the draft is as typed, the cursor is back
 //       in the composer; and Esc there stops the run again
-#[test]
-fn esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone() {
+fn esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone(from_composer: bool) {
     let mut screen = screen(SIZE);
     screen.settle();
     screen.harness.get_by_label("Message").focus();
@@ -540,6 +763,15 @@ fn esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone() {
     assert!(find(&screen).is_open());
     type_query(&mut screen, "redirect");
     assert!(find(&screen).count() > 0);
+    if from_composer {
+        screen.harness.get_by_label("Message").focus();
+        screen.harness.run_steps(3);
+        assert!(
+            find(&screen).is_open(),
+            "the bar stays while the cursor is elsewhere"
+        );
+        screen.harness.get_by_label(QUERY_LABEL);
+    }
     press(&mut screen, Modifiers::NONE, Key::Escape);
     let sent = screen.settle();
     assert!(!find(&screen).is_open());
@@ -573,6 +805,16 @@ fn esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone() {
         ),
         "the cursor was returned to the composer, where Esc stops the run: {commands:?}"
     );
+}
+
+#[test]
+fn esc_in_the_bar_closes_it_and_leaves_the_draft_and_the_running_chat_alone() {
+    esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone(false);
+}
+
+#[test]
+fn esc_in_the_composer_closes_the_bar_instead_of_stopping_the_running_chat() {
+    esc_closes_the_bar_and_leaves_the_draft_and_the_running_chat_alone(true);
 }
 
 // Given: the composer, where Enter sends, and the bar with a text typed in it
@@ -654,11 +896,12 @@ fn ctrl_f_does_not_open_over_another_modal() {
     assert!(!find(&screen).is_open());
 }
 
-// Given: a terminal, or a page of the preview, with the keyboard
-// When: Ctrl+F is pressed
-// Then: the bar does not open, and the key is left in the input for them
+// Given: a terminal that has the keyboard
+// When: Ctrl+F arrives as the window delivers it, through the input hook, and as a key press
+// Then: the terminal takes the key (it is queued for the shell, egui never sees it), the bar does
+//       not open; once the terminal lost the keyboard the bar opens
 #[test]
-fn ctrl_f_is_left_to_a_terminal_and_a_page_that_has_the_keyboard() {
+fn ctrl_f_is_left_to_a_terminal_that_has_the_keyboard() {
     let project = tempfile::tempdir().unwrap();
     let mut screen = screen(SIZE);
     screen.settle_with(&super::local_panes::roots(
@@ -669,8 +912,38 @@ fn ctrl_f_is_left_to_a_terminal_and_a_page_that_has_the_keyboard() {
     screen.harness.get_by_label("Terminal").click();
     screen.harness.run_steps(3);
     assert!(screen.harness.state().local.terminals.focused);
-    open(&mut screen);
+
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        ..egui::RawInput::default()
+    };
+    screen.harness.state_mut().raw_input_hook(&mut raw);
+    assert!(raw.events.is_empty(), "egui does not see the key");
+    assert!(
+        screen
+            .harness
+            .state()
+            .local
+            .terminals
+            .pending_events
+            .iter()
+            .any(|event| matches!(
+                event,
+                egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } if modifiers.command
+            )),
+        "the shell gets the key"
+    );
+    screen.harness.run_steps(3);
     assert!(!find(&screen).is_open(), "the terminal keeps its Ctrl+F");
+
+    open(&mut screen);
+    assert!(!find(&screen).is_open(), "also when the key reaches egui");
     screen.harness.get_by_label("Message").focus();
     screen.harness.run_steps(3);
     open(&mut screen);
@@ -678,21 +951,84 @@ fn ctrl_f_is_left_to_a_terminal_and_a_page_that_has_the_keyboard() {
         find(&screen).is_open(),
         "once the terminal lost the keyboard the bar opens"
     );
-    press(&mut screen, Modifiers::NONE, Key::Escape);
-    assert!(!find(&screen).is_open());
+}
 
-    // A page: whatever has the keyboard is the one the preview named.
-    screen.harness.get_by_label("Message").focus();
-    screen.harness.run_steps(2);
-    let ctx = screen.harness.ctx.clone();
-    let focused = ctx
-        .memory(|memory| memory.focused())
-        .expect("a focused widget");
-    ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new("core-browser-page-focus"), focused);
+/// Serves the renderer until quiet, keeping the page input it was sent as (method, params).
+fn serve_page(
+    screen: &mut Screen,
+    renderer: &mut english_panes::Renderer,
+    inputs: &mut Vec<(String, String)>,
+) {
+    screen.serve(&mut |shared, action| {
+        if let Action::Feature(FeatureAction {
+            request:
+                FeatureRequest::Command(Command::Browser(
+                    workbench_protocol::namespaces::browser::BrowserCommand::RendererCdp {
+                        method,
+                        params,
+                        ..
+                    },
+                )),
+            ..
+        }) = &action
+            && method.starts_with("Input.")
+        {
+            inputs.push((method.clone(), params.to_string()));
+        }
+        renderer.serve(shared, action);
     });
+}
+
+// Given: a preview page that the person clicked, so that it has the keyboard
+// When: Ctrl+F is pressed
+// Then: the key reaches the page as a key press, and the bar does not open; once the cursor is
+//       back in the composer the same key opens the bar
+#[test]
+fn ctrl_f_is_left_to_a_preview_page_that_has_the_keyboard() {
+    let mut screen = screen(SIZE);
+    english_panes::open_the_report(&mut screen);
+    let mut renderer = english_panes::Renderer::default();
+    let mut inputs = Vec::new();
+    screen.harness.get_by_label("Open preview").click();
+    serve_page(&mut screen, &mut renderer, &mut inputs);
+
+    let toolbar = screen.harness.get_by_label("Capture").rect();
+    let on_page = egui::pos2(toolbar.center().x, toolbar.bottom() + 120.0);
+    screen.harness.event(egui::Event::PointerMoved(on_page));
+    for pressed in [true, false] {
+        screen.harness.event(egui::Event::PointerButton {
+            pos: on_page,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        screen.harness.run_steps(2);
+    }
+    assert!(
+        crate::core_client::features::browser::page_has_focus(&screen.harness.ctx),
+        "a click on the page gives it the keyboard"
+    );
+    inputs.clear();
+
     open(&mut screen);
-    assert!(!find(&screen).is_open());
+    serve_page(&mut screen, &mut renderer, &mut inputs);
+    assert!(!find(&screen).is_open(), "the page keeps its Ctrl+F");
+    assert!(
+        inputs
+            .iter()
+            .any(|(method, params)| method == "Input.dispatchKeyEvent" && params.contains("KeyF")),
+        "the page was sent the key: {inputs:?}"
+    );
+
+    shell::focus(&mut screen.harness.state_mut().dock, CoreTab::Conversation);
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.run_steps(3);
+    open(&mut screen);
+    assert!(
+        find(&screen).is_open(),
+        "once the page lost the keyboard the bar opens"
+    );
 }
 
 // Given: the bar open with hits, and another thread that is selected

@@ -61,6 +61,9 @@ pub struct Cache {
     /// ([`Self::regains`]), so the view gets back what it showed.
     reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
+    /// The bodies (by id) whose read failed and have not been read since: not read yet, but
+    /// not on their way either ([`Self::body_failed`]).
+    body_failed: std::collections::BTreeSet<String>,
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
     pub live_tools: LiveTools,
@@ -389,6 +392,22 @@ impl Cache {
 
     pub fn older_read_failed(&self, id: &str) -> bool {
         self.older_failed.contains(id)
+    }
+
+    /// The body `id` is read.
+    pub fn body_read(&mut self, id: &str, text: String) {
+        self.body_failed.remove(id);
+        self.bodies.insert(id.into(), text);
+    }
+
+    /// The read of the body `id` failed. It is read again when the person retries.
+    pub fn body_failed(&mut self, id: &str) {
+        self.body_failed.insert(id.into());
+    }
+
+    /// The body `id` is on its way: asked for, and neither read nor failed.
+    pub fn body_in_flight(&self, id: &str) -> bool {
+        !self.bodies.contains_key(id) && !self.body_failed.contains(id)
     }
 
     /// The first page of a wanted `run` could not be read. Its tab offers to read it
