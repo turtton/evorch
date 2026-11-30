@@ -544,6 +544,7 @@ fn action_name(action: &Action) -> String {
     match action {
         Action::Command { .. } => "command".into(),
         Action::History(thread, run, older) => {
+            let run = run.as_ref().map(|(run, _)| run);
             format!("history of {} {run:?} older={older}", thread.as_str())
         }
         Action::Body(_) => "body".into(),
