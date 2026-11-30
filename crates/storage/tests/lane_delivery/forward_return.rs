@@ -209,6 +209,13 @@ fn user_answer_of_rerouted_question_gives_lead_one_bodyless_reference_that_survi
     assert_eq!(lead[0].source_thread_id, "thread-1");
     assert_eq!(lead[0].destination_thread_id, "lead");
     assert!(!serde_json::to_string(&lead[0]).unwrap().contains("secret"));
+    let mut unrelated = request(10);
+    unrelated.destination_thread_id = "unrelated-lead".into();
+    unrelated.owner.root_run_id = "unrelated-root".into();
+    assert_eq!(
+        f.h().claim_lane_deliveries(unrelated).unwrap(),
+        LaneClaimResult::Empty
+    );
     // The lead gained neither a recipient link nor an answer of its own.
     let lane = f.h().lane_inbox("thread-1".into(), String::new()).unwrap();
     assert_eq!(lane.len(), 1);
@@ -246,7 +253,7 @@ fn user_answer_of_rerouted_question_gives_lead_one_bodyless_reference_that_survi
             .lane_delivery_unreceived_user_answers(stale, 11)
             .is_err()
     );
-    let current = claim(&f.h(), 12);
+    let current = claim(&f.h(), 41);
     assert_eq!(
         current.notifications[0].notification_id,
         lead[0].notification_id
@@ -262,7 +269,7 @@ fn user_answer_of_rerouted_question_gives_lead_one_bodyless_reference_that_survi
     );
     assert_eq!(
         f.h()
-            .lane_delivery_unreceived_user_answers(current, 13)
+            .lane_delivery_unreceived_user_answers(current, 42)
             .unwrap()[&lead[0].notification_id],
         "secret human words"
     );

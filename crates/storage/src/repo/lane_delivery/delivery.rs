@@ -515,8 +515,22 @@ impl OutboxNotice for LaneNotification {
                 self.kind,
                 LaneNotificationKind::Answer { .. } | LaneNotificationKind::Nudge { .. }
             )
-            && wake_sources.insert(self.lane_id.clone())
+            && !wake_sources.contains(&self.lane_id)
         {
+            // A run-only tombstone can hide the answer without obsoleting its
+            // reference. This informational passenger did not wake the lead;
+            // a write to its tombstoned source root must not block the receipt
+            // or the other notices that actually woke the lead.
+            if matches!(self.kind, LaneNotificationKind::UserAnswered { .. })
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?1)",
+                    [source.root_run_id.as_deref()],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(());
+            }
+            wake_sources.insert(self.lane_id.clone());
             let expected = guard(conn, &self.lane_id)?.revision;
             guards::update_guard_in_transaction(
                 conn,
