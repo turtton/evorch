@@ -12,8 +12,9 @@ const SCREENSHOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQV
 #[derive(Default)]
 struct Target {
     clicked: AtomicBool,
-    /// What the button reads until it is clicked, when not "Add".
-    label: Option<String>,
+    /// What the button reads until it is clicked, when not "Add". Shared,
+    /// so a test can change it between calls.
+    label: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -23,9 +24,13 @@ impl CdpTarget for Target {
             self.clicked.store(true, Ordering::SeqCst);
         }
         let label = if self.clicked.load(Ordering::SeqCst) {
-            "Added"
+            "Added".to_owned()
         } else {
-            self.label.as_deref().unwrap_or("Add")
+            self.label
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "Add".to_owned())
         };
         Ok(match method {
             "Accessibility.getFullAXTree" => json!({"nodes": [{
@@ -69,7 +74,7 @@ impl ArtifactPage for Page {
 pub(super) struct Pages {
     open: Mutex<HashMap<String, Arc<Page>>>,
     pub(super) opened: Mutex<Vec<(String, Vec<u8>)>>,
-    label: Mutex<Option<String>>,
+    label: Arc<Mutex<Option<String>>>,
     closed: Mutex<Vec<String>>,
 }
 
@@ -79,7 +84,7 @@ impl ArtifactPages for Pages {
         self.opened.lock().unwrap().push((key.into(), html));
         let page = Arc::new(Page {
             agent: PageAgent::new(Arc::new(Target {
-                label: self.label.lock().unwrap().clone(),
+                label: Arc::clone(&self.label),
                 ..Target::default()
             })),
             blocked: Mutex::new(vec!["request https://cdn.example/app.js".into()]),
@@ -368,17 +373,24 @@ async fn open_hands_the_verified_record_to_an_overriding_provider() {
 #[tokio::test]
 async fn inspected_outlines_redact_page_text_before_quoting_it() {
     // Given: an artifact page whose button name is a credential after a tab,
-    // which stops being one once the name is quoted.
+    // which stops being one once the name is quoted. The page reads
+    // differently when it is opened and when it is snapshotted later, so each
+    // result can be told from the other.
     let (harness, pages) = with_pages();
     let sample = ["gh", "p_", &"c".repeat(36)].concat();
-    *pages.label.lock().unwrap() = Some(format!("note\t{sample}"));
+    *pages.label.lock().unwrap() = Some(format!("open-marker\t{sample}"));
+    let later = format!("snapshot-marker\t{sample}");
+    let label = Arc::clone(&pages.label);
     let run = harness.root(
         "thread",
         Role::Worker,
         vec![
             render("mock.html", "Counter"),
             open_last_capture(),
-            inspect(json!({"action": "snapshot"})),
+            Step::Calls(Box::new(move |_| {
+                *label.lock().unwrap() = Some(later.clone());
+                vec![("inspect_artifact", json!({"action": "snapshot"}))]
+            })),
             stop(),
         ],
     );
@@ -388,15 +400,19 @@ async fn inspected_outlines_redact_page_text_before_quoting_it() {
         AgentRunPhase::Done
     );
 
-    // Then: each outline result has a safe first part that keeps the element
-    // and its ref, and the redaction notice as its only other part.
+    // Then: the open result and the snapshot result, in that order, each have
+    // a safe first part that keeps its own marker and the ref, and the
+    // redaction notice as their only other part.
     let results = harness.results(run);
     let parts = harness.result_parts(run);
     assert!(
         results.len() == 3 && parts.len() == 3,
         "expected the render, open and snapshot results in the history"
     );
-    for (name, index) in [("open", 1), ("snapshot", 2)] {
+    for (name, index, marker, other) in [
+        ("open", 1, "open-marker", "snapshot-marker"),
+        ("snapshot", 2, "snapshot-marker", "open-marker"),
+    ] {
         assert!(!results[index].0, "{name} failed");
         let parts = &parts[index];
         let leaked = parts.iter().any(|part| part.contains(&sample));
@@ -404,6 +420,10 @@ async fn inspected_outlines_redact_page_text_before_quoting_it() {
         assert!(
             parts[0].contains("button ") && parts[0].contains("[ref=e7]"),
             "the {name} result is not the outline"
+        );
+        assert!(
+            parts[0].contains(marker) && !parts[0].contains(other),
+            "the {name} result is not in its place"
         );
         let notices = parts
             .iter()
