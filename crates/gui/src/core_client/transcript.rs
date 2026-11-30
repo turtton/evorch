@@ -207,7 +207,7 @@ pub(super) fn render_transcript(
                 Scope::Thread(thread) | Scope::Run { thread, .. } => thread,
             }
     });
-    let mut failed = None;
+    let mut failed = false;
     let (salt, messages, older, earlier): (_, Vec<_>, _, _) = match scope {
         Scope::Thread(thread) => {
             // What the branch inherited has its older pages above it, not the branch's own.
@@ -220,9 +220,7 @@ pub(super) fn render_transcript(
             )
         }
         Scope::Run { thread, run } => {
-            failed = cache
-                .run_read_failed(run.as_str())
-                .then(|| Action::History(thread.clone(), Some(run.clone()), false));
+            failed = cache.run_read_failed(run.as_str());
             (
                 ("core-run-transcript", run.as_str()),
                 cache
@@ -237,7 +235,20 @@ pub(super) fn render_transcript(
             )
         }
     };
-    let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
+    // A run is read in the generation of the history the cache keeps for it; a run the cache
+    // does not keep has no read to make.
+    let generation = match scope {
+        Scope::Thread(_) => None,
+        Scope::Run { run, .. } => cache.run_generation(run.as_str()),
+    };
+    let read = |older: bool| {
+        let run = match &earlier.1 {
+            None => None,
+            Some(run) => Some((run.clone(), generation?)),
+        };
+        Some(Effect::send(Action::History(earlier.0.clone(), run, older)))
+    };
+    let load_earlier = || read(true);
     // A cursor into the history of a branch or of an ancestor it inherits from, or into a
     // run's, may no longer be valid (the core refuses one whose history changed), so a retry
     // there reads the thread or run again from its newest page, and the pages in between come
@@ -251,7 +262,7 @@ pub(super) fn render_transcript(
     };
     let retry_earlier = || {
         if rereads_newest {
-            Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), false))
+            read(false)
         } else {
             load_earlier()
         }
@@ -317,8 +328,8 @@ pub(super) fn render_transcript(
                             // reads the same page.
                             if rereading {
                                 ui.add(egui::Spinner::new().size(14.0));
-                            } else if failed.is_none() && ui.add(ghost("Retry")).clicked() {
-                                effects.push(retry_earlier());
+                            } else if !failed && ui.add(ghost("Retry")).clicked() {
+                                effects.extend(retry_earlier());
                             }
                         });
                     } else {
@@ -334,13 +345,13 @@ pub(super) fn render_transcript(
                         }
                     }
                 }
-                if let Some(retry) = failed {
+                if failed {
                     ui.horizontal(|ui| {
                         ui.label(muted("Could not read this run's history"));
                         if cache.older_loading(older_id) {
                             ui.add(egui::Spinner::new().size(14.0));
                         } else if ui.add(ghost("Retry")).clicked() {
-                            effects.push(Effect::send(retry));
+                            effects.extend(read(false));
                         }
                     });
                 }
@@ -434,7 +445,7 @@ pub(super) fn render_transcript(
         shell_output::drop_reads(effects, effects_before);
         ui.ctx().request_repaint();
     } else if !read_only && near_top && !loading && !older_failed {
-        effects.push(load_earlier());
+        effects.extend(load_earlier());
     }
 }
 

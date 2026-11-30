@@ -136,11 +136,7 @@ impl AgentRuntime {
         }
         self.shared
             .quiesce
-            .update(run, old, self.shared.run_store.get(), |intent| {
-                intent.active = false;
-                intent.resume_requested = false;
-                intent.stop_reason = Some(reason);
-            })
+            .stop_paused_recovery(run, old, store, reason)
             .map_err(error)
     }
     pub fn has_paused_recovery(&self) -> bool {

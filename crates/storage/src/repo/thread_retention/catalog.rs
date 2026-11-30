@@ -13,8 +13,6 @@ pub(crate) enum Treatment {
     ReclaimThread,
     /// Deleted by bounded reclaim steps, found by task.
     ReclaimTask,
-    /// Rebuilt from another table's rows (full-text index); follows its source.
-    Derived,
     /// Deleted by the content blob collector once no reference table names the row.
     GcUnreferenced,
     /// A content blob reference table: follows its owner row through `ON DELETE
@@ -27,11 +25,11 @@ pub(crate) enum Treatment {
 }
 
 use Treatment::{
-    CascadeOwner, ConfirmDelete, Derived, GcUnreferenced, Keep, ReclaimRun, ReclaimTask,
-    ReclaimThread, Tombstone,
+    CascadeOwner, ConfirmDelete, GcUnreferenced, Keep, ReclaimRun, ReclaimTask, ReclaimThread,
+    Tombstone,
 };
 
-/// `(table, treatment, why)`. FTS shadow tables and `sqlite_*` are excluded by the test.
+/// `(table, treatment, why)`. The memory full-text shadow tables and `sqlite_*` are excluded by the test.
 pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     (
         "restart_transactions",
@@ -204,11 +202,6 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("user_questions", ReclaimRun, "questions asked by the run"),
     ("user_question_links", ReclaimRun, "question recipients"),
     ("conversation_blocks", ReclaimRun, "search index text"),
-    (
-        "conversation_fts",
-        Derived,
-        "follows conversation_blocks through triggers",
-    ),
     ("thread_index_runs", ReclaimRun, "ends as a deleted row"),
     (
         "thread_start_untracked",
@@ -506,7 +499,7 @@ mod tests {
             .conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT GLOB 'conversation_fts_*' AND name NOT GLOB 'memory_fts_*'",
+                 AND name NOT GLOB 'memory_fts_*'",
             )
             .unwrap();
         let tables: BTreeSet<String> = statement

@@ -15,7 +15,7 @@ use storage::thread_retention::{
     FinalizeOutcome, LegacyArchivedPolicy, ReclaimBudget, ReclaimJobState, RetentionInput,
     RetentionStatus, SidebarThread, ThreadRetentionPolicy,
 };
-use storage::thread_search::{ConversationFilter, ConversationQuery, ConversationScan, ScanLimits};
+use storage::thread_search::{ConversationScan, ScanLimits};
 use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 #[path = "retention_phase3/mod.rs"]
@@ -817,7 +817,6 @@ fn a_confirmed_family_is_reclaimed_completely_and_the_rest_is_untouched() {
         })
         .unwrap();
     assert_eq!(violations, 0);
-    f.sql("INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check');");
     assert_eq!(
         f.count("SELECT COALESCE(SUM(payload_bytes), 0) FROM event_session_bytes"),
         f.count("SELECT COALESCE(SUM(OCTET_LENGTH(payload) + blob_bytes), 0) FROM events WHERE session_id IS NOT NULL")
@@ -2244,7 +2243,7 @@ fn inspection_messages_tasks_and_search_do_not_return_a_confirmed_family_before_
         ["rx"]
     );
 
-    // And: search candidates and scan chunks return blocks of live runs only.
+    // And: scan chunks return blocks of live runs only.
     let runs = vec!["rp".to_owned(), "rx".to_owned()];
     let kinds = [IndexBlockKind::Text];
     let chunk = database
@@ -2262,17 +2261,6 @@ fn inspection_messages_tasks_and_search_do_not_return_a_confirmed_family_before_
         .unwrap();
     assert_eq!(chunk.blocks.len(), 2);
     assert!(chunk.blocks.iter().all(|block| block.run_id == "rx"));
-    let candidates = database
-        .conversation_candidates(&ConversationQuery {
-            runs: &runs,
-            kinds: &kinds,
-            filter: &ConversationFilter::All,
-            after: None,
-            limit: 100,
-        })
-        .unwrap();
-    assert_eq!(candidates.len(), 2);
-    assert!(candidates.iter().all(|block| block.run_id == "rx"));
 }
 
 #[test]

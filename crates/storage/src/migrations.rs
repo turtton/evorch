@@ -460,6 +460,7 @@ mod v86_tests;
 #[cfg(test)]
 #[path = "migrations/v87_tests.rs"]
 mod v87_tests;
+
 #[cfg(test)]
 #[path = "migrations/v88_tests.rs"]
 mod v88_tests;

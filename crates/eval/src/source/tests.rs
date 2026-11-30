@@ -108,6 +108,22 @@ impl Recorded {
         first
     }
 
+    pub(crate) async fn turn_for_role(&self, thread: &str, project: &Path, role: Role) {
+        let mut events = self.bus.subscribe();
+        let run = self
+            .runtime
+            .delegate_chat(
+                thread,
+                role,
+                "Run the requested test tools".into(),
+                self.chat(project),
+            )
+            .unwrap();
+        self.turn(&mut events, run).await;
+        self.runtime.stop(run, runtime::StopScope::Subtree).unwrap();
+        self.runtime.wait(run).await.unwrap();
+    }
+
     fn database(&self) -> Database {
         Database::open_read_only(&self.config.db_path).unwrap()
     }

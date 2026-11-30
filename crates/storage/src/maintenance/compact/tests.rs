@@ -88,6 +88,63 @@ fn options() -> CompactOptions {
 }
 
 #[test]
+fn offline_compaction_previews_and_releases_inactive_intent_compactions_without_provider_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.db");
+    let db = seed(&path);
+    let original = serde_json::json!({
+        "active": false,
+        "provider_input": null,
+        "compactions": [{"summary": "duplicate"}]
+    });
+    db.conn
+        .execute(
+            "INSERT INTO resume_intents(run_id,incarnation,payload) VALUES('done','i',?1)",
+            [original.to_string()],
+        )
+        .unwrap();
+    drop(db);
+
+    let read = || {
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (payload, revision): (String, u64) = conn
+            .query_row(
+                "SELECT payload,revision FROM resume_intents WHERE run_id='done' AND incarnation='i'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        (
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            revision,
+        )
+    };
+    let preview = compact_events(&path, &options()).unwrap();
+    assert_eq!(preview.inactive_intent_payloads, 1);
+    assert_eq!(read(), (original.clone(), 0));
+
+    let apply = compact_events(
+        &path,
+        &CompactOptions {
+            apply: true,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(apply.inactive_intent_payloads, 1);
+    assert_eq!(apply.integrity_check.as_deref(), Some("ok"));
+    let mut expected = original;
+    expected["compactions"] = serde_json::json!([]);
+    assert_eq!(read(), (expected, 1));
+    assert_eq!(
+        compact_events(&path, &options())
+            .unwrap()
+            .inactive_intent_payloads,
+        0
+    );
+}
+
+#[test]
 fn preview_is_read_only_and_counts_match_restartable_idempotent_apply() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.db");

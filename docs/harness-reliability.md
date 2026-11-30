@@ -105,6 +105,29 @@ showing a PR is `MERGED`, the cleanup target's HEAD matches the PR head, and
 there are no uncommitted changes can make that cleanup low risk. Unknown scope
 asks the user even for a nonapproval; a known partial scope is denied.
 
+The same mode selects who decides for eligible calls, subject to role, tool
+policy and input checks:
+
+| Mode | Shell escalation and escalated stdin/close; out-of-boundary file access | `web_fetch`, `browser_navigate`, `browser_upload_file` with an auto-allow tool policy |
+|---|---|---|
+| `auto` (default) | Reviewer; existing critical-risk and deny-fallback rules apply | Reviewer; critical-risk approval goes to the user, ordinary denial or model failure stops the call |
+| `user` | Per-call user confirmation | Per-call user confirmation; upload shows the receiving frame origin, filenames and sizes |
+| `off` | Refused | Refused; search and browser actions without per-call review are unaffected |
+| `yolo` | No reviewer or user prompt | No reviewer or user prompt |
+
+The mode does not override safeguards or independent consent: a tool policy's
+`Ask`, MCP server approval, eval start/apply, and answers to `ask_user` still
+use their own rules. Thread replay keeps escalation `Off`; only the replay
+runner can route `web_fetch` to automatic URL review. The browser is disabled
+in replay.
+
+**`yolo` does not check whether an otherwise valid URL or file transfer was
+requested.** NetworkGuard still allows loopback and RFC1918 addresses. Without
+review the agent can make requests to those destinations, disclose data in a
+URL, or hand boundary-allowed files to a page even when the user did not ask
+for it. This opens unreviewed Web sending paths for WebResearcher, which has
+no shell.
+
 The shell review payload includes `cwd`, `workspace_root` and `access` as
 context, not as permission. Its verdict adds `authorization_basis`,
 `authorization_refs` and `scope_match`, recorded in manifest v2. This shell

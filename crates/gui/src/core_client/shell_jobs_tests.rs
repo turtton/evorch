@@ -477,9 +477,7 @@ fn keyboard_focus_moves_with_tab_selects_with_enter_and_is_outlined() {
     let mut harness = panel_harness(mixed_catalog(), 800.0);
     harness.run();
     assert!(harness.query_by_label("job-1").is_none());
-    // Tab lands on the "Shell jobs" header first, then on each row in turn.
-    harness.key_press(egui::Key::Tab);
-    harness.run();
+    // Tab lands on each row in turn.
     harness.key_press(egui::Key::Tab);
     harness.run();
     harness.key_press(egui::Key::Enter);
@@ -558,9 +556,7 @@ fn jobs_are_listed_newest_first_and_a_state_change_or_a_reconnect_keeps_the_orde
     let mut after = panel_harness(reconnected, 800.0);
     assert_eq!(row_order(&after, &uids), expected);
 
-    // The first Tab stop after the header is the newest job, and Enter selects that one.
-    after.key_press(egui::Key::Tab);
-    after.run();
+    // The first Tab stop is the newest job, and Enter selects that one.
     after.key_press(egui::Key::Tab);
     after.run();
     after.key_press(egui::Key::Enter);

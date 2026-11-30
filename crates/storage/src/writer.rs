@@ -316,11 +316,11 @@ impl Storage {
         writer_lease.validate(&config.db_path)?;
         let database = Database::open(&config)?;
         writer_lease.bind_identity(&config.db_path)?;
-        let released = crate::resume_intent::release_inactive_provider_messages(&database.conn)?;
+        let released = crate::resume_intent::release_inactive_payloads(&database.conn)?;
         if released > 0 {
             tracing::info!(
                 intents = released,
-                "inactive resume intent provider messages released"
+                "inactive resume intent provider messages or compaction copies released"
             );
         }
         let lease = (db_lease, writer_lease);
@@ -1608,8 +1608,9 @@ impl StorageHandle {
         self.request(|reply| Command::Barrier(Some(permit.clone()), reply))
     }
 
-    /// Run one maintenance tick: bounded 30-day diagnostic retention, thread start
-    /// retention and incremental vacuum, WAL checkpoint, size reevaluation and temp checks.
+    /// Run one maintenance tick: bounded diagnostic retention (30 days; 90 for
+    /// escalation audit records), thread start retention and incremental vacuum,
+    /// WAL checkpoint, size reevaluation and temp checks.
     ///
     /// # Errors
     ///

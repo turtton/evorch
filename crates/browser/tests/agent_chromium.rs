@@ -542,6 +542,8 @@ async fn uploaded_files_reach_the_page_through_its_file_input() {
 <button>Other</button>
 <script>
 const input = document.querySelector("input");
+// Page-owned properties must not supply destination metadata to the reviewer.
+Object.defineProperty(input, "ownerDocument", { value: { location: { href: "https://impostor.test/" } } });
 window.received = new Promise(resolve => input.addEventListener("change", async () => {
   resolve(await Promise.all([...input.files].map(async file => file.name + "=" + await file.text())));
 }));
@@ -567,7 +569,9 @@ window.received = new Promise(resolve => input.addEventListener("change", async 
     let not_an_input = page
         .upload_target(&reference(&outline, "- button \"Other\""))
         .await;
-    page.upload_files(&input, &files).await.unwrap();
+    page.upload_files_to(&input, &files, Some(&target))
+        .await
+        .unwrap();
     let received = page
         .target()
         .call(

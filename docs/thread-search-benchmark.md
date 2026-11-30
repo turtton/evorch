@@ -6,6 +6,14 @@ benchmark, **not** a storage search microbenchmark. It uses a zero-wait scripted
 The normal authorization, metadata reads, candidate verification, redaction,
 JSON/output bounds and runtime snapshot persistence remain enabled.
 
+> **Retired FTS path.** The `conversation_fts` table, the storage
+> `conversation_candidates` prefilter (trigram / `LIKE` routing,
+> `evorch_fts5_exact`) and the harness's candidate-replay diagnostics that
+> measured them were removed with migration v88. Sections below that describe
+> trigram routing, FTS `EXISTS` plans or candidate replay record measurements of
+> that retired code and are kept as history only; production search is the
+> bounded scan plus the runtime matcher.
+
 ## Backfill cadence caveat
 
 The S8 harness heartbeats after every step and waits 1 ms on Idle. Production

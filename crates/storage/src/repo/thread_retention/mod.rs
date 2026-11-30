@@ -185,12 +185,6 @@ mod tests {
             ("evicted", Some("archived"), 0)
         );
         assert_eq!(generation, 1);
-        database
-            .conn
-            .execute_batch(
-                "INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check')",
-            )
-            .unwrap();
     }
 
     #[test]

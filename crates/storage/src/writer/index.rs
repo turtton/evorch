@@ -27,8 +27,6 @@ use crate::{StorageConfig, StorageError};
 use registration::Phase;
 
 mod capacity;
-#[cfg(test)]
-mod gate_measure;
 mod lease;
 mod registration;
 mod requests;
@@ -547,9 +545,7 @@ impl IndexJob {
     pub(super) fn new(conn: &Connection, config: &StorageConfig) -> Self {
         let mut rt = IndexRuntime::new(config.thread_index);
         let env = env(conn, config);
-        if let Err(error) = work::configure_fts(conn).and_then(|()| {
-            work::apply_settings(env, &mut rt, config.thread_index, now_ns()).map(drop)
-        }) {
+        if let Err(error) = work::apply_settings(env, &mut rt, config.thread_index, now_ns()) {
             tracing::warn!(error = %error, "thread index settings could not be applied");
         }
         // A registration left behind by an interrupted process can never finish: its
@@ -642,10 +638,7 @@ impl IndexJob {
             && self.rt.pause.is_none()
             && !self.in_flight
             && !(self.rt.wal_wait.is_some() && self.retry_wake.is_some())
-            && (self.rt.ready.is_some()
-                || self.rt.merge_pending
-                || !self.rt.discovery_complete
-                || self.maybe_work)
+            && (self.rt.ready.is_some() || !self.rt.discovery_complete || self.maybe_work)
     }
 
     /// The next instant the writer must wake for the index without commands.
@@ -899,8 +892,6 @@ fn run_step(job: &mut IndexJob, conn: &Connection, config: &StorageConfig, idle:
     if std::env::var_os("EVORCH_INDEX_GATE_WORK").is_some() {
         let kind = if job.rt.counters.commits > before.1.commits {
             "commit"
-        } else if job.rt.counters.merges > before.1.merges {
-            "merge"
         } else if job.rt.counters.evictions > before.1.evictions {
             "evict"
         } else if !before.2 {

@@ -1,120 +1,99 @@
 use super::apply_up_to;
 use rusqlite::Connection;
 
-#[test]
-fn cold_release_invalidates_a_stale_reservation_left_by_the_previous_schema() {
-    for (revision, expected_state) in [
-        (4, ("adopted", "retry_pending")),
-        (5, ("invalidated", "quarantined")),
-    ] {
-        let db = Connection::open_in_memory().unwrap();
-        apply_up_to(&db, 87).unwrap();
-        db.execute_batch(
-            "INSERT INTO restart_transactions
-              (restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json,purpose)
-              VALUES('cold','capture',0,'adopted','{}','[]','clean_stop');
-             INSERT INTO recovery_manifests VALUES('graph',2,1,0,1,0,'[]');
-             INSERT INTO restart_components(restart_id,manifest_id,disposition)
-              VALUES('cold','graph','retry_pending'),('cold','sibling','retry_pending');
-             INSERT INTO recovery_claims(claim_id,manifest_id,state) VALUES('claim','graph','prepared');
-             INSERT INTO recovery_claim_members VALUES('claim','run','old',4,'new');",
-        ).unwrap();
-        db.execute("INSERT INTO resume_intents(run_id,incarnation,payload,revision) VALUES('run','old','{}',?1)", [revision]).unwrap();
-        apply_up_to(&db, 88).unwrap();
-        db.execute(
-            "UPDATE recovery_claims SET state='released' WHERE claim_id='claim'",
-            [],
-        )
-        .unwrap();
-        let (phase, disposition): (String,String) = db.query_row(
-            "SELECT phase,disposition FROM restart_transactions JOIN restart_components USING(restart_id) WHERE manifest_id='sibling'",
-            [], |r| Ok((r.get(0)?,r.get(1)?)),
-        ).unwrap();
-        assert_eq!((phase.as_str(), disposition.as_str()), expected_state);
-    }
+fn names(db: &Connection, kind: &str, pattern: &str) -> Vec<String> {
+    db.prepare("SELECT name FROM sqlite_master WHERE type = ?1 AND name LIKE ?2 ORDER BY name")
+        .unwrap()
+        .query_map([kind, pattern], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn insert_block(db: &Connection, ordinal: i64, text: &str) -> i64 {
+    db.query_row(
+        "INSERT INTO conversation_blocks(run_id, source_kind, source_key, ordinal, block_index, \
+         role, kind, truncated, hash, text) \
+         VALUES ('run', 'message', ?1, ?2, 0, 'user', 'text', 0, 'h', ?3) RETURNING id",
+        rusqlite::params![format!("{ordinal}:0"), ordinal, text],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn text_of(db: &Connection, id: i64) -> Option<String> {
+    db.query_row(
+        "SELECT text FROM conversation_blocks WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .ok()
 }
 
 #[test]
-fn cold_invalidations_follow_writer_rollback_and_undo_restores_legacy_trigger() {
-    let mut db = Connection::open_in_memory().unwrap();
+fn the_full_text_index_goes_with_its_triggers_and_blocks_stay_writable() {
+    // Given: a v87 store with indexed blocks and a live trigram table.
+    let db = Connection::open_in_memory().unwrap();
     apply_up_to(&db, 87).unwrap();
-    db.execute_batch(
-        "INSERT INTO restart_transactions
-          (restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json,purpose)
-          VALUES('cold','capture',0,'adopted','{}','[]','clean_stop');
-         INSERT INTO recovery_manifests VALUES('graph',2,1,0,1,0,'[]');
-         INSERT INTO restart_components(restart_id,manifest_id,disposition)
-          VALUES('cold','graph','retry_pending'),('cold','sibling','activated');
-         INSERT INTO restart_expected_members
-          VALUES('cold','run','run','{\"pending_follow_up_ids\":[\"captured\"]}','graph');
-         INSERT INTO host_input_receipts
-          (prompt_id, run_id, root_run_id, text, status, accepted_at_ns, status_at_ns)
-          VALUES('captured','run','run','input','accepted',0,0),
-                ('other','run','run','input','accepted',0,0);",
-    )
-    .unwrap();
+    let first = insert_block(&db, 0, "kept across the migration");
+    let second = insert_block(&db, 1, "rewritten later");
+    assert_eq!(names(&db, "table", "conversation_fts%").len(), 4);
+    assert_eq!(names(&db, "trigger", "conversation_blocks_%").len(), 3);
+
+    // When: v88 is applied.
     apply_up_to(&db, 88).unwrap();
-    fn state(conn: &Connection) -> (String, u64, String, String) {
-        conn.query_row(
-            "SELECT t.phase,t.revision,c.disposition,s.disposition
-             FROM restart_transactions t
-             JOIN restart_components c USING(restart_id)
-             JOIN restart_components s USING(restart_id)
-             WHERE c.manifest_id='graph' AND s.manifest_id='sibling'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap()
-    }
-    let initial = (
-        "adopted".into(),
-        0,
-        "retry_pending".into(),
-        "activated".into(),
+
+    // Then: the virtual table, its shadow tables and the sync triggers are gone, while
+    // the blocks and the guard triggers of other migrations remain.
+    assert!(names(&db, "table", "conversation_fts%").is_empty());
+    assert!(names(&db, "trigger", "conversation_blocks_%").is_empty());
+    assert_eq!(
+        names(&db, "trigger", "fence_conversation_blocks_%").len(),
+        2
     );
-    let expired = (
-        "invalidated".into(),
-        1,
-        "quarantined".into(),
-        "activated".into(),
+    assert_eq!(
+        text_of(&db, first).as_deref(),
+        Some("kept across the migration")
     );
+
+    // And: insert, text update and delete of blocks all still work.
+    let third = insert_block(&db, 2, "written after the migration");
     db.execute(
-        "UPDATE host_input_receipts SET status='unknown' WHERE prompt_id='other'",
-        [],
+        "UPDATE conversation_blocks SET text = 'rewritten' WHERE id = ?1",
+        [second],
     )
     .unwrap();
-    assert_eq!(state(&db), initial);
-    {
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "UPDATE host_input_receipts SET status='unknown' WHERE prompt_id='captured'",
-            [],
-        )
+    assert_eq!(text_of(&db, second).as_deref(), Some("rewritten"));
+    db.execute("DELETE FROM conversation_blocks WHERE id = ?1", [first])
         .unwrap();
-        assert_eq!(state(&tx), expired);
-        tx.rollback().unwrap();
-    }
-    assert_eq!(state(&db), initial);
+    assert_eq!(text_of(&db, first), None);
+    assert_eq!(
+        text_of(&db, third).as_deref(),
+        Some("written after the migration")
+    );
+}
+
+#[test]
+fn undo_restores_a_searchable_index_over_the_surviving_blocks() {
+    let db = Connection::open_in_memory().unwrap();
+    apply_up_to(&db, 88).unwrap();
+    insert_block(&db, 0, "undo should index this sentence");
+
     db.execute_batch(include_str!("../../undo/undo_v88.sql"))
         .unwrap();
-    db.execute(
-        "UPDATE host_input_receipts SET status='unknown' WHERE prompt_id='captured'",
-        [],
-    )
-    .unwrap();
-    assert_eq!(state(&db), initial);
-    db.execute(
-        "UPDATE recovery_manifests SET superseded=1 WHERE manifest_id='graph'",
-        [],
-    )
-    .unwrap();
-    assert_eq!(
-        state(&db),
-        (
-            "superseded".into(),
-            1,
-            "retry_pending".into(),
-            "activated".into()
+
+    let hits: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_fts WHERE conversation_fts MATCH '\"sentence\"'",
+            [],
+            |row| row.get(0),
         )
-    );
+        .unwrap();
+    assert_eq!(hits, 1);
+    db.execute("DELETE FROM conversation_blocks", []).unwrap();
+    db.execute(
+        "INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check')",
+        [],
+    )
+    .unwrap();
 }

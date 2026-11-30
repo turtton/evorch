@@ -3,7 +3,29 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+use config::EscalationApproval;
+
 use crate::{AgentRuntime, ExecutionPolicy, Role};
+
+/// A per-call review route, not a grant to override independent policies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewRoute {
+    Deny,
+    Unreviewed,
+    User,
+    Reviewer,
+}
+
+impl ReviewRoute {
+    pub(crate) fn from_mode(mode: Option<EscalationApproval>) -> Self {
+        match mode {
+            None | Some(EscalationApproval::Off) => Self::Deny,
+            Some(EscalationApproval::Yolo) => Self::Unreviewed,
+            Some(EscalationApproval::User) => Self::User,
+            Some(EscalationApproval::Auto) => Self::Reviewer,
+        }
+    }
+}
 
 pub(crate) enum ShellCpuBinding {
     RunProject(Arc<sandbox::ShellCpuBudget>),
@@ -50,12 +72,18 @@ impl AgentRuntime {
         approval: config::EscalationApproval,
         escalate_to_user_on_deny: bool,
     ) {
-        *self
+        let mut settings = self
             .shared
             .sandbox_escalation
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (approval, escalate_to_user_on_deny);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = (approval, escalate_to_user_on_deny);
+        if *settings != next {
+            *settings = next;
+            self.shared
+                .sandbox_escalation_revision
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Add `env` to every shell command of this runtime's runs, including the
@@ -109,6 +137,25 @@ impl AgentRuntime {
             )
             .with_runtime(std::sync::Arc::downgrade(&self.shared)),
         )
+    }
+
+    /// Internal to the thread-replay runner. Only fetch may take the automatic
+    /// review route when the runtime otherwise runs with escalation off.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_thread_replay_web_fetch_review(self) -> Self {
+        let _ = self.shared.thread_replay_web_fetch_review.set(());
+        self
+    }
+
+    pub(crate) fn escalation_snapshot(&self) -> Option<(EscalationApproval, u64)> {
+        let settings = self.shared.sandbox_escalation.lock().ok()?;
+        Some((
+            settings.0,
+            self.shared
+                .sandbox_escalation_revision
+                .load(Ordering::Relaxed),
+        ))
     }
 
     /// New runs see the configured Web tools; calls from existing runs are gated too.

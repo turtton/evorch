@@ -891,7 +891,7 @@
           "const": "auto"
         },
         {
-          "description": "Approves every request to run outside the sandbox without any review or\nuser prompt. Dangerous: the sandbox itself stays on for ordinary commands.",
+          "description": "Skips execution review for shell escalation, out-of-boundary file operations,\nweb_fetch, browser_navigate, and browser_upload_file. Sandbox, network,\nand upload checks remain active, as do independent consent requirements.",
           "type": "string",
           "const": "yolo"
         }

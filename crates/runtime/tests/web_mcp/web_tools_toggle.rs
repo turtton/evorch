@@ -37,7 +37,7 @@ fn composed_runtime_uses_web_tool_config_and_live_updates() {
     runtime.set_web_tools_enabled(true);
     assert!(runtime.web_tools_enabled());
 
-    // Enabling the Web tools does not grant unreviewed access to arbitrary URLs.
+    // Enabling Web tools still routes URL calls through the execution-mode gate.
     let policy = runtime.execution_policy(Role::WebResearcher);
     assert!(matches!(
         judge_web_network_access(
@@ -47,7 +47,7 @@ fn composed_runtime_uses_web_tool_config_and_live_updates() {
             PolicyDecision::AutoAllow,
             runtime.web_tools_enabled(),
         ),
-        NetworkAccessDecision::Ask { .. },
+        NetworkAccessDecision::Review(runtime::network::WebCallReview::Fetch),
     ));
     runtime.set_web_tools_enabled(false);
     assert!(!runtime.web_tools_enabled());

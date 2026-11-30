@@ -545,6 +545,7 @@ fn action_name(action: &Action) -> String {
     match action {
         Action::Command { .. } => "command".into(),
         Action::History(thread, run, older) => {
+            let run = run.as_ref().map(|(run, _)| run);
             format!("history of {} {run:?} older={older}", thread.as_str())
         }
         Action::Body(_) => "body".into(),
@@ -733,15 +734,6 @@ impl Built {
         let mut shared = self.shared.lock().expect("the fixture is not poisoned");
         shared.cache.history.insert("thr-1".into(), history);
         shared.cache.shell_jobs.insert(job);
-    }
-
-    /// The job list above the output shows how long a running job has run, which changes
-    /// between two captures; it is folded before the screen is captured.
-    fn fold_shell_jobs(&mut self) {
-        if let Some(header) = self.harness.query_by_label_contains("Shell jobs") {
-            header.click();
-            self.harness.run_steps(2);
-        }
     }
 
     /// Runs frames and answers what the screen asks from the fixture until it asks nothing
@@ -1047,9 +1039,6 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
         set_composing_fixture(&mut built.shared.lock().unwrap());
     }
     built.settle()?;
-    if id == "shell-output" {
-        built.fold_shell_jobs();
-    }
     if id == "settings-models" {
         built.open_model_settings()?;
     }

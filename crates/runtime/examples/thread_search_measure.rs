@@ -400,7 +400,7 @@ async fn run() -> Result<()> {
             .ok_or("unknown_diagnostic_class")?;
         let value = diagnose::reads(&database, &reading.db_path, &corpus)?;
         println!("{value}");
-        let diagnostic_database = database;
+        drop(database);
         let diagnostic_probe = probe;
         let path = work.join("diagnostic-cell.db");
         copy::backup(&seed, &path)?;
@@ -421,16 +421,6 @@ async fn run() -> Result<()> {
             "canonical_threads":expected.len(),"canonical_hits":expected.values().sum::<u64>(),
             "canonical_sha256":corpus::set_hash(&expected),
             "drain_us":sample.drain_us,"page_shapes":sample.page_shapes,"not_acceptance_measurement":true})
-        );
-        println!(
-            "{}",
-            diagnose::candidates(
-                &diagnostic_database,
-                &reading.db_path,
-                &corpus,
-                case,
-                &sample
-            )?
         );
         drop(diagnostic_probe);
         return Ok(());
@@ -757,7 +747,7 @@ mod recovery_tests {
             shm_bytes: 32_768,
             reserve_bytes: 67_108_864,
             resume_hysteresis_bytes: 16_777_216,
-            operation: Some(storage::thread_index::IndexOperation::Merge),
+            operation: Some(storage::thread_index::IndexOperation::Commit),
             growth: storage::thread_index::PlannedGrowth::Bounded {
                 db: 8_388_608,
                 wal: 8_437_792,
@@ -773,7 +763,7 @@ mod recovery_tests {
         assert_eq!(value["backfill_successes"], 3);
         assert_eq!(value["paused"]["reason"], "IndexPaused(WalLimit)");
         assert_eq!(value["paused"]["adjustment"], "Some(Evicting)");
-        assert_eq!(value["paused"]["operation"], "Some(Merge)");
+        assert_eq!(value["paused"]["operation"], "Some(Commit)");
         assert_eq!(value["paused"]["growth"]["wal"], 8_437_792);
         assert_eq!(value["paused"]["max_wal_bytes"], 64 << 20);
         let encoded = value.to_string();

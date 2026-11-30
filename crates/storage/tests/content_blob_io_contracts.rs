@@ -171,13 +171,19 @@ const V85_SCHEMA_FRAMES: u64 = 11;
 // v86 upgrades restart headers and pre-populates the persistent DB identity.
 const V86_RESTART_FRAMES: u64 = 12;
 // v87 adds one index on an empty ledger. Two measured effects, kept apart:
-// - the v39-to-v87 probe writes 867 frames at 100,000 rows where the budget
+// - the full v39-to-latest probe writes 867 frames at 100,000 rows where the budget
 //   summed to 863 before v87, so v87 itself adds 4 (VM steps do not follow the rows);
 // - the v81-v85 probe starts from a database whose v87 index the undo chain dropped,
 //   which costs it 1 more frame (49 against the 48 it wrote before).
 const V87_UNDO_START_FRAMES: u64 = 1;
 const V87_INDEX_FRAMES: u64 = 5;
-const MIGRATION_FRAMES: u64 = V87_INDEX_FRAMES
+// v88 drops the trigram `conversation_fts` table and its three triggers from a database whose
+// v27 index is still present (the probe starts at v38). The full v39-to-latest probe writes
+// 878 frames at 100,000 rows, 11 more than the 867 before v88; the VM steps do not follow
+// the rows. The drop touches only the table's own pages, not unrelated thread rows.
+const V88_FTS_DROP_FRAMES: u64 = 11;
+const MIGRATION_FRAMES: u64 = V88_FTS_DROP_FRAMES
+    + V87_INDEX_FRAMES
     + V86_RESTART_FRAMES
     + V85_SCHEMA_FRAMES
     + 8
@@ -423,11 +429,11 @@ fn tick_work_ignores_the_size_of_the_reference_table() {
     );
 }
 
-/// Historical aggregate budget through v87. v88 is measured on its own.
+/// WAL frames of applying migrations v39 to the latest to a database at v38 holding `rows` rows.
 fn migration_cost(rows: i64) -> (u64, u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("io.db");
-    Database::migrate_fixture_to(&config(&path), 87).unwrap();
+    drop(Database::open(&config(&path)).unwrap());
     let observer = Connection::open(&path).unwrap();
     observer
         .execute_batch(&format!(
@@ -444,6 +450,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v88.sql"),
                     include_str!("../undo/undo_v87.sql"),
                     include_str!("../undo/undo_v86.sql"),
                     include_str!("../undo/undo_v85.sql"),
@@ -501,15 +508,15 @@ fn migration_cost(rows: i64) -> (u64, u64) {
         .unwrap();
     let before = wal_bytes(&path);
     VM_STEPS.store(0, Ordering::Relaxed);
-    Database::migrate_fixture_to(&config(&path), 87).unwrap();
+    drop(Database::open_unchecked(&config(&path)).unwrap());
     let frames = (wal_bytes(&path) - before) / (page + PAGE_OVERHEAD);
     let scanned = VM_STEPS.load(Ordering::Relaxed);
-    println!("migrations v39 to v87 with {rows} rows: {frames} frames, {scanned} VM steps");
+    println!("migrations v39 to latest with {rows} rows: {frames} frames, {scanned} VM steps");
     observer.execute_batch("COMMIT").unwrap();
     let version: i64 = observer
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 87);
+    assert!(version >= 39);
     let tables: i64 = observer
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('content_blobs', 'content_blob_gc_queue')",
@@ -560,10 +567,11 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
     fn cost(rows: i64) -> (u64, u64) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owner-free.db");
-        Database::migrate_fixture_to(&config(&path), 87).unwrap();
+        drop(Database::open(&config(&path)).unwrap());
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v88.sql"),
                 include_str!("../undo/undo_v87.sql"),
                 include_str!("../undo/undo_v86.sql"),
                 include_str!("../undo/undo_v85.sql"),
@@ -624,25 +632,25 @@ fn apply_production_ddl(path: &Path, versions: std::ops::RangeInclusive<u32>) {
     }
 }
 
-/// Isolate each restart migration from the existing schema budgets.
+/// Isolate v86 so its budget cannot alter the v81–v85 contract.
 fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
-    fn cost(version: u32, rows: i64) -> (u64, u64) {
+    fn cost(rows: i64) -> (u64, u64) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-header.db");
-        Database::migrate_fixture_to(&config(&path), 87).unwrap();
+        drop(Database::open(&config(&path)).unwrap());
         let observer = Connection::open(&path).unwrap();
-        if version == 86 {
-            observer
-                .execute_batch(concat!(
-                    include_str!("../undo/undo_v87.sql"),
-                    include_str!("../undo/undo_v86.sql"),
-                    "PRAGMA user_version=85; DELETE FROM retention_identity;"
-                ))
-                .unwrap();
-        }
+        observer
+            .execute_batch(concat!(
+                include_str!("../undo/undo_v88.sql"),
+                include_str!("../undo/undo_v87.sql"),
+                include_str!("../undo/undo_v86.sql"),
+            ))
+            .unwrap();
         observer
             .execute_batch(&format!(
-                "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1)
+                "PRAGMA user_version=85;
+             DELETE FROM retention_identity;
+             WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < {rows}-1)
              INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth)
              SELECT printf('r-%07d',x),'t','r-0000000',0 FROM n;
              PRAGMA wal_checkpoint(TRUNCATE);"
@@ -656,19 +664,17 @@ fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
             .unwrap();
         let before = wal_bytes(&path);
         VM_STEPS.store(0, Ordering::Relaxed);
-        apply_production_ddl(&path, version..=version);
+        apply_production_ddl(&path, 86..=86);
         let frames = (wal_bytes(&path) - before) / (page_size(&observer) + PAGE_OVERHEAD);
         let steps = VM_STEPS.load(Ordering::Relaxed);
         observer.execute_batch("COMMIT").unwrap();
         (frames, steps)
     }
-    for version in [86, 88] {
-        let small = cost(version, 10);
-        let large = cost(version, 100_000);
-        println!("v{version} only: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
-        assert!((1..=V86_RESTART_FRAMES).contains(&small.0));
-        assert!((1..=V86_RESTART_FRAMES).contains(&large.0));
-        assert!(small.1 > 0);
-        assert_eq!(small.1, large.1);
-    }
+    let v86_small = cost(10);
+    let v86_large = cost(100_000);
+    println!("v86 only: 10 rows {v86_small:?}, 100,000 rows {v86_large:?} (frames, VM steps)");
+    assert!((1..=V86_RESTART_FRAMES).contains(&v86_small.0));
+    assert!((1..=V86_RESTART_FRAMES).contains(&v86_large.0));
+    assert!(v86_small.1 > 0);
+    assert_eq!(v86_small.1, v86_large.1);
 }

@@ -38,7 +38,7 @@ pub(crate) struct CapacityPolicy {
     pub hysteresis_bytes: u64,
     /// Written pages per charged byte (per mille of `charged / page_size`).
     pub growth_pages_per_mille: u64,
-    /// Constant pages covering FTS segment merges and B-tree splits.
+    /// Constant pages covering B-tree splits (originally sized with FTS segment merges).
     pub growth_constant_pages: u64,
     /// Single-step write envelope; larger runs become `evicted(oversized)`.
     pub step_max_text_bytes: u64,
@@ -48,9 +48,10 @@ pub(crate) struct CapacityPolicy {
 }
 
 /// Fixed by the gate measurement on the real store copy (see ADR 0041
-/// 「Phase B 順序 5 開始ゲートの計測」). With FTS `automerge=0` and bounded
-/// explicit merge steps, every measured commit used at most 88.5% of the WAL
-/// bound and 75.4% of the total bound below.
+/// 「Phase B 順序 5 開始ゲートの計測」), taken while the trigram FTS table
+/// still existed (dropped by migration v88). Every measured commit used at
+/// most 88.5% of the WAL bound and 75.4% of the total bound below; with the
+/// FTS writes gone the real growth is smaller, so the bound errs safe.
 pub(crate) const MEASURED_POLICY: CapacityPolicy = CapacityPolicy {
     // Re-saving the largest snapshot (9.68 MB JSON): WAL 9,986,912 + main
     // file 9,846,784 + SHM 32,768.
@@ -68,10 +69,8 @@ pub(crate) const MEASURED_POLICY: CapacityPolicy = CapacityPolicy {
     delete_pages_per_mille: 7_000,
 };
 
-/// Explicit FTS merge work per step (pages) and the growth bound admitted for
-/// one such step (measured max 1,115 frames).
-pub(crate) const MERGE_STEP_PAGES: i64 = 64;
-pub(crate) const MERGE_GROWTH_PAGES: u64 = 2_048;
+/// Free pages one `incremental_vacuum` step returns to the file.
+pub(crate) const VACUUM_STEP_PAGES: i64 = 64;
 
 impl CapacityPolicy {
     /// `R = max(R_floor, ceil(safety × F))`.

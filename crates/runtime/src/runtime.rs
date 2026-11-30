@@ -234,6 +234,9 @@ pub(crate) struct Shared {
     /// `[tools.run_js]` (ADR 0039): whether `run_js` is offered and its limits.
     pub(crate) run_js: Mutex<config::RunJsConfig>,
     pub(crate) sandbox_escalation: Arc<Mutex<(config::EscalationApproval, bool)>>,
+    /// Read and advanced under `sandbox_escalation` to detect intervening changes.
+    pub(crate) sandbox_escalation_revision: std::sync::atomic::AtomicU64,
+    pub(crate) thread_replay_web_fetch_review: OnceLock<()>,
     /// Variables added to every shell command, including run-built executors'.
     pub(crate) shell_environment: OnceLock<Vec<(String, String)>>,
     pub(crate) shell_cpu_budget: OnceLock<crate::sandbox_settings::ShellCpuBinding>,
@@ -911,6 +914,8 @@ impl AgentRuntime {
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
+                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),
@@ -1346,6 +1351,8 @@ impl AgentRuntime {
                 web_tools_enabled: AtomicBool::new(true),
                 run_js: Mutex::new(config::RunJsConfig::default()),
                 sandbox_escalation: Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
+                sandbox_escalation_revision: std::sync::atomic::AtomicU64::new(0),
+                thread_replay_web_fetch_review: OnceLock::new(),
                 shell_environment: OnceLock::new(),
                 shell_cpu_budget: OnceLock::new(),
                 sandbox_root: Mutex::new(None),
@@ -5458,10 +5465,11 @@ mod stop_cancel_tests {
         let storage = storage::Storage::open(config.clone()).unwrap();
         let runtime =
             runtime.with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        // Release before spawning, so no admission waiter exists yet. Unlike
+        // notify_waiters(), notify_one() stores a permit for the first admission.
+        model.release.notify_one();
         let run = spawn(&runtime, None);
         let first = runtime.run_incarnation(run).unwrap();
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
         runtime.wait_admission(run).await.unwrap();
         runtime.stop(run, StopScope::SelfOnly).unwrap();
         assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Stopped);
@@ -5479,12 +5487,16 @@ mod stop_cancel_tests {
                 .is_some_and(|a| a.result.is_none())
         );
         assert_eq!(runtime.wait_incarnation(run, &first).await.unwrap(), None);
-        model.release.notify_waiters();
+        runtime.stop(run, StopScope::SelfOnly).unwrap();
+        assert!(matches!(
+            runtime.wait_admission(run).await,
+            Err(RuntimeError::RunTerminated { .. })
+        ));
     }
 
     #[tokio::test]
     async fn cancel_subtree_fences_all_pending_admissions_and_late_descendants() {
-        let (runtime, model) = fixture(true);
+        let (runtime, _) = fixture(true);
         let root = spawn(&runtime, None);
         let child = spawn(&runtime, Some(root));
         let grandchild = spawn(&runtime, Some(child));
@@ -5494,13 +5506,9 @@ mod stop_cancel_tests {
             assert!(runtime.spawn_cancelled(id));
             assert!(runtime.shared.admissions.lock().unwrap()[&id].cancelled);
         }
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
         for id in [root, child, grandchild, late] {
             assert!(matches!(
-                tokio::time::timeout(Duration::from_secs(5), runtime.wait(id))
-                    .await
-                    .unwrap(),
+                runtime.wait(id).await,
                 Err(RuntimeError::RunTerminated { .. })
             ));
         }
@@ -5520,11 +5528,14 @@ mod stop_cancel_tests {
         for id in [root, child] {
             assert!(runtime.shared.admissions.lock().unwrap()[&id].cancelled);
             assert!(!runtime.spawn_cancelled(id));
+            assert!(matches!(
+                runtime.wait_admission(id).await,
+                Err(RuntimeError::RunTerminated { .. })
+            ));
         }
         let fresh = spawn(&runtime, Some(root));
         assert!(!runtime.shared.admissions.lock().unwrap()[&fresh].cancelled);
-        tokio::task::yield_now().await;
-        model.release.notify_waiters();
+        model.release.notify_one();
         runtime.wait_admission(fresh).await.unwrap();
         runtime.cancel_subtree(fresh).unwrap();
         assert_eq!(runtime.wait(fresh).await.unwrap(), AgentRunPhase::Error);

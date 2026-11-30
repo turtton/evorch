@@ -6,8 +6,11 @@
 //!
 //! Each section is decoded on its own, so a selection that no longer decodes keeps a good
 //! layout. A layout that does not validate gives the default dock and is replaced by the
-//! next save; nothing in the file can make the window panic. A file that cannot be read
-//! at all (another version, broken JSON) is replaced only by an explicit save.
+//! next save; nothing in the file can make the window panic. A file an older build wrote
+//! is dropped without being read (the dock, the run tabs, the selection and the sidebar
+//! state all start over) and is replaced by the next save, the one made as the window
+//! closes included. A file that cannot be read at all (a newer version, broken JSON) is
+//! replaced only by an explicit save.
 //!
 //! The dock's tabs are not stored as [`CoreTab`]s: a run or file tab is an id that only
 //! means something in one session. A File tab is kept by its absolute path, as the
@@ -49,7 +52,9 @@ pub struct WindowRect {
 }
 
 pub const FILE_NAME: &str = "core-layout.json";
-const VERSION: u32 = 1;
+/// Raised when the default dock gains a tab, so a saved layout shows it too: a file of an
+/// older version is not read, and the window opens with the default layout.
+pub(super) const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 1 << 20;
 /// The deepest a leaf may be. `egui_dock` sizes a surface's node vector by the depth of
 /// its deepest node, so a deeper subtree is merged into one leaf rather than built.
@@ -91,7 +96,8 @@ pub enum PersistError {
 pub struct ClientStateStore {
     path: PathBuf,
     /// Whether [`Self::load`] found a file it could not read, such as one a newer build
-    /// wrote. Only [`Self::save`] replaces it; [`Self::autosave`] leaves it as it is.
+    /// wrote. Only [`Self::save`] replaces it; [`Self::autosave`] leaves it as it is. A
+    /// file of an older version is not one of these: nothing is lost by replacing it.
     unread: Cell<bool>,
 }
 
@@ -111,10 +117,20 @@ impl ClientStateStore {
         &self.path
     }
 
-    /// The saved state, or `None` when there is no file or it cannot be read (logged).
+    /// The saved state, or `None` when there is no file or it cannot be read (logged). A
+    /// file of an older version gives `None` too, and stays on disk until the next save
+    /// replaces it.
     pub fn load(&self) -> Option<SavedState> {
         match self.read() {
             Ok(state) => state,
+            Err(PersistError::Version(version)) if version < VERSION => {
+                tracing::info!(
+                    path = %self.path.display(),
+                    version,
+                    "core client layout is of an older version; using the default layout"
+                );
+                None
+            }
             Err(error) => {
                 self.unread.set(true);
                 tracing::warn!(
@@ -197,6 +213,8 @@ pub enum SavedTab {
     Plan,
     Diff,
     Terminal,
+    ShellJobs,
+    WorkingNote,
     Feature { feature: FeatureId },
     File { path: PathBuf },
 }
@@ -221,6 +239,8 @@ impl SavedTab {
             CoreTab::Plan => Self::Plan,
             CoreTab::Diff => Self::Diff,
             CoreTab::Terminal => Self::Terminal,
+            CoreTab::ShellJobs => Self::ShellJobs,
+            CoreTab::WorkingNote => Self::WorkingNote,
             CoreTab::Feature(feature) => Self::Feature { feature },
             CoreTab::File(id) => Self::File {
                 path: files.get(id)?.path.clone(),
@@ -237,6 +257,8 @@ impl SavedTab {
             Self::Plan => CoreTab::Plan,
             Self::Diff => CoreTab::Diff,
             Self::Terminal => CoreTab::Terminal,
+            Self::ShellJobs => CoreTab::ShellJobs,
+            Self::WorkingNote => CoreTab::WorkingNote,
             Self::Feature { feature } => CoreTab::Feature(*feature),
             Self::File { path } => CoreTab::File(files.open(path.clone())),
         }
@@ -763,7 +785,7 @@ mod tests {
     }
 
     fn file(main: Value) -> Vec<u8> {
-        serde_json::to_vec(&json!({"version": 1, "layout": {"main": main}})).unwrap()
+        serde_json::to_vec(&json!({"version": VERSION, "layout": {"main": main}})).unwrap()
     }
 
     fn required(fraction: f32) -> Value {
@@ -942,7 +964,7 @@ mod tests {
     #[test]
     fn a_bad_file_restores_the_default_dock() {
         let window = |rect: Value| {
-            serde_json::to_vec(&json!({"version": 1, "layout": {
+            serde_json::to_vec(&json!({"version": VERSION, "layout": {
                 "main": required(0.3),
                 "windows": [{"rect": rect, "root": tabs(vec![tab("plan")])}],
             }}))
@@ -957,10 +979,21 @@ mod tests {
             ),
             ("array", Some(b"[]".to_vec())),
             (
-                "version 2",
+                "a newer version",
                 Some(
-                    serde_json::to_vec(&json!({"version": 2, "layout": {"main": required(0.3)}}))
-                        .unwrap(),
+                    serde_json::to_vec(
+                        &json!({"version": VERSION + 1, "layout": {"main": required(0.3)}}),
+                    )
+                    .unwrap(),
+                ),
+            ),
+            (
+                "an older version",
+                Some(
+                    serde_json::to_vec(
+                        &json!({"version": VERSION - 1, "layout": {"main": required(0.3)}}),
+                    )
+                    .unwrap(),
                 ),
             ),
             ("fraction 0", Some(file(required(0.0)))),
@@ -1017,9 +1050,10 @@ mod tests {
     // When: it is decoded / Then: the good thread ids are kept, and a wrong section reads as none
     #[test]
     fn folded_threads_that_do_not_decode_are_dropped() {
-        let bytes =
-            serde_json::to_vec(&json!({"version": 1, "folded_threads": ["thr-1", 7, "", "thr-2"]}))
-                .unwrap();
+        let bytes = serde_json::to_vec(
+            &json!({"version": VERSION, "folded_threads": ["thr-1", 7, "", "thr-2"]}),
+        )
+        .unwrap();
         let state = SavedState::decode(&bytes).unwrap();
         assert_eq!(
             state.folded_threads,
@@ -1028,7 +1062,8 @@ mod tests {
                 ThreadId::new("thr-2").unwrap()
             ]
         );
-        let bytes = serde_json::to_vec(&json!({"version": 1, "folded_threads": "x"})).unwrap();
+        let bytes =
+            serde_json::to_vec(&json!({"version": VERSION, "folded_threads": "x"})).unwrap();
         assert!(
             SavedState::decode(&bytes)
                 .unwrap()
@@ -1153,7 +1188,7 @@ mod tests {
         let window = |rect: Value, kind: &str| json!({"rect": rect, "root": tabs(vec![tab(kind)])});
         let usable = json!({"x": 200.0, "y": 150.0, "width": 400.0, "height": 300.0});
         let folded = json!({"x": 200.0, "y": 150.0, "width": 400.0, "height": 30.0});
-        let bytes = serde_json::to_vec(&json!({"version": 1, "layout": {
+        let bytes = serde_json::to_vec(&json!({"version": VERSION, "layout": {
             "main": required(0.3),
             "windows": [
                 window(usable.clone(), "plan"),
@@ -1173,14 +1208,15 @@ mod tests {
         );
     }
 
-    // Given: a file another build wrote at version 2
+    // Given: a file a newer build wrote
     // When: it is loaded, then saved on exit, then saved explicitly
     // Then: the exit save leaves its bytes as they are; the explicit save replaces it
     #[test]
     fn a_file_that_cannot_be_read_is_replaced_only_by_an_explicit_save() {
         let dir = tempfile::tempdir().unwrap();
         let bytes =
-            serde_json::to_vec(&json!({"version": 2, "layout": {"main": required(0.3)}})).unwrap();
+            serde_json::to_vec(&json!({"version": VERSION + 1, "layout": {"main": required(0.3)}}))
+                .unwrap();
         let store = store_with(dir.path(), &bytes);
         assert!(store.load().is_none());
 
@@ -1190,6 +1226,33 @@ mod tests {
         store.save(&SavedState::default()).unwrap();
         assert!(store.load().is_some());
         assert!(store.autosave(&SavedState::default()).unwrap());
+    }
+
+    // Given: a file an older build wrote, with a layout, a selection and a run tab
+    // When: it is loaded, then saved as the window closes
+    // Then: nothing of it is used, the load leaves its bytes as they are, and the exit save
+    //       replaces it with a file of this version, without an explicit save
+    #[test]
+    fn a_file_of_an_older_version_is_dropped_and_replaced_by_the_next_exit_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION - 1,
+            "layout": {"main": required(0.3)},
+            "run_tabs": [{"thread": "thr-1", "run": "run-1a"}],
+            "selection": {"project": "proj-1", "thread": "thr-1"},
+            "folded_threads": ["thr-1"],
+            "opened_lanes": ["thr-1"],
+        }))
+        .unwrap();
+        let store = store_with(dir.path(), &bytes);
+
+        assert!(store.load().is_none());
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+
+        assert!(store.autosave(&SavedState::default()).unwrap());
+        let written: Value = serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(written["version"], json!(VERSION));
+        assert!(store.load().is_some());
     }
 
     // Given: a layout whose projects take a tenth of the width
@@ -1260,6 +1323,18 @@ mod tests {
             FeatureId::Browser => 13,
             FeatureId::Restart => 14,
         }
+    }
+
+    #[test]
+    fn the_names_of_the_tabs_of_the_right_area_in_the_file_are_pinned() {
+        assert_eq!(
+            serde_json::to_value(SavedTab::ShellJobs).unwrap(),
+            tab("shell_jobs")
+        );
+        assert_eq!(
+            serde_json::to_value(SavedTab::WorkingNote).unwrap(),
+            tab("working_note")
+        );
     }
 
     #[test]

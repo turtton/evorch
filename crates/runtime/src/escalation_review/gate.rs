@@ -20,7 +20,9 @@ use super::{
     CONSECUTIVE_DENIAL_LIMIT, HarnessFacts, LinkAnchor, PullRequestInput, QuickModelReviewer,
     ReviewContext, ReviewError, ReviewVerdict, review_context_with_facts,
 };
-use crate::{RunId, pull_requests::PullRequestService, runtime::Shared};
+use crate::{
+    RunId, pull_requests::PullRequestService, runtime::Shared, sandbox_settings::ReviewRoute,
+};
 
 const HUMAN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -296,7 +298,8 @@ impl SandboxEscalationGate {
         HF: Future<Output = EscalationDecision>,
     {
         let settings = self.settings.lock().ok().map(|settings| *settings);
-        if matches!(settings, Some((EscalationApproval::Yolo, _))) {
+        let route = ReviewRoute::from_mode(settings.map(|(mode, _)| mode));
+        if route == ReviewRoute::Unreviewed {
             // Neither reviewer nor user is consulted, nothing is pending that
             // settings or context could invalidate, and the denial breaker is
             // left untouched: this approval is not evidence of a valid review.
@@ -310,16 +313,18 @@ impl SandboxEscalationGate {
         let streak = self.denial_streak(ctx);
         // The reviewer's own denial reason, when the outcome hinges on it.
         let mut counted = None;
-        let decision = match settings {
-            None => EscalationDecision::Deny {
-                reason: format!("{label} settings unavailable"),
+        let decision = match route {
+            ReviewRoute::Deny => EscalationDecision::Deny {
+                reason: if settings.is_none() {
+                    format!("{label} settings unavailable")
+                } else {
+                    format!("{label} is disabled")
+                },
             },
-            Some((EscalationApproval::Off, _)) => EscalationDecision::Deny {
-                reason: format!("{label} is disabled"),
-            },
-            Some((EscalationApproval::Yolo, _)) => EscalationDecision::Approve,
-            Some((EscalationApproval::User, _)) => human().await,
-            Some((EscalationApproval::Auto, fallback)) => {
+            ReviewRoute::Unreviewed => unreachable!("handled without a pending review"),
+            ReviewRoute::User => human().await,
+            ReviewRoute::Reviewer => {
+                let fallback = settings.is_some_and(|(_, fallback)| fallback);
                 if let Some(decision) = self.suspended_decision(ctx, label, &streak) {
                     // Neither the reviewer nor the user is asked, even with fallback.
                     decision

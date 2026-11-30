@@ -78,20 +78,27 @@ fn query_candidates(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-fn disposable(candidate: &Candidate) -> bool {
+/// `audit_cutoff` is the exclusive time before which escalation audit records
+/// expire. `None` keeps them: a manual cleanup never removes audit records.
+fn disposable(candidate: &Candidate, audit_cutoff: Option<i64>) -> bool {
     // Unknown or corrupt records are not safe to classify as disposable.
-    matches!(serde_json::from_str::<EventKind>(&candidate.payload),
-        Ok(EventKind::Diagnostic(event))
-        if !event.is_escalation_audit())
+    match serde_json::from_str::<EventKind>(&candidate.payload) {
+        Ok(EventKind::Diagnostic(event)) if event.is_escalation_audit() => {
+            audit_cutoff.is_some_and(|cutoff| candidate.cursor.0 < cutoff)
+        }
+        Ok(EventKind::Diagnostic(_)) => true,
+        _ => false,
+    }
 }
 
 fn process_batch(
     conn: &Connection,
     rows: &[Candidate],
+    audit_cutoff: Option<i64>,
     delete: bool,
     summary: &mut DiagnosticCleanupSummary,
 ) -> Result<(), StorageError> {
-    for candidate in rows.iter().filter(|row| disposable(row)) {
+    for candidate in rows.iter().filter(|row| disposable(row, audit_cutoff)) {
         let bytes = candidate.payload.len() as u64;
         if delete {
             conn.execute("DELETE FROM events WHERE id = ?1", [candidate.cursor.1])?;
@@ -114,7 +121,7 @@ pub(crate) fn preview(
     let mut cursor = None;
     loop {
         let rows = candidates(&transaction, scope, cursor)?;
-        process_batch(&transaction, &rows, false, &mut summary)?;
+        process_batch(&transaction, &rows, None, false, &mut summary)?;
         if rows.len() < SCAN_BATCH_SIZE {
             break;
         }
@@ -159,7 +166,7 @@ pub(crate) fn cleanup_batch(
     let mut rows = candidates(&transaction, scope, after)?;
     rows.retain(|row| row.cursor <= through);
     let mut summary = DiagnosticCleanupSummary::default();
-    process_batch(&transaction, &rows, true, &mut summary)?;
+    process_batch(&transaction, &rows, None, true, &mut summary)?;
     transaction.commit()?;
     let next = rows
         .last()
@@ -170,10 +177,12 @@ pub(crate) fn cleanup_batch(
 
 /// One bounded retention step. The cursor advances past protected diagnostics
 /// too, and wraps after reaching the cutoff so backdated late arrivals will be
-/// found on the following pass.
+/// found on the following pass. Escalation audit records are protected until
+/// `audit_cutoff`, which must not be later than `cutoff`.
 pub(crate) fn retention_batch(
     conn: &Connection,
     cutoff: i64,
+    audit_cutoff: i64,
     cursor: &mut Option<Cursor>,
 ) -> Result<DiagnosticCleanupSummary, StorageError> {
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -183,7 +192,7 @@ pub(crate) fn retention_batch(
         *cursor,
     )?;
     let mut summary = DiagnosticCleanupSummary::default();
-    process_batch(&transaction, &rows, true, &mut summary)?;
+    process_batch(&transaction, &rows, Some(audit_cutoff), true, &mut summary)?;
     transaction.commit()?;
     *cursor = if rows.len() == SCAN_BATCH_SIZE {
         rows.last().map(|row| row.cursor)

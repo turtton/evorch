@@ -6,6 +6,7 @@ mod support;
 mod approval_registry;
 mod capability_enforcement;
 mod catalog_unknown_tools;
+mod escalation_execution;
 mod file_tool_boundary;
 mod identical_tool_calls;
 mod malformed_tool_arguments;

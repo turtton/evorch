@@ -6,8 +6,8 @@ use super::search::{MatchMode, Matcher, SearchKind, SearchLimits};
 use super::*;
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet};
-use storage::thread_index::{BlockLocator, IndexBlockKind, extract_snapshot_bundle};
-use storage::thread_search::{ConversationFilter, ConversationQuery, MAX_SEARCH_BATCH_RUNS};
+use storage::thread_index::{BlockLocator, extract_snapshot_bundle};
+use storage::thread_search::MAX_SEARCH_BATCH_RUNS;
 
 fn label(value: &impl serde::Serialize) -> String {
     serde_json::to_value(value)
@@ -2257,63 +2257,6 @@ fn oracle(
     hits
 }
 
-/// The previous storage-routed path: literal prefilter, then the matcher.
-fn legacy_hits(
-    f: &Fixture,
-    who: Who<'_>,
-    corpus: &Corpus,
-    matcher: &Matcher,
-    terms: Vec<Vec<String>>,
-    kinds: &[&str],
-) -> BTreeSet<(String, String)> {
-    let scope = f.scope(who);
-    let index_kinds: Vec<IndexBlockKind> = db_kinds(kinds)
-        .into_iter()
-        .map(|kind| serde_json::from_value(json!(kind)).unwrap())
-        .collect();
-    let filter = ConversationFilter::Literals(terms);
-    let mut hits = BTreeSet::new();
-    for (thread, runs) in &corpus.threads {
-        for batch in runs.chunks(MAX_SEARCH_BATCH_RUNS) {
-            let mut after = None;
-            loop {
-                let rows = f
-                    .store()
-                    .with_database(|db| {
-                        db.conversation_candidates(&ConversationQuery {
-                            runs: batch,
-                            kinds: &index_kinds,
-                            filter: &filter,
-                            after,
-                            limit: 500,
-                        })
-                    })
-                    .unwrap();
-                for row in &rows {
-                    if matcher.find(&scope.redact(&row.text)).is_some() {
-                        let BlockLocator::Message {
-                            ordinal,
-                            block_index,
-                        } = row.locator
-                        else {
-                            panic!("unexpected note");
-                        };
-                        hits.insert((
-                            thread.clone(),
-                            format!("{}#{ordinal}.{block_index}", row.run_id),
-                        ));
-                    }
-                }
-                if rows.len() < 500 {
-                    break;
-                }
-                after = rows.last().map(|row| row.position);
-            }
-        }
-    }
-    hits
-}
-
 /// Hit counts per thread and every snippet ref (without the guard) of a drain.
 fn collected(pages: &[(Value, ScanStats)]) -> (BTreeMap<String, u64>, Vec<(String, String)>) {
     let mut counts = BTreeMap::new();
@@ -2338,8 +2281,6 @@ struct Case {
     query: Value,
     mode: &'static str,
     kinds: Vec<&'static str>,
-    /// Literal terms the previous path routed by, for words and phrases.
-    terms: Option<Vec<Vec<String>>>,
 }
 
 #[test]
@@ -2349,56 +2290,41 @@ fn bounded_drain_neither_skips_nor_repeats_any_block_for_every_query_shape() {
     let corpus = seed_corpus(&f);
     let runs = corpus.runs() + 1;
     let max_block = f.max_block_bytes();
-    let words = |terms: &[&[&str]]| {
-        Some(
-            terms
-                .iter()
-                .map(|alternative| alternative.iter().map(|term| (*term).to_owned()).collect())
-                .collect(),
-        )
-    };
     let cases = [
         Case {
             query: json!("needle alpha"),
             mode: "words",
             kinds: CORPUS_KINDS.to_vec(),
-            terms: words(&[&["needle", "alpha"]]),
         },
         Case {
             query: json!(["alpha 30", "needle 44"]),
             mode: "words",
             kinds: CORPUS_KINDS.to_vec(),
-            terms: words(&[&["alpha", "30"], &["needle", "44"]]),
         },
         Case {
             query: json!("needle alpha 4"),
             mode: "phrase",
             kinds: CORPUS_KINDS.to_vec(),
-            terms: words(&[&["needle alpha 4"]]),
         },
         Case {
             query: json!(r"needle (alpha )?3\d\d\."),
             mode: "regex",
             kinds: CORPUS_KINDS.to_vec(),
-            terms: None,
         },
         Case {
             query: json!("needle"),
             mode: "words",
             kinds: vec!["tool_use"],
-            terms: words(&[&["needle"]]),
         },
         Case {
             query: json!("needle"),
             mode: "words",
             kinds: vec!["tool_result"],
-            terms: words(&[&["needle"]]),
         },
         Case {
             query: json!("alpha"),
             mode: "words",
             kinds: vec!["conversation"],
-            terms: words(&[&["alpha"]]),
         },
     ];
     for (index, case) in cases.iter().enumerate() {
@@ -2436,15 +2362,6 @@ fn bounded_drain_neither_skips_nor_repeats_any_block_for_every_query_shape() {
             let last = pages.last().unwrap();
             assert_eq!(last.0["partial"], false);
             assert_eq!(last.0["next_cursor"], Value::Null);
-        }
-        if let Some(terms) = &case.terms {
-            let legacy = legacy_hits(&f, own, &corpus, &matcher, terms.clone(), &case.kinds);
-            let current: BTreeSet<_> = expected.iter().cloned().collect();
-            assert!(!legacy.is_empty(), "case {index}");
-            assert!(
-                legacy.is_subset(&current),
-                "the scan must find everything the FTS-routed path found: case {index}"
-            );
         }
     }
     // A selective regex makes every returned position observable despite the

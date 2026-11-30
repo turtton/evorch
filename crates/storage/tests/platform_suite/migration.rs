@@ -14,7 +14,7 @@ use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
 const LATEST_SCHEMA: u32 = 88;
 
-const EXPECTED_TABLES: [&str; 139] = [
+const EXPECTED_TABLES: [&str; 135] = [
     "history_control",
     "history_run_state",
     "history_event_cuts",
@@ -85,10 +85,6 @@ const EXPECTED_TABLES: [&str; 139] = [
     "run_message_provenance",
     "thread_index_runs",
     "conversation_blocks",
-    "conversation_fts",
-    "conversation_fts_data",
-    "conversation_fts_idx",
-    "conversation_fts_config",
     "thread_index_state",
     "thread_index_lease",
     "thread_index_requests",

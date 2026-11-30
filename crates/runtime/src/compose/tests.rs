@@ -51,6 +51,10 @@ impl ProviderClient for StubClient {
         }
     }
 
+    async fn supports_tool_choice_none(&self, _request: &ChatRequest) -> bool {
+        true
+    }
+
     async fn send(
         &self,
         _auth: &ProviderAuth,

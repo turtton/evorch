@@ -924,6 +924,22 @@ Phase B の進捗を記録する。各項目の完了時に `[x]` にして、co
 3. マイグレーション番号（v25）、`writer/state.rs` の行番号などは、実装前に現行のコードで確認する（この ADR の番号は `870a969b` の時点）。
 4. 実 store を使う作業は、原本を `mode=ro` で開いて backup API でコピーしたものだけに行う。
 
+## Addendum（2026-12-01、conversation_fts の廃止）
+
+本番の検索経路は、`conversation_blocks` を bounded scan で読み、runtime の matcher で検証する。
+trigram の `conversation_fts` を読む本番経路はなくなっていたが、`conversation_blocks` の書き込みごとに
+トリガーで索引を更新し続けていた。実 DB で `conversation_fts_*` は約 602 MiB で、本文（約 194 MiB）の約 3.1 倍だった。
+
+- migration v88 が `conversation_blocks_insert/update/delete` の 3 トリガーを落としてから `conversation_fts`
+  （shadow 表を含む）を落とす。`conversation_blocks` と bounded scan は変えない。pre-v1 のため移行層は置かない。
+- storage の `conversation_candidates`（FTS 経路）と、その専用の filter / router / tokenizer prefilter、writer の
+  FTS merge 保守（`configure_fts`、merge step、`IndexOperation::Merge`）は削除した。
+- 上の「Phase 0 計測」「Phase B の設計」「Phase B 実装状況チェックリスト」にある FTS の計測値・スキーマ・決定は、
+  当時の記録として残す。現行の仕様ではない（**廃止済み**）。
+- 論理会計の FTS 係数（`fts_numerator`）は変えていない。FTS が無くなったため過大計上になるが、安全側であり、
+  見直しは別課題とする。
+- 既存 DB は `auto_vacuum=NONE` のため、DROP で空いたページはファイルを縮めず、空きページとして再利用される。
+
 ## Addendum（2026-10-30、sidebar の複数プロセス共有と thread ID、PR #415）
 
 ### Context

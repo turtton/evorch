@@ -59,6 +59,11 @@ pub use recovery::*;
 mod continuity;
 pub use continuity::*;
 
+enum InactiveCompactions {
+    Release,
+    RetainForPreparedRecovery,
+}
+
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
@@ -394,6 +399,8 @@ impl Coordinator {
         let previous = if let Some(old) = inner.intents.get(&intent.run_id) {
             Some(old.clone())
         } else if let Some(store) = store {
+            // Using the DB generation as the CAS expectation assumes all replacements go through
+            // this coordinator. Outside writers would need replaced-generation fencing (#1090).
             let read = store
                 .with_database(|db| db.resume_intent(&intent.run_id.to_string()))
                 .map_err(AdmissionError::Storage)
@@ -518,6 +525,43 @@ impl Coordinator {
         store: Option<&RunStore>,
         change: impl FnOnce(&mut ResumeIntent),
     ) -> Result<(), String> {
+        self.update_with_retention(
+            run,
+            incarnation,
+            store,
+            InactiveCompactions::Release,
+            change,
+        )
+    }
+    pub(crate) fn stop_paused_recovery(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: &RunStore,
+        reason: StopReason,
+    ) -> Result<(), String> {
+        // Stop advances the revision but does not release the prepared claim.
+        // The bulk sweep can trim the compaction copy once its fence is gone.
+        self.update_with_retention(
+            run,
+            incarnation,
+            Some(store),
+            InactiveCompactions::RetainForPreparedRecovery,
+            |intent| {
+                intent.active = false;
+                intent.resume_requested = false;
+                intent.stop_reason = Some(reason);
+            },
+        )
+    }
+    fn update_with_retention(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: Option<&RunStore>,
+        compactions: InactiveCompactions,
+        change: impl FnOnce(&mut ResumeIntent),
+    ) -> Result<(), String> {
         let mut inner = self.lock();
         let Some(old) = inner
             .intents
@@ -529,7 +573,7 @@ impl Coordinator {
         let mut intent = old.clone();
         change(&mut intent);
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads(compactions);
         }
         if *old == intent {
             return Ok(());
@@ -676,7 +720,7 @@ impl Coordinator {
             }
         }
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads(InactiveCompactions::Release);
         }
         if *old == intent {
             return Ok(ResumeIntentWriteOutcome::Saved);
@@ -718,6 +762,8 @@ impl Coordinator {
                 tracing::debug!(run = %run, old = incarnation, current = %current, "resume intent superseded by another owner");
                 // A successor already owns the durable row. Remove only this
                 // obsolete local copy so later cleanup cannot update it again.
+                // All product replacements go through this coordinator; an outside writer
+                // would require recording Replaced for (run, obsolete incarnation) (#1090).
                 inner.intents.remove(&run);
                 inner.persisted.remove(&run);
                 inner.clear_pending_retirement(run, incarnation);

@@ -199,9 +199,18 @@ fn write_current_or_replaced(
     Ok(outcome)
 }
 
-const RELEASABLE_ROW: &str = "json_valid(payload)
-      AND json_extract(payload, '$.active') = 0
-      AND json_array_length(payload, '$.provider_input.request.messages') > 0";
+const MESSAGES_PATH: &str = "$.provider_input.request.messages";
+const COMPACTIONS_PATH: &str = "$.compactions";
+
+fn releasable_row() -> String {
+    format!(
+        "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.active') = 0
+          AND (json_array_length(payload, '{MESSAGES_PATH}') > 0
+               OR json_array_length(payload, '{COMPACTIONS_PATH}') > 0)
+         END"
+    )
+}
+// Unreadable recovery evidence must neither abort startup nor unprotect a manifest.
 const UNFENCED: &str = "run_id NOT IN (SELECT run_id FROM run_tombstones)
       AND run_id NOT IN (
         SELECT m.run_id FROM recovery_members m JOIN recovery_manifests f USING(manifest_id)
@@ -211,8 +220,10 @@ const UNFENCED: &str = "run_id NOT IN (SELECT run_id FROM run_tombstones)
                     WHERE c.manifest_id = f.manifest_id AND c.state IN ('prepared', 'activated'))
           OR EXISTS(SELECT 1 FROM recovery_members r JOIN resume_intents i ON i.run_id = r.run_id
                     WHERE r.manifest_id = f.manifest_id AND r.resume = 1
-                      AND json_extract(i.payload, '$.active') = 1
-                      AND json_type(i.payload, '$.stop_reason') = 'null'))
+                      AND CASE WHEN json_valid(i.payload) THEN
+                        json_extract(i.payload, '$.active') = 1
+                        AND json_type(i.payload, '$.stop_reason') = 'null'
+                      ELSE 1 END))
         UNION
         SELECT e.run_id FROM restart_expected_members e JOIN restart_transactions t USING(restart_id)
         WHERE t.phase != 'completed' AND (
@@ -243,43 +254,55 @@ fn release_supported(conn: &rusqlite::Connection) -> Result<bool, StorageError> 
     Ok(present == RELEASE_TABLES.len())
 }
 
-/// Inactive intents saved before the runtime started releasing their provider
-/// messages. The rewrite advances each revision, so a row that a manifest could
-/// still claim or an unfinished restart still expects is left alone, and callers
-/// run it only before any recovery reads revisions: writer startup and offline
+/// Inactive intents that still duplicate provider messages or compactions.
+/// The rewrite advances each revision, so a row that a manifest could still
+/// claim or an unfinished restart still expects is left alone. Callers run it
+/// only before any recovery reads revisions: writer startup and offline
 /// compaction. Databases older than the recovery tables have nothing to release.
-pub(crate) fn inactive_provider_message_rows(
+pub(crate) fn inactive_payload_rows(
     conn: &rusqlite::Connection,
 ) -> Result<Vec<String>, StorageError> {
     if !release_supported(conn)? {
         return Ok(Vec::new());
     }
     let mut query = conn.prepare(&format!(
-        "SELECT run_id FROM resume_intents WHERE {RELEASABLE_ROW} AND {UNFENCED}"
+        "SELECT run_id FROM resume_intents WHERE {} AND {UNFENCED}",
+        releasable_row(),
     ))?;
-    Ok(query
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?)
+    let mut rows = query.query([])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        // The intent loader quarantines unreadable index keys; maintenance
+        // must likewise leave them alone rather than prevent writer startup.
+        if let Ok(run_id) = row.get_ref(0)?.as_str() {
+            candidates.push(run_id.to_owned());
+        }
+    }
+    Ok(candidates)
 }
 
-pub(crate) fn release_inactive_provider_messages(
-    conn: &rusqlite::Connection,
-) -> Result<u64, StorageError> {
-    let candidates = inactive_provider_message_rows(conn)?;
+pub(crate) fn release_inactive_payloads(conn: &rusqlite::Connection) -> Result<u64, StorageError> {
+    let candidates = inactive_payload_rows(conn)?;
+    let releasable_row = releasable_row();
     let mut released = 0;
     for batch in candidates.chunks(RELEASE_BATCH_ROWS) {
-        let tx = conn.unchecked_transaction()?;
-        {
-            let mut update = tx.prepare(&format!(
+        let ids = vec!["?"; batch.len()].join(",");
+        // A fence may have appeared since the scan (direct writers share a lease).
+        released += conn.execute(
+            &format!(
                 "UPDATE resume_intents
-                 SET payload = json_set(payload, '$.provider_input.request.messages', json('[]'))
-                 WHERE run_id = ?1 AND {RELEASABLE_ROW}"
-            ))?;
-            for run_id in batch {
-                released += update.execute([run_id])? as u64;
-            }
-        }
-        tx.commit()?;
+                 SET payload = CASE
+                   WHEN json_array_length(payload, '{MESSAGES_PATH}') > 0 AND
+                        json_array_length(payload, '{COMPACTIONS_PATH}') > 0
+                     THEN json_set(payload, '{MESSAGES_PATH}', json('[]'), '{COMPACTIONS_PATH}', json('[]'))
+                   WHEN json_array_length(payload, '{MESSAGES_PATH}') > 0
+                     THEN json_set(payload, '{MESSAGES_PATH}', json('[]'))
+                   ELSE json_set(payload, '{COMPACTIONS_PATH}', json('[]'))
+                 END
+                 WHERE run_id IN ({ids}) AND {releasable_row} AND {UNFENCED}"
+            ),
+            rusqlite::params_from_iter(batch),
+        )? as u64;
     }
     Ok(released)
 }
@@ -543,35 +566,50 @@ mod tests {
         assert!(save(&db.conn, &record("new", "{}"), Some("old")).is_err());
     }
     #[test]
-    fn writer_startup_releases_messages_of_inactive_intents_outside_recovery_fences() {
-        // Given: inactive, active and manifest-fenced intents that all carry messages
+    fn writer_startup_releases_inactive_payloads_outside_fences() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::StorageConfig {
             db_path: dir.path().join("intents.db"),
             ..Default::default()
         };
-        let intent = |run: &str, active: bool| {
+        let intent = |run: &str| {
+            if run == "run-unreadable" {
+                return "not json".into();
+            }
             serde_json::json!({
-                "run_id": run, "incarnation": "i", "active": active,
+                "run_id": run, "incarnation": "i", "active": run == "run-live",
                 "provider_input": {"edit_tool": "edit", "request": {
-                    "model": "m", "messages": [{"role": "user", "content": []}],
+                    "model": "m", "messages": if run == "run-with-messages" {
+                        serde_json::json!([{"role": "user", "content": []}])
+                    } else {
+                        serde_json::json!([])
+                    },
                     "tools": [{"name": "read"}]
-                }}
+                }},
+                "compactions": [{"summary": "duplicate"}]
             })
             .to_string()
         };
+        let releasable = [
+            "run-with-messages",
+            "run-compactions-only",
+            "run-dead-fence",
+        ];
+        let protected = [
+            "run-live",
+            "run-recovery",
+            "run-restart",
+            "run-tombstoned",
+            "run-unreadable",
+            "run-linked-to-unreadable",
+        ];
         {
             let db = Database::open(&config).unwrap();
-            for (run, active) in [
-                ("run-done", false),
-                ("run-live", true),
-                ("run-fenced", false),
-                ("run-dead-fence", false),
-            ] {
+            for run in releasable.into_iter().chain(protected) {
                 db.conn
                     .execute(
                         "INSERT INTO resume_intents(run_id,incarnation,payload) VALUES(?1,'i',?2)",
-                        params![run, intent(run, active)],
+                        params![run, intent(run)],
                     )
                     .unwrap();
             }
@@ -580,11 +618,27 @@ mod tests {
                     "INSERT INTO recovery_manifests(manifest_id,schema_version,member_count,edge_count,edges_json)
                      VALUES('m',1,1,0,'[]');
                      INSERT INTO recovery_members(manifest_id,run_id,incarnation,intent_revision,resume,record_json)
-                     VALUES('m','run-fenced','i',0,0,'{}');
+                     VALUES('m','run-recovery','i',0,0,'{}');
                      INSERT INTO recovery_manifests(manifest_id,schema_version,committed,member_count,edge_count,edges_json)
-                     VALUES('finished',1,1,1,0,'[]');
+                     VALUES('finished',1,1,1,0,'[]'), ('unreadable',1,1,2,0,'[]');
                      INSERT INTO recovery_members(manifest_id,run_id,incarnation,intent_revision,resume,record_json)
-                     VALUES('finished','run-dead-fence','i',0,1,'{}');",
+                     VALUES('finished','run-dead-fence','i',0,1,'{}'),
+                           ('unreadable','run-unreadable','i',0,1,'{}'),
+                           ('unreadable','run-linked-to-unreadable','i',0,0,'{}');
+                     INSERT INTO restart_transactions(restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json)
+                     VALUES('restart','capture',0,'captured','{}','[]');
+                     INSERT INTO restart_expected_members(restart_id,run_id,root_run_id,member_json)
+                     VALUES('restart','run-restart','run-restart','{}');
+                     INSERT INTO run_tombstones(run_id,thread_id,family_key)
+                     VALUES('run-tombstoned','thread','family');",
+                )
+                .unwrap();
+            // Without the key check, these compactions-only rows would be new sweep candidates.
+            db.conn
+                .execute(
+                    "INSERT INTO resume_intents(run_id,incarnation,payload)
+                     VALUES(X'80','i',?1), (CAST(X'81' AS TEXT),'i',?1)",
+                    [intent("run-unreadable-key")],
                 )
                 .unwrap();
         }
@@ -592,48 +646,45 @@ mod tests {
         // When: the writer opens the database
         drop(crate::Storage::open(config.clone()).unwrap());
 
-        // Then: inactive intents lost their messages unless a manifest can still claim them
         let db = Database::open(&config).unwrap();
-        let read = |run: &str| -> (serde_json::Value, u64) {
+        let read = |run: &str| -> (String, u64) {
             db.conn
                 .query_row(
                     "SELECT payload,revision FROM resume_intents WHERE run_id=?1",
                     [run],
-                    |row| {
-                        Ok((
-                            serde_json::from_str(&row.get::<_, String>(0)?).unwrap(),
-                            row.get(1)?,
-                        ))
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap()
         };
-        let messages = |value: &serde_json::Value| {
-            value["provider_input"]["request"]["messages"]
-                .as_array()
-                .unwrap()
-                .len()
-        };
-        let (done, done_revision) = read("run-done");
-        assert_eq!(messages(&done), 0);
-        assert_eq!(
-            done["provider_input"]["request"]["tools"],
-            serde_json::json!([{"name": "read"}])
-        );
-        assert_eq!(done["provider_input"]["edit_tool"], "edit");
-        assert_eq!(done_revision, 1);
-        assert_eq!(
-            read("run-live"),
-            (serde_json::from_str(&intent("run-live", true)).unwrap(), 0)
-        );
-        assert_eq!(
-            read("run-fenced"),
-            (
-                serde_json::from_str(&intent("run-fenced", false)).unwrap(),
-                0
-            )
-        );
-        assert_eq!(messages(&read("run-dead-fence").0), 0);
+        for run in releasable {
+            let (actual, revision) = read(run);
+            let mut expected: serde_json::Value = serde_json::from_str(&intent(run)).unwrap();
+            expected["provider_input"]["request"]["messages"] = serde_json::json!([]);
+            expected["compactions"] = serde_json::json!([]);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
+                expected
+            );
+            assert_eq!(revision, 1, "{run} must only be rewritten once");
+        }
+        for run in protected {
+            assert_eq!(read(run), (intent(run), 0), "{run} must not be rewritten");
+        }
+        for key in ["80", "81"] {
+            let saved: (String, u64) = db
+                .conn
+                .query_row(
+                    "SELECT payload,revision FROM resume_intents WHERE hex(run_id)=?1",
+                    [key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (intent("run-unreadable-key"), 0));
+        }
+        drop(crate::Storage::open(config.clone()).unwrap());
+        for run in releasable {
+            assert_eq!(read(run).1, 1, "{run} is already trimmed");
+        }
     }
 
     #[test]
@@ -646,7 +697,7 @@ mod tests {
         .unwrap();
 
         // When / Then: the release is a no-op instead of an error
-        assert!(inactive_provider_message_rows(&conn).unwrap().is_empty());
-        assert_eq!(release_inactive_provider_messages(&conn).unwrap(), 0);
+        assert!(inactive_payload_rows(&conn).unwrap().is_empty());
+        assert_eq!(release_inactive_payloads(&conn).unwrap(), 0);
     }
 }

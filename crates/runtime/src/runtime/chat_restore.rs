@@ -527,7 +527,46 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread, objective, criteria)
                 .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
         }
-        if operator_resume {
+        if let Some(fence) = after_stop.as_ref().filter(|fence| fence.is_deferred()) {
+            // Cancel can revoke this accepted request after the first fence check.
+            // Pin I -> A -> R through the retirement ACK, before reserving the snapshot.
+            let intents = self
+                .shared
+                .spawn_intents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let admissions = self
+                .shared
+                .admissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let runs = lock_runs(&self.shared.runs);
+            let execution =
+                super::cancellation::current_execution(run_id, &intents, &admissions, &runs);
+            let entry = runs.get(&run_id);
+            if !fence.is_current(execution.as_ref(), intents.get(&run_id))
+                || !entry.is_some_and(|entry| {
+                    execution
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &entry.execution))
+                        && matches!(
+                            *entry.phase_rx.borrow(),
+                            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                        )
+                })
+            {
+                return Err(RuntimeError::RunTerminated {
+                    run_id: run_id.to_string(),
+                });
+            }
+            self.retry_published_retirement(run_id, entry, store)
+                .map_err(crate::quiesce::runtime::error)?;
+            if self.shared.quiesce.active(run_id) {
+                return Err(RuntimeError::Model {
+                    reason: "durable intent is still active".into(),
+                });
+            }
+        } else if operator_resume {
             let runs = lock_runs(&self.shared.runs);
             self.retry_published_retirement(run_id, runs.get(&run_id), store)
                 .map_err(crate::quiesce::runtime::error)?;

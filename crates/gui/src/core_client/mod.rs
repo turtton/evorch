@@ -949,7 +949,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         }
         // A run read again from its newest page, after an older read failed or its first page
         // did: that read is out until the page answers, so no Retry is offered meanwhile.
-        Action::History(_, Some(run), false) => {
+        Action::History(_, Some((run, _)), false) => {
             if shared.cache.older_read_failed(run.as_str())
                 || shared.cache.run_read_failed(run.as_str())
             {
@@ -958,7 +958,9 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         }
         // One ask per scope at a time: the page it returns moves the cursor on.
         Action::History(thread, run, true) => {
-            let id = run.as_ref().map_or(thread.as_str(), |run| run.as_str());
+            let id = run
+                .as_ref()
+                .map_or(thread.as_str(), |(run, _)| run.as_str());
             if shared.cache.older_loading(id) {
                 return;
             }
@@ -1012,7 +1014,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
             Action::History(thread, None, false) => shared.cache.history_not_asked(thread.as_str()),
             // The run's first page was not asked for: the next frame asks again. A read
             // again of a run already kept leaves its pages and its failure to retry.
-            Action::History(_, Some(run), false) => {
+            Action::History(_, Some((run, _)), false) => {
                 let run = run.as_str();
                 if !shared.cache.older_loading(run) {
                     shared.cache.forget_run(run);
@@ -1022,9 +1024,10 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     shared.cache.older_failed(run);
                 }
             }
-            Action::History(thread, run, true) => shared
-                .cache
-                .older_not_asked(run.as_ref().map_or(thread.as_str(), |run| run.as_str())),
+            Action::History(thread, run, true) => shared.cache.older_not_asked(
+                run.as_ref()
+                    .map_or(thread.as_str(), |(run, _)| run.as_str()),
+            ),
             _ => (),
         }
         shared.status = QUEUE_FULL.into();
@@ -1245,6 +1248,11 @@ impl CoreClientScreen {
         self.conversation.begin_frame();
         let link_base = self.local.workspace().map(std::path::Path::to_path_buf);
         let workspace_rect = ui.available_rect_before_wrap();
+        let fronts: Vec<shell::CoreTab> = self
+            .dock
+            .iter_leaves()
+            .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
+            .collect();
         let mut frame = {
             let s = &mut *shared;
             let held_transcript = selection
@@ -1289,6 +1297,7 @@ impl CoreClientScreen {
                 run_tabs: &self.run_tabs,
                 local: &mut self.local,
                 attention: &mut self.attention,
+                fronts: &fronts,
             };
             egui_dock::DockArea::new(&mut self.dock)
                 .style(crate::theme::dock::dock_style(ui.style()))
@@ -1464,8 +1473,11 @@ impl CoreClientScreen {
                     ui.ctx().request_repaint();
                     break;
                 }
-                if shared.cache.want_run(run.as_str()) {
-                    let action = Action::History(thread.clone(), Some(run.clone()), false);
+                if shared.cache.want_run(run.as_str())
+                    && let Some(generation) = shared.cache.run_generation(run.as_str())
+                {
+                    let action =
+                        Action::History(thread.clone(), Some((run.clone(), generation)), false);
                     enqueue(&self.actions, &mut shared, action);
                     reads += 1;
                 }
@@ -1856,7 +1868,12 @@ mod navigation_tests {
         );
         assert!(shared.cache.want_run("run-a"));
         let run = RunId::new("run-a").unwrap();
-        enqueue(&tx, &mut shared, Action::History(thread, Some(run), false));
+        let generation = shared.cache.run_generation("run-a").unwrap();
+        enqueue(
+            &tx,
+            &mut shared,
+            Action::History(thread, Some((run, generation)), false),
+        );
         assert!(shared.cache.want_run("run-a"));
     }
 
@@ -1886,7 +1903,12 @@ mod navigation_tests {
         shared.cache.older_asked("run-a");
         shared.cache.older_failed("run-a");
         let run = RunId::new("run-a").unwrap();
-        enqueue(&tx, &mut shared, Action::History(thread, Some(run), false));
+        let generation = shared.cache.run_generation("run-a").unwrap();
+        enqueue(
+            &tx,
+            &mut shared,
+            Action::History(thread, Some((run, generation)), false),
+        );
         assert!(!shared.cache.want_run("run-a"), "the run is still kept");
         assert!(shared.cache.older_read_failed("run-a"));
         assert!(!shared.cache.older_loading("run-a"));
