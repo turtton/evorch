@@ -305,7 +305,7 @@ fn a_run_change_during_load_more_waits_for_its_reply_then_refreshes_both_pages()
 }
 
 #[test]
-fn reaching_the_end_during_a_refresh_is_kept_and_a_shorter_refresh_can_finish_early() {
+fn an_end_reached_during_a_refresh_is_read_after_it_and_a_shorter_refresh_can_finish_early() {
     let mut screen = rooted();
     let first = asked(&mut screen);
     answer(
@@ -509,6 +509,163 @@ fn a_failed_refresh_is_read_again_from_the_start_by_the_retry_button() {
         runs_reply(vec![run("run-new", None, "active", "live", 0)], false),
     );
     screen.get_by_label("name-run-new");
+    assert!(screen.query_by_label("Retry loading runs").is_none());
+}
+
+/// The cursor of the one run listing in `actions`.
+fn cursor_of(actions: &[FeatureAction]) -> Option<String> {
+    assert_eq!(actions.len(), 1, "one read was expected");
+    let Query::Execution(ExecutionQuery::ListRunDetails(query)) = query_of(&actions[0]) else {
+        panic!("a run listing was expected");
+    };
+    query
+        .page
+        .cursor
+        .as_ref()
+        .map(|cursor| cursor.as_str().to_owned())
+}
+
+fn scroll_to_start(screen: &mut Harness<'_, Screen>) {
+    screen.get_by_label("name-run-0-0").scroll_to_me();
+    screen.run_steps(3);
+}
+
+// Given: the end of the list was reached while a refresh was in flight
+// When: the refresh ends with the end still in view / the list scrolled back up meanwhile
+// Then: the next page is read only in the first case, and in the second once the end is reached
+#[test]
+fn an_end_reached_during_a_refresh_asks_for_a_page_only_if_it_is_still_in_view_after_it() {
+    for stays in [true, false] {
+        let mut screen = rooted();
+        let first = asked(&mut screen);
+        answer(
+            &mut screen,
+            runs_tag(&first),
+            runs_reply(tall_page(0), true),
+        );
+        run_changed(&mut screen);
+        let refresh = asked(&mut screen);
+        assert_eq!(cursor_of(&refresh), None);
+        scroll_to_end(&mut screen);
+        if !stays {
+            scroll_to_start(&mut screen);
+        }
+        assert!(
+            asked(&mut screen).is_empty(),
+            "the refresh is still in flight"
+        );
+        answer(
+            &mut screen,
+            runs_tag(&refresh),
+            runs_reply(tall_page(0), true),
+        );
+        screen.run_steps(5);
+        let after = asked(&mut screen);
+        if stays {
+            assert_eq!(cursor_of(&after).as_deref(), Some("next"));
+        } else {
+            assert!(
+                after.is_empty(),
+                "the end is out of view once the refresh is done"
+            );
+            scroll_to_end(&mut screen);
+            assert_eq!(cursor_of(&asked(&mut screen)).as_deref(), Some("next"));
+        }
+    }
+}
+
+// Given: the end was reached while a refresh was in flight, or Retry was pressed for a failed
+// page meanwhile / When: the refresh fails
+// Then: no page is read with the old cursor until Retry is pressed, and Retry rereads the prefix
+#[test]
+fn a_refresh_that_fails_leaves_no_page_to_read_until_retry() {
+    for retried_page in [false, true] {
+        let mut screen = rooted();
+        let first = asked(&mut screen);
+        answer(
+            &mut screen,
+            runs_tag(&first),
+            runs_reply(tall_page(0), true),
+        );
+        if retried_page {
+            scroll_to_end(&mut screen);
+            let more = asked(&mut screen);
+            answer(
+                &mut screen,
+                runs_tag(&more),
+                FeatureReply::Query(Err(FeatureError::new("page failed"))),
+            );
+        }
+        run_changed(&mut screen);
+        let refresh = asked(&mut screen);
+        assert_eq!(cursor_of(&refresh), None);
+        if retried_page {
+            screen.get_by_label("Retry loading runs").click();
+        } else {
+            scroll_to_end(&mut screen);
+        }
+        assert!(
+            asked(&mut screen).is_empty(),
+            "the refresh is still in flight"
+        );
+        answer(
+            &mut screen,
+            runs_tag(&refresh),
+            FeatureReply::Query(Err(FeatureError::new("refresh failed"))),
+        );
+        screen.run_steps(10);
+        assert!(
+            asked(&mut screen).is_empty(),
+            "a page is not read with the cursor of a view that could not be refreshed"
+        );
+        screen.get_by_label("Retry loading runs").click();
+        assert_eq!(
+            cursor_of(&asked(&mut screen)),
+            None,
+            "Retry rereads the prefix"
+        );
+    }
+}
+
+// Given: the next page failed, then a run change refreshed the shown pages with a next page
+// Then: nothing more is read until Retry, which asks for that next page
+#[test]
+fn a_successful_refresh_does_not_end_the_failure_of_the_next_page() {
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(tall_page(0), true),
+    );
+    scroll_to_end(&mut screen);
+    let more = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&more),
+        FeatureReply::Query(Err(FeatureError::new("page failed"))),
+    );
+    run_changed(&mut screen);
+    let refresh = asked(&mut screen);
+    answer(
+        &mut screen,
+        runs_tag(&refresh),
+        runs_reply(tall_page(0), true),
+    );
+    screen.run_steps(10);
+    assert!(
+        asked(&mut screen).is_empty(),
+        "the refresh's success is not a Retry"
+    );
+    screen.get_by_label("Retry loading runs").click();
+    let retry = asked(&mut screen);
+    assert_eq!(cursor_of(&retry).as_deref(), Some("next"));
+    answer(
+        &mut screen,
+        runs_tag(&retry),
+        runs_reply(vec![run("run-b", None, "active", "live", 0)], false),
+    );
+    screen.get_by_label("name-run-b");
     assert!(screen.query_by_label("Retry loading runs").is_none());
 }
 

@@ -492,7 +492,8 @@ impl ExecutionFeature {
             return;
         };
         if self.runs_read.is_none() {
-            let more = self.more_requested && self.next_cursor.is_some();
+            let more =
+                self.more_requested && self.next_cursor.is_some() && self.runs_failure.is_none();
             self.more_requested = false;
             if self.runs_stale {
                 self.runs_stale = false;
@@ -625,11 +626,11 @@ impl ExecutionFeature {
             ui.ctx().request_repaint();
         } else if end_in_view
             && self.runs_failure.is_none()
-            && !self
-                .runs_read
-                .as_ref()
-                .is_some_and(|read| read.target_pages > self.loaded_pages)
+            && self.runs_read.is_none()
+            && !self.runs_stale
         {
+            // Only an end seen with no read under way or due asks for a page: an end
+            // reached during a refresh is looked at again once the refresh is done.
             self.more_requested = true;
             ui.ctx().request_repaint();
         }
@@ -845,7 +846,14 @@ impl Feature for ExecutionFeature {
                     self.runs = read.items;
                     self.loaded_pages = read.pages;
                     self.next_cursor = read.next_cursor;
-                    self.runs_failure = None;
+                    // Rereading the shown pages says nothing about the next page that
+                    // failed: only Retry (or a list with no next page) ends that failure.
+                    if read.appending
+                        || self.next_cursor.is_none()
+                        || self.runs_failure == Some(RunsFailure::Refresh)
+                    {
+                        self.runs_failure = None;
+                    }
                 }
             }
             (
@@ -869,6 +877,9 @@ impl Feature for ExecutionFeature {
                         ..Default::default()
                     });
                 } else {
+                    // A reservation made before the failure must not outlive it: the next
+                    // page is asked again only by Retry.
+                    self.more_requested = false;
                     self.runs_failure = Some(if read.appending {
                         RunsFailure::Page
                     } else {
