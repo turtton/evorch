@@ -740,7 +740,11 @@ async fn delegate_before_and_after_server_is_added(
 async fn server_added_after_children_started(subscription: bool, background: bool) {
     let project = Project::new();
     // No server exists while the parent and its first child start.
-    std::fs::write(project.root().join(".evorch/mcp.toml"), "version=1\n").unwrap();
+    std::fs::write(
+        project.root().join(".agents/evorch/mcp.toml"),
+        "version=1\n",
+    )
+    .unwrap();
     let provider = Provider::new(subscription).await;
     let mut h = harness(&project, &delegating_configuration(&provider));
     let (parent, parent_at, first_at, second_at, events) =
