@@ -31,6 +31,7 @@ struct State {
     /// A restart passed its invocation preflight and has not reopened the host yet.
     /// While set, no invocation is admitted, even if the phase still reads `Open`.
     restart_claimed: bool,
+    clean_capture_closed: bool,
 }
 struct Inner {
     state: Mutex<State>,
@@ -148,7 +149,7 @@ impl HostRestartGate {
     pub fn enter(&self, access: CommandAccess) -> Result<HostCommandPermit, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         let allowed = state.phase == HostRestartPhase::Open
-            || matches!(access, CommandAccess::Stop)
+            || (!state.clean_capture_closed && matches!(access, CommandAccess::Stop))
             || (state.phase == HostRestartPhase::Preparing
                 && matches!(access, CommandAccess::ExistingInput));
         if !allowed {
@@ -156,6 +157,12 @@ impl HostRestartGate {
         }
         state.active += 1;
         Ok(HostCommandPermit(Arc::new(HostCommandLease(self.clone()))))
+    }
+
+    pub fn close_clean_capture_ingress(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        assert_eq!(state.phase, HostRestartPhase::ShuttingDown);
+        state.clean_capture_closed = true;
     }
     /// Short request-audit admission, atomic with sealing. Unlike background
     /// producers this remains available during Preparing. No admission after a
@@ -173,6 +180,20 @@ impl HostRestartGate {
                 | HostRestartPhase::Sealing
                 | HostRestartPhase::Cancelling
         ) {
+            return Err(RuntimeError::RestartBusy);
+        }
+        state.active += 1;
+        Ok(HostCommandPermit(Arc::new(HostCommandLease(self.clone()))))
+    }
+
+    /// Unlike ordinary management writes, the planned Create is accepted
+    /// at Sealed. A clean takeover closes this admission before draining it.
+    pub fn enter_planned_creation(
+        &self,
+        generation: u64,
+    ) -> Result<HostCommandPermit, RuntimeError> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.generation != generation || state.phase != HostRestartPhase::Sealed {
             return Err(RuntimeError::RestartBusy);
         }
         state.active += 1;
@@ -277,6 +298,27 @@ impl SealedRestart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn clean_takeover_closes_planned_create_but_waits_for_accepted_writer() {
+        let gate = HostRestartGate::default();
+        assert!(gate.transition(3, HostRestartPhase::Sealed));
+        assert!(gate.enter_admin_audit().is_err());
+        assert!(gate.enter_planned_creation(2).is_err());
+        let accepted = gate.enter_planned_creation(3).unwrap();
+        assert!(gate.transition(3, HostRestartPhase::ShuttingDown));
+        assert!(gate.enter_planned_creation(3).is_err());
+        let drainer = gate.drained();
+        tokio::pin!(drainer);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                drainer.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        drop(accepted);
+        drainer.await;
+    }
+
     #[test]
     fn a_restart_claim_and_an_invocation_exclude_each_other() {
         let gate = HostRestartGate::default();

@@ -300,6 +300,30 @@ fn a_pre_combination_snapshot_target_cannot_be_used_for_capture() {
     }
 }
 
+#[test]
+fn restart_transaction_format_rejects_both_directions_before_capture() {
+    let current = crate::handoff_description::describe().unwrap();
+    assert_eq!(current.restart_format, 5);
+    let mut previous = current.clone();
+    previous.restart_format = 4;
+    for (source, target) in [(&current, &previous), (&previous, &current)] {
+        assert_eq!(
+            target
+                .require(
+                    source.handoff_format,
+                    source.restart_format,
+                    source.snapshot_format,
+                    source.schema.maximum,
+                    source.protocol,
+                    &source.platform,
+                )
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+}
+
 #[derive(Default)]
 struct HeldShell {
     model: Model,
@@ -425,6 +449,110 @@ impl runtime::AgentModel for HeldShell {
 #[tokio::test]
 async fn expired_shell_force_retains_the_blocker_and_manual_stop_allows_retry() {
     expired_shell_then_retry(true, None).await;
+}
+
+#[tokio::test]
+async fn clean_stop_reaps_a_shell_still_running_at_the_natural_cut_without_stop() {
+    use super::clean_stop::{metadata, start_chat};
+    use crate::restart::clean_stop::{CleanStopOrigin, CleanStopProgress};
+    use std::io::Read;
+
+    let model = Arc::new(HeldShell::default());
+    let (dir, mut host) = boot_composition(model.clone(), true).await;
+    let core = RestartCoordinator::new(&host);
+    for name in ["held", "entered"] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let run = start_chat(&host, "held-job");
+    let entered = dir.path().join("entered");
+    tokio::task::spawn_blocking(move || {
+        let mut marker = String::new();
+        std::fs::File::open(entered)
+            .unwrap()
+            .read_to_string(&mut marker)
+            .unwrap();
+        assert_eq!(marker, "entered\n");
+    })
+    .await
+    .unwrap();
+    model.second_entered.notified().await;
+    let meta = metadata(&host);
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
+        .unwrap();
+    operation.observe_signals(1);
+    let result = operation.finished().await;
+    assert!(
+        matches!(result, CleanStopProgress::Sealed { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("launches")).unwrap(),
+        "launch\n"
+    );
+    let storage = host.storage_config();
+    let db = storage::Database::open_read_only(&storage.db_path).unwrap();
+    let row = db.resume_intent(&run.to_string()).unwrap().unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&row.payload).unwrap()["stop_reason"].is_null()
+    );
+    let diagnostic: String = rusqlite::Connection::open(&storage.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT reason FROM restart_excluded_members WHERE run_id=?1",
+            [run.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(diagnostic, "shell active at end of natural wait");
+}
+
+#[tokio::test]
+async fn expired_stop_reaps_without_seal_or_stop() {
+    use super::clean_stop::{metadata, start_chat};
+    use crate::restart::clean_stop::{CleanStopOrigin, CleanStopProgress};
+
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let events = host.runtime.event_bus().subscribe();
+    let run = start_chat(&host, "held-ingress");
+    waiting(run, events).await;
+    let held = core.0.gate.enter_admin_audit().unwrap();
+    let meta = metadata(&host);
+    let _clock = ManualClock::pause().await;
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta.clone())
+        .unwrap();
+    operation.observe_signals(1);
+    let mut progress = operation.subscribe();
+    progress
+        .wait_for(|p| *p == CleanStopProgress::Interrupted)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(74)).await;
+    assert_eq!(*progress.borrow(), CleanStopProgress::Interrupted);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    progress
+        .wait_for(|p| *p == CleanStopProgress::Reaping)
+        .await
+        .unwrap();
+    drop(held);
+    assert!(matches!(
+        operation.finished().await,
+        CleanStopProgress::Unsealed { id: None, .. }
+    ));
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    assert!(db.restart_transaction(&meta.restart_id).unwrap().is_none());
+    let row = db.resume_intent(&run.to_string()).unwrap().unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&row.payload).unwrap()["stop_reason"].is_null()
+    );
 }
 
 #[tokio::test]

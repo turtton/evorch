@@ -172,6 +172,9 @@ impl LoopState {
                 .extend(wait.questions.iter().map(|g| g.id.clone()));
             self.meta_call_id = Some(wait.tool_call_id.clone());
             let results = Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await;
+            if self.clean_retired {
+                return false;
+            }
             self.meta_call_id = None;
             for (id, dispatch) in results {
                 self.ledger_meta_completed(&wait.continuation.tool_name, &id, &dispatch);

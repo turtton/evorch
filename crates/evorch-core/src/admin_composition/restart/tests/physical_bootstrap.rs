@@ -191,6 +191,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
             lane: None,
             descriptor: None,
         },
+        clean_lane: None,
         waits: vec![],
         deliveries: vec![],
         next_message_id: 1,

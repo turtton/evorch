@@ -8,7 +8,7 @@ pub mod handoff;
 pub mod tools;
 pub use archive::{ArchivedWaitingReceipt, ArchivedWaitingThread, ArchivedWaitingWake};
 
-pub const RESTART_FORMAT_VERSION: u32 = 4;
+pub const RESTART_FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -288,6 +288,17 @@ impl Database {
             "SELECT EXISTS(SELECT 1 FROM restart_transactions t JOIN restart_components c USING(restart_id) WHERE t.phase='adopted' AND c.disposition='retry_pending')",
             [], |r| r.get(0),
         )?)
+    }
+    pub fn pending_adopted_restart_runs(&self) -> Result<BTreeSet<String>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT e.run_id FROM restart_expected_members e
+             JOIN restart_transactions t USING(restart_id)
+             JOIN restart_components c ON c.restart_id=e.restart_id AND c.manifest_id=e.manifest_id
+             WHERE t.phase='adopted' AND c.disposition='retry_pending'",
+        )?;
+        Ok(statement
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
     }
     pub fn restart_transactions(&self) -> Result<Vec<RestartTransaction>, StorageError> {
         let mut q = self

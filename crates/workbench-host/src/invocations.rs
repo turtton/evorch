@@ -119,6 +119,7 @@ struct Record {
 struct State {
     records: BTreeMap<String, Record>,
     order: VecDeque<String>,
+    clean_stopping: bool,
 }
 
 /// The invocations of one core.
@@ -171,6 +172,50 @@ impl InvocationRegistry {
     /// Running invocations (a lease is held for each).
     pub fn running(&self) -> usize {
         self.gate.running_invocations()
+    }
+
+    /// The host has closed new invocation admission and drained accepted
+    /// commands. A still-unrecorded lease is unresolved ownership, not a root
+    /// we can infer from durable state. Never Stop any of these runs.
+    pub fn settle_for_clean_stop(
+        &self,
+    ) -> Result<std::collections::BTreeSet<RunId>, runtime::RuntimeError> {
+        let (owned, inputs) = {
+            let mut state = lock(&self.state);
+            let recorded = state.records.values().filter(|r| r.lease.is_some()).count();
+            state.clean_stopping = true;
+            if self.running() != recorded {
+                return Err(runtime::RuntimeError::RestartBusy);
+            }
+            let mut owned = Vec::new();
+            let mut inputs = Vec::new();
+            for record in state.records.values_mut().filter(|r| r.ended.is_none()) {
+                if let Some(run) = record.owned {
+                    owned.push((run, record.incarnation.clone()));
+                }
+                if let Some(input) = record.input.take() {
+                    inputs.push(input);
+                }
+                record.lease.take();
+            }
+            (owned, inputs)
+        };
+        let mut excluded = std::collections::BTreeSet::new();
+        for (run, old) in owned {
+            let current = self.runtime.run_incarnation(run);
+            match (old, current) {
+                (Some(old), Ok(current)) if old == current => {
+                    excluded.insert(run);
+                }
+                (Some(_), Ok(_) | Err(runtime::RuntimeError::UnknownRun { .. })) => (),
+                (None, _) | (_, Err(_)) => return Err(runtime::RuntimeError::RestartBusy),
+            }
+        }
+        for input in inputs {
+            self.runtime
+                .withdraw_invocation_input_for_clean_stop(input.run, &input.submission)?;
+        }
+        Ok(excluded)
     }
 
     pub fn find(&self, id: &InvocationId) -> Option<Existing> {
@@ -305,6 +350,9 @@ impl InvocationRegistry {
         caller: &ClientId,
     ) -> Result<InvocationEnded, InvocationError> {
         let mut state = lock(&self.state);
+        if state.clean_stopping {
+            return Err(InvocationError::StopFailed);
+        }
         let record = state
             .records
             .get_mut(id.as_str())
@@ -403,8 +451,11 @@ impl InvocationRegistry {
                     let target = invocation.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         let mut state = lock(&this.state);
+                        if state.clean_stopping {
+                            return Ok(());
+                        }
                         match state.records.get_mut(target.as_str()) {
-                            Some(record) => this.end_record(&target, record),
+                            Some(record) => this.end_record(&target, record).map(|_| ()),
                             None => Err(InvocationError::NotFound),
                         }
                     })

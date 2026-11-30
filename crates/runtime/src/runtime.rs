@@ -17,6 +17,7 @@ pub use restart_test_support::TerminalTailLease;
 mod chat_restore;
 pub use chat_restore::ChatResumeObservation;
 mod child_renewal;
+mod clean_stop;
 mod completion_relay;
 mod disposal_authority;
 mod disposal_support;
@@ -42,8 +43,8 @@ pub use host_prompt::HostSkill;
 #[cfg(feature = "recovery-test-support")]
 pub use recovery_activation::RecoveryActivationBoundary;
 pub use recovery_activation::{
-    CurrentRecoveryAuthority, PausedRecoveryComponent, RecoveryClaimHandle, RecoveryCleanupHandle,
-    RecoveryCleanupState, RecoveryModels,
+    ColdComponentRejection, CurrentRecoveryAuthority, PausedRecoveryComponent, RecoveryClaimHandle,
+    RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels,
 };
 pub use restart_handoff::PlannedToolSchemaBoundary;
 pub use restart_transaction::{
@@ -3316,6 +3317,41 @@ impl AgentRuntime {
                 .map_err(crate::quiesce::runtime::error)?;
             Ok(())
         })
+    }
+
+    pub fn withdraw_invocation_input_for_clean_stop(
+        &self,
+        run: RunId,
+        submission: &str,
+    ) -> Result<(), RuntimeError> {
+        if !self.clean_stop_requested() || self.clean_retiring() {
+            return Err(RuntimeError::RestartBusy);
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or(RuntimeError::RestartBusy)?;
+        let verify = || {
+            let rows = store
+                .with_database(|db| db.host_input_receipts(&[submission.into()]))
+                .map_err(crate::quiesce::runtime::error)?;
+            let [receipt] = rows.as_slice() else {
+                return Err(RuntimeError::RestartBusy);
+            };
+            if receipt.run_id != run.to_string() {
+                return Err(RuntimeError::RestartBusy);
+            }
+            Ok(receipt.status)
+        };
+        if verify()? == storage::HostInputStatus::Accepted {
+            let result = self.withdraw_follow_up(run, submission);
+            match verify()? {
+                storage::HostInputStatus::Delivered | storage::HostInputStatus::Withdrawn => {}
+                _ => result.and(Err(RuntimeError::RestartBusy))?,
+            }
+        }
+        Ok(())
     }
 
     /// Deliver queued follow-ups before the next model request, without cancelling

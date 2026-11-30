@@ -138,7 +138,7 @@ impl LocalTargets {
         )
         .await
         .map(|target| TargetPlan::Fixed(Box::new(target)))
-        .map_err(|_| incompatible(self.requirements.snapshot))
+        .map_err(|_| incompatible(self.requirements.restart, self.requirements.snapshot))
     }
 
     pub(super) async fn preflight_resolved(
@@ -162,7 +162,7 @@ impl LocalTargets {
             cancel,
         )
         .await
-        .map_err(|_| incompatible(self.requirements.snapshot))
+        .map_err(|_| incompatible(self.requirements.restart, self.requirements.snapshot))
     }
 
     fn requirements(&self) -> TargetRequirements<'_> {
@@ -205,11 +205,11 @@ impl LocalTargets {
     }
 }
 
-fn incompatible(snapshot_format: u32) -> AdminFailure {
+fn incompatible(restart_format: u32, snapshot_format: u32) -> AdminFailure {
     error(
         ErrorCode::InvalidRequest,
         &format!(
-            "restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; a build using an older format cannot be a restart target)"
+            "restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; restart transaction format {restart_format} required)"
         ),
     )
 }

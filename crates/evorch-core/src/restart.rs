@@ -20,6 +20,8 @@ pub use diagnostic::{
     PreparationCause, PreparationCauseReason, PreparationDiagnostic, PreparationFailure,
     PreparationStage,
 };
+#[cfg(target_os = "linux")]
+pub mod clean_stop;
 mod finalization;
 #[cfg(target_os = "linux")]
 pub use finalization::FinalizationEnvironment;
@@ -99,6 +101,8 @@ pub struct RestartSnapshot {
     pub resolving_target: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
 }
 struct State {
+    #[cfg(target_os = "linux")]
+    clean_stop: Option<clean_stop::CleanStop>,
     #[cfg(target_os = "linux")]
     shutdown_watchdog: Option<crate::lifecycle::shutdown_watchdog::Observer>,
     #[cfg(target_os = "linux")]
@@ -215,6 +219,8 @@ impl RestartCoordinator {
             state: Mutex::new(State {
                 #[cfg(target_os = "linux")]
                 shutdown_watchdog: None,
+                #[cfg(target_os = "linux")]
+                clean_stop: None,
                 #[cfg(target_os = "linux")]
                 resolution: None,
                 idle_exit_claimed: false,

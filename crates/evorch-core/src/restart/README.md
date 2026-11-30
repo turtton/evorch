@@ -74,7 +74,9 @@ someone able to rewrite the state DB.
 | Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b (1/3) records the call digest at dispatch and binds it to that task's join. It checks the registry epoch, run, execution owner and original call ID in process and binds the current incarnation and provider wave. It does not infer provenance from tool text, a name fallback, or an approval registration. |
 | Pending follow-up cut | Captured pending IDs in order, matching the snapshot, intent revision and original `Accepted` receipts | PR3a checks the cut during capture and stages matching inputs before planned activation; PR3b uses the same contract for clean capture and cold activation. |
 | Predecessor tools | Ordered `restart_run_tools` rows | PR3a requires the rows for captured provider input and binds them into the seal; this is not a comparison of their contents with the provider request. |
-| Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b acceptance: derive the capture with `tool_snapshot` from the persisted intent; on adoption compare the persisted provider input's tools to `old.effective`. Validate the stable context and builtins against runtime authority and catalog. |
+| Predecessor tools match the provider request | Persisted intent/provider input and runtime authority/catalog | PR3b (2/3) derives the capture with `tool_snapshot` from the persisted intent and compares the saved provider input with `old.effective` during cold validation. The stable context and builtins are checked against current runtime authority and catalog. |
+| Lane witness | Current durable lane root, thread, scope, generation and management revision | Clean captures bind the witness to the member JSON and seal digest. A missing or changed witness rejects only the affected lane component. Restart format is 5; planned member JSON omits this field. |
+| Current intent, terminal/Stop and snapshot state | Same DB's current rows and revisions, not the captured recipe | If persistent state in any sealed component changes after sealing, the entire transaction needs attention: no component is authorized to resume. The writer revalidates the same cut during the adoption CAS. A current capability, config or tool mismatch, by contrast, excludes only the affected weak component. |
 
 ### PR3b (1/3): Approval settlement and join evidence
 
@@ -97,6 +99,36 @@ This intermediate change does not call the fence from production shutdown.
 The stop owner, dispatch fence, clean capture and cold validation follow in
 PR3b (2/3). Signal/internal stop activation, cold adoption, real restart
 scenarios and product timing measurements follow in PR3b (3/3).
+
+### PR3b (2/3): Stop ownership and cold validation
+
+An internal operation owns shutdown independent of the requesting task.
+It stops admitting business, waits for real safe points (up to 45 seconds),
+then fences dispatch and approval registration. An actual signal receipt
+can end the natural wait early; an internal replay cannot. Unjoined waves or
+unconfirmed process teardown are not interruption evidence. Runtime retirement
+does not synthesize an operator Stop or terminal intent. The same writer
+supplies the Barrier and the final FULL seal. The 75-second seal budget does
+not bound process reaping or require abandoning a commit that already won.
+
+| Condition | Outcome |
+|---|---|
+| No durable capture, unassigned edges, unknown shared tail, unhealthy writer or expired budget | Retire/reap without a seal; never reopen or retry under another ID. |
+| A captured cohort lacks current authority, lacks an acknowledged safe point, or owns a shell still running at the natural cut | Exclude the cohort from the seal. Reaping does not turn an excluded shell into a completed call. |
+| Missing, damaged, already-consumed or planned-only capture on cold boot | Not a clean adoption candidate. Two genuine seals are ambiguous, not a newest-wins election. |
+| Sealed persistent state differs at cold validation | The whole transaction needs attention. |
+| Current execution authority or current tools differ without a proven build boundary | Only the affected component needs attention; no provider request for it. |
+
+This intermediate change validates seals through a read-only API. Product
+startup continues to quarantine all cold captures, and the existing product
+signal path is unchanged. Live instance proof, CAS consumption, publication,
+notifications and the product exit path are connected in PR3b (3/3).
+Cold validation needs the configured runtime's catalog, not the health-only
+executor. The tests hold model admission until the thread binding is in place,
+exercise the production registry with a fixed provider model, and refuse a
+component whose actual request omitted plan tools. PR3b (3/3) must measure
+whether a catalog mismatch affects ordinary chats and verify that they resume
+without loosening the comparison.
 
 ---
 

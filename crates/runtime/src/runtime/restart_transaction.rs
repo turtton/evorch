@@ -123,7 +123,7 @@ impl AgentRuntime {
             .manual_launch_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shared.quiesce.planned_admission_closed() {
+        if self.shared.quiesce.planned_admission_closed() || self.clean_stop_requested() {
             return Err(RuntimeError::RestartBusy);
         }
         Ok(g)
@@ -1095,7 +1095,7 @@ fn error(reason: impl ToString) -> RuntimeError {
     crate::quiesce::runtime::error(reason)
 }
 
-fn validate_complete_graph(records: &[RunRecoveryRecord]) -> Result<(), RuntimeError> {
+pub(super) fn validate_complete_graph(records: &[RunRecoveryRecord]) -> Result<(), RuntimeError> {
     let ids: std::collections::BTreeSet<_> = records.iter().map(|r| r.run_id).collect();
     if ids.len() != records.len() {
         return Err(error("duplicate capture member"));

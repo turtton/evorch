@@ -110,6 +110,7 @@ pub fn recovery_record(root: &Path, thread: &str) -> RunRecoveryRecord {
                 .unwrap(),
             ),
         },
+        clean_lane: None,
         waits: vec![],
         deliveries: vec![],
         next_message_id: 1,

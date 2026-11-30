@@ -11,6 +11,9 @@ pub struct RestartAttempt {
 }
 
 impl RestartAttempt {
+    pub(super) fn for_clean_stop(owner: Arc<dispatch::DispatchTails>, generation: u64) -> Self {
+        Self { owner, generation }
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -45,6 +48,7 @@ impl Coordinator {
             .filter(|i| i.active)
             .map(|i| i.run_id)
             .collect();
+        wanted.extend(i.clean_initial_active.iter().copied());
         loop {
             let before = wanted.len();
             for intent in i.intents.values() {
@@ -423,6 +427,7 @@ impl AgentRuntime {
         &self,
         call: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
+        let mut call = Some(call);
         let _checkpoint = self
             .shared
             .quiesce
@@ -430,6 +435,12 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner = self.shared.quiesce.lock();
+        if inner.clean_stop {
+            return self.with_clean_stop_delivery(inner, _checkpoint, || {
+                let guard = self.shared.dispatch_tails.register_terminal()?;
+                guard.enter(call.take().expect("single Stop delivery"))
+            });
+        }
         if self.shared.dispatch_tails.capture_started()
             && !inner.shutting_down
             && !matches!(inner.phase, QuiesceState::Failed { .. })
@@ -468,7 +479,7 @@ impl AgentRuntime {
         drop(inner);
         // Do not hold the checkpoint gate under I/A/R: snapshots may need R.
         drop(_checkpoint);
-        let result = guard.enter(call);
+        let result = guard.enter(call.take().expect("single Stop delivery"));
         self.discard_cancelled_restart_launches();
         if let Some(generation) = cancel_generation {
             let _checkpoint = self
@@ -490,6 +501,9 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner = self.shared.quiesce.lock();
+        if inner.clean_stop {
+            return Err(RuntimeError::RestartBusy);
+        }
         if inner.shutting_down {
             return Ok(());
         }
