@@ -392,20 +392,26 @@ async fn inspected_outlines_redact_page_text_before_quoting_it() {
     // and its ref, and the redaction notice as its only other part.
     let results = harness.results(run);
     let parts = harness.result_parts(run);
-    for (index, (error, _)) in results.iter().enumerate().take(3).skip(1) {
-        assert!(!error, "inspect failed");
+    assert!(
+        results.len() == 3 && parts.len() == 3,
+        "expected the render, open and snapshot results in the history"
+    );
+    for (name, index) in [("open", 1), ("snapshot", 2)] {
+        assert!(!results[index].0, "{name} failed");
         let parts = &parts[index];
         let leaked = parts.iter().any(|part| part.contains(&sample));
-        assert!(!leaked, "credential reached the inspected outline");
-        assert!(parts[0].contains("button "), "outline lost the element");
-        assert!(parts[0].contains("[ref=e7]"), "outline lost the ref");
+        assert!(!leaked, "credential reached the {name} outline");
+        assert!(
+            parts[0].contains("button ") && parts[0].contains("[ref=e7]"),
+            "the {name} result is not the outline"
+        );
         let notices = parts
             .iter()
             .filter(|part| part.as_str() == tools::result::REDACTION_NOTICE)
             .count();
         assert!(
             parts.len() == 2 && notices == 1 && parts[1] == tools::result::REDACTION_NOTICE,
-            "expected one redaction notice as the second part"
+            "expected one redaction notice as the {name} second part"
         );
     }
 }
