@@ -258,11 +258,16 @@ impl InvocationRegistry {
         self.handle.spawn(async move {
             let phase = registry.runtime.wait(run).await;
             let text = registry.runtime.run_result(run).ok().flatten();
-            registry.settle(&id, phase.ok(), text);
+            registry.settle(&id, phase, text);
         });
     }
 
-    fn settle(&self, id: &str, phase: Option<AgentRunPhase>, text: Option<String>) {
+    fn settle(
+        &self,
+        id: &str,
+        phase: Result<AgentRunPhase, runtime::RuntimeError>,
+        text: Option<String>,
+    ) {
         let mut state = lock(&self.state);
         if let Some(record) = state.records.get_mut(id) {
             record.settled = Some(settled(phase, text));
@@ -521,11 +526,13 @@ impl InvocationRegistry {
             None => match settled {
                 Some(s) => (s.state, s.final_text, s.detail),
                 None if ended => (InvocationState::Ended, None, None),
-                None => (
-                    InvocationState::Failed,
-                    None,
-                    Some("the core no longer knows the run".into()),
-                ),
+                // Not registered: provider admission is pending, or it refused the
+                // run and the watcher has not settled the record yet. Either way
+                // the runtime holds the answer; the watcher settles the rest.
+                None => match self.runtime.admission_failure(run) {
+                    Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
+                    None => (InvocationState::Running, None, None),
+                },
             },
         }
     }
@@ -580,13 +587,20 @@ impl InvocationRegistry {
     }
 }
 
-fn settled(phase: Option<AgentRunPhase>, text: Option<String>) -> Settled {
+fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<String>) -> Settled {
     match phase {
-        Some(phase) => settled_from(phase, text),
-        None => Settled {
+        Ok(phase) => settled_from(phase, text),
+        // The run never started (provider admission refused it, say): the
+        // runtime's error is the reason.
+        Err(error) => Settled {
             state: InvocationState::Failed,
             final_text: None,
-            detail: Some("the core lost track of the run".into()),
+            detail: Some(match error {
+                runtime::RuntimeError::UnknownRun { .. } => {
+                    "the core lost track of the run".to_owned()
+                }
+                error => error.to_string(),
+            }),
         },
     }
 }

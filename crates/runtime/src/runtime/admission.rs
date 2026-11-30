@@ -683,6 +683,13 @@ impl AgentRuntime {
         }
     }
 
+    /// Why provider admission refused `run_id`, while the run is not registered.
+    /// `None` while admission is pending, after it succeeded, or for an unknown run.
+    #[must_use]
+    pub fn admission_failure(&self, run_id: RunId) -> Option<RuntimeError> {
+        self.admission_snapshot(run_id)?.result?.err()
+    }
+
     /// Preserve the parent boundary before provider admission registers the run.
     /// Never acquire admissions while holding runs: registration locks admissions first.
     pub(crate) fn admission_snapshot(&self, run_id: RunId) -> Option<AdmissionSnapshot> {
