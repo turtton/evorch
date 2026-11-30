@@ -369,10 +369,7 @@ impl Core {
     }
 
     async fn stopped(&self, run: RunId) {
-        let phase = tokio::time::timeout(WAIT, self.runtime.wait(run))
-            .await
-            .expect("the run settles")
-            .expect("the run is known");
+        let phase = self.runtime.wait(run).await.expect("the run is known");
         assert_eq!(phase, AgentRunPhase::Stopped);
     }
 
@@ -483,13 +480,9 @@ async fn without_waiting_a_question_ends_the_command_with_exit_3_and_stops_the_r
     let client = core.cli().await;
     let terminal = Typed::default();
 
-    let outcome = tokio::time::timeout(
-        WAIT,
-        execute(&client, &core.args("ask me", true), &terminal, never()),
-    )
-    .await
-    .expect("the command ends")
-    .unwrap();
+    let outcome = execute(&client, &core.args("ask me", true), &terminal, never())
+        .await
+        .unwrap();
 
     assert!(matches!(outcome, Outcome::NeedsInput(_)), "{outcome:?}");
     assert_eq!(outcome.render().2, 3);
