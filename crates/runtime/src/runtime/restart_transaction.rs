@@ -123,7 +123,10 @@ impl AgentRuntime {
             .manual_launch_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shared.quiesce.planned_admission_closed() || self.clean_stop_requested() {
+        if self.shared.quiesce.planned_admission_closed()
+            || self.shared.quiesce.clean_admission_closed()
+            || self.clean_stop_requested()
+        {
             return Err(RuntimeError::RestartBusy);
         }
         Ok(g)

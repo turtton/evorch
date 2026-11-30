@@ -286,7 +286,7 @@ impl AgentRuntime {
 }
 
 impl Coordinator {
-    pub(super) fn clean_admission_closed(&self) -> bool {
+    pub(crate) fn clean_admission_closed(&self) -> bool {
         self.clean_admission_closed.load(Ordering::Acquire)
     }
 }
