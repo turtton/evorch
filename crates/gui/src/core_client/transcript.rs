@@ -241,7 +241,9 @@ pub(super) fn transcript(
             if let Some(retry) = failed {
                 ui.horizontal(|ui| {
                     ui.label(muted("Could not read this run's history"));
-                    if ui.add(ghost("Retry")).clicked() {
+                    if cache.older_loading(older_id) {
+                        ui.add(egui::Spinner::new().size(14.0));
+                    } else if ui.add(ghost("Retry")).clicked() {
                         effects.push(Effect::send(retry));
                     }
                 });

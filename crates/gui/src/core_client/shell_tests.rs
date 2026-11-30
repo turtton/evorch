@@ -1941,6 +1941,32 @@ mod run_tabs {
         assert_eq!(older_reads_of_run_1a(&sent), 0);
         screen.harness.get_by_label("Retry").click();
         assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+        assert!(
+            screen.harness.query_by_label("Retry").is_none(),
+            "the read again that failed is out again"
+        );
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 0);
+    }
+
+    // Given: run-1a's tab whose first page could not be read, and Retry pressed
+    // When: frames are drawn before the page arrives, then the read fails again
+    // Then: no Retry is offered meanwhile, so the page is asked for once; after the failure
+    //       Retry asks again
+    #[test]
+    fn a_run_tab_does_not_offer_retry_while_its_first_page_is_read_again() {
+        let mut screen = with_subagent();
+        screen.open_subagent();
+        screen.shared.lock().unwrap().cache.run_failed("run-1a");
+        frames(&mut screen);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
+        assert!(screen.harness.query_by_label("Retry").is_none());
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 0);
+
+        screen.shared.lock().unwrap().cache.run_failed("run-1a");
+        frames(&mut screen);
+        screen.harness.get_by_label("Retry").click();
+        assert_eq!(history_of_run_1a(&frames(&mut screen)), 1);
     }
 
     // Given: run-1a's tab out of the dock while another thread is selected
