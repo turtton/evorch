@@ -220,7 +220,7 @@ impl PageAgent {
         } else {
             Vec::new()
         };
-        let refs = reads_outline.then(|| snapshot::render(&nodes).refs);
+        let refs = reads_outline.then(|| snapshot::refs(&nodes));
         let url = if conditions
             .iter()
             .any(|condition| matches!(condition, Condition::Url(_) | Condition::UrlChanges))

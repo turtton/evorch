@@ -13,7 +13,8 @@ use crate::panes::file_viewer::wait_for_file_for_tests;
 fn job(thread: &str, run: &str, uid: &str, command: &str) -> ShellJobView {
     view(
         json!({"thread": thread, "run": run, "job_uid": uid, "handle": "job-1",
-        "source_call_id": null, "command": command, "state": "running", "exit_code": null}),
+        "source_call_id": null, "command": command, "state": "running", "exit_code": null,
+        "observed_seq": "0"}),
     )
 }
 

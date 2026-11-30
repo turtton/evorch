@@ -29,7 +29,7 @@ mod client {
         io,
         net::Shutdown,
         os::{
-            fd::{AsRawFd, FromRawFd, OwnedFd},
+            fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
             linux::net::SocketAddrExt,
             unix::{
                 ffi::OsStrExt,
@@ -70,6 +70,35 @@ mod client {
     pub struct LaunchControl<'a> {
         pub abort: &'a UnixStream,
         pub commit: &'a CommitGate<'a>,
+    }
+
+    /// A borrowed, authenticated helper before Commit. PID use must be
+    /// synchronous and limited to placement; the caller must not retain it.
+    pub struct ReadyHelper<'a> {
+        pid: u32,
+        pidfd: BorrowedFd<'a>,
+    }
+
+    impl ReadyHelper<'_> {
+        pub fn live_pid(&self) -> io::Result<u32> {
+            let mut fds = [wire::fd(self.pidfd.as_raw_fd(), libc::POLLIN)];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if fds[0].revents != 0 {
+                return Err(wire::invalid("GuardLost before Commit"));
+            }
+            Ok(self.pid)
+        }
+    }
+
+    pub type BeforeCommit<'a> = dyn Fn(ReadyHelper<'_>, Instant, Instant) -> io::Result<()> + 'a;
+
+    #[derive(Default)]
+    struct Startup<'a> {
+        control: Option<LaunchControl<'a>>,
+        deadlines: Option<(Instant, Instant)>,
+        before_commit: Option<&'a BeforeCommit<'a>>,
     }
 
     #[derive(Debug)]
@@ -118,7 +147,43 @@ mod client {
             &self.image
         }
         pub fn spawn(&self, spec: &LaunchSpec, stdio: [Stdio; 3]) -> io::Result<GuardChild> {
-            self.spawn_inner(spec, stdio, LaunchMode::Direct, None)
+            self.spawn_inner(spec, stdio, LaunchMode::Direct, Startup::default())
+        }
+        /// Tighten startup/ExecOk and the absolute reap deadline of a management child.
+        pub fn spawn_until(
+            &self,
+            spec: &LaunchSpec,
+            stdio: [Stdio; 3],
+            deadline: Instant,
+            reap_deadline: Instant,
+        ) -> io::Result<GuardChild> {
+            self.spawn_inner(
+                spec,
+                stdio,
+                LaunchMode::Direct,
+                Startup {
+                    deadlines: Some((deadline.min(reap_deadline), reap_deadline)),
+                    ..Startup::default()
+                },
+            )
+        }
+        /// Run an internal placement callback with (helper, Ready time,
+        /// handshake deadline). Placement itself does not authorize Commit.
+        pub fn spawn_with_placement(
+            &self,
+            spec: &LaunchSpec,
+            stdio: [Stdio; 3],
+            before_commit: &BeforeCommit<'_>,
+        ) -> io::Result<GuardChild> {
+            self.spawn_inner(
+                spec,
+                stdio,
+                LaunchMode::Direct,
+                Startup {
+                    before_commit: Some(before_commit),
+                    ..Startup::default()
+                },
+            )
         }
         pub fn spawn_controlled(
             &self,
@@ -126,7 +191,15 @@ mod client {
             stdio: [Stdio; 3],
             control: LaunchControl<'_>,
         ) -> io::Result<GuardChild> {
-            self.spawn_inner(spec, stdio, LaunchMode::Direct, Some(control))
+            self.spawn_inner(
+                spec,
+                stdio,
+                LaunchMode::Direct,
+                Startup {
+                    control: Some(control),
+                    ..Startup::default()
+                },
+            )
         }
         /// Allocate and launch atomically. All process ownership operations stay
         /// on GuardChild; the master exposes only reader, writer and resize.
@@ -135,9 +208,25 @@ mod client {
             spec: &LaunchSpec,
             size: super::PtySize,
         ) -> io::Result<(GuardChild, super::PtyMaster)> {
+            self.spawn_pty_with_placement(spec, size, None)
+        }
+        pub fn spawn_pty_with_placement(
+            &self,
+            spec: &LaunchSpec,
+            size: super::PtySize,
+            before_commit: Option<&BeforeCommit<'_>>,
+        ) -> io::Result<(GuardChild, super::PtyMaster)> {
             super::guard::validate(spec)?;
             let (master, stdio) = super::pty::open(size)?;
-            let child = self.spawn_inner(spec, stdio, LaunchMode::Pty, None)?;
+            let child = self.spawn_inner(
+                spec,
+                stdio,
+                LaunchMode::Pty,
+                Startup {
+                    before_commit,
+                    ..Startup::default()
+                },
+            )?;
             Ok((child, master))
         }
         fn spawn_inner(
@@ -145,13 +234,20 @@ mod client {
             spec: &LaunchSpec,
             stdio: [Stdio; 3],
             mode: LaunchMode,
-            control: Option<LaunchControl<'_>>,
+            startup: Startup<'_>,
         ) -> io::Result<GuardChild> {
             // Validate before creating a helper, including kernel argv/env budget.
             super::guard::validate(spec)?;
-            let abort = control.as_ref().map_or(-1, |c| c.abort.as_raw_fd());
+            let abort = startup.control.as_ref().map_or(-1, |c| c.abort.as_raw_fd());
             let start = Instant::now();
-            let deadline = start + Duration::from_secs(5);
+            let default_deadline = start + Duration::from_secs(5);
+            let deadline = startup
+                .deadlines
+                .map_or(default_deadline, |(d, _)| d.min(default_deadline));
+            let reap_deadline = startup.deadlines.map(|(_, end)| end);
+            if start >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let mut random = [0u8; 16];
             let n = unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) };
             if n != 16 {
@@ -212,10 +308,27 @@ mod client {
                 if kind == Kind::SpawnError {
                     return Err(io::Error::from_raw_os_error(wire::integer(&p)?));
                 }
+                let ready = Instant::now();
                 if kind != Kind::Ready || !p.is_empty() {
                     return Err(wire::invalid("guard Ready expected"));
                 }
-                if let Some(control) = &control {
+                if let Some(place) = startup.before_commit {
+                    let ready_helper = ReadyHelper {
+                        pid: helper.id(),
+                        pidfd: pidfd.as_fd(),
+                    };
+                    ready_helper.live_pid()?;
+                    place(ready_helper, ready, deadline)?;
+                    ReadyHelper {
+                        pid: helper.id(),
+                        pidfd: pidfd.as_fd(),
+                    }
+                    .live_pid()?;
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                if let Some(control) = &startup.control {
                     (control.commit)(&mut || {
                         if Instant::now() >= deadline {
                             return Err(io::ErrorKind::TimedOut.into());
@@ -231,14 +344,21 @@ mod client {
                     &mut stream,
                     &mut decoder,
                     pidfd.as_raw_fd(),
-                    None,
+                    reap_deadline.map(|_| deadline),
                     abort,
                 ) {
                     Err(error)
-                        if error.kind() == io::ErrorKind::Interrupted && control.is_some() =>
+                        if (error.kind() == io::ErrorKind::Interrupted
+                            && startup.control.is_some())
+                            || (error.kind() == io::ErrorKind::TimedOut
+                                && reap_deadline.is_some()) =>
                     {
-                        progress =
-                            abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
+                        progress = abort_committed_launch(
+                            &mut stream,
+                            &mut decoder,
+                            pidfd.as_raw_fd(),
+                            reap_deadline,
+                        )?;
                         return Err(error);
                     }
                     other => other?,
@@ -273,21 +393,26 @@ mod client {
                     final_status: None,
                     wait_requested: false,
                     write_closed: false,
+                    reap_deadline,
                 }),
                 Err(e) => {
                     if matches!(progress, LaunchProgress::BeforeCommit) {
                         let _ = helper.kill();
                     }
-                    let joined = helper.wait();
+                    let joined = helper.wait_until(reap_deadline);
                     // A well-formed SpawnError by itself does not guarantee
                     // reap: the guard can send it before reaping a failed exec.
                     let confirmed = match progress {
-                        LaunchProgress::BeforeCommit => true,
+                        LaunchProgress::BeforeCommit => joined.is_ok(),
                         LaunchProgress::MayHaveLaunched => false,
                         LaunchProgress::SpawnErrorReported => matches!(joined, Ok(true)),
                         LaunchProgress::Reaped => joined.is_ok(),
                     };
-                    if control.is_some() && !confirmed {
+                    if (startup.control.is_some()
+                        || reap_deadline.is_some()
+                        || startup.before_commit.is_some())
+                        && !confirmed
+                    {
                         Err(io::Error::other(LaunchCleanupUnconfirmed))
                     } else {
                         Err(e)
@@ -300,12 +425,13 @@ mod client {
         stream: &mut UnixStream,
         decoder: &mut Decoder,
         pidfd: i32,
+        deadline: Option<Instant>,
     ) -> io::Result<LaunchProgress> {
         // The guard treats a write half-close as force, including before
         // setsid/exec. Keep the read half open for its reap receipt.
         stream.shutdown(Shutdown::Write)?;
         loop {
-            let (kind, payload) = wire::receive(stream, decoder, pidfd, None)?;
+            let (kind, payload) = wire::receive(stream, decoder, pidfd, deadline)?;
             wire::integer(&payload)?;
             match kind {
                 Kind::FinalStatus => return Ok(LaunchProgress::Reaped),
@@ -426,6 +552,7 @@ mod client {
         final_status: Option<i32>,
         wait_requested: bool,
         write_closed: bool,
+        reap_deadline: Option<Instant>,
     }
     impl GuardChild {
         pub fn id(&self) -> u32 {
@@ -468,7 +595,7 @@ mod client {
                 &mut self.stream,
                 &mut self.decoder,
                 self.pidfd.as_raw_fd(),
-                None,
+                self.reap_deadline,
             )
             .map_err(|e| io::Error::new(e.kind(), format!("GuardLost: {e}")))?;
             self.record(k, p)
@@ -478,7 +605,7 @@ mod client {
                 Kind::RootExited => self.root = Some(wire::integer(&p)?),
                 Kind::FinalStatus => {
                     let s = wire::integer(&p)?;
-                    if !self.helper.wait()? {
+                    if !self.helper.wait_until(self.reap_deadline)? {
                         return Err(wire::invalid("GuardLost: abnormal helper status"));
                     }
                     self.root = Some(s);
@@ -596,7 +723,7 @@ mod client {
         fn drop(&mut self) {
             if self.final_status.is_none() {
                 let _ = self.stream.shutdown(Shutdown::Write);
-                let _ = self.helper.wait();
+                let _ = self.helper.wait_until(self.reap_deadline);
             }
         }
     }
@@ -606,6 +733,19 @@ mod client {
         use super::*;
         use std::io::Read;
         use std::process::{Child, Command};
+
+        #[test]
+        fn launch_abort_still_requests_retirement_but_does_not_wait_past_reap_deadline() {
+            let (mut caller, mut helper) = UnixStream::pair().unwrap();
+            caller.set_nonblocking(true).unwrap();
+            let pidfd = pidfd_open(std::process::id() as i32).unwrap();
+            let mut decoder = Decoder::default();
+            assert!(matches!(
+                abort_committed_launch(&mut caller, &mut decoder, pidfd.as_raw_fd(), Some(Instant::now())),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut
+            ));
+            assert_eq!(helper.read(&mut [0]).unwrap(), 0, "retirement half-close");
+        }
 
         // A connection from this process is never the helper unless the expected
         // pid is this process, so a live bystander stands in for the helper.

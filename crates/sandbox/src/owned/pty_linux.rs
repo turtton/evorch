@@ -20,7 +20,9 @@ impl OwnedPtyChild {
         command: &OwnedPtyCommand,
         size: portable_pty::PtySize,
     ) -> io::Result<(Self, OwnedPtyMaster)> {
-        let (pending, master) = Self::unregistered(command, size)?;
+        let (pending, master) = Self::unregistered(command, size).inspect_err(|error| {
+            crate::owned::linux::record_unconfirmed_launch(admission, error);
+        })?;
         Ok((pending.register(admission, kind, label), master))
     }
     fn unregistered(

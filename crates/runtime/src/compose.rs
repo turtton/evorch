@@ -535,7 +535,7 @@ impl RoutedModel {
     /// `agents.roles.compactor` のチェーンがあればそれを、なければ実行中ロールのチェーンを使い、
     /// context window が入力より大きいメンバーだけを残す。run のピン先が残っていればそこから
     /// 始めるが、要約の結果でピンは動かさない。
-    fn resolve_summary_invocation(
+    async fn resolve_summary_invocation(
         &self,
         router: &routing::Router,
         invocation: &AgentInvocationContext,
@@ -572,6 +572,10 @@ impl RoutedModel {
         let resolution_error = |error| route_resolution_error(error, role, category, &models);
         let chain = router.chain(key, &models).map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
+        // Candidates are sized against models.dev, which must be loaded before the filter
+        // (a restored conversation may summarize before any request has loaded it). This
+        // reads the shared cell only; the output-limit generation pins are left alone.
+        self.metadata_catalog().await;
         let chain = chain.filtered(|member| {
             self.context_window(&member.target)
                 .is_none_or(|window| window > needed)
@@ -591,20 +595,48 @@ impl RoutedModel {
         })
     }
 
-    /// 具体モデルの context window。設定を優先し、なければカタログを見る。不明なら `None`。
+    /// 具体モデルの context window。設定を優先し、次にルーターのカタログ、最後に models.dev
+    /// のキャッシュ (Cursor docs 表は models.dev に無いモデルの予備)。不明なら `None`。
     fn context_window(&self, route: &routing::ResolvedRoute) -> Option<u64> {
         let (base_model_id, _) = config::types::provider::parse_model_speed(&route.model_id);
         self.configured_windows
             .get(&format!("{}/{base_model_id}", route.profile))
             .or_else(|| self.configured_windows.get(base_model_id))
             .copied()
+            .filter(|window| *window > 0)
             .or_else(|| {
                 self.router
                     .catalog()
                     .get(base_model_id)
                     .map(|entry| entry.context_window)
+                    .filter(|window| *window > 0)
             })
+            .or_else(|| self.metadata_window(&route.profile, &route.model_id))
             .filter(|window| *window > 0)
+    }
+
+    /// models.dev のキャッシュが読み込み済みならそれで、なければ予備の表だけで解決した window。
+    fn metadata_window(&self, profile: &str, model_id: &str) -> Option<u64> {
+        let provider = self.provider_configs.get(profile)?;
+        let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);
+        let entry = provider
+            .models
+            .iter()
+            .find(|entry| entry.id == model_id || entry.id == base_model_id)
+            .cloned()
+            .unwrap_or_else(|| config::ModelEntryConfig::enabled(base_model_id));
+        let catalog = self
+            .metadata_catalog
+            .get()
+            .and_then(|catalog| catalog.as_deref());
+        crate::model_resolve::resolve_model_metadata(
+            &entry,
+            &self.model_presets,
+            catalog,
+            Some(profile),
+            Some(provider.provider_type),
+        )
+        .context_window
     }
 }
 
@@ -853,7 +885,8 @@ impl RoutedModel {
             pin_on_success,
             pinned_before,
         } = if summary {
-            self.resolve_summary_invocation(&router, invocation, role, messages, tools)?
+            self.resolve_summary_invocation(&router, invocation, role, messages, tools)
+                .await?
         } else {
             self.resolve_invocation_with_router(invocation, role, &router)?
         };
@@ -1930,7 +1963,8 @@ pub use live::{SwitchableModel, UnconfiguredModel};
 pub use output_limits::OutputLimitCatalogs;
 
 /// Windows fixed by configuration: `[compaction.model_overrides]`, then each model's
-/// manual or preset window. The catalog and provider listings fill in the rest.
+/// manual or preset window. The catalog, provider listings and Cursor's docs table fill
+/// in the rest, in that order, so none of them is stored here.
 fn configured_windows(config: &config::Config) -> BTreeMap<String, u64> {
     let mut windows = config.compaction.model_overrides.clone();
     for (name, profile) in &config.providers {
@@ -1942,7 +1976,12 @@ fn configured_windows(config: &config::Config) -> BTreeMap<String, u64> {
                 Some(name),
                 Some(profile.provider_type),
             );
-            if let Some(window) = resolved.context_window {
+            let fixed = matches!(
+                resolved.origin,
+                crate::model_resolve::MetadataOrigin::Manual
+                    | crate::model_resolve::MetadataOrigin::Preset
+            );
+            if let Some(window) = resolved.context_window.filter(|_| fixed) {
                 windows
                     .entry(format!("{name}/{}", entry.id))
                     .or_insert(window);

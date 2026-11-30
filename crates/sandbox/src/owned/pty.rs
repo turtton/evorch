@@ -60,7 +60,19 @@ impl OwnedPtyChild {
         command: OwnedPtyCommand,
         size: portable_pty::PtySize,
     ) -> io::Result<(Self, OwnedPtyMaster)> {
+        Self::spawn_blocking_with_cpu(ledger, kind, label, command, size, None).await
+    }
+
+    pub async fn spawn_blocking_with_cpu(
+        ledger: Option<SpawnLedger>,
+        kind: ChildKind,
+        label: Option<String>,
+        mut command: OwnedPtyCommand,
+        size: portable_pty::PtySize,
+        cpu: Option<crate::ShellCpuPlacement>,
+    ) -> io::Result<(Self, OwnedPtyMaster)> {
         super::offload(move || {
+            command.0.prepare_shell_cpu(cpu)?;
             let admission =
                 SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             admission.spawn_owned_pty(kind, label.as_deref(), &command, size)

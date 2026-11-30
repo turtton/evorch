@@ -646,7 +646,20 @@ A tool call's result reaches the model as follows:
   context as base64. They are saved as local artifact files (at most 8 per result)
   and described, for example `[audio mimeType="audio/wav"; playback unsupported;
   1234 bytes; artifact: <path>]`, or `[embedded resource uri=… mimeType=…; …; URI
-  not fetched]`. If saving fails, the note says `artifact unavailable`.
+  not fetched]`. If saving fails, the note says `artifact unavailable`; a payload
+  over the 8 MiB artifact limit is not saved partially.
+- An embedded resource's payload is kept exactly as received (a text's UTF-8
+  bytes, a blob's decoded bytes) in the shared output store, so a PDF or an
+  archive stays usable. Text is shown as `text N bytes; artifact: <path>`. When
+  the text contains credential-shaped values, `artifact:` is a separate copy of
+  the whole text with them redacted, and the exact one is named as
+  `original: <path>`; the copy takes no extra one of the 8 slots. If that copy
+  cannot be saved or cannot be made safe, the note says `text view unavailable`
+  or `text view omitted` and keeps only `original:`. A blob's `artifact:` is the
+  exact decoded bytes. The original is not access-controlled: any run of the same
+  user that can read the output store can open it, and a file read or sent without
+  being shown (for example an upload) is not redacted. See *Temporary output* in
+  `harness-reliability.md`.
 - A `resource_link` is a reference only: its name and URI (each bounded to 512
   bytes) are shown as `[resource_link …; reference only; not fetched]`. evorch
   never fetches the URI.

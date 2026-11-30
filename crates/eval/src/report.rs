@@ -1177,6 +1177,7 @@ async fn cached_or_judge<T: Serialize + DeserializeOwned>(
 }
 
 pub(crate) fn clip(text: &str, limit: usize) -> String {
+    let text = &crate::safe::text(text);
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!(
             "{}\n[... truncated: {} of {} characters shown ...]",
@@ -1189,6 +1190,7 @@ pub(crate) fn clip(text: &str, limit: usize) -> String {
 }
 
 fn bounded_diff(diff: &str) -> String {
+    let diff = &crate::safe::text(diff);
     if diff.len() <= DIFF_BYTES {
         return diff.to_owned();
     }
@@ -1361,7 +1363,7 @@ fn side(run: &LoadedRun, focus: &Focus<'_>) -> serde_json::Value {
         ),
         "delegated_outputs": delegated_outputs(&run.record, focus),
         "diff": bounded_diff(&run.diff),
-        "verification": run.summary.verification,
+        "verification": crate::safe::value(&run.summary.verification),
         "checks": checks_view(run),
         "metrics": compact_metrics(&run.summary.metrics),
         "cost": cost_value(&run.summary.cost),

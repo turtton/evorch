@@ -200,6 +200,10 @@ descriptors 0, 1 and 2 closed starts the representative selections (all pipes,
 
 - OwnedCommand is target configuration, not a raw Command wrapper/conversion.
   Linux owners never accept raw Commands, arbitrary pre_exec hooks or bare PGIDs.
+  The typed shell path may attach CPU policy prepared on the blocking thread
+  before admission. The sandbox-owned placement callback is invoked only with
+  the authenticated pre-Commit helper, and management children are deadline
+  bounded, unregistered and joined synchronously.
 - Linux always requires a verified guard, with or without ledger registration.
   Non-Linux adapters keep the existing backend, without a new D-7 claim.
 - Raw target status/errno and direct stdio handles are retained. Helper status 0

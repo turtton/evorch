@@ -70,6 +70,10 @@ pub async fn run(cell: &str) -> io::Result<()> {
         .env("HOME", &root)
         .env("XDG_STATE_HOME", dir.sockets().join("state"))
         .env("XDG_RUNTIME_DIR", dir.sockets())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("B3_TEST_KEY", "offline-key")
         .current_dir(&project)

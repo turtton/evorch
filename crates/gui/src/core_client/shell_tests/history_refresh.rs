@@ -1,6 +1,16 @@
 //! First history pages belong to a projection, not to a one-off selection event.
 use super::*;
+use crate::core_client::cache::Cache;
 use egui_kittest::kittest::NodeT;
+use workbench_protocol::{
+    events::{EventEnvelope, UiEvent},
+    ids::{PageCursor, SubscriptionId},
+    namespaces::ConversationEvent,
+};
+
+const OLD_REPLY: &str = "Reply from the previous cut";
+const WHITESPACE_CODE: &str = " \n\t\u{2003}";
+const CODE_COPY: &str = "🗐";
 
 fn first_pages(actions: &[Action], id: &str) -> usize {
     actions
@@ -13,20 +23,55 @@ fn first_pages(actions: &[Action], id: &str) -> usize {
 }
 
 fn new_session(screen: &Screen) {
-    let mut snapshot = populated().cache;
-    snapshot.history.clear();
-    snapshot.history_not_asked("thr-1");
-    snapshot.older.clear();
-    screen.shared.lock().unwrap().begin_session(
-        snapshot,
-        Capability::IMPLEMENTED.to_vec(),
-        &[],
-        Vec::new(),
+    replace_with_snapshot(screen, |_| {});
+}
+
+pub(super) fn replace_with_snapshot(screen: &Screen, patch: impl FnOnce(&mut Cache)) {
+    let mut shared = screen.shared.lock().unwrap();
+    let mut snapshot = Cache::default();
+    snapshot.projects.clone_from(&shared.cache.projects);
+    snapshot.threads.clone_from(&shared.cache.threads);
+    snapshot.runs.clone_from(&shared.cache.runs);
+    snapshot.questions.clone_from(&shared.cache.questions);
+    snapshot.approvals.clone_from(&shared.cache.approvals);
+    snapshot.at(EventCursor {
+        core_epoch: InstanceEpoch(shared.projection + 2),
+        sequence: Sequence(0),
+    });
+    patch(&mut snapshot);
+    shared.begin_session(snapshot, Capability::IMPLEMENTED.to_vec(), &[], Vec::new());
+}
+
+fn page(screen: &Screen, id: &str, items: Vec<CommittedMessage>, older: bool, next: Option<&str>) {
+    screen.shared.lock().unwrap().cache.history_page(
+        id,
+        Page {
+            items,
+            next_cursor: next.map(|c| PageCursor::new(c).unwrap()),
+            snapshot_revision: Revision(1),
+        },
+        older,
     );
 }
 
+fn shows(screen: &Screen, label: &str) -> bool {
+    screen.harness.query_by_label(label).is_some()
+}
+
+fn commit(cache: &mut Cache, message: CommittedMessage) {
+    assert!(cache.event(EventEnvelope {
+        subscription_id: SubscriptionId::new("sub").unwrap(),
+        cursor: EventCursor {
+            sequence: Sequence(1),
+            ..cache.cursor().unwrap()
+        },
+        caused_by_request_id: None,
+        event: UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),
+    }));
+}
+
 #[test]
-fn reconnect_and_resync_read_the_selected_history_once_and_restore_the_conversation() {
+fn reconnect_and_resync_keep_the_old_transcript_until_the_first_page_arrives() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.settle();
     screen.shared.lock().unwrap().drafts.insert(
@@ -37,18 +82,31 @@ fn reconnect_and_resync_read_the_selected_history_once_and_restore_the_conversat
             ..Default::default()
         },
     );
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
     screen.settle();
+    let mut visible_reply = OLD_REPLY;
     for _ in 0..2 {
         screen.shared.lock().unwrap().connected = false;
         new_session(&screen); // Both reconnect and in-session resync replace the cut.
-        // A committed event delivered around the snapshot must not suppress
-        // reading the earlier messages that the projection never contains.
-        screen.shared.lock().unwrap().cache.history.insert(
-            "thr-1".into(),
-            vec![message(2, "assistant", "New live event")],
-        );
+        {
+            let shared = screen.shared.lock().unwrap();
+            assert!(
+                shared.cache.history.is_empty(),
+                "no old rows in the fresh cut"
+            );
+        }
         let asked = screen.settle();
         assert_eq!(first_pages(&asked, "thr-1"), 1);
+        assert!(
+            shows(&screen, visible_reply),
+            "the last displayed cut still shows"
+        );
         assert_eq!(first_pages(&screen.settle(), "thr-1"), 0);
         screen.shared.lock().unwrap().cache.history_page(
             "thr-1",
@@ -64,9 +122,11 @@ fn reconnect_and_resync_read_the_selected_history_once_and_restore_the_conversat
             false,
         );
         screen.settle();
-        screen
-            .harness
-            .get_by_label("Recovered conversation from the core");
+        if visible_reply == OLD_REPLY {
+            assert!(!shows(&screen, OLD_REPLY));
+        }
+        visible_reply = "Recovered conversation from the core";
+        screen.harness.get_by_label(visible_reply);
         assert_eq!(
             screen.harness.state().selected.as_ref().unwrap().as_str(),
             "thr-1"
@@ -76,6 +136,453 @@ fn reconnect_and_resync_read_the_selected_history_once_and_restore_the_conversat
             "keep this unsent draft"
         );
     }
+}
+
+#[test]
+fn a_commit_delivered_with_the_snapshot_replaces_held_rows_without_delaying_the_first_read() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, OLD_REPLY));
+
+    replace_with_snapshot(&screen, |cache| {
+        commit(cache, message(2, "assistant", "New committed reply"));
+    });
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, "New committed reply"));
+    assert!(!shows(&screen, OLD_REPLY));
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 0);
+}
+
+#[test]
+fn whitespace_only_commits_do_not_replace_held_rows_while_more_history_can_arrive() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
+
+    let blank = message(2, "assistant", WHITESPACE_CODE);
+    commit(&mut screen.shared.lock().unwrap().cache, blank.clone());
+    screen.settle();
+    assert!(
+        shows(&screen, OLD_REPLY),
+        "a blank event has no visible reply"
+    );
+
+    page(&screen, "thr-1", vec![blank], false, Some("more"));
+    let actions = screen.settle();
+    assert!(shows(&screen, OLD_REPLY), "the newest page is still blank");
+    assert_eq!(
+        actions
+            .iter()
+            .filter(
+                |action| matches!(action, Action::History(t, None, true) if t.as_str() == "thr-1")
+            )
+            .count(),
+        1
+    );
+    page(
+        &screen,
+        "thr-1",
+        vec![message(
+            1,
+            "assistant",
+            "Visible reply from an earlier page",
+        )],
+        true,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Visible reply from an earlier page"));
+    assert!(!shows(&screen, OLD_REPLY));
+}
+
+#[test]
+fn whitespace_code_block_in_the_old_cut_stays_visible_and_read_only() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", WHITESPACE_CODE)],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(
+        !screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, CODE_COPY),
+        "the old code block must not disappear"
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    page(&screen, "thr-1", vec![], false, None);
+    screen.settle();
+    assert!(!shows(&screen, CODE_COPY));
+}
+
+#[test]
+fn consecutive_resyncs_hold_the_cut_showing_a_code_block_when_the_earlier_cut_was_empty() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(&screen, "thr-1", vec![], false, None);
+    screen.settle();
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(!shows(&screen, CODE_COPY));
+
+    commit(
+        &mut screen.shared.lock().unwrap().cache,
+        message(1, "assistant", WHITESPACE_CODE),
+    );
+    screen.settle();
+    assert!(
+        !screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, CODE_COPY),
+        "the intermediate cut was showing a code block"
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label(CODE_COPY)
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn a_running_tool_card_alone_holds_the_transcript_during_refresh() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(&screen, "thr-1", vec![], false, None);
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .live_tools
+        .start(view(json!({
+            "thread": "thr-1", "run": "run-1", "call_id": "running",
+            "tool_name": "shell", "input_summary": "Call without a committed row", "elapsed_ms": 0,
+        })));
+    screen.settle();
+    assert!(shows(&screen, "Call without a committed row"));
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, "Call without a committed row"));
+
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", "Reply after the call")],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Reply after the call"));
+    assert!(!shows(&screen, "Call without a committed row"));
+}
+
+#[test]
+fn old_rows_survive_a_subagent_only_page_and_another_resync_until_a_root_row_arrives() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    let subagent: RunSummary = view(json!({
+        "id": "subagent", "thread": "thr-1", "parent_run": "run-1", "role": "worker",
+        "phase": "done", "revision": "3"
+    }));
+    let mut subagent_reply = message(3, "assistant", "Only in the run tab");
+    subagent_reply.run = subagent.id.clone();
+    replace_with_snapshot(&screen, |cache| {
+        cache.runs.insert("subagent".into(), subagent);
+    });
+    for cut in 0..2 {
+        assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+        page(
+            &screen,
+            "thr-1",
+            vec![subagent_reply.clone()],
+            false,
+            Some("more"),
+        );
+        let asked = screen.settle();
+        assert!(
+            shows(&screen, OLD_REPLY),
+            "cut {cut}, first page contained only a subagent"
+        );
+        assert!(!shows(&screen, "Only in the run tab"));
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|a| matches!(a, Action::History(t, None, true) if t.as_str() == "thr-1"))
+                .count(),
+            1
+        );
+        assert!(
+            !screen
+                .settle()
+                .iter()
+                .any(|a| matches!(a, Action::History(..)))
+        );
+        if cut == 0 {
+            // The latest visible cut is still the original one, not the first replacement.
+            new_session(&screen);
+        }
+    }
+    page(
+        &screen,
+        "thr-1",
+        vec![message(0, "assistant", "Older root reply in new cut")],
+        true,
+        None,
+    );
+    screen.settle();
+    assert!(!shows(&screen, OLD_REPLY));
+    assert!(shows(&screen, "Older root reply in new cut"));
+}
+
+#[test]
+fn switching_selection_during_reads_uses_the_old_rows_of_the_current_thread() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let visits = [
+        ("thr-1", "Fix login redirect"),
+        ("thr-2", "Refactor storage writer"),
+        ("thr-6", "Rebuild the search index"),
+        ("thr-7", "Migrate the lane table"),
+    ];
+    for (id, title) in visits {
+        let mut row = message(1, "assistant", &format!("Old reply: {title}"));
+        row.thread = ThreadId::new(id).unwrap();
+        page(&screen, id, vec![row], false, None);
+    }
+    screen.settle();
+    new_session(&screen);
+    for (index, (id, title)) in visits.into_iter().enumerate() {
+        if index != 0 {
+            screen.harness.get_by_label(title).click();
+        }
+        assert_eq!(first_pages(&screen.settle(), id), 1, "first read for {id}");
+        screen.harness.run_steps(2);
+        assert!(shows(&screen, &format!("Old reply: {title}")), "{id}");
+    }
+    // A late answer for the original selection must not end the current hold.
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", "Reply to the original read")],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Old reply: Migrate the lane table"));
+    assert!(!shows(&screen, "Reply to the original read"));
+    let mut row = message(1, "assistant", "Reply for the current selection");
+    row.thread = ThreadId::new("thr-7").unwrap();
+    page(&screen, "thr-7", vec![row], false, None);
+    screen.settle();
+    assert!(!shows(&screen, "Old reply: Migrate the lane table"));
+    assert!(shows(&screen, "Reply for the current selection"));
+}
+
+#[test]
+fn consecutive_resyncs_hold_the_new_selection_as_soon_as_its_page_arrives() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
+
+    screen
+        .harness
+        .get_by_label("Refactor storage writer")
+        .click();
+    assert_eq!(first_pages(&screen.settle(), "thr-2"), 1);
+    screen.harness.run_steps(2);
+    assert!(!shows(&screen, OLD_REPLY));
+    let mut row = message(1, "assistant", "Reply received by the intermediate cut");
+    row.thread = ThreadId::new("thr-2").unwrap();
+    page(&screen, "thr-2", vec![row], false, None);
+    // The actor can replace a cut again before the view observes its latest page.
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-2"), 1);
+    assert!(shows(&screen, "Reply received by the intermediate cut"));
+
+    let mut row = message(1, "assistant", "Reply received by the latest cut");
+    row.thread = ThreadId::new("thr-2").unwrap();
+    page(&screen, "thr-2", vec![row], false, None);
+    screen.settle();
+    assert!(shows(&screen, "Reply received by the latest cut"));
+    assert!(!shows(&screen, "Reply received by the intermediate cut"));
+}
+
+#[test]
+fn exhaustive_empty_history_replaces_the_old_transcript() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    replace_with_snapshot(&screen, |snapshot| {
+        snapshot.approvals.clear();
+        snapshot.questions.clear();
+    });
+    screen.settle();
+    assert!(shows(&screen, OLD_REPLY));
+    page(&screen, "thr-1", vec![], false, Some("still-reading"));
+    assert!(
+        screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(_, None, true)))
+    );
+    assert!(shows(&screen, OLD_REPLY));
+    page(&screen, "thr-1", vec![], true, None);
+    screen.settle();
+    assert!(!shows(&screen, OLD_REPLY));
+    assert!(shows(&screen, "Start the conversation"));
+}
+
+#[test]
+fn failed_older_history_replaces_the_old_transcript_without_automatically_retrying() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.settle();
+    new_session(&screen);
+    screen.settle();
+    page(&screen, "thr-1", vec![], false, Some("more"));
+    assert!(
+        screen.settle().iter().any(
+            |a| matches!(a, Action::History(thread, None, true) if thread.as_str() == "thr-1")
+        )
+    );
+    assert!(shows(&screen, OLD_REPLY));
+    screen.shared.lock().unwrap().cache.older_failed("thr-1");
+    assert!(
+        !screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(..)))
+    );
+    assert!(!shows(&screen, OLD_REPLY));
+    assert!(shows(&screen, "Could not read earlier messages"));
+}
+
+#[test]
+fn held_rows_cannot_request_bodies_but_the_new_question_can_be_answered() {
+    use workbench_protocol::{
+        commands::Command,
+        ids::BodyId,
+        namespaces::QuestionsCommand,
+        views::{BodyRef, MessageContent},
+        wire::ByteOffset,
+    };
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let body = BodyId::new("unread").unwrap();
+    let mut unloaded = message(2, "assistant", "");
+    unloaded.content = MessageContent::Body(BodyRef {
+        body_id: body.clone(),
+        total_bytes: ByteOffset(20480),
+    });
+    let body_reads = |actions: &[Action]| {
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Body(id) if id == &body))
+            .count()
+    };
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY), unloaded.clone()],
+        false,
+        None,
+    );
+    assert_eq!(body_reads(&screen.settle()), 1);
+    replace_with_snapshot(&screen, |cache| {
+        let question = cache.questions.get_mut("q-1").unwrap();
+        question.title = "New question for the user".into();
+        question.routing_revision = Revision(9);
+        cache.approvals.clear();
+    });
+    assert_eq!(body_reads(&screen.settle()), 0);
+    assert!(shows(&screen, OLD_REPLY));
+    assert!(shows(&screen, "New question for the user"));
+    assert!(!shows(
+        &screen,
+        "Should an invalid `next` fall back to /home or to /?"
+    ));
+    screen.harness.get_by_label("/home").click();
+    screen.settle();
+    screen.harness.get_by_label("Send answer").click();
+    assert!(screen.settle().iter().any(|action| matches!(
+        action,
+        Action::Command {
+            command: Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)),
+            ..
+        } if answer.question_revision == Revision(9) && answer.answer == "/home"
+    )));
+
+    page(&screen, "thr-1", vec![unloaded], false, None);
+    assert_eq!(body_reads(&screen.settle()), 1);
+    assert!(!shows(&screen, OLD_REPLY));
 }
 
 #[test]
@@ -115,9 +622,17 @@ fn a_full_queue_does_not_lose_the_selected_first_page_read() {
 #[test]
 fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
     screen.settle();
     new_session(&screen);
     assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
     screen.shared.lock().unwrap().cache.history_failed("thr-1");
     assert!(
         screen
@@ -138,6 +653,7 @@ fn a_failed_first_page_offers_retry_and_a_new_projection_retries_it_once() {
     screen
         .harness
         .get_by_label("Could not read this conversation's history");
+    assert!(!shows(&screen, OLD_REPLY));
     assert!(
         screen
             .harness

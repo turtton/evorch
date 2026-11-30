@@ -30,11 +30,11 @@ impl JobRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.completion.is_none() || !state.teardown_confirmed {
+        if state.completion.is_none() || state.teardown != super::Teardown::Confirmed {
             return Err(invalid("shell process teardown is not confirmed"));
         }
         let snapshot = job.observation_locked(&state);
-        let (result, _) = job.snapshot_locked(&mut state, 0, false, false);
+        let (result, _) = job.snapshot_locked(&mut state, 0, false, None, false);
         Ok(crate::ShellJobResult { snapshot, result })
     }
     pub(in crate::tools::shell) fn acknowledge_result(
@@ -46,7 +46,7 @@ impl JobRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.completion.is_none() || !state.teardown_confirmed {
+        if state.completion.is_none() || state.teardown != super::Teardown::Confirmed {
             return Err(invalid("cannot acknowledge an unreaped shell job"));
         }
         state.observed = true;
@@ -125,7 +125,7 @@ impl Job {
             },
             exit_code: state.completion.as_ref().and_then(|c| c.exit_code),
             observed: state.observed,
-            teardown_confirmed: state.teardown_confirmed,
+            teardown_confirmed: state.teardown == super::Teardown::Confirmed,
         }
     }
 

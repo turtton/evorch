@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_INVOCATION_ROOT_BYTES: usize = 4096;
 /// Most bytes of a run's final text an [`InvocationView`] carries.
 pub const MAX_INVOCATION_FINAL_BYTES: usize = 64 * 1024;
+/// The most bytes of an [`InvocationView::detail`].
+pub const MAX_INVOCATION_DETAIL_BYTES: usize = MAX_TITLE_BYTES * 4;
 
 /// The role the invocation's run takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -177,7 +179,7 @@ impl InvocationView {
             check_bytes("final_text", text, MAX_INVOCATION_FINAL_BYTES, true)?;
         }
         if let Some(detail) = &self.detail {
-            check_bytes("detail", detail, MAX_TITLE_BYTES * 4, true)?;
+            check_bytes("detail", detail, MAX_INVOCATION_DETAIL_BYTES, true)?;
         }
         Ok(())
     }

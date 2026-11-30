@@ -165,7 +165,7 @@ impl ToolResult {
         self.agent_capture = capture.map(Box::new);
     }
 
-    pub(crate) fn note_agent_omission(&mut self, omitted: bool) {
+    pub fn note_agent_omission(&mut self, omitted: bool) {
         self.agent_body_omitted |= omitted;
     }
 

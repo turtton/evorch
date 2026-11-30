@@ -61,9 +61,20 @@ impl Draft {
     }
 }
 
+enum TranscriptCut {
+    Live,
+    // The previous cut can still serve a different selection until this read settles.
+    LiveWhileReading,
+    Held(Option<transcript::branching::Pull>),
+}
+
 #[derive(Default)]
 pub struct Shared {
     pub cache: cache::Cache,
+    /// The last displayable cut, owned separately while a replacement transcript loads.
+    pub previous_transcript: Option<cache::Cache>,
+    /// The screen's selection, kept under the projection lock for cut replacement.
+    pub selected_thread: Option<ThreadId>,
     pub drafts: BTreeMap<String, Draft>,
     pub attachment_drafts: BTreeMap<String, Vec<ClientAttachmentDraft>>,
     /// The new conversation each project has open and not yet sent: a thread id made
@@ -189,6 +200,20 @@ impl Shared {
         self.status_detail = None;
     }
 
+    fn transcript_cut(&self, thread: &ThreadId) -> TranscriptCut {
+        use transcript::HistoryArrival;
+        let Some(previous) = &self.previous_transcript else {
+            return TranscriptCut::Live;
+        };
+        match transcript::history_arrival(&self.cache, thread) {
+            HistoryArrival::Settled => TranscriptCut::Live,
+            HistoryArrival::Reading(pull) if transcript::has_thread_rows(previous, thread) => {
+                TranscriptCut::Held(pull)
+            }
+            HistoryArrival::Reading(_) => TranscriptCut::LiveWhileReading,
+        }
+    }
+
     /// Replace a disposable cut without discarding human input or uncertainty.
     pub fn replace_projection(&mut self, cache: cache::Cache) {
         if self.cache.cursor().is_some()
@@ -203,7 +228,14 @@ impl Shared {
                 }
             }
         }
-        self.cache = cache;
+        let showing_held = self
+            .selected_thread
+            .as_ref()
+            .is_some_and(|thread| matches!(self.transcript_cut(thread), TranscriptCut::Held(_)));
+        let previous = std::mem::replace(&mut self.cache, cache);
+        if !showing_held {
+            self.previous_transcript = self.selected_thread.is_some().then_some(previous);
+        }
         self.projection += 1;
     }
 }
@@ -392,6 +424,11 @@ impl CoreClientScreen {
         project: Option<ProjectId>,
         selected: Option<ThreadId>,
     ) -> Self {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_thread
+            .clone_from(&selected);
         Self {
             shared,
             actions,
@@ -478,10 +515,10 @@ impl CoreClientScreen {
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
                 .collect(),
-            opened_lanes: shared
+            closed_lanes: shared
                 .features
                 .workspace()
-                .map(|workspace| workspace.opened_lanes())
+                .map(|workspace| workspace.closed_lanes())
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
@@ -593,9 +630,9 @@ impl CoreClientScreen {
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
-            workspace.restore_opened_lanes(
+            workspace.restore_closed_lanes(
                 state
-                    .opened_lanes
+                    .closed_lanes
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
@@ -784,6 +821,7 @@ fn apply_navigation(
     if previous.0 != *project || previous.1 != *selected {
         shared.conversation_selection_epoch += 1;
     }
+    shared.selected_thread.clone_from(selected);
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }
@@ -1204,6 +1242,11 @@ impl CoreClientScreen {
             .collect();
         let mut frame = {
             let s = &mut *shared;
+            let held_transcript = selection
+                .thread
+                .as_ref()
+                .filter(|thread| matches!(s.transcript_cut(thread), TranscriptCut::Held(_)))
+                .and(s.previous_transcript.as_ref());
             let view = FeatureView {
                 connected: s.connected,
                 capabilities: &s.capabilities,
@@ -1223,6 +1266,7 @@ impl CoreClientScreen {
                 conversation: &mut self.conversation,
                 io: conversation::ConversationIo {
                     cache: &s.cache,
+                    held_transcript,
                     connected: s.connected,
                     drafts: &mut s.drafts,
                     attachment_drafts: &s.attachment_drafts,
@@ -1384,20 +1428,28 @@ impl CoreClientScreen {
         if save_now {
             self.save_with(&shared, true);
         }
-        if shared.connected {
-            if let Some(thread) = &self.selected
-                && shared.cache.want_history(thread.as_str())
-                && shared.cache.threads.contains_key(thread.as_str())
-            {
-                enqueue(
-                    &self.actions,
-                    &mut shared,
-                    Action::History(thread.clone(), None, false),
-                );
-                if shared.cache.want_history(thread.as_str()) {
-                    ui.ctx().request_repaint();
-                }
+        if shared.connected
+            && let Some(thread) = &self.selected
+            && shared.cache.want_history(thread.as_str())
+            && shared.cache.threads.contains_key(thread.as_str())
+        {
+            enqueue(
+                &self.actions,
+                &mut shared,
+                Action::History(thread.clone(), None, false),
+            );
+            if shared.cache.want_history(thread.as_str()) {
+                ui.ctx().request_repaint();
             }
+        }
+        let cut = self
+            .selected
+            .as_ref()
+            .map_or(TranscriptCut::Live, |thread| shared.transcript_cut(thread));
+        if matches!(cut, TranscriptCut::Live) {
+            shared.previous_transcript = None;
+        }
+        if shared.connected {
             // A tab drawn reads its run's history, and so does one whose history a new
             // session's projection (a reconnect or resync) lacks. A window opened on
             // many subagents asks a few per frame, so the client's queue keeps room for
@@ -1414,18 +1466,24 @@ impl CoreClientScreen {
                     reads += 1;
                 }
             }
-            if let Some(thread) = &self.selected
-                && shared.cache.read_older_for_roots(thread.as_str())
-            {
-                let action = Action::History(thread.clone(), None, true);
-                enqueue(&self.actions, &mut shared, action);
-            }
-            // A branch shows its parent's rows through the branch point: the pages that hold
-            // them are read as the view needs them.
-            if let Some(thread) = &self.selected
-                && let Some(pull) = transcript::branching::pull(&shared.cache, thread)
-            {
-                enqueue(&self.actions, &mut shared, pull.action());
+            if let Some(thread) = &self.selected {
+                if let TranscriptCut::Held(pull) = cut {
+                    // The held rows can't drive near-top reads for the new cut.
+                    if let Some(pull) = pull {
+                        enqueue(&self.actions, &mut shared, pull.action());
+                        ui.ctx().request_repaint(); // Retry next frame if the queue was full.
+                    }
+                } else {
+                    if shared.cache.read_older_for_roots(thread.as_str()) {
+                        let action = Action::History(thread.clone(), None, true);
+                        enqueue(&self.actions, &mut shared, action);
+                    }
+                    // A branch shows its parent's rows through the branch point: the pages that
+                    // hold them are read as the view needs them.
+                    if let Some(pull) = transcript::branching::pull(&shared.cache, thread) {
+                        enqueue(&self.actions, &mut shared, pull.action());
+                    }
+                }
             }
             if shared
                 .features

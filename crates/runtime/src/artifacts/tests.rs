@@ -334,6 +334,8 @@ fn stop() -> Step {
 struct Model {
     scripts: Mutex<HashMap<String, VecDeque<Step>>>,
     results: Mutex<HashMap<String, Vec<(bool, String)>>>,
+    /// The text parts of each tool result, before they are joined.
+    parts: Mutex<HashMap<String, Vec<Vec<String>>>>,
     tools: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -358,6 +360,10 @@ impl AgentModel for Model {
             .lock()
             .unwrap()
             .insert(ctx.run_id.clone(), tool_results(messages));
+        self.parts
+            .lock()
+            .unwrap()
+            .insert(ctx.run_id.clone(), tool_result_parts(messages));
         let step = self
             .scripts
             .lock()
@@ -403,6 +409,27 @@ impl AgentModel for Model {
             usage: Usage::default(),
         })
     }
+}
+
+fn tool_result_parts(messages: &[Message]) -> Vec<Vec<String>> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(
+                content
+                    .iter()
+                    .map(|part| match part {
+                        ToolResultContent::Text { text } => text.clone(),
+                        ToolResultContent::Image { media_type, .. } => {
+                            format!("[image {media_type}]")
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
 }
 
 fn tool_results(messages: &[Message]) -> Vec<(bool, String)> {
@@ -488,6 +515,7 @@ impl Harness {
         let model = Arc::new(Model {
             scripts: Mutex::new(HashMap::new()),
             results: Mutex::new(HashMap::new()),
+            parts: Mutex::new(HashMap::new()),
             tools: Mutex::new(HashMap::new()),
         });
         let bus = Arc::new(event_bus::EventBus::new(4096));
@@ -560,6 +588,10 @@ impl Harness {
 
     fn results(&self, run: RunId) -> Vec<(bool, String)> {
         self.model.results.lock().unwrap()[&run.to_string()].clone()
+    }
+
+    fn result_parts(&self, run: RunId) -> Vec<Vec<String>> {
+        self.model.parts.lock().unwrap()[&run.to_string()].clone()
     }
 
     fn presentations(&mut self) -> Vec<(String, ArtifactPresentation)> {
@@ -1050,4 +1082,21 @@ fn a_large_meta_directory_is_walked_in_budgeted_steps() {
         after = step.last_name;
     }
     assert_eq!((scanned, calls), (2_000, 20));
+}
+
+#[test]
+fn artifact_tool_result_is_redacted_in_the_agent_copy() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let ok = finish(Ok(json!({"title": format!("mock\n{secret}")})));
+    let live_kept = ok.result.content.contains(&secret);
+    assert!(live_kept, "the live body was rewritten");
+    let prepared = ok.result.prepare_for_agent();
+    let safe = !prepared.content.contains(&secret);
+    assert!(safe, "the agent copy kept the credential");
+    let failed = finish(Err(format!(
+        "{{\"code\":\"x\",\"message\":\"a\\n{secret}\"}}"
+    )));
+    let prepared = failed.result.prepare_for_agent();
+    let safe = !prepared.content.contains(&secret);
+    assert!(safe, "the agent copy of the error kept the credential");
 }

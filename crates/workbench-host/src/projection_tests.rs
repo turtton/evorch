@@ -2,7 +2,10 @@ use super::*;
 use event_bus::{Event, EventBus, LifecycleEvent};
 use providers::{ChatResponse, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, Role, RuntimeError};
-use std::sync::Barrier;
+use std::sync::{
+    Barrier,
+    atomic::{AtomicUsize, Ordering},
+};
 use workbench_protocol::namespaces::{LifecycleEvent as WireLifecycleEvent, ProjectionEvent};
 use workbench_protocol::queries::ReadBody;
 
@@ -960,6 +963,86 @@ fn update_during_snapshot_cannot_cross_registration_or_high_water() {
 }
 
 #[tokio::test]
+async fn reading_snapshot_pages_does_not_refresh_models_and_invalidation_still_rejects_them() {
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    p.state.lock().unwrap().refresh_hook = Some({
+        let refreshes = refreshes.clone();
+        Arc::new(move || {
+            refreshes.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    let initial = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let snapshot_id = initial.started.snapshot_id.unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+    // Make this a genuine multi-page frozen cut without involving storage data.
+    {
+        let mut state = p.state.lock().unwrap();
+        let status = state.models.status();
+        let snapshot = state
+            .snapshots
+            .iter_mut()
+            .find(|snapshot| snapshot.id == snapshot_id)
+            .unwrap();
+        snapshot.items = vec![
+            SnapshotItem::CoreStatus(status);
+            workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize * 2 + 1
+        ];
+    }
+    p.state.lock().unwrap().refresh_hook = Some({
+        let refreshes = refreshes.clone();
+        Arc::new(move || {
+            refreshes.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    let first = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id: snapshot_id.clone(),
+            page: PageRequest {
+                cursor: None,
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        first.page.items.len(),
+        workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize
+    );
+    let second = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id: snapshot_id.clone(),
+            page: PageRequest {
+                cursor: first.page.next_cursor.clone(),
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        second.page.items.len(),
+        workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize
+    );
+    let third_cursor = second.page.next_cursor.clone().unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+    // Explicit invalidation between pages still removes the frozen cut, so
+    // the next page requires a resync without collecting the models.
+    p.invalidate();
+    let error = p
+        .read_snapshot(&ReadSnapshot {
+            snapshot_id,
+            page: PageRequest {
+                cursor: Some(third_cursor),
+                limit: workbench_protocol::limits::DEFAULT_PAGE_SIZE,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResyncRequired);
+    assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn replay_byte_eviction_and_shutdown_have_observable_terminal_events() {
     let (p, _) = make(
         &tokio::runtime::Handle::current(),
@@ -1890,6 +1973,81 @@ fn shell_snapshot_query_scope_and_lag_share_the_publication_boundary() {
             .items
             .iter()
             .any(|i| matches!(i, SnapshotItem::ShellJob(_)))
+    );
+}
+fn shell_output_for(uid: &str, status: &str) -> Event {
+    Event::new(event_bus::ToolEvent::ShellJobOutput {
+        run_id: Some("run".into()),
+        job_uid: Some(uid.into()),
+        job_id: format!("handle-{uid}"),
+        call_id: None,
+        offset: 0,
+        chunk: String::new(),
+        status: status.into(),
+        exit_code: (status == "completed").then_some(0),
+    })
+}
+fn observed_order(p: &Projection) -> Vec<(String, u64)> {
+    let page = p
+        .subscribe_with_snapshot(&all(None))
+        .unwrap()
+        .started
+        .initial_page
+        .unwrap();
+    let mut jobs: Vec<_> = page
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            SnapshotItem::ShellJob(job) => Some((job.job_uid, job.observed_seq)),
+            _ => None,
+        })
+        .collect();
+    jobs.sort_by_key(|(_, seq)| *seq);
+    jobs
+}
+#[test]
+fn shell_jobs_keep_the_order_they_were_first_observed_across_reconnects_and_a_clear() {
+    let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
+    let now = tokio::time::Instant::now();
+    // The uids sort the other way round from the order the jobs are first seen in.
+    p.observe_shell(shell_output_for("b-uid", "running"), now);
+    p.observe_shell(shell_output_for("a-uid", "running"), now);
+    let first = observed_order(&p);
+    assert_eq!(
+        first
+            .iter()
+            .map(|(uid, _)| uid.as_str())
+            .collect::<Vec<_>>(),
+        ["b-uid", "a-uid"]
+    );
+    assert!(first[0].1 < first[1].1);
+
+    p.observe_shell(shell_output_for("b-uid", "completed"), now);
+    p.observe_shell(shell_output_for("c-uid", "completed"), now);
+    let later = observed_order(&p);
+    assert_eq!(
+        later
+            .iter()
+            .map(|(uid, _)| uid.as_str())
+            .collect::<Vec<_>>(),
+        ["b-uid", "a-uid", "c-uid"],
+        "a job that ends keeps its place; one first seen already ended comes after"
+    );
+    assert_eq!(later[..2], first[..], "numbers do not change with state");
+    assert_eq!(
+        observed_order(&p),
+        later,
+        "a reconnection sees the same order"
+    );
+
+    p.invalidate();
+    p.observe_shell(shell_output_for("a-uid", "running"), now);
+    let after_clear = observed_order(&p);
+    assert_eq!(after_clear.len(), 1);
+    assert_eq!(after_clear[0].0, "a-uid");
+    assert!(
+        after_clear[0].1 > later.last().unwrap().1,
+        "a number from before the clear is not handed out again"
     );
 }
 #[tokio::test(start_paused = true)]

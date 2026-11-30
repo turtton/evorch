@@ -150,6 +150,10 @@ async fn run(cell: &str) -> io::Result<()> {
         .env("EVORCH_EXPIRY_PEER_SOCKET", &peer_socket)
         .env("EVORCH_PROCESS_GUARD_BUNDLE", &bundle)
         .env("XDG_RUNTIME_DIR", &sockets)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(&sockets),
+        )
         .env("XDG_STATE_HOME", root.path().join("state"))
         .env("XDG_CACHE_HOME", root.path().join("cache"))
         .env("TOKIO_WORKER_THREADS", "2")

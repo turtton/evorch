@@ -63,6 +63,7 @@ fn job_in(
         command: Some("make".into()),
         state,
         exit_code: None,
+        observed_seq: 0,
     }
 }
 

@@ -168,6 +168,7 @@ pub struct ToolExecutor {
     default_cwd: RwLock<Option<std::path::PathBuf>>,
     post_edit_hook: Option<Arc<dyn PostEditHook>>,
     spawn_ledger: Option<sandbox::SpawnLedger>,
+    shell_cpu: Option<sandbox::ShellCpuPlacement>,
     workspace_boundary: RwLock<Option<std::path::PathBuf>>,
     file_boundary: RwLock<Option<sandbox::SandboxBoundary>>,
     file_escalation: RwLock<Option<Arc<dyn crate::tools::shell_escalation::ShellEscalationGate>>>,
@@ -213,6 +214,7 @@ impl ToolExecutor {
             default_cwd: RwLock::new(None),
             post_edit_hook: None,
             spawn_ledger: None,
+            shell_cpu: None,
             workspace_boundary: RwLock::new(None),
             file_boundary: RwLock::new(None),
             file_escalation: RwLock::new(None),
@@ -309,6 +311,7 @@ impl ToolExecutor {
             ),
             post_edit_hook: self.post_edit_hook.clone(),
             spawn_ledger: self.spawn_ledger.clone(),
+            shell_cpu: self.shell_cpu.clone(),
             workspace_boundary: RwLock::new(
                 self.workspace_boundary
                     .read()
@@ -422,6 +425,12 @@ impl ToolExecutor {
             hook.set_spawn_ledger(ledger.clone());
         }
         self.spawn_ledger = Some(ledger);
+        self
+    }
+
+    #[must_use]
+    pub fn with_shell_cpu(mut self, placement: Option<sandbox::ShellCpuPlacement>) -> Self {
+        self.shell_cpu = placement;
         self
     }
 
@@ -1113,13 +1122,23 @@ impl ToolExecutor {
             self.emit_completed(ctx, tool_name, call_id, Err(&error));
             return Err(error);
         }
-        let outcome = match action {
-            Action::Proceed => {
+        let execute = async |args| {
+            if self.shell_cpu.is_some()
+                && let Some(shell) =
+                    (registered.tool.as_ref() as &dyn std::any::Any).downcast_ref::<Shell>()
+            {
+                shell
+                    .execute_with_cpu(ctx, args, self.shell_cpu.clone())
+                    .await
+            } else {
                 registered
                     .tool
                     .execute_with_search_provider(ctx, args, search_provider)
                     .await
             }
+        };
+        let outcome = match action {
+            Action::Proceed => execute(args).await,
             Action::Deny => {
                 return self.deny(ctx, tool_name, call_id, "policy により拒否されました");
             }
@@ -1143,12 +1162,7 @@ impl ToolExecutor {
                     })
                     .await
                 {
-                    ApprovalOutcome::Approved => {
-                        registered
-                            .tool
-                            .execute_with_search_provider(ctx, args, search_provider)
-                            .await
-                    }
+                    ApprovalOutcome::Approved => execute(args).await,
                     ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => {
                         return self.deny(ctx, tool_name, call_id, "承認要求が拒否されました");
                     }
@@ -1164,10 +1178,7 @@ impl ToolExecutor {
                 }
             }
             Action::AskOnFailure => {
-                let first = registered
-                    .tool
-                    .execute_with_search_provider(ctx, args.clone(), search_provider)
-                    .await;
+                let first = execute(args.clone()).await;
                 if !is_failure(&first) || matches!(first, Err(ToolError::ApprovalShutdown(_))) {
                     first
                 } else if let Some(gate) = &self.gate {
@@ -1189,10 +1200,7 @@ impl ToolExecutor {
                         .await
                     {
                         ApprovalOutcome::Approved => {
-                            let retry = registered
-                                .tool
-                                .execute_with_search_provider(ctx, args, search_provider)
-                                .await;
+                            let retry = execute(args).await;
                             if matches!(retry, Err(ToolError::ApprovalShutdown(_))) {
                                 Ok(first_with_interruption(
                                     first,

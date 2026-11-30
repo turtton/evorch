@@ -783,15 +783,8 @@ impl Shared {
     ) {
         let Some(callback) = callback else { return };
         if self.dialogs == Dialogs::Suppress {
-            let (accept, note) = match &kind {
-                DialogKind::Alert => (true, format!("alert {message:?} (closed)")),
-                DialogKind::Confirm => (false, format!("confirm {message:?} (dismissed)")),
-                DialogKind::Prompt { .. } => (false, format!("prompt {message:?} (dismissed)")),
-                DialogKind::BeforeUnload { .. } => {
-                    (true, "beforeunload (left the page)".to_owned())
-                }
-            };
-            self.status().suppressed_dialogs.push(note);
+            let (accept, note) = suppressed_dialog(&kind);
+            self.status().suppressed_dialogs.push(note.to_owned());
             callback.cont(accept.into(), None);
             self.notify();
             return;
@@ -809,6 +802,17 @@ impl Shared {
         lock(&self.dialog_callback).1 = None;
         self.status().dialog = None;
         self.notify();
+    }
+}
+
+/// How a suppressed dialog is settled, and the notice line that reports it.
+/// The line names the kind and what was done, never the page's own text.
+fn suppressed_dialog(kind: &DialogKind) -> (bool, &'static str) {
+    match kind {
+        DialogKind::Alert => (true, "alert (closed)"),
+        DialogKind::Confirm => (false, "confirm (dismissed)"),
+        DialogKind::Prompt { .. } => (false, "prompt (dismissed)"),
+        DialogKind::BeforeUnload { .. } => (true, "beforeunload (left the page)"),
     }
 }
 
@@ -898,5 +902,35 @@ wrap_context_menu_handler! {
                 model.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_suppressed_dialog_notice_names_the_kind_and_never_page_text() {
+        // Built at run time so the marker is not a literal in the source.
+        let marker = format!("page-{}-text", 6 * 7);
+        let kinds = [
+            DialogKind::Alert,
+            DialogKind::Confirm,
+            DialogKind::Prompt {
+                default: marker.clone(),
+            },
+            DialogKind::BeforeUnload { reload: false },
+        ];
+        let settled: Vec<(bool, &str)> = kinds.iter().map(suppressed_dialog).collect();
+        assert_eq!(
+            settled,
+            [
+                (true, "alert (closed)"),
+                (false, "confirm (dismissed)"),
+                (false, "prompt (dismissed)"),
+                (true, "beforeunload (left the page)"),
+            ]
+        );
+        assert!(settled.iter().all(|(_, note)| !note.contains(&marker)));
     }
 }

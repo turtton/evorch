@@ -209,6 +209,11 @@ impl SpawnLedger {
     pub fn is_fenced(&self) -> bool {
         self.inner.fenced.load(Ordering::Acquire)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_unconfirmed_unmanaged_cleanup(&self) {
+        children::record_unconfirmed_launch(&self.inner, false);
+    }
 }
 
 /// A spawn in progress: the fence cannot close until this is dropped.
@@ -306,7 +311,7 @@ impl Admission<'_> {
     #[cfg(target_os = "linux")]
     pub(crate) fn record_unconfirmed_owned_launch(&self) {
         if let Some(ledger) = self.ledger() {
-            children::record_unconfirmed_launch(&ledger.inner);
+            children::record_unconfirmed_launch(&ledger.inner, true);
         }
     }
 

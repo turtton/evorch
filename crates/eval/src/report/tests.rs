@@ -2035,3 +2035,54 @@ async fn a_role_whose_runs_do_not_fix_one_model_cannot_be_told_from_a_fallback()
         assert_eq!(held, ["candidate-1"]);
     }
 }
+
+#[test]
+fn judge_excerpts_protect_a_credential_before_the_cut_can_split_it() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let text = format!("{} {secret}", "p".repeat(10));
+    let shown = clip(&text, 14);
+    let safe = !shown.contains("AKI");
+    assert!(safe, "the cut left the head of a credential");
+    let diff = format!("{} {secret}", "d".repeat(DIFF_BYTES - 7));
+    let shown = bounded_diff(&diff);
+    let safe = !shown.contains("AKIA");
+    assert!(safe, "the diff cut left the head of a credential");
+}
+
+#[test]
+fn judge_excerpts_without_a_credential_are_unchanged() {
+    assert!(clip("short", 10) == "short");
+    assert!(clip("abcdef", 3).starts_with("abc\n[... truncated: 3 of 6"));
+}
+
+#[tokio::test]
+async fn judge_payload_protects_the_verification_output_by_its_decoded_value() {
+    // Given: a candidate whose verification output holds a credential after a newline.
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let fixture = Fixture::new(Some("the worker ignored the failing test"), CONFIG);
+    let outcome_file = fixture
+        .dir()
+        .join("runs/candidate-1")
+        .join(output::OUTCOME_FILE);
+    let mut outcome: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&outcome_file).unwrap()).unwrap();
+    outcome["verification"]["stderr_tail"] = serde_json::json!(format!("trace\n{secret}"));
+    std::fs::write(&outcome_file, outcome.to_string()).unwrap();
+    let deps = fixture.deps(judge_answers()).await;
+
+    // When: the directory is reported and the judge payloads are read back.
+    report(fixture.args(false), &deps).await.unwrap();
+
+    // Then: no judge request carries the credential, and the output is otherwise kept.
+    let requests = fixture.judge_requests();
+    assert!(!requests.is_empty(), "no judge request was made");
+    for request in &requests {
+        let safe = !request.to_string().contains(&secret);
+        assert!(safe, "a judge request carried the credential");
+    }
+    let kept = requests.iter().any(|request| {
+        request["A"]["verification"]["stderr_tail"].is_string()
+            || request["B"]["verification"]["stderr_tail"].is_string()
+    });
+    assert!(kept, "the verification output was dropped");
+}

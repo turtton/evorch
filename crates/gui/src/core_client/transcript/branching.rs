@@ -89,6 +89,21 @@ pub(in crate::core_client) fn is_branch(cache: &Cache, thread: &ThreadId) -> boo
     origin_of(cache, thread).is_some()
 }
 
+/// The snapshot can rule out inheritance before any history pages arrive.
+pub(in crate::core_client) fn unavailable_ancestry<'a>(
+    cache: &'a Cache,
+    mut thread: &'a ThreadId,
+) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(origin) = origin_of(cache, thread) {
+        thread = &origin.parent_thread;
+        if !cache.threads.contains_key(thread.as_str()) || !visited.insert(thread) {
+            return true;
+        }
+    }
+    false
+}
+
 fn own<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a CommittedMessage> {
     cache
         .history

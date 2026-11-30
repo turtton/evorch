@@ -8,9 +8,11 @@ use sha2::{Digest, Sha256};
 mod delivery;
 mod guards;
 mod recovery;
+mod user_answers;
 pub(crate) use delivery::*;
 pub(crate) use guards::*;
 pub(crate) use recovery::*;
+pub(crate) use user_answers::unreceived_user_answers;
 
 fn transaction(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     Ok(Transaction::new_unchecked(

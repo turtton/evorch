@@ -1,8 +1,50 @@
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+};
 
 use crate::{AgentRuntime, ExecutionPolicy, Role};
 
+pub(crate) enum ShellCpuBinding {
+    RunProject(Arc<sandbox::ShellCpuBudget>),
+    FixedProject(sandbox::ShellCpuPlacement),
+}
+
 impl AgentRuntime {
+    /// Product-only budget; replacing live sandbox settings cannot replace it.
+    #[must_use]
+    pub fn with_shell_cpu_budget(self, budget: Arc<sandbox::ShellCpuBudget>) -> Self {
+        let _ = self
+            .shared
+            .shell_cpu_budget
+            .set(ShellCpuBinding::RunProject(budget));
+        self
+    }
+
+    /// Eval replays run inside temporary clones. Their shell quota follows
+    /// the source project, so replay iterations cannot each get a new budget.
+    #[must_use]
+    pub fn with_replay_shell_cpu(self, placement: sandbox::ShellCpuPlacement) -> Self {
+        let _ = self
+            .shared
+            .shell_cpu_budget
+            .set(ShellCpuBinding::FixedProject(placement));
+        self
+    }
+
+    pub(crate) fn shell_cpu_placement(
+        &self,
+        project: Option<&Path>,
+    ) -> Option<sandbox::ShellCpuPlacement> {
+        self.shared
+            .shell_cpu_budget
+            .get()
+            .map(|binding| match binding {
+                ShellCpuBinding::RunProject(budget) => budget.for_project(project),
+                ShellCpuBinding::FixedProject(placement) => placement.clone(),
+            })
+    }
+
     pub fn set_sandbox_escalation(
         &self,
         approval: config::EscalationApproval,

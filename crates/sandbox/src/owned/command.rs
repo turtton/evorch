@@ -5,6 +5,22 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn bounded_management_command_captures_failure_stderr_without_mixing_streams() {
+    use std::time::{Duration, Instant};
+    let shell = std::env::var_os("EVORCH_TEST_SHELL").unwrap_or_else(|| "/bin/sh".into());
+    let mut command = OwnedCommand::new(shell);
+    command.args(["-c", "printf out; printf 'Access denied' >&2; exit 1"]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let output = command
+        .bounded_output(deadline, deadline + Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"out");
+    assert_eq!(output.stderr, b"Access denied");
+}
+
 /// A non-PTY launch. Inherited closed stdio is normalized to /dev/null by
 /// helper startup; explicit pipes/null/files retain their usual semantics.
 ///
@@ -22,6 +38,8 @@ pub struct OwnedCommand {
     saw_nul: bool,
     #[cfg(target_os = "linux")]
     runtime: Option<process_guard::GuardRuntime>,
+    #[cfg(target_os = "linux")]
+    cpu: Option<crate::cpu_budget::linux::Placement>,
     stdio: [Option<Stdio>; 3],
 }
 impl OwnedCommand {
@@ -33,6 +51,8 @@ impl OwnedCommand {
             saw_nul: has_nul(program),
             #[cfg(target_os = "linux")]
             runtime: None,
+            #[cfg(target_os = "linux")]
+            cpu: None,
             stdio: [None, None, None],
         }
     }
@@ -100,6 +120,18 @@ impl OwnedCommand {
         self.stdio[2] = Some(fd.into());
         self
     }
+    pub(super) fn prepare_shell_cpu(
+        &mut self,
+        placement: Option<crate::ShellCpuPlacement>,
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.cpu = placement.map(|p| p.prepare()).transpose()?.flatten();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = placement;
+        Ok(())
+    }
     /// The error std reports at spawn for a NUL in any argument, name or path.
     pub(super) fn check_nul(&self) -> std::io::Result<()> {
         if self.saw_nul {
@@ -164,9 +196,14 @@ impl OwnedCommand {
             .stdio
             .each_mut()
             .map(|fd| fd.take().unwrap_or_else(Stdio::inherit));
-        match control {
-            Some(control) => runtime.spawn_controlled(&spec, stdio, control),
-            None => runtime.spawn(&spec, stdio),
+        match (control, &self.cpu) {
+            (Some(control), _) => runtime.spawn_controlled(&spec, stdio, control),
+            (None, Some(cpu)) => {
+                runtime.spawn_with_placement(&spec, stdio, &|helper, ready, deadline| {
+                    cpu.place(helper, ready, deadline)
+                })
+            }
+            (None, None) => runtime.spawn(&spec, stdio),
         }
     }
     #[cfg(target_os = "linux")]
@@ -175,7 +212,136 @@ impl OwnedCommand {
         size: portable_pty::PtySize,
     ) -> std::io::Result<(process_guard::GuardChild, process_guard::PtyMaster)> {
         let spec = self.launch_spec()?;
-        process_guard::GuardRuntime::for_library(self.runtime.as_ref())?.spawn_pty(&spec, size)
+        let runtime = process_guard::GuardRuntime::for_library(self.runtime.as_ref())?;
+        if let Some(cpu) = &self.cpu {
+            runtime.spawn_pty_with_placement(
+                &spec,
+                size,
+                Some(&|helper, ready, deadline| cpu.place(helper, ready, deadline)),
+            )
+        } else {
+            runtime.spawn_pty(&spec, size)
+        }
+    }
+
+    /// For trusted management commands only. A finite, unregistered launch
+    /// cannot take a second admission while a shell already holds the fence.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bounded_output(
+        &self,
+        deadline: std::time::Instant,
+        reap_deadline: std::time::Instant,
+    ) -> std::io::Result<std::process::Output> {
+        use process_guard::{GuardRuntime, wire};
+        use std::{
+            io::{self, Read},
+            os::fd::AsRawFd,
+            time::Instant,
+        };
+
+        fn nonblocking(fd: i32) -> io::Result<()> {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        let runtime = GuardRuntime::for_library(self.runtime.as_ref())?;
+        let mut child = runtime.spawn_until(
+            &self.launch_spec()?,
+            [Stdio::null(), Stdio::piped(), Stdio::piped()],
+            deadline,
+            reap_deadline,
+        )?;
+        let result = (|| {
+            let mut stdout = child
+                .take_stdout()
+                .ok_or_else(|| io::Error::other("missing management stdout"))?;
+            let mut stderr = child
+                .take_stderr()
+                .ok_or_else(|| io::Error::other("missing management stderr"))?;
+            let fds = [stdout.as_raw_fd(), stderr.as_raw_fd()];
+            for fd in fds {
+                nonblocking(fd)?;
+            }
+            let pipes: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
+            child.request_wait()?;
+            let mut data = [Vec::new(), Vec::new()];
+            let mut eof = [false; 2];
+            let monitor = child.monitor()?;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let mut read = false;
+                for i in 0..2 {
+                    if eof[i] {
+                        continue;
+                    }
+                    let mut buf = [0; 1024];
+                    match pipes[i].read(&mut buf) {
+                        Ok(0) => eof[i] = true,
+                        Ok(n) => {
+                            if data[0].len() + data[1].len() + n > 8192 {
+                                return Err(io::Error::other("management output exceeds 8 KiB"));
+                            }
+                            data[i].extend_from_slice(&buf[..n]);
+                            read = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let status = child.poll_status()?;
+                if let Some(status) = status
+                    && eof == [true; 2]
+                {
+                    let [stdout, stderr] = data;
+                    return Ok(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                if !read {
+                    wire::poll(
+                        &mut [
+                            wire::fd(if eof[0] { -1 } else { fds[0] }, libc::POLLIN),
+                            wire::fd(if eof[1] { -1 } else { fds[1] }, libc::POLLIN),
+                            wire::fd(
+                                if status.is_some() {
+                                    -1
+                                } else {
+                                    child.control().as_raw_fd()
+                                },
+                                libc::POLLIN,
+                            ),
+                            wire::fd(
+                                if status.is_some() {
+                                    -1
+                                } else {
+                                    monitor.as_raw_fd()
+                                },
+                                libc::POLLIN,
+                            ),
+                        ],
+                        Some(deadline),
+                    )?;
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = child.force_kill();
+            if child.wait().is_err() {
+                return Err(io::Error::other(process_guard::LaunchCleanupUnconfirmed));
+            }
+        }
+        result
     }
     #[cfg(not(target_os = "linux"))]
     pub(super) fn pty(&self) -> std::io::Result<portable_pty::CommandBuilder> {

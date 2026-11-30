@@ -190,13 +190,20 @@ async fn run(cell: &str) -> io::Result<()> {
             let chrome = fixtures::require_absolute_file("CHROME")?;
             let fixture = tls::Fixture::start(false).await?;
             fixtures::trust_ca(&root, &home, &fixture.ca_pem).await?;
+            // The fixture runtime dir has no bus; a dead explicit address can
+            // make Chromium flatten cmdline and defeat exact argv matching.
             command
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env("EVORCH_EXPIRY_BROWSER", "chromium")
                 .env("EVORCH_EXPIRY_BROWSER_URL", fixture.url())
                 .env("CHROME", chrome);
             served = Some(fixture);
         }
         Engine::Cef => {
+            command.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(&sockets),
+            );
             let real = fixtures::require_absolute_file("EVORCH_RENDERER_EXE")?;
             check(
                 real.with_file_name("evorch-cef-helper").is_file(),

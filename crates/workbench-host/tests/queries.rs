@@ -861,14 +861,31 @@ fn snapshot_pages_remain_frozen_and_tombstones_revoke_old_pages_and_replay() {
             .all(|i| !matches!(i, SnapshotItem::Thread(t) if t.id.as_str() == "later"))
     );
     f.tombstone();
+    let projection = f.host.projection();
+    let epoch = projection.instance_epoch().get();
     assert_eq!(
-        f.host
-            .projection()
+        projection
             .snapshot_page(&id, &PageRequest::default())
             .unwrap_err()
             .code,
         ErrorCode::ResyncRequired
     );
+    assert_eq!(projection.instance_epoch().get(), epoch + 1);
+    assert_eq!(
+        projection
+            .snapshot_page(
+                &id,
+                &PageRequest {
+                    limit: 200,
+                    cursor: page.next_cursor.clone(),
+                },
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::ResyncRequired,
+        "retrying an old page must not re-invalidate the already-revoked snapshot"
+    );
+    assert_eq!(projection.instance_epoch().get(), epoch + 1);
     let terminal = f.rt.block_on(sub.recv()).unwrap();
     assert!(matches!(
         terminal.event,
@@ -877,14 +894,17 @@ fn snapshot_pages_remain_frozen_and_tombstones_revoke_old_pages_and_replay() {
         })
     ));
     assert!(f.rt.block_on(sub.recv()).is_none());
-    let mut resumed = f
-        .host
-        .projection()
+    let mut resumed = projection
         .subscribe_with_snapshot(&Subscribe {
             scope: SubscriptionScope::All,
             after: Some(sub.started.high_water),
         })
         .unwrap();
+    assert_eq!(
+        projection.instance_epoch().get(),
+        epoch + 1,
+        "the immediate resubscription must not repeat the tombstone invalidation"
+    );
     assert!(
         resumed
             .started

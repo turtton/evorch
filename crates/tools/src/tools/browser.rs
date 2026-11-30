@@ -347,7 +347,7 @@ async fn outline(
             }
         }
     }
-    Ok(ToolResult::success(text).with_detail(json!({
+    let mut result = ToolResult::success(text).with_detail(json!({
         "refs": snapshot.refs.len(),
         "shown": match snapshot.shown {
             Shown::Full => "full",
@@ -358,7 +358,10 @@ async fn outline(
         "blocked_requests": blocked,
         "dialogs": dialogs,
         "tabs": tabs,
-    })))
+    }));
+    result.note_agent_redactions(snapshot.redaction.changed);
+    result.note_agent_omission(snapshot.redaction.omitted);
+    Ok(result)
 }
 
 /// Puts how the wait ended above the outline; a wait that gave up is an
@@ -399,28 +402,45 @@ async fn tab_list(
     if tabs.is_empty() {
         text.push_str("No browser tab is open.");
     }
-    for tab in &tabs {
+    let redactor = secret_guard::SecretRedactor::from_env();
+    let mut changed = false;
+    let mut omitted = false;
+    // Titles are page text: redact them decoded, once, for the quoted line
+    // and the detail alike.
+    let titles: Vec<String> = tabs
+        .iter()
+        .map(|tab| {
+            let safe = secret_guard::redact_text_to_fixed_point(&redactor, &tab.title);
+            changed |= safe.replacements > 0 || safe.omitted;
+            omitted |= safe.omitted;
+            safe.text
+        })
+        .collect();
+    for (tab, title) in tabs.iter().zip(&titles) {
         text.push_str(&format!(
             "- {}{} {} {:?}{}\n",
             tab.id,
             if tab.active { " (active)" } else { "" },
             tab.url,
-            tab.title,
+            title,
             tab.opener
                 .as_ref()
                 .map(|opener| format!(", opened from {opener}"))
                 .unwrap_or_default(),
         ));
     }
-    Ok(ToolResult::success(text).with_detail(json!({
-        "tabs": tabs.iter().map(|tab| json!({
+    let mut result = ToolResult::success(text).with_detail(json!({
+        "tabs": tabs.iter().zip(&titles).map(|(tab, title)| json!({
             "id": tab.id,
             "url": tab.url,
-            "title": tab.title,
+            "title": title,
             "active": tab.active,
             "opener": tab.opener,
         })).collect::<Vec<_>>(),
-    })))
+    }));
+    result.note_agent_redactions(changed);
+    result.note_agent_omission(omitted);
+    Ok(result)
 }
 
 async fn screenshot(page: &PageAgent) -> Result<ToolResult, AgentError> {

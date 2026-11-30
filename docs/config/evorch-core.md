@@ -50,6 +50,47 @@ Linux/glibc の `evorch-core` は起動直後（`at_entry()` の直後。planned
 （空・不正値を含む）は何も呼ばず glibc に委ね、環境変数も書き換えない。設定に失敗した場合は
 固定文言の警告を stderr に出して起動を続ける。GUI・CLI・非 glibc では何もしない。
 
+## sandbox shell の CPU 上限
+
+Linux の cgroup v2 と systemd user manager が利用できる場合、同じ core の
+`isolated`・承認済み `network` の shell とその子孫に一つの CPU 時間予算を適用する。
+pipe、PTY、バックグラウンド、`run_js` 経由と同じ core 内の eval replay を含む。
+replay のプロジェクト枠は作業用 clone ではなく、記録元のプロジェクトと共有する。
+core 自身と `unsandboxed`
+（yolo 承認を含む）、GUI 端末、MCP、LSP、git、browser には適用しない。
+CPU の固定割当や予約ではなく、複数の shell が同時に動いても上限は**合計**にかかる。
+
+```toml
+[sandbox]
+cpu_limit = 6
+```
+
+ユーザ設定で省略すると、core が利用可能と認識した論理 CPU 数を `N` として
+`max(1, N − 1)` が使われる。明示値は正の 32 ビット整数で、`N` に丸めない。
+プロジェクトの `.agents/evorch/config.toml` に同じキーを書くと、そのプロジェクト内で
+さらに上限を絞れる。実効値は `min(project, 全体)`。例えば全体 6、A が 2、B が 8
+なら、A の shell の合計は 2、A・B・その他すべての shell の合計は 6。
+両層とも `config.d/*.toml` は辞書順で後勝ち。全体の不正値は設定エラー、
+project の最終指定が不正なら警告して全体値を使う。他の `[sandbox]` 設定を
+project から変えることはできない。環境変数や CLI では上書きできない。
+
+変更を反映するには core を再起動する。非対応 OS、user manager の不在、
+移動で失う既存の CPU・メモリ上限などがあるときは、理由を core ログに記録し、
+従来の sandbox のまま実行する。配置が確認できないときも、コマンドを再実行せず
+その起動を続ける。ただし管理コマンドの回収まで確認できなければ、その shell は
+開始せず、core は終了時に回収未確認として扱う。
+
+配置は、core と user manager が同じ PID 名前空間にいると確認できた場合に限る。
+登録は照合済みの manager の D-Bus 固有名宛てに行う。接続先が失効した場合は
+次の準備で改めて照合する。この照合では、別の PID 名前空間で PID 番号と
+`/proc` のパスが偶然一致する同一ユーザー起因のケースは除外できない。
+この残余リスクは現方式の前提として受け入れている。
+
+将来は `PIDFDs` により対象プロセスの同一性をカーネルで保証できる。
+無負荷 probe では `busctl` v262 に socket activation の fd 3 を
+`LISTEN_PID` / `LISTEN_FDS` で渡すと `PIDFDs ah 1 3` が成立した。
+現行の guard はこの fd 受け渡しを提供しないため、製品では使わない。
+
 ## ライフサイクルと所有権
 
 Unix socket は検証済みの `$XDG_RUNTIME_DIR/evorch-core-<uid>/<config-identity-hash>.sock`

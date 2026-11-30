@@ -31,7 +31,7 @@ mod side_commands;
 
 pub use side_commands::{BtwCardView, CardState};
 
-use super::layout::main_paged_list;
+use super::layout::{end_of_list, main_list};
 use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
     FeatureRequest, Visibility,
@@ -109,6 +109,17 @@ struct RunsRead {
     pages: usize,
     target_pages: usize,
     next_cursor: Option<PageCursor>,
+    /// The read continues the shown prefix from its cursor, rather than rereading it.
+    appending: bool,
+}
+
+/// A runs read the core failed, which is not sent again until the person asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunsFailure {
+    /// The next page of the shown prefix.
+    Page,
+    /// The prefix itself.
+    Refresh,
 }
 
 /// The working note belongs to the thread's current root, which a new root changes. From
@@ -140,6 +151,8 @@ pub struct ExecutionFeature {
     next_cursor: Option<PageCursor>,
     loaded_pages: usize,
     runs_read: Option<RunsRead>,
+    /// While set, reaching the end of the list reads no further page.
+    runs_failure: Option<RunsFailure>,
     execution: Option<ThreadExecution>,
     /// Whether `execution` may still be of the root before the one that just appeared.
     note_hold: NoteHold,
@@ -540,6 +553,7 @@ impl ExecutionFeature {
         self.next_cursor = None;
         self.loaded_pages = 0;
         self.runs_read = None;
+        self.runs_failure = None;
         self.more_requested = false;
         self.runs_stale = self.thread.is_some();
     }
@@ -557,7 +571,8 @@ impl ExecutionFeature {
             return;
         };
         if self.runs_read.is_none() {
-            let more = self.more_requested && self.next_cursor.is_some();
+            let more =
+                self.more_requested && self.next_cursor.is_some() && self.runs_failure.is_none();
             self.more_requested = false;
             if self.runs_stale {
                 self.runs_stale = false;
@@ -572,6 +587,7 @@ impl ExecutionFeature {
                     pages: self.loaded_pages,
                     target_pages: self.loaded_pages + 1,
                     next_cursor: self.next_cursor.clone(),
+                    appending: true,
                     ..Default::default()
                 });
             }
@@ -637,29 +653,37 @@ impl ExecutionFeature {
         let mut drill = None;
         let mut stop = None;
         let mut open = None;
+        let mut retry = false;
+        let mut end_in_view = false;
         let runs = &self.runs;
-        let more = main_paged_list(
-            ui,
-            "execution-runs",
-            self.next_cursor.is_some().then_some("Load more runs"),
-            |ui| {
-                for run in runs {
-                    match card::run_card(ui, run) {
-                        Some(card::CardAction::Drill) => drill = Some(run.summary.id.clone()),
-                        Some(card::CardAction::Stop) => stop = Some(run.summary.id.clone()),
-                        Some(card::CardAction::Open) => {
-                            open = Some(RunPane {
-                                thread: thread.clone(),
-                                run: run.summary.id.clone(),
-                                name: run.name.clone(),
-                                child: run.summary.parent_run.is_some(),
-                            });
-                        }
-                        None => {}
+        let more_to_read = self.next_cursor.is_some();
+        let failure = self.runs_failure;
+        main_list(ui, "execution-runs", |ui| {
+            for run in runs {
+                match card::run_card(ui, run) {
+                    Some(card::CardAction::Drill) => drill = Some(run.summary.id.clone()),
+                    Some(card::CardAction::Stop) => stop = Some(run.summary.id.clone()),
+                    Some(card::CardAction::Open) => {
+                        open = Some(RunPane {
+                            thread: thread.clone(),
+                            run: run.summary.id.clone(),
+                            name: run.name.clone(),
+                            child: run.summary.parent_run.is_some(),
+                        });
                     }
+                    None => {}
                 }
-            },
-        );
+            }
+            if more_to_read || failure.is_some() {
+                end_in_view = end_of_list(ui, |ui| {
+                    if failure.is_some() {
+                        retry = ui.button("Retry loading runs").clicked();
+                    } else {
+                        ui.label(muted("Loading more runs…"));
+                    }
+                });
+            }
+        });
         if self.path.is_empty() {
             drill = drill.or_else(|| self.draw_earlier_roots(ui, ctx.cache(), thread));
         }
@@ -672,13 +696,22 @@ impl ExecutionFeature {
         if let Some(run) = stop {
             self.command(ctx, "Stop run", stop_run(thread, run));
         }
-        if more
-            && !self
-                .runs_read
-                .as_ref()
-                .is_some_and(|read| read.target_pages > self.loaded_pages)
+        if retry {
+            match self.runs_failure.take() {
+                Some(RunsFailure::Page) => self.more_requested = true,
+                Some(RunsFailure::Refresh) => self.runs_stale = true,
+                None => {}
+            }
+            ui.ctx().request_repaint();
+        } else if end_in_view
+            && self.runs_failure.is_none()
+            && self.runs_read.is_none()
+            && !self.runs_stale
         {
+            // Only an end seen with no read under way or due asks for a page: an end
+            // reached during a refresh is looked at again once the refresh is done.
             self.more_requested = true;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -885,6 +918,14 @@ impl Feature for ExecutionFeature {
                     self.runs = read.items;
                     self.loaded_pages = read.pages;
                     self.next_cursor = read.next_cursor;
+                    // Rereading the shown pages says nothing about the next page that
+                    // failed: only Retry (or a list with no next page) ends that failure.
+                    if read.appending
+                        || self.next_cursor.is_none()
+                        || self.runs_failure == Some(RunsFailure::Refresh)
+                    {
+                        self.runs_failure = None;
+                    }
                 }
             }
             (
@@ -909,6 +950,14 @@ impl Feature for ExecutionFeature {
                         ..Default::default()
                     });
                 } else {
+                    // A reservation made before the failure must not outlive it: the next
+                    // page is asked again only by Retry.
+                    self.more_requested = false;
+                    self.runs_failure = Some(if read.appending {
+                        RunsFailure::Page
+                    } else {
+                        RunsFailure::Refresh
+                    });
                     self.status = error.message;
                 }
             }

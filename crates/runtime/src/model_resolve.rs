@@ -18,7 +18,7 @@ pub enum MetadataOrigin {
     Catalog,
     /// models.dev's entry for the API model a Cursor model ID is a variant of.
     ApiEquivalent,
-    /// Cursor's own docs table.
+    /// Cursor's own docs table, which only backs up models.dev for models it lacks.
     ProviderDocs,
     Default,
 }
@@ -87,6 +87,15 @@ fn cursor_api_equivalent<'a>(
         })
 }
 
+/// A name already spelled `<slug>/<model>` is looked up under `slug` without the prefix,
+/// so it is never prefixed twice.
+pub(crate) fn without_provider_prefix<'a>(slug: &str, model_id: &'a str) -> &'a str {
+    model_id
+        .strip_prefix(slug)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(model_id)
+}
+
 /// Like [`resolve_catalog_entry`], also reporting whether the entry is only the
 /// API-equivalent of a Cursor model.
 pub fn resolve_catalog_match<'a>(
@@ -102,7 +111,7 @@ pub fn resolve_catalog_match<'a>(
                 .map(config::ProviderTypeConfig::models_dev_provider_candidates)
                 .unwrap_or(&[])
                 .iter()
-                .find_map(|slug| catalog.find(slug, model_id))
+                .find_map(|slug| catalog.find(slug, without_provider_prefix(slug, model_id)))
                 .or_else(|| provider_id.and_then(|provider| catalog.find(provider, model_id)))
                 .or_else(|| catalog.find_unique_model(model_id))
                 .or_else(|| catalog.find_agreeing_model(model_id))
@@ -126,9 +135,8 @@ pub fn resolve_catalog_entry<'a>(
     resolve_catalog_match(entry, catalog, provider_id, provider_type).map(|(metadata, _)| metadata)
 }
 
-/// Output-only lookup: native Anthropic profiles use the Anthropic catalog even when
-/// another provider lists the same ID with conflicting limits. Do not reuse this for
-/// context windows, prices, image capabilities or route grouping.
+/// Output-only lookup: the explicit reference first, then the shared catalog selection.
+/// Native Anthropic profiles resolve through the `anthropic` provider slug there.
 pub(crate) fn resolve_model_output_limit(
     entry: &ModelEntryConfig,
     presets: &BTreeMap<String, ModelPresetConfig>,
@@ -144,17 +152,7 @@ pub(crate) fn resolve_model_output_limit(
         .filter(|limit| *limit > 0)
         .or_else(|| {
             let catalog = catalog?;
-            let (model_id, _) = config::types::provider::parse_model_speed(&entry.id);
             explicit_entry(entry, catalog)
-                .or_else(|| {
-                    matches!(
-                        provider_type,
-                        config::ProviderTypeConfig::Anthropic
-                            | config::ProviderTypeConfig::AnthropicSubscription
-                    )
-                    .then(|| catalog.find("anthropic", model_id))
-                    .flatten()
-                })
                 .or_else(|| resolve_catalog_entry(entry, catalog, provider_id, Some(provider_type)))
                 .and_then(|model| model.max_output_tokens)
                 .filter(|limit| *limit > 0)
@@ -192,6 +190,7 @@ pub fn cursor_docs_context_window(
 }
 
 /// Resolves each limit from manual overrides, presets, then the optional catalog.
+/// Cursor's docs table only backs up the models the catalog does not resolve.
 pub fn resolve_model_metadata(
     entry: &ModelEntryConfig,
     presets: &BTreeMap<String, ModelPresetConfig>,
@@ -207,8 +206,6 @@ pub fn resolve_model_metadata(
         (Some(window), MetadataOrigin::Manual)
     } else if let Some(window) = preset.and_then(|preset| preset.context_window) {
         (Some(window), MetadataOrigin::Preset)
-    } else if let Some(window) = cursor_docs_context_window(entry, catalog, provider_type) {
-        (Some(window), MetadataOrigin::ProviderDocs)
     } else if let Some((window, kind)) =
         matched.and_then(|(model, kind)| Some((model.context_window?, kind)))
     {
@@ -219,6 +216,8 @@ pub fn resolve_model_metadata(
                 CatalogMatch::ApiEquivalent => MetadataOrigin::ApiEquivalent,
             },
         )
+    } else if let Some(window) = cursor_docs_context_window(entry, catalog, provider_type) {
+        (Some(window), MetadataOrigin::ProviderDocs)
     } else {
         (None, MetadataOrigin::Default)
     };

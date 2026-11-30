@@ -630,21 +630,18 @@ impl Tool for StartEvaluation {
                 })
             })
             .collect();
-        Ok(ToolResult::success(
-            json!({
-                "started": true,
-                "group": record.id,
-                "evaluations": evaluations,
-                "swapped_roles": swapped.iter().map(|role| json!({
-                    "role": role.role,
-                    "baseline": super::models(&role.baseline),
-                    "candidate": super::models(&role.candidate),
-                })).collect::<Vec<_>>(),
-                "changes": changes,
-                "estimate": estimate,
-                "note": "The evaluations run in the background and a notice arrives here when every one has ended; until then eval_report with this group shows their progress.",
-            })
-            .to_string(),
-        ))
+        Ok(crate::safe::success(&json!({
+            "started": true,
+            "group": record.id,
+            "evaluations": evaluations,
+            "swapped_roles": swapped.iter().map(|role| json!({
+                "role": role.role,
+                "baseline": super::models(&role.baseline),
+                "candidate": super::models(&role.candidate),
+            })).collect::<Vec<_>>(),
+            "changes": changes,
+            "estimate": estimate,
+            "note": "The evaluations run in the background and a notice arrives here when every one has ended; until then eval_report with this group shows their progress.",
+        })))
     }
 }

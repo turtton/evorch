@@ -25,7 +25,7 @@ use runtime::{AgentRuntime, RunId, StopScope};
 use workbench_protocol::ids::{ClientId, InvocationId};
 use workbench_protocol::namespaces::execution::invocation::{
     InvocationEnded, InvocationInput, InvocationOwnership, InvocationState, InvocationView,
-    MAX_INVOCATION_FINAL_BYTES,
+    MAX_INVOCATION_DETAIL_BYTES, MAX_INVOCATION_FINAL_BYTES,
 };
 use workbench_protocol::views::InputReceiptState;
 
@@ -253,7 +253,7 @@ impl InvocationRegistry {
                     epoch: new.epoch,
                     thread: new.thread,
                     owned: new.owned,
-                    incarnation,
+                    incarnation: incarnation.clone(),
                     input: new.input,
                     lease: Some(new.lease),
                     ended: None,
@@ -264,7 +264,7 @@ impl InvocationRegistry {
             self.prune(&mut state);
         }
         if let Some(run) = owned {
-            self.watch(id.clone(), run);
+            self.watch(id.clone(), run, incarnation);
         }
         if connections.epoch_of(&client) != Some(epoch) {
             self.client_left(&client, epoch);
@@ -298,24 +298,25 @@ impl InvocationRegistry {
 
     /// Learn how the owned run ended, for a client that reads late, and stop
     /// holding the restart gate once nothing runs.
-    fn watch(self: &Arc<Self>, id: String, run: RunId) {
+    fn watch(self: &Arc<Self>, id: String, run: RunId, incarnation: Option<String>) {
         let registry = self.clone();
         self.handle.spawn(async move {
-            let phase = registry.runtime.wait(run).await;
-            let text = registry.runtime.run_result(run).ok().flatten();
-            registry.settle(&id, phase, text);
+            // Without an incarnation there is no execution to follow: the run was
+            // not known when the invocation was recorded.
+            let end = match incarnation {
+                Some(incarnation) => registry.runtime.wait_incarnation(run, &incarnation).await,
+                None => Err(runtime::RuntimeError::UnknownRun {
+                    run_id: run.to_string(),
+                }),
+            };
+            registry.settle(&id, end);
         });
     }
 
-    fn settle(
-        &self,
-        id: &str,
-        phase: Result<AgentRunPhase, runtime::RuntimeError>,
-        text: Option<String>,
-    ) {
+    fn settle(&self, id: &str, end: Result<Option<RunEnd>, runtime::RuntimeError>) {
         let mut state = lock(&self.state);
         if let Some(record) = state.records.get_mut(id) {
-            record.settled = Some(settled(phase, text));
+            record.settled = Some(settled(end));
             record.lease = None;
         }
     }
@@ -487,7 +488,7 @@ impl InvocationRegistry {
         id: &InvocationId,
         caller: &ClientId,
     ) -> Result<InvocationView, InvocationError> {
-        let (record_client, thread, owned, input, ended, settled) = {
+        let (record_client, thread, owned, incarnation, input, ended, settled) = {
             let state = lock(&self.state);
             let record = state
                 .records
@@ -497,6 +498,7 @@ impl InvocationRegistry {
                 record.client.clone(),
                 record.thread.clone(),
                 record.owned,
+                record.incarnation.clone(),
                 record.input.clone(),
                 record.ended.is_some(),
                 record.settled.as_ref().map(|s| Settled {
@@ -522,7 +524,8 @@ impl InvocationRegistry {
             detail: None,
         };
         if let Some(run) = owned {
-            let (state, text, detail) = self.owned_state(run, settled, ended);
+            let (state, text, detail) =
+                self.owned_state(run, incarnation.as_deref(), settled, ended);
             view.state = state;
             view.final_text = text;
             view.detail = detail;
@@ -545,47 +548,65 @@ impl InvocationRegistry {
                 });
             }
         }
+        view.detail = view.detail.map(bound_detail);
         Ok(view)
     }
 
     fn owned_state(
         &self,
         run: RunId,
+        incarnation: Option<&str>,
         settled: Option<Settled>,
         ended: bool,
     ) -> (InvocationState, Option<String>, Option<String>) {
+        // How the invocation's own execution ended is only what the watcher read
+        // for it: the run id may be resumed by someone else, and the run it names
+        // then is another execution.
+        if let Some(s) = settled {
+            return (s.state, s.final_text, s.detail);
+        }
         let live = match self.runtime.inspect_agent(run) {
             Ok(agent) => Some(agent.phase),
             Err(_) => None,
         };
         match live {
-            Some(AgentRunPhase::Pending | AgentRunPhase::Running) => {
-                (InvocationState::Running, None, None)
-            }
+            // An end not settled yet is reported once the watcher has read it.
+            Some(
+                AgentRunPhase::Pending
+                | AgentRunPhase::Running
+                | AgentRunPhase::Done
+                | AgentRunPhase::Error
+                | AgentRunPhase::Stopped,
+            ) => (InvocationState::Running, None, None),
             Some(AgentRunPhase::Waiting) => {
-                if self.blocked_on_user(run) {
+                // A question belongs to the run id, so it is the invocation's
+                // only while the run is still the execution it started. The
+                // execution is checked again after the questions are read: a
+                // resume in between must not lend its question to this one.
+                if self.is_incarnation(run, incarnation)
+                    && self.blocked_on_user(run)
+                    && self.is_incarnation(run, incarnation)
+                {
                     (InvocationState::WaitingForInput, None, None)
                 } else {
                     (InvocationState::Running, None, None)
                 }
             }
-            Some(phase @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)) => {
-                let text = self.runtime.run_result(run).ok().flatten();
-                let s = settled_from(phase, text);
-                (s.state, s.final_text, s.detail)
-            }
-            None => match settled {
-                Some(s) => (s.state, s.final_text, s.detail),
-                None if ended => (InvocationState::Ended, None, None),
-                // Not registered: provider admission is pending, or it refused the
-                // run and the watcher has not settled the record yet. Either way
-                // the runtime holds the answer; the watcher settles the rest.
-                None => match self.runtime.admission_failure(run) {
-                    Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
-                    None => (InvocationState::Running, None, None),
-                },
-            },
+            None if ended => (InvocationState::Ended, None, None),
+            // Not registered: provider admission is pending, or it refused the
+            // run; the watcher reads which and settles the record.
+            None => (InvocationState::Running, None, None),
         }
+    }
+
+    /// Whether `run` still executes as `incarnation`. Without a recorded
+    /// incarnation there is no execution to attribute anything to.
+    fn is_incarnation(&self, run: RunId, incarnation: Option<&str>) -> bool {
+        incarnation.is_some_and(|expected| {
+            self.runtime
+                .run_incarnation(run)
+                .is_ok_and(|current| current == expected)
+        })
     }
 
     fn blocked_on_user(&self, run: RunId) -> bool {
@@ -638,9 +659,19 @@ impl InvocationRegistry {
     }
 }
 
-fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<String>) -> Settled {
-    match phase {
-        Ok(phase) => settled_from(phase, text),
+/// How an execution ended: its phase, final text and terminal reason.
+type RunEnd = (AgentRunPhase, Option<String>, Option<String>);
+
+fn settled(end: Result<Option<RunEnd>, runtime::RuntimeError>) -> Settled {
+    match end {
+        Ok(Some((phase, text, reason))) => settled_from(phase, text, reason),
+        // Someone resumed the run id before its end was read; what it does now
+        // is not this invocation's result.
+        Ok(None) => Settled {
+            state: InvocationState::Failed,
+            final_text: None,
+            detail: Some("another client continued the run before its result was read".to_owned()),
+        },
         // The run never started (provider admission refused it, say): the
         // runtime's error is the reason.
         Err(error) => Settled {
@@ -656,7 +687,7 @@ fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<Str
     }
 }
 
-fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
+fn settled_from(phase: AgentRunPhase, text: Option<String>, reason: Option<String>) -> Settled {
     match phase {
         AgentRunPhase::Done => Settled {
             state: InvocationState::Succeeded,
@@ -671,19 +702,158 @@ fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
         _ => Settled {
             state: InvocationState::Failed,
             final_text: text.map(bound),
-            detail: Some("the run failed".into()),
+            // The run registered and then ended in `Error`: the runtime's terminal
+            // reason says why.
+            detail: Some(match reason {
+                Some(reason) => format!("the run failed: {reason}"),
+                None => "the run failed".into(),
+            }),
         },
     }
 }
 
 /// The final text, cut at a character boundary below the wire bound.
-fn bound(mut text: String) -> String {
-    if text.len() > MAX_INVOCATION_FINAL_BYTES {
-        let mut end = MAX_INVOCATION_FINAL_BYTES;
+fn bound(text: String) -> String {
+    cut(text, MAX_INVOCATION_FINAL_BYTES)
+}
+
+/// The detail, within the wire bound with a mark where it was cut. The reason of
+/// a failed run is whatever its provider answered, so it has no bound of its own.
+fn bound_detail(text: String) -> String {
+    const MARK: char = '…';
+    if text.len() <= MAX_INVOCATION_DETAIL_BYTES {
+        return text;
+    }
+    let mut text = cut(text, MAX_INVOCATION_DETAIL_BYTES - MARK.len_utf8());
+    text.push(MARK);
+    text
+}
+
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         text.truncate(end);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use providers::{
+        ChatResponse, ContentBlock, FinishReason, Message, Role as MessageRole, ToolSpec, Usage,
+    };
+    use runtime::{AgentInvocationContext, AgentModel, Role, RunConfig, RunWait, RuntimeError};
+
+    use super::*;
+
+    /// Plays one scripted answer per request.
+    struct Script(Mutex<VecDeque<Result<ChatResponse, RuntimeError>>>);
+
+    #[async_trait]
+    impl AgentModel for Script {
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[Message],
+            _: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the script has an answer for every request")
+        }
+
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "test".into()
+        }
+    }
+
+    fn response(content: ContentBlock, finish_reason: FinishReason) -> ChatResponse {
+        ChatResponse {
+            usage_reported: true,
+            message: Message {
+                role: MessageRole::Assistant,
+                content: vec![content],
+            },
+            usage: Usage::default(),
+            finish_reason,
+        }
+    }
+
+    /// The invocation's execution failed and its run id was continued as another
+    /// execution that now waits for an answer. Until the watcher settles the
+    /// invocation, that question is not the invocation's to show.
+    #[tokio::test]
+    async fn another_executions_question_is_not_the_invocations_input_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("invocations.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        let model = Script(Mutex::new(VecDeque::from([
+            Err(RuntimeError::Model {
+                reason: "first execution failed".into(),
+            }),
+            Ok(response(
+                ContentBlock::ToolUse {
+                    id: "ask".into(),
+                    name: "ask_user".into(),
+                    input: serde_json::json!({"title": "Which one?", "blocking": true}),
+                },
+                FinishReason::ToolUse,
+            )),
+            Ok(response(
+                ContentBlock::Text {
+                    text: "Which one?".into(),
+                },
+                FinishReason::Stop,
+            )),
+        ])));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(model),
+        )
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+        let registry = InvocationRegistry::new(
+            runtime.clone(),
+            tokio::runtime::Handle::current(),
+            HostRestartGate::default(),
+        );
+        let run = runtime.delegate_background(Role::Worker, "work".into(), RunConfig::default());
+        let started = runtime.run_incarnation(run).unwrap();
+        let ended = runtime.wait_incarnation(run, &started).await.unwrap();
+        assert!(matches!(ended, Some((AgentRunPhase::Error, ..))));
+
+        // Someone continues the same run id; that execution asks a question.
+        assert_eq!(
+            runtime
+                .continue_goal(run, "again".into(), RunConfig::default())
+                .unwrap(),
+            run
+        );
+        let resumed = runtime.run_incarnation(run).unwrap();
+        assert_ne!(resumed, started);
+        assert!(matches!(
+            runtime.wait_or_blocked_on_user(run).await.unwrap(),
+            RunWait::BlockedOnUser(_)
+        ));
+
+        let state =
+            |incarnation: Option<&str>| registry.owned_state(run, incarnation, None, false).0;
+        assert_eq!(state(Some(&started)), InvocationState::Running);
+        assert_eq!(state(None), InvocationState::Running);
+        // The execution that does wait is reported as waiting.
+        assert_eq!(state(Some(&resumed)), InvocationState::WaitingForInput);
+    }
 }

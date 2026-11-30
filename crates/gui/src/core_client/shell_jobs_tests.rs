@@ -11,6 +11,7 @@ fn job(run: &str, uid: &str, state: ShellJobState) -> ShellJobView {
         command: Some("cargo check".into()),
         state,
         exit_code: (state == ShellJobState::Completed).then_some(0),
+        observed_seq: 0,
     }
 }
 fn output(run: &str, uid: &str, offset: u64, chunk: &str) -> ExecutionEvent {
@@ -494,4 +495,74 @@ fn keyboard_focus_moves_with_tab_selects_with_enter_and_is_outlined() {
     assert_ne!(selected, focused);
     assert_ne!(outline(true, true, &p), selected);
     assert_eq!(outline(false, false, &p), None);
+}
+/// A job the host numbered `seq`, whose command is its own uid so the rows tell apart.
+fn numbered(run: &str, uid: &str, state: ShellJobState, seq: u64) -> ShellJobView {
+    let mut numbered = job(run, uid, state);
+    numbered.command = Some(format!("cmd-{uid}"));
+    numbered.observed_seq = seq;
+    numbered
+}
+/// The commands of the rows from the top of the list down.
+fn row_order(harness: &Harness<'_, ShellJobsPanel>, uids: &[&str]) -> Vec<String> {
+    let mut rows: Vec<_> = uids
+        .iter()
+        .map(|uid| {
+            let command = format!("cmd-{uid}");
+            let top = harness.get_by_label_contains(&command).rect().min.y;
+            (top, command)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, command)| command).collect()
+}
+
+// Given: jobs whose ids sort the other way round from the order the host first saw them, one
+// of them in another thread / When: the list is drawn, a job changes state, and the client
+// reconnects (a new catalog filled in a different order)
+// Then: the newest is on top, a state change moves nothing, and the other thread's job is absent
+#[test]
+fn jobs_are_listed_newest_first_and_a_state_change_or_a_reconnect_keeps_the_order() {
+    let jobs = [
+        numbered("run", "a", ShellJobState::Completed, 0),
+        numbered("run", "b", ShellJobState::Running, 1),
+        numbered("other-run", "c", ShellJobState::Completed, 2),
+    ];
+    let mut elsewhere = numbered("run", "z", ShellJobState::Running, 9);
+    elsewhere.thread = ThreadId::new("another-thread").unwrap();
+    let uids = ["a", "b", "c"];
+    let expected = ["cmd-c", "cmd-b", "cmd-a"];
+
+    let mut catalog = JobCatalog::default();
+    for job in &jobs {
+        catalog.insert(job.clone());
+    }
+    catalog.insert(elsewhere.clone());
+    let harness = panel_harness(catalog.clone(), 800.0);
+    assert_eq!(row_order(&harness, &uids), expected);
+    assert!(harness.query_by_label_contains("cmd-z").is_none());
+
+    // The oldest job ends and a newer one starts to fail: neither row moves.
+    catalog.insert(numbered("run", "a", ShellJobState::Failed, 0));
+    catalog.insert(numbered("run", "b", ShellJobState::Completed, 1));
+    let harness = panel_harness(catalog, 800.0);
+    assert_eq!(row_order(&harness, &uids), expected);
+
+    // A new subscription's snapshot arrives in whatever order the host lists it.
+    let mut reconnected = JobCatalog::default();
+    for job in [&jobs[1], &jobs[2], &jobs[0]] {
+        reconnected.insert(job.clone());
+    }
+    let mut after = panel_harness(reconnected, 800.0);
+    assert_eq!(row_order(&after, &uids), expected);
+
+    // The first Tab stop is the newest job, and Enter selects that one.
+    after.key_press(egui::Key::Tab);
+    after.run();
+    after.key_press(egui::Key::Enter);
+    after.run();
+    assert_eq!(
+        after.state().selected,
+        Some((RunId::new("other-run").unwrap(), "c".into()))
+    );
 }

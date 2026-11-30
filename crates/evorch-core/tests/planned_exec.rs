@@ -67,6 +67,10 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
             )
             .env("EVORCH_D3B_PRODUCT", &product)
             .env("XDG_RUNTIME_DIR", sockets.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(sockets.path()),
+            )
             .env("XDG_STATE_HOME", &state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -212,6 +216,10 @@ fn product_handoff(bad_fd: bool, metadata_mismatch: bool) {
             "1000",
         ])
         .env("XDG_RUNTIME_DIR", sockets.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(sockets.path()),
+        )
         .status()
         .unwrap();
     assert!(!status.success());

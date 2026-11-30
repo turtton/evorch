@@ -302,29 +302,47 @@ impl OwnedChild {
     pub fn spawn(command: &mut OwnedCommand) -> io::Result<Self> {
         Self::from_owner(Owner::spawn(command)?)
     }
-    fn from_owner(mut owner: Owner) -> io::Result<Self> {
-        let (control, death) = owner
-            .group
-            .call(|child| Ok((child.control().try_clone()?, child.monitor()?)))?;
-        Ok(Self {
-            control: tokio::io::unix::AsyncFd::new(control)?,
-            death: tokio::io::unix::AsyncFd::new(death)?,
-            stdin: owner
-                .stdin
-                .take()
-                .map(tokio::process::ChildStdin::from_std)
-                .transpose()?,
-            stdout: owner
-                .stdout
-                .take()
-                .map(tokio::process::ChildStdout::from_std)
-                .transpose()?,
-            stderr: owner
-                .stderr
-                .take()
-                .map(tokio::process::ChildStderr::from_std)
-                .transpose()?,
-            owner,
+    fn from_owner(owner: Owner) -> io::Result<Self> {
+        Self::from_owner_with(owner, |owner| {
+            owner
+                .group
+                .call(|child| Ok((child.control().try_clone()?, child.monitor()?)))
+        })
+    }
+    fn from_owner_with(
+        mut owner: Owner,
+        monitors: impl FnOnce(
+            &Owner,
+        )
+            -> io::Result<(std::os::unix::net::UnixStream, std::os::fd::OwnedFd)>,
+    ) -> io::Result<Self> {
+        let initialize = || -> io::Result<Self> {
+            let (control, death) = monitors(&owner)?;
+            Ok(Self {
+                control: tokio::io::unix::AsyncFd::new(control)?,
+                death: tokio::io::unix::AsyncFd::new(death)?,
+                stdin: owner
+                    .stdin
+                    .take()
+                    .map(tokio::process::ChildStdin::from_std)
+                    .transpose()?,
+                stdout: owner
+                    .stdout
+                    .take()
+                    .map(tokio::process::ChildStdout::from_std)
+                    .transpose()?,
+                stderr: owner
+                    .stderr
+                    .take()
+                    .map(tokio::process::ChildStderr::from_std)
+                    .transpose()?,
+                owner,
+            })
+        };
+        initialize().map_err(|error| {
+            // Exec was confirmed. Owner::drop arranges cleanup but cannot certify it here.
+            tracing::debug!(%error, "cannot initialize async process owner after exec");
+            io::Error::other(process_guard::LaunchCleanupUnconfirmed)
         })
     }
     pub fn spawn_in(
@@ -333,7 +351,9 @@ impl OwnedChild {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let mut owner = Owner::spawn(command)?;
+        let mut owner = Owner::spawn(command).inspect_err(|error| {
+            record_unconfirmed_launch(admission, error);
+        })?;
         owner.register(admission, kind, label);
         Self::from_owner(owner)
     }
@@ -344,12 +364,7 @@ impl OwnedChild {
         control: process_guard::LaunchControl<'_>,
     ) -> io::Result<Self> {
         let child = command.launch_with(Some(control)).inspect_err(|error| {
-            if error
-                .get_ref()
-                .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
-            {
-                admission.record_unconfirmed_owned_launch();
-            }
+            record_unconfirmed_launch(admission, error);
         })?;
         let mut owner = Owner::from_guard(child);
         owner.register(admission, kind, None);
@@ -411,12 +426,42 @@ impl OwnedChild {
     }
 }
 
+pub(super) fn record_unconfirmed_launch(admission: &Admission<'_>, error: &io::Error) {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
+    {
+        admission.record_unconfirmed_owned_launch();
+    }
+}
+
 #[cfg(test)]
 mod launch_tests {
     use super::*;
     use crate::ledger::{ChildStats, SpawnLedger};
     use process_guard::{LaunchCleanupUnconfirmed, LaunchControl};
     use std::{os::unix::net::UnixStream, process::Stdio};
+
+    #[tokio::test]
+    async fn monitor_setup_failure_after_exec_is_not_a_no_process_error() {
+        let ledger = SpawnLedger::new();
+        let shell = std::env::var_os("EVORCH_TEST_SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let mut command = OwnedCommand::new(shell);
+        command
+            .args(["-c", "read -r line || :"])
+            .stdin(Stdio::piped());
+        let mut owner = Owner::spawn(&mut command).unwrap();
+        assert!(owner.group.id().is_some());
+        owner.register(&ledger.admit().unwrap(), ChildKind::ShellJob, None);
+        let error =
+            OwnedChild::from_owner_with(owner, |_| Err(io::Error::from_raw_os_error(libc::EMFILE)))
+                .unwrap_err();
+        assert!(crate::owned::launch_cleanup_unconfirmed(&error));
+        assert_eq!(ledger.child_stats().registered, 1);
+        ledger.close_fence();
+        ledger.reap_all_children().await.unwrap();
+        assert_eq!(ledger.child_stats().reaped, 1);
+    }
 
     #[tokio::test]
     async fn a_controlled_launch_without_a_cleanup_receipt_blocks_children_reaped() {

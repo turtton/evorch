@@ -90,6 +90,7 @@ fn setup_with(seams: JobSeams) -> World {
                 config_dir: config.clone(),
                 database: parts.database.clone(),
                 credentials: Arc::new(sandbox::FileCredentialStore::open(&config).unwrap()),
+                shell_cpu_budget: None,
                 seams,
             }),
             ..Default::default()

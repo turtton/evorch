@@ -234,7 +234,9 @@ wire tag `resource_link`.
 Tool results preserve structuredContent as JSON text. Return-time output bounding
 uses the existing tools output artifact contract (the executor does not re-cut an
 already-bounded result). Audio and embedded resources retain only already-returned
-payload bytes in local artifacts, with bounded MIME/URI/size explanations. Resource
+payload bytes in local artifacts, with bounded MIME/URI/size explanations. An
+embedded text with detected credential-shaped values gets a redacted copy as its
+`artifact:` and names the exact one as `original:`. Resource
 links are references only; no URI is fetched. Metadata is JSON-quoted and capped
 at 512 UTF-8 bytes per field; long links retain their full reference in an artifact.
 At most 8 media/reference artifacts and the existing 4 images are retained per

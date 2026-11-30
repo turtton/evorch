@@ -34,6 +34,11 @@ pub struct ShellJobView {
     pub command: Option<String>,
     pub state: ShellJobState,
     pub exit_code: Option<i32>,
+    /// The place of this job in the order the host first observed jobs: larger is newer.
+    /// Assigned once, never changed by a later state or output, and never reused, so a
+    /// client orders jobs by it and a reconnection keeps that order. Not a time.
+    #[serde(with = "crate::wire")]
+    pub observed_seq: u64,
 }
 impl ShellJobView {
     pub fn validate(&self) -> Result<(), ValidationError> {

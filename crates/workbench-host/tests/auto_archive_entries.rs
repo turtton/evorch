@@ -71,6 +71,11 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
             "G10 delegated: production owners borrow dedicated DB/root writer authority; restart_producers pauses/drains retention and shutdown joins before storage barrier. Probes/test seams cannot forge authority; missing root stays disabled until restart.",
         ),
         (
+            "bootstrap/mod.rs",
+            "open_adopted_for_core_with_identity open_for_core_with_identity",
+            "G10 delegated: give the same core bootstrap a config identity for shell CPU policy. The identity does not grant DB/root writer authority or bypass worker shutdown.",
+        ),
+        (
             "bootstrap/planned_exit.rs",
             "cleanup completed first_five restart_transaction_guard scratch_archive take_planned_exit validate_planned_exit writer",
             "G10 delegated: retained producers stop/join at WorkersJoined before StorageDrained; scratch_archive only exposes the already-owned worker for stop/join before exec. Getters/cleanup do not admit new work.",

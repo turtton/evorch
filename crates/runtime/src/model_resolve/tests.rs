@@ -340,7 +340,7 @@ async fn image_input_follows_catalog_modalities_and_skips_unlisted_models() {
 }
 
 #[tokio::test]
-async fn cursor_limits_come_from_docs_then_the_api_equivalent_model() {
+async fn cursor_limits_come_from_the_catalog_then_the_docs_table() {
     // Given: a catalog that knows the public API models but not Cursor's IDs.
     let dir = tempfile::tempdir().unwrap();
     let now = SystemTime::now()
@@ -352,6 +352,8 @@ async fn cursor_limits_come_from_docs_then_the_api_equivalent_model() {
             "limit": {"context": 1000000, "output": 64000}}}},
         "openai": {"models": {"gpt-5": {"id": "gpt-5",
             "limit": {"context": 400000, "output": 128000}}}},
+        "reseller": {"models": {"claude-opus-5-5": {"id": "claude-opus-5-5",
+            "limit": {"context": 200000, "output": 32000}}}},
     }});
     std::fs::write(dir.path().join("models-dev.json"), data.to_string()).unwrap();
     let catalog = catalog::ModelCatalog::load_or_refresh(dir.path())
@@ -369,14 +371,34 @@ async fn cursor_limits_come_from_docs_then_the_api_equivalent_model() {
         (resolved.context_window, resolved.origin)
     };
 
-    // When/Then: a documented Cursor model uses Cursor's window, an undocumented
-    // variant its API model's, and a manual window or explicit reference still wins.
+    // When/Then: the catalog's API model wins over the docs table, which only backs up
+    // models the catalog lacks, and a manual window or explicit reference still wins.
     assert_eq!(
         resolve(&ModelEntryConfig::enabled("composer-2.5-fast"), cursor),
         (Some(200_000), MetadataOrigin::ProviderDocs)
     );
     assert_eq!(
         resolve(&ModelEntryConfig::enabled("claude-opus-5-5-high"), cursor),
+        (Some(1_000_000), MetadataOrigin::ApiEquivalent)
+    );
+    assert_eq!(
+        resolve(&ModelEntryConfig::enabled("claude-opus-5-5"), cursor),
+        (Some(1_000_000), MetadataOrigin::ApiEquivalent)
+    );
+    assert_eq!(
+        resolve(&ModelEntryConfig::enabled("claude-fable-5-1-high"), cursor),
+        (Some(300_000), MetadataOrigin::ProviderDocs)
+    );
+    // Without a catalog the docs table is all there is.
+    let without_catalog = resolve_model_metadata(
+        &ModelEntryConfig::enabled("claude-opus-5-5-high"),
+        &BTreeMap::new(),
+        None,
+        Some("cursor"),
+        cursor,
+    );
+    assert_eq!(
+        (without_catalog.context_window, without_catalog.origin),
         (Some(300_000), MetadataOrigin::ProviderDocs)
     );
     assert_eq!(

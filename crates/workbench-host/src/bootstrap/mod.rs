@@ -268,6 +268,24 @@ impl BootstrappedHost {
         Self::open_composed(options, None, None, None, None, Some(recovery)).await
     }
 
+    pub async fn open_for_core_with_identity(
+        options: BootstrapOptions,
+        recovery: &dyn core_startup::CoreStartupHook,
+        identity: &str,
+    ) -> Result<Self, BootstrapError> {
+        Self::open_staged(
+            options,
+            None,
+            None,
+            None,
+            None,
+            Some(recovery),
+            None,
+            Some(identity),
+        )
+        .await
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub async fn open_for_core_with_test_seams(
         options: BootstrapOptions,
@@ -285,14 +303,32 @@ impl BootstrappedHost {
         observe: Option<RuntimeObserver>,
         recovery: Option<&dyn core_startup::CoreStartupHook>,
     ) -> Result<Self, BootstrapError> {
-        Self::open_staged(options, seams, mcp, adapters, observe, recovery, None).await
+        Self::open_staged(options, seams, mcp, adapters, observe, recovery, None, None).await
     }
 
     pub async fn open_adopted_for_core(
         claimed: planned::AdoptedBootstrap,
     ) -> Result<Self, BootstrapError> {
         let options = claimed.storage.options.clone();
-        Self::open_staged(options, None, None, None, None, None, Some(claimed)).await
+        Self::open_staged(options, None, None, None, None, None, Some(claimed), None).await
+    }
+
+    pub async fn open_adopted_for_core_with_identity(
+        claimed: planned::AdoptedBootstrap,
+        identity: &str,
+    ) -> Result<Self, BootstrapError> {
+        let options = claimed.storage.options.clone();
+        Self::open_staged(
+            options,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(claimed),
+            Some(identity),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,6 +340,7 @@ impl BootstrappedHost {
         observe: Option<RuntimeObserver>,
         recovery: Option<&dyn core_startup::CoreStartupHook>,
         claimed: Option<planned::AdoptedBootstrap>,
+        cpu_identity: Option<&str>,
     ) -> Result<Self, BootstrapError> {
         #[cfg(any(test, feature = "test-support"))]
         let manual_retention_fixture = seams.is_some();
@@ -597,6 +634,26 @@ impl BootstrappedHost {
             composed.runtime
         };
         let initial_runtime = initial_runtime.with_spawn_ledger(spawn_ledger.clone());
+        let shell_cpu_budget = cpu_identity.map(|identity| {
+            Arc::new(sandbox::ShellCpuBudget::new(
+                identity,
+                config.sandbox.cpu_limit,
+                Arc::new(|root| match config::project_cpu_limit(root) {
+                    Ok(limit) => limit,
+                    Err(_) => {
+                        tracing::warn!(target: "sandbox::cpu_budget::config", project = %root.display(),
+                            "cannot read or parse project CPU settings; using global limit");
+                        None
+                    }
+                }),
+                spawn_ledger.clone(),
+            ))
+        });
+        let initial_runtime = if let Some(budget) = &shell_cpu_budget {
+            initial_runtime.with_shell_cpu_budget(budget.clone())
+        } else {
+            initial_runtime
+        };
         // Learning configuration resolves a slug with git. Planned constructors
         // must not start even that child before Ready.
         let runtime = initial_runtime.with_mcp_service(mcp.runs.clone());
@@ -709,6 +766,7 @@ impl BootstrappedHost {
         #[cfg(any(test, feature = "test-support"))]
         let agent_observation = agent_observation_seam::injected().or(agent_observation);
         let areas = Areas::new(&AreaHandles {
+            shell_cpu_budget,
             agent_observation,
             runtime: runtime.clone(),
             config: Arc::new(config.clone()),

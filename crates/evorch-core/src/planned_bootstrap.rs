@@ -296,7 +296,12 @@ impl PlannedBoot {
         let writer = adopted.storage_writer();
         let database = adopted.database().clone();
         self.observe_signals(inbox, Some(&runtime));
-        let host = match BootstrappedHost::open_adopted_for_core(adopted).await {
+        let host = match BootstrappedHost::open_adopted_for_core_with_identity(
+            adopted,
+            self.config.identity(),
+        )
+        .await
+        {
             Ok(host) => host,
             Err(_) => self.fail(BootFailure::AdoptedBeforeReady, Some(&runtime)),
         };

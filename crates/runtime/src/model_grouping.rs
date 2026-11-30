@@ -137,7 +137,12 @@ fn canonical_entry<'a>(
         .provider_type
         .models_dev_provider_candidates()
         .iter()
-        .find_map(|slug| catalog.find(slug, base))
+        .find_map(|slug| {
+            catalog.find(
+                slug,
+                crate::model_resolve::without_provider_prefix(slug, base),
+            )
+        })
         .or_else(|| catalog.find(profile_name, base))
         .or_else(|| catalog.find_unique_model(base))
 }
