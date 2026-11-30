@@ -742,6 +742,53 @@ impl AgentRuntime {
         admissions.get(&run_id).map(Admission::snapshot)
     }
 
+    /// As [`Self::wait_admission`], for the execution `incarnation` only: `Ok(false)`
+    /// when the admission held for `run_id` is another execution's (the run id was
+    /// resumed), whose result is not the caller's.
+    pub(crate) async fn wait_admission_of(
+        &self,
+        run_id: RunId,
+        incarnation: &str,
+    ) -> Result<bool, RuntimeError> {
+        let mut previous: Option<watch::Receiver<Option<Result<(), RuntimeError>>>> = None;
+        loop {
+            let mut receiver = {
+                let admissions = self
+                    .shared
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match admissions.get(&run_id) {
+                    None => return Ok(true),
+                    Some(admission)
+                        if admission.execution.publication().incarnation() != incarnation =>
+                    {
+                        return Ok(false);
+                    }
+                    Some(admission) => admission.result.clone(),
+                }
+            };
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous.same_channel(&receiver))
+            {
+                return Err(RuntimeError::Model {
+                    reason: "provider admission was interrupted".into(),
+                });
+            }
+            loop {
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result.map(|()| true);
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+            // The admission was replaced: look at what holds the run id now.
+            previous = Some(receiver);
+        }
+    }
+
     pub(crate) async fn wait_admission(&self, run_id: RunId) -> Result<(), RuntimeError> {
         let receiver = self
             .shared

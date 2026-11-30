@@ -25,7 +25,7 @@ use runtime::{AgentRuntime, RunId, StopScope};
 use workbench_protocol::ids::{ClientId, InvocationId};
 use workbench_protocol::namespaces::execution::invocation::{
     InvocationEnded, InvocationInput, InvocationOwnership, InvocationState, InvocationView,
-    MAX_INVOCATION_FINAL_BYTES,
+    MAX_INVOCATION_DETAIL_BYTES, MAX_INVOCATION_FINAL_BYTES,
 };
 use workbench_protocol::views::InputReceiptState;
 
@@ -253,7 +253,7 @@ impl InvocationRegistry {
                     epoch: new.epoch,
                     thread: new.thread,
                     owned: new.owned,
-                    incarnation,
+                    incarnation: incarnation.clone(),
                     input: new.input,
                     lease: Some(new.lease),
                     ended: None,
@@ -264,7 +264,7 @@ impl InvocationRegistry {
             self.prune(&mut state);
         }
         if let Some(run) = owned {
-            self.watch(id.clone(), run);
+            self.watch(id.clone(), run, incarnation);
         }
         if connections.epoch_of(&client) != Some(epoch) {
             self.client_left(&client, epoch);
@@ -298,24 +298,25 @@ impl InvocationRegistry {
 
     /// Learn how the owned run ended, for a client that reads late, and stop
     /// holding the restart gate once nothing runs.
-    fn watch(self: &Arc<Self>, id: String, run: RunId) {
+    fn watch(self: &Arc<Self>, id: String, run: RunId, incarnation: Option<String>) {
         let registry = self.clone();
         self.handle.spawn(async move {
-            let phase = registry.runtime.wait(run).await;
-            let text = registry.runtime.run_result(run).ok().flatten();
-            registry.settle(&id, phase, text);
+            // Without an incarnation there is no execution to follow: the run was
+            // not known when the invocation was recorded.
+            let end = match incarnation {
+                Some(incarnation) => registry.runtime.wait_incarnation(run, &incarnation).await,
+                None => Err(runtime::RuntimeError::UnknownRun {
+                    run_id: run.to_string(),
+                }),
+            };
+            registry.settle(&id, end);
         });
     }
 
-    fn settle(
-        &self,
-        id: &str,
-        phase: Result<AgentRunPhase, runtime::RuntimeError>,
-        text: Option<String>,
-    ) {
+    fn settle(&self, id: &str, end: Result<Option<RunEnd>, runtime::RuntimeError>) {
         let mut state = lock(&self.state);
         if let Some(record) = state.records.get_mut(id) {
-            record.settled = Some(settled(phase, text));
+            record.settled = Some(settled(end));
             record.lease = None;
         }
     }
@@ -545,6 +546,7 @@ impl InvocationRegistry {
                 });
             }
         }
+        view.detail = view.detail.map(bound_detail);
         Ok(view)
     }
 
@@ -554,14 +556,25 @@ impl InvocationRegistry {
         settled: Option<Settled>,
         ended: bool,
     ) -> (InvocationState, Option<String>, Option<String>) {
+        // How the invocation's own execution ended is only what the watcher read
+        // for it: the run id may be resumed by someone else, and the run it names
+        // then is another execution.
+        if let Some(s) = settled {
+            return (s.state, s.final_text, s.detail);
+        }
         let live = match self.runtime.inspect_agent(run) {
             Ok(agent) => Some(agent.phase),
             Err(_) => None,
         };
         match live {
-            Some(AgentRunPhase::Pending | AgentRunPhase::Running) => {
-                (InvocationState::Running, None, None)
-            }
+            // An end not settled yet is reported once the watcher has read it.
+            Some(
+                AgentRunPhase::Pending
+                | AgentRunPhase::Running
+                | AgentRunPhase::Done
+                | AgentRunPhase::Error
+                | AgentRunPhase::Stopped,
+            ) => (InvocationState::Running, None, None),
             Some(AgentRunPhase::Waiting) => {
                 if self.blocked_on_user(run) {
                     (InvocationState::WaitingForInput, None, None)
@@ -569,22 +582,10 @@ impl InvocationRegistry {
                     (InvocationState::Running, None, None)
                 }
             }
-            Some(phase @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)) => {
-                let text = self.runtime.run_result(run).ok().flatten();
-                let s = settled_from(phase, text);
-                (s.state, s.final_text, s.detail)
-            }
-            None => match settled {
-                Some(s) => (s.state, s.final_text, s.detail),
-                None if ended => (InvocationState::Ended, None, None),
-                // Not registered: provider admission is pending, or it refused the
-                // run and the watcher has not settled the record yet. Either way
-                // the runtime holds the answer; the watcher settles the rest.
-                None => match self.runtime.admission_failure(run) {
-                    Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
-                    None => (InvocationState::Running, None, None),
-                },
-            },
+            None if ended => (InvocationState::Ended, None, None),
+            // Not registered: provider admission is pending, or it refused the
+            // run; the watcher reads which and settles the record.
+            None => (InvocationState::Running, None, None),
         }
     }
 
@@ -638,9 +639,19 @@ impl InvocationRegistry {
     }
 }
 
-fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<String>) -> Settled {
-    match phase {
-        Ok(phase) => settled_from(phase, text),
+/// How an execution ended: its phase, final text and terminal reason.
+type RunEnd = (AgentRunPhase, Option<String>, Option<String>);
+
+fn settled(end: Result<Option<RunEnd>, runtime::RuntimeError>) -> Settled {
+    match end {
+        Ok(Some((phase, text, reason))) => settled_from(phase, text, reason),
+        // Someone resumed the run id before its end was read; what it does now
+        // is not this invocation's result.
+        Ok(None) => Settled {
+            state: InvocationState::Failed,
+            final_text: None,
+            detail: Some("another client continued the run before its result was read".to_owned()),
+        },
         // The run never started (provider admission refused it, say): the
         // runtime's error is the reason.
         Err(error) => Settled {
@@ -656,7 +667,7 @@ fn settled(phase: Result<AgentRunPhase, runtime::RuntimeError>, text: Option<Str
     }
 }
 
-fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
+fn settled_from(phase: AgentRunPhase, text: Option<String>, reason: Option<String>) -> Settled {
     match phase {
         AgentRunPhase::Done => Settled {
             state: InvocationState::Succeeded,
@@ -671,15 +682,36 @@ fn settled_from(phase: AgentRunPhase, text: Option<String>) -> Settled {
         _ => Settled {
             state: InvocationState::Failed,
             final_text: text.map(bound),
-            detail: Some("the run failed".into()),
+            // The run registered and then ended in `Error`: the runtime's terminal
+            // reason says why.
+            detail: Some(match reason {
+                Some(reason) => format!("the run failed: {reason}"),
+                None => "the run failed".into(),
+            }),
         },
     }
 }
 
 /// The final text, cut at a character boundary below the wire bound.
-fn bound(mut text: String) -> String {
-    if text.len() > MAX_INVOCATION_FINAL_BYTES {
-        let mut end = MAX_INVOCATION_FINAL_BYTES;
+fn bound(text: String) -> String {
+    cut(text, MAX_INVOCATION_FINAL_BYTES)
+}
+
+/// The detail, within the wire bound with a mark where it was cut. The reason of
+/// a failed run is whatever its provider answered, so it has no bound of its own.
+fn bound_detail(text: String) -> String {
+    const MARK: char = '…';
+    if text.len() <= MAX_INVOCATION_DETAIL_BYTES {
+        return text;
+    }
+    let mut text = cut(text, MAX_INVOCATION_DETAIL_BYTES - MARK.len_utf8());
+    text.push(MARK);
+    text
+}
+
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }

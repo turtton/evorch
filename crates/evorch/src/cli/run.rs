@@ -168,7 +168,7 @@ impl Outcome {
                 Some("the input reached the run".into()),
                 exit::SUCCESS,
             ),
-            Self::Failed(detail) => (None, Some(detail.clone()), exit::FAILURE),
+            Self::Failed(detail) => (None, Some(visible(detail)), exit::FAILURE),
             Self::NeedsInput(what) => (
                 None,
                 Some(format!(
@@ -179,6 +179,21 @@ impl Outcome {
             Self::Interrupted => (None, Some("interrupted".into()), exit::INTERRUPTED),
         }
     }
+}
+
+/// A failure's detail can carry what a provider answered with, so control
+/// characters (escape sequences, a line break that starts a line of its own) are
+/// shown as escapes instead of reaching the terminal.
+fn visible(detail: &str) -> String {
+    let mut shown = String::with_capacity(detail.len());
+    for c in detail.chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// What the person decided about a tool approval.
@@ -1020,6 +1035,16 @@ mod tests {
         assert_eq!(decision_of(false, Some("yes")), Decision::Leave);
         assert_eq!(decision_of(false, None), Decision::Leave);
         assert_eq!(decision_of(false, Some("d")), Decision::Deny);
+    }
+
+    #[test]
+    fn a_failure_is_shown_without_terminal_controls() {
+        let failed =
+            Outcome::Failed("the run failed: bad\ngateway\u{1b}[2J\u{9b}1m\r\ttab é".into());
+        assert_eq!(
+            failed.render().1.as_deref(),
+            Some("the run failed: bad\\ngateway\\u{1b}[2J\\u{9b}1m\\r\\ttab é")
+        );
     }
 
     #[test]
