@@ -94,17 +94,31 @@ fn turn_completed(events: &mut event_bus::EventReceiver) -> impl Future<Output =
 #[track_caller]
 fn connected(shared: &Arc<Mutex<Shared>>) -> impl Future<Output = ()> + '_ {
     waiting_for("the client to connect to the core");
-    async move {
-        let changed = shared.lock().unwrap().changed.clone();
-        loop {
-            let notification = changed.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
-            if shared.lock().unwrap().connected {
-                return;
-            }
-            notification.await;
+    await_connected(shared)
+}
+
+/// The wait of `connected` without its announcement, for a helper that announces itself.
+async fn await_connected(shared: &Arc<Mutex<Shared>>) {
+    let changed = shared.lock().unwrap().changed.clone();
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if shared.lock().unwrap().connected {
+            return;
         }
+        notification.await;
+    }
+}
+
+/// Waits for the gated provider request to reach the mock's gate (the gate's own signal).
+#[track_caller]
+fn request_arrived(arrived: std::sync::mpsc::Receiver<()>) -> impl Future<Output = ()> {
+    waiting_for("the gated provider request to reach the mock");
+    async move {
+        tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+            .await
+            .unwrap();
     }
 }
 
@@ -314,9 +328,8 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         })
         .await
         .unwrap();
-    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
-        .await
-        .unwrap();
+    request_arrived(arrived).await;
+    waiting_for("the run's first model activity");
     let run = loop {
         if let EventKind::Lifecycle(event_bus::LifecycleEvent::RunProgress {
             run_id,
@@ -504,22 +517,28 @@ fn user_texts(body: &serde_json::Value) -> Vec<String> {
 /// Waits for the turn to complete and returns `(input_tokens, cache_read_tokens)` of the
 /// provider requests it made, as the core observed them. The wait is for the turn's own
 /// terminal event, not for a duration; a hang is the runner's to cut off.
-async fn turn_usage(events: &mut event_bus::EventReceiver) -> Vec<(u64, u64)> {
-    let mut usage = Vec::new();
-    loop {
-        match events.recv().await.unwrap().kind {
-            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-                input_tokens,
-                cache_read_tokens,
-                ..
-            }) => usage.push((input_tokens, cache_read_tokens)),
-            EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => return usage,
-            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                to: event_bus::AgentRunPhase::Error,
-                reason,
-                ..
-            }) => panic!("run failed: {reason:?}"),
-            _ => (),
+#[track_caller]
+fn turn_usage(events: &mut event_bus::EventReceiver) -> impl Future<Output = Vec<(u64, u64)>> + '_ {
+    waiting_for("a turn to complete (and its usage)");
+    async move {
+        let mut usage = Vec::new();
+        loop {
+            match events.recv().await.unwrap().kind {
+                EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                    input_tokens,
+                    cache_read_tokens,
+                    ..
+                }) => usage.push((input_tokens, cache_read_tokens)),
+                EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => {
+                    return usage;
+                }
+                EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                    to: event_bus::AgentRunPhase::Error,
+                    reason,
+                    ..
+                }) => panic!("run failed: {reason:?}"),
+                _ => (),
+            }
         }
     }
 }
@@ -529,7 +548,16 @@ const SKILL_BLOCK: &str = "<skill name=\"demo\">";
 
 /// What the composer does with the skills of a project: asks the core for the list
 /// through the client actor, and waits until the workspace feature holds it.
-async fn skills_listed(
+#[track_caller]
+fn skills_listed<'a>(
+    actions: &'a tokio::sync::mpsc::Sender<Action>,
+    shared: &'a Arc<Mutex<Shared>>,
+) -> impl Future<Output = Vec<String>> + 'a {
+    waiting_for("the workspace feature to hold the skill list");
+    list_skills(actions, shared)
+}
+
+async fn list_skills(
     actions: &tokio::sync::mpsc::Sender<Action>,
     shared: &Arc<Mutex<Shared>>,
 ) -> Vec<String> {
@@ -973,9 +1001,7 @@ async fn a_side_question_held_at_the_provider_joins_conflicts_and_cancels() {
         .unwrap();
     assert_eq!(first.disposition, CommandDisposition::Accepted);
     // The request has reached the provider and waits at the gate.
-    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
-        .await
-        .unwrap();
+    request_arrived(arrived).await;
 
     // The same request joins the operation; another request under the id is refused.
     let joined = client
@@ -1078,23 +1104,29 @@ async fn a_side_question_held_at_the_provider_joins_conflicts_and_cancels() {
 // then rebuilt, and everything it needs to edit or restore the input comes from the core.
 
 /// An actor over a new connection, with the state it keeps. Dropped with `Action::Shutdown`.
-async fn window(
+#[track_caller]
+fn window(
     core: &Core,
-) -> (
-    tokio::sync::mpsc::Sender<Action>,
-    Arc<Mutex<Shared>>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (actions, rx) = tokio::sync::mpsc::channel(64);
-    let shared = Arc::new(Mutex::new(Shared::default()));
-    let task = tokio::spawn(serve(
-        core.new_launcher(),
-        rx,
-        shared.clone(),
-        egui::Context::default(),
-    ));
-    connected(&shared).await;
-    (actions, shared, task)
+) -> impl Future<
+    Output = (
+        tokio::sync::mpsc::Sender<Action>,
+        Arc<Mutex<Shared>>,
+        tokio::task::JoinHandle<()>,
+    ),
+> + '_ {
+    waiting_for("a rebuilt window's client to connect to the core");
+    async move {
+        let (actions, rx) = tokio::sync::mpsc::channel(64);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let task = tokio::spawn(serve(
+            core.new_launcher(),
+            rx,
+            shared.clone(),
+            egui::Context::default(),
+        ));
+        await_connected(&shared).await;
+        (actions, shared, task)
+    }
 }
 
 /// Waits for the client's state to satisfy `ready`; the wait is for its change notices.
@@ -1261,9 +1293,7 @@ async fn an_edited_queued_input_adds_only_its_new_text_to_the_model_prefix() {
         })
         .await
         .unwrap();
-    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
-        .await
-        .unwrap();
+    request_arrived(arrived).await;
     actions
         .send(Action::Command {
             command: Command::Conversation(ConversationCommand::SendChat(chat(
@@ -1381,9 +1411,7 @@ async fn an_unknown_input_is_restorable_by_a_new_window_with_its_attachment_coun
         })
         .await
         .unwrap();
-    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
-        .await
-        .unwrap();
+    request_arrived(arrived).await;
     let client = protocol_client(&core, "e7-restore").await;
     let image = upload(&client, "shot.png", "image/png").await;
     let notes = upload(&client, "notes.txt", "text/plain").await;
