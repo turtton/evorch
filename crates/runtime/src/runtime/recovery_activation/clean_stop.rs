@@ -245,18 +245,26 @@ impl AgentRuntime {
                 continue;
             };
             let sealed_root = sealed_roots.get(&record.run_id).map(String::as_str);
-            let live_root = self.goal_thread(record.run_id);
             let plan_thread_bound = match bindings {
                 PlanBindings::Preview(_) => {
-                    if live_root
-                        .as_deref()
-                        .is_some_and(|thread| Some(thread) != sealed_root)
+                    let goals = self.goal_lock();
+                    if goals
+                        .roots
+                        .get(&record.run_id)
+                        .is_some_and(|thread| Some(thread.as_str()) != sealed_root)
+                        || sealed_root.is_some_and(|thread| {
+                            goals
+                                .roots
+                                .iter()
+                                .any(|(root, bound)| *root != record.run_id && bound == thread)
+                        })
                     {
                         return Err(error("cold preview conflicts with a live root binding"));
                     }
                     sealed_root.is_some()
                 }
                 PlanBindings::Live => {
+                    let live_root = self.goal_thread(record.run_id);
                     if live_root.as_deref() != sealed_root {
                         return Err(error("cold live root binding differs from the seal"));
                     }

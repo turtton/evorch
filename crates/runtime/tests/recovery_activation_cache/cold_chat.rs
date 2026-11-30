@@ -192,10 +192,10 @@ async fn check_cold_chat(wire: Wire) {
     let authority = || CurrentRecoveryAuthority {
         members: BTreeMap::from([(run, run_config.clone())]),
     };
-    let preview = |roots: BTreeMap<_, _>| {
+    let preview = |runtime: &AgentRuntime, roots: BTreeMap<_, _>| {
         let authority = authority();
-        let models = new.pin_recovery_models(&authority);
-        new.validate_clean_stop_component(
+        let models = runtime.pin_recovery_models(&authority);
+        runtime.validate_clean_stop_component(
             boot.storage_evidence(),
             &seal,
             manifest,
@@ -209,13 +209,24 @@ async fn check_cold_chat(wire: Wire) {
         BTreeMap::from([(run, "other-thread".into())]),
     ] {
         assert!(
-            matches!(preview(roots), Err(ColdComponentRejection::ComponentNeedsAttention(error))
+            matches!(preview(&new, roots), Err(ColdComponentRejection::ComponentNeedsAttention(error))
             if error.to_string().contains("preview root bindings differ from the seal"))
         );
     }
-    let projected = preview(BTreeMap::from([(run, THREAD.into())])).unwrap();
+    let projected = preview(&new, BTreeMap::from([(run, THREAD.into())])).unwrap();
     assert!(matches!(projected.as_slice(), [tool]
         if !tool.boundary && tool.old_effective_fingerprint == tool.new_effective_fingerprint));
+    let (conflicting, _, _) =
+        process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
+    conflicting
+        .bind_thread_root(THREAD, RunId::new(42))
+        .unwrap();
+    assert!(
+        matches!(preview(&conflicting, BTreeMap::from([(run, THREAD.into())])),
+            Err(ColdComponentRejection::ComponentNeedsAttention(error))
+            if error.to_string().contains("preview conflicts with a live root binding"))
+    );
+    drop(conflicting);
     assert_eq!(
         db.restart_transaction(seal.id()).unwrap(),
         Some(sealed.clone())
