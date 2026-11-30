@@ -16,6 +16,21 @@ name = "owned_graphs_admin"
 path = "tests/owned_graphs_admin.rs"
 harness = false
 
+# These targets call the recovery fixtures (capture_recovery_records,
+# set_restart_builtin_catalog_for_fixture, ...) that only this feature exposes
+# to an integration test. Without it, `cargo nextest -p runtime` skips them
+# instead of failing to compile; workspace and CI selections include evorch-core,
+# whose dev-dependency enables the feature, so they still run there.
+[[test]]
+name = "escalation_runtime"
+path = "tests/escalation_runtime/main.rs"
+required-features = ["recovery-test-support"]
+
+[[test]]
+name = "cache_preservation_e2e"
+path = "tests/cache_preservation_e2e.rs"
+required-features = ["recovery-test-support"]
+
 [dependencies]
 core-instance = { path = "../core-instance" }
 agents = { path = "../agents" }

@@ -15,6 +15,7 @@ HARNESS = Path(__file__).resolve().parents[1] / "check-harness.sh"
 FOCUSED_SELECTIONS = [
     [
         "-p", "runtime",
+        "--features", "recovery-test-support",
         "--test", "restore_state",
         "--test", "tools_shell",
         "--test", "delegation",
