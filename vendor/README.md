@@ -4,7 +4,7 @@
 |---|---|---|
 | `egui-winit` 0.36.2 | <https://github.com/emilk/egui> | Emit an empty keyboard-paste signal when no text is available, so a focused composer can read an OS clipboard image; nonempty text and RequestPaste are unchanged |
 | `egui_commonmark` 0.25.0 | <https://github.com/lampsitter/egui_commonmark> | `CommonMarkViewer::link_menu_fn` and `link_filter_fn` builders |
-| `egui_commonmark_backend` 0.25.0 | same | `RenderLinkMenuFn`, `CommonMarkOptions::link_menu_fn`, attach it to hyperlinks in `Link::end`; `LinkFilterFn`, `CommonMarkOptions::link_filter_fn`, `Link::end` draws a link the filter rejects as a plain label |
+| `egui_commonmark_backend` 0.25.0 | same | `RenderLinkMenuFn`, `CommonMarkOptions::link_menu_fn`, attach it to hyperlinks in `Link::end`; `LinkFilterFn`, `CommonMarkOptions::link_filter_fn`, `Link::end` draws a link the filter rejects as a plain label; `text_observer` (re-exported by `egui_commonmark`): a host that calls `begin`/`finish` around a viewer, with the viewer inside `owned_by`, gets back each text widget as painted (galley, position, clip, owner). Labels, links, soft/hard breaks, list indents, table cell spacing and the code block's `TextEdit` report through it; outside `begin`/`finish` the hooks only call the widget. Used to quote the on-screen selection ("Explain this"); no layout, drawing or input behaviour changes |
 
 The first commit that added each crate is the unmodified crates.io release, so
 `git log -p vendor/` shows the local patch on its own. Remove the crate and its

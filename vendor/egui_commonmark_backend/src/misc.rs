@@ -231,23 +231,24 @@ impl Link {
             );
         }
         if cache.link_hooks().contains_key(&destination) {
-            let ui_link = ui.link(layout_job);
+            let ui_link = crate::text_observer::label(ui, |ui| ui.link(layout_job));
             if ui_link.clicked() || ui_link.middle_clicked() {
                 cache.link_hooks_mut().insert(destination, true);
             }
         } else if options.enable_scroll_to_heading
             && let Some(stripped) = destination.strip_prefix("#")
         {
-            if ui.link(layout_job).clicked() {
+            if crate::text_observer::label(ui, |ui| ui.link(layout_job)).clicked() {
                 scroll_to_heading.replace(stripped.to_string());
             };
         } else if options
             .link_filter_fn
             .is_some_and(|allowed| !allowed(&destination))
         {
-            ui.label(layout_job);
+            crate::text_observer::label(ui, |ui| ui.label(layout_job));
         } else {
-            let response = ui.hyperlink_to(layout_job, &destination);
+            let response =
+                crate::text_observer::label(ui, |ui| ui.hyperlink_to(layout_job, &destination));
             if let Some(link_menu_fn) = options.link_menu_fn {
                 response.context_menu(|ui| link_menu_fn(ui, &destination));
             }

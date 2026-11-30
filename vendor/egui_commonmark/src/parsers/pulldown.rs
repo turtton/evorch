@@ -342,7 +342,9 @@ impl CommonMarkViewerInternal {
                 self.process_event(ui, &mut events_iter, e, src_span, cache, options, max_width);
             }
 
-            ui.label(" ".repeat(options.indentation_spaces));
+            egui_commonmark_backend::text_observer::label(ui, |ui| {
+                ui.label(" ".repeat(options.indentation_spaces))
+            });
             self.line.should_start_newline = true;
             self.line.should_end_newline = false;
             // Required to ensure that the content is aligned with the identation
@@ -596,7 +598,7 @@ impl CommonMarkViewerInternal {
         } else if let Some(link) = &mut self.link {
             link.text.push(rich_text);
         } else {
-            ui.label(rich_text);
+            egui_commonmark_backend::text_observer::label(ui, |ui| ui.label(rich_text));
         }
     }
 
@@ -777,7 +779,7 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::TagEnd::TableRow => {}
             pulldown_cmark::TagEnd::TableCell => {
                 // Ensure space between cells
-                ui.label("  ");
+                egui_commonmark_backend::text_observer::label(ui, |ui| ui.label("  "));
             }
             pulldown_cmark::TagEnd::Emphasis => {
                 self.text_style.emphasis = false;

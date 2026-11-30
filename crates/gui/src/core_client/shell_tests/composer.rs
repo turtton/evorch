@@ -57,7 +57,7 @@ impl Screen {
         self.harness.run_steps(2);
     }
 
-    fn draft(&self, thread: &str) -> String {
+    pub(super) fn draft(&self, thread: &str) -> String {
         let shared = self.shared.lock().unwrap();
         shared
             .drafts
@@ -85,7 +85,7 @@ impl Screen {
     }
 }
 
-fn file(id: &str, ready: bool, uploading: bool) -> ClientAttachmentDraft {
+pub(super) fn file(id: &str, ready: bool, uploading: bool) -> ClientAttachmentDraft {
     let mut draft = ClientAttachmentDraft::new(
         ProjectId::new("proj-1").unwrap(),
         AttachmentFile {

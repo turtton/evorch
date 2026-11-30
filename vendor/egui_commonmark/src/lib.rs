@@ -76,6 +76,8 @@ use egui::{self, Id};
 
 mod parsers;
 
+pub use egui_commonmark_backend::text_observer;
+
 pub use egui_commonmark_backend::RenderHtmlFn;
 pub use egui_commonmark_backend::LinkFilterFn;
 pub use egui_commonmark_backend::RenderLinkMenuFn;
@@ -377,7 +379,9 @@ impl List {
 
         let len = self.items.len();
         if let Some(item) = self.items.last_mut() {
-            ui.label(" ".repeat((len - 1) * options.indentation_spaces));
+            egui_commonmark_backend::text_observer::label(ui, |ui| {
+                ui.label(" ".repeat((len - 1) * options.indentation_spaces))
+            });
 
             if let Some(number) = &mut item.current_number {
                 number_point(ui, &number.to_string());

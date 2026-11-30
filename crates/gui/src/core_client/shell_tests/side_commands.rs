@@ -288,3 +288,321 @@ fn a_long_failure_does_not_push_the_composer_out_of_the_window() {
             .is_none()
     );
 }
+
+/// What egui paints for the text `text` of the assistant's reply: where it is on screen.
+fn painted(screen: &Screen, text: &str) -> (egui::Pos2, std::sync::Arc<egui::Galley>) {
+    screen
+        .harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some((t.pos, t.galley.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{text:?} is not on screen"))
+}
+
+fn at(screen: &Screen, text: &str, index: usize) -> egui::Pos2 {
+    let (pos, galley) = painted(screen, text);
+    let cursor = egui::text::CCursor::new(index);
+    pos + galley.pos_from_cursor(cursor).center().to_vec2()
+}
+
+impl Screen {
+    fn pointer(&mut self, pos: egui::Pos2, pressed: Option<bool>) {
+        self.harness.event(egui::Event::PointerMoved(pos));
+        if let Some(pressed) = pressed {
+            self.harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        self.harness.run_steps(2);
+    }
+
+    /// Drags over the characters `from..to` of the reply text `text`.
+    fn select_text(&mut self, text: &str, from: usize, to: usize) {
+        let (a, b) = (at(self, text, from), at(self, text, to));
+        self.pointer(a, None);
+        self.pointer(a, Some(true));
+        self.pointer(b, None);
+        self.pointer(b, Some(false));
+    }
+
+    /// Presses the button of the selection and lets go of it.
+    fn press_explain(&mut self) {
+        let button = self.harness.get_by_label("Explain this").rect();
+        self.pointer(button.center(), None);
+        self.pointer(button.center(), Some(true));
+        self.pointer(button.center(), Some(false));
+    }
+}
+
+const REPLY: &str = ". I changed it to honour the parameter and will run the tests.";
+
+fn asked_from_a_selection(actions: &[Action]) -> AskBtw {
+    let [
+        Action::Command {
+            command: Command::Execution(ExecutionCommand::AskBtw(ask)),
+            draft: None,
+        },
+    ] = actions
+    else {
+        panic!(
+            "one side question without a draft, got {} actions",
+            actions.len()
+        );
+    };
+    ask.clone()
+}
+
+// Given: a reply of the assistant, a draft typed in the composer and a file attached to it
+// When: part of the reply is dragged over and "Explain this" is pressed at the end of it
+// Then: one AskBtw goes for thr-1 quoting what was highlighted and nothing else, tied to no
+//       draft, and the answer is drawn in the side question card; the draft and the file are
+//       as they were, and the question is not sent twice
+#[test]
+fn explaining_a_selection_asks_about_that_part_in_the_side_question_card() {
+    let mut screen = composer();
+    screen.shared.lock().unwrap().attachment_drafts.insert(
+        "thr-1".into(),
+        vec![super::composer::file("a", true, false)],
+    );
+    screen.type_draft("keep this");
+    screen.drain_btw(&|_| None);
+    assert!(
+        screen.harness.query_by_label("Explain this").is_none(),
+        "nothing is selected"
+    );
+
+    screen.select_text(REPLY, 3, 21);
+    let selected: String = REPLY.chars().skip(3).take(18).collect();
+    let end = at(&screen, REPLY, 21);
+    let button = screen.harness.get_by_label("Explain this").rect();
+    assert!(
+        button.min.y > end.y && (button.min.x - end.x).abs() < 40.0,
+        "the button {button:?} sits at the end of the selection {end:?}"
+    );
+    assert!(screen.harness.ctx.content_rect().contains_rect(button));
+
+    screen.press_explain();
+    let (actions, features) = screen.drain_btw(&|operation| {
+        Some(btw_view(
+            operation,
+            "ready",
+            Some("**Why**: it reads `next`"),
+            true,
+        ))
+    });
+    let ask = asked_from_a_selection(&actions);
+    assert_eq!(ask.thread.as_str(), "thr-1");
+    assert_eq!(
+        ask.question,
+        crate::core_client::transcript::explain::request(&selected)
+    );
+    assert!(
+        ask.question.ends_with(&format!("> {selected}")),
+        "{}",
+        ask.question
+    );
+    assert!(
+        ask.question.matches("honour").count() == 0 && ask.question.matches("tests").count() == 0,
+        "only the selected part is quoted: {}",
+        ask.question
+    );
+    ask.validate().unwrap();
+    let reads = features
+        .iter()
+        .filter(|request| {
+            matches!(
+                request,
+                FeatureRequest::Query(Query::Execution(ExecutionQuery::GetBtw(get)))
+                    if get.operation_id == ask.operation_id
+            )
+        })
+        .count();
+    assert!(reads >= 1, "the card of the operation is read");
+    screen.harness.get_by_label_contains("it reads");
+    assert!(screen.harness.query_by_label("Explain this").is_none());
+    assert_eq!(screen.draft("thr-1"), "keep this");
+    assert_eq!(
+        screen.shared.lock().unwrap().attachment_drafts["thr-1"].len(),
+        1
+    );
+    let (again, _) = screen.drain_btw(&|_| None);
+    assert!(again.is_empty(), "sent once, not {} more", again.len());
+}
+
+// Given: a side question still being answered
+// When: a part of a reply is explained
+// Then: nothing is sent and the status says why; once the card is closed the same
+//       selection can be explained
+#[test]
+fn explaining_waits_for_the_side_question_in_the_card_and_follows_its_close() {
+    let mut screen = composer();
+    screen.send_text("/btw first?");
+    let (actions, _) =
+        screen.drain_btw(&|operation| Some(btw_view(operation, "pending", None, true)));
+    asked(&actions);
+    screen.accept("thr-1");
+
+    screen.select_text(REPLY, 3, 21);
+    screen.press_explain();
+    let (actions, _) = screen.drain_btw(&|_| None);
+    assert!(actions.is_empty(), "{} actions", actions.len());
+    screen.harness.get_by_label_contains("still being answered");
+
+    screen.harness.get_by_label("Close side question").click();
+    screen.harness.run_steps(3);
+    screen.drain_btw(&|_| None);
+    screen.select_text(REPLY, 5, 20);
+    screen.press_explain();
+    let (actions, _) =
+        screen.drain_btw(&|operation| Some(btw_view(operation, "ready", Some("an answer"), true)));
+    asked_from_a_selection(&actions);
+}
+
+// Given: a side question the core refused (it has no record of it)
+// When: a part of a reply was explained
+// Then: the card says it was refused, closing it leaves the composer as it was
+#[test]
+fn a_refused_explanation_is_shown_in_the_card_and_keeps_the_draft() {
+    let mut screen = composer();
+    screen.type_draft("still typing");
+    screen.draft_is("still typing");
+    screen.select_text(REPLY, 3, 21);
+    screen.press_explain();
+    let mut refused = Some(());
+    for action in screen.settle() {
+        let Action::Feature(FeatureAction {
+            feature: FeatureId::Execution,
+            tag,
+            request: FeatureRequest::Query(Query::Execution(ExecutionQuery::GetBtw(_))),
+        }) = action
+        else {
+            continue;
+        };
+        refused.take();
+        let mut error = FeatureError::new("no such operation");
+        error.code = Some(workbench_protocol::errors::ErrorCode::NotFound);
+        screen.shared.lock().unwrap().features.reply(
+            FeatureId::Execution,
+            tag,
+            FeatureReply::Query(Err(error)),
+        );
+    }
+    assert!(refused.is_none(), "the answer was read");
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label_contains("it was refused");
+    screen.harness.get_by_label("Close side question").click();
+    screen.harness.run_steps(3);
+    screen.draft_is("still typing");
+}
+
+// Given: the person's own message, a reply, and the composer
+// When: the person's text is dragged over, a drag runs from the reply into the person's text,
+//       and the composer's text is dragged over
+// Then: "Explain this" is offered for none of them and nothing is sent
+#[test]
+fn only_a_selection_inside_one_reply_offers_the_button() {
+    let mut screen = composer();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .history
+        .get_mut("thr-1")
+        .unwrap()
+        .push(message(
+            5,
+            "user",
+            "And what does that change for the other redirects?",
+        ));
+    screen.harness.run_steps(3);
+    screen.type_draft("draft text");
+    let (pos, galley) = screen
+        .harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("And what does") => {
+                Some((t.pos, t.galley.clone()))
+            }
+            _ => None,
+        })
+        .expect("the person's message");
+    let start = pos
+        + galley
+            .pos_from_cursor(egui::text::CCursor::new(4))
+            .center()
+            .to_vec2();
+    let stop = pos
+        + galley
+            .pos_from_cursor(egui::text::CCursor::new(14))
+            .center()
+            .to_vec2();
+    screen.pointer(start, None);
+    screen.pointer(start, Some(true));
+    screen.pointer(stop, None);
+    screen.pointer(stop, Some(false));
+    assert!(screen.harness.query_by_label("Explain this").is_none());
+
+    let from = at(&screen, REPLY, 10);
+    screen.pointer(from, None);
+    screen.pointer(from, Some(true));
+    screen.pointer(start, None);
+    screen.pointer(start, Some(false));
+    assert!(
+        screen.harness.query_by_label("Explain this").is_none(),
+        "a drag from the reply into the person's message"
+    );
+
+    let input = screen.harness.get_by_label("Message").rect();
+    let (a, b) = (
+        input.left_center() + egui::vec2(12.0, 0.0),
+        input.left_center() + egui::vec2(40.0, 0.0),
+    );
+    screen.pointer(a, None);
+    screen.pointer(a, Some(true));
+    screen.pointer(b, None);
+    screen.pointer(b, Some(false));
+    assert!(screen.harness.query_by_label("Explain this").is_none());
+    let (actions, _) = screen.drain_btw(&|_| None);
+    assert!(actions.is_empty(), "{} actions", actions.len());
+
+    // The composer keeps its focus and its highlighted text while the reply is selected:
+    // two highlights are two selections, so nothing is offered until the input's is gone.
+    screen.select_text(REPLY, 3, 21);
+    assert!(screen.harness.query_by_label("Explain this").is_none());
+    screen.pointer(a, None);
+    screen.pointer(a, Some(true));
+    screen.pointer(a, Some(false));
+    screen.select_text(REPLY, 3, 21);
+    screen.harness.get_by_label("Explain this");
+    let elsewhere = at(&screen, REPLY, 40);
+    screen.pointer(elsewhere, None);
+    screen.pointer(elsewhere, Some(true));
+    screen.pointer(elsewhere, Some(false));
+    assert!(
+        screen.harness.query_by_label("Explain this").is_none(),
+        "a click deselects"
+    );
+}
+
+impl Screen {
+    fn type_draft(&mut self, text: &str) {
+        self.harness.get_by_label("Message").focus();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Message").type_text(text);
+        self.harness.run_steps(2);
+    }
+
+    fn draft_is(&self, expected: &str) {
+        assert_eq!(self.draft("thr-1"), expected);
+    }
+}

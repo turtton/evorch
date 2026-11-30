@@ -24,6 +24,7 @@ pub(super) mod artifacts;
 pub(super) mod branching;
 mod cards;
 mod composing;
+pub(super) mod explain;
 mod shell_output;
 
 #[derive(Clone, Copy)]
@@ -766,12 +767,14 @@ fn message_row(
                         if let Some(text) =
                             message_text(ui, requested_bodies, cache, message, effects)
                         {
-                            render_markdown_in_workspace(
-                                ui,
-                                text,
-                                &format!("msg-{}-{}", message.run, message.index.get()),
-                                base,
-                            );
+                            explain::owned(ui, message, |ui| {
+                                render_markdown_in_workspace(
+                                    ui,
+                                    text,
+                                    &format!("msg-{}-{}", message.run, message.index.get()),
+                                    base,
+                                );
+                            });
                         }
                     });
             }
