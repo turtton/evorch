@@ -262,17 +262,21 @@ Completions endpoints.
 
 ### OpenAI Chat Completions tool-result content
 
-The OpenAI Chat Completions schema allows a tool message's `content` to be a
-string or a non-empty array of text content parts
-([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)).
-Accordingly, a single-text tool result is sent as a string, while a redacted
-result with its following notice is sent as ordered text parts. Documentation
-review found no report of array rejection for OpenRouter, Groq, DeepSeek,
-Mistral, Together, Fireworks, vLLM, Ollama, llama.cpp, Gemini-compatible
-endpoints, xAI, Cerebras, OpenCode or Neuralwatt. This was not tested against
-live endpoints. vLLM [issue #39614](https://github.com/vllm-project/vllm/issues/39614)
-concerns a model chat template, not rejection of array content. Revisit this
-format if an endpoint is confirmed to reject it.
+A single-text tool result is sent as a string, while a redacted result with its
+following notice is sent as ordered text parts. What was and was not checked:
+
+- OpenAI's Chat Completions type definition allows a tool message's `content` to
+  be a string or a non-empty array of text content parts
+  ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)).
+  This was confirmed through search results; the original page was not fetched.
+- vLLM [issue #39614](https://github.com/vllm-project/vllm/issues/39614) is a
+  related report about a model's chat template. It does not show that an
+  endpoint rejected array content.
+- Not checked: OpenRouter, Groq, DeepSeek, Mistral, Together, Fireworks, Ollama,
+  llama.cpp, Gemini-compatible endpoints, xAI, Cerebras, OpenCode and
+  Neuralwatt. No live endpoint was tested either.
+
+Revisit this format if an endpoint is confirmed to reject array content.
 
 ### Responses encrypted reasoning replay
 
