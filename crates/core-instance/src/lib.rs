@@ -5,8 +5,10 @@ pub mod handoff;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
 use sha2::{Digest, Sha256};
+mod cold_boot_proof;
 mod handoff_proof;
 pub mod log_file;
+pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
@@ -379,6 +381,8 @@ pub struct Instance {
     pub socket: PathBuf,
     config: ConfigIdentity,
     _lifetime: File,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {
     /// Guard is a capability: no lifetime acquisition without launch.
@@ -396,6 +400,7 @@ impl Instance {
             socket,
             config,
             _lifetime: lifetime,
+            cold_proof: Some(std::sync::OnceLock::new()),
         })
     }
     pub fn acquire_with_runtime_dir(

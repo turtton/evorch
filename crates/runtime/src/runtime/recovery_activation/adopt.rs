@@ -26,7 +26,7 @@ impl AgentRuntime {
         models: &RecoveryModels,
     ) -> Result<PausedRecoveryComponent, RuntimeError> {
         let _dispatch = self.dispatch_registration_guard()?;
-        self.require_planned_manifest(&proof.claim().manifest_id)?;
+        self.require_recovery_manifest(&proof.claim().manifest_id)?;
         let startup = Arc::new(startup);
         if !self
             .shared
@@ -65,6 +65,7 @@ impl AgentRuntime {
             return Err(error("current authority membership mismatch"));
         }
         models.validate_members(self, &resume)?;
+        self.validate_adopted_clean_component(&current.claim().manifest_id, authority, models)?;
         for source in &sources {
             if let Some(config) = authority.members.get(&source.record.run_id) {
                 self.validate_recovery_authority(source, config)?;
