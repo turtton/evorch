@@ -50,7 +50,6 @@ const BLOCKED_LOG: usize = 16;
 const ACTIVITY_LOG: usize = 32;
 const TYPED_PREVIEW: usize = 40;
 const DIALOG_LOG: usize = 8;
-const DIALOG_PREVIEW: usize = 200;
 const SELECT_OPTIONS: &str = r#"function(wanted) {
   if (this.localName !== "select") return "is not a <select> element";
   if (this.disabled) return "is disabled";
@@ -168,17 +167,11 @@ impl PageAgent {
     /// Decides how to close a dialog the page opened, and notes it. Alerts
     /// only have OK, and leaving a page on `beforeunload` is what the agent's
     /// navigation asked for, so both are accepted.
-    pub fn on_dialog(
-        &self,
-        kind: DialogKind,
-        message: &str,
-        default_prompt: Option<&str>,
-    ) -> DialogAnswer {
+    pub fn on_dialog(&self, kind: DialogKind, default_prompt: Option<&str>) -> DialogAnswer {
         let answered = match kind {
             DialogKind::Alert | DialogKind::BeforeUnload => None,
             DialogKind::Confirm | DialogKind::Prompt => lock(&self.dialog_answer).take(),
         };
-        let defaulted = answered.is_none();
         let mut answer = answered.unwrap_or(DialogAnswer {
             accept: matches!(kind, DialogKind::Alert | DialogKind::BeforeUnload),
             prompt_text: None,
@@ -189,25 +182,11 @@ impl PageAgent {
                 .or_else(|| Some(default_prompt.unwrap_or_default().to_owned())),
             _ => None,
         };
-        // The page's message and default text are redacted decoded, before the
-        // preview cuts them and the entry quotes them.
-        let redactor = secret_guard::SecretRedactor::from_env();
-        let message = secret_guard::redact_text_to_fixed_point(&redactor, message).text;
-        let mut preview: String = message.chars().take(DIALOG_PREVIEW).collect();
-        if message.chars().nth(DIALOG_PREVIEW).is_some() {
-            preview.push('…');
-        }
-        let preview = secret_guard::quote_redacted(&redactor, &preview).text;
-        let outcome = match (kind, &answer.prompt_text) {
-            (DialogKind::Alert, _) => "closed".to_owned(),
-            (DialogKind::BeforeUnload, _) => "left the page".to_owned(),
-            (_, Some(text)) => format!(
-                "answered {}",
-                secret_guard::quote_redacted(&redactor, text).text
-            ),
-            (_, None) if answer.accept => "accepted".to_owned(),
-            (_, None) if defaulted => "dismissed; to accept it, call browser_handle_dialog with accept=true and repeat the action".to_owned(),
-            (_, None) => "dismissed".to_owned(),
+        let outcome = match kind {
+            DialogKind::Alert => "closed",
+            DialogKind::BeforeUnload => "left the page",
+            DialogKind::Confirm | DialogKind::Prompt if answer.accept => "accepted",
+            DialogKind::Confirm | DialogKind::Prompt => "dismissed",
         };
         let name = match kind {
             DialogKind::Alert => "alert",
@@ -215,7 +194,7 @@ impl PageAgent {
             DialogKind::Prompt => "prompt",
             DialogKind::BeforeUnload => "beforeunload",
         };
-        let entry = format!("{name} {preview} {outcome}");
+        let entry = format!("{name} ({outcome})");
         let mut log = lock(&self.dialogs);
         if log.len() == DIALOG_LOG {
             log.pop_front();
@@ -1033,47 +1012,68 @@ mod tests {
             prompt_text: None,
         };
 
-        let alert = page.on_dialog(DialogKind::Alert, "Saved", None);
-        let leave = page.on_dialog(DialogKind::BeforeUnload, "", None);
-        let unanswered = page.on_dialog(DialogKind::Confirm, "Delete it?", None);
+        let alert = page.on_dialog(DialogKind::Alert, None);
+        let leave = page.on_dialog(DialogKind::BeforeUnload, None);
+        let unanswered = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(DialogAnswer {
             accept: true,
-            prompt_text: Some("Ada".into()),
+            prompt_text: Some("private-answer".into()),
         });
-        let answered = page.on_dialog(DialogKind::Prompt, "Name?", Some("nobody"));
-        let consumed = page.on_dialog(DialogKind::Confirm, "Again?", None);
+        let answered = page.on_dialog(DialogKind::Prompt, Some("private-default-prompt"));
+        let consumed = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(accept.clone());
-        let kept_default = page.on_dialog(DialogKind::Prompt, "Name?", Some("nobody"));
+        let kept_default = page.on_dialog(DialogKind::Prompt, Some("private-default-prompt"));
+        page.answer_next_dialog(accept.clone());
+        let accepted = page.on_dialog(DialogKind::Confirm, None);
         page.answer_next_dialog(accept.clone());
         page.click_at(1.0, 1.0).await.unwrap();
-        let expired = page.on_dialog(DialogKind::Confirm, "Late?", None);
+        let expired = page.on_dialog(DialogKind::Confirm, None);
 
-        assert_eq!((alert, leave), (accept.clone(), accept));
+        assert_eq!((alert, leave), (accept.clone(), accept.clone()));
         assert_eq!(unanswered, dismiss);
         assert_eq!(
             answered,
             DialogAnswer {
                 accept: true,
-                prompt_text: Some("Ada".into())
+                prompt_text: Some("private-answer".into())
             }
         );
         assert_eq!(consumed, dismiss, "an answer covers one dialog");
-        assert_eq!(kept_default.prompt_text.as_deref(), Some("nobody"));
+        assert_eq!(
+            kept_default.prompt_text.as_deref(),
+            Some("private-default-prompt")
+        );
+        assert_eq!(accepted, accept);
         assert_eq!(expired, dismiss, "an answer covers only the next action");
         let dialogs = page.take_dialogs();
-        assert_eq!(dialogs[0], "alert \"Saved\" closed");
-        assert!(
-            dialogs[2].starts_with(
-                "confirm \"Delete it?\" dismissed; to accept it, call browser_handle_dialog"
-            ),
-            "{dialogs:?}"
+        assert_eq!(
+            dialogs,
+            [
+                "alert (closed)",
+                "beforeunload (left the page)",
+                "confirm (dismissed)",
+                "prompt (accepted)",
+                "confirm (dismissed)",
+                "prompt (accepted)",
+                "confirm (accepted)",
+                "confirm (dismissed)",
+            ]
         );
-        assert_eq!(dialogs[3], "prompt \"Name?\" answered \"Ada\"");
         assert!(page.take_dialogs().is_empty());
+        let activity_dialogs = page
+            .activity()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Activity::Dialog(dialog) => Some(dialog),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(activity_dialogs, dialogs);
         assert!(
-            page.activity()
+            activity_dialogs
                 .iter()
-                .any(|entry| *entry == Activity::Dialog(dialogs[0].clone()))
+                .all(|dialog| !dialog.contains("private")),
+            "{activity_dialogs:?}"
         );
     }
 
