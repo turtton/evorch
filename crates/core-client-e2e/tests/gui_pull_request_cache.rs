@@ -23,10 +23,9 @@
 //!   recovery has no counterpart in the protocol.)
 //!
 //! Every wait is for an event of the core's bus, the operation the core announces, or a
-//! change of the client's state; a timeout only bounds a failing test.
+//! change of the client's state. Nextest detects hangs.
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use event_bus::{Event, EventKind, LifecycleEvent, PullRequestEvent, ToolEvent};
 use gui::core_client::{
@@ -57,7 +56,6 @@ use workspace_state::{
     ProjectId as StateProject, SidebarDocument, SidebarStore, ThreadId as StateThread, ThreadRecord,
 };
 
-const WAIT: Duration = Duration::from_secs(60);
 const THREAD: &str = "t1";
 const MARKER: &str = "[harness-notice kind=pr_checks_failed";
 
@@ -244,19 +242,15 @@ impl Window {
     /// Until the client's state satisfies `done`.
     async fn until(&self, done: impl Fn(&Shared) -> bool) {
         let changed = self.shared.lock().unwrap().changed.clone();
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let notification = changed.notified();
-                tokio::pin!(notification);
-                notification.as_mut().enable();
-                if done(&self.shared.lock().unwrap()) {
-                    return;
-                }
-                notification.await;
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if done(&self.shared.lock().unwrap()) {
+                return;
             }
-        })
-        .await
-        .expect("the client reaches the state");
+            notification.await;
+        }
     }
 
     async fn send(&self, command: Command) {
@@ -271,15 +265,30 @@ impl Window {
 
     /// The committed history of the thread, as the window restores it from the core.
     async fn history(&self) -> Vec<String> {
-        // Forget what an earlier read left, so that only this read's answer satisfies the wait.
-        self.shared.lock().unwrap().cache.history.remove(THREAD);
+        // A live MessageCommitted event can populate the cache before the query answers.
+        // Mark the in-flight read as the GUI does; only the query settles it.
+        let projection = {
+            let mut state = self.shared.lock().unwrap();
+            state.cache.history_requested(THREAD);
+            state.projection
+        };
         self.actions
             .send(Action::History(thread(), None, false))
             .await
             .unwrap();
-        self.until(|state| state.cache.history.contains_key(THREAD))
+        self.until(|state| state.projection != projection || !state.cache.history_loading(THREAD))
             .await;
-        self.shared.lock().unwrap().cache.history[THREAD]
+        let state = self.shared.lock().unwrap();
+        assert_eq!(
+            state.projection, projection,
+            "the projection changed while reading history"
+        );
+        assert!(
+            !state.cache.want_history(THREAD) && !state.cache.history_read_failed(THREAD),
+            "the history request did not succeed: {}",
+            state.status
+        );
+        state.cache.history[THREAD]
             .iter()
             .map(|message| serde_json::to_string(message).unwrap())
             .collect()
@@ -288,10 +297,7 @@ impl Window {
     /// The window is closed: its actor ends, and nothing else does.
     async fn close(self) {
         self.actions.send(Action::Shutdown).await.unwrap();
-        tokio::time::timeout(WAIT, self.task)
-            .await
-            .expect("the actor ends when the window is closed")
-            .expect("the actor does not panic");
+        self.task.await.expect("the actor does not panic");
     }
 }
 
@@ -311,23 +317,19 @@ fn chat(submission: &str, text: &str) -> SendChat {
 
 /// The run of the next turn the core completes.
 async fn turn_completed(events: &mut event_bus::EventReceiver) -> String {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            match events.recv().await.unwrap().kind {
-                EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) => {
-                    return run_id;
-                }
-                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                    to: event_bus::AgentRunPhase::Error,
-                    reason,
-                    ..
-                }) => panic!("run failed: {reason:?}"),
-                _ => (),
+    loop {
+        match events.recv().await.unwrap().kind {
+            EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) => {
+                return run_id;
             }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Error,
+                reason,
+                ..
+            }) => panic!("run failed: {reason:?}"),
+            _ => (),
         }
-    })
-    .await
-    .expect("a turn completes")
+    }
 }
 
 /// Sends `command` from the window and returns how its operation ended, as the core
@@ -340,20 +342,15 @@ async fn settle(
 ) -> PullRequestOperationView {
     let id = command.operation_id().clone();
     window.send(Command::PullRequests(command)).await;
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let event = events.recv().await.expect("the subscription is open").event;
-            if let UiEvent::PullRequests(PullRequestsEvent::PullRequestOperationCompleted {
-                operation,
-            }) = event
-                && operation.operation.operation_id == id
-            {
-                return operation;
-            }
+    loop {
+        let event = events.recv().await.expect("the subscription is open").event;
+        if let UiEvent::PullRequests(PullRequestsEvent::PullRequestOperationCompleted { operation }) =
+            event
+            && operation.operation.operation_id == id
+        {
+            return operation;
         }
-    })
-    .await
-    .expect("the core announces the operation")
+    }
 }
 
 fn saved_input(db: &Path, run: &str) -> (String, String) {
@@ -459,7 +456,7 @@ auto_fix_enabled = {auto}
     .unwrap();
     let source = Arc::new(FakePullRequestSource::new());
     let logs = Arc::new(FakePullRequestLogSource::new());
-    let core = BootstrappedHost::open_with_service_seams(
+    let mut core = BootstrappedHost::open_with_service_seams(
         BootstrapOptions {
             config_dir: user.clone(),
             project_root: root.clone(),
@@ -549,18 +546,10 @@ auto_fix_enabled = {auto}
     assert_eq!(linked.operation.state, OperationState::Ready);
     gate.arrived().await;
     published(&core.runtime.event_bus(), &run);
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if matches!(
-                bus_events.recv().await.unwrap().kind,
-                EventKind::PullRequest(PullRequestEvent::CandidateChanged { .. })
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the candidate is recorded");
+    while !matches!(
+        bus_events.recv().await.unwrap().kind,
+        EventKind::PullRequest(PullRequestEvent::CandidateChanged { .. })
+    ) {}
     assert_eq!(completions(&mock).len(), 1, "linking sends nothing");
 
     if !manual {
@@ -600,6 +589,9 @@ auto_fix_enabled = {auto}
     } else {
         gate.release_ok(failing(&head));
         turn_completed(&mut turns).await;
+        // TurnCompleted is live; the recorder may still be writing the rows the
+        // restored window will query.
+        core.flush_retention_events_for_test().unwrap();
         let spent = read(&core).auto_fix.expect("auto fix state").used;
         assert_eq!(spent, 1, "one notice spent one budget slot");
     }
@@ -782,7 +774,6 @@ auto_fix_enabled = {auto}
 
     window.close().await;
     server.abort();
-    let mut core = core;
     core.runtime
         .stop(run.parse().unwrap(), runtime::StopScope::SelfOnly)
         .unwrap();
