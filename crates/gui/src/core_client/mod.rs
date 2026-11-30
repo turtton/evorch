@@ -66,6 +66,8 @@ pub struct Shared {
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
     pub previous_transcript: Option<cache::Cache>,
+    /// The screen's selection, kept under the projection lock for cut replacement.
+    pub selected_thread: Option<ThreadId>,
     pub drafts: BTreeMap<String, Draft>,
     pub attachment_drafts: BTreeMap<String, Vec<ClientAttachmentDraft>>,
     /// The new conversation each project has open and not yet sent: a thread id made
@@ -206,9 +208,20 @@ impl Shared {
             }
         }
         let previous = std::mem::replace(&mut self.cache, cache);
-        // Another resync can arrive before this cut displays any history.
-        if self.previous_transcript.is_none() && !previous.history.is_empty() {
-            self.previous_transcript = Some(previous);
+        match &self.selected_thread {
+            None => self.previous_transcript = None,
+            // A page can settle the current selection between two resyncs without
+            // a frame in between. Prefer that cut rather than keeping its predecessor.
+            Some(thread)
+                if self.previous_transcript.is_none()
+                    || matches!(
+                        transcript::history_arrival(&previous, thread),
+                        transcript::HistoryArrival::Settled
+                    ) =>
+            {
+                self.previous_transcript = Some(previous);
+            }
+            Some(_) => {}
         }
         self.projection += 1;
     }
@@ -398,6 +411,11 @@ impl CoreClientScreen {
         project: Option<ProjectId>,
         selected: Option<ThreadId>,
     ) -> Self {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_thread
+            .clone_from(&selected);
         Self {
             shared,
             actions,
@@ -790,6 +808,7 @@ fn apply_navigation(
     if previous.0 != *project || previous.1 != *selected {
         shared.conversation_selection_epoch += 1;
     }
+    shared.selected_thread.clone_from(selected);
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }

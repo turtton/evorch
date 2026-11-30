@@ -57,7 +57,7 @@ fn thread_rows<'a>(
     cache: &'a Cache,
     thread: &ThreadId,
     inherited: &branching::Inheritance<'a>,
-) -> impl Iterator<Item = &'a CommittedMessage> {
+) -> impl Iterator<Item = &'a CommittedMessage> + Clone {
     let prefix = match inherited {
         branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
         _ => &[],
@@ -72,7 +72,41 @@ fn thread_rows<'a>(
 }
 
 pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
-    thread_rows(cache, thread, &branching::inheritance(cache, thread)).any(drawn)
+    has_drawable_rows(cache, thread, &branching::inheritance(cache, thread))
+}
+
+fn has_drawable_rows(
+    cache: &Cache,
+    thread: &ThreadId,
+    inherited: &branching::Inheritance<'_>,
+) -> bool {
+    let messages = thread_rows(cache, thread, inherited);
+    messages.clone().any(drawn) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+}
+
+fn live_rows<'a>(
+    cache: &'a Cache,
+    scope: Scope<'_>,
+    messages: impl Iterator<Item = &'a CommittedMessage>,
+) -> Vec<&'a LiveTool> {
+    // A committed row is the record of the call, so a live card must not duplicate it.
+    let recorded: std::collections::HashSet<_> = messages
+        .filter_map(|m| Some((m.run.as_str(), m.tool.as_ref()?.call_id.as_str())))
+        .collect();
+    cache.live_tools.shown(|live| {
+        let tool = &live.tool;
+        let in_scope = match scope {
+            Scope::Thread(thread) => {
+                &tool.thread == thread
+                    && cache
+                        .runs
+                        .get(tool.run.as_str())
+                        .is_none_or(|run| run.parent_run.is_none())
+            }
+            Scope::Run { run, .. } => &tool.run == run,
+        };
+        in_scope && !recorded.contains(&(tool.run.as_str(), tool.call_id.as_str()))
+    })
 }
 
 pub(super) enum HistoryArrival {
@@ -80,8 +114,8 @@ pub(super) enum HistoryArrival {
     Settled,
 }
 
-/// Whether a replacement transcript can take over. Only committed, drawable rows
-/// count: a live event before the first page or a bare turn boundary is not enough.
+/// Whether a replacement transcript can take over. Only drawable rows count;
+/// a commit delivered with the snapshot can show before the first page.
 pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArrival {
     use branching::{Inheritance, Pull};
     let id = thread.as_str();
@@ -91,13 +125,13 @@ pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArriva
     {
         return HistoryArrival::Settled;
     }
+    let inherited = branching::inheritance(cache, thread);
+    if has_drawable_rows(cache, thread, &inherited) || cache.older_read_failed(id) {
+        return HistoryArrival::Settled;
+    }
     if !cache.older.contains_key(id) {
         // The selected thread's first page has its own loader.
         return HistoryArrival::Reading(None);
-    }
-    let inherited = branching::inheritance(cache, thread);
-    if thread_rows(cache, thread, &inherited).any(drawn) || cache.older_read_failed(id) {
-        return HistoryArrival::Settled;
     }
     let top = match inherited {
         Inheritance::Reading(pull) => return HistoryArrival::Reading(pull),
@@ -221,26 +255,7 @@ pub(super) fn render_transcript(
     // spans the top is the second choice: it may grow itself.
     let memory = ui.make_persistent_id(salt).with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
-    // The calls running, unless their committed rows are among the messages: the row is the
-    // record, and a card that outlived it would be drawn twice.
-    let recorded: std::collections::HashSet<_> = messages
-        .iter()
-        .filter_map(|m| Some((m.run.as_str(), m.tool.as_ref()?.call_id.as_str())))
-        .collect();
-    let live = cache.live_tools.shown(|live| {
-        let tool = &live.tool;
-        let in_scope = match scope {
-            Scope::Thread(thread) => {
-                &tool.thread == thread
-                    && cache
-                        .runs
-                        .get(tool.run.as_str())
-                        .is_none_or(|run| run.parent_run.is_none())
-            }
-            Scope::Run { run, .. } => &tool.run == run,
-        };
-        in_scope && !recorded.contains(&(tool.run.as_str(), tool.call_id.as_str()))
-    });
+    let live = live_rows(cache, scope, messages.iter().copied());
     let shown = data_fingerprint(
         cache,
         &messages,
@@ -308,7 +323,7 @@ pub(super) fn render_transcript(
                         .as_ref()
                         .is_some_and(|footers| footers.wants(message))
                 });
-                if items.is_empty() && previews.is_empty() {
+                if !read_only && items.is_empty() && previews.is_empty() {
                     empty(ui);
                 }
                 for item in items {
