@@ -801,6 +801,7 @@ async fn cold_waiting_rechecks_archive_at_full_activation_and_runs_after_unarchi
     );
     assert!(f.db().recovery_claims().unwrap().is_empty());
     write_archive(false, 2);
+    f.runtime.bind_thread_root(&thread.thread_id, run).unwrap();
     let (startup, root) = f.startup();
     let mut paused = f
         .runtime

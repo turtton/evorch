@@ -398,16 +398,13 @@ pub(crate) async fn run_agent(
         .model
         .invocation_snapshot()
         .unwrap_or_else(|| Arc::clone(&loop_shared.model));
-    let mut policy = runtime
-        .execution_policy(task.role)
-        .for_run_config(&task.config, task.parent.is_none())
-        .with_image_generation(image_model.image_generation_enabled());
     // Trusted host binding is checked once for the fixed tool set, and again
     // on every dispatch in case this conversation hands off its ownership.
-    if runtime.goal_thread(task.run_id).is_none() {
-        policy.capabilities.allowed_tools.remove("plan_read");
-        policy.capabilities.allowed_tools.remove("plan_update");
-    }
+    let policy = runtime
+        .execution_policy(task.role)
+        .for_run_config(&task.config, task.parent.is_none())
+        .with_image_generation(image_model.image_generation_enabled())
+        .with_plan_thread_binding(runtime.goal_thread(task.run_id).is_some());
     let thread_id = runtime
         .trusted_thread_context(task.run_id)
         .map(|context| context.thread_id().to_owned());

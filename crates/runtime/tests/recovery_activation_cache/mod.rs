@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 mod apply_patch_description;
 mod child_completion;
+#[cfg(target_os = "linux")]
+mod cold_chat;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
