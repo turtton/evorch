@@ -12,6 +12,7 @@ use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
 use super::disconnect_log::{Episode, SessionEnd};
 use super::features::data::DataAction;
 use super::launch_progress::{self, LaunchProgress};
+use super::transcript::branching::{self, Inheritance, Pull};
 use data::DataReaders;
 
 use std::{
@@ -29,7 +30,7 @@ use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
     conversation::{ConversationCommand, ConversationResult},
     events::{EventEnvelope, Subscribe, SubscriptionScope, UiEvent},
-    ids::{BodyId, ProjectId, RequestId, RunId, ThreadId},
+    ids::{BodyId, PageCursor, ProjectId, RequestId, RunId, ThreadId},
     queries::{
         CommandReceiptState, HistoryDirection, PageRequest, Query, QueryReply, ReadBody,
         ReadCommittedHistory, ReadSnapshot,
@@ -175,13 +176,16 @@ pub(crate) const NOT_SENT: &str =
 
 const SNAPSHOT_BUFFER_EVENTS: usize = 256;
 const SNAPSHOT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+// Bound both the history search and the number of times a moving selection can restart it.
+const RESYNC_HISTORY_PAGES: usize = 16;
+const RESYNC_SELECTION_REDIRECTS: usize = 2;
 
 /// The projection at the snapshot cut.
 pub async fn snapshot(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
 ) -> Result<Cache, String> {
-    snapshot_delivering(client, subscription, None)
+    snapshot_delivering(client, subscription, &mut SnapshotEvents::default())
         .await
         .map(|(cache, _)| cache)
         .map_err(|fault| fault.to_string())
@@ -222,6 +226,7 @@ impl From<&str> for SnapshotFault {
 struct SnapshotEvents {
     frames: Vec<EventEnvelope>,
     bytes: usize,
+    applied: usize,
 }
 
 impl SnapshotEvents {
@@ -256,13 +261,25 @@ impl SnapshotEvents {
             }
         }
     }
+
+    fn apply(
+        &mut self,
+        cache: &mut Cache,
+        delivered: &mut Vec<UiEvent>,
+    ) -> Result<(), SnapshotFault> {
+        for event in &self.frames[self.applied..] {
+            if !cache.event_delivering(event.clone(), |event| delivered.push(event.clone())) {
+                return Err("snapshot epoch changed; resync required".into());
+            }
+        }
+        // Retain the frames until publication. An ending during a later history read
+        // must still deliver earlier restart evidence to the caller.
+        self.applied = self.frames.len();
+        Ok(())
+    }
 }
 
-fn history_query(
-    thread: ThreadId,
-    run: Option<RunId>,
-    cursor: Option<workbench_protocol::ids::PageCursor>,
-) -> Query {
+fn history_query(thread: ThreadId, run: Option<RunId>, cursor: Option<PageCursor>) -> Query {
     Query::Conversation(ConversationQuery::ReadCommittedHistory(
         ReadCommittedHistory {
             thread,
@@ -281,7 +298,7 @@ fn history_query(
 async fn snapshot_delivering(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
-    history: Option<&ThreadId>,
+    buffered: &mut SnapshotEvents,
 ) -> Result<(Cache, Vec<UiEvent>), SnapshotFault> {
     let started = subscription.started().clone();
     let mut cache = Cache::default();
@@ -289,7 +306,6 @@ async fn snapshot_delivering(
         return Err("snapshot was required but the core returned replay".into());
     };
     let mut page = started.initial_page.ok_or("snapshot has no initial page")?;
-    let mut buffered = SnapshotEvents::default();
     let mut visited = BTreeSet::new();
     loop {
         for item in page.items {
@@ -321,33 +337,9 @@ async fn snapshot_delivering(
             _ => return Err("snapshot cut changed while paging".into()),
         }
     }
-    // The snapshot has no messages. Keep the previous view on screen until this
-    // first page settles, but never copy its messages, bodies or cursors into the
-    // new cut: a resync may follow a deletion or a rewrite.
-    if let Some(thread) = history.filter(|thread| cache.threads.contains_key(thread.as_str())) {
-        let reply = buffered
-            .query(
-                client,
-                subscription,
-                history_query(thread.clone(), None, None),
-            )
-            .await?;
-        match reply {
-            Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => {
-                cache.history_page(thread.as_str(), page, false);
-            }
-            _ => cache.history_failed(thread.as_str()),
-        }
-    }
     cache.at(started.high_water);
     let mut delivered = Vec::new();
-    // The page can already include some of the committed events. Apply these after
-    // the replacement page so their identities are upserted, not overwritten by it.
-    for event in buffered.frames {
-        if !cache.event_delivering(event, |event| delivered.push(event.clone())) {
-            return Err("snapshot epoch changed; resync required".into());
-        }
-    }
+    buffered.apply(&mut cache, &mut delivered)?;
     Ok((cache, delivered))
 }
 
@@ -471,23 +463,22 @@ pub async fn serve(
                     open_session(&client, history_to_restore(&shared).as_ref()).await
                 }
             };
-            let (mut stream, prefetched_history) = match opened {
-                Ok(Opened {
+            let installed = match opened {
+                Ok(opened) => install_session(&client, &shared, &ctx, opened, &mut held).await,
+                Err(failure) => Err(failure),
+            };
+            let (mut stream, prefetched_history) = match installed {
+                Ok(Installed {
                     stream,
-                    capabilities,
-                    cache,
-                    delivered,
                     history,
+                    selected_history,
                 }) => {
-                    update(&shared, &ctx, |s| {
-                        s.begin_session(cache, capabilities, &delivered, std::mem::take(&mut held));
-                    });
                     session_at = Some(std::time::Instant::now());
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
                     ended_by = None;
-                    if let Some(thread) = &history {
-                        queue::read_receipts(&client, &shared, &ctx, thread.clone()).await;
+                    if let Some(thread) = selected_history {
+                        queue::read_receipts(&client, &shared, &ctx, thread).await;
                     }
                     (stream, history)
                 }
@@ -593,7 +584,7 @@ pub async fn serve(
                                     // A first read queued for the old cut cannot replace the
                                     // page we already fetched for this one. A new request is
                                     // marked loading by enqueue (including an explicit retry).
-                                    if run.is_none() && prefetched_history.as_ref() == Some(&thread)
+                                    if run.is_none() && prefetched_history.contains(&thread)
                                         && !shared.lock().unwrap().cache.history_loading(id) { continue; }
                                     None
                                 };
@@ -869,8 +860,82 @@ struct Opened {
     capabilities: Vec<workbench_protocol::handshake::Capability>,
     cache: Cache,
     delivered: Vec<UiEvent>,
-    /// The selected thread whose history already settled while opening the cut.
-    history: Option<ThreadId>,
+    buffered: SnapshotEvents,
+    history: BTreeSet<ThreadId>,
+}
+
+impl Opened {
+    async fn prefetch_history(
+        &mut self,
+        client: &WorkbenchClient,
+        selected: &ThreadId,
+    ) -> Result<(), SnapshotFault> {
+        if !self.cache.threads.contains_key(selected.as_str()) {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        for _ in 0..RESYNC_HISTORY_PAGES {
+            let Some(pull) = next_history_page(&mut self.cache, selected) else {
+                break;
+            };
+            let (thread, cursor) = match pull {
+                Pull::First(thread) => {
+                    self.history.insert(thread.clone());
+                    (thread, None)
+                }
+                Pull::Older(thread) => {
+                    let Some(cursor) = self.cache.older.get(thread.as_str()).cloned().flatten()
+                    else {
+                        break;
+                    };
+                    if !seen.insert((thread.clone(), cursor.clone())) {
+                        self.cache.older_failed(thread.as_str());
+                        break;
+                    }
+                    (thread, Some(cursor))
+                }
+            };
+            let older = cursor.is_some();
+            let reply = self
+                .buffered
+                .query(
+                    client,
+                    &mut self.stream,
+                    history_query(thread.clone(), None, cursor),
+                )
+                .await?;
+            match reply {
+                Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => {
+                    self.cache.history_page(thread.as_str(), page, older);
+                }
+                _ if older => self.cache.older_failed(thread.as_str()),
+                _ => self.cache.history_failed(thread.as_str()),
+            }
+            // The page can include some of these events already; upsert the events
+            // after installing the page so later commits cannot be overwritten.
+            self.buffered.apply(&mut self.cache, &mut self.delivered)?;
+        }
+        Ok(())
+    }
+}
+
+fn next_history_page(cache: &mut Cache, selected: &ThreadId) -> Option<Pull> {
+    let key = selected.as_str();
+    if cache.want_history(key) {
+        return Some(Pull::First(selected.clone()));
+    }
+    if cache.history_read_failed(key) || cache.older_read_failed(key) {
+        return None;
+    }
+    if cache.read_older_for_roots(key) {
+        return Some(Pull::Older(selected.clone()));
+    }
+    // Only follow ancestor history when the view actually shows it. In particular,
+    // a branch whose own earlier rows are unread doesn't show its inherited rows yet.
+    match branching::inheritance(cache, selected) {
+        Inheritance::Reading(pull) => pull,
+        _ => None,
+    }
 }
 
 enum OpenFailed {
@@ -883,19 +948,26 @@ enum OpenFailed {
     Ended(Vec<EventEnvelope>),
 }
 
+impl From<SnapshotFault> for OpenFailed {
+    fn from(fault: SnapshotFault) -> Self {
+        match fault {
+            SnapshotFault::Failed(error) => Self::Snapshot(error),
+            SnapshotFault::Ended(events) => Self::Ended(events),
+        }
+    }
+}
+
+fn visible_selection(state: &Shared) -> Option<&ThreadId> {
+    let thread = state.selected_thread.as_ref()?;
+    let cache = &state.cache;
+    (cache.history.get(thread.as_str()).is_some_and(|messages| {
+        messages.iter().any(|message| cache.shows_in_thread(message))
+    }) || matches!(branching::inheritance(cache, thread), Inheritance::Ready { rows, .. } if !rows.is_empty()))
+        .then_some(thread)
+}
+
 fn history_to_restore(shared: &Arc<Mutex<Shared>>) -> Option<ThreadId> {
-    let shared = shared.lock().unwrap();
-    shared
-        .selected_thread
-        .as_ref()
-        .filter(|thread| {
-            shared
-                .cache
-                .history
-                .get(thread.as_str())
-                .is_some_and(|messages| !messages.is_empty())
-        })
-        .cloned()
+    visible_selection(&shared.lock().unwrap()).cloned()
 }
 
 async fn open_session(
@@ -910,22 +982,76 @@ async fn open_session(
         .await
         .map_err(|e| OpenFailed::Subscribe(e.to_string()))?;
     let capabilities = client.server_hello().capabilities.clone();
-    let (cache, delivered) = snapshot_delivering(client, &mut stream, history)
-        .await
-        .map_err(|fault| match fault {
-            SnapshotFault::Failed(error) => OpenFailed::Snapshot(error),
-            SnapshotFault::Ended(events) => OpenFailed::Ended(events),
-        })?;
-    let history = history
-        .filter(|thread| !cache.want_history(thread.as_str()))
-        .cloned();
-    Ok(Opened {
+    let mut buffered = SnapshotEvents::default();
+    let (cache, delivered) = snapshot_delivering(client, &mut stream, &mut buffered).await?;
+    let mut opened = Opened {
         stream,
         capabilities,
         cache,
         delivered,
-        history,
-    })
+        buffered,
+        history: BTreeSet::new(),
+    };
+    // Never copy rows or cursors between cuts: the same thread might have been rewritten.
+    if let Some(thread) = history {
+        opened.prefetch_history(client, thread).await?;
+    }
+    Ok(opened)
+}
+
+struct Installed {
+    stream: Subscription,
+    history: BTreeSet<ThreadId>,
+    selected_history: Option<ThreadId>,
+}
+
+async fn install_session(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    mut opened: Opened,
+    held: &mut Vec<HeldReply>,
+) -> Result<Installed, OpenFailed> {
+    let mut redirects = 0;
+    loop {
+        let next = {
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(selected) = visible_selection(&state).filter(|thread| {
+                redirects < RESYNC_SELECTION_REDIRECTS
+                    && !opened.history.contains(*thread)
+                    && opened.cache.threads.contains_key(thread.as_str())
+            }) {
+                selected.clone()
+            } else {
+                // The selection check and publication are under one lock: a thread
+                // chosen during the read must not swap to a cut without its history.
+                let selected_history = state
+                    .selected_thread
+                    .as_ref()
+                    .filter(|thread| opened.history.contains(*thread))
+                    .cloned();
+                state.begin_session(
+                    opened.cache,
+                    opened.capabilities,
+                    &opened.delivered,
+                    std::mem::take(held),
+                );
+                let changed = state.changed.clone();
+                drop(state);
+                changed.notify_waiters();
+                ctx.request_repaint();
+                return Ok(Installed {
+                    stream: opened.stream,
+                    history: opened.history,
+                    selected_history,
+                });
+            }
+        };
+        redirects += 1;
+        opened.prefetch_history(client, &next).await?;
+    }
 }
 
 #[cfg(target_os = "linux")]
