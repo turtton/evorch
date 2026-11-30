@@ -426,6 +426,44 @@ async fn twenty_first_lane_is_not_a_quantity_limit_and_invalid_brief_leaves_no_i
 }
 
 #[tokio::test]
+async fn lane_open_accepts_4096_input_bytes_and_rejects_4097_as_invalid_brief() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let mut at_limit = brief();
+    at_limit.inputs = vec![event_bus::LaneInput {
+        kind: event_bus::LaneInputKind::Description,
+        value: "x".repeat(event_bus::LANE_BRIEF_INPUT_MAX_BYTES),
+    }];
+    let lane = f
+        .runtime
+        .open_lane(lead, "input-at-limit", at_limit)
+        .unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+
+    let mut over_limit = brief();
+    over_limit.inputs = vec![event_bus::LaneInput {
+        kind: event_bus::LaneInputKind::Description,
+        value: "x".repeat(event_bus::LANE_BRIEF_INPUT_MAX_BYTES + 1),
+    }];
+    let error = f
+        .runtime
+        .open_lane(lead, "input-over-limit", over_limit)
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_brief");
+    assert!(
+        error
+            .message
+            .contains("inputs is 4097 bytes; at most 4096 are allowed")
+    );
+    assert!(error.message.contains(
+        "Keep one lane focused; split larger work across lanes or provide details via a file."
+    ));
+
+    f.cancel(lane.root_run_id).await;
+    f.cancel(lead).await;
+}
+
+#[tokio::test]
 async fn active_execution_and_pending_admission_do_not_join_lead_renewal_subtree() {
     for admission in [false, true] {
         let mut f = Fixture::new();

@@ -30,7 +30,10 @@ pub const LANE_REF_MAX_BYTES: usize = 256;
 pub const LANE_REASON_CODE_MAX_BYTES: usize = 64;
 /// Largest objective of a brief, in UTF-8 bytes.
 pub const LANE_OBJECTIVE_MAX_BYTES: usize = 2048;
-/// Largest single list entry of a brief (input, deliverable, criterion, constraint).
+/// Inputs can carry longer evidence context than the brief's authored output lists.
+/// This separate budget is measured in UTF-8 bytes.
+pub const LANE_BRIEF_INPUT_MAX_BYTES: usize = 4096;
+/// Keeps authored output lists bounded independently of evidence context.
 pub const LANE_BRIEF_ITEM_MAX_BYTES: usize = 1024;
 /// Most entries one list of a brief carries.
 pub const LANE_BRIEF_ITEMS_MAX: usize = 32;
@@ -315,6 +318,13 @@ impl fmt::Display for LaneValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             LaneValidationKind::Empty => write!(formatter, "{} must not be empty", self.field),
+            LaneValidationKind::TooLarge { max, actual } if self.field == "inputs" => {
+                write!(
+                    formatter,
+                    "{} is {actual} bytes; at most {max} are allowed\nKeep one lane focused; split larger work across lanes or provide details via a file.",
+                    self.field
+                )
+            }
             LaneValidationKind::TooLarge { max, actual } => write!(
                 formatter,
                 "{} is {actual} bytes; at most {max} are allowed",
@@ -517,7 +527,7 @@ impl LaneBrief {
             ));
         }
         self.inputs.iter().try_for_each(|input| {
-            required_text("inputs", &input.value, LANE_BRIEF_ITEM_MAX_BYTES)
+            required_text("inputs", &input.value, LANE_BRIEF_INPUT_MAX_BYTES)
         })?;
         optional_text(
             "workspace.branch",
@@ -762,6 +772,29 @@ mod tests {
             too_many.validate().unwrap_err().kind,
             LaneValidationKind::TooMany { .. }
         ));
+    }
+
+    #[test]
+    fn brief_input_accepts_4096_bytes_and_refuses_4097_with_guidance() {
+        let mut brief = brief();
+        brief.inputs = vec![LaneInput {
+            kind: LaneInputKind::Description,
+            value: "x".repeat(LANE_BRIEF_INPUT_MAX_BYTES),
+        }];
+        assert_eq!(brief.validate(), Ok(()));
+
+        brief.inputs[0].value.push('x');
+        let error = brief.validate().unwrap_err();
+        assert_eq!(error.field, "inputs");
+        assert!(matches!(
+            error.kind,
+            LaneValidationKind::TooLarge { max, actual }
+                if max == LANE_BRIEF_INPUT_MAX_BYTES && actual == LANE_BRIEF_INPUT_MAX_BYTES + 1
+        ));
+        assert_eq!(
+            error.to_string(),
+            "inputs is 4097 bytes; at most 4096 are allowed\nKeep one lane focused; split larger work across lanes or provide details via a file."
+        );
     }
 
     #[test]
