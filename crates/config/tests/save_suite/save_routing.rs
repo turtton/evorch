@@ -2,7 +2,7 @@ use config::{Config, LoadOptions, RouteCandidateConfig, RoutingConfig};
 
 fn load(root: &std::path::Path) -> Config {
     Config::load(&LoadOptions {
-        user_config_dir: Some(root.join(".evorch")),
+        user_config_dir: Some(root.join(".agents/evorch")),
         read_env: false,
         ..Default::default()
     })
@@ -13,8 +13,8 @@ fn load(root: &std::path::Path) -> Config {
 fn roundtrip_preserves_routes_order_and_optional_override() {
     // Given: 特殊文字を含む論理名と順序付き候補。
     let temp = tempfile::tempdir().expect("temp");
-    std::fs::create_dir_all(temp.path().join(".evorch")).expect("config directory");
-    let path = temp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(temp.path().join(".agents/evorch")).expect("config directory");
+    let path = temp.path().join(".agents/evorch/config.toml");
     let routing = RoutingConfig {
         cooldown: Default::default(),
         fallback: Default::default(),
@@ -59,8 +59,8 @@ fn roundtrip_preserves_routes_order_and_optional_override() {
 fn empty_routing_replaces_old_routes_and_preserves_other_sections() {
     // Given: コメント付き他セクションと既存ルート。
     let temp = tempfile::tempdir().expect("temp");
-    std::fs::create_dir_all(temp.path().join(".evorch")).expect("config directory");
-    let path = temp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(temp.path().join(".agents/evorch")).expect("config directory");
+    let path = temp.path().join(".agents/evorch/config.toml");
     let unrelated = "# keep header\nversion = 3 # keep version\n\n[agents.worker]\n# keep binding\ngeneration = { temperature = 0.2 }\n\n[providers.local]\ntype = 'openai-compatible'\nbase_url = 'https://example.invalid/v1'\napi_key_env = 'KEY'\nmodels = ['base']\ndefault_model = 'base' # keep default\n";
     std::fs::write(
         &path,
@@ -86,8 +86,8 @@ fn empty_routing_replaces_old_routes_and_preserves_other_sections() {
 fn roundtrip_preserves_non_default_cooldown_and_omits_default() {
     // Given: 既定値と異なるクールダウンを持つ routing。
     let temp = tempfile::tempdir().expect("temp");
-    std::fs::create_dir_all(temp.path().join(".evorch")).expect("config directory");
-    let path = temp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(temp.path().join(".agents/evorch")).expect("config directory");
+    let path = temp.path().join(".agents/evorch/config.toml");
     let mut routing = RoutingConfig {
         cooldown: config::CooldownConfig {
             quota_secs: 7_200,

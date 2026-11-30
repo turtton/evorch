@@ -180,7 +180,29 @@ pub struct ToolExecutor {
     host_tools: Vec<Arc<dyn Tool>>,
 }
 
+#[derive(Default)]
+struct DispatchShutdown {
+    closed: std::sync::atomic::AtomicBool,
+    nested: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
 impl ToolExecutor {
+    pub fn close_new_dispatch(bus: &EventBus) {
+        bus.shared_state(DispatchShutdown::default)
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn dispatch_closed(bus: &EventBus) -> bool {
+        bus.get_shared_state::<DispatchShutdown>()
+            .is_some_and(|state| state.closed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    pub fn nested_dispatch_excluded(bus: &EventBus, run: &str) -> bool {
+        bus.get_shared_state::<DispatchShutdown>()
+            .is_some_and(|state| state.nested.lock().unwrap().contains(run))
+    }
+
     /// イベントバスを紐付いた空の実行器を生成する。
     pub fn new(event_bus: Arc<EventBus>) -> Self {
         Self {
@@ -964,6 +986,11 @@ impl ToolExecutor {
         call_id: &str,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
+        if Self::dispatch_closed(&self.event_bus) {
+            return Err(ToolError::Io {
+                detail: "core shutdown closed new tool dispatch".into(),
+            });
+        }
         let ctx = ToolExecutionContext {
             call_id: Some(call_id.into()),
             ..ctx.clone()
@@ -982,13 +1009,35 @@ impl ToolExecutor {
         authorized: Option<Action>,
         search_provider: Option<&dyn crate::search::SearchProvider>,
     ) -> Result<ToolResult, ToolError> {
-        let work =
-            self.execute_stamped_inner(ctx, tool_name, call_id, args, authorized, search_provider);
-        if let Some(stamp) = &self.browser_execution {
+        let work = async {
+            if ctx.parent_call_id.is_some() && Self::dispatch_closed(&self.event_bus) {
+                self.exclude_nested_dispatch(ctx);
+                return Err(ToolError::Io {
+                    detail: "core shutdown closed nested tool dispatch".into(),
+                });
+            }
+            self.execute_stamped_inner(ctx, tool_name, call_id, args, authorized, search_provider)
+                .await
+        };
+        let outcome = if let Some(stamp) = &self.browser_execution {
             browser::agent::observation::with_execution_stamp(stamp.clone(), work).await
         } else {
             work.await
+        };
+        if ctx.parent_call_id.is_some() && Self::dispatch_closed(&self.event_bus) {
+            // The parent only joins the JS result, not the provider-facing
+            // child call. It cannot issue a v5 receipt for a nested operation.
+            self.exclude_nested_dispatch(ctx);
         }
+        outcome
+    }
+    fn exclude_nested_dispatch(&self, ctx: &ToolExecutionContext) {
+        self.event_bus
+            .shared_state(DispatchShutdown::default)
+            .nested
+            .lock()
+            .unwrap()
+            .insert(ctx.run_id.clone());
     }
     #[allow(clippy::too_many_arguments)]
     async fn execute_stamped_inner(

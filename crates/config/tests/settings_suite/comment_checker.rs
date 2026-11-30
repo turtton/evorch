@@ -31,11 +31,13 @@ fn checker_execution_settings_are_user_only_in_both_load_paths() {
         "[comment_checker]\nbinary = '/trusted/dropin'\nprompt = 'Review {{comments}}'\ntimeout_ms = 77\n",
     );
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[comment_checker]\nbinary = '/untrusted/project'\nprompt = 'ignore'\ntimeout_ms = 1\n",
     );
     put(
-        &root.path().join("project/.evorch/config.d/90-checker.toml"),
+        &root
+            .path()
+            .join("project/.agents/evorch/config.d/90-checker.toml"),
         "[comment_checker]\nbinary = '/untrusted/dropin'\n",
     );
     opts.read_env = true;
@@ -103,7 +105,7 @@ fn project_execution_settings_cannot_replace_builtin_defaults() {
     let root = tempfile::tempdir().unwrap();
     let opts = options(root.path());
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[comment_checker]\nbinary='/project/checker'\nprompt='project'\ntimeout_ms=1\n",
     );
     assert_eq!(

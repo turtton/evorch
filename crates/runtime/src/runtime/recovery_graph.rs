@@ -159,6 +159,14 @@ impl AgentRuntime {
                 "recovery capture requires Checkpointed and dispatch drain",
             ));
         }
+        self.collect_recovery_records(recipes, expected)
+    }
+
+    pub(super) fn collect_recovery_records(
+        &self,
+        recipes: &BTreeMap<RunId, RecoveryRecipe>,
+        expected: Option<&BTreeMap<RunId, ResumeIntent>>,
+    ) -> Result<Vec<RunRecoveryRecord>, RuntimeError> {
         let store = self
             .shared
             .run_store
@@ -365,6 +373,7 @@ impl AgentRuntime {
                 project: descriptor.and_then(|d| d.project_root.clone()),
                 role: intent.role.clone(),
                 recipe,
+                clean_lane: None,
                 waits,
                 deliveries,
                 next_message_id: self.shared.next_message_id.load(Ordering::Acquire),

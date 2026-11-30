@@ -6,7 +6,7 @@ use config::{
 fn load(directory: &std::path::Path) -> Config {
     Config::load(&LoadOptions {
         // The saved file is read as the user layer; projects may only select a role profile.
-        user_config_dir: Some(directory.join(".evorch")),
+        user_config_dir: Some(directory.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -17,8 +17,8 @@ fn load(directory: &std::path::Path) -> Config {
 fn save_role_binding_roundtrips_models_and_category_overrides() {
     // Given: worker role と quick category に異なる binding を設定する
     let directory = tempfile::tempdir().expect("temporary directory");
-    std::fs::create_dir_all(directory.path().join(".evorch")).expect("config directory");
-    let path = directory.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(directory.path().join(".agents/evorch")).expect("config directory");
+    let path = directory.path().join(".agents/evorch/config.toml");
     let agents = AgentsConfig {
         worker: WorkerBindingConfig {
             base: RoleBindingConfig {
@@ -73,8 +73,8 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
 fn save_agent_bindings_preserves_existing_unrelated_config_sections() {
     // Given: providers を含む既存設定
     let directory = tempfile::tempdir().expect("temporary directory");
-    std::fs::create_dir_all(directory.path().join(".evorch")).expect("config directory");
-    let path = directory.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(directory.path().join(".agents/evorch")).expect("config directory");
+    let path = directory.path().join(".agents/evorch/config.toml");
     std::fs::write(
         &path,
         "version = 3\n\n[providers.other]\ntype = 'openai-compatible'\nbase_url = 'https://example.com/v1'\napi_key_env = 'OTHER_KEY'\nmodels = ['model-a']\ndefault_model = 'model-a'\n",
@@ -113,8 +113,8 @@ fn save_agent_bindings_preserves_existing_unrelated_config_sections() {
 #[test]
 fn legacy_role_reasoning_effort_is_ignored_and_dropped_on_save() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    std::fs::create_dir_all(directory.path().join(".evorch")).expect("config directory");
-    let path = directory.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(directory.path().join(".agents/evorch")).expect("config directory");
+    let path = directory.path().join(".agents/evorch/config.toml");
     std::fs::write(
         &path,
         "version = 3\n[agents.worker.generation]\ntemperature = 0.2\nreasoning_effort = 'xhigh'\n",

@@ -92,6 +92,34 @@ impl Admission {
 }
 
 impl AgentRuntime {
+    pub(super) async fn join_clean_stop_admissions(&self) -> Result<(), RuntimeError> {
+        // Unlike ordinary shutdown, remove only process-local launch authority.
+        // A durable lane seed is not an operator cancellation.
+        {
+            let _registration = self.shared.spawn_intents.lock().unwrap();
+            let mut admissions = self.shared.admissions.lock().unwrap();
+            for (run, admission) in admissions.iter_mut() {
+                if admission.queued.take().is_some() {
+                    admission.finish_queued(*run);
+                }
+            }
+        }
+        self.join_dispatch_admissions().await?;
+        let (mut tasks, failure) = {
+            let mut state = self.shared.lane_admissions.state.lock().unwrap();
+            state.reap();
+            state.executions.clear();
+            (std::mem::take(&mut state.tasks), state.failure.take())
+        };
+        let mut failure = failure;
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), |error| Err(crate::quiesce::runtime::error(error)))
+    }
+
     pub(crate) fn complete_restart_safe_points(&self) -> Result<bool, RuntimeError> {
         // I -> quiesce. Prepared has no live LoopState and only activation can
         // open its start gate; that producer must acquire I and dispatch first.
@@ -493,11 +521,16 @@ impl AgentRuntime {
             };
             let model = runtime.shared.model_for(&config);
             let mut cancellation = execution.cancel_tx.subscribe();
+            let mut clean_retired = false;
             let admission = crate::panic_capture::catch_panic(async {
                 tokio::select! {
                     biased;
                     _ = cancellation.wait_for(|signal| matches!(signal, RunInterrupt::Stop | RunInterrupt::Cancel)) =>
                         Err(RuntimeError::RunTerminated { run_id: run_id.to_string() }),
+                    () = AgentRuntime::wait_clean_stop_retirement(Arc::downgrade(&runtime.shared)) => {
+                        clean_retired = true;
+                        Err(RuntimeError::RestartBusy)
+                    }
                     result = model.admit(&invocation, role) => result,
                 }
             }).await;
@@ -549,6 +582,14 @@ impl AgentRuntime {
                 .get(&run_id)
                 .and_then(|i| i.execution.as_ref())
                 .is_some_and(|e| Arc::ptr_eq(e, &execution));
+            clean_retired |= runtime.clean_retiring() && !execution.cancelled();
+            if clean_retired {
+                drop(admissions);
+                drop(intents);
+                drop(continuation);
+                result.send_replace(Some(Err(RuntimeError::RestartBusy)));
+                return;
+            }
             if !current
                 || execution.cancelled()
                 || intents.get(&run_id).is_some_and(|i| i.cancelled)

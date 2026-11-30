@@ -10,6 +10,27 @@ use workbench_host::bootstrap::BootstrappedHost;
 pub mod capability;
 mod recovery;
 mod restart;
+#[cfg(target_os = "linux")]
+impl crate::restart::RestartCoordinator {
+    /// Invoke the internal shutdown owner with this host's authoritative
+    /// bindings. No management operation or protocol command is installed.
+    pub fn request_clean_stop(
+        &self,
+        host: &mut BootstrappedHost,
+        origin: crate::restart::clean_stop::CleanStopOrigin,
+        signals: u64,
+        metadata: storage::recovery::restart::RestartMetadata,
+    ) -> Result<crate::restart::clean_stop::CleanStop, String> {
+        let source = restart::recipes::HostRecipeSource::new(host);
+        self.request_clean_stop_with_recipes(
+            host,
+            origin,
+            signals,
+            metadata,
+            Box::pin(async move { source.collect_clean_stop().await }),
+        )
+    }
+}
 
 /// What the leaves are built from. Leaf changes read it and do not widen it
 /// without the root's owner.

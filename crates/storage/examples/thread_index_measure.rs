@@ -885,6 +885,7 @@ fn main() -> Result<()> {
             *retention_sources.entry(source).or_default() += 1;
             let mut bundle = SnapshotBundle {
                 record,
+                header_revision: 0,
                 snapshot_revision: 0,
                 source_revision: 0,
                 provenance: None,

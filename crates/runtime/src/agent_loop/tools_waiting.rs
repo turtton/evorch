@@ -142,6 +142,12 @@ impl LoopState {
         let Some(runtime) = self.runtime() else {
             return;
         };
+        // Retirement is not an ACK. An unprovable batch still has to leave its
+        // observer without recording a result or waiting for an external event.
+        if self.interrupted().is_none() && runtime.clean_retiring() {
+            self.clean_retired = true;
+            return;
+        }
         if runtime.shared.quiesce.running() {
             return;
         }
@@ -172,6 +178,9 @@ impl LoopState {
                 .extend(wait.questions.iter().map(|g| g.id.clone()));
             self.meta_call_id = Some(wait.tool_call_id.clone());
             let results = Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await;
+            if self.clean_retired {
+                return false;
+            }
             self.meta_call_id = None;
             for (id, dispatch) in results {
                 self.ledger_meta_completed(&wait.continuation.tool_name, &id, &dispatch);

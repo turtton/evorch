@@ -1,5 +1,7 @@
 use super::*;
 mod approvals;
+#[cfg(target_os = "linux")]
+mod clean_stop;
 pub(crate) mod finalization;
 #[cfg(target_os = "linux")]
 mod force;
@@ -88,8 +90,19 @@ async fn boot_composition(
     model: Arc<dyn runtime::AgentModel>,
     core: bool,
 ) -> (tempfile::TempDir, BootstrappedHost) {
+    boot_configured_composition(model, core, None).await
+}
+
+async fn boot_configured_composition(
+    model: Arc<dyn runtime::AgentModel>,
+    core: bool,
+    config: Option<&str>,
+) -> (tempfile::TempDir, BootstrappedHost) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let root = dir.path().canonicalize().unwrap();
+    if let Some(config) = config {
+        std::fs::write(root.join("config.toml"), config).unwrap();
+    }
     let mut sidebar = workspace_state::SidebarState::default();
     sidebar
         .add_project(workspace_state::ProjectId::new("p"), "repo", &root)

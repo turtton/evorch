@@ -18,7 +18,7 @@ use crate::prompt::AvailableSkill;
 /// skill の由来スコープ。標準優先順位は repo > repo-agents > user > user-agents > builtin。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillScope {
-    /// リポジトリスコープ (`<repo>/.evorch/skills`)。
+    /// リポジトリスコープ (`<repo>/.agents/evorch/skills`)。
     Repo,
     /// エージェント共用のリポジトリスコープ (`<repo>/.agents/skills`)。
     RepoAgents,
@@ -461,7 +461,7 @@ mod tests {
     fn withheld_untrusted_names_explain_the_trust_gate() {
         let root = tempdir().unwrap();
         for (dir, name) in [
-            (".evorch/skills", "evorch-skill"),
+            (".agents/evorch/skills", "evorch-skill"),
             (".agents/skills", "agents-skill"),
         ] {
             let skill_dir = root.path().join(dir).join(name);
@@ -481,7 +481,7 @@ mod tests {
         ));
         assert_eq!(
             registry.unknown_skill_message("evorch-skill"),
-            "skill 'evorch-skill' exists in the project's .evorch/skills but project skills are \
+            "skill 'evorch-skill' exists in the project's .agents/evorch/skills but project skills are \
              disabled because the project is not trusted; ask the user to enable \
              \"Trust project instructions\" in Project settings"
         );

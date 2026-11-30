@@ -1,6 +1,6 @@
 //! Worker A: atomic 0600 TOML-only editing with source revision checks.
 //!
-//! Only `.evorch/mcp.toml` is ever written; `.mcp.json` is a read-only import.
+//! Only `.agents/evorch/mcp.toml` is ever written; `.mcp.json` is a read-only import.
 //! An edit rewrites exactly one `[servers.<id>]` table (complete replacement,
 //! never a field merge) and keeps the rest of the document, comments included.
 use super::expand::render_template;
@@ -172,13 +172,19 @@ fn apply_mutation(
 }
 
 fn refuse_symlinks(root: &Path) -> Result<(), McpConfigError> {
-    let dir = toml_dir(root);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return Err(McpConfigError::Symlink),
-        Ok(metadata) if !metadata.is_dir() => return Err(McpConfigError::Io),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(McpConfigError::Io),
+    // Every component of the config directory (`.agents`, then `evorch`) must be a real directory.
+    let mut dir = root.to_path_buf();
+    for component in Path::new(crate::PROJECT_CONFIG_DIR).components() {
+        dir.push(component);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(McpConfigError::Symlink);
+            }
+            Ok(metadata) if !metadata.is_dir() => return Err(McpConfigError::Io),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(McpConfigError::Io),
+        }
     }
     match std::fs::symlink_metadata(toml_path(root)) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(McpConfigError::Symlink),

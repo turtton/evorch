@@ -144,7 +144,7 @@ impl DraftWarning {
     pub fn message(&self) -> String {
         match self {
             Self::PlainTextSecret(name) => format!(
-                "{name} is saved in plain text in .evorch/mcp.toml. Use ${{VAR}} or a keychain reference for secrets."
+                "{name} is saved in plain text in .agents/evorch/mcp.toml. Use ${{VAR}} or a keychain reference for secrets."
             ),
             Self::Unpublished => "No role is selected, so no agent can use this server.".to_owned(),
             Self::PlainHttp => {

@@ -113,7 +113,7 @@ async fn next_run_loads_edited_body_into_skills_section() {
 #[tokio::test]
 async fn repo_wins_over_repo_agents_and_unchanged_diagnostics_are_not_repeated() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join(".evorch/skills");
+    let repo = dir.path().join(".agents/evorch/skills");
     let agents = dir.path().join(".agents/skills");
     write_skill(&repo, "demo", "Repo winner", V1);
     write_skill(&agents, "demo", "Agents loser", V2);

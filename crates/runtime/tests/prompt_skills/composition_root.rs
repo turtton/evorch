@@ -307,7 +307,7 @@ async fn fixed_composition_accepts_a_non_git_project_root() {
             .active_root,
         Some(root)
     );
-    assert!(!directory.path().join(".evorch").exists());
+    assert!(!directory.path().join(".agents/evorch").exists());
 }
 
 // Given: 存在しない project root / When: workspace seam を作る / Then: fail-closed でエラーを返す

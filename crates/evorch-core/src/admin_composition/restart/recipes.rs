@@ -43,6 +43,95 @@ struct Bindings {
     ledgers: RecipeLedgers,
 }
 impl HostRecipeSource {
+    pub(crate) async fn collect_clean_stop(&self) -> Result<Recipes, String> {
+        let mut bindings = self.bindings().map_err(|e| e.to_string())?;
+        let members = self
+            .runtime
+            .restart_recipe_inventory()
+            .map_err(|e| e.to_string())?;
+        let checked = members.clone();
+        let storage = self.storage.clone();
+        let archive = self.archive.clone();
+        let recipes = self
+            .reader
+            .read(move || {
+                let db = open_database(&storage)?;
+                let archives = observe_archives(&db, archive.as_ref())?;
+                let mut roots = BTreeMap::<RunId, Vec<RestartRecipeMember>>::new();
+                for member in checked {
+                    roots.entry(member.root).or_default().push(member);
+                }
+                let mut recipes = Recipes::new();
+                for members in roots.into_values() {
+                    let Some(root) = members.iter().find(|m| m.parent.is_none()) else {
+                        return Err(unavailable());
+                    };
+                    let Some(thread) = root.thread.as_deref() else {
+                        continue;
+                    };
+                    if !root.conversation
+                        || bindings.goals.contains_key(thread)
+                        || bindings.projects.contains_key(thread)
+                        || members.iter().any(|m| m.team || m.goal || m.internal)
+                    {
+                        continue;
+                    }
+                    let lane = db
+                        .lane_by_thread(thread)
+                        .map_err(|_| unavailable_for(root.run))?;
+                    if check_lane(root, lane.as_ref()).is_err() {
+                        continue;
+                    }
+                    let ledger =
+                        read_ledger(&db, thread, lane.as_ref(), &archives, Some(root.root))?;
+                    if ledger.archive == SidebarThreadArchive::Unresolved {
+                        continue;
+                    }
+                    if !root.lane {
+                        let current = bindings.chats.get(thread);
+                        let aliased = bindings
+                            .chats
+                            .iter()
+                            .any(|(key, run)| run == &root.run && key != thread);
+                        let archive_valid = root.waiting
+                            && root.active
+                            && !members.iter().any(|m| m.parent.is_some() && m.active)
+                            && ledger.thread.as_ref().is_some_and(|row| {
+                                !row.superseded
+                                    && row.root.as_deref() == Some(&root.run.to_string())
+                            });
+                        if aliased
+                            || if ledger.archive.is_archived() {
+                                !archive_valid || current.is_some_and(|id| id != &root.run)
+                            } else {
+                                current != Some(&root.run)
+                            }
+                        {
+                            continue;
+                        }
+                    }
+                    bindings.ledgers.insert(thread.to_owned(), ledger);
+                    match read_recipes(&storage, &bindings, &members, archive.as_ref()) {
+                        Ok(Ok(observed)) => recipes.extend(observed.recipes),
+                        Err(failure) if failure.code == ErrorCode::UnsupportedCapability => {
+                            continue;
+                        }
+                        Err(failure) | Ok(Err((failure, _))) => return Err(failure),
+                    }
+                }
+                if !bindings.observed.is_current() || bindings.recovery.in_flight() {
+                    return Err(binding_changed());
+                }
+                Ok(recipes)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        // An unsupported root is omitted from recipe authority, not from the
+        // runtime's graph. Cross-root deliveries still join its whole cohort.
+        self.check_inventory(&members).map_err(|e| e.to_string())?;
+        Ok(recipes)
+    }
+
     pub fn new(host: &BootstrappedHost) -> Self {
         Self {
             runtime: host.runtime.clone(),

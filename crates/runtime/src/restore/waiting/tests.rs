@@ -112,6 +112,7 @@ fn explicit_human_continue_appends_abort_results_without_rewriting_or_observing_
     let (record, waits, messages) = fixture();
     let bundle = storage::thread_index::SnapshotBundle {
         record,
+        header_revision: 0,
         snapshot_revision: 17,
         source_revision: 19,
         provenance: None,
@@ -150,6 +151,7 @@ fn tools_waiting_loader_retains_exact_batch_and_completed_results() {
     assert!(RestoredState::from_record(&record).is_err());
     let bundle = storage::thread_index::SnapshotBundle {
         record,
+        header_revision: 0,
         snapshot_revision: 17,
         source_revision: 19,
         provenance: None,

@@ -1524,6 +1524,10 @@ fn add_clean_seal(config: &storage::StorageConfig, root: &str) {
             root_run_id: root.into(),
             thread_id: Some("thread".into()),
             lane_id: None,
+            clean_snapshot_header_revision: db
+                .snapshot_bundle(&member.run_id)
+                .unwrap()
+                .map(|b| b.header_revision),
             pending_follow_up_ids: vec![],
         })
         .collect();

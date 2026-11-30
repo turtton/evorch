@@ -67,6 +67,7 @@ pub fn inherited_fixture_proof_with_metadata(
                     thread_id: r.thread,
                     intent_revision: member.intent_revision,
                     snapshot: member.snapshot.clone(),
+                    clean_snapshot_header_revision: None,
                     pending_follow_up_ids: Vec::new(),
                     lane_id: r.recipe.lane.map(|_| r.root.to_string()),
                 });

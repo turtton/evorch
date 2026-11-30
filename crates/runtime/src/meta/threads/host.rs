@@ -27,7 +27,10 @@ const FUZZY_PAGE: usize = 100;
 /// Continuation point meaning "titles are done, start the body search": returned
 /// when the title matches end exactly on a full page.
 const BODY_START: &str = "host:body-start";
-/// Continuation point inside the ranked title matches: `host:titles:<already returned>`.
+/// Continuation point inside the ranked title matches:
+/// `host:titles:<score>:<updated_at_ns>:<thread id>`, the ranking key of the
+/// last title returned. The next page starts at the first title ranked strictly
+/// after that key.
 const TITLES_PREFIX: &str = "host:titles:";
 
 /// Most results one host search returns (the tool's page limit).
@@ -112,12 +115,12 @@ impl AgentRuntime {
         }
         // Titles are ranked first: their pages come before any body page, and
         // the cursor says where in the ranking the next page starts.
-        let title_offset = match cursor {
-            None if !query.is_empty() => Some(0),
+        let title_start = match cursor {
+            None if !query.is_empty() => Some(None),
             Some(cursor) if !query.is_empty() => cursor
                 .strip_prefix(TITLES_PREFIX)
-                .map(|offset| {
-                    offset.parse::<usize>().map_err(|_| {
+                .map(|key| {
+                    RankKey::parse(key).map(Some).ok_or_else(|| {
                         "thread_cursor_invalid: repeat the search without cursor".to_owned()
                     })
                 })
@@ -127,16 +130,16 @@ impl AgentRuntime {
         // Lowercased and split once; every title of every scan is scored against it.
         let title_query = TitleQuery::new(query);
         let mut titles = None;
-        if let Some(offset) = title_offset {
-            let scan = scan_titles(&scope, &title_query, offset, limit)?;
+        if let Some(after) = title_start {
+            let scan = scan_titles(&scope, &title_query, after.as_ref(), limit)?;
             tracing::debug!(stats = ?scan.stats, "thread search title scan");
-            let end = offset + scan.page.len();
-            if end < scan.total || scan.page.len() >= limit {
+            if scan.remaining > 0 || scan.page.len() >= limit {
                 // More titles are left, or they filled the page; bodies follow them.
-                let next = if end < scan.total {
-                    format!("{TITLES_PREFIX}{end}")
-                } else {
-                    BODY_START.to_owned()
+                let next = match scan.page.last() {
+                    Some((score, last)) if scan.remaining > 0 => {
+                        format!("{TITLES_PREFIX}{}", RankKey::of(*score, last).encode())
+                    }
+                    _ => BODY_START.to_owned(),
                 };
                 return Ok(HostThreadSearch {
                     hits: scan.page.iter().map(|(_, hit)| hit.clone()).collect(),
@@ -181,7 +184,8 @@ pub(super) struct TitleScan {
     pub(super) page: Vec<(u32, HostThreadHit)>,
     /// Thread IDs of every title match, on this page or not.
     pub(super) all: HashSet<String>,
-    pub(super) total: usize,
+    /// Title matches ranked after this page.
+    pub(super) remaining: usize,
     /// The project has threads the scan did not read.
     pub(super) limited: bool,
     pub(super) stats: TitleScanStats,
@@ -277,10 +281,73 @@ fn walk_titles(
     }
 }
 
+/// The ranking key of a title match: best score first, newest first among
+/// equals, then by ID so the order, and with it a cursor into it, is the same
+/// on every call. A better rank compares as less.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RankKey {
+    score: u32,
+    updated_at_ns: i64,
+    thread_id: String,
+}
+
+impl RankKey {
+    fn of(score: u32, hit: &HostThreadHit) -> Self {
+        Self {
+            score,
+            updated_at_ns: hit.updated_at_ns,
+            thread_id: hit.thread_id.clone(),
+        }
+    }
+
+    fn encode(&self) -> String {
+        format!("{}:{}:{}", self.score, self.updated_at_ns, self.thread_id)
+    }
+
+    /// The thread ID comes last, so it may itself hold `:`.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ':');
+        let score = parts.next()?.parse().ok()?;
+        let updated_at_ns = parts.next()?.parse().ok()?;
+        let thread_id = parts.next().filter(|id| !id.is_empty())?.to_owned();
+        Some(Self {
+            score,
+            updated_at_ns,
+            thread_id,
+        })
+    }
+}
+
+impl Ord for RankKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| other.updated_at_ns.cmp(&self.updated_at_ns))
+            .then_with(|| self.thread_id.cmp(&other.thread_id))
+    }
+}
+
+impl PartialOrd for RankKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Scans the title matches and returns up to `limit` of them, best first,
+/// starting strictly after the `after` key (the first page when `None`).
+///
+/// The cursor is a position in the ranking, not a count of threads already
+/// returned, so a thread that moved in the ranking between two pages cannot
+/// shift the next page onto threads already returned. The ranking is recomputed
+/// on every page and the server keeps no state, so a thread that rose above the
+/// cursor key after an earlier page is not returned by the later pages (it was
+/// not on a page yet), and a thread already returned that fell below it is
+/// returned again. Both are accepted.
 pub(super) fn scan_titles(
     scope: &Scope<'_>,
     query: &TitleQuery,
-    offset: usize,
+    after: Option<&RankKey>,
     limit: usize,
 ) -> Result<TitleScan, String> {
     let mut stats = TitleScanStats::default();
@@ -290,17 +357,20 @@ pub(super) fn scan_titles(
     })?;
     stats.hits_built = matches.len();
     stats.ranked = matches.len();
-    sort_ranked(&mut matches);
     let all = matches
         .iter()
         .map(|(_, hit)| hit.thread_id.clone())
         .collect();
-    let total = matches.len();
-    let page = matches.into_iter().skip(offset).take(limit).collect();
+    if let Some(after) = after {
+        matches.retain(|(score, hit)| RankKey::of(*score, hit) > *after);
+    }
+    sort_ranked(&mut matches);
+    let remaining = matches.len().saturating_sub(limit);
+    let page = matches.into_iter().take(limit).collect();
     Ok(TitleScan {
         page,
         all,
-        total,
+        remaining,
         limited,
         stats,
     })
@@ -325,15 +395,9 @@ pub(super) fn title_match_ids(
     })
 }
 
-/// Best score first, newest first among equals, then by ID so the order, and
-/// with it a cursor into it, is the same on every call.
+/// Sorts by [`RankKey`]: best score first, newest first among equals, then by ID.
 fn sort_ranked(hits: &mut [(u32, HostThreadHit)]) {
-    hits.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .cmp(left_score)
-            .then_with(|| right.updated_at_ns.cmp(&left.updated_at_ns))
-            .then_with(|| left.thread_id.cmp(&right.thread_id))
-    });
+    hits.sort_by_cached_key(|(score, hit)| RankKey::of(*score, hit));
 }
 
 /// Puts every thread whose title matches ahead of body-only hits, best title

@@ -23,6 +23,10 @@ impl LoopState {
                 self.finish_interrupted(kind);
                 return false;
             }
+            if runtime.clean_retiring() {
+                self.clean_retired = true;
+                return false;
+            }
             if runtime.shared.quiesce.resume_permitted(parked_generation)
                 && self.acknowledge_restart_shell_results().is_ok()
             {

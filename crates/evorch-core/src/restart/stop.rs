@@ -13,6 +13,11 @@ impl StopBoundary for CoreStopBoundary {
 impl RestartCoordinator {
     fn stop_at_boundary(&self, delivery: StopDelivery<'_>) -> Result<(), RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if state.clean_stop.is_some() {
+            drop(state);
+            return delivery.deliver();
+        }
         if state.phase == RestartPhase::ShuttingDown {
             // Shutdown drain uses its own delivery; an operator arriving here
             // still must not wait on an in-flight retained wake.

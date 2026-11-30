@@ -41,10 +41,11 @@ fn astra() -> PriceSchedule {
 
 fn load(content: &str, strict: bool) -> Result<Config, ConfigError> {
     let directory = tempfile::tempdir().expect("temporary directory");
-    std::fs::create_dir_all(directory.path().join(".evorch")).expect("config directory");
-    std::fs::write(directory.path().join(".evorch/config.toml"), content).expect("write config");
+    std::fs::create_dir_all(directory.path().join(".agents/evorch")).expect("config directory");
+    std::fs::write(directory.path().join(".agents/evorch/config.toml"), content)
+        .expect("write config");
     let options = LoadOptions {
-        user_config_dir: Some(directory.path().join(".evorch")),
+        user_config_dir: Some(directory.path().join(".agents/evorch")),
         read_env: false,
         ..Default::default()
     };

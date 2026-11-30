@@ -186,6 +186,7 @@ pub struct SnapshotWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotBundle {
     pub record: RunContextRecord,
+    pub header_revision: u64,
     pub snapshot_revision: u64,
     pub source_revision: u64,
     pub provenance: Option<SnapshotProvenance>,

@@ -67,15 +67,15 @@ fn parses_identical_repeat_limit() {
 fn loads_budget_from_config_file() {
     // Given: an isolated config file with budget overrides.
     let project = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(project.path().join(".evorch")).unwrap();
+    std::fs::create_dir_all(project.path().join(".agents/evorch")).unwrap();
     std::fs::write(
-        project.path().join(".evorch/config.toml"),
+        project.path().join(".agents/evorch/config.toml"),
         "version = 3\n[budget]\nmax_tool_calls = 37\nmax_identical_tool_call_repeats = 2",
     )
     .unwrap();
     // When: the real layered loader applies strict validation and defaults.
     let config = Config::load(&config::LoadOptions {
-        user_config_dir: Some(project.path().join(".evorch")),
+        user_config_dir: Some(project.path().join(".agents/evorch")),
         read_env: false,
         ..Default::default()
     })
@@ -94,11 +94,11 @@ fn loads_budget_from_config_file() {
 #[test]
 fn loads_explicit_cumulative_token_and_elapsed_limits() {
     let project = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(project.path().join(".evorch")).unwrap();
-    std::fs::write(project.path().join(".evorch/config.toml"),
+    std::fs::create_dir_all(project.path().join(".agents/evorch")).unwrap();
+    std::fs::write(project.path().join(".agents/evorch/config.toml"),
         "version = 3\n[budget]\nmax_tokens = 7654321\nmax_elapsed_secs = 1234\n[compaction]\nsummary_idle_timeout_secs = 45\nsummary_timeout_secs = 180\nfailure_cooldown_turns = 6").unwrap();
     let config = Config::load(&config::LoadOptions {
-        user_config_dir: Some(project.path().join(".evorch")),
+        user_config_dir: Some(project.path().join(".agents/evorch")),
         read_env: false,
         ..Default::default()
     })

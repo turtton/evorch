@@ -1167,6 +1167,10 @@ if command -v cargo > /dev/null; then
       sed 's/^/       | /' "$out"
     fi
   }
+  run_without_allowlist_overrides() {
+    env -u WORKBENCH_BOUNDARY_ALLOWLIST \
+      -u WORKBENCH_BOUNDARY_ALLOWLIST_LOCK "$@"
+  }
   run_real_script_case() { # <name> <expect> <needle> [crate=toml-to-append ...]
     local name=$1 expect=$2 needle=$3
     shift 3
@@ -1178,7 +1182,7 @@ if command -v cargo > /dev/null; then
     done
     lock_real_script_workspace "$name" "$dir" || return 0
     local status=0
-    WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
+    WORKBENCH_BOUNDARY_CORE_CRATES=runtime run_without_allowlist_overrides \
       "$dir/scripts/check-workbench-boundaries.sh" > "$work/$name.out" 2>&1 || status=$?
     expect_output "$name" "$expect" "$needle" "$status" "$work/$name.out"
   }
@@ -1211,7 +1215,7 @@ if command -v cargo > /dev/null; then
         parent) cwd=$(dirname "$dir"); invoke=$(basename "$dir")/scripts/check-workbench-boundaries.sh ;;
       esac
       status=0
-      (cd "$cwd" && WORKBENCH_BOUNDARY_CORE_CRATES=runtime "$invoke") > "$work/$name-$from.out" 2>&1 || status=$?
+      (cd "$cwd" && WORKBENCH_BOUNDARY_CORE_CRATES=runtime run_without_allowlist_overrides "$invoke") > "$work/$name-$from.out" 2>&1 || status=$?
       expect_output "$name-run-from-$from-by-a-relative-path" "$expected" "$needle" "$status" "$work/$name-$from.out"
     done
   done
@@ -1236,7 +1240,8 @@ if command -v cargo > /dev/null; then
     for value in "${values[@]}"; do
       index=$((index + 1))
       status=0
-      env "$variable=$value" WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
+      env -u WORKBENCH_BOUNDARY_ALLOWLIST -u WORKBENCH_BOUNDARY_ALLOWLIST_LOCK \
+        "$variable=$value" WORKBENCH_BOUNDARY_CORE_CRATES=runtime \
         "$dir/scripts/check-workbench-boundaries.sh" > "$work/$name-$variable-$index.out" 2>&1 || status=$?
       expect_output "real_script_refuses_$variable-$index" usage "$variable is set, which a run of the repository does not accept" "$status" "$work/$name-$variable-$index.out"
       if grep -qF 'dependency edges inspected' "$work/$name-$variable-$index.out"; then
@@ -1244,6 +1249,20 @@ if command -v cargo > /dev/null; then
       fi
     done
   done
+
+  # A repository run needs its canonical allowlist even when it would be empty.
+  # Removing it must fail explicitly before metadata or the dependency graph is checked.
+  name=real_script_missing_canonical_allowlist
+  dir="$work/ws-$name"
+  real_script_workspace "$dir"
+  lock_real_script_workspace "$name" "$dir" || true
+  rm "$dir/scripts/workbench-boundary-allowlist.txt"
+  status=0
+  WORKBENCH_BOUNDARY_CORE_CRATES=runtime run_without_allowlist_overrides \
+    "$dir/scripts/check-workbench-boundaries.sh" > "$work/$name.out" 2>&1 || status=$?
+  expect_output "$name" usage \
+    "scripts/workbench-boundary-allowlist.txt not found; the allowlist is part of the check" \
+    "$status" "$work/$name.out"
 else
   echo "skip - real-manifest cases (cargo not found)"
 fi

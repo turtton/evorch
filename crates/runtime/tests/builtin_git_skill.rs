@@ -139,7 +139,7 @@ fn git_guidance_is_independent_of_repository_and_agent_runtime() {
         "load_skills",
         "skill_load",
         "feat(runtime)",
-        ".evorch/",
+        ".agents/evorch/",
     ] {
         assert!(
             !SKILL_MD.contains(specific),

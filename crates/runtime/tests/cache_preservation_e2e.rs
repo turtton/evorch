@@ -5928,7 +5928,7 @@ fn instructed_dir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
     write("AGENTS.md", &format!("{name}-root-rule"));
     write("sub/AGENTS.md", &format!("{name}-sub-rule"));
     write(
-        ".evorch/skills/deploy/SKILL.md",
+        ".agents/evorch/skills/deploy/SKILL.md",
         "---\nname: deploy\ndescription: Deploy steps\n---\ndeploy body\n",
     );
     dir
