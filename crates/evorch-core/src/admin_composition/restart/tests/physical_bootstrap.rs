@@ -131,6 +131,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
         thread_id: Some("owned".into()),
         intent_revision: 0,
         snapshot: None,
+        clean_snapshot_header_revision: None,
         pending_follow_up_ids: Vec::new(),
         lane_id: None,
     };
@@ -191,6 +192,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
             lane: None,
             descriptor: None,
         },
+        clean_lane: None,
         waits: vec![],
         deliveries: vec![],
         next_message_id: 1,

@@ -354,9 +354,13 @@ impl Owner {
             thread: Some(thread),
         })
     }
+    /// Close admission without waiting for an in-flight writer ACK.
+    pub fn request_stop(&self) {
+        let _ = self.stop.send(());
+    }
     pub fn stop(&mut self) {
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
-            let _ = self.stop.send(());
             let _ = thread.join();
         }
     }

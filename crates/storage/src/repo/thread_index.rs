@@ -837,6 +837,8 @@ fn load_bundle(conn: &Connection, run_id: &str) -> Result<Option<SnapshotBundle>
     }
     Ok(Some(SnapshotBundle {
         record,
+        header_revision: crate::repo::run_messages::header_revision(conn, run_id)?
+            .ok_or_else(|| StorageError::Io("snapshot header disappeared".into()))?,
         snapshot_revision,
         source_revision: current_source_revision(conn, run_id)?,
         provenance,

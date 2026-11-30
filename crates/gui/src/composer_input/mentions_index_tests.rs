@@ -23,7 +23,7 @@ fn labels(index: &MentionIndex, input: &str) -> Vec<String> {
 
 /// The `(name, description)` pairs the core lists for a mention.
 fn skill_registry(root: &Path, skills: &[(&str, &str)]) -> Vec<(String, String)> {
-    let dir = root.join(".evorch/skills");
+    let dir = root.join(".agents/evorch/skills");
     for (name, body) in skills {
         std::fs::create_dir_all(dir.join(name)).expect("skill dir");
         std::fs::write(
@@ -111,11 +111,12 @@ fn git_index_honours_gitignore_and_lists_untracked_files() {
     assert_eq!(
         values,
         [
-            (CompletionKind::Dir, ".evorch"),
-            (CompletionKind::Dir, ".evorch/skills"),
-            (CompletionKind::Dir, ".evorch/skills/lint"),
+            (CompletionKind::Dir, ".agents"),
+            (CompletionKind::Dir, ".agents/evorch"),
+            (CompletionKind::Dir, ".agents/evorch/skills"),
+            (CompletionKind::Dir, ".agents/evorch/skills/lint"),
             (CompletionKind::Dir, "src"),
-            (CompletionKind::File, ".evorch/skills/lint/SKILL.md"),
+            (CompletionKind::File, ".agents/evorch/skills/lint/SKILL.md"),
             (CompletionKind::File, ".gitignore"),
             (CompletionKind::File, "src/lib.rs"),
             (CompletionKind::Skill, "lint"),

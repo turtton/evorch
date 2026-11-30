@@ -121,7 +121,7 @@ impl Core {
             vec!["mock-model".into()],
         );
         for (name, skill_body) in skills {
-            let skill = dir.path().join(".evorch/skills").join(name);
+            let skill = dir.path().join(".agents/evorch/skills").join(name);
             std::fs::create_dir_all(&skill).unwrap();
             std::fs::write(
                 skill.join("SKILL.md"),

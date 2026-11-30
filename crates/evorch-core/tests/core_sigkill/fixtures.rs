@@ -78,9 +78,9 @@ pub async fn prepare(
         script(&bindir.join(name), &format!("{prefix}\n{launch_peer}"))?;
     }
     if cell == "mcp" {
-        fs::create_dir_all(project.join(".evorch"))?;
+        fs::create_dir_all(project.join(".agents/evorch"))?;
         fs::write(
-            project.join(".evorch/mcp.toml"),
+            project.join(".agents/evorch/mcp.toml"),
             format!(
                 "version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={own:?}\nargs=[\"--peer\",\"root\",{socket:?}]\nroles=[\"worker\"]\nstartup_timeout_ms=120000\n"
             ),

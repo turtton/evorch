@@ -133,7 +133,7 @@ fn requests_of(shared: &Shared, thread: &ThreadId) -> Option<u64> {
 async fn a_completed_provider_request_updates_the_thread_cost_through_the_core_notice() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(root.join(".evorch")).unwrap();
+    std::fs::create_dir_all(root.join(".agents/evorch")).unwrap();
     std::fs::write(
         root.join("sidebar.json"),
         serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[{"id":"p","name":"p","repo_root":root,"allowed_directories":[]}],"threads":[]}).to_string(),

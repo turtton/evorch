@@ -48,7 +48,7 @@ pub fn discover_with_builtin(dirs: &[(SkillScope, PathBuf)]) -> SkillRegistry {
     registry
 }
 
-/// 標準探索: fs スコープ (repo .evorch → repo .agents → user config → HOME .agents) → builtin マージ。
+/// 標準探索: fs スコープ (repo .agents/evorch → repo .agents → user config → HOME .agents) → builtin マージ。
 pub fn build_standard_registry(repo_root: Option<&Path>) -> SkillRegistry {
     discover_with_builtin(&default_skill_dirs(repo_root))
 }
@@ -78,14 +78,21 @@ pub fn default_skill_dirs_with_user_config(
 }
 
 /// リポジトリスコープの skill ディレクトリを、リポジトリルートからのパス要素で優先度順に並べる。
-const REPO_SKILL_LAYOUT: [(SkillScope, [&str; 2]); 2] = [
-    (SkillScope::Repo, [".evorch", "skills"]),
-    (SkillScope::RepoAgents, [".agents", "skills"]),
+const REPO_SKILL_LAYOUT: [(SkillScope, &[&str]); 2] = [
+    (SkillScope::Repo, &[".agents", "evorch", "skills"]),
+    (SkillScope::RepoAgents, &[".agents", "skills"]),
 ];
 
 /// リポジトリスコープの探索ディレクトリ。[`default_skill_dirs`] の先頭に並ぶ。
 pub(crate) fn repo_skill_dirs(repo_root: &Path) -> [(SkillScope, PathBuf); 2] {
-    REPO_SKILL_LAYOUT.map(|(scope, [top, skills])| (scope, repo_root.join(top).join(skills)))
+    REPO_SKILL_LAYOUT.map(|(scope, components)| {
+        (
+            scope,
+            components
+                .iter()
+                .fold(repo_root.to_path_buf(), |path, part| path.join(part)),
+        )
+    })
 }
 
 /// 未信頼プロジェクト `repo_root` のリポジトリスコープに `name` の skill があれば、
@@ -93,7 +100,7 @@ pub(crate) fn repo_skill_dirs(repo_root: &Path) -> [(SkillScope, PathBuf); 2] {
 ///
 /// 未登録名のエラーで原因を伝えるためだけに、要求された 1 件をその場で確かめる。
 /// 信頼境界を弱めないよう SKILL.md は開かず、列挙もしない。`name` は skill 名規約で
-/// 検証し (区切り文字や `..` は通らない)、`.evorch`/`.agents`・`skills`・`<name>`・
+/// 検証し (区切り文字や `..` は通らない)、`.agents`・`evorch`・`skills`・`<name>`・
 /// `SKILL.md` の各要素を symlink を辿らずに確認する。どれかが symlink なら `None`
 /// になるので、`repo_root` の外にある skill を報告することはない。`repo_root` は
 /// 呼び出し側が正規化したプロジェクトルートであること。
@@ -422,7 +429,7 @@ mod tests {
     #[test]
     fn repo_scope_shadows_repo_agents_scope() {
         let root = tempdir().unwrap();
-        let repo = root.path().join(".evorch/skills");
+        let repo = root.path().join(".agents/evorch/skills");
         let agents = root.path().join(".agents/skills");
         write_skill(&repo, "demo-skill", "Repo winner", "Repo body.\n");
         write_skill(&agents, "demo-skill", "Agents loser", "Agents body.\n");
@@ -495,7 +502,7 @@ mod tests {
     #[test]
     fn discovery_uses_caller_order_instead_of_scope_ranking() {
         let root = tempdir().unwrap();
-        let repo = root.path().join(".evorch/skills");
+        let repo = root.path().join(".agents/evorch/skills");
         let user = root.path().join("user/skills");
         write_skill(&repo, "demo-skill", "Repo loser", "Repo body.\n");
         write_skill(&user, "demo-skill", "User winner", "User body.\n");
@@ -715,7 +722,7 @@ mod tests {
         assert_eq!(
             default_skill_dirs_from(Some(repo), Some(config), Some(home)),
             [
-                (SkillScope::Repo, repo.join(".evorch/skills")),
+                (SkillScope::Repo, repo.join(".agents/evorch/skills")),
                 (SkillScope::RepoAgents, repo.join(".agents/skills")),
                 (SkillScope::User, config.join("skills")),
                 (SkillScope::UserAgents, home.join(".agents/skills")),
@@ -841,6 +848,32 @@ mod tests {
         );
     }
 
+    /// Given: 旧 `.evorch/skills` と新 `.agents/evorch/skills` に別名の skill がある
+    /// When:  標準の repo スコープ探索を呼ぶ
+    /// Then:  `.agents/evorch/skills` の skill だけが Repo スコープで見つかり、
+    ///        旧ディレクトリは探索されない
+    #[test]
+    fn repo_scope_reads_agents_evorch_skills_and_not_the_previous_directory() {
+        let root = tempdir().unwrap();
+        write_skill(
+            &root.path().join(".evorch/skills"),
+            "old-skill",
+            "Old",
+            "Old.\n",
+        );
+        write_skill(
+            &root.path().join(".agents/evorch/skills"),
+            "new-skill",
+            "New",
+            "New.\n",
+        );
+
+        let registry = discover_skills(&repo_skill_dirs(root.path()));
+
+        assert_eq!(registry.get("new-skill").unwrap().scope, SkillScope::Repo);
+        assert!(registry.get("old-skill").is_none());
+    }
+
     /// Given: 未信頼プロジェクトの repo / repo-agents に実ディレクトリの skill と、同名・
     ///        frontmatter が壊れた・SKILL.md のない候補
     /// When:  withheld_repo_skill を名前ごとに呼ぶ
@@ -860,7 +893,10 @@ mod tests {
 
         let found = |name| withheld_repo_skill(root.path(), name);
 
-        assert_eq!(found("shared-skill").as_deref(), Some(".evorch/skills"));
+        assert_eq!(
+            found("shared-skill").as_deref(),
+            Some(".agents/evorch/skills")
+        );
         assert_eq!(found("agents-skill").as_deref(), Some(".agents/skills"));
         assert_eq!(found("broken-skill").as_deref(), Some(".agents/skills"));
         assert_eq!(found("no-skill-md"), None);
@@ -882,7 +918,7 @@ mod tests {
         let outside = outside.path();
         write_skill(&outside.join("skills"), "demo-skill", "Outside", "Body.\n");
         let skill_dir = outside.join("skills/demo-skill");
-        for top in [".evorch", ".agents"] {
+        for top in [".agents/evorch", ".agents"] {
             let top = Path::new(top);
             let skills = top.join("skills");
             let linked_dir = skills.join("demo-skill");
@@ -926,14 +962,21 @@ mod tests {
         write_skill(root.path(), "escaped", "Escaped", "Body.\n");
         write_skill(&skills, "nested", "Nested", "Body.\n");
         write_skill(&skills.join("nested"), "inner", "Inner", "Body.\n");
-        assert!(skills.join("../../../escaped/SKILL.md").is_file());
+        assert!(skills.join("../../../../escaped/SKILL.md").is_file());
 
-        for name in ["../../../escaped", "nested/inner", "..", ".", "", "Nested"] {
+        for name in [
+            "../../../../escaped",
+            "nested/inner",
+            "..",
+            ".",
+            "",
+            "Nested",
+        ] {
             assert_eq!(withheld_repo_skill(&repo, name), None, "{name:?}");
         }
         assert_eq!(
             withheld_repo_skill(&repo, "nested").as_deref(),
-            Some(".evorch/skills")
+            Some(".agents/evorch/skills")
         );
     }
 }

@@ -49,15 +49,15 @@ fn unknown_field_is_rejected_when_exclusions_key_is_misspelled() {
 fn strict_load_accepts_exclusions_when_present_in_project_config() {
     // Given: 実際のプロジェクト設定ファイル
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).unwrap();
     std::fs::write(
-        tmp.path().join(".evorch/config.toml"),
+        tmp.path().join(".agents/evorch/config.toml"),
         "version = 3\n[providers.local]\nexcluded_models = ['m1', 'm2']\n",
     )
     .unwrap();
     // When: マージと strict validation を含むロードを実行する
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(tmp.path().join(".evorch")),
+        user_config_dir: Some(tmp.path().join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -87,8 +87,8 @@ fn schema_exposes_exclusions_as_string_array() {
 fn save_round_trips_exclusions_when_input_needs_normalization() {
     // Given: 手動一覧の外の ID と空白・空要素・重複
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).unwrap();
-    let path = tmp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
     let input = OpenAiCompatibleProviderInput {
         name: "local".into(),
         provider_type: config::ProviderTypeConfig::OpenAiCompatible,
@@ -104,7 +104,7 @@ fn save_round_trips_exclusions_when_input_needs_normalization() {
     save_openai_compatible_provider(&path, &input).unwrap();
     // Then: 実ロード経路でも正規化された除外 ID が維持される
     let config = Config::load(&LoadOptions {
-        user_config_dir: Some(tmp.path().join(".evorch")),
+        user_config_dir: Some(tmp.path().join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })

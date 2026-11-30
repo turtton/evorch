@@ -118,8 +118,12 @@ impl FinalizationOwner for ProductFinalizationOwner {
         let owner = self.clone();
         Box::pin(async move {
             let permit = permit.map_err(delivery_error)?;
+            let gate = core.host_restart_gate();
             let prepared = reader
                 .read(move || {
+                    let _write = gate
+                        .enter_planned_creation(id.generation())
+                        .map_err(|_| unavailable())?;
                     let tx = owner.prepare(id, &current, &target)?;
                     Ok((tx, current, target))
                 })

@@ -11,6 +11,9 @@ pub struct RestartAttempt {
 }
 
 impl RestartAttempt {
+    pub(super) fn for_clean_stop(owner: Arc<dispatch::DispatchTails>, generation: u64) -> Self {
+        Self { owner, generation }
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -45,6 +48,7 @@ impl Coordinator {
             .filter(|i| i.active)
             .map(|i| i.run_id)
             .collect();
+        wanted.extend(i.clean_initial_active.iter().copied());
         loop {
             let before = wanted.len();
             for intent in i.intents.values() {
@@ -101,7 +105,10 @@ impl Coordinator {
 
     pub(crate) fn resume_permitted(&self, generation: u64) -> bool {
         let inner = self.lock();
-        !inner.requested && !inner.shutting_down && inner.resumed_through >= generation
+        !self.clean_admission_closed()
+            && !inner.requested
+            && !inner.shutting_down
+            && inner.resumed_through >= generation
     }
 }
 
@@ -111,7 +118,11 @@ impl AgentRuntime {
     pub fn check_restart_preparation(&self) -> Result<(), RuntimeError> {
         self.shared.dispatch_tails.result()?;
         let inner = self.shared.quiesce.lock();
-        if inner.requested || inner.cancelling || inner.shutting_down {
+        if self.shared.quiesce.clean_admission_closed()
+            || inner.requested
+            || inner.cancelling
+            || inner.shutting_down
+        {
             return Err(RuntimeError::RestartBusy);
         }
         if let Some(error) = &inner.failure {
@@ -121,7 +132,7 @@ impl AgentRuntime {
     }
 
     pub(crate) fn require_manual_resume_open(&self) -> Result<(), RuntimeError> {
-        if !self.shared.quiesce.running() {
+        if self.shared.quiesce.clean_admission_closed() || !self.shared.quiesce.running() {
             return Err(RuntimeError::RestartBusy);
         }
         Ok(())
@@ -318,6 +329,7 @@ impl AgentRuntime {
             || attempt.generation != inner.generation
             || !inner.requested
             || inner.shutting_down
+            || self.shared.quiesce.clean_admission_closed()
         {
             return Err(runtime::error("stale restart attempt"));
         }
@@ -367,6 +379,7 @@ impl AgentRuntime {
         let mut inner = coordinator.lock();
         if !inner.cancelling
             || inner.shutting_down
+            || coordinator.clean_admission_closed()
             || inner.generation != generation.saturating_add(1)
         {
             return Err(runtime::error("restart cancellation was superseded"));
@@ -423,6 +436,7 @@ impl AgentRuntime {
         &self,
         call: impl FnOnce() -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
+        let mut call = Some(call);
         let _checkpoint = self
             .shared
             .quiesce
@@ -430,6 +444,12 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner = self.shared.quiesce.lock();
+        if inner.clean_stop {
+            return self.with_clean_stop_delivery(inner, _checkpoint, || {
+                let guard = self.shared.dispatch_tails.register_terminal()?;
+                guard.enter(call.take().expect("single Stop delivery"))
+            });
+        }
         if self.shared.dispatch_tails.capture_started()
             && !inner.shutting_down
             && !matches!(inner.phase, QuiesceState::Failed { .. })
@@ -437,6 +457,7 @@ impl AgentRuntime {
             return Err(RuntimeError::RestartBusy);
         }
         let terminal_only = self.shared.dispatch_tails.capture_started()
+            || self.shared.quiesce.clean_admission_closed()
             || (inner.requested
                 && (inner.shutting_down || matches!(inner.phase, QuiesceState::Failed { .. })))
             || self.shared.dispatch_tails.result().is_err();
@@ -468,7 +489,7 @@ impl AgentRuntime {
         drop(inner);
         // Do not hold the checkpoint gate under I/A/R: snapshots may need R.
         drop(_checkpoint);
-        let result = guard.enter(call);
+        let result = guard.enter(call.take().expect("single Stop delivery"));
         self.discard_cancelled_restart_launches();
         if let Some(generation) = cancel_generation {
             let _checkpoint = self
@@ -490,6 +511,9 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner = self.shared.quiesce.lock();
+        if inner.clean_stop {
+            return Err(RuntimeError::RestartBusy);
+        }
         if inner.shutting_down {
             return Ok(());
         }

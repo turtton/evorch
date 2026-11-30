@@ -116,7 +116,7 @@ impl Core {
         traces::capture();
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join(".evorch")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/evorch")).unwrap();
         std::fs::write(
             root.join("sidebar.json"),
             json!({
@@ -131,7 +131,7 @@ impl Core {
         let command = PathBuf::from(std::env::var("CARGO_BIN_EXE_core-mcp-test-peer").unwrap())
             .canonicalize()
             .unwrap();
-        std::fs::write(root.join(".evorch/mcp.toml"), format!(
+        std::fs::write(root.join(".agents/evorch/mcp.toml"), format!(
             "version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={command:?}\nargs=[{:?}]\nroles=[\"worker\"]\n[servers.fixture.env]\nTOKEN={{keychain=\"token\"}}\n", dir.sockets().join("control")
         )).unwrap();
         let store = Arc::new(sandbox::FileCredentialStore::open(root.join("secrets")).unwrap());

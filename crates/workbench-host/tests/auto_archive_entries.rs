@@ -80,6 +80,11 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
             "cleanup completed first_five restart_transaction_guard scratch_archive take_planned_exit validate_planned_exit writer",
             "G10 delegated: retained producers stop/join at WorkersJoined before StorageDrained; scratch_archive only exposes the already-owned worker for stop/join before exec. Getters/cleanup do not admit new work.",
         ),
+        (
+            "bootstrap/planned_exit.rs",
+            "check_clean_stop_exit_owner drain reap take_clean_stop_exit writer",
+            "G10 delegated: only the same host gate in ShuttingDown can transfer the uniquely owned bridge and background workers. Reap closes the spawn fence and joins owned children; drain joins workers and stops the bridge subscriber before the owned writer's Barrier. Probes and writer access introduce no new admission.",
+        ),
     ];
     let actual = rows
         .iter()

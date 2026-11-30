@@ -498,6 +498,131 @@ pub(crate) async fn cleanup_delegates(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn accepted_clean_stop_refuses_delegate_before_begin_without_registering_a_child() {
+        use crate::{AgentInvocationContext, AgentModel, Role, RuntimeError};
+        use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Default)]
+        struct DelegateModel {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            calls: AtomicUsize,
+            child_calls: AtomicUsize,
+            messages: Mutex<Vec<Message>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentModel for DelegateModel {
+            fn requires_admission(&self) -> bool {
+                false
+            }
+            fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+                "delegate-fence".into()
+            }
+            async fn complete(
+                &self,
+                _: &AgentInvocationContext,
+                role: Role,
+                messages: &[Message],
+                _: &[ToolSpec],
+            ) -> Result<ChatResponse, RuntimeError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if role != Role::Orchestrator {
+                    self.child_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let content = if call == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    vec![ContentBlock::ToolUse {
+                        id: "after-stop".into(),
+                        name: "delegate".into(),
+                        input: serde_json::json!({
+                            "target": {"role": "worker"}, "prompt": "must not start"
+                        }),
+                    }]
+                } else {
+                    *self.messages.lock().unwrap() = messages.to_vec();
+                    vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }]
+                };
+                Ok(ChatResponse {
+                    message: Message {
+                        role: providers::Role::Assistant,
+                        content,
+                    },
+                    usage: Default::default(),
+                    usage_reported: true,
+                    finish_reason: if call == 0 {
+                        FinishReason::ToolUse
+                    } else {
+                        FinishReason::Stop
+                    },
+                })
+            }
+        }
+        let model = Arc::new(DelegateModel::default());
+        let bus = Arc::new(event_bus::EventBus::new(64));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            model.clone(),
+        );
+        let parent = runtime.delegate_background(
+            Role::Orchestrator,
+            "delegate after the fence".into(),
+            RunConfig::default(),
+        );
+        model.entered.notified().await;
+        // This is the accepted owner's admission-only phase. Deliberately do
+        // not begin_clean_stop: the later manual-gate acquisition has not won.
+        runtime.close_clean_stop_admission();
+        assert!(!runtime.clean_stop_requested());
+        model.release.notify_one();
+        assert_eq!(
+            runtime.wait(parent).await.unwrap(),
+            event_bus::AgentRunPhase::Done
+        );
+        assert!(matches!(
+            runtime.external_admission_guard(),
+            Err(RuntimeError::RestartBusy)
+        ));
+        assert!(matches!(
+            runtime.delegate_chat(
+                "after-stop",
+                Role::Worker,
+                "must not start".into(),
+                RunConfig::default()
+            ),
+            Err(RuntimeError::RestartBusy)
+        ));
+        assert_eq!(runtime.list_agents().len(), 1);
+        assert_eq!(model.child_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        let messages = model.messages.lock().unwrap();
+        let results = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                    ..
+                } if tool_call_id == "after-stop" => Some((content, is_error)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert!(*results[0].1);
+        assert!(matches!(results[0].0.as_slice(),
+            [providers::ToolResultContent::Text { text }] if text == &RuntimeError::RestartBusy.to_string()));
+    }
+
     #[test]
     fn direct_idle_projection_keeps_global_payload_with_its_receipts() {
         let snapshot = serde_json::json!({

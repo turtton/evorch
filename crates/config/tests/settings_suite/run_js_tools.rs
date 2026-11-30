@@ -18,7 +18,7 @@ fn run_js_settings_come_only_from_the_user_layer() {
         "[tools.run_js]\nenabled = true\nmax_tool_calls = 50\n",
     );
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[tools.run_js]\nmax_tool_calls = 5000\nmemory_limit_mib = 4096\n",
     );
     let opts = LoadOptions {
@@ -81,7 +81,7 @@ fn run_js_scopes_load_from_the_user_layer_and_ignore_the_project_layer() {
         "[tools.run_js]\nenabled = true\nscopes = [\"worker:quick\", \"reviewer\"]\n",
     );
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[tools.run_js]\nscopes = [\"worker\", \"explorer\"]\n",
     );
     let opts = LoadOptions {

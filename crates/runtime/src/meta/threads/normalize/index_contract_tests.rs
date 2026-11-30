@@ -140,6 +140,7 @@ fn compare(messages: Vec<Message>, redactor: &SecretRedactor) -> Vec<Comparison>
     let result = extract_snapshot_bundle(
         &SnapshotBundle {
             record,
+            header_revision: 0,
             snapshot_revision: 2,
             source_revision: 5,
             provenance: Some(provenance),

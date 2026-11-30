@@ -470,6 +470,7 @@ async fn storage_prepared_proof_does_not_authorize_a_corrupt_runtime_root() {
                 thread_id: record.thread.clone(),
                 intent_revision: member.intent_revision,
                 snapshot: member.snapshot.clone(),
+                clean_snapshot_header_revision: None,
                 pending_follow_up_ids: Vec::new(),
                 lane_id: None,
             }]),

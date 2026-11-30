@@ -20,7 +20,7 @@ use crate::types::Config;
 const USER_MAIN_FILE: &str = "config.toml";
 
 /// プロジェクト層の設定ディレクトリ名。
-pub const PROJECT_CONFIG_DIR: &str = ".evorch";
+pub const PROJECT_CONFIG_DIR: &str = ".agents/evorch";
 
 /// ドロップイン設定ディレクトリ名。
 const DROPIN_DIR: &str = "config.d";
@@ -33,8 +33,8 @@ const TRUSTED_SECTIONS: &[&str] = &["comment_checker", "tools", "pull_requests",
 pub struct LoadOptions {
     /// プロジェクト層の基準ディレクトリ。
     ///
-    /// `Some` の場合 `<dir>/.evorch/config.toml` と
-    /// `<dir>/.evorch/config.d/*.toml` のみを読み込む。
+    /// `Some` の場合 `<dir>/.agents/evorch/config.toml` と
+    /// `<dir>/.agents/evorch/config.d/*.toml` のみを読み込む。
     /// `None` の場合はプロジェクト層をスキップする。
     pub project_dir: Option<PathBuf>,
 
@@ -102,7 +102,7 @@ impl Config {
     /// 1. 組み込み既定値 ([`Config::default`] を TOML 経由で [`toml::Value`] にした
     ///    もの。マイグレーションは通さない — 既に現行バージョンのため)。
     /// 2. ユーザ層 (`config.toml` → `config.d/*.toml` 辞書順)。
-    /// 3. プロジェクト層 (`.evorch/config.toml` → `.evorch/config.d/*.toml` 辞書順)。
+    /// 3. プロジェクト層 (`.agents/evorch/config.toml` → `.agents/evorch/config.d/*.toml` 辞書順)。
     ///    `version` と `role_profile` 以外は警告して無視する。ただし `sandbox.cpu_limit`
     ///    は共通設定に混ぜず、[`project_cpu_limit`] で独立して読み取る。
     /// 4. 環境変数層 (`EVORCH_` プレフィックス、[`Option::env`] が `Some` なら
@@ -382,7 +382,7 @@ pub fn user_main_config_path() -> Option<PathBuf> {
     user_config_dir().map(|dir| dir.join(USER_MAIN_FILE))
 }
 
-/// プロジェクト層メイン設定の既定保存先 (`<project_dir>/.evorch/config.toml`) を返す。
+/// プロジェクト層メイン設定の既定保存先 (`<project_dir>/.agents/evorch/config.toml`) を返す。
 ///
 /// ディレクトリやファイルの存在は問わず、作成もしない。
 pub fn project_main_config_path(project_dir: &Path) -> PathBuf {
@@ -639,7 +639,7 @@ mod tests {
     fn file_override_skips_migration_even_for_missing_file() {
         // Given: a current-format override omits the optional version field.
         let temp = tempfile::tempdir().expect("temp");
-        let path = temp.path().join(".evorch/config.toml");
+        let path = temp.path().join(".agents/evorch/config.toml");
         let candidate: toml::Value =
             toml::from_str("[metrics]\nenabled = false\n").expect("current-format candidate");
         let overrides = [(path.clone(), candidate.clone())].into();
@@ -655,8 +655,8 @@ mod tests {
     fn file_override_requires_matching_path() {
         // Given: an override targets a different directory's identically named file.
         let temp = tempfile::tempdir().expect("temp");
-        let path = temp.path().join(".evorch/config.toml");
-        let other = temp.path().join("other/.evorch/config.toml");
+        let path = temp.path().join(".agents/evorch/config.toml");
+        let other = temp.path().join("other/.agents/evorch/config.toml");
         let candidate = toml::from_str("[metrics]\nenabled = false\n").expect("candidate");
         let overrides = [(other, candidate)].into();
         // When: resolving a missing file not in the map.

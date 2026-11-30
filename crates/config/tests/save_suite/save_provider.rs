@@ -32,7 +32,7 @@ fn input() -> OpenAiCompatibleProviderInput {
 fn save_writes_keyring_credential_inline_table_and_omits_api_key_env() {
     // Given
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).expect("config directory");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
     let mut candidate = input();
     candidate.name = "openai-compat".into();
     candidate.credential = config::ProviderCredentialInput::Keyring {
@@ -40,9 +40,10 @@ fn save_writes_keyring_credential_inline_table_and_omits_api_key_env() {
         account: "openai-compat".into(),
     };
     // When
-    save_openai_compatible_provider(&tmp.path().join(".evorch/config.toml"), &candidate).unwrap();
+    save_openai_compatible_provider(&tmp.path().join(".agents/evorch/config.toml"), &candidate)
+        .unwrap();
     // Then
-    let text = std::fs::read_to_string(tmp.path().join(".evorch/config.toml")).unwrap();
+    let text = std::fs::read_to_string(tmp.path().join(".agents/evorch/config.toml")).unwrap();
     assert!(text.contains("credential = {"));
     assert!(!text.contains("api_key_env"));
     assert_eq!(
@@ -91,7 +92,7 @@ fn validation_rejects_empty_keyring_account() {
 
 fn load(dir: &Path) -> Config {
     Config::load(&LoadOptions {
-        user_config_dir: Some(dir.join(".evorch")),
+        user_config_dir: Some(dir.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })
@@ -109,8 +110,8 @@ fn assert_field(result: Result<(), ConfigError>, expected: &str) {
 fn save_into_missing_file_creates_current_version_sugar_entry() {
     // Given: 設定ファイルがまだない
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).expect("config directory");
-    let path = tmp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
+    let path = tmp.path().join(".agents/evorch/config.toml");
     // When: sugar 形式で保存する
     save_openai_compatible_provider(&path, &input()).expect("missing file save succeeds");
     // Then: 正規化した sugar が実際のロード経路で正規形になる
@@ -143,8 +144,8 @@ fn save_into_missing_file_creates_current_version_sugar_entry() {
 fn save_preserves_unrelated_tables_and_comments() {
     // Given: コメント・ルーティング・エージェント・既存の二つのプロファイル
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).expect("config directory");
-    let path = tmp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
+    let path = tmp.path().join(".agents/evorch/config.toml");
     let original = "version = 3 # comment\n\n[routing]\nroutes = { fast = [{ profile = 'other' }] }\n\n[agents.worker]\nmodels = [{ route = 'fast' }]\n\n[providers.other]\nprovider_type = 'anthropic'\ncredential = { type = 'env', var = 'OTHER_KEY' } # keep\n\n[providers.third]\nprovider_type = 'openrouter'\n";
     std::fs::write(&path, original).unwrap();
     // When: 新しいプロファイルだけを追加する
@@ -158,8 +159,8 @@ fn save_preserves_unrelated_tables_and_comments() {
 fn save_same_name_profile_replaces_entry_and_drops_stale_credential() {
     // Given: 同名プロファイルに古いキーリング参照がある
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).expect("config directory");
-    let path = tmp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
+    let path = tmp.path().join(".agents/evorch/config.toml");
     std::fs::write(&path, "version = 3\n[providers.local]\ncredential = { type = 'keyring', service = 'stale-service', account = 'old' }\n").unwrap();
     // When: 同名プロファイルを保存する
     save_openai_compatible_provider(&path, &input()).expect("replacement save succeeds");
@@ -264,8 +265,8 @@ fn save_refuses_unsupported_version_file() {
 fn save_result_round_trips_through_config_load_stably() {
     // Given: 一度保存した設定
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".evorch")).expect("config directory");
-    let path = tmp.path().join(".evorch/config.toml");
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
+    let path = tmp.path().join(".agents/evorch/config.toml");
     save_openai_compatible_provider(&path, &input()).expect("initial save succeeds");
     let first = load(tmp.path());
     let bytes = std::fs::read(&path).unwrap();
@@ -346,7 +347,7 @@ fn quota_of(dir: &Path, name: &str) -> Option<bool> {
 fn show_quota_is_kept_by_a_plain_save_and_set_in_the_same_write_by_the_context() {
     // Given: a profile whose show_quota was written by hand
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join(".evorch/config.toml");
+    let path = tmp.path().join(".agents/evorch/config.toml");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     save_openai_compatible_provider(&path, &input()).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -362,7 +363,7 @@ fn show_quota_is_kept_by_a_plain_save_and_set_in_the_same_write_by_the_context()
     assert_eq!(quota_of(tmp.path(), "local"), Some(false));
     // When: the context sets it
     let options = LoadOptions {
-        user_config_dir: Some(tmp.path().join(".evorch")),
+        user_config_dir: Some(tmp.path().join(".agents/evorch")),
         read_env: false,
         ..Default::default()
     };
@@ -425,8 +426,8 @@ fn hosted_gateway_profiles_round_trip_with_their_kind_credential_and_quota_switc
     ] {
         // Given: a profile of the kind under another name, saved with an env credential
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".evorch")).unwrap();
-        let path = tmp.path().join(".evorch/config.toml");
+        std::fs::create_dir_all(tmp.path().join(".agents/evorch")).unwrap();
+        let path = tmp.path().join(".agents/evorch/config.toml");
         let mut candidate = input();
         candidate.name = "my-gateway".into();
         candidate.provider_type = kind;

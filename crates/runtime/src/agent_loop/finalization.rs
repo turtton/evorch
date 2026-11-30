@@ -3,6 +3,32 @@ use super::LoopState;
 use event_bus::LifecycleEvent;
 
 impl LoopState {
+    pub(super) async fn finalize_clean_retirement(&mut self) {
+        if let Some(lease) = &self.mcp_lease {
+            lease
+                .shutdown(tools::mcp::transport::ShutdownReason::Completed)
+                .await;
+        }
+        self.mcp_cancellation.take();
+        self.shared.executor.drain_post_edit_hooks().await;
+        let run = self.task.run_id.to_string();
+        self.shared.executor.cancel_shell_jobs(&run);
+        let result = self
+            .shared
+            .executor
+            .drain_shell_jobs(&run)
+            .await
+            .and_then(|()| self.shared.executor.release_shell_jobs(&run));
+        if let Some(runtime) = self.runtime() {
+            if let Err(error) = result {
+                runtime.mark_clean_stop_cleanup_failed(error.to_string());
+            }
+            if let Some(detail) = self.run_js_unconfirmed_detail() {
+                runtime.mark_clean_stop_cleanup_failed(detail);
+            }
+        }
+    }
+
     pub(super) async fn finalize(&mut self) {
         let run_id = self.task.run_id.to_string();
         // Keep frozen metadata available to the terminal snapshot after session cleanup.

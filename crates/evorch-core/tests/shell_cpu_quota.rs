@@ -382,18 +382,11 @@ async fn real_shell_cpu_quota() {
     );
     let env = IsolatedEnv::new();
     let second = env.root().join("other");
-    fs::create_dir_all(second.join(".evorch")).unwrap();
-    fs::write(
-        second.join(".evorch/config.toml"),
-        "[sandbox]\ncpu_limit=8\n",
-    )
-    .unwrap();
-    fs::create_dir(env.project_dir().join(".evorch")).unwrap();
-    fs::write(
-        env.project_dir().join(".evorch/config.toml"),
-        "[sandbox]\ncpu_limit=1\n",
-    )
-    .unwrap();
+    for (project, limit) in [(&second, 8), (&env.project_dir(), 1)] {
+        let path = config::project_main_config_path(project);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("[sandbox]\ncpu_limit={limit}\n")).unwrap();
+    }
     let pipe = ShellFixture::new(&env.project_dir(), "pipe");
     let pty = ShellFixture::new(&second, "pty");
     let (first_gate, first_arrival) = ResponseGate::new();

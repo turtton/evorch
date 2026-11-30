@@ -1656,6 +1656,97 @@ fn host_search_cursor_reaches_every_fuzzy_title_match_beyond_the_first_page() {
     assert_eq!(all.len(), 21);
 }
 
+/// Rewrites a thread's title and update time, as a conversation that went on
+/// (or was renamed) between two search pages does.
+fn retitle_thread(f: &Fixture, id: &str, root: &str, title: &str, updated_at_ns: i64) {
+    f.thread(id, Some(f.project.path()), root, |row| {
+        row.title = Some(title.into());
+        row.updated_at_ns = updated_at_ns;
+    });
+}
+
+/// Page `limit` of "pg" matches, from `cursor`, as thread IDs and the next cursor.
+fn pg_page(f: &Fixture, limit: usize, cursor: Option<&str>) -> (Vec<String>, Option<String>) {
+    let page = f
+        .runtime
+        .search_threads_for_host(f.project.path(), "pg", limit, cursor)
+        .unwrap();
+    let ids = page.hits.iter().map(|hit| hit.thread_id.clone()).collect();
+    (ids, page.next_cursor)
+}
+
+#[test]
+fn host_search_title_pages_do_not_repeat_a_thread_when_another_one_is_updated_to_the_top() {
+    // Given: four titles with the same score, ranked newest first: t003, t002, t001, t000.
+    let f = Fixture::new();
+    many_threads_with_titles(
+        &f,
+        &[
+            "Page group a",
+            "Page group b",
+            "Page group c",
+            "Page group d",
+        ],
+    );
+    let (first, cursor) = pg_page(&f, 2, None);
+    assert_eq!(first, ["t003", "t002"]);
+    // When: an older thread is updated before the next page, and so ranks first.
+    retitle_thread(&f, "t000", "run-3000", "Page group a", 1000);
+    let (second, _) = pg_page(&f, 2, cursor.as_deref());
+    // Then: the next page continues after the last thread returned, so it repeats
+    // none of the first page. (An offset cursor would return t002 again here.)
+    assert_eq!(second, ["t001"]);
+}
+
+#[test]
+fn host_search_title_pages_still_reach_every_remaining_thread_when_a_returned_one_drops_out() {
+    // Given: the same four titles; the first page returns t003 and t002.
+    let f = Fixture::new();
+    many_threads_with_titles(
+        &f,
+        &[
+            "Page group a",
+            "Page group b",
+            "Page group c",
+            "Page group d",
+        ],
+    );
+    let (first, cursor) = pg_page(&f, 2, None);
+    assert_eq!(first, ["t003", "t002"]);
+    // When: a returned thread is renamed so that it no longer matches.
+    retitle_thread(&f, "t003", "run-3003", "Notes", 13);
+    let (second, next) = pg_page(&f, 2, cursor.as_deref());
+    // Then: the remaining threads are all returned. (An offset cursor would skip t001.)
+    assert_eq!(second, ["t001", "t000"]);
+    // The titles filled the page, so only body matches can follow, and there are none.
+    let (rest, end) = pg_page(&f, 2, next.as_deref());
+    assert!(rest.is_empty());
+    assert!(end.is_none());
+}
+
+#[test]
+fn host_search_rejects_a_title_cursor_that_is_not_a_ranking_key() {
+    let f = Fixture::new();
+    many_threads_with_titles(&f, &["Page group a"]);
+    // A count (the old title cursor), a score alone, a non-numeric time and an empty ID.
+    for cursor in [
+        "host:titles:2",
+        "host:titles:399",
+        "host:titles:399:x:t000",
+        "host:titles:399:12:",
+        "host:titles:-1:12:t000",
+    ] {
+        let error = f
+            .runtime
+            .search_threads_for_host(f.project.path(), "pg", 20, Some(cursor))
+            .unwrap_err();
+        assert!(
+            error.starts_with("thread_cursor_invalid"),
+            "{cursor}: {error}"
+        );
+    }
+}
+
 #[test]
 fn host_search_flags_title_matching_that_did_not_reach_older_threads() {
     // Given: more threads than the fuzzy title pass reads; only the oldest title matches.
@@ -1878,9 +1969,9 @@ fn host_search_results_are_stable_across_the_title_scan_limit() {
     // mismatch the assertion prints the new values to compare.
     let golden = [
         // (threads, pages, hits, digest)
-        (100_usize, 3_usize, 31_usize, 3_763_424_433_782_355_709_u64),
-        (2000, 46, 516, 5_489_298_250_593_877_980),
-        (2150, 47, 535, 14_816_139_041_794_912_385),
+        (100_usize, 3_usize, 31_usize, 8_278_747_805_668_312_743_u64),
+        (2000, 46, 516, 13_947_287_033_111_412_418),
+        (2150, 47, 535, 10_870_112_046_871_801_866),
     ];
     let mut actual = Vec::new();
     for (total, ..) in golden {
@@ -1974,7 +2065,7 @@ fn a_dedup_only_title_scan_reads_the_same_threads_but_builds_and_ranks_no_hit() 
             .filter(|index| scaled_title_matches(*index))
             .count();
 
-        let full = scan_titles(&scope, &query, 0, 0).unwrap();
+        let full = scan_titles(&scope, &query, None, 0).unwrap();
         let ids = title_match_ids(&scope, &query).unwrap();
 
         // Both walk the same pages: the thread limit, visibility and redaction are shared.

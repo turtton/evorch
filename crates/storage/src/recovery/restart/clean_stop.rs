@@ -331,6 +331,10 @@ pub struct ColdBootIdentity {
 }
 
 impl ColdBoot {
+    pub fn identity(&self) -> &ColdBootIdentity {
+        &self.0
+    }
+
     /// Production boot proof is deliberately not issued in PR3a.
     #[cfg(any(test, feature = "recovery-test-support"))]
     pub fn fixture(identity: ColdBootIdentity) -> Self {
@@ -422,10 +426,82 @@ pub(super) fn seal(
     Ok(())
 }
 
-pub(super) struct GenuineSeal {
+#[derive(Debug, PartialEq, Eq)]
+pub struct GenuineSeal {
     id: String,
     pub(super) revision: u64,
     pub(super) digest: String,
+}
+
+impl GenuineSeal {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+impl crate::Database {
+    /// Read-only classification for one boot. Genuine seals are selected before
+    /// inspecting live execution evidence, so an obsolete or stopped member
+    /// cannot turn two genuine seals into one.
+    pub fn clean_stop_seals(&self, boot: &ColdBoot) -> Result<Vec<GenuineSeal>, StorageError> {
+        let read = self.conn.unchecked_transaction()?;
+        let seals = candidates(&read, boot)?;
+        read.commit()?;
+        Ok(seals)
+    }
+
+    /// Snapshot and intent evidence are mutable after the seal. Neither this
+    /// check nor GenuineSeal grants permission to activate any member.
+    pub fn validate_clean_stop_current(
+        &self,
+        boot: &ColdBoot,
+        seal: &GenuineSeal,
+    ) -> Result<RestartTransaction, StorageError> {
+        let read = self.conn.unchecked_transaction()?;
+        let seals = candidates(&read, boot)?;
+        if !matches!(seals.as_slice(), [current] if current == seal) {
+            return Err(invalid(
+                "clean stop seal is not the unique current candidate",
+            ));
+        }
+        let tx = load(&read, &seal.id)?.ok_or_else(|| invalid("clean stop missing"))?;
+        validate_current(&read, &tx, boot, seal)?;
+        read.commit()?;
+        Ok(tx)
+    }
+
+    pub fn read_clean_stop_seal(
+        &self,
+        id: &str,
+        storage_version: u32,
+    ) -> Result<GenuineSeal, StorageError> {
+        let read = self.conn.unchecked_transaction()?;
+        let db = validate_db(&read, storage_version)?;
+        let seal = verify_seal(&read, id, &db)?;
+        read.commit()?;
+        Ok(seal)
+    }
+
+    pub fn clean_stop_manifest(
+        &self,
+        tx: &RestartTransaction,
+        manifest: &str,
+    ) -> Result<crate::recovery::RecoveryManifestRecord, StorageError> {
+        require_clean(tx)?;
+        phase(tx.phase, RestartPhase::Sealed)?;
+        if !tx.components.iter().any(|c| c.manifest_id == manifest) {
+            return Err(invalid("manifest does not belong to clean stop"));
+        }
+        super::super::load_for_restart(&self.conn, manifest)
+    }
 }
 
 enum Examined {
@@ -531,29 +607,38 @@ pub(super) fn adopt(
 ) -> Result<(), StorageError> {
     require_clean(tx)?;
     phase(tx.phase, RestartPhase::Sealed)?;
-    let id = &tx.metadata.restart_id;
-    let b = &boot.0;
-    // A cold projection draws a fresh epoch; only planned exec reserves a successor.
-    if b.epoch == tx.metadata.old_epoch {
-        return Err(invalid("clean stop boot must have a fresh epoch"));
-    }
     let candidates = candidates(conn, boot)?;
     let [seal] = candidates.as_slice() else {
         return Err(invalid("clean stop lacks a unique seal for this boot"));
     };
-    if seal.id != *id || seal.revision != tx.revision {
-        return Err(invalid("clean stop lacks a unique seal for this boot"));
-    }
-    validate_capture(conn, tx)?;
-    tools::require_provider_snapshots(conn, tx)?;
     if seal.digest != digest {
         return Err(invalid("clean stop seal changed"));
     }
+    validate_current(conn, tx, boot, seal)?;
+    let b = &boot.0;
     conn.execute(
         "UPDATE restart_transactions SET adopted_epoch=?2,adopted_build=?3 WHERE restart_id=?1",
-        params![id, b.epoch, b.build],
+        params![tx.metadata.restart_id, b.epoch, b.build],
     )?;
     Ok(())
+}
+
+fn validate_current(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    boot: &ColdBoot,
+    seal: &GenuineSeal,
+) -> Result<(), StorageError> {
+    require_clean(tx)?;
+    phase(tx.phase, RestartPhase::Sealed)?;
+    if seal.id != tx.metadata.restart_id
+        || seal.revision != tx.revision
+        || boot.identity().epoch == tx.metadata.old_epoch
+    {
+        return Err(invalid("clean stop seal or successor epoch changed"));
+    }
+    validate_capture(conn, tx)?;
+    tools::require_provider_snapshots(conn, tx)
 }
 
 pub(crate) fn quarantine_ambiguous(
