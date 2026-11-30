@@ -9,6 +9,8 @@ use crate::sandbox_settings::ReviewRoute;
 use config::EscalationApproval;
 use sandbox::approval::{ApprovalRequest, ApprovalWaitKind};
 
+use tools::executor::BrowserUploadApproval;
+
 struct Call<'a> {
     name: &'a str,
     id: &'a str,
@@ -23,10 +25,10 @@ impl LoopState {
         input: &Value,
     ) -> NetworkGate {
         let Some(permissions) = self.shared.executor.tool_permissions(name) else {
-            return NetworkGate::Proceed;
+            return NetworkGate::Proceed(None);
         };
         if !permissions.network {
-            return NetworkGate::Proceed;
+            return NetworkGate::Proceed(None);
         }
         let call = Call {
             name,
@@ -94,18 +96,18 @@ impl LoopState {
                     "Web call review is disabled by sandbox.escalation_approval=off"
                 },
             ),
-            ReviewRoute::Unreviewed => {
-                self.allow_network_call(call, "escalation_mode", "yolo: allowed without review")
-            }
+            ReviewRoute::Unreviewed => self
+                .allow_network_call(call, "escalation_mode", "yolo: allowed without review")
+                .with_web_review(snapshot, None),
             ReviewRoute::Reviewer => self.review_web_automatically(call, kind, snapshot).await,
             ReviewRoute::User => {
-                let approval_input = if kind == WebCallReview::Upload {
+                let (approval_input, upload_approval) = if kind == WebCallReview::Upload {
                     match self.collect_upload(call).await {
-                        Ok(upload) => upload_confirmation(&upload),
+                        Ok((upload, approval)) => (upload_confirmation(&upload), Some(approval)),
                         Err(result) => return result,
                     }
                 } else {
-                    call.input.clone()
+                    (call.input.clone(), None)
                 };
                 if let Err(result) = self.check_web_settings(call, snapshot) {
                     return result;
@@ -119,6 +121,7 @@ impl LoopState {
                     return result;
                 }
                 self.finish_network_approval(call, "Web call requires approval", false, outcome)
+                    .with_web_review(snapshot, upload_approval)
             }
         }
     }
@@ -147,7 +150,7 @@ impl LoopState {
         let reviewer = QuickModelReviewer::new(Arc::clone(&self.shared.model));
         let review = async {
             match &upload {
-                Some(upload) => reviewer.review_upload(&run, upload.clone(), context).await,
+                Some((upload, _)) => reviewer.review_upload(&run, upload.clone(), context).await,
                 None => {
                     reviewer
                         .review_web_request(&run, call.name, call.input, context)
@@ -181,10 +184,11 @@ impl LoopState {
         if let Err(result) = validate(self).await {
             return result;
         }
-        if let Some(reason) = critical {
-            let input = upload
-                .as_ref()
-                .map_or_else(|| call.input.clone(), upload_confirmation);
+        let decision = if let Some(reason) = critical {
+            let input = upload.as_ref().map_or_else(
+                || call.input.clone(),
+                |(input, _)| upload_confirmation(input),
+            );
             let outcome = self.request_network_approval(call, input, false).await;
             if matches!(outcome, Ok(ApprovalOutcome::Approved))
                 && let Err(result) = validate(self).await
@@ -194,7 +198,8 @@ impl LoopState {
             self.finish_network_approval(call, &reason, false, outcome)
         } else {
             self.allow_network_call(call, "auto_review", "approved")
-        }
+        };
+        decision.with_web_review(snapshot, upload.map(|(_, approval)| approval))
     }
 
     fn web_review_context(
@@ -258,11 +263,7 @@ impl LoopState {
         call: &Call<'_>,
         expected: Option<(EscalationApproval, u64)>,
     ) -> Result<(), NetworkGate> {
-        let current = self
-            .runtime()
-            .filter(|runtime| runtime.web_tools_enabled())
-            .and_then(|runtime| runtime.escalation_snapshot());
-        if current.is_some() && current == expected {
+        if expected.is_some() && web_dispatch_current(self.runtime().as_ref(), expected) {
             Ok(())
         } else {
             Err(self.reject_call(
@@ -273,7 +274,10 @@ impl LoopState {
         }
     }
 
-    async fn collect_upload(&mut self, call: &Call<'_>) -> Result<Value, NetworkGate> {
+    async fn collect_upload(
+        &mut self,
+        call: &Call<'_>,
+    ) -> Result<(Value, BrowserUploadApproval), NetworkGate> {
         let run = self.task.run_id.to_string();
         let executor = Arc::clone(&self.shared.executor);
         tokio::select! {
@@ -355,7 +359,7 @@ impl LoopState {
 
     fn allow_network_call(&self, call: &Call<'_>, reviewer: &str, reason: &str) -> NetworkGate {
         self.audit_network_call(call, "allow", reviewer, reason);
-        NetworkGate::Proceed
+        NetworkGate::Proceed(None)
     }
 
     /// Keep audit/diagnostic reasons bare and add agent guidance only at the
@@ -369,28 +373,93 @@ impl LoopState {
     }
 
     fn audit_network_call(&self, call: &Call<'_>, decision: &str, reviewer: &str, reason: &str) {
-        let detail = serde_json::json!({
-            "tool": call.name,
-            "input": call.input,
-            "decision": decision,
-            "reviewer": reviewer,
-            "reason": reason,
-        })
-        .to_string();
-        self.shared.bus.emit(Event::new(DiagnosticEvent {
-            source: "network_access".into(),
-            severity: if decision == "allow" {
-                DiagnosticSeverity::Info
-            } else {
-                DiagnosticSeverity::Warning
-            },
-            code: diagnostic_codes::TOOL_CALL_ACCESS.into(),
-            detail,
-            run_id: Some(self.task.run_id.to_string()),
-            thread_id: None,
-            call_id: Some(call.id.into()),
-        }));
+        emit_network_audit(
+            &self.shared.bus,
+            &self.task.run_id.to_string(),
+            call,
+            decision,
+            reviewer,
+            reason,
+        );
     }
+}
+
+impl NetworkGate {
+    fn with_web_review(
+        self,
+        settings: Option<(EscalationApproval, u64)>,
+        upload: Option<BrowserUploadApproval>,
+    ) -> Self {
+        match (self, settings) {
+            (Self::Proceed(None), Some(settings)) => {
+                Self::Proceed(Some(Box::new(WebDispatch { settings, upload })))
+            }
+            (result, _) => result,
+        }
+    }
+}
+
+pub(super) fn web_dispatch_current(
+    runtime: Option<&crate::AgentRuntime>,
+    settings: Option<(EscalationApproval, u64)>,
+) -> bool {
+    runtime.is_some_and(|runtime| {
+        runtime.web_tools_enabled()
+            && settings.is_none_or(|expected| runtime.escalation_snapshot() == Some(expected))
+    })
+}
+
+pub(super) fn stale_web_dispatch(
+    bus: &event_bus::EventBus,
+    run_id: &str,
+    name: &str,
+    id: &str,
+    input: &Value,
+) -> ToolResult {
+    let reason = "Web review settings changed before dispatch";
+    emit_network_audit(
+        bus,
+        run_id,
+        &Call { name, id, input },
+        "deny",
+        "escalation_mode",
+        reason,
+    );
+    ToolResult::error(format!(
+        "{reason}\n{}",
+        crate::escalation_review::DENIAL_GUIDANCE
+    ))
+}
+
+fn emit_network_audit(
+    bus: &event_bus::EventBus,
+    run_id: &str,
+    call: &Call<'_>,
+    decision: &str,
+    reviewer: &str,
+    reason: &str,
+) {
+    let detail = serde_json::json!({
+        "tool": call.name,
+        "input": call.input,
+        "decision": decision,
+        "reviewer": reviewer,
+        "reason": reason,
+    })
+    .to_string();
+    bus.emit(Event::new(DiagnosticEvent {
+        source: "network_access".into(),
+        severity: if decision == "allow" {
+            DiagnosticSeverity::Info
+        } else {
+            DiagnosticSeverity::Warning
+        },
+        code: diagnostic_codes::TOOL_CALL_ACCESS.into(),
+        detail,
+        run_id: Some(run_id.into()),
+        thread_id: None,
+        call_id: Some(call.id.into()),
+    }));
 }
 
 /// Display metadata only; do not include file contents or a full frame URL.

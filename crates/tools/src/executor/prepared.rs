@@ -177,6 +177,12 @@ impl ValidatedToolCall {
 }
 
 impl PreparedToolCall {
+    /// Bind a reviewed upload's destination without changing tool arguments.
+    pub fn with_browser_upload_approval(mut self, approval: BrowserUploadApproval) -> Self {
+        self.0.ctx.browser_upload_approval = Some(Arc::new(approval));
+        self
+    }
+
     /// The schema-validated arguments with aliases and optional nulls already
     /// normalized by this call's executor.
     pub fn normalized_args(&self) -> &serde_json::Value {

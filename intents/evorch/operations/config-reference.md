@@ -183,7 +183,7 @@ Web ツールの権限は run 全体ではなく呼び出しごとに判定す�
 | `off` | 毎回拒否。新しい URL を `browser_navigate` で開けないが、検索や開いているページの click / 戻る / 進むはこの設定の対象外 |
 | `yolo` | reviewer・本人確認なし。sandbox、NetworkGuard、upload の境界・32 MiB 上限・既知 credential 検査・file input 確認などは有効 |
 
-`yolo` でもツールポリシーの `Deny` は拒否、`Ask` は本人確認のまま。
+`yolo` でもツールポリシーの `Deny` は拒否し、Web/MCP scope の `Ask` は本人確認のまま。
 MCP server の永続承認、評価開始・設定適用、`ask_user` の本人回答も独立している。
 NetworkGuard の loopback / RFC1918 許可は維持され、`yolo` では reviewer が
 こうした宛先や依頼外のファイル送信を止めない。shell を持たない WebResearcher

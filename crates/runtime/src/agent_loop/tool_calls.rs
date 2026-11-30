@@ -641,7 +641,7 @@ const WEB_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// [`LoopState::gate_network_tool`] の判定結果。
 enum NetworkGate {
     /// ツール実行へ進む。
-    Proceed,
+    Proceed(Option<Box<WebDispatch>>),
     /// 実行せず、エラー結果をツール結果として履歴に積む。
     Reject(Box<ToolResult>),
     /// run がキャンセル済み (`finish_cancelled` 呼び出し済み)。
@@ -652,8 +652,20 @@ enum NetworkGate {
 /// Returned for a tool call whose arguments were not valid JSON; the tool is not run.
 pub(crate) const MALFORMED_ARGUMENTS: &str = "The tool call arguments were not valid JSON, so the tool was not run. Call it again with a JSON object that matches the tool's input schema.";
 
+struct WebDispatch {
+    settings: (config::EscalationApproval, u64),
+    upload: Option<tools::executor::BrowserUploadApproval>,
+}
+
+#[derive(Clone, Copy)]
+struct WebSettings {
+    /// Scope policy decisions need the global enable check, but do not depend
+    /// on the escalation mode. Per-call review decisions depend on both.
+    escalation: Option<(config::EscalationApproval, u64)>,
+}
+
 enum ReadyCall {
-    Tool(PreparedToolCall),
+    Tool(PreparedToolCall, Option<WebSettings>),
     Local,
     Rejected(ToolResult),
     LifecycleSkipped(crate::quiesce::LifecycleInterrupt),
@@ -786,6 +798,7 @@ impl LoopState {
             parent_call_id: None,
             run_js_host: None,
             file_access_observer: self.file_touch.as_ref().map(|tracking| tracking.observer()),
+            browser_upload_approval: None,
         };
         if self.stop_for_run_js_unconfirmed() {
             return false;
@@ -929,19 +942,30 @@ impl LoopState {
                                 proof: Box::new(proof),
                                 joined: None,
                             },
-                            NetworkGate::Proceed => {
-                                if self.shared.executor.requires_scope_gate(&name)
-                                    || self
-                                        .shared
-                                        .executor
-                                        .tool_permissions(&name)
-                                        .is_some_and(|permissions| permissions.network)
-                                {
+                            NetworkGate::Proceed(web_review) => {
+                                let mcp_scope = self.shared.executor.requires_scope_gate(&name);
+                                let network = self
+                                    .shared
+                                    .executor
+                                    .tool_permissions(&name)
+                                    .is_some_and(|permissions| permissions.network);
+                                if mcp_scope || network {
+                                    let web = (!mcp_scope).then(|| WebSettings {
+                                        escalation: web_review
+                                            .as_ref()
+                                            .map(|review| review.settings),
+                                    });
+                                    let mut call = call.scope_approved();
+                                    if let Some(approval) =
+                                        web_review.and_then(|review| review.upload)
+                                    {
+                                        call = call.with_browser_upload_approval(approval);
+                                    }
                                     calls.push_back(BatchCall {
                                         id,
                                         name,
                                         input,
-                                        ready: ReadyCall::Tool(call.scope_approved()),
+                                        ready: ReadyCall::Tool(call, web),
                                     });
                                     continue;
                                 }
@@ -957,7 +981,7 @@ impl LoopState {
                                     result = call.authorize() => result,
                                 };
                                 match authorized {
-                                    Ok(call) => ReadyCall::Tool(call),
+                                    Ok(call) => ReadyCall::Tool(call, None),
                                     Err(tools::ToolError::ApprovalShutdown(proof)) => {
                                         ReadyCall::ApprovalShutdown {
                                             proof,
@@ -1124,7 +1148,7 @@ impl LoopState {
                         ready,
                     } = call;
                     match ready {
-                        ReadyCall::Tool(mut call) => {
+                        ReadyCall::Tool(mut call, web) => {
                             // Every schema/role/global/network gate has passed. Freeze
                             // this call's capability from the chat invocation, never the
                             // preference receiver (which may change while chat streams).
@@ -1160,7 +1184,7 @@ impl LoopState {
                                     }
                                 }
                             }
-                            prepared_wave.push((index, id, name, input, call));
+                            prepared_wave.push((index, id, name, input, call, web));
                         }
                         ReadyCall::Invalid(error) => {
                             completed.push((index, id, name, input, ReadyCall::Invalid(error)));
@@ -1176,7 +1200,7 @@ impl LoopState {
                     crate::budget_tracker::BudgetDecision::Exhausted(_) => return false,
                 }
                 let mut lifecycle = lifecycle::WaveInterrupts::new(self);
-                for (index, id, name, input, call) in prepared_wave {
+                for (index, id, name, input, call, web) in prepared_wave {
                     let args = call.normalized_args();
                     let metadata = lifecycle::PendingCall {
                         index,
@@ -1218,6 +1242,15 @@ impl LoopState {
                                     }
                                     if let Some(request) = runtime.as_ref().and_then(|runtime| runtime.lifecycle_interrupt_for(owner, &incarnation)) {
                                         return ReadyCall::LifecycleSkipped(request.reason);
+                                    }
+                                    // A later call in this batch may have waited for review
+                                    // after this call was allowed. Discard that stale grant.
+                                    if let Some(web) = web
+                                        && !network_gate::web_dispatch_current(runtime.as_ref(), web.escalation)
+                                    {
+                                        return ReadyCall::Rejected(network_gate::stale_web_dispatch(
+                                            &bus, &run_id, &name, &id, &input,
+                                        ));
                                     }
                                     match call.execute().await {
                                     Ok(result) => ReadyCall::Executed(result),

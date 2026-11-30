@@ -89,7 +89,7 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
         };
         let (result, ()) = tokio::join!(gate, change);
         if outcome == "approve" {
-            assert!(matches!(result, NetworkGate::Proceed));
+            assert!(matches!(result, NetworkGate::Proceed(_)));
         } else {
             let NetworkGate::Reject(result) = result else {
                 panic!("must reject {outcome}")
@@ -161,7 +161,7 @@ async fn a_web_review_records_what_it_sent_beside_the_call() {
     state.shared.model = model.clone();
     let input = serde_json::json!({"url":"https://example.com"});
     let result = state.gate_network_tool("web_fetch", "fetch", &input).await;
-    assert!(matches!(result, NetworkGate::Proceed));
+    assert!(matches!(result, NetworkGate::Proceed(_)));
 
     let sent = model.observed().await;
     let [providers::ContentBlock::Text { text: payload }] = sent[0][1].content.as_slice() else {

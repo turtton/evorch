@@ -197,7 +197,8 @@ struct Args {
 }
 
 impl BrowserTool {
-    async fn run(&self, key: &str, args: Args) -> Result<ToolResult, AgentError> {
+    async fn run(&self, ctx: &ToolExecutionContext, args: Args) -> Result<ToolResult, AgentError> {
+        let key = &ctx.run_id;
         if self.kind == Kind::Close {
             let closed = self.provider.close(key).await;
             return Ok(ToolResult::success(if closed {
@@ -222,7 +223,15 @@ impl BrowserTool {
             }
             _ => {}
         }
-        let page = self.provider.page(key).await?;
+        let page = if let Some(approval) = ctx.browser_upload_approval.as_ref() {
+            self.provider
+                .open_page(key)
+                .await
+                .filter(|page| approval.page.ptr_eq(&Arc::downgrade(page)))
+                .ok_or_else(|| AgentError::Refused("upload page changed during review".into()))?
+        } else {
+            self.provider.page(key).await?
+        };
         // A new document is read whole; after anything else the agent reads
         // what its action changed.
         let view = match self.kind {
@@ -277,7 +286,9 @@ impl BrowserTool {
                     .map_err(|error| {
                         AgentError::Refused(format!("upload check failed: {error}"))
                     })??;
-                page.upload_files(&reference, &files).await?;
+                let approval = ctx.browser_upload_approval.as_ref();
+                page.upload_files_to(&reference, &files, approval.map(|a| &a.target))
+                    .await?;
             }
             Kind::PressKey => page.press(&required(args.key, "key")?).await?,
             Kind::Scroll => {
@@ -507,7 +518,7 @@ pub(crate) async fn upload_review(
     run_id: &str,
     args: &serde_json::Value,
     root: Option<&std::path::Path>,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, crate::executor::BrowserUploadApproval), String> {
     let reference = args
         .get("ref")
         .and_then(serde_json::Value::as_str)
@@ -520,10 +531,12 @@ pub(crate) async fn upload_review(
         .upload_target(reference)
         .await
         .map_err(|error| error.to_string())?;
-    let origin = url::Url::parse(&target.frame_url)
-        .map_err(|error| format!("{}: {error}", target.frame_url))?
-        .origin()
-        .ascii_serialization();
+    let origin = url::Url::parse(&target.frame_origin)
+        .map_err(|_| "could not identify the upload input's security origin")?
+        .origin();
+    if !matches!(origin, url::Origin::Tuple(..)) {
+        return Err("could not identify the upload input's security origin".into());
+    }
     let mut files = Vec::new();
     for path in args
         .get("paths")
@@ -544,12 +557,18 @@ pub(crate) async fn upload_review(
             .unwrap_or(&resolved);
         files.push(json!({"path": shown, "bytes": bytes}));
     }
-    Ok(json!({
-        "form_origin": origin,
-        "form_url": target.frame_url,
-        "page_url": target.page_url,
-        "files": files,
-    }))
+    Ok((
+        json!({
+            "form_origin": origin.ascii_serialization(),
+            "form_url": target.frame_url,
+            "page_url": target.page_url,
+            "files": files,
+        }),
+        crate::executor::BrowserUploadApproval {
+            page: Arc::downgrade(&page),
+            target,
+        },
+    ))
 }
 
 fn upgrade(url: &str) -> Result<url::Url, AgentError> {
@@ -715,7 +734,7 @@ impl Tool for BrowserTool {
             detail: format!("{}: {error}", self.name()),
         })?;
         Ok(self
-            .run(&ctx.run_id, args)
+            .run(ctx, args)
             .await
             .unwrap_or_else(|error| ToolResult::error(error.to_string())))
     }

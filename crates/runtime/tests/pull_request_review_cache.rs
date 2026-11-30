@@ -345,11 +345,18 @@ impl browser::agent::CdpTarget for UploadPage {
                 "nodeId": "1", "role": {"value": "button"}, "name": {"value": "Attachment"},
                 "backendDOMNodeId": 5
             }]}),
-            "DOM.resolveNode" => json!({"object": {"objectId": "input-5"}}),
-            "Runtime.callFunctionOn" => {
-                json!({"result": {"value": "https://forms.example.test/vendor/upload"}})
+            "DOM.describeNode" => {
+                json!({"node": {"nodeName": "INPUT", "localName": "input", "attributes": ["type", "file"]}})
             }
-            "Runtime.evaluate" => json!({"result": {"value": "https://portal.example.test/apply"}}),
+            "DOMSnapshot.captureSnapshot" => json!({
+                "strings": ["form", "https://forms.example.test/vendor/upload"],
+                "documents": [{"frameId": 0, "documentURL": 1, "nodes": {"backendNodeId": [5]}}],
+            }),
+            "Page.getFrameTree" => json!({"frameTree": {
+                "frame": {"id": "page", "url": "https://portal.example.test/apply"},
+                "childFrames": [{"frame": {"id": "form", "loaderId": "loader",
+                    "url": "https://forms.example.test/vendor/upload", "securityOrigin": "https://forms.example.test"}}],
+            }}),
             "DOM.setFileInputFiles" => {
                 self.uploads.lock().unwrap().push(params["files"].clone());
                 json!({})
