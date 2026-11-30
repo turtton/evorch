@@ -1,6 +1,6 @@
 //! Worker A: bounded parsing and full-definition precedence; no MCP I/O.
 //!
-//! Precedence: `.mcp.json` (read-only import) first, then `.evorch/mcp.toml`.
+//! Precedence: `.mcp.json` (read-only import) first, then `.agents/evorch/mcp.toml`.
 //! A server ID present in the TOML replaces the imported server as a whole; an
 //! invalid or disabled TOML entry never reveals the imported definition. A TOML
 //! document that cannot be parsed blocks new preparation for the project.

@@ -1,7 +1,7 @@
 # Builtin skills
 
 Builtin skills are compiled into the runtime binary. They are the lowest-priority
-fallback: repo `.evorch/skills` → repo `.agents/skills` → user config
+fallback: repo `.agents/evorch/skills` → repo `.agents/skills` → user config
 `evorch/skills` → `$HOME/.agents/skills` → builtin.
 User config honors `$XDG_CONFIG_HOME` (falling back to `$HOME/.config`).
 The shared user agents directory requires a non-empty `$HOME`; XDG alone does
@@ -25,9 +25,9 @@ to execute Git operations.
 ## evorch development guide
 
 The repository-local skill
-[evorch-builtin-skill-authoring](../../../../.evorch/skills/evorch-builtin-skill-authoring/SKILL.md)
+[evorch-builtin-skill-authoring](../../../../.agents/evorch/skills/evorch-builtin-skill-authoring/SKILL.md)
 documents the implementation and validation steps in detail. It is discovered
-only from this project's `.evorch/skills` and is not registered as a builtin.
+only from this project's `.agents/evorch/skills` and is not registered as a builtin.
 
 ## Adding a skill
 

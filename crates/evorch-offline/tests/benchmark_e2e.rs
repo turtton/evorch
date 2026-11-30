@@ -25,7 +25,7 @@ fn text(id: &str, model: &str, text: &str) -> ScriptedResponse {
 
 fn fixture(root: &Path, base_url: &str) -> PathBuf {
     let fixture = root.join("fixture");
-    std::fs::create_dir_all(fixture.join(".evorch")).unwrap();
+    std::fs::create_dir_all(fixture.join(".agents/evorch")).unwrap();
     std::fs::create_dir(fixture.join(".cargo")).unwrap();
     std::fs::write(fixture.join("answer.txt"), "initial checkpoint contents").unwrap();
     std::fs::write(

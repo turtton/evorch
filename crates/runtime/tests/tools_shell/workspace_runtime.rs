@@ -72,7 +72,7 @@ async fn run_creates_no_worktree_or_task_branch() {
     // Then
     assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Done));
     assert!(captured_mounts(&mounts).is_empty());
-    assert!(!repo.join(".evorch").exists());
+    assert!(!repo.join(".agents/evorch").exists());
     assert!(
         String::from_utf8_lossy(&git(&repo, &["branch", "--list", "evorch/task/*"]).stdout)
             .trim()

@@ -23,9 +23,9 @@ impl Service {
     pub async fn new(guard: Arc<NetworkGuard>, endpoint: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join(".evorch")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/evorch")).unwrap();
         std::fs::write(
-            root.join(".evorch/mcp.toml"),
+            root.join(".agents/evorch/mcp.toml"),
             format!("version = 1\n[servers.fixture]\ntype = \"http\"\nurl = {endpoint:?}\n"),
         )
         .unwrap();

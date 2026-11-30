@@ -128,7 +128,7 @@ fn shows(window: &Window, text: &str) -> bool {
 async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the_core() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(root.join(".evorch")).unwrap();
+    std::fs::create_dir_all(root.join(".agents/evorch")).unwrap();
     std::fs::write(
         root.join("sidebar.json"),
         serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[{"id":"p","name":"p","repo_root":root,"allowed_directories":[]}],"threads":[]}).to_string(),
@@ -262,7 +262,7 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
         !shows(&window, SECRET),
         "the typed secret is shown nowhere on the screen"
     );
-    let config = std::fs::read_to_string(root.join(".evorch/mcp.toml")).unwrap();
+    let config = std::fs::read_to_string(root.join(".agents/evorch/mcp.toml")).unwrap();
     assert!(
         !config.contains(SECRET),
         "the secret is not in the config file"
@@ -361,7 +361,7 @@ async fn the_screen_adds_approves_tests_revokes_and_deletes_a_server_through_the
         w.query_by_label("mock").is_none()
     })
     .await;
-    let config = std::fs::read_to_string(root.join(".evorch/mcp.toml")).unwrap_or_default();
+    let config = std::fs::read_to_string(root.join(".agents/evorch/mcp.toml")).unwrap_or_default();
     assert!(!config.contains("mock"), "{config}");
 
     // Shut the client and the core down.

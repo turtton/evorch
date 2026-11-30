@@ -159,12 +159,95 @@ async fn obsolete_intent_writes_still_fail_shutdown_on_save_error() {
             f.runtime.quiesce_state(),
             QuiesceState::Failed { .. }
         ));
+        assert_eq!(
+            f.runtime
+                .shared
+                .quiesce
+                .lock()
+                .pending_retirements
+                .contains_key(&run),
+            completed
+        );
         let fence = f
             .runtime
             .fence_dispatch_shutdown(|| async { Ok::<_, crate::RuntimeError>(()) })
             .await
             .unwrap();
         assert!(f.runtime.drain_dispatch_tails(&fence).await.is_err());
+    }
+}
+
+#[test]
+fn terminal_retirement_retry_uses_current_local_intent_without_clearing_failure() {
+    let f = Fixture::new(0);
+    let (run, incarnation) = intent_for_retirement(&f);
+    let quiesce = &f.runtime.shared.quiesce;
+    let store = f.runtime.shared.run_store.get().unwrap();
+    *quiesce.fault.lock().unwrap() = Some(StorageStep::Save);
+    f.runtime
+        .end_intent(run, &incarnation, StopReason::Cancelled);
+    let failure = f.runtime.quiesce_state();
+    quiesce
+        .update(run, &incarnation, Some(store), |intent| {
+            intent.resume_requested = true;
+            intent.stop_reason = Some(StopReason::OperatorStopped);
+            intent.inputs.push(DurableInput {
+                id: "pending-input".into(),
+                text: "not yet consumed".into(),
+                trusted_user: true,
+                model_preference_update: crate::ModelPreferenceUpdate::Keep,
+            });
+        })
+        .unwrap();
+    let mut expected = f.intent(run);
+    assert!(expected.active);
+    expected.active = false;
+    expected.resume_requested = false;
+    expected.stop_reason = Some(StopReason::Cancelled);
+
+    quiesce
+        .retry_terminal_retirement(run, &incarnation, store)
+        .unwrap();
+    assert_eq!(f.intent(run), expected);
+    assert!(!quiesce.lock().pending_retirements.contains_key(&run));
+    assert_eq!(f.runtime.quiesce_state(), failure);
+}
+
+#[test]
+fn terminal_retirement_retry_never_updates_a_replacement() {
+    for adopted in [false, true] {
+        let f = Fixture::new(0);
+        let (run, incarnation) = intent_for_retirement(&f);
+        let quiesce = &f.runtime.shared.quiesce;
+        let store = f.runtime.shared.run_store.get().unwrap();
+        *quiesce.fault.lock().unwrap() = Some(StorageStep::Save);
+        f.runtime
+            .end_intent(run, &incarnation, StopReason::Terminal);
+        let successor = replace_intent(&f, run, &incarnation);
+        let revision = || {
+            store
+                .with_database(|db| db.resume_intent_revision(&run.to_string()))
+                .unwrap()
+        };
+        let saved_revision = revision();
+        if adopted {
+            quiesce.adopt([successor.clone()], true);
+        }
+
+        let result = quiesce.retry_terminal_retirement(run, &incarnation, store);
+        if adopted {
+            assert!(result.is_ok());
+            assert_eq!(quiesce.lock().intents.get(&run), Some(&successor));
+        } else {
+            assert!(
+                matches!(result, Err(AdmissionError::Invalid(reason)) if reason == "stale resume intent incarnation")
+            );
+            assert!(!quiesce.lock().intents.contains_key(&run));
+            assert!(!quiesce.lock().persisted.contains(&run));
+        }
+        assert!(!quiesce.lock().pending_retirements.contains_key(&run));
+        assert_eq!(f.intent(run), successor);
+        assert_eq!(revision(), saved_revision);
     }
 }
 

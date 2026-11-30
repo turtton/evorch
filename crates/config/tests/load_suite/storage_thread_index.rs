@@ -147,7 +147,7 @@ fn project_layer_cannot_change_the_storage_budget() {
     // Given: project 層だけが storage を設定している
     let root = tempfile::tempdir().unwrap();
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[storage.thread_index]\nenabled = false\nmax_bytes = 1048576\n",
     );
     let opts = LoadOptions {

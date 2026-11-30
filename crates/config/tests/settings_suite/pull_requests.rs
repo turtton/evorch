@@ -37,11 +37,13 @@ fn a_project_layer_cannot_enable_tracking_but_a_user_layer_can() {
     let root = tempfile::tempdir().unwrap();
     let opts = options(root.path());
     put(
-        &root.path().join("project/.evorch/config.toml"),
+        &root.path().join("project/.agents/evorch/config.toml"),
         "[pull_requests]\nauto_fix_enabled = false\nenabled = true\npending_poll_seconds = 6\n",
     );
     put(
-        &root.path().join("project/.evorch/config.d/90-pr.toml"),
+        &root
+            .path()
+            .join("project/.agents/evorch/config.d/90-pr.toml"),
         "[pull_requests]\nenabled = true\n",
     );
     for load in [Config::load, Config::load_strict] {

@@ -19,7 +19,7 @@ fn repo_root() -> PathBuf {
 static GUIDE: LazyLock<String> = LazyLock::new(|| {
     std::fs::read_to_string(
         repo_root()
-            .join(".evorch/skills")
+            .join(".agents/evorch/skills")
             .join(NAME)
             .join("SKILL.md"),
     )
@@ -31,7 +31,8 @@ fn project_guide_has_valid_frontmatter_and_loads_from_repo_scope() {
     let frontmatter = parse_and_validate(&GUIDE, NAME).unwrap();
     assert_eq!(frontmatter.name, NAME);
     assert!(frontmatter.description.contains("evorch開発専用"));
-    let registry = discover_skills(&[(SkillScope::Repo, repo_root().join(".evorch/skills"))]);
+    let registry =
+        discover_skills(&[(SkillScope::Repo, repo_root().join(".agents/evorch/skills"))]);
     assert!(registry.diagnostics.is_empty());
     let entry = registry
         .get(NAME)
@@ -75,7 +76,7 @@ fn source_publishes_project_metadata_without_loading_guide_body() {
         config::Config::default(),
         None,
         Vec::new(),
-        vec![(SkillScope::Repo, repo_root().join(".evorch/skills"))],
+        vec![(SkillScope::Repo, repo_root().join(".agents/evorch/skills"))],
         Arc::new(EventBus::new(64)),
     );
     let snapshot = source.snapshot();

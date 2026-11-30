@@ -27,9 +27,9 @@ fn env_vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 fn load_project(tmp: &tempfile::TempDir, content: &str) -> Result<Config, ConfigError> {
     let project = tmp.path().join("project");
-    write_file(&project.join(".evorch/config.toml"), content);
+    write_file(&project.join(".agents/evorch/config.toml"), content);
     Config::load_strict(&LoadOptions {
-        user_config_dir: Some(project.join(".evorch")),
+        user_config_dir: Some(project.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     })

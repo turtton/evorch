@@ -11,13 +11,13 @@ use config::{
 };
 
 fn config_path(dir: &Path) -> PathBuf {
-    std::fs::create_dir_all(dir.join(".evorch")).expect("config directory");
-    dir.join(".evorch/config.toml")
+    std::fs::create_dir_all(dir.join(".agents/evorch")).expect("config directory");
+    dir.join(".agents/evorch/config.toml")
 }
 
 fn options(dir: &Path) -> LoadOptions {
     LoadOptions {
-        user_config_dir: Some(dir.join(".evorch")),
+        user_config_dir: Some(dir.join(".agents/evorch")),
         read_env: false,
         ..LoadOptions::default()
     }

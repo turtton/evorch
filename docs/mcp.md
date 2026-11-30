@@ -10,7 +10,7 @@ Two things are different from the built-in tools and are worth reading first:
 - A **stdio** server is an arbitrary command that evorch starts **outside the
   sandbox**, with your user's permissions. It never runs until you approve it.
 - Server definitions are **project files**. Cloning a repository that contains
-  `.mcp.json` or `.evorch/mcp.toml` does not start anything: every server that
+  `.mcp.json` or `.agents/evorch/mcp.toml` does not start anything: every server that
   can execute code or send a secret waits for your approval in the GUI.
 
 Opening the settings list, saving a definition, or loading a project never starts
@@ -22,24 +22,24 @@ requires approval).
 
 | File | Role |
 |---|---|
-| `.evorch/mcp.toml` | evorch's own project file. Read and written by evorch (GUI edits go here). |
+| `.agents/evorch/mcp.toml` | evorch's own project file. Read and written by evorch (GUI edits go here). |
 | `.mcp.json` | Optional, shared with other MCP clients. **Read-only**: evorch imports it and never writes it. |
 
-Both live in the project root (`.evorch/` is the same directory as the rest of the
+Both live in the project root (`.agents/evorch/` is the evorch directory that holds the rest of the
 project configuration). The settings list is in the project dialog: open
 **Project settings** and choose **MCP servers…** (see
 [The MCP servers dialog](#the-mcp-servers-dialog)).
 
 ### Precedence
 
-evorch reads `.mcp.json` first, then `.evorch/mcp.toml`.
+evorch reads `.mcp.json` first, then `.agents/evorch/mcp.toml`.
 
-- A server ID that appears in both files uses the `.evorch/mcp.toml` definition
+- A server ID that appears in both files uses the `.agents/evorch/mcp.toml` definition
   **as a whole**. Fields are never merged, so an override must be complete.
 - A TOML entry that is invalid, or disabled, never exposes the `.mcp.json`
   definition below it. evorch does not fall back to a lower definition when an
   override is broken.
-- To change an imported server, save a complete override in `.evorch/mcp.toml`
+- To change an imported server, save a complete override in `.agents/evorch/mcp.toml`
   (the GUI editor does this). To remove the override and use the `.mcp.json`
   definition again, choose **Remove override**.
 - To turn an imported server off without touching `.mcp.json`, choose **Disable**
@@ -50,14 +50,14 @@ evorch reads `.mcp.json` first, then `.evorch/mcp.toml`.
   definition, the second hides it.
 - A tombstone needs no `type` or other fields. Any other `enabled = false` entry
   is a normal, complete definition that is simply switched off.
-- If `.evorch/mcp.toml` cannot be parsed at all (or cannot be read, or exceeds the
+- If `.agents/evorch/mcp.toml` cannot be parsed at all (or cannot be read, or exceeds the
   limits below), **no MCP server is prepared for new runs of that project**. Agent
   runs themselves continue, and `.mcp.json` is *not* used as a fallback. The
   GUI shows the problem; fix or remove the file.
 - Problems inside one server entry (unknown field, bad URL, …) only mark that
   server invalid. The other servers keep working.
 
-### `.evorch/mcp.toml`
+### `.agents/evorch/mcp.toml`
 
 ```toml
 version = 1
@@ -169,10 +169,10 @@ The format used by other MCP clients:
   not guess a conversion.
 - Supported fields: `type`, `command`, `args`, `env`, `cwd`, `url`, `headers`,
   with string values only. Imports are always enabled and publish to the
-  `worker` role. To change that, add a complete override in `.evorch/mcp.toml`.
+  `worker` role. To change that, add a complete override in `.agents/evorch/mcp.toml`.
 - Other top-level keys in the file are ignored. A file that is not valid JSON, or
   that repeats a key inside `mcpServers`, is reported and **none** of its servers
-  are loaded; `.evorch/mcp.toml` is still read.
+  are loaded; `.agents/evorch/mcp.toml` is still read.
 - Keychain references, `token`, `roles`, `enabled` and timeouts are TOML-only.
   `.mcp.json` cannot express them and is never rewritten to add them.
 
@@ -195,7 +195,7 @@ the server is defined:
 | Only in `.mcp.json` | **Edit** (saves a complete override), **Disable** (writes a tombstone) |
 | `.mcp.json` entry overridden in `mcp.toml` (`override`) | **Edit**, **Enable** / **Disable** (switches `enabled` of the override), **Hide import** (tombstone), **Remove override** (back to the `.mcp.json` definition) |
 | Tombstone over an import | **Remove override** only |
-| Only in `mcp.toml` | **Edit**, **Enable** / **Disable**, **Delete** (asks "Delete … from .evorch/mcp.toml?" first) |
+| Only in `mcp.toml` | **Edit**, **Enable** / **Disable**, **Delete** (asks "Delete … from .agents/evorch/mcp.toml?" first) |
 
 For a server that can run, the row also has **Approve…** (shown as **Review
 approval** once approved), **Test connection**, and **Revoke approval** (only when
@@ -209,10 +209,10 @@ tool list but calls to this server are refused.
 fields (command, arguments one per row, working directory relative to the project
 root, environment variables; or URL, bearer token, headers), and a **Timeouts**
 section. **Save server** always writes the complete definition to
-`.evorch/mcp.toml`; editing an imported server saves an override. The editor
+`.agents/evorch/mcp.toml`; editing an imported server saves an override. The editor
 warns about a plain-text secret, about no role being selected, and about
 `http://`. If either file changed on disk since it was loaded, nothing is saved:
-use **Reload** and save again. A broken `.evorch/mcp.toml` is shown as a warning
+use **Reload** and save again. A broken `.agents/evorch/mcp.toml` is shown as a warning
 that no MCP server starts for new runs until it is fixed.
 
 ### Notification for skipped servers
@@ -233,7 +233,7 @@ state (*stored*, *saved reference, value hidden*, or *no value set here yet*):
 
 - **Set value** / **Replace value** opens a masked input. **Store in keychain and
   save** writes the value to the OS keychain and then saves the server, so the
-  form must be valid first. `.evorch/mcp.toml` keeps only the entry name, and the
+  form must be valid first. `.agents/evorch/mcp.toml` keeps only the entry name, and the
   value is never shown again. If the keychain cannot store it, nothing is saved
   and evorch does not fall back to a file. If saving the server fails after the
   value was stored (for example because the files changed on disk), the key
@@ -280,7 +280,7 @@ There are three ways to give a server a secret (API key, token). Choose by how m
 exposure you accept.
 
 1. **Plain text in the file**, for example `API_TOKEN = "abc123"`. It works, but
-   the value is stored as typed in `.evorch/mcp.toml` (or `.mcp.json`) and is
+   the value is stored as typed in `.agents/evorch/mcp.toml` (or `.mcp.json`) and is
    probably committed or shared with the project. The GUI editor warns when it
    sees this and hides what you type into a plain-text value whose name looks
    like a credential. Use plain text for non-secret values.
@@ -545,7 +545,7 @@ visible to anyone who can read the project files.
 - New runs prepare the servers of the project one at a time in server-ID order
   within a 30-second budget for the whole preparation. A server that runs past
   the budget is skipped as unavailable, and so are the ones after it.
-- If `.evorch/mcp.toml` cannot be read, no server is prepared and a warning is
+- If `.agents/evorch/mcp.toml` cannot be read, no server is prepared and a warning is
   recorded; the run continues without MCP tools. Benchmark runs never prepare
   MCP servers.
 - **Approving, editing the configuration, or saving a secret affects new runs.**
@@ -684,7 +684,7 @@ project by a run or a connection test.
 | Badge | Meaning and what to do |
 |---|---|
 | `off` | The server is disabled (`enabled = false`) or a tombstone. Enable it, or choose **Remove override** to use the `.mcp.json` definition again. A run whose role is not in `roles` does not change this badge. |
-| `invalid` | The definition does not validate (unknown field, bad URL, a header that evorch manages, malformed `${…}` syntax, limit exceeded…), a `${VAR}` it uses is not set in evorch's environment ("An environment variable used in … is not set"), or `.evorch/mcp.toml` cannot be read at all. Fix the entry or set the variable. |
+| `invalid` | The definition does not validate (unknown field, bad URL, a header that evorch manages, malformed `${…}` syntax, limit exceeded…), a `${VAR}` it uses is not set in evorch's environment ("An environment variable used in … is not set"), or `.agents/evorch/mcp.toml` cannot be read at all. Fix the entry or set the variable. |
 | `needs approval` | Not started: it is not approved (or approval was revoked). Choose **Approve…**, read the dialog, approve. It applies from the next new run. |
 | `secret unavailable` | A keychain entry is missing ("has no stored value yet"), or the OS keychain is not available, locked, or access was denied or cancelled. Set the value in the editor, unlock the keychain, or try again. evorch never falls back to a file. |
 | `connecting` | A connection or test is in progress. |

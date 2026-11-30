@@ -348,7 +348,7 @@ impl Tool for ApplyConfig {
                 "diff": metrics::clip(&diff, DIFF_CHARS),
                 "overridden_by_config_d": change.overridden,
                 "reload_error": reloaded.err(),
-                "note": format!("{note} A project's .evorch/config.toml role_profile selection still decides which profile a project uses."),
+                "note": format!("{note} A project's .agents/evorch/config.toml role_profile selection still decides which profile a project uses."),
             })
             .to_string(),
         ))
