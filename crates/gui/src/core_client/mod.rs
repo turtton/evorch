@@ -1197,6 +1197,11 @@ impl CoreClientScreen {
         self.conversation.begin_frame();
         let link_base = self.local.workspace().map(std::path::Path::to_path_buf);
         let workspace_rect = ui.available_rect_before_wrap();
+        let fronts: Vec<shell::CoreTab> = self
+            .dock
+            .iter_leaves()
+            .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
+            .collect();
         let mut frame = {
             let s = &mut *shared;
             let view = FeatureView {
@@ -1235,6 +1240,7 @@ impl CoreClientScreen {
                 run_tabs: &self.run_tabs,
                 local: &mut self.local,
                 attention: &mut self.attention,
+                fronts: &fronts,
             };
             egui_dock::DockArea::new(&mut self.dock)
                 .style(crate::theme::dock::dock_style(ui.style()))

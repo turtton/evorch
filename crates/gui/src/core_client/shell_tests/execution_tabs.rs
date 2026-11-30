@@ -79,39 +79,48 @@ impl Screen {
         self.harness.get_by_label(label).click();
         self.harness.run_steps(2);
     }
-
-    fn tab_left(&self, label: &str) -> f32 {
-        self.harness.get_by_label(label).rect().left()
-    }
 }
 
 // Given: the default window on thr-1
-// When: the right-hand top tab bar is read
+// When: the right-hand top tab bar is read, and each of its tabs is pressed in turn
 // Then: Subagents, Shell jobs, Working note and Teams follow each other under the short
-//       titles Agents, Jobs and Note (the whole names stay the tabs' accessible names and
-//       their tooltips), the first two fit the column and the third starts in it, and
-//       Subagents is in front
+//       titles Agents, Jobs, Note and Teams (the whole names stay the tabs' accessible
+//       names and their tooltips), all four lie inside the window, each comes to the front
+//       when pressed, and Subagents is in front to begin with
 #[test]
 fn the_right_hand_area_opens_with_subagents_shell_jobs_working_note_and_teams() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     screen.serve_execution(&|_| None);
 
-    let subagents = screen.tab_left("Subagents(0) tab");
-    let shell_jobs = screen.tab_left("Shell jobs tab");
-    let note = screen.tab_left("Working note tab");
-    let teams = screen.tab_left("Teams tab");
-    assert!(subagents < shell_jobs && shell_jobs < note && note < teams);
-    let window_right = 1440.0;
-    let jobs_right = screen.harness.get_by_label("Shell jobs tab").rect().right();
-    assert!(jobs_right <= window_right, "Jobs sticks out: {jobs_right}");
-    assert!(note < window_right, "Note starts past the column: {note}");
-    screen.harness.get_by_label("Shell jobs tab").hover();
-    screen.harness.run_steps(60);
-    screen.harness.get_by_label("Shell jobs");
+    let names = [
+        ("Subagents(0) tab", CoreTab::Feature(FeatureId::Execution)),
+        ("Shell jobs tab", CoreTab::ShellJobs),
+        ("Working note tab", CoreTab::WorkingNote),
+        ("Teams tab", CoreTab::Feature(FeatureId::Teams)),
+    ];
     assert_eq!(
         screen.front_of_leaf(CoreTab::Feature(FeatureId::Execution)),
         CoreTab::Feature(FeatureId::Execution)
     );
+    let mut previous_right = f32::MIN;
+    for (name, _) in names {
+        let rect = screen.harness.get_by_label(name).rect();
+        assert!(rect.left() > previous_right, "{name} overlaps: {rect:?}");
+        assert!(rect.right() <= 1440.0, "{name} sticks out: {rect:?}");
+        previous_right = rect.right();
+    }
+    for (name, tab) in names.iter().rev() {
+        screen.harness.get_by_label(name).click();
+        screen.harness.run_steps(3);
+        assert_eq!(screen.front_of_leaf(*tab), *tab, "{name} was not opened");
+        for (other, _) in names {
+            let rect = screen.harness.get_by_label(other).rect();
+            assert!(rect.right() <= 1440.0, "{other} sticks out: {rect:?}");
+        }
+    }
+    screen.harness.get_by_label("Shell jobs tab").hover();
+    screen.harness.run_steps(60);
+    screen.harness.get_by_label("Shell jobs");
 }
 
 // Given: thr-1 has a shell job and thr-2 another, and the core has not listed any run
@@ -243,6 +252,58 @@ fn the_working_note_tab_draws_the_note_as_markdown_and_opens_workspace_links() {
         .count();
     assert_eq!(files, 1);
     screen.harness.get_by_label("Release checklist");
+}
+
+// Given: thr-1's root has written a note of 150 list items, far more than the tab shows
+// When: the Working note tab is opened and the wheel is turned over it
+// Then: the last item lies below the tab to begin with, and the tab scrolls inside itself
+//       until the last item is in the window; the head of the note scrolled out of it
+#[test]
+fn a_working_note_longer_than_the_tab_scrolls_to_its_end() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let items: String = (1..=150).map(|n| format!("- item number {n}\n")).collect();
+    let ledger = json!({"run": "run-1", "seq": "7", "truncated": false,
+        "body": format!("# Long plan\n\n{items}")});
+    let answer = move |query: &ExecutionQuery| match query {
+        ExecutionQuery::GetThreadExecution(_) => Some(thread_execution(Some(ledger.clone()))),
+        _ => None,
+    };
+    screen.serve_execution(&answer);
+    screen.open_from_panels("Working note");
+    screen.serve_execution(&answer);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let head = screen.harness.get_by_label("Long plan").rect();
+    assert!(
+        screen
+            .harness
+            .query_by_label("item number 150")
+            .is_none_or(|last| last.rect().top() >= window.bottom()),
+        "the last item is in the window before any scrolling"
+    );
+
+    screen
+        .harness
+        .event(egui::Event::PointerMoved(head.center()));
+    screen.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1_000_000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(10);
+
+    let last = screen.harness.get_by_label("item number 150").rect();
+    assert!(
+        last.top() >= window.top() && last.bottom() <= window.bottom(),
+        "the last item is not in the window: {last:?}"
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label("Long plan")
+            .is_none_or(|scrolled| scrolled.rect().top() < head.top()),
+        "the head of the note did not scroll"
+    );
 }
 
 // Given: the Shell jobs tab closed

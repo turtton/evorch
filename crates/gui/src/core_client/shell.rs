@@ -319,6 +319,17 @@ pub fn feature_icon(feature: FeatureId) -> &'static str {
     }
 }
 
+/// The four tabs of the right-hand top leaf. They are drawn without their icon, and with
+/// a × only while in front, so that all of them fit the default width of that column.
+fn is_compact(tab: CoreTab) -> bool {
+    matches!(
+        tab,
+        CoreTab::Feature(FeatureId::Execution | FeatureId::Teams)
+            | CoreTab::ShellJobs
+            | CoreTab::WorkingNote
+    )
+}
+
 pub struct Viewer<'v, 'p> {
     pub pass: &'v mut DockPass<'p>,
     pub titles: &'v [(FeatureId, &'static str)],
@@ -330,6 +341,8 @@ pub struct Viewer<'v, 'p> {
     pub run_tabs: &'v RunTabs,
     pub local: &'v mut LocalPanes,
     pub attention: &'v mut TabAttention,
+    /// The tab in front of each leaf of the dock, read before it is drawn.
+    pub fronts: &'v [CoreTab],
 }
 
 /// The current root run of the selected thread, as its detail names it.
@@ -522,7 +535,11 @@ impl TabViewer for Viewer<'_, '_> {
 
     fn title(&mut self, tab: &mut CoreTab) -> egui::WidgetText {
         let (icon, title) = self.label(*tab);
-        let title = icons::with_icon(icon, &*title);
+        let title = if is_compact(*tab) {
+            title.into_owned()
+        } else {
+            icons::with_icon(icon, &*title)
+        };
         // egui_dock paints the title without a widget, so the prefix never reaches the
         // tab's accessible name, which `on_tab_button` sets from the plain label.
         tab_attention::tab_title(title, self.attention(*tab))
@@ -681,6 +698,9 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn is_closeable(&self, tab: &CoreTab) -> bool {
+        if is_compact(*tab) && !self.fronts.contains(tab) {
+            return false;
+        }
         matches!(
             tab,
             CoreTab::Feature(_)
