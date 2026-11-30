@@ -173,12 +173,20 @@ fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text
     let first = ["AK", "IA", &"A".repeat(16)].concat();
     let second = ["gh", "o_", &"b".repeat(36)].concat();
     let plain = ToolResult::success(format!("{first}{second}\n{}", "data\n".repeat(600)));
-    let mut structured = ToolResult::success(
-        serde_json::json!({"answer":format!("\n{second}"),"padding":"data".repeat(6000)})
-            .to_string(),
-    );
-    structured.mark_structured_tail();
-    for (source, redactions) in [(plain, 2), (structured, 1)] {
+    let structured = |separator: &str| {
+        let mut result = ToolResult::success(
+            serde_json::json!({"aaa_padding":"data".repeat(6000),"answer":format!("{separator}{second}")})
+                .to_string(),
+        );
+        result.mark_structured_tail();
+        result
+    };
+    for (source, redactions, separate, live_contains_second) in [
+        // The plain case still needs a second pass after the first replacement.
+        (plain, 2, true, None),
+        (structured("\n"), 1, false, Some(false)),
+        (structured(r"\n"), 1, true, Some(true)),
+    ] {
         let legacy = SecretRedactor::from_env().redact(&source.content);
         let artifact_path = |result: &ToolResult| {
             result.detail.as_ref().unwrap()["output_artifact"]["path"]
@@ -193,6 +201,10 @@ fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text
         assert_eq!(detail["saved_bytes"], saved.len());
         assert_eq!(detail["redactions"], redactions);
         assert!(limited.content.starts_with(tail_preview(&legacy.text)));
+        if let Some(visible) = live_contains_second {
+            assert_eq!(legacy.count, usize::from(!visible));
+            assert_eq!(limited.content.contains(&second), visible);
+        }
         assert!(
             limited
                 .content
@@ -203,12 +215,16 @@ fn limiter_keeps_the_live_capture_but_protects_the_agent_artifact_and_whole_text
                 .content
                 .contains(&format!("captured {} of", saved.len()))
         );
-        assert!(limited.use_agent_capture());
+        assert_eq!(limited.use_agent_capture(), separate);
         let agent_path = artifact_path(&limited);
         assert_eq!(agent_path, live_path);
         std::fs::remove_file(live_path).unwrap();
         assert!(!saved.contains(&first) && !saved.contains(&second));
         assert!(saved.contains("[REDACTED:github-token]"));
+        if live_contains_second.is_some() {
+            assert!(!limited.content.contains(&second));
+            assert!(limited.content.contains("[REDACTED:github-token]"));
+        }
         assert!(limited.whole_text().is_some_and(|whole| whole == saved));
         assert!(limited.has_agent_redactions());
     }

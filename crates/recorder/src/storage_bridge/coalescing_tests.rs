@@ -96,6 +96,19 @@ async fn one_runs_burst_merges_into_one_row_that_keeps_the_text() {
 }
 
 #[tokio::test]
+async fn coalescing_keeps_ordinary_text_after_a_literal_backslash() {
+    let (mut queue, mut rx, _) = queue();
+    let head = r"example \\n";
+    let suffix = ["gh", "p_", &"R".repeat(36)].concat();
+    queue.push(reasoning(Some("r"), head)).await.unwrap();
+    queue.push(reasoning(Some("r"), &suffix)).await.unwrap();
+    queue.flush().await.unwrap();
+    let events = collect(&mut rx);
+    assert_eq!(events.len(), 1);
+    assert!(text(&events[0]) == format!("{head}{suffix}"));
+}
+
+#[tokio::test]
 async fn interleaved_runs_merge_per_run_and_a_boundary_orders_only_its_own_run() {
     let (mut queue, mut rx, _) = queue();
     // Runs a and b alternate, so a single shared accumulator would never merge.

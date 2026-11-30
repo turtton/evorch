@@ -89,6 +89,13 @@ impl Display {
     /// A physically capped capture may end in an unrecognized credential
     /// fragment. Don't trade space reclaimed by redaction for more raw input.
     fn capped_console(&mut self, output: &str, room: usize) -> (String, usize) {
+        // A configured spelling can be longer than the usual right-hand
+        // margin. Don't show a prefix we cannot check against the retained bytes.
+        let room = room.min(
+            output
+                .len()
+                .saturating_sub(self.redactor.max_credential_len()),
+        );
         let (raw_window, outside) = cut_to(output, room);
         let mut full = redact_text_to_fixed_point(&self.redactor, output);
         if full.omitted {
@@ -1553,16 +1560,58 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         let continuation = " continuing outside the window";
         let sample = [part, continuation].concat();
         let ordinary = "多言語の出力\n";
-        let output = [ordinary, &sample].concat();
         let mut display = Display {
-            redactor: SecretRedactor::with_known_values([sample]),
+            redactor: SecretRedactor::with_known_values([sample.clone()]),
             notes: ProducerRedactions::default(),
             metadata_changed: false,
         };
+        let padding = " ".repeat(display.redactor.max_credential_len());
+        let output = [ordinary, &sample, &padding].concat();
         let (kept, dropped) = display.capped_console(&output, ordinary.len() + part.len());
         assert!(
-            kept == ordinary && dropped == part.len() + continuation.len(),
+            kept == ordinary && dropped == sample.len() + padding.len(),
             "capped display failed to drop a match that crosses its raw window"
+        );
+    }
+
+    #[test]
+    fn physical_console_uses_the_length_of_an_escaped_known_value_for_context() {
+        let limits = config::RunJsConfig::default();
+        let empty = finish(Run::default(), done(Value::Null), "", 1000, &limits);
+        let right_margin = empty.content.len() + RETURN_BYTES + FAILURE_BYTES + NOTES_BYTES;
+        // One JSON spelling is six bytes per control character; only the
+        // escaped spelling exceeds the normal margin.
+        let known = format!(
+            "opaque-window-sample {}\n",
+            "\u{0001}".repeat(right_margin / 3)
+        );
+        let quoted = serde_json::to_string(&known).unwrap();
+        let escaped = &quoted[1..quoted.len() - 1];
+        let redactor = SecretRedactor::with_known_values([known.clone()]);
+        assert!(known.len() < right_margin && escaped.len() > right_margin);
+
+        let safe_end = CAPTURE_BYTES - escaped.len();
+        let anchor = "ordinary console prefix\n";
+        let mut state = Run::default();
+        state.push_output(anchor);
+        state.push_output(&" ".repeat(safe_end - anchor.len() - 1));
+        // The new raw window ends inside this character and must round down.
+        state.push_output("界");
+        state.push_output(escaped);
+        assert_eq!(state.output.len(), CAPTURE_BYTES);
+        assert_eq!(state.output_dropped, 2);
+
+        let result = finish_with_redactor(state, done(Value::Null), "", 1000, &limits, redactor);
+        assert!(result.content.starts_with(anchor));
+        assert!(!result.content.contains("opaque-window-sample") && !result.content.contains('界'));
+        let dropped = escaped.len() + 3;
+        assert!(result.content.contains(&format!(
+            "[output truncated by run_js: {dropped} bytes dropped]"
+        )));
+        assert!(result.content.ends_with("[run_js: 0 calls, 0 failed]"));
+        assert_eq!(
+            result.detail.as_ref().unwrap()["run_js"]["limit_hit"],
+            "output"
         );
     }
 
