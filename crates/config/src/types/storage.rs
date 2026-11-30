@@ -70,7 +70,7 @@ impl StorageConfig {
 
 /// 会話全文索引の設定（ADR 0041 Phase B）。
 ///
-/// `max_bytes` は物理ファイルサイズではなく、索引本文・属性・FTS 係数を含む
+/// `max_bytes` は物理ファイルサイズではなく、索引本文・属性・行オーバーヘッドを含む
 /// 論理会計に対する予算です。超過すると古い run（作成時刻の昇順）から索引を外します。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

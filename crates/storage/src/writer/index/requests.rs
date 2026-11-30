@@ -32,8 +32,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::lease;
 use crate::StorageError;
 use crate::thread_index::{
-    IndexBlockedReason, IndexTarget, ReindexRequest, ReindexResult, RequestFailure,
-    RequestGapCount, RequestGapReason, RequestProgress, RequestStatus, RequestSummary,
+    AccountingPolicy, IndexBlockedReason, IndexTarget, ReindexRequest, ReindexResult,
+    RequestFailure, RequestGapCount, RequestGapReason, RequestProgress, RequestStatus,
+    RequestSummary,
 };
 
 /// `last_error_code` written next to `evicted_reason = 'oversized'`.
@@ -173,11 +174,20 @@ fn registering_request(
 /// Freezes the next batch of targets in one short transaction. A failed batch
 /// commits nothing, so retrying it with the same cursor is exact; a batch that
 /// is repeated after it committed cannot add a target twice (the cursor moved).
+///
+/// A frozen run's header is moved to the `accounting` version, and only the
+/// header: a target frozen at a stale accounting version would otherwise settle
+/// as `version_superseded` when the adjustment step reaches the run, before its
+/// text was re-indexed. The charge stays as it is. The adjustment step still
+/// finds such a run (`charged_bytes > 0` while `indexed_accounting_version` is
+/// not current) and re-charges it under its capacity admission, so a freeze
+/// writes nothing the capacity check has not seen.
 pub(crate) fn freeze_batch(
     conn: &Connection,
     request_id: &str,
     cursor: Option<&FreezeCursor>,
     limit: usize,
+    accounting: AccountingPolicy,
 ) -> Result<FrozenBatch, StorageError> {
     immediate(conn, |conn| {
         let request = registering_request(conn, request_id)?;
@@ -241,8 +251,9 @@ pub(crate) fn freeze_batch(
             conn.execute(
                 "UPDATE thread_index_runs SET state = 'pending', attempt_count = 0, \
                  next_attempt_at_ns = NULL, blocked_reason = NULL, evicted_reason = NULL, \
-                 last_error_code = NULL, work_generation = work_generation + 1 WHERE run_id = ?1",
-                [&run_id],
+                 last_error_code = NULL, work_generation = work_generation + 1, \
+                 accounting_version = ?2 WHERE run_id = ?1",
+                params![run_id, accounting.version],
             )?;
             rebind_shared(conn, &run_id)?;
             conn.execute(
@@ -864,7 +875,13 @@ pub(crate) fn submit_for_test(
     let mut cursor = None;
     let mut targets = 0;
     loop {
-        let batch = freeze_batch(conn, &request_id, cursor.as_ref(), FREEZE_BATCH)?;
+        let batch = freeze_batch(
+            conn,
+            &request_id,
+            cursor.as_ref(),
+            FREEZE_BATCH,
+            crate::thread_index::DEFAULT_ACCOUNTING_POLICY,
+        )?;
         targets += batch.targets;
         cursor = batch.next;
         if cursor.is_none() {
