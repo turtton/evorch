@@ -488,8 +488,8 @@ async fn orchestrator_lane_selection_criteria_appear_once_per_composed_prompt() 
     // composed prompt (the lane root reads it as conditional on lane_open), and
     // the runtime-composed guidance does not restate them.
     for criterion in [
-        "lane_open が使えるとき（lane root では使えず、各ロールを delegate で調整する）",
-        "ロール横断の計画・実装・レビュー、PR など独立した成果物、長時間作業、ユーザーとの直接対話は lane に開く",
+        "lane_open が使えるとき、メイン thread はユーザー窓口とする",
+        "計画・実装・レビューなどのロール横断調整、PR など独立した成果物、長時間作業、ユーザーとの直接対話は lane に開く",
         "単一ロールで完結し、必要な Reviewer の証跡でここで採否を判断できる作業だけを delegate する",
     ] {
         for (who, system) in [("lead", &lead_system), ("lane root", &lane_system)] {
