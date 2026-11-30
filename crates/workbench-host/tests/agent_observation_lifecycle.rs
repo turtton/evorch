@@ -135,10 +135,14 @@ impl World {
 
     /// The agent's first page, created as the browser tools create it: under
     /// the run's creation stamp.
-    async fn open(&self, url: &str) -> Arc<browser::agent::PageAgent> {
-        let page = with_execution_stamp(self.stamp(), self.browser.page(&self.run.to_string()))
+    async fn create_page(&self) -> Arc<browser::agent::PageAgent> {
+        with_execution_stamp(self.stamp(), self.browser.page(&self.run.to_string()))
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn open(&self, url: &str) -> Arc<browser::agent::PageAgent> {
+        let page = self.create_page().await;
         page.navigate(url).await.unwrap();
         page
     }
@@ -631,34 +635,49 @@ fn title_of(page: &ObservedPage) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium; run explicitly with --ignored"]
 async fn navigating_an_observed_page_keeps_the_observation_alive() {
-    async fn subscribe_and_navigate(round_count: usize) {
+    // Nextest captures stderr even if it terminates a stuck test (#1153).
+    // Distinguish the three interleaved browsers and log before each wait.
+    async fn subscribe_and_navigate(browser: usize, round_count: usize) {
+        eprintln!("observation browser={browser}: initialize world");
         let world = World::new().await;
-        let page = world.open(RED).await;
+        eprintln!("observation browser={browser}: create initial page (Chromium startup)");
+        let page = world.create_page().await;
+        eprintln!("observation browser={browser}: navigate to initial red page");
+        page.navigate(RED).await.unwrap();
+        eprintln!("observation browser={browser}: read observation scope");
         let scope = world.scope();
         for round in 0..round_count {
             // the subscription starts the producer and the page is navigated
             // before the producer has published its first frame
+            eprintln!("observation browser={browser} round={round}: subscribe to host feed");
             let mut feed = world.source.subscribe(&scope).unwrap();
             let title = format!("navigated-{round}");
             let rgb = palette(round);
             let [r, g, b] = rgb;
+            eprintln!("observation browser={browser} round={round}: navigate to {title}");
             page.navigate(&format!(
                 "data:text/html,<title>{title}</title><body style=\"background:rgb({r},{g},{b})\">page</body>"
             ))
             .await
             .unwrap();
+            eprintln!(
+                "observation browser={browser} round={round}: wait for host frame with title {title} and RGB {rgb:?}"
+            );
             host_until(&mut feed, |page| {
                 title_of(page) == title && page.frame.as_ref().is_some_and(|f| near(centre(f), rgb))
             })
             .await;
         }
+        eprintln!("observation browser={browser}: join observation tasks");
         world.tasks.shutdown().await.unwrap();
+        eprintln!("observation browser={browser}: drop browser and runtime fixtures");
     }
     tokio::join!(
-        subscribe_and_navigate(12),
-        subscribe_and_navigate(12),
-        subscribe_and_navigate(12),
+        subscribe_and_navigate(1, 12),
+        subscribe_and_navigate(2, 12),
+        subscribe_and_navigate(3, 12),
     );
+    eprintln!("observation: all browser futures completed");
 }
 
 /// A run's end, a re-subscription after it, and a new incarnation of the same
