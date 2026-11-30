@@ -2065,12 +2065,12 @@ mod run_tabs {
 
     // Given: the ask for an older page failed
     // When: frames are drawn, then Retry is pressed
-    // Then: nothing is asked by itself, and Retry asks once
+    // Then: nothing is asked by itself, and Retry reads the thread again from its newest page
+    //       once, not the older page with the cursor that failed
     #[test]
     fn a_failed_older_page_is_asked_again_only_on_retry() {
         let mut screen = short_thread();
         frames(&mut screen);
-        let spinners_before = spinners(&screen);
         {
             let mut shared = screen.shared.lock().unwrap();
             let cursor = Some(PageCursor::new("c1").unwrap());
@@ -2082,8 +2082,15 @@ mod run_tabs {
             .harness
             .get_by_label("Could not read earlier messages");
         screen.harness.get_by_label("Retry").click();
-        assert_eq!(older_reads_of_thr_1(&frames(&mut screen)), 1);
-        assert_eq!(spinners(&screen), spinners_before + 1);
+        let sent = frames(&mut screen);
+        assert_eq!(older_reads_of_thr_1(&sent), 0);
+        let newest_reads = sent
+            .iter()
+            .filter(|action| {
+                matches!(action, Action::History(thread, None, false) if thread.as_str() == "thr-1")
+            })
+            .count();
+        assert_eq!(newest_reads, 1);
     }
 
     // Given: thr-1 scrolled to its first message, and an older page of messages whose

@@ -225,6 +225,11 @@ pub(in crate::core_client) fn inheritance<'a>(
 /// own history is still unread.
 pub(in crate::core_client) fn pull(cache: &Cache, thread: &ThreadId) -> Option<Pull> {
     cache.older.get(thread.as_str())?;
+    // The thread's own older read failed and its history was read again from the newest page:
+    // its own pages are read back by themselves, as far as they had been.
+    if cache.regains(thread.as_str()) {
+        return Some(Pull::Older(thread.clone()));
+    }
     match resolve(cache, thread) {
         Inheritance::Reading(pull) => pull,
         // The rows are shown; what was read before a failure and a read from the newest page

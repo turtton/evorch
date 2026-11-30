@@ -1124,3 +1124,123 @@ fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_a
     drop(shared);
     assert!(!shows(&screen, "Could not read earlier messages"));
 }
+
+// Given: a thread (not a branch) whose own history was read back by scrolling until an older
+//        page was refused because its cursor went stale, the core accepting only the cursors
+//        of the newest page it last sent
+// When: Retry is pressed
+// Then: the thread is read again from its newest page rather than with the stale cursor, and
+//       the pages in between are read back by themselves to the oldest row held before, then
+//       the page whose read failed is read again (nothing being scrolled)
+#[test]
+fn a_failed_older_read_of_a_threads_own_history_is_retried_from_the_newest_page_and_read_back() {
+    let tall = "line\n".repeat(120);
+    let rows: Vec<_> = (0..3)
+        .flat_map(|turn| {
+            let first = turn * 3;
+            [
+                row("thr-1", "run-1", first, "user", &format!("q{turn}"), None),
+                row(
+                    "thr-1",
+                    "run-1",
+                    first + 1,
+                    "assistant",
+                    &format!("{tall}a{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-1",
+                    "run-1",
+                    first + 2,
+                    "turn_boundary",
+                    "",
+                    Some(first + 2),
+                ),
+            ]
+        })
+        .collect();
+    let (mut screen, core) = world(&[], &[("thr-1", rows)], 2);
+    select(&mut screen, "thr-1");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert_eq!(ledger.reads.first(), Some(&("thr-1".to_owned(), false)));
+    // Scrolling read older pages back to row 3; the next one is refused.
+    let thr_1 = ThreadId::new("thr-1").unwrap();
+    while screen.shared.lock().unwrap().cache.history["thr-1"]
+        .first()
+        .unwrap()
+        .index
+        .get()
+        > 3
+    {
+        screen.shared.lock().unwrap().cache.older_asked("thr-1");
+        core.answer(&screen, &thr_1, true);
+    }
+    let stale = {
+        let _ = screen.settle();
+        let mut shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-1"].first().unwrap().index.get(),
+            3
+        );
+        shared.cache.older_asked("thr-1");
+        shared.cache.older_failed("thr-1");
+        shared.cache.older["thr-1"].clone().unwrap()
+    };
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Could not read earlier messages");
+    screen.harness.get_by_label("Retry").click();
+
+    // The cursors a newest page came with are valid until the next newest page.
+    let mut stale = Some(stale);
+    let mut again = Vec::new();
+    for _ in 0..40 {
+        let mut answered = false;
+        for action in screen.settle() {
+            let Action::History(thread, None, older) = action else {
+                continue;
+            };
+            again.push((thread.to_string(), older));
+            answered = true;
+            let refused = older && {
+                let shared = screen.shared.lock().unwrap();
+                shared.cache.older.get("thr-1").cloned().flatten() == stale
+            };
+            if refused {
+                let mut shared = screen.shared.lock().unwrap();
+                shared.cache.older_failed("thr-1");
+            } else {
+                if !older {
+                    stale = None;
+                }
+                core.answer(&screen, &thread, older);
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    screen.harness.run_steps(2);
+    assert_eq!(
+        again,
+        [
+            ("thr-1".to_owned(), false),
+            ("thr-1".to_owned(), true),
+            ("thr-1".to_owned(), true),
+            ("thr-1".to_owned(), true),
+        ],
+        "the newest page, the pages back to row 3, and the page that failed"
+    );
+    {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-1"].first().unwrap().index.get(),
+            1,
+            "the page whose read failed (rows 1 and 2) is read again without any scrolling"
+        );
+        assert!(!shared.cache.regains("thr-1"));
+    }
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}
