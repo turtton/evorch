@@ -312,8 +312,8 @@ impl SecretGuard {
                 self.check_text("event", "ProviderFallback.reason", reason)
             }
             EventKind::Provider(ProviderEvent::RequestCompleted { finish_reason, .. }) => {
-                // FinishReason::Other は provider 由来の任意文字列を保持し得る
-                // （providers::observe::emit_completed）。
+                // providers::observe::emit_completed は canonical ラベル（未知の理由は
+                // `other`）だけを書くが、他の発行元に備えて検査する。
                 self.check_text("event", "RequestCompleted.finish_reason", finish_reason)
             }
             // 失敗詳細は provider のエラー本文を含み得る (providers::observe で秘匿化済み)。

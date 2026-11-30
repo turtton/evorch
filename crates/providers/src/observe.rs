@@ -188,12 +188,15 @@ impl AttemptObserver {
         } else {
             self.record_cache(usage);
         }
+        // 観測には canonical ラベルだけを出す。`Other` は応答由来の任意文字列で、
+        // 鍵の形をしているとは限らず redactor では伏せられないため、原文を載せず
+        // 固定の `other` にする。呼び出し側へ返す `ChatResponse` の原文は変えない。
         let finish_reason = match finish_reason {
             FinishReason::Stop => "stop".to_string(),
             FinishReason::Length => "length".to_string(),
             FinishReason::ToolUse => "tool_use".to_string(),
             FinishReason::ContentFilter => "content_filter".to_string(),
-            FinishReason::Other(reason) => reason,
+            FinishReason::Other(_) => "other".to_string(),
         };
         let finish_reason_label = finish_reason.clone();
         self.emit(ProviderEvent::RequestCompleted {

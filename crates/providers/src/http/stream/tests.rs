@@ -94,8 +94,8 @@ impl WireStreamInterpreter for FakeInterpreter {
         } else if value["tool"].as_bool() == Some(true) {
             StreamEvent::ToolCallDelta {
                 index: 0,
-                id: Some("call-1".to_string()),
-                name: Some("tool".to_string()),
+                id: Some(value["id"].as_str().unwrap_or("call-1").to_string()),
+                name: Some(value["name"].as_str().unwrap_or("tool").to_string()),
                 arguments_delta: value["args"].as_str().unwrap_or_default().to_string(),
             }
         } else {
@@ -413,7 +413,8 @@ async fn empty_text_does_not_trigger_but_tool_delta_triggers_once() {
     );
 }
 
-// Given: 引数が JSON として壊れたツール呼び出し / When: 完了する / Then: 本文を含まない診断を 1 件だけ発行し、入力は null になる
+// Given: 応答由来の ID・名と、JSON として壊れた引数を持つツール呼び出し / When: 完了する
+// Then: ID・名・本文を含まない診断を 1 件だけ発行し（call_id なし）、呼び出し側の応答には元の ID・名が残り入力は null になる
 #[test]
 fn malformed_tool_arguments_emit_one_diagnostic_without_the_arguments() {
     let bus = Arc::new(EventBus::new(16));
@@ -425,8 +426,16 @@ fn malformed_tool_arguments_emit_one_diagnostic_without_the_arguments() {
         observer(Some(bus)),
     );
 
-    pump.push_chunk(b"data: {\"tool\":true,\"args\":\"{\\\"secret\\\": \"}\n\n");
-    pump.push_chunk(b"data: [DONE]\n\n");
+    let chunk = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "tool": true,
+            "id": "UPSTREAM_CALL_958",
+            "name": "UPSTREAM_NAME_958",
+            "args": "{\"PRIVATE_ARG_958\": ",
+        })
+    );
+    pump.push_chunk(chunk.as_bytes());
 
     let diagnostics: Vec<_> = rx
         .drain_pending_snapshot()
@@ -439,22 +448,28 @@ fn malformed_tool_arguments_emit_one_diagnostic_without_the_arguments() {
     assert_eq!(diagnostics.len(), 1);
     let diagnostic = &diagnostics[0];
     assert_eq!(diagnostic.code, "ToolArgumentsMalformed");
-    assert_eq!(diagnostic.call_id.as_deref(), Some("call-1"));
+    assert_eq!(diagnostic.call_id, None);
     assert!(
-        diagnostic.detail.contains("tool=tool"),
+        diagnostic.detail.contains("arguments_len="),
         "{}",
         diagnostic.detail
     );
     assert!(
-        diagnostic.detail.contains("arguments_len=11"),
+        diagnostic.detail.contains("arguments_sha256="),
         "{}",
         diagnostic.detail
     );
     assert!(
-        !diagnostic.detail.contains("secret"),
+        diagnostic.detail.contains("request_id="),
         "{}",
         diagnostic.detail
     );
+    for sentinel in ["UPSTREAM_CALL_958", "UPSTREAM_NAME_958", "PRIVATE_ARG_958"] {
+        assert!(
+            !format!("{diagnostic:?}").contains(sentinel),
+            "{sentinel}: {diagnostic:?}"
+        );
+    }
     let completed = std::iter::from_fn(|| pump.pop_pending())
         .filter_map(Result::ok)
         .find_map(|event| match event {
@@ -465,9 +480,10 @@ fn malformed_tool_arguments_emit_one_diagnostic_without_the_arguments() {
     assert!(matches!(
         &completed.message.content[..],
         [ContentBlock::ToolUse {
+            id,
+            name,
             input: serde_json::Value::Null,
-            ..
-        }]
+        }] if id == "UPSTREAM_CALL_958" && name == "UPSTREAM_NAME_958"
     ));
 }
 
@@ -499,7 +515,7 @@ fn non_object_tool_arguments_emit_one_diagnostic_without_the_arguments() {
             .collect();
         assert_eq!(diagnostics.len(), 1, "arguments={arguments}");
         assert_eq!(diagnostics[0].code, "ToolArgumentsMalformed");
-        assert_eq!(diagnostics[0].call_id.as_deref(), Some("call-1"));
+        assert_eq!(diagnostics[0].call_id, None);
         assert!(
             !diagnostics[0].detail.contains("sensitive argument"),
             "{}",
