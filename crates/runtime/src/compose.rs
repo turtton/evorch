@@ -1061,6 +1061,10 @@ impl RoutedModel {
             if invocation.purpose == event_bus::RequestPurpose::Agent
                 && let Some(btw) = &invocation.btw
             {
+                // The snapshot keeps this window to size side questions, so models.dev
+                // must be loaded (from disk, once) before resolving it, as in a summary.
+                // Without it a window only models.dev knows would be lost for good.
+                self.metadata_catalog().await;
                 btw.publish(
                     &request,
                     Arc::clone(&provider.client),
