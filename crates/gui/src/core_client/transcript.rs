@@ -297,7 +297,13 @@ pub(super) fn render_transcript(
         });
         let in_flight = loading || unread;
         let asked = (find.seeking() && older_more && !in_flight && !read_only)
-            .then(|| if older_failed { retry_earlier() } else { load_earlier() })
+            .then(|| {
+                if older_failed {
+                    retry_earlier()
+                } else {
+                    load_earlier()
+                }
+            })
             .flatten();
         let issued = asked.is_some();
         effects.extend(asked);
