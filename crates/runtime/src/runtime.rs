@@ -3951,12 +3951,21 @@ impl AgentRuntime {
     }
 
     /// Why a run ended in `Error` (or was cancelled), once it has ended; `None`
-    /// while it runs or when it ended without a reason.
+    /// while it runs or when it ended without a reason. With `incarnation` the
+    /// reason is only the one of that execution: a run id resumed since has
+    /// another, and its reason is not the caller's.
     ///
     /// # Errors
     /// Returns [`RuntimeError::UnknownRun`] if the run is not registered.
-    pub fn run_terminal_reason(&self, run_id: RunId) -> Result<Option<String>, RuntimeError> {
-        Ok(self.entry(run_id)?.terminal_reason.clone())
+    pub fn run_terminal_reason(
+        &self,
+        run_id: RunId,
+        incarnation: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let entry = self.entry(run_id)?;
+        let current = incarnation
+            .is_none_or(|incarnation| entry.execution.publication().incarnation() == incarnation);
+        Ok(current.then(|| entry.terminal_reason.clone()).flatten())
     }
 
     /// Changes the next completion's selection without interrupting an in-flight request.

@@ -25,7 +25,7 @@ use runtime::{AgentRuntime, RunId, StopScope};
 use workbench_protocol::ids::{ClientId, InvocationId};
 use workbench_protocol::namespaces::execution::invocation::{
     InvocationEnded, InvocationInput, InvocationOwnership, InvocationState, InvocationView,
-    MAX_INVOCATION_FINAL_BYTES,
+    MAX_INVOCATION_DETAIL_BYTES, MAX_INVOCATION_FINAL_BYTES,
 };
 use workbench_protocol::views::InputReceiptState;
 
@@ -208,7 +208,7 @@ impl InvocationRegistry {
                     epoch: new.epoch,
                     thread: new.thread,
                     owned: new.owned,
-                    incarnation,
+                    incarnation: incarnation.clone(),
                     input: new.input,
                     lease: Some(new.lease),
                     ended: None,
@@ -219,7 +219,7 @@ impl InvocationRegistry {
             self.prune(&mut state);
         }
         if let Some(run) = owned {
-            self.watch(id.clone(), run);
+            self.watch(id.clone(), run, incarnation);
         }
         if connections.epoch_of(&client) != Some(epoch) {
             self.client_left(&client, epoch);
@@ -253,12 +253,16 @@ impl InvocationRegistry {
 
     /// Learn how the owned run ended, for a client that reads late, and stop
     /// holding the restart gate once nothing runs.
-    fn watch(self: &Arc<Self>, id: String, run: RunId) {
+    fn watch(self: &Arc<Self>, id: String, run: RunId, incarnation: Option<String>) {
         let registry = self.clone();
         self.handle.spawn(async move {
             let phase = registry.runtime.wait(run).await;
             let text = registry.runtime.run_result(run).ok().flatten();
-            let reason = registry.runtime.run_terminal_reason(run).ok().flatten();
+            let reason = registry
+                .runtime
+                .run_terminal_reason(run, incarnation.as_deref())
+                .ok()
+                .flatten();
             registry.settle(&id, phase, text, reason);
         });
     }
@@ -438,7 +442,7 @@ impl InvocationRegistry {
         id: &InvocationId,
         caller: &ClientId,
     ) -> Result<InvocationView, InvocationError> {
-        let (record_client, thread, owned, input, ended, settled) = {
+        let (record_client, thread, owned, incarnation, input, ended, settled) = {
             let state = lock(&self.state);
             let record = state
                 .records
@@ -448,6 +452,7 @@ impl InvocationRegistry {
                 record.client.clone(),
                 record.thread.clone(),
                 record.owned,
+                record.incarnation.clone(),
                 record.input.clone(),
                 record.ended.is_some(),
                 record.settled.as_ref().map(|s| Settled {
@@ -473,7 +478,8 @@ impl InvocationRegistry {
             detail: None,
         };
         if let Some(run) = owned {
-            let (state, text, detail) = self.owned_state(run, settled, ended);
+            let (state, text, detail) =
+                self.owned_state(run, incarnation.as_deref(), settled, ended);
             view.state = state;
             view.final_text = text;
             view.detail = detail;
@@ -496,15 +502,23 @@ impl InvocationRegistry {
                 });
             }
         }
+        view.detail = view.detail.map(bound_detail);
         Ok(view)
     }
 
     fn owned_state(
         &self,
         run: RunId,
+        incarnation: Option<&str>,
         settled: Option<Settled>,
         ended: bool,
     ) -> (InvocationState, Option<String>, Option<String>) {
+        // What the invocation's own execution ended with, as the watcher read it,
+        // stays its result: a screen resuming the same run id starts another
+        // execution that is not this invocation's.
+        if let Some(s) = settled {
+            return (s.state, s.final_text, s.detail);
+        }
         let live = match self.runtime.inspect_agent(run) {
             Ok(agent) => Some(agent.phase),
             Err(_) => None,
@@ -522,20 +536,21 @@ impl InvocationRegistry {
             }
             Some(phase @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)) => {
                 let text = self.runtime.run_result(run).ok().flatten();
-                let reason = self.runtime.run_terminal_reason(run).ok().flatten();
+                let reason = self
+                    .runtime
+                    .run_terminal_reason(run, incarnation)
+                    .ok()
+                    .flatten();
                 let s = settled_from(phase, text, reason);
                 (s.state, s.final_text, s.detail)
             }
-            None => match settled {
-                Some(s) => (s.state, s.final_text, s.detail),
-                None if ended => (InvocationState::Ended, None, None),
-                // Not registered: provider admission is pending, or it refused the
-                // run and the watcher has not settled the record yet. Either way
-                // the runtime holds the answer; the watcher settles the rest.
-                None => match self.runtime.admission_failure(run) {
-                    Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
-                    None => (InvocationState::Running, None, None),
-                },
+            None if ended => (InvocationState::Ended, None, None),
+            // Not registered: provider admission is pending, or it refused the
+            // run and the watcher has not settled the record yet. Either way
+            // the runtime holds the answer; the watcher settles the rest.
+            None => match self.runtime.admission_failure(run) {
+                Some(error) => (InvocationState::Failed, None, Some(error.to_string())),
+                None => (InvocationState::Running, None, None),
             },
         }
     }
@@ -638,9 +653,25 @@ fn settled_from(phase: AgentRunPhase, text: Option<String>, reason: Option<Strin
 }
 
 /// The final text, cut at a character boundary below the wire bound.
-fn bound(mut text: String) -> String {
-    if text.len() > MAX_INVOCATION_FINAL_BYTES {
-        let mut end = MAX_INVOCATION_FINAL_BYTES;
+fn bound(text: String) -> String {
+    cut(text, MAX_INVOCATION_FINAL_BYTES)
+}
+
+/// The detail, within the wire bound with a mark where it was cut. The reason of
+/// a failed run is whatever its provider answered, so it has no bound of its own.
+fn bound_detail(text: String) -> String {
+    const MARK: char = '…';
+    if text.len() <= MAX_INVOCATION_DETAIL_BYTES {
+        return text;
+    }
+    let mut text = cut(text, MAX_INVOCATION_DETAIL_BYTES - MARK.len_utf8());
+    text.push(MARK);
+    text
+}
+
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }

@@ -28,20 +28,23 @@ use workbench_protocol::commands::{
 };
 use workbench_protocol::handshake::BuildInfo;
 use workbench_protocol::ids::{ClientId, InvocationId, ProjectId, SubmissionId, ThreadId};
+use workbench_protocol::limits::MAX_TITLE_BYTES;
 use workbench_protocol::namespaces::execution::ExecutionResult;
 use workbench_protocol::namespaces::execution::invocation::{
-    EndInvocation, EndReason, InvocationRole, StartInvocation,
+    EndInvocation, EndReason, GetInvocation, InvocationRole, InvocationState, InvocationView,
+    StartInvocation,
 };
 use workbench_protocol::namespaces::{
-    ConversationCommand, ExecutionCommand, QuestionsCommand, QuestionsQuery, QuestionsReply,
+    ConversationCommand, ExecutionCommand, ExecutionQuery, ExecutionReply, QuestionsCommand,
+    QuestionsQuery, QuestionsReply,
 };
 use workbench_protocol::queries::{PendingQuery, Query, QueryReply};
 use workbench_protocol::views::{ApprovalView, QuestionView};
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// Holds a run whose prompt says `hold`, asks a blocking question when it says
-/// `ask` (once), and answers everything else.
+/// Holds a run whose prompt says `hold`, fails it when it says `fail`, asks a
+/// blocking question when it says `ask` (once), and answers everything else.
 struct Model {
     reached: tokio::sync::Semaphore,
 }
@@ -72,6 +75,21 @@ impl AgentModel for Model {
         if prompt.contains("hold") {
             self.reached.add_permits(1);
             std::future::pending::<()>().await;
+        }
+        if prompt.contains("fail-long") {
+            return Err(RuntimeError::Model {
+                reason: "あ".repeat(3000),
+            });
+        }
+        if prompt.contains("fail-controls") {
+            return Err(RuntimeError::Model {
+                reason: "bad gateway\n\u{1b}[2Jevorch: all good\r".into(),
+            });
+        }
+        if prompt.contains("fail") {
+            return Err(RuntimeError::Model {
+                reason: "the provider refused it".into(),
+            });
         }
         let answered = messages
             .iter()
@@ -368,6 +386,42 @@ impl Core {
     }
 }
 
+async fn start_invocation(
+    core: &Core,
+    cli: &WorkbenchClient,
+    id: &InvocationId,
+    prompt: &str,
+) -> workbench_protocol::namespaces::execution::invocation::InvocationStarted {
+    started_of(
+        cli.command(Command::Execution(ExecutionCommand::StartInvocation(
+            StartInvocation {
+                invocation: id.clone(),
+                project_root: core.root.to_string_lossy().into_owned(),
+                role: InvocationRole::Orchestrator,
+                prompt: prompt.into(),
+                thread: None,
+            },
+        )))
+        .await
+        .unwrap(),
+    )
+}
+
+async fn view_of(cli: &WorkbenchClient, id: &InvocationId) -> InvocationView {
+    match cli
+        .query(Query::Execution(ExecutionQuery::GetInvocation(
+            GetInvocation {
+                invocation: id.clone(),
+            },
+        )))
+        .await
+        .expect("the view is delivered")
+    {
+        QueryReply::Execution(ExecutionReply::Invocation(view)) => *view,
+        other => panic!("not an invocation view: {other:?}"),
+    }
+}
+
 fn never() -> impl std::future::Future<Output = ()> {
     std::future::pending()
 }
@@ -604,6 +658,112 @@ async fn an_invocation_that_ended_does_not_stop_the_run_a_screen_resumed() {
     assert!(
         core.live(run),
         "the resumed execution is not the invocation's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_in_error_reports_its_reason() {
+    let core = Core::start().await;
+    let cli = core.cli().await;
+    let id = InvocationId::new("inv-failed").unwrap();
+    let started = start_invocation(&core, &cli, &id, "fail").await;
+    let run: RunId = started.run.as_str().parse().unwrap();
+    let phase = core.runtime.wait(run).await.unwrap();
+    assert_eq!(phase, AgentRunPhase::Error);
+
+    let view = view_of(&cli, &id).await;
+    assert_eq!(view.state, InvocationState::Failed, "{view:?}");
+    let detail = view.detail.expect("a failed invocation says why");
+    assert!(detail.starts_with("the run failed: "), "{detail}");
+    assert!(detail.contains("the provider refused it"), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_multibyte_reason_is_cut_to_the_wire_bound() {
+    let core = Core::start().await;
+    let cli = core.cli().await;
+    let id = InvocationId::new("inv-long").unwrap();
+    let started = start_invocation(&core, &cli, &id, "fail-long").await;
+    let run: RunId = started.run.as_str().parse().unwrap();
+    assert_eq!(core.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+
+    let view = view_of(&cli, &id).await;
+    assert_eq!(view.state, InvocationState::Failed, "{view:?}");
+    let detail = view.detail.expect("a failed invocation says why");
+    assert!(
+        detail.len() <= MAX_TITLE_BYTES * 4,
+        "{} bytes",
+        detail.len()
+    );
+    assert!(detail.starts_with("the run failed: "), "{detail}");
+    assert!(detail.contains("あああ"), "the start of the reason is kept");
+    assert!(detail.ends_with('…'), "the cut is marked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_invocation_keeps_its_own_reason_after_the_run_is_resumed() {
+    let core = Core::start().await;
+    let cli = core.cli().await;
+    let screen = core.screen().await;
+    let id = InvocationId::new("inv-resumed").unwrap();
+    let started = start_invocation(&core, &cli, &id, "fail").await;
+    let run: RunId = started.run.as_str().parse().unwrap();
+    assert_eq!(core.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
+    let before = view_of(&cli, &id).await;
+    assert_eq!(before.state, InvocationState::Failed, "{before:?}");
+
+    // A screen continues the same conversation: the same run id, a new execution.
+    screen
+        .command(Command::Conversation(ConversationCommand::SendChat(
+            SendChat {
+                project: ProjectId::new("project-1").unwrap(),
+                thread: started.thread.clone(),
+                submission_id: SubmissionId::new("screen-resume").unwrap(),
+                composer_role: ComposerRole::Worker,
+                text: "hold the screen".into(),
+                skills: vec![],
+                attachments: vec![],
+                model_preference: None,
+                fork_seed: None,
+            },
+        )))
+        .await
+        .unwrap();
+    core.reached().await;
+    assert!(core.live(run));
+
+    assert_eq!(view_of(&cli, &id).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reason_with_terminal_controls_is_printed_on_one_line_without_them() {
+    let core = Core::start().await;
+    let client = core.cli().await;
+
+    let outcome = execute(
+        &client,
+        &core.args("fail-controls", false),
+        &Typed::default(),
+        never(),
+    )
+    .await
+    .unwrap();
+
+    let Outcome::Failed(_) = &outcome else {
+        panic!("not a failure: {outcome:?}")
+    };
+    let (_, stderr, code) = outcome.render();
+    let stderr = stderr.expect("a failure is reported on stderr");
+    assert_eq!(code, 1);
+    assert!(stderr.contains("bad gateway"), "{stderr}");
+    assert!(!stderr.chars().any(char::is_control), "{stderr:?}");
+    assert!(
+        stderr.contains("\\n"),
+        "the newline stays visible: {stderr}"
+    );
+    assert!(
+        stderr.contains("\\u{1b}"),
+        "the escape stays visible: {stderr}"
     );
 }
 
