@@ -967,7 +967,11 @@ impl WorkspaceFeature {
         if matches!(what, Inflight::Families(_)) {
             self.family_pages.clear();
             self.refreshing = false;
-            self.stale = !gave_up;
+            // A change the core reported meanwhile stays asked for; a read that gave
+            // up does not ask for itself again.
+            if !gave_up {
+                self.stale = true;
+            }
         }
         if matches!(what, Inflight::Projects(_)) {
             // The last list (or the snapshot's) stays shown, and the next change the
@@ -1510,6 +1514,106 @@ mod tests {
             }));
         harness.run();
         assert!(!drain_asks(harness.state_mut()).is_empty());
+    }
+
+    // Given: the family list asked again after a Busy refusal
+    // When: the core reports a change meanwhile and the last retry is refused as well
+    // Then: the change is still asked for, so the lists are read again
+    #[test]
+    fn a_change_reported_while_the_family_list_is_retried_is_not_lost() {
+        let mut feature = WorkspaceFeature::default();
+        feature.reset();
+        feature.refresh_if_stale();
+        let outbox = feature.take_outbox();
+        let mut families = None;
+        let mut projects = None;
+        for out in outbox {
+            match out {
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListFamilies(_))) => {
+                    families = Some(tag);
+                }
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListProjects(_))) => {
+                    projects = Some(tag);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        feature.on_reply(
+            projects.unwrap(),
+            FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Projects(Page {
+                items: Vec::new(),
+                next_cursor: None,
+                snapshot_revision: Revision(1),
+            })))),
+        );
+        let mut tag = families.unwrap();
+        for retry in 0..=MAX_BUSY_RETRIES {
+            if retry == 1 {
+                feature.event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                    revision: Revision(2),
+                }));
+            }
+            feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+            let outbox = feature.take_outbox();
+            if retry < MAX_BUSY_RETRIES {
+                tag = query_kinds(&outbox)[0].0;
+            } else {
+                assert!(outbox.is_empty());
+            }
+        }
+        feature.refresh_if_stale();
+        let kinds: Vec<_> = query_kinds(&feature.take_outbox())
+            .iter()
+            .map(|(_, kind)| *kind)
+            .collect();
+        assert_eq!(kinds, ["families", "projects"]);
+    }
+
+    // Given: a project whose access stayed Busy through every retry, so its settings
+    //        dialog shows no trust
+    // When: the settings are opened again
+    // Then: the access is read again, and drawing alone still asks for nothing
+    #[test]
+    fn opening_the_settings_reads_an_access_that_gave_up_again() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = screen(false);
+        for _ in 0..=MAX_BUSY_RETRIES {
+            harness.run();
+            for (tag, _) in drain_asks(harness.state_mut())
+                .into_iter()
+                .filter(|(_, query)| {
+                    matches!(query, Query::Workspace(WorkspaceQuery::GetProjectAccess(_)))
+                })
+            {
+                harness
+                    .state_mut()
+                    .feature
+                    .reply(tag, FeatureReply::Query(Err(busy())));
+            }
+        }
+        for _ in 0..3 {
+            harness.run();
+            assert!(
+                !drain_asks(harness.state_mut())
+                    .iter()
+                    .any(|(_, query)| matches!(
+                        query,
+                        Query::Workspace(WorkspaceQuery::GetProjectAccess(_))
+                    ))
+            );
+        }
+        harness.get_by_label("Project settings").click();
+        harness.run();
+        harness.run();
+        let asked = drain_asks(harness.state_mut());
+        assert!(
+            asked.iter().any(|(_, query)| matches!(
+                query,
+                Query::Workspace(WorkspaceQuery::GetProjectAccess(target))
+                    if target.project.as_str() == "p"
+            )),
+            "{asked:?}"
+        );
     }
 
     // Given: a project command the core refused as Busy

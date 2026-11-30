@@ -62,6 +62,7 @@ impl WorkspaceFeature {
             focus_rename,
             unread,
             dialog,
+            absent_access,
             notice,
             confirmation,
             lane_menu,
@@ -141,6 +142,8 @@ impl WorkspaceFeature {
                             .push(Navigation::NewConversation(project.id.clone()));
                     }
                     if clicks.settings {
+                        // Opening the settings is the person asking for the access again.
+                        absent_access.remove(id);
                         *dialog = Some(Dialog::Settings(id.to_owned()));
                     }
                     if open {
