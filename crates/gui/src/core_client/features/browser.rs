@@ -44,6 +44,8 @@ mod ops;
 mod preview;
 mod view;
 
+pub(in crate::core_client) use view::page_has_focus;
+
 #[cfg(test)]
 mod tests;
 

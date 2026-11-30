@@ -23,6 +23,7 @@ use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView
 use super::features::pull_requests::{PullRequestBar, PullRequestChips};
 use super::features::workspace::ProjectSkills;
 use super::features::{FeatureId, Navigation, Selection};
+use super::find::{Change, Target};
 use super::run_tabs::RunTab;
 use super::shell::{CoreTab, Effect};
 use super::transcript::{self, Scope, TranscriptView};
@@ -99,6 +100,8 @@ pub struct ConversationPane {
     projection: u64,
     /// The selected thread's side question is still being answered, as of the last frame.
     btw_asking: bool,
+    /// Ctrl+F: the bar that searches the transcript of the thread or run tab it was opened in.
+    pub(super) find: super::find::Find,
 }
 
 impl Default for ConversationPane {
@@ -127,11 +130,27 @@ impl Default for ConversationPane {
             requested_bodies: BTreeSet::new(),
             projection: 0,
             btw_asking: false,
+            find: super::find::Find::default(),
         }
     }
 }
 
 impl ConversationPane {
+    /// Before the dock is drawn: Ctrl+F opens the find bar for `open_for` (see
+    /// [`super::find::Find::begin_frame`]), and Esc closes it with the cursor back in the
+    /// composer of a thread.
+    pub(super) fn find_begin_frame(
+        &mut self,
+        ctx: &egui::Context,
+        open_for: Option<super::find::Target>,
+    ) -> super::find::Change {
+        let change = self.find.begin_frame(ctx, open_for);
+        if matches!(change, super::find::Change::Closed(Target::Thread(_))) {
+            self.request_composer_focus();
+        }
+        change
+    }
+
     pub(super) fn sync_model_picker(
         &mut self,
         thread: Option<&ThreadId>,
@@ -293,6 +312,13 @@ pub fn show(
             if let Some((_, card)) = lane.filter(|(lane_thread, _)| *lane_thread == &thread) {
                 lane_card(ui, io.cache, &card, pane.composer_role, effects);
             }
+            pane.find.leave_other_thread(&thread);
+            if matches!(
+                pane.find.bar(ui, &Target::Thread(thread.clone())),
+                Change::Closed(_)
+            ) {
+                pane.request_composer_focus();
+            }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
             // The panels are declared bottom first, so the composer takes its height before
@@ -400,6 +426,9 @@ pub fn run_tab(
                     crate::panes::phase_indicator::phase_indicator_with_ack(ui, phase, unread);
                 }
             });
+            let target = Target::Run(tab.run.clone());
+            pane.find.bar(ui, &target);
+            let find = pane.find.frame(&target);
             transcript::transcript(
                 ui,
                 &mut pane.requested_bodies,
@@ -412,11 +441,15 @@ pub fn run_tab(
                     base,
                     chips: chips.as_ref(),
                     branch: None,
+                    find: find.as_ref(),
                 },
                 |ui| run_transcript_empty(ui, name),
                 |_, _| {},
                 effects,
             );
+            if let Some(frame) = find {
+                pane.find.end_frame(ui.ctx(), frame);
+            }
         });
     });
 }
@@ -755,6 +788,8 @@ fn thread_transcript(
         });
     }
     transcript::explain::begin(ui.ctx());
+    let target = Target::Thread(thread.clone());
+    let find = pane.find.frame(&target);
     transcript::render_transcript(
         ui,
         &mut pane.requested_bodies,
@@ -764,6 +799,7 @@ fn thread_transcript(
             base: io.link_base,
             chips,
             branch,
+            find: find.as_ref(),
         },
         |ui| {
             if !waiting && !older && !failed && !loading {
@@ -791,6 +827,9 @@ fn thread_transcript(
     );
     if let Some(selection) = transcript::explain::finish(ui, thread, io.connected) {
         composer::explain(pane, thread, &selection, effects);
+    }
+    if let Some(frame) = find {
+        pane.find.end_frame(ui.ctx(), frame);
     }
 }
 

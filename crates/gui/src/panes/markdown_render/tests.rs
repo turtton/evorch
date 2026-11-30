@@ -5,6 +5,7 @@ use super::render_markdown;
 use crate::theme::tokens::palette;
 
 mod link_menu;
+mod marks;
 mod nested;
 mod prepare_cache;
 

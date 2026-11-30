@@ -218,6 +218,16 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mu
     draw_results(ui, p);
 }
 
+fn page_focus_key() -> egui::Id {
+    egui::Id::new("core-browser-page-focus")
+}
+
+/// Whether the preview page has the keyboard (a page keeps its own Ctrl+F).
+pub(in crate::core_client) fn page_has_focus(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<egui::Id>(page_focus_key()))
+        .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+}
+
 fn forward_input(ui: &mut egui::Ui, p: &mut Preview, rect: Rect, response: &egui::Response) {
     if response.clicked() || response.drag_started() {
         response.request_focus();
@@ -228,6 +238,8 @@ fn forward_input(ui: &mut egui::Ui, p: &mut Preview, rect: Rect, response: &egui
     }
     p.focused = focused;
     if focused {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(page_focus_key(), response.id));
         // Keys egui would use to move focus belong to the page.
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(

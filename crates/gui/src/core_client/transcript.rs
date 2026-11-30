@@ -11,14 +11,16 @@ use super::branches::BranchView;
 use super::cache::Cache;
 use super::connection::Action;
 use super::features::pull_requests::PullRequestChips;
+use super::find::{FindFrame, Scope as FindScope};
 use super::shell::Effect;
 use super::tool_activity::LiveTool;
-use crate::panes::markdown_render::render_markdown_in_workspace;
+use crate::panes::markdown_render::render_markdown_in_workspace_marked;
 use crate::panes::transcript_widgets::user_bubble;
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
 use crate::theme::widgets::{ghost, ghost_icon_button};
+use egui_commonmark::{TextMarksFn, TextPiece};
 
 pub(super) mod artifacts;
 pub(super) mod branching;
@@ -46,6 +48,8 @@ pub(super) struct TranscriptView<'a> {
     pub chips: Option<&'a PullRequestChips<'a>>,
     /// Branching, offered in the thread view of a conversation that may branch.
     pub branch: Option<BranchView<'a>>,
+    /// The search drawn through the messages' text, while the find bar is open.
+    pub find: Option<&'a FindFrame>,
 }
 
 /// How often a running call's time and mark are redrawn while its card is in view.
@@ -189,6 +193,7 @@ pub(super) fn render_transcript(
         base,
         chips,
         branch,
+        find,
     } = view;
     let inherited = match (scope, branch) {
         (Scope::Thread(thread), Some(_)) => branching::inheritance(cache, thread),
@@ -279,6 +284,27 @@ pub(super) fn render_transcript(
     };
     let loading = cache.older_loading(older_id);
     let older_failed = cache.older_read_failed(older_id);
+    if let Some(find) = find {
+        // What a search that went past its last hit may still read: older pages, and the
+        // bodies of the messages drawn (which the rows ask for themselves).
+        let older_more = older.is_some_and(Option::is_some);
+        let unread = messages.iter().any(|message| {
+            matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                && matches!(&message.content, MessageContent::Body(body)
+                    if !cache.bodies.contains_key(body.body_id.as_str()))
+        });
+        let in_flight = loading || unread;
+        let asked = (find.seeking() && older_more && !in_flight && !read_only)
+            .then(|| if older_failed { retry_earlier() } else { load_earlier() })
+            .flatten();
+        let issued = asked.is_some();
+        effects.extend(asked);
+        find.report(FindScope {
+            older: older_more,
+            in_flight,
+            issued,
+        });
+    }
     // The first message that starts in view last frame (else the one that spans the top
     // of the view) and where it started in the content. When the data shown changed
     // since then (older messages put in front, a body that arrives for a message above)
@@ -369,7 +395,8 @@ pub(super) fn render_transcript(
                     match item {
                         Item::Message(message) => {
                             let top = ui.cursor().min.y;
-                            message_row(ui, requested_bodies, cache, base, chips, message, effects);
+                            let marked = Row { base, chips, find };
+                            message_row(ui, requested_bodies, cache, marked, message, effects);
                             view.visit(message_key(message), top, ui.cursor().min.y, true);
                         }
                         Item::Tools { rows, folded } => {
@@ -517,7 +544,7 @@ fn data_fingerprint(
     hasher.finish()
 }
 
-fn message_key(message: &CommittedMessage) -> String {
+pub(super) fn message_key(message: &CommittedMessage) -> String {
     format!("{}/{:?}", message.run, message.index)
 }
 
@@ -743,12 +770,19 @@ pub(super) fn byte_size(bytes: u64) -> String {
     }
 }
 
+/// What a message row is drawn with besides its message.
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    base: Option<&'a Path>,
+    chips: Option<&'a PullRequestChips<'a>>,
+    find: Option<&'a FindFrame>,
+}
+
 fn message_row(
     ui: &mut Ui,
     requested_bodies: &mut BTreeSet<String>,
     cache: &Cache,
-    base: Option<&Path>,
-    chips: Option<&PullRequestChips<'_>>,
+    Row { base, chips, find }: Row<'_>,
     message: &CommittedMessage,
     effects: &mut Vec<Effect>,
 ) {
@@ -757,7 +791,11 @@ fn message_row(
         |ui| match message.role {
             MessageRole::User => {
                 if let Some(text) = message_text(ui, requested_bodies, cache, message, effects) {
-                    user_bubble(ui, text, &[]);
+                    let marker = find.map(|find| find.marker(message_key(message)));
+                    let marks = marker
+                        .as_ref()
+                        .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
+                    user_bubble(ui, text, &[], marks.as_ref().map(|m| m as &TextMarksFn<'_>));
                 }
             }
             MessageRole::Assistant => {
@@ -767,12 +805,17 @@ fn message_row(
                         if let Some(text) =
                             message_text(ui, requested_bodies, cache, message, effects)
                         {
+                            let marker = find.map(|find| find.marker(message_key(message)));
+                            let marks = marker
+                                .as_ref()
+                                .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
                             explain::owned(ui, message, |ui| {
-                                render_markdown_in_workspace(
+                                render_markdown_in_workspace_marked(
                                     ui,
                                     text,
                                     &format!("msg-{}-{}", message.run, message.index.get()),
                                     base,
+                                    marks.as_ref().map(|m| m as &TextMarksFn<'_>),
                                 );
                             });
                         }
@@ -1145,6 +1188,7 @@ mod tests {
                         base: None,
                         chips: None,
                         branch: None,
+                        find: None,
                     },
                     |_| {},
                     |_, _| {},
@@ -1476,6 +1520,7 @@ mod tests {
                             base: None,
                             chips: None,
                             branch: None,
+                            find: None,
                         },
                         |_| {},
                         |_, _| {},

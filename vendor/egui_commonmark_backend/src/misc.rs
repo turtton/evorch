@@ -32,11 +32,13 @@ pub struct CommonMarkOptions<'f> {
     /// Whether to present a mutable ui for things like checkboxes
     pub mutable: bool,
     pub math_fn: Option<&'f crate::RenderMathFn>,
-    pub html_fn: Option<&'f crate::RenderHtmlFn>,
+    pub html_fn: Option<&'f crate::RenderHtmlFn<'f>>,
     /// Context menu shown when a hyperlink is secondary-clicked
     pub link_menu_fn: Option<&'f crate::RenderLinkMenuFn>,
     /// Links whose destination it rejects are drawn as plain text
     pub link_filter_fn: Option<&'f crate::LinkFilterFn>,
+    /// Marks parts of the text it draws with a background
+    pub text_marks_fn: Option<&'f crate::TextMarksFn<'f>>,
     /// Whether to enable scrolling to headings by their ID.
     /// To give a heading an ID, use the syntax `# Heading {#myheadingid}`. Then links to `#myheadingid` e.g. `[click me!](#myheadingid)` will scroll to that heading.
     pub enable_scroll_to_heading: bool,
@@ -85,6 +87,7 @@ impl Default for CommonMarkOptions<'_> {
             html_fn: None,
             link_menu_fn: None,
             link_filter_fn: None,
+            text_marks_fn: None,
             enable_scroll_to_heading: false,
         }
     }
@@ -195,12 +198,27 @@ impl Style {
 
         text
     }
+
+    /// [`Self::to_richtext`] with a background. Code text is drawn in monospace without its
+    /// own background, which `RichText` would otherwise put in place of `fill`.
+    pub fn to_marked_richtext(&self, ui: &Ui, text: &str, fill: egui::Color32) -> RichText {
+        let marked = if self.code {
+            let mut plain = self.clone();
+            plain.code = false;
+            plain.to_richtext(ui, text).monospace()
+        } else {
+            self.to_richtext(ui, text)
+        };
+        marked.background_color(fill)
+    }
 }
 
 #[derive(Default)]
 pub struct Link {
     pub destination: String,
     pub text: Vec<RichText>,
+    /// A marked part of the text is to be scrolled into view.
+    pub reveal: bool,
 }
 
 impl Link {
@@ -211,7 +229,11 @@ impl Link {
         options: &CommonMarkOptions,
         scroll_to_heading: &mut Option<String>,
     ) {
-        let Self { destination, text } = self;
+        let Self {
+            destination,
+            text,
+            reveal,
+        } = self;
 
         // When a link wraps an image (`[![alt](img)](url)`), all text events are captured
         // by the image widget and link.text is never populated. Rendering an empty Label in
@@ -230,28 +252,35 @@ impl Link {
                 egui::Align::LEFT,
             );
         }
-        if cache.link_hooks().contains_key(&destination) {
+        let response = if cache.link_hooks().contains_key(&destination) {
             let ui_link = crate::text_observer::label(ui, |ui| ui.link(layout_job));
             if ui_link.clicked() || ui_link.middle_clicked() {
                 cache.link_hooks_mut().insert(destination, true);
             }
+            ui_link
         } else if options.enable_scroll_to_heading
             && let Some(stripped) = destination.strip_prefix("#")
         {
-            if crate::text_observer::label(ui, |ui| ui.link(layout_job)).clicked() {
+            let response = crate::text_observer::label(ui, |ui| ui.link(layout_job));
+            if response.clicked() {
                 scroll_to_heading.replace(stripped.to_string());
             };
+            response
         } else if options
             .link_filter_fn
             .is_some_and(|allowed| !allowed(&destination))
         {
-            crate::text_observer::label(ui, |ui| ui.label(layout_job));
+            crate::text_observer::label(ui, |ui| ui.label(layout_job))
         } else {
             let response =
                 crate::text_observer::label(ui, |ui| ui.hyperlink_to(layout_job, &destination));
             if let Some(link_menu_fn) = options.link_menu_fn {
                 response.context_menu(|ui| link_menu_fn(ui, &destination));
             }
+            response
+        };
+        if reveal {
+            response.scroll_to_me(Some(egui::Align::Center));
         }
     }
 }
@@ -311,6 +340,16 @@ impl CodeBlock {
         ui.scope(|ui| {
             Self::pre_syntax_highlighting(cache, options, ui);
 
+            // The viewer draws the content without its closing newline.
+            let shown = self.content.strip_suffix('\n').unwrap_or(&self.content);
+            let marks = options
+                .text_marks_fn
+                .map(|marks| marks(crate::TextPiece::Text(shown)))
+                .unwrap_or_default();
+            let reveal = marks.iter().find(|mark| mark.reveal).map(|mark| {
+                shown[..mark.range.start.min(shown.len())].chars().count()
+            });
+
             let mut layout = |ui: &Ui, string: &dyn TextBuffer, wrap_width: f32| {
                 let mut job = if let Some(lang) = &self.lang {
                     self.syntax_highlighting(cache, options, lang, ui, string.as_str())
@@ -318,13 +357,59 @@ impl CodeBlock {
                     plain_highlighting(ui, string.as_str())
                 };
 
+                mark_job(&mut job, &marks);
                 job.wrap.max_width = wrap_width;
                 ui.fonts_mut(|f| f.layout_job(job))
             };
 
-            crate::elements::code_block(ui, max_width, &self.content, &mut layout);
+            crate::elements::code_block(ui, max_width, &self.content, &mut layout, reveal);
         });
     }
+}
+
+/// Gives the parts of `job` that `marks` name their background, splitting the sections they
+/// begin or end inside.
+fn mark_job(job: &mut LayoutJob, marks: &[crate::TextMark]) {
+    use egui::text::ByteIndex;
+    if marks.is_empty() {
+        return;
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + 2 * marks.len());
+    for section in std::mem::take(&mut job.sections) {
+        let (first, last) = (
+            usize::from(section.byte_range.start),
+            usize::from(section.byte_range.end),
+        );
+        let mut at = first;
+        let mut cuts: Vec<usize> = marks
+            .iter()
+            .flat_map(|mark| [mark.range.start, mark.range.end])
+            .filter(|cut| *cut > first && *cut < last)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.push(last);
+        for cut in cuts {
+            let mut format = section.format.clone();
+            if let Some(mark) = marks
+                .iter()
+                .find(|mark| mark.range.start <= at && at < mark.range.end)
+            {
+                format.background = mark.fill;
+            }
+            sections.push(egui::text::LayoutSection {
+                leading_space: if at == first {
+                    section.leading_space
+                } else {
+                    0.0
+                },
+                byte_range: ByteIndex(at)..ByteIndex(cut),
+                format,
+            });
+            at = cut;
+        }
+    }
+    job.sections = sections;
 }
 
 #[cfg(not(feature = "better_syntax_highlighting"))]

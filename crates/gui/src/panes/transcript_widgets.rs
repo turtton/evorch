@@ -7,7 +7,17 @@ use crate::theme::icons::{self};
 use crate::theme::tokens::*;
 use crate::theme::widgets::soft_frame;
 
-pub fn user_bubble(ui: &mut egui::Ui, text: &str, skills: &[String]) {
+/// The text is offered to `marks` as one piece, to be drawn with a background where it
+/// names (search hits).
+pub fn user_bubble(
+    ui: &mut egui::Ui,
+    text: &str,
+    skills: &[String],
+    marks: Option<&egui_commonmark::TextMarksFn<'_>>,
+) {
+    let marks = marks
+        .map(|marks| marks(egui_commonmark::TextPiece::Text(text)))
+        .unwrap_or_default();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
         let max_width = (ui.available_width() * 0.8).max(120.0);
         soft_frame(palette().SURFACE_RAISED)
@@ -15,9 +25,15 @@ pub fn user_bubble(ui: &mut egui::Ui, text: &str, skills: &[String]) {
             .show(ui, |ui| {
                 ui.set_max_width(max_width);
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    let response = ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(palette().TEXT)).wrap(),
-                    );
+                    let label = if marks.is_empty() {
+                        egui::Label::new(egui::RichText::new(text).color(palette().TEXT))
+                    } else {
+                        egui::Label::new(marked_job(ui, text, &marks))
+                    };
+                    let response = ui.add(label.wrap());
+                    if marks.iter().any(|mark| mark.reveal) {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     let label = format!("You: {text}");
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label)
@@ -40,6 +56,40 @@ pub fn user_bubble(ui: &mut egui::Ui, text: &str, skills: &[String]) {
                 });
             });
     });
+}
+
+/// `text` as a layout job in the bubble's text style, with the background of each mark.
+fn marked_job(ui: &egui::Ui, text: &str, marks: &[egui_commonmark::TextMark]) -> LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let format = |background: Color32| TextFormat {
+        font_id: font.clone(),
+        color: palette().TEXT,
+        background,
+        ..TextFormat::default()
+    };
+    let mut ordered: Vec<_> = marks.iter().collect();
+    ordered.sort_by_key(|mark| mark.range.start);
+    let mut job = LayoutJob::default();
+    let mut at = 0;
+    for mark in ordered {
+        let end = mark.range.end.min(text.len());
+        if mark.range.start < at
+            || mark.range.start >= end
+            || !text.is_char_boundary(mark.range.start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        job.append(
+            &text[at..mark.range.start],
+            0.0,
+            format(Color32::TRANSPARENT),
+        );
+        job.append(&text[mark.range.start..end], 0.0, format(mark.fill));
+        at = end;
+    }
+    job.append(&text[at..], 0.0, format(Color32::TRANSPARENT));
+    job
 }
 
 pub fn event_line(ui: &mut egui::Ui, icon: &str, text: &str, color: Color32, hover: Option<&str>) {
