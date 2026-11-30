@@ -136,6 +136,11 @@ impl State {
         self.replay_bytes = 0;
         self.snapshots.clear();
         let cursor = self.cursor();
+        tracing::info!(
+            epoch = self.epoch,
+            subscribers = self.subscribers.len(),
+            "projection epoch changed: ending every subscription (ResyncRequired: EpochChanged)"
+        );
         for s in self.subscribers.drain(..) {
             if let Some(queue) = s.queue.upgrade() {
                 queue.push(

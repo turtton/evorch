@@ -263,7 +263,8 @@ async fn settle(
             {
                 return operation.operation.state;
             }
-            UiEvent::Projection(ProjectionEvent::ResyncRequired { .. }) => {
+            UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                eprintln!("settings subscription ended with ResyncRequired: {reason:?}");
                 // Register before reading: if the operation is still pending,
                 // the new subscription must see its completion.
                 events = subscribe();

@@ -13,7 +13,7 @@
 use super::product_exec::{
     artifact::ProductArtifact,
     env::IsolatedEnv,
-    launch::{KEY_ENV, ProductLaunch, READY_WATCHDOG},
+    launch::{KEY_ENV, ProductLaunch},
     observe,
     wire::MockProvider,
 };
@@ -277,7 +277,9 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
         )
         .start()
         .unwrap();
-    let ready = product.wait_ready().expect("the product reports Ready");
+    let ready = product
+        .wait_ready_event()
+        .expect("the product reports Ready");
     eprintln!("public restart: predecessor ready");
     let pid_before = product.pid();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -395,7 +397,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
     // The successor reports Ready on the stdout the predecessor had.
     let (line, _) = product
         .process
-        .wait_for(READY_WATCHDOG, ready_line)
+        .wait_for_event(ready_line)
         .unwrap_or_else(|error| {
             let status = runtime.block_on(async {
                 let c = connect(&ready.socket, "scenario-diag", LocalSurface::Cli).await;
