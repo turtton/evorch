@@ -17,6 +17,7 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use browser::agent::{
@@ -80,6 +81,11 @@ struct World {
 
 impl World {
     async fn new() -> Self {
+        Self::new_with_stage_log(|_| {}).await
+    }
+
+    async fn new_with_stage_log(log: impl Fn(&'static str)) -> Self {
+        log("initialize database and runtime");
         let dir = tempfile::tempdir().unwrap();
         let (runtime, storage) = common::runtime_with_store(dir.path());
         let run = runtime
@@ -90,6 +96,7 @@ impl World {
                 runtime::RunConfig::default(),
             )
             .unwrap();
+        log("register thread (wait for storage writer ACK)");
         storage
             .handle()
             .upsert_threads_host(&[storage::threads::ThreadUpsert {
@@ -135,10 +142,14 @@ impl World {
 
     /// The agent's first page, created as the browser tools create it: under
     /// the run's creation stamp.
-    async fn open(&self, url: &str) -> Arc<browser::agent::PageAgent> {
-        let page = with_execution_stamp(self.stamp(), self.browser.page(&self.run.to_string()))
+    async fn create_page(&self) -> Arc<browser::agent::PageAgent> {
+        with_execution_stamp(self.stamp(), self.browser.page(&self.run.to_string()))
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn open(&self, url: &str) -> Arc<browser::agent::PageAgent> {
+        let page = self.create_page().await;
         page.navigate(url).await.unwrap();
         page
     }
@@ -631,33 +642,62 @@ fn title_of(page: &ObservedPage) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires installed Chromium; run explicitly with --ignored"]
 async fn navigating_an_observed_page_keeps_the_observation_alive() {
-    async fn subscribe_and_navigate(round_count: usize) {
-        let world = World::new().await;
-        let page = world.open(RED).await;
+    async fn subscribe_and_navigate(
+        browser: usize,
+        round_count: usize,
+        stages: &RefCell<[String; 3]>,
+    ) {
+        // The branches share one join! task. Report all stages together so a
+        // branch that finishes cannot hide a sibling's outstanding wait.
+        let stage = |next: String| {
+            let mut stages = stages.borrow_mut();
+            stages[browser] = next;
+            let [first, second, third] = &*stages;
+            eprintln!(
+                "observation updated_browser={}: browser=1 [{first}]; browser=2 [{second}]; browser=3 [{third}]",
+                browser + 1
+            );
+        };
+        let world = World::new_with_stage_log(|next| stage(next.into())).await;
+        stage("create initial page (Chromium startup)".into());
+        let page = world.create_page().await;
+        stage("navigate to initial red page".into());
+        page.navigate(RED).await.unwrap();
+        stage("read observation scope".into());
         let scope = world.scope();
         for round in 0..round_count {
             // the subscription starts the producer and the page is navigated
             // before the producer has published its first frame
+            stage(format!("round={round}: subscribe to host feed"));
             let mut feed = world.source.subscribe(&scope).unwrap();
             let title = format!("navigated-{round}");
             let rgb = palette(round);
             let [r, g, b] = rgb;
+            stage(format!("round={round}: navigate to {title}"));
             page.navigate(&format!(
                 "data:text/html,<title>{title}</title><body style=\"background:rgb({r},{g},{b})\">page</body>"
             ))
             .await
             .unwrap();
+            stage(format!(
+                "round={round}: wait for host frame with title {title} and RGB {rgb:?}"
+            ));
             host_until(&mut feed, |page| {
                 title_of(page) == title && page.frame.as_ref().is_some_and(|f| near(centre(f), rgb))
             })
             .await;
         }
+        stage("join observation tasks".into());
         world.tasks.shutdown().await.unwrap();
+        stage("drop browser and runtime fixtures".into());
+        drop((scope, page, world));
+        stage("complete".into());
     }
+    let stages = RefCell::new(std::array::from_fn(|_| "not started".into()));
     tokio::join!(
-        subscribe_and_navigate(12),
-        subscribe_and_navigate(12),
-        subscribe_and_navigate(12),
+        subscribe_and_navigate(0, 12, &stages),
+        subscribe_and_navigate(1, 12, &stages),
+        subscribe_and_navigate(2, 12, &stages),
     );
 }
 
