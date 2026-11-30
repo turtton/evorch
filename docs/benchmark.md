@@ -9,10 +9,22 @@ that way, see [eval-tool-optimization.md](eval-tool-optimization.md).
 ## Usage
 
 Configure the baseline role/category bindings and provider credentials as for a
-normal evorch run. Record the example task into a new directory:
+normal evorch run. `evorch benchmark` is run by `evorch-offline` (the `evorch` CLI replaces
+itself with the one installed beside it), and its tools start `evorch-js-worker`, so a
+development build needs all three executables next to each other, and on Linux bound to a
+guard bundle (a plain `cargo run -p evorch` does not build the helpers):
 
 ```sh
-cargo run -p evorch -- benchmark record \
+export "$(scripts/guard-artifact.sh prepare --profile release --out /absolute/outside-target/guard)"
+cargo build -p evorch -p evorch-offline -p evorch-js-worker --message-format json > /tmp/evorch-build.json
+scripts/guard-artifact.sh bind-callers --bundle "$EVORCH_PROCESS_GUARD_BUNDLE" --build-metadata /tmp/evorch-build.json
+alias evorch="$PWD/target/debug/evorch"
+```
+
+Record the example task into a new directory:
+
+```sh
+evorch benchmark record \
   --spec examples/benchmark/clamp.json \
   --output /tmp/clamp-benchmark \
   --user-config /path/to/evorch-config
@@ -22,14 +34,14 @@ Replay the recorded delegation with an explicitly selected provider profile
 and model. Replace the example profile and model names with configured values:
 
 ```sh
-cargo run -p evorch -- benchmark replay \
+evorch benchmark replay \
   --record /tmp/clamp-benchmark \
   --trial candidate-1 \
   --profile my-provider \
   --model my-model \
   --user-config /path/to/evorch-config
 
-cargo run -p evorch -- benchmark report --record /tmp/clamp-benchmark
+evorch benchmark report --record /tmp/clamp-benchmark
 ```
 
 These commands make real provider requests. Creating the baseline is a full

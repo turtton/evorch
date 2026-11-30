@@ -136,14 +136,14 @@ pub async fn run(cell: &str) -> io::Result<()> {
                     })
                 })
                 .collect();
-            check(workers.len() == 1, "actual evorch js-worker missing")?;
+            check(workers.len() == 1, "actual evorch-js-worker missing")?;
             let worker = workers[0].identity.pid;
             check(
                 !tree
                     .descendants
                     .values()
                     .any(|p| p.identity.parent == worker),
-                "js-worker spawned another process",
+                "evorch-js-worker spawned another process",
             )?;
             super::trace::assert_no_process_spawn(&trace, worker, false)?;
             check(

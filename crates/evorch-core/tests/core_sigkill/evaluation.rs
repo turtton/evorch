@@ -208,47 +208,23 @@ pub fn verify_argv(project: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Installs the real `evorch` CLI the way a distribution lays it out: the ELF,
-/// the guard bundle that binds it (role `cli`) with its helper, and the
-/// sibling `evorch-core` the launcher insists on finding. The bundle is the
-/// one the build's bind step wrote beside the CLI; it is never made up here.
+/// Installs the real `evorch` CLI the way a distribution lays it out: the ELF and the sibling
+/// `evorch-core` the launcher insists on finding. The CLI is not a caller of the process guard
+/// (ADR 0045 19b-C): no guard bundle is installed beside it, and it runs as a child of the
+/// core's guard like any other evaluator command, which is what the cell observes.
 pub fn install_cli(bindir: &Path) -> io::Result<PathBuf> {
     let source = PathBuf::from(
         std::env::var_os("EVORCH_B3_CLI_EXE")
             .ok_or_else(|| io::Error::other("EVORCH_B3_CLI_EXE (actual evorch CLI) required"))?,
     );
-    let dir = source
-        .parent()
-        .ok_or_else(|| io::Error::other("CLI has no directory"))?;
-    let manifest = dir.join("guard-bundle.json");
-    let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).map_err(
-        |e| {
-            io::Error::other(format!(
-                "{}: {e}; the CLI needs its installed guard bundle (scripts/guard-cargo.sh bind-callers writes it beside the build)",
-                manifest.display()
-            ))
-        },
-    )?)?;
-    let helper = bundle["helper"]["file"]
-        .as_str()
-        .ok_or_else(|| io::Error::other("bundle has no helper file"))?;
     let target = bindir.join("evorch");
     std::fs::copy(&source, &target)?;
-    let sha = super::evidence::digest(&target)?;
-    super::product::check(
-        bundle["callers"].as_array().is_some_and(|callers| {
-            callers.iter().any(|caller| {
-                caller["role"] == "cli" && caller["file"] == "evorch" && caller["sha256"] == sha
-            })
-        }),
-        "the bundle beside EVORCH_B3_CLI_EXE does not bind this CLI as role cli",
-    )?;
-    std::fs::copy(&manifest, bindir.join("guard-bundle.json"))?;
-    let helper_copy = bindir.join(helper);
-    std::fs::create_dir_all(helper_copy.parent().unwrap())?;
-    std::fs::copy(dir.join(helper), &helper_copy)?;
     let artifact = test_support::product_artifact::require_from_env();
     std::fs::copy(&artifact.exe, bindir.join("evorch-core"))?;
+    super::product::check(
+        !bindir.join("guard-bundle.json").exists(),
+        "the CLI cell must not install a guard bundle for the CLI",
+    )?;
     Ok(target)
 }
 

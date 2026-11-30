@@ -1,21 +1,18 @@
 //! Where a command line goes. [`route`] names the command and [`dispatch`] hands
-//! the arguments to it; each command has a module of its own here, so the PRs
-//! that move one to the core (run, eval, reindex, backfill) or keep it as a tool
-//! (offline maintenance, inspect, benchmark) edit only their module. Moving a
-//! command between modules, or adding one, is the integration PR's change.
-//!
-//! The `js-worker` subprocess is not routed here: `main` starts it before
-//! logging and panic capture are set up.
+//! the arguments to it. The CLI is a client of the core (ADR 0045 §20): `run`,
+//! `eval run/report`, `reindex-threads`, `maintenance backfill-events` and `core ...`
+//! each have a module here and reach the core over the protocol. The local tools that
+//! need the database, the runtime or the sandbox in their own process (`maintenance`
+//! except `backfill-events`, `inspect`, `eval clean`, `benchmark`) are not linked: the
+//! CLI replaces itself with the `evorch-offline` executable beside it ([`offline`]).
 use std::process::ExitCode;
 
 pub mod backfill;
-pub mod benchmark;
 pub mod config_dir;
 pub mod core_admin;
 pub mod core_client;
 pub mod eval;
-pub mod inspect;
-pub mod maintenance;
+pub mod offline;
 pub mod reindex;
 pub mod run;
 
@@ -24,28 +21,31 @@ pub mod run;
 pub enum Route {
     /// `evorch [run options]`: one agent run.
     Run,
+    /// `evorch eval run/report`: jobs of the core.
     Eval,
     Reindex,
     /// `evorch maintenance backfill-events`: the online backfill.
     Backfill,
-    /// `evorch maintenance <anything else>`: the offline tool.
-    Maintenance,
     /// `evorch core ...`: management of a running core.
     CoreAdmin,
-    Inspect,
-    Benchmark,
+    /// `evorch maintenance <anything else>`, `inspect`, `eval clean`, `benchmark`: the local
+    /// tools, run by `evorch-offline`.
+    Offline,
 }
 
 /// The command `argv` (without the program name) names.
 pub fn route(argv: &[String]) -> Route {
     match argv.first().map(String::as_str) {
         Some("core") => Route::CoreAdmin,
-        Some("benchmark") => Route::Benchmark,
+        Some("benchmark" | "inspect") => Route::Offline,
+        // `backfill-events` is online and must be told apart before the rest of `maintenance`:
+        // it never falls back to the offline tool, whether or not a core can be reached.
         Some("maintenance") if argv.get(1).map(String::as_str) == Some("backfill-events") => {
             Route::Backfill
         }
-        Some("maintenance") => Route::Maintenance,
-        Some("inspect") => Route::Inspect,
+        Some("maintenance") => Route::Offline,
+        // `eval clean` removes local workspaces and is told apart before the core's `eval`.
+        Some("eval") if argv.get(1).map(String::as_str) == Some("clean") => Route::Offline,
         Some("eval") => Route::Eval,
         Some("reindex-threads") => Route::Reindex,
         _ => Route::Run,
@@ -59,26 +59,8 @@ pub fn dispatch(argv: Vec<String>) -> ExitCode {
         Route::Eval => eval::main(argv),
         Route::Reindex => reindex::main(argv),
         Route::Backfill => backfill::main(argv),
-        Route::Maintenance => maintenance::main(argv),
         Route::CoreAdmin => core_admin::main(argv),
-        Route::Inspect => inspect::main(argv),
-        Route::Benchmark => benchmark::main(argv),
-    }
-}
-
-/// Print `result` as pretty JSON and succeed, or print the error and exit 1.
-fn print_json(result: Result<serde_json::Value, String>) -> ExitCode {
-    match result
-        .and_then(|value| serde_json::to_string_pretty(&value).map_err(|error| error.to_string()))
-    {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(1)
-        }
+        Route::Offline => offline::exec(argv),
     }
 }
 
@@ -109,10 +91,13 @@ mod tests {
         assert_eq!(route_of(&["core", "restart", "request"]), Route::CoreAdmin);
         assert_eq!(route_of(&["eval", "run"]), Route::Eval);
         assert_eq!(route_of(&["reindex-threads"]), Route::Reindex);
-        assert_eq!(route_of(&["inspect", "--db", "x"]), Route::Inspect);
-        assert_eq!(route_of(&["benchmark"]), Route::Benchmark);
-        assert_eq!(route_of(&["maintenance", "vacuum"]), Route::Maintenance);
-        assert_eq!(route_of(&["maintenance"]), Route::Maintenance);
+        assert_eq!(route_of(&["inspect", "--db", "x"]), Route::Offline);
+        assert_eq!(route_of(&["benchmark"]), Route::Offline);
+        assert_eq!(route_of(&["maintenance", "vacuum"]), Route::Offline);
+        assert_eq!(route_of(&["maintenance"]), Route::Offline);
+        assert_eq!(route_of(&["eval", "clean", "--dry-run"]), Route::Offline);
+        assert_eq!(route_of(&["eval"]), Route::Eval);
+        assert_eq!(route_of(&["eval", "report"]), Route::Eval);
         assert_eq!(
             route_of(&["maintenance", "backfill-events", "--max-rows", "1"]),
             Route::Backfill

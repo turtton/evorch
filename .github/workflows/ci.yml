@@ -524,8 +524,9 @@ jobs:
           timeout -k 5s 20s strace -f -qq -e trace=process -o "$RUNNER_TEMP/ptrace-check" true
           test -s "$RUNNER_TEMP/ptrace-check"
           test -c /dev/ptmx
-          cargo build --locked -p evorch --bin evorch
+          cargo build --locked -p evorch --bin evorch -p evorch-js-worker --bin evorch-js-worker
           echo "EVORCH_B3_CLI_EXE=$PWD/target/ci-shared/debug/evorch" >> "$GITHUB_ENV"
+          echo "EVORCH_B3_JS_WORKER_EXE=$PWD/target/ci-shared/debug/evorch-js-worker" >> "$GITHUB_ENV"
           echo "EVORCH_B3_BWRAP_EXE=$(command -v bwrap)" >> "$GITHUB_ENV"
           echo "EVORCH_B3_EVIDENCE_DIR=$RUNNER_TEMP/core-sigkill" >> "$GITHUB_ENV"
       # The running totals after the CLI build; the statistics after the inventory
@@ -865,7 +866,7 @@ jobs:
         timeout-minutes: 30
         env:
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
-        run: cargo check --locked --release -p evorch -p evorch-core -p process-guard --bin evorch --bin evorch-core --bin evorch-process-guard
+        run: cargo check --locked --release -p evorch -p evorch-core -p evorch-offline -p evorch-js-worker -p process-guard --bin evorch --bin evorch-core --bin evorch-offline --bin evorch-js-worker --bin evorch-process-guard
 
   # The CLI and CEF GUI path: the patched attic client, the dependency builds
   # and the default package. Runs beside nix-full-core.

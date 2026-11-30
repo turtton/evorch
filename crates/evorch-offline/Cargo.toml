@@ -1,0 +1,44 @@
+[package]
+name = "evorch-offline"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The local tools of `evorch`: offline maintenance, inspect, `eval clean` and benchmark (ADR 0045 19b-C). A separate package so that the `evorch` CLI links none of it."
+
+[lib]
+name = "evorch_offline"
+
+[[bin]]
+name = "evorch-offline"
+path = "src/main.rs"
+
+[dependencies]
+agents = { path = "../agents" }
+async-trait = { workspace = true }
+config = { path = "../config" }
+core-instance = { path = "../core-instance" }
+eval = { path = "../eval" }
+event-bus = { path = "../event-bus" }
+routing = { path = "../routing" }
+runtime = { path = "../runtime" }
+sandbox = { path = "../sandbox", features = ["keychain"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+storage = { path = "../storage" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+tools = { path = "../tools" }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+libc = "0.2"
+test-socket-dir = { path = "../test-socket-dir" }
+test-support = { path = "../test-support" }
+workspace-state = { path = "../workspace-state" }
+mock-openai = { path = "../mock-openai" }
+rusqlite = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "test-util",
+] }

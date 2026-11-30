@@ -1,47 +1,19 @@
-//! `evorch js-worker`: the sandboxed process that runs `run_js` programs
-//! (ADR 0039).
-//!
-//! It speaks the JSON Lines protocol of `tools::tools::run_js::protocol` on
-//! stdin / stdout and does nothing else: the program it runs can reach the
-//! outside world only through `tools.<name>()` requests that evorch answers.
+//! The worker's protocol loop: one `run`, `tool_call`s answered over the same
+//! streams, ending with `done`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use js_engine::{HostCalls, RunOptions};
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tools::tools::run_js::protocol::{
     HostMessage, JsError, WorkerMessage, read_message, write_message,
 };
-
-/// Entry point of the `js-worker` subcommand.
-pub fn main() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("js-worker: cannot start the runtime: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let local = tokio::task::LocalSet::new();
-    let input = BufReader::new(tokio::io::stdin());
-    match local.block_on(&runtime, serve(input, tokio::io::stdout())) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("js-worker: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
 
 type Reply = Result<Value, String>;
 
@@ -164,7 +136,7 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{AsyncWriteExt, BufReader, duplex};
 
     async fn host_run(
         code: &str,

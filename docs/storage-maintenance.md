@@ -2,7 +2,7 @@
 
 イベント DB（`evorch-events.db`）を縮小・整備する `evorch maintenance` の
 `convert-bodies`、`compact-events`、`backfill-events`、`vacuum` の手順書。コマンド一覧は
-`evorch maintenance` の USAGE（`crates/evorch/src/maintenance.rs`）が正本。
+`evorch maintenance` の USAGE（`crates/evorch-offline/src/maintenance.rs`）が正本。
 永続化されるイベントの種別と保持方針は
 [io-performance.md](io-performance.md#イベントの永続化と保持) を、タスク進捗の
 保守は [task-progress-maintenance.md](task-progress-maintenance.md) を参照。

@@ -15,10 +15,12 @@ use tokio::io::BufReader;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::time::Instant;
 
-/// Environment variable naming the evorch binary that serves `js-worker`.
+/// Environment variable naming the worker executable (`evorch-js-worker`). It names the
+/// worker itself: the file is run with no arguments, and a CLI is not accepted in its place.
 pub const WORKER_ENV: &str = "EVORCH_JS_WORKER";
-/// The subcommand of the evorch binary that runs the worker.
-pub const WORKER_SUBCOMMAND: &str = "js-worker";
+/// The worker executable's file name (without the platform's suffix), looked for beside the
+/// running executable when [`WORKER_ENV`] is not set.
+const WORKER_FILE: &str = "evorch-js-worker";
 const STDERR_TAIL_BYTES: usize = 4096;
 /// Longest wait for a dead worker's stderr to drain.
 const STDERR_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -407,7 +409,7 @@ fn spawn(
                     .map_err(|error| format!("bubblewrap is unavailable: {error}"))?;
             let spec = CommandSpec {
                 program: sandbox.executable().to_string_lossy().into_owned(),
-                args: vec![WORKER_SUBCOMMAND.to_owned()],
+                args: Vec::new(),
                 cwd: None,
                 extra_env: Vec::new(),
             };
@@ -488,11 +490,11 @@ fn resolve_worker(path: &Path) -> Option<PathBuf> {
         .filter(|resolved| resolved.is_file())
 }
 
-/// The evorch binary that serves the worker for a process running as
-/// `current`: `current` itself when it is `evorch`, otherwise the `evorch`
-/// next to it. Other executables (the GUI, a test harness) cannot serve it.
+/// The worker executable for a process running as `current`: `current` itself when it is
+/// the worker, otherwise the `evorch-js-worker` next to it. Other executables (the core, the
+/// offline tool, the GUI, a test harness) never contain the worker.
 fn worker_beside(current: &Path) -> Result<PathBuf, String> {
-    let name = format!("evorch{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("{WORKER_FILE}{}", std::env::consts::EXE_SUFFIX);
     if current
         .file_name()
         .is_some_and(|file| *file == *name.as_str())
@@ -503,9 +505,9 @@ fn worker_beside(current: &Path) -> Result<PathBuf, String> {
     let sibling = current.with_file_name(&name);
     existing_file(&sibling).ok_or_else(|| {
         format!(
-            "no evorch binary to serve the JS worker: {} is not evorch and {} does not exist; \
-             put the evorch CLI binary (or a symlink to it) at that path when packaging, \
-             or set {WORKER_ENV} to the evorch binary",
+            "no JS worker to run: {} is not {WORKER_FILE} and {} does not exist; \
+             put the {WORKER_FILE} executable (or a symlink to it) at that path when packaging, \
+             or set {WORKER_ENV} to the {WORKER_FILE} executable",
             current.display(),
             sibling.display()
         )
@@ -529,7 +531,7 @@ mod tests {
     #[test]
     fn a_relative_or_symlinked_worker_path_is_resolved_to_the_real_file() {
         let directory = tempfile::tempdir().unwrap();
-        let real = touch(directory.path(), "real-evorch");
+        let real = touch(directory.path(), "real-worker");
         std::os::unix::fs::symlink(&real, directory.path().join("link")).unwrap();
         let through_dots = directory.path().join("././link");
 
@@ -546,29 +548,43 @@ mod tests {
     }
 
     #[test]
-    fn evorch_serves_the_worker_itself() {
+    fn the_worker_serves_itself() {
         let directory = tempfile::tempdir().unwrap();
-        let evorch = touch(directory.path(), "evorch");
+        let worker = touch(directory.path(), WORKER_FILE);
         touch(directory.path(), "evorch-gui");
 
-        assert_eq!(worker_beside(&evorch).unwrap(), evorch);
+        assert_eq!(worker_beside(&worker).unwrap(), worker);
+    }
+
+    /// A CLI, a core or an offline tool beside the worker's directory name is not a worker.
+    #[test]
+    fn an_evorch_cli_beside_is_not_a_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = touch(directory.path(), "evorch");
+        touch(directory.path(), "evorch-offline");
+        let core = touch(directory.path(), "evorch-core");
+
+        assert!(worker_beside(&cli).is_err());
+        assert!(worker_beside(&core).is_err());
     }
 
     #[test]
-    fn gui_binary_uses_the_evorch_beside_it() {
+    fn the_core_and_the_gui_use_the_worker_beside_them() {
         let directory = tempfile::tempdir().unwrap();
-        let evorch = touch(directory.path(), "evorch");
+        let worker = touch(directory.path(), WORKER_FILE);
         let gui = touch(directory.path(), "evorch-gui");
+        let core = touch(directory.path(), ".evorch-core-wrapped");
 
-        assert_eq!(worker_beside(&gui).unwrap(), evorch);
+        assert_eq!(worker_beside(&gui).unwrap(), worker);
+        assert_eq!(worker_beside(&core).unwrap(), worker);
     }
 
     /// How the Nix GUI package lays out `libexec/<package>/`: the GUI
-    /// executable and a symlink to the `evorch` of another store path.
+    /// executable and a symlink to the worker of another store path.
     #[test]
-    fn gui_binary_uses_an_evorch_symlinked_beside_it() {
+    fn gui_binary_uses_a_worker_symlinked_beside_it() {
         let store = tempfile::tempdir().unwrap();
-        let real = touch(store.path(), "evorch");
+        let real = touch(store.path(), WORKER_FILE);
         let libexec = tempfile::tempdir().unwrap();
         let gui = touch(libexec.path(), "evorch-gui");
         let link = libexec.path().join(real.file_name().unwrap());
@@ -585,27 +601,31 @@ mod tests {
     }
 
     #[test]
-    fn a_dangling_evorch_symlink_beside_the_gui_is_not_a_worker() {
+    fn a_dangling_worker_symlink_beside_the_gui_is_not_a_worker() {
         let directory = tempfile::tempdir().unwrap();
         let gui = touch(directory.path(), "evorch-gui");
         let link = directory
             .path()
-            .join(format!("evorch{}", std::env::consts::EXE_SUFFIX));
+            .join(format!("{WORKER_FILE}{}", std::env::consts::EXE_SUFFIX));
         std::os::unix::fs::symlink(directory.path().join("gone"), link).unwrap();
 
         let error = worker_beside(&gui).unwrap_err();
 
-        assert!(error.contains("no evorch binary"), "{error}");
+        assert!(error.contains("no JS worker"), "{error}");
     }
 
     #[test]
-    fn gui_binary_without_evorch_beside_it_is_a_clear_error() {
+    fn gui_binary_without_a_worker_beside_it_is_a_clear_error() {
         let directory = tempfile::tempdir().unwrap();
         let gui = touch(directory.path(), "evorch-gui");
 
         let error = worker_beside(&gui).unwrap_err();
 
-        assert!(error.contains("no evorch binary"), "{error}");
+        assert!(error.contains("no JS worker"), "{error}");
         assert!(error.contains(WORKER_ENV), "{error}");
+        assert!(
+            !error.contains("evorch CLI"),
+            "the message must not point at the CLI: {error}"
+        );
     }
 }

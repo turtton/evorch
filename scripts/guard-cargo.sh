@@ -46,5 +46,23 @@ if [[ "$(uname -s)" == Linux ]]; then
   scripts/guard-artifact.sh bind-callers --bundle "$bundle" --build-metadata "$binaries"
   scripts/guard-artifact.sh smoke "$bundle"
 fi
+# The entrance tests (crates/evorch-offline/tests/entrance_e2e.rs) need the real executables of
+# packages they cannot depend on: the executables of THIS build, from the same metadata the
+# test binaries come from, never whatever an earlier build left in target/. A package that is not
+# part of the selection leaves its variable unset, and the test that needs it then fails.
+bin_exe() { # bin_exe <bin name>
+  jq -rs --arg name "$1" '[.[] | if has("rust-build-meta") then
+      .["rust-build-meta"] as $meta | $meta["non-test-binaries"] | to_entries[] | .value[] | select(.kind == "bin-exe" and .name == $name) | (if (.path|startswith("/")) then .path else $meta["target-directory"] + "/" + .path end)
+    else select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bin")) and .profile.test == false and .target.name == $name) | .executable end] | unique | .[0] // empty' "$binaries"
+}
+if [[ -n "$binaries" ]]; then
+  cli_exe=$(bin_exe evorch)
+  core_exe=$(bin_exe evorch-core)
+  worker_exe=$(bin_exe evorch-js-worker)
+  [[ -z "$cli_exe" ]] || export EVORCH_ENTRANCE_CLI_EXE=$cli_exe
+  [[ -z "$core_exe" ]] || export EVORCH_ENTRANCE_CORE_EXE=$core_exe
+  [[ -z "$worker_exe" ]] || export EVORCH_B3_JS_WORKER_EXE=$worker_exe
+  [[ -z "$cli_exe" ]] || export EVORCH_B3_CLI_EXE=$cli_exe
+fi
 # Do not exec: the EXIT trap owns the temporary metadata, not the test runner.
 cargo nextest run --cargo-metadata "$metadata" --binaries-metadata "$binaries" "${execution[@]}"

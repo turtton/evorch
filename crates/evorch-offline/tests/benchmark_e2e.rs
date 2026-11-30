@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use event_bus::AgentRunPhase;
-use evorch::benchmark::{parse_args, read_report, record, replay};
-use evorch::headless::SandboxChoice;
+use evorch_offline::benchmark::{parse_args, read_report, record, replay};
+use evorch_offline::headless::SandboxChoice;
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use routing::MapEnv;
 use runtime::ModelPreference;
@@ -428,7 +428,7 @@ fn command_and_spec_errors_fail_before_execution() {
         json["target"] = json!({"role":role,"category":category,"occurrence":1});
         std::fs::write(&spec, serde_json::to_vec(&json).unwrap()).unwrap();
         assert_eq!(
-            evorch::benchmark::TaskSpec::load(&spec).is_ok(),
+            evorch_offline::benchmark::TaskSpec::load(&spec).is_ok(),
             accepted,
             "target role/category {role}/{category:?}"
         );
@@ -436,7 +436,7 @@ fn command_and_spec_errors_fail_before_execution() {
     json["target"] = json!({"role":"worker","category":"quick","occurrence":1});
     json["verifier"]["protected_paths"] = json!(["../verify.sh"]);
     std::fs::write(&spec, serde_json::to_vec(&json).unwrap()).unwrap();
-    assert!(evorch::benchmark::TaskSpec::load(&spec).is_err());
+    assert!(evorch_offline::benchmark::TaskSpec::load(&spec).is_err());
 }
 
 /// Every entry under `root` (relative path, bytes). Symlinks are listed by their target and

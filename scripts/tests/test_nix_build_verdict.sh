@@ -129,7 +129,7 @@ step_forbid() { # <name> <job> <first-line fragment> <fixed string>
 }
 check_step="Check the shipped binaries without test configuration"
 step_require "release check runs for non-full PRs and main" nix-scope-check "$check_step" "if: steps.scope.outputs.full == 'false' || github.ref == 'refs/heads/main'"
-step_require "release check selects the shipped binaries" nix-scope-check "$check_step" "cargo check --locked --release -p evorch -p evorch-core -p process-guard --bin evorch --bin evorch-core --bin evorch-process-guard"
+step_require "release check selects the shipped binaries" nix-scope-check "$check_step" "cargo check --locked --release -p evorch -p evorch-core -p evorch-offline -p evorch-js-worker -p process-guard --bin evorch --bin evorch-core --bin evorch-offline --bin evorch-js-worker --bin evorch-process-guard"
 step_require "nix-check cache is saved on main only" nix-scope-check "Swatinem/rust-cache" "save-if: \${{ github.ref == 'refs/heads/main' }}"
 step_require "nix-check cache is restored where the check runs" nix-scope-check "Swatinem/rust-cache" "if: steps.scope.outputs.full == 'false' || github.ref == 'refs/heads/main'"
 

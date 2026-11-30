@@ -1,6 +1,6 @@
-use evorch::maintenance::parse_args;
+use evorch_offline::maintenance::parse_args;
 
-fn parse(args: &[&str]) -> Result<evorch::maintenance::MaintenanceArgs, String> {
+fn parse(args: &[&str]) -> Result<evorch_offline::maintenance::MaintenanceArgs, String> {
     parse_args(args.iter().map(|arg| (*arg).into()))
 }
 
@@ -46,7 +46,7 @@ fn maintenance_defaults_are_safe_and_apply_is_explicit() {
 }
 
 #[test]
-fn compact_and_online_backfill_have_separate_safety_options() {
+fn compact_events_has_its_own_safety_options_and_the_offline_tool_does_not_know_backfill() {
     use storage::maintenance::DeltaMode;
     let args = parse(&["maintenance", "compact-events"]).unwrap();
     let options = args.compact.unwrap();
@@ -75,27 +75,6 @@ fn compact_and_online_backfill_have_separate_safety_options() {
     assert_eq!(options.provider_retention_days, 0);
     assert_eq!(options.batch_rows, 17);
     assert_eq!(options.sidebar, Some("saved-sidebar.json".into()));
-    let args = evorch::backfill::parse_args(
-        [
-            "maintenance",
-            "backfill-events",
-            "--batch-rows",
-            "2",
-            "--max-rows",
-            "3",
-        ]
-        .into_iter()
-        .map(String::from),
-    )
-    .unwrap();
-    assert_eq!(
-        args,
-        evorch::backfill::BackfillRequest {
-            user_config_dir: None,
-            batch_rows: Some(2),
-            max_rows: Some(3),
-        }
-    );
     for args in [
         vec!["compact-events", "--no-backup"],
         vec!["compact-events", "--no-vacuum"],
@@ -109,28 +88,6 @@ fn compact_and_online_backfill_have_separate_safety_options() {
     // The online backfill has a parser of its own and takes only its own options;
     // the offline one no longer knows it.
     assert!(parse(&["maintenance", "backfill-events"]).is_err());
-    for args in [
-        vec!["backfill-events", "--apply"],
-        vec!["backfill-events", "--backup", "saved.db"],
-        vec!["backfill-events", "--sidebar", "sidebar.json"],
-        vec!["backfill-events", "--batch-rows", "0"],
-        vec!["backfill-events", "--batch-rows", "100001"],
-        vec!["backfill-events", "--db", "a"],
-        vec![
-            "backfill-events",
-            "--user-config",
-            "a",
-            "--user-config",
-            "b",
-        ],
-        vec!["backfill-events", "--max-rows", "0"],
-    ] {
-        let full = [vec!["maintenance"], args].concat();
-        assert!(
-            evorch::backfill::parse_args(full.iter().map(|arg| (*arg).into())).is_err(),
-            "{full:?}"
-        );
-    }
 }
 
 #[test]
@@ -257,7 +214,7 @@ fn convert_bodies_cli_leaves_a_converted_database_alone_and_refuses_a_non_empty_
     std::fs::File::create(dir.path().join("events.db.maintenance-lock")).unwrap();
     let run = |extra: &[&str]| {
         std::process::Command::new(
-            std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"),
+            std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
         )
         .args([
             "maintenance",
@@ -384,7 +341,7 @@ mod live_core {
         let mut argv = vec!["maintenance"];
         argv.extend(command);
         argv.extend(["--db", db.to_str().unwrap()]);
-        evorch::maintenance::run(parse(&argv).unwrap()).expect_err(&format!("{command:?}"))
+        evorch_offline::maintenance::run(parse(&argv).unwrap()).expect_err(&format!("{command:?}"))
     }
 
     // Given: a core holding the lease / When: any offline command targets the database,
@@ -441,7 +398,7 @@ mod live_core {
         // (the file is not a database): both release it.
         let argv = ["maintenance", "preview-task-progress-retention", "--db"];
         let db = place.db.to_str().unwrap();
-        evorch::maintenance::run(parse(&[argv[0], argv[1], argv[2], db]).unwrap()).unwrap();
+        evorch_offline::maintenance::run(parse(&[argv[0], argv[1], argv[2], db]).unwrap()).unwrap();
         assert!(try_exclusive(&place.db, &place.root).unwrap().is_some());
 
         let broken = place.db.with_file_name("broken.db");
@@ -457,7 +414,7 @@ mod live_core {
             argv.extend(command);
             argv.extend(["--db", broken.to_str().unwrap()]);
             assert!(
-                evorch::maintenance::run(parse(&argv).unwrap()).is_err(),
+                evorch_offline::maintenance::run(parse(&argv).unwrap()).is_err(),
                 "{command:?}"
             );
             assert_eq!(std::fs::read(&broken).unwrap(), before, "{command:?}");
@@ -475,7 +432,7 @@ mod live_core {
         let core = shared_with_wait(&place.db, &place.root, Duration::ZERO).unwrap();
         let before = snapshot(place.db.parent().unwrap());
         let output = std::process::Command::new(
-            std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"),
+            std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
         )
         .args(["maintenance", "vacuum", "--apply", "--db"])
         .arg(&place.db)
@@ -512,7 +469,7 @@ mod live_core {
         let backup_dir = tempfile::tempdir().unwrap();
         let backup = backup_dir.path().join("backup.db");
         let child = std::process::Command::new(
-            std::env::var("CARGO_BIN_EXE_evorch").expect("CARGO_BIN_EXE_evorch"),
+            std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
         )
         .args(["maintenance", "compact-events", "--apply", "--db"])
         .arg(&place.db)
@@ -544,8 +501,8 @@ mod live_core {
         );
         assert!(try_exclusive(&place.db, &place.root).unwrap().is_none());
         refused(&place.db, &["vacuum", "--apply"]);
-        let inspected = evorch::inspect::run(
-            evorch::inspect::parse_args(
+        let inspected = evorch_offline::inspect::run(
+            evorch_offline::inspect::parse_args(
                 ["inspect", "--db", place.db.to_str().unwrap(), "storage"]
                     .into_iter()
                     .map(String::from),

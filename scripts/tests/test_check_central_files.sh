@@ -76,7 +76,7 @@ expect fail "a file outside every scope" "$central" --scope pr13 --files-from "$
 files crates/evorch/src/backfill.rs
 expect ok "17d owns the online backfill" "$central" --scope pr17d --files-from "$work/files"
 expect fail "17e does not own the online backfill" "$central" --scope pr17e --files-from "$work/files"
-files crates/evorch/src/maintenance.rs
+files crates/evorch-offline/src/maintenance.rs
 expect ok "17e owns the offline tool" "$central" --scope pr17e --files-from "$work/files"
 expect fail "17d does not own the offline tool" "$central" --scope pr17d --files-from "$work/files"
 

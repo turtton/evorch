@@ -12,7 +12,7 @@ Feature PRs of the migration never edit the shared registration. An
 | Shared DTOs | `workbench_protocol::operation` (operation id, state, view) and `workbench_protocol::management` (memory, improvement and evaluation identity, status, actions, denial reasons, `Present/Missing/Problem`). They are not operations of any namespace yet. |
 | Host | `Areas` has a placeholder service per namespace (`areas/<area>.rs`). `AreaHandles` also carries `credentials`, `reload_models`, `evaluations`, `evaluator` and `database`. Every command adapter takes the acceptance `HostCommandPermit`. Restart classification of an area's commands lives in `<area>_command_access` in its adapter. |
 | GUI | `core_client/features` has a placeholder feature per namespace; none is available, none draws or sends. |
-| CLI | `main.rs` only starts logging and calls `evorch::cli::dispatch`; each command has a module in `cli/` (`run`, `eval`, `reindex`, `backfill`, `maintenance`, `inspect`, `benchmark`). The online `backfill-events` has its own parser (`evorch::backfill`). Arguments and exit codes are unchanged. |
+| CLI | `main.rs` only starts logging and calls `evorch::cli::dispatch`; the commands that reach the core have a module in `cli/` (`run`, `eval`, `reindex`, `backfill`, `core_admin`); the local tools (`maintenance` but `backfill-events`, `inspect`, `eval clean`, `benchmark`) are handed to `evorch-offline` (`cli/offline.rs`, see "Stage 19b-C D2"). The online `backfill-events` has its own parser (`evorch::backfill`). Arguments and exit codes are unchanged. |
 | CI | `scripts/contract-test-filters.sh` registers the cache target `core_settings_cache`. The filter is a central file: a new cache target is registered by the integration PR that precedes its feature PR (nextest rejects a name that matches no binary, so that PR also adds a placeholder file for it). `scripts/central-files.txt`, `scripts/feature-scopes.txt`, `scripts/check-central-files.sh` and `scripts/ci-scope-gate.sh` keep a feature PR out of the central files, and the `scope-gate` job of `ci` runs that check on every PR. `scripts/check-core-client-refs.sh` keeps `core_client` from naming internal crates beyond its baseline, in every form Rust accepts: `crates/core-client-refs` reads each file with `syn` (run through `scripts/check-core-client-refs.sh`): `use` trees (groups, `as` aliases, `::crate::`, raw identifiers), paths in expressions, types, patterns and attributes, the tokens of macro invocations and definitions, and lexical scopes (a module or block that defines `storage` hides the crate there only; `::storage` always means the crate; macro metavariables are not crate names). It is a leaf crate with no workspace dependency, in the `support` test group; it adds one package to `Cargo.lock` (its dependencies `syn`, `proc-macro2` and `tempfile` are already locked). Limits: the macro scan is conservative (a token sequence that looks like a path from a crate counts, except the arguments of `stringify!`, `concat!` and the other text macros); a module in a file that is not `.rs` (`#[path]`, `include!`) is not followed; and it targets references written by mistake, not ones hidden on purpose. |
 
 ## Operations and the restart permit
@@ -561,7 +561,7 @@ code), and `evaluation.rs` uses it.
 |---|---|---|
 | An operation remembers the client that started it, from the connection and never from the request. When that client's last connection ends (an interrupt, a kill, a lost connection) the operation is cancelled like a requested cancel, at its next batch boundary, and a batch already in the writer commits first. No other client's operation is touched. A departure notice names the epoch of the client's connections that ended (`ConnectionEpoch`, #677) and the operation records the epoch it was accepted in, so a notice that reaches the area late, after the client connected again and started something, stops nothing newer | `MaintenanceArea::stop_on_disconnect`, `Running::owner`, `connections::ConnectionEpoch` | `crates/workbench-host/tests/maintenance_online.rs` (a notice held up past a reconnect stops neither a newer operation nor, wrongly, an older one), `crates/core-client-e2e/tests/maintenance_cli.rs` (CLI processes killed by SIGKILL and SIGINT against a core served over the Unix socket: one with the area held by a seam, one over the host `BootstrappedHost::open` builds, which is the production composition without a seam; the `evorch-core` binary itself is not started for maintenance, and the CLI process runs the CLI's own argument parser and `backfill`, not its `main`, because the core is found by a test socket) |
 | The CLI loops bounded operations (`--batch-rows` per batch, at most 10 million rows per operation) until nothing is left, `--max-rows` is spent or no progress is made | `online_maintenance::backfill` | `maintenance_cli` |
-| stderr gets a bounded number of progress lines (one for each of the first 16 batches, then one each time the batch count has doubled, and the last state of each bounded operation, which covers up to 10 million rows; a line states the totals so far, so a run prints about 16 + log2(batches) lines plus one for each further operation, never one per batch), stdout the JSON summary `{converted, undecodable, batches, reattributed, remaining}` exactly as the offline command printed it (`converted` counts the rows that could not be decoded too, as before; `undecodable` says how many of them); a failed task ends with exit code 1 | `online_maintenance::backfill`, `core_client::finish` | `maintenance_cli`, `crates/evorch/tests/maintenance_e2e.rs` |
+| stderr gets a bounded number of progress lines (one for each of the first 16 batches, then one each time the batch count has doubled, and the last state of each bounded operation, which covers up to 10 million rows; a line states the totals so far, so a run prints about 16 + log2(batches) lines plus one for each further operation, never one per batch), stdout the JSON summary `{converted, undecodable, batches, reattributed, remaining}` exactly as the offline command printed it (`converted` counts the rows that could not be decoded too, as before; `undecodable` says how many of them); a failed task ends with exit code 1 | `online_maintenance::backfill`, `core_client::finish` | `maintenance_cli`, `crates/evorch-offline/tests/maintenance_e2e.rs` |
 
 - `BackfillProgress` of the storage crate and the protocol's
   `MaintenanceProgress::BackfillEvents` gain `undecodable`, so the summary keeps
@@ -863,3 +863,73 @@ number at I-14 is v66). v62 (07b-1, #602) and v63 (07b-2, #603) are merged; v64
 was taken by 07b-2b (learning attempts). S0 and I-14 add none. A PR that needs a
 migration takes the next free number from the implementation, and at most one
 numbered migration PR waits to merge at a time.
+
+## Stage 19b-C D2: the local tools and the JS worker leave the CLI
+
+ADR 0045 §20 (19b-C, second half). The `evorch` CLI is a thin client of the core: its only workspace
+dependencies are `workbench-client`, `workbench-protocol`, `core-instance`, `core-launcher` and, for dev,
+`test-socket-dir`. `scripts/workbench-boundary-allowlist.txt` has **no entry** and the check fails if one comes back, together
+with its dependency or alone. A run of the repository (no metadata argument) reads only that file, found from
+the script's own root whatever the working directory, locked at zero; it does not accept
+`WORKBENCH_BOUNDARY_ALLOWLIST` or `WORKBENCH_BOUNDARY_ALLOWLIST_LOCK` (set, even empty, is an error with exit
+status 2). Only the fixture tests, which pass a metadata file, choose their own allowlist and `ratchet`. The
+GUI has none either.
+
+| Part | Where it runs now |
+|---|---|
+| `evorch run`, `eval run`/`eval report`, `reindex-threads`, `maintenance backfill-events`, `core ...` | the `evorch` CLI, a client of the core. `backfill-events` and `eval clean` are told apart in `cli::route` before the rest of `maintenance` and `eval`: `backfill-events` never falls back to the offline tool |
+| `maintenance` (all other commands), `inspect`, `eval clean`, `benchmark` | package `evorch-offline` (bin `evorch-offline`, lib `evorch_offline` for its integration tests). The CLI *replaces itself* with the `evorch-offline` beside it (`exec`), so arguments, standard streams, signals and the exit status are the original invocation's, and a lock the tool holds is the lock of the process the caller started: killing it releases the lock. The helper is found only beside the running executable: no `PATH` search, no shell, no embedded copy. A missing or unrunnable helper is a message on stderr and exit status 1; no core is started |
+| the `run_js` worker | package `evorch-js-worker` (bin only). No guard, no logging, no panic capture, no child process; stdin/stdout are JSON Lines only. The core and `evorch-offline` find it beside their own executable (`EVORCH_JS_WORKER` names the worker executable itself) |
+
+Process guard: the callers named by a distribution bundle are exactly the real core ELF (role `core`) and
+`evorch-offline` (role `offline`). The CLI binds nothing (it has no guarded child; the core it may start binds
+itself, and `evorch eval` run by the Evaluator is a child of the core's guard); the worker is a target.
+`valid_recipe` accepts the core-only sealed product and this product, nothing else
+(`process-guard/tests/delivery.rs`). A development build binds with `scripts/guard-artifact.sh bind-callers`
+(`scripts/guard-cargo.sh` does it for tests); a plain `cargo build -p evorch` no longer produces a working
+installation, because the helpers are other packages (see "Compatibility notes" (d)).
+
+### Compatibility notes
+
+Command names, arguments, output and exit statuses are unchanged (help 1, success 0, failure 1,
+`run --no-wait` waiting for input 3, Ctrl-C 130). What is different:
+
+- **(a) A broken guard bundle and an online command.** The CLI used to bind itself first and stopped with
+  `evorch: process guard bundle validation failed` (exit 1) before it read its command line. It binds nothing now:
+  it parses the command line, goes looking for a core, and the core (which binds itself) refuses to start under that
+  bundle. Fixed by `evorch-offline/tests/entrance_e2e.rs`: the real core under a bundle that does not match it
+  exits with `process guard bundle validation failed`, and `evorch run ...` under it prints
+  `cannot reach the evorch core (No such file or directory (os error 2)); evorch never works without it` on stderr,
+  nothing on stdout, exit status 1. A line the CLI refuses (`run --db x`) is refused with its usual message whatever the
+  bundle. The tools keep the old behaviour: `evorch-offline` with a missing or mismatching bundle prints
+  `evorch: process guard bundle validation failed` and exits 1 before it opens anything.
+- **(b) Panic capture.** The CLI no longer installs `runtime::panic_capture`; `evorch-offline` (which runs agents for
+  `benchmark`) does.
+- **(c) `EVORCH_JS_WORKER` and `evorch js-worker`.** The variable names the worker executable
+  (`evorch-js-worker`), run with no arguments; a CLI is not accepted in its place. The `evorch js-worker`
+  subcommand is gone.
+- **(d) Development builds.** `cargo run -p evorch -- benchmark ...` and every other local tool need the sibling
+  built and placed: `cargo build -p evorch -p evorch-offline -p evorch-js-worker` (and `-p evorch-core` for the
+  core), then `bind-callers` on Linux; run `target/debug/evorch`. `docs/benchmark.md` has the commands.
+- **(e) Messages.** Where no JS worker can be found the error no longer tells the user to put the evorch CLI there: it
+  names `evorch-js-worker`, the place it was looked for and `EVORCH_JS_WORKER`. Tool descriptions, schemas and
+  results of `run_js` do not name the worker; this note is about the diagnostic only.
+
+Prompt cache: nothing sent to a provider changes (history, tool names, descriptions, schemas and their order,
+settings, affinity key). The worker's location appears in no request. No new cache boundary.
+
+### Tests
+
+The tests moved with the code. `crates/evorch-offline/tests/{maintenance,inspect,lane_inspect,benchmark}_e2e.rs` are
+the former `evorch` tests of those names (the online `backfill-events` parser test stayed in
+`crates/evorch/tests/backfill_e2e.rs`); `crates/evorch-js-worker/tests/run_js_e2e.rs` is the former
+`run_js_e2e` (its test about the CLI under a bundle became the entrance tests). The entrance tests,
+`crates/evorch-offline/tests/entrance_e2e.rs`, lay out an installation (the real `evorch`, `evorch-offline` and the
+guard bundle) and show what only the entrance can: the helper is found beside the CLI and not through `PATH`, a
+missing or unrunnable helper fails, output and exit status are the helper's, the CLI replaces itself (the process the
+caller kills is `evorch-offline`, and its lease is released), the usage of `eval clean` equals the CLI's, and the
+helper refuses a missing or mismatching bundle before it does anything. They need two executables of another
+package: `EVORCH_ENTRANCE_CLI_EXE` and `EVORCH_ENTRANCE_CORE_EXE`, which `scripts/guard-cargo.sh` exports from the
+build metadata of the run; **an unset variable fails the tests, it never skips them.** The B3 matrix
+(`core_sigkill`) uses `EVORCH_B3_CLI_EXE` (the real `evorch eval run`, a child of the core's guard, no bundle) and
+`EVORCH_B3_JS_WORKER_EXE` (the worker, a single process with no child).

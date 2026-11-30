@@ -102,7 +102,7 @@ cargo run -q -p evorch -- inspect events --around <unix-ns> [--window-ms 5000]
   - runtime の振る舞い: `crates/runtime/tests/`（例: `identical_tool_calls.rs` はスクリプト化した `ChatResponse` で AgentLoop を動かす）
   - CLI の e2e: `crates/evorch/tests/headless_e2e.rs`（mock-openai を使う）
   - GUI: `crates/gui/tests/` の headless テスト
-  - 候補と store の経路: `crates/evorch/tests/inspect_e2e.rs`
+  - 候補と store の経路: `crates/evorch-offline/tests/inspect_e2e.rs`
 - テストの書き方は test-policy skill に従う。固定 sleep は使わない。
 - 変更は worktree と PR で行う。push の前に `cargo clippy --workspace --all-targets -- -D warnings` と `scripts/check-cache-contracts.sh` を通す。
 - 直したら、GUI で候補を Reviewed にする（`evorch inspect` は書き込まない）。

@@ -2461,27 +2461,15 @@ dependencies = [
 name = "evorch"
 version = "0.1.0"
 dependencies = [
- "agents",
  "async-trait",
- "config",
  "core-instance",
  "core-launcher",
- "eval",
- "event-bus",
- "js-engine",
- "mock-openai",
- "routing",
- "runtime",
- "rusqlite",
- "sandbox",
+ "libc",
  "serde",
  "serde_json",
- "storage",
  "tempfile",
- "test-support",
  "thiserror 2.0.18",
  "tokio",
- "tools",
  "tracing-subscriber",
  "uuid",
  "workbench-client",
@@ -2531,6 +2519,49 @@ dependencies = [
  "workbench-host",
  "workbench-protocol",
  "workbench-web",
+ "workspace-state",
+]
+
+[[package]]
+name = "evorch-js-worker"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "config",
+ "event-bus",
+ "js-engine",
+ "sandbox",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tools",
+]
+
+[[package]]
+name = "evorch-offline"
+version = "0.1.0"
+dependencies = [
+ "agents",
+ "async-trait",
+ "config",
+ "core-instance",
+ "eval",
+ "event-bus",
+ "libc",
+ "mock-openai",
+ "routing",
+ "runtime",
+ "rusqlite",
+ "sandbox",
+ "serde",
+ "serde_json",
+ "storage",
+ "tempfile",
+ "test-socket-dir",
+ "test-support",
+ "tokio",
+ "tools",
+ "tracing-subscriber",
  "workspace-state",
 ]
 

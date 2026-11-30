@@ -182,13 +182,13 @@ pub async fn owner(cell: &str, root: &Path, peer: &Path, socket: &Path) -> io::R
             )
             .with_spawn_ledger(ledger);
             if cell == "js_direct_t" {
-                let cli = std::env::var_os("EVORCH_B3_CLI_EXE")
-                    .ok_or_else(|| io::Error::other("EVORCH_B3_CLI_EXE required"))?;
+                let worker = std::env::var_os("EVORCH_B3_JS_WORKER_EXE")
+                    .ok_or_else(|| io::Error::other("EVORCH_B3_JS_WORKER_EXE required"))?;
                 executor
                     .register(Arc::new(RunJs::with_launcher(WorkerLauncher::injected(
                         direct,
-                        cli.into(),
-                        vec!["js-worker".into()],
+                        worker.into(),
+                        Vec::new(),
                     ))))
                     .map_err(error)?;
             }

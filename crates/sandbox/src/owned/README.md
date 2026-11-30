@@ -222,8 +222,9 @@ descriptors 0, 1 and 2 closed starts the representative selections (all pipes,
 - Applications bind the installed sibling bundle (not the inherited env), before
   logging/config/runtime. Core planned entry first physically adopts handoff FDs.
   Core --describe-handoff/--print-renderer-helper require binding; help/version
-  remain usable without it. js-worker is a target, not an owning entry, and skips
-  binding before logging. A rebuilt development app must be rebound using
+  remain usable without it. The thin `evorch` CLI binds nothing (it has no guarded child) and
+  `evorch-offline` binds role `offline` first; the js-worker (`evorch-js-worker`) is a target,
+  not an owning entry, and never binds. A rebuilt development app must be rebound using
   scripts/guard-artifact.sh bind-callers (or scripts/guard-cargo.sh).
 
 ## B2b non-PTY caller inventory (audited at base 794fa1ed)

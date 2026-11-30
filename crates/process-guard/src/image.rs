@@ -71,9 +71,26 @@ fn valid_recipe(b: &Bundle) -> bool {
     (packages == set(&["evorch-core", "process-guard"])
         && bins == set(&["evorch-core", "evorch-process-guard"])
         && roles == set(&["core"]))
-        || (packages == set(&["evorch", "evorch-core", "process-guard"])
-            && bins == set(&["evorch", "evorch-core", "evorch-process-guard"])
-            && roles == set(&["cli", "core"]))
+        // The shipped product: the thin CLI (`evorch`) and the JS worker are built and installed
+        // beside the callers, but they are not callers (neither binds); the core and the offline
+        // tool bind themselves, and only they are named in the bundle.
+        || (packages
+            == set(&[
+                "evorch",
+                "evorch-core",
+                "evorch-js-worker",
+                "evorch-offline",
+                "process-guard",
+            ])
+            && bins
+                == set(&[
+                    "evorch",
+                    "evorch-core",
+                    "evorch-js-worker",
+                    "evorch-offline",
+                    "evorch-process-guard",
+                ])
+            && roles == set(&["core", "offline"]))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelperReceipt {
