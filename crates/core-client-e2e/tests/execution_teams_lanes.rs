@@ -742,24 +742,25 @@ impl Desktop {
         self.flush().await;
     }
 
-    /// Brings the dock tab named `label` forward with a press near its start: a tab bar wider
-    /// than its leaf clips the tabs at its end, so a tab's centre may lie outside the window.
-    async fn click_tab(&mut self, label: &str) {
-        let rect = self.harness.get_by_label(label).rect();
-        let pos = egui::pos2(
-            (rect.left() + 10.0).min(Self::window().right() - 1.0),
-            rect.center().y,
-        );
-        self.harness.hover_at(pos);
-        for pressed in [true, false] {
-            self.harness.event(egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-        }
-        self.flush().await;
+    /// Brings the dock tab `name` forward from ⚙ → Panels. The right-hand tab bar is wider
+    /// than its column, which clips the tabs at its end: a tab there is not on screen to press.
+    async fn open_panel(&mut self, name: &str) {
+        self.click("⚙").await;
+        self.click("Panels").await;
+        // A feature's entry carries its icon before its name; its tab is named "<name> tab".
+        self.press(|d| {
+            d.harness
+                .query_all_by_label_contains(name)
+                .find(|node| {
+                    node.accesskit_node()
+                        .label()
+                        .is_some_and(|label| label.ends_with(name))
+                })
+                .unwrap_or_else(|| panic!("no Panels entry {name}"))
+                .rect()
+                .center()
+        })
+        .await;
     }
 
     async fn click_button(&mut self, label: &str) {
@@ -2117,9 +2118,10 @@ async fn the_conversation_controls_stay_in_view_beside_a_screenful_of_features()
     desktop.until(|d| d.shows_part("criterion 7")).await;
     // Folded again, the details leave the conversation's controls where they were.
     desktop.click("Hide goal details").await;
-    // Teams waits behind Subagents; its tab brings the long task list forward. The subagents'
-    // count widens the Subagents tab's title, which pushes Teams to the tab bar's edge.
-    desktop.click_tab("Teams tab").await;
+    // Teams waits behind Subagents; its Panels entry brings the long task list forward. The
+    // tabs between and the subagents' count widen the tab bar, which pushes Teams past the
+    // window's edge.
+    desktop.open_panel("Teams").await;
     desktop.until(|d| d.shows("task-000")).await;
     let in_window = |d: &Desktop, control: &str| {
         d.harness
