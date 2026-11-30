@@ -550,6 +550,30 @@ impl MaintenanceGuard {
 }
 
 #[cfg(test)]
+fn run_isolated_test(name: &str, body: impl FnOnce()) {
+    const CHILD_TEST: &str = "EVORCH_CORE_INSTANCE_ISOLATED_TEST";
+    const COMPLETED: &str = "evorch isolated test body completed";
+    if std::env::var(CHILD_TEST).ok().as_deref() == Some(name) {
+        body();
+        println!("{COMPLETED}");
+        return;
+    }
+
+    // A sibling's fork inherits even CLOEXEC descriptors until exec and can
+    // prolong a dropped lock's OFD. The child also has its own umask.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD_TEST, name)
+        .output()
+        .unwrap();
+    // libtest exits successfully even if an incorrect filter ran no tests.
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(COMPLETED),
+        "{name}: {output:?}"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -558,6 +582,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_private_socket_is_created_owner_only_whatever_the_umask() {
+        run_isolated_test(
+            "tests::a_private_socket_is_created_owner_only_whatever_the_umask",
+            check_private_socket_with_empty_umask,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_private_socket_with_empty_umask() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s");
         let previous = rustix::process::umask(rustix::fs::Mode::empty());
@@ -585,6 +617,13 @@ mod tests {
 
     #[test]
     fn a_running_or_starting_core_is_refused_by_both_modes_and_blocks_a_new_one() {
+        run_isolated_test(
+            "tests::a_running_or_starting_core_is_refused_by_both_modes_and_blocks_a_new_one",
+            check_maintenance_lock_reacquisition,
+        );
+    }
+
+    fn check_maintenance_lock_reacquisition() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let config = ConfigIdentity::new(dir.path()).unwrap();
