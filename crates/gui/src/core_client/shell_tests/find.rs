@@ -37,10 +37,30 @@ fn screen_with_cache(
     screen
 }
 
+/// The modifiers the window reports for the find chord: Ctrl, where egui also sets `command`.
+fn ctrl() -> Modifiers {
+    Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    }
+}
+
+/// The modifiers the window reports for the find chord on macOS: Cmd.
+fn cmd() -> Modifiers {
+    Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..Modifiers::NONE
+    }
+}
+
 fn open(screen: &mut Screen) {
-    screen
-        .harness
-        .key_press_modifiers(Modifiers::COMMAND, Key::F);
+    open_with(screen, ctrl());
+}
+
+fn open_with(screen: &mut Screen, modifiers: Modifiers) {
+    screen.harness.key_press_modifiers(modifiers, Key::F);
     screen.harness.run_steps(3);
 }
 
@@ -498,6 +518,73 @@ fn scrolling_to_a_hit_near_the_top_does_not_read_older_pages_by_itself() {
     );
 }
 
+// Given: a search that scrolled to a hit near the top, and Esc, and the view back at the end
+// When: the person drags the scroll bar (which lies outside the content) up to the start
+// Then: the older page is read: the search's hold ends with the person's own scrolling, also by
+//       the bar
+#[test]
+fn dragging_the_scroll_bar_to_the_top_after_a_search_reads_older_pages() {
+    let mut screen = screen_with_cache(long_thread(30, &[(2, "with a rare-top-token")]), |cache| {
+        cache
+            .older
+            .insert("thr-1".into(), Some(PageCursor::new("c1").unwrap()));
+    });
+    screen.harness.run_steps(4);
+    open(&mut screen);
+    type_query(&mut screen, "rare-top-token");
+    assert_eq!(older_reads(&frames(&mut screen)), 0);
+    press(&mut screen, Modifiers::NONE, Key::Escape);
+    screen
+        .harness
+        .get_by_label_contains("entry-29")
+        .scroll_to_me();
+    screen.harness.run_steps(6);
+    assert_eq!(
+        older_reads(&frames(&mut screen)),
+        0,
+        "the search's hold stays"
+    );
+
+    let bar = screen
+        .harness
+        .query_all_by_role(egui::accesskit::Role::ScrollBar)
+        .next()
+        .expect("the transcript's scroll bar")
+        .rect();
+    let x = bar.center().x;
+    let grip = egui::pos2(x, bar.bottom() - 10.0);
+    screen.harness.event(egui::Event::PointerMoved(grip));
+    screen.harness.run_steps(2);
+    screen.harness.event(egui::Event::PointerButton {
+        pos: grip,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    screen.harness.run_steps(2);
+    let mut reads = 0;
+    for step in 1..=10 {
+        let y = grip.y + (bar.top() + 2.0 - grip.y) * step as f32 / 10.0;
+        screen
+            .harness
+            .event(egui::Event::PointerMoved(egui::pos2(x, y)));
+        screen.harness.run_steps(2);
+        reads += older_reads(&screen.settle());
+    }
+    screen.harness.event(egui::Event::PointerButton {
+        pos: egui::pos2(x, bar.top() + 2.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    reads += older_reads(&frames(&mut screen));
+    assert!(
+        window().contains_rect(screen.harness.get_by_label_contains("entry-00").rect()),
+        "the bar took the view to the start"
+    );
+    assert_eq!(reads, 1, "the older page is read once the person scrolls");
+}
+
 // Given: a reply that is being composed, with a hit in the preview shown
 // When: the text is typed, the preview grows with another hit, and then the reply is committed
 // Then: the hits in the preview are counted and painted; the commit does not count them twice
@@ -919,7 +1006,7 @@ fn ctrl_f_is_left_to_a_terminal_that_has_the_keyboard() {
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: Modifiers::COMMAND,
+            modifiers: ctrl(),
         }],
         ..egui::RawInput::default()
     };
@@ -957,7 +1044,7 @@ fn ctrl_f_is_left_to_a_terminal_that_has_the_keyboard() {
 fn serve_page(
     screen: &mut Screen,
     renderer: &mut english_panes::Renderer,
-    inputs: &mut Vec<(String, String)>,
+    inputs: &mut Vec<(String, serde_json::Value)>,
 ) {
     screen.serve(&mut |shared, action| {
         if let Action::Feature(FeatureAction {
@@ -973,16 +1060,16 @@ fn serve_page(
         }) = &action
             && method.starts_with("Input.")
         {
-            inputs.push((method.clone(), params.to_string()));
+            inputs.push((method.clone(), params.clone()));
         }
         renderer.serve(shared, action);
     });
 }
 
 // Given: a preview page that the person clicked, so that it has the keyboard
-// When: Ctrl+F is pressed
-// Then: the key reaches the page as a key press, and the bar does not open; once the cursor is
-//       back in the composer the same key opens the bar
+// When: Ctrl+F (and Cmd+F, as macOS reports it) is pressed
+// Then: the key reaches the page as a raw key press of F with the Ctrl (or Meta) bit, and the bar
+//       does not open; once the cursor is back in the composer the same key opens the bar
 #[test]
 fn ctrl_f_is_left_to_a_preview_page_that_has_the_keyboard() {
     let mut screen = screen(SIZE);
@@ -1008,23 +1095,27 @@ fn ctrl_f_is_left_to_a_preview_page_that_has_the_keyboard() {
         crate::core_client::features::browser::page_has_focus(&screen.harness.ctx),
         "a click on the page gives it the keyboard"
     );
-    inputs.clear();
-
-    open(&mut screen);
-    serve_page(&mut screen, &mut renderer, &mut inputs);
-    assert!(!find(&screen).is_open(), "the page keeps its Ctrl+F");
-    assert!(
-        inputs
-            .iter()
-            .any(|(method, params)| method == "Input.dispatchKeyEvent" && params.contains("KeyF")),
-        "the page was sent the key: {inputs:?}"
-    );
+    for (chord, bit) in [(ctrl(), 2), (cmd(), 4)] {
+        inputs.clear();
+        open_with(&mut screen, chord);
+        serve_page(&mut screen, &mut renderer, &mut inputs);
+        assert!(!find(&screen).is_open(), "the page keeps its find chord");
+        assert!(
+            inputs.iter().any(|(method, params)| {
+                method == "Input.dispatchKeyEvent"
+                    && params["type"] == "rawKeyDown"
+                    && params["code"] == "KeyF"
+                    && params["modifiers"] == bit
+            }),
+            "the page was sent the chord with its modifier bit {bit}: {inputs:?}"
+        );
+    }
 
     shell::focus(&mut screen.harness.state_mut().dock, CoreTab::Conversation);
     screen.harness.run_steps(3);
     screen.harness.get_by_label("Message").focus();
     screen.harness.run_steps(3);
-    open(&mut screen);
+    open_with(&mut screen, cmd());
     assert!(
         find(&screen).is_open(),
         "once the page lost the keyboard the bar opens"

@@ -405,6 +405,11 @@ impl Cache {
         self.body_failed.insert(id.into());
     }
 
+    /// A read of the body `id` that failed is made again: it is on its way once more.
+    pub fn body_retrying(&mut self, id: &str) {
+        self.body_failed.remove(id);
+    }
+
     /// The body `id` is on its way: asked for, and neither read nor failed.
     pub fn body_in_flight(&self, id: &str) -> bool {
         !self.bodies.contains_key(id) && !self.body_failed.contains(id)
@@ -574,6 +579,22 @@ fn messages_key_in_page(message: &CommittedMessage, page: &[CommittedMessage]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: a body that is asked for
+    // When: its read fails, is tried again, and succeeds
+    // Then: it is on its way, not while it is failed, on its way again during the retry, and not
+    //       once it is read
+    #[test]
+    fn a_body_is_in_flight_until_it_fails_and_again_while_it_is_retried() {
+        let mut cache = Cache::default();
+        assert!(cache.body_in_flight("b"));
+        cache.body_failed("b");
+        assert!(!cache.body_in_flight("b"));
+        cache.body_retrying("b");
+        assert!(cache.body_in_flight("b"));
+        cache.body_read("b", "text".into());
+        assert!(!cache.body_in_flight("b"));
+    }
     use workbench_protocol::{
         namespaces::ConversationEvent,
         wire::{InstanceEpoch, Revision, Sequence},

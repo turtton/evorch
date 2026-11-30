@@ -329,6 +329,8 @@ pub(super) fn render_transcript(
     // search's doing, not the person's, so it reads nothing by itself (Enter on the last hit
     // does) until the person scrolls or presses in the transcript, also after the bar closed.
     let hold = ui.make_persistent_id(salt).with("find-held");
+    // The whole of the area, where the scroll bar is too.
+    let area = ui.available_rect_before_wrap();
     let held_before = ui.data(|data| data.get_temp::<bool>(hold)) == Some(true);
     let mut view = ViewAnchor {
         previous: before.clone().and_then(|(anchor, _)| anchor),
@@ -476,7 +478,7 @@ pub(super) fn render_transcript(
         input
             .pointer
             .hover_pos()
-            .is_some_and(|at| output.inner_rect.contains(at))
+            .is_some_and(|at| area.contains(at))
             && (input.pointer.any_down()
                 || input
                     .raw
