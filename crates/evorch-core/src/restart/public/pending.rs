@@ -1,8 +1,13 @@
 //! Single owner of the post-audit, pre-admission operation. Observations can
 //! be refreshed; the resolver argv is consumed exactly once.
-use super::{local::CommandPlan, resolver::ResolveError, *};
+use super::{
+    local::{CommandPlan, protocol_mismatch_text},
+    resolver::ResolveError,
+    *,
+};
+use core_launcher::handoff::ProtocolMismatch;
 use runtime::quiesce::HostCommandPermit;
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
 const POST_RESOLVE_OBSERVATION_BUDGET: Duration = Duration::from_secs(10);
@@ -77,20 +82,23 @@ enum ResolutionFailure {
     LedgerUnavailable,
     ChildReapUnconfirmed,
     Catalog,
-    Target,
+    Target(Option<ProtocolMismatch>),
     Admission,
 }
 impl ResolutionFailure {
-    fn reason(&self) -> &'static str {
-        match self {
+    fn reason(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Command(error) => error.reason(),
             Self::ShutdownOrStop => "cancelled",
             Self::LedgerUnavailable => "resolver child ledger unavailable",
             Self::ChildReapUnconfirmed => CHILD_REAP_REFUSAL,
             Self::Catalog => "target catalog changed or unavailable",
-            Self::Target => "target executable or handoff format incompatible",
+            Self::Target(None) => "target executable or handoff format incompatible",
+            Self::Target(Some(mismatch)) => {
+                return Cow::Owned(protocol_mismatch_text(*mismatch));
+            }
             Self::Admission => "restart admission changed or could not be confirmed",
-        }
+        })
     }
     fn outcome(&self) -> AdminOutcome {
         match self {
@@ -137,10 +145,11 @@ impl PublicRestartCoordinator {
         let (id, target, mapping) = match decision {
             Ok(promoted) => promoted,
             Err(failure) => {
-                // Only bounded static reasons; no process output, paths or argv.
+                // Only bounded reasons (static, or two protocol numbers); no
+                // process output, paths or argv.
                 tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET,
                     operation = %binding.operation_id.as_str(), target_id = %binding.target_id.as_str(),
-                    reason = failure.reason(), "restart resolver did not reach preparation");
+                    reason = %failure.reason(), "restart resolver did not reach preparation");
                 let outcome = failure.outcome();
                 result.send_modify(|update| {
                     update.finished = Some(ResolutionCompletion::Complete(outcome))
@@ -210,7 +219,8 @@ impl PublicRestartCoordinator {
         if *cancel.borrow() {
             return Err(ResolutionFailure::ShutdownOrStop);
         }
-        let target = target.map_err(|_| ResolutionFailure::Target)?;
+        let target =
+            target.map_err(|error| ResolutionFailure::Target(ProtocolMismatch::of(&error)))?;
         let deadline = Instant::now() + POST_RESOLVE_OBSERVATION_BUDGET;
         let admitted = tokio::select! {
             biased;

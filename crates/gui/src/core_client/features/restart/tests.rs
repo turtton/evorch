@@ -132,3 +132,58 @@ fn the_panel_and_its_confirmation_read_in_english() {
     assert!(window.query_by_label("Restart now").is_none());
     assert!(window.query_by_label("Restart core…").is_some());
 }
+
+#[test]
+fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
+    use crate::core_client::features::FeatureRequest;
+    use workbench_protocol::errors::{ErrorCode, RetryAdvice};
+    const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required to use this target.";
+    let mut feature = RestartFeature::default();
+    feature.reply(1, targets());
+    feature.reply(2, status());
+    let mut window = window(feature);
+    window.run_steps(2);
+    window.get_by_label("Restart core…").click();
+    window.run_steps(2);
+    window.get_by_label("Restart now").click();
+    window.run_steps(2);
+    let sent: Vec<u64> = window
+        .state()
+        .frame
+        .actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action.request,
+                FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
+                    RestartCommand::Request(_)
+                )))
+            )
+        })
+        .map(|action| action.tag)
+        .collect();
+    assert_eq!(sent.len(), 1, "the confirmed restart is sent once");
+
+    window.state_mut().frame.actions.clear();
+    window.state_mut().feature.reply(
+        sent[0],
+        FeatureReply::Command(Err(FeatureError::new(NOTICE)
+            .with_code(ErrorCode::InvalidRequest)
+            .with_retry(RetryAdvice::Never))),
+    );
+    window.run_steps(3);
+
+    assert!(window.query_by_label(NOTICE).is_some());
+    assert_english(&window);
+    assert!(!window.state().feature.panel.restart_in_flight());
+    assert!(
+        window.state().frame.actions.iter().all(|action| !matches!(
+            action.request,
+            FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
+                RestartCommand::Request(_)
+            )))
+        )),
+        "a refused restart is not sent again by itself"
+    );
+    assert!(window.query_by_label("Restart core…").is_some());
+}

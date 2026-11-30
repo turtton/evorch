@@ -464,6 +464,35 @@ async fn listing_neither_probes_targets_nor_exposes_local_paths() {
 }
 
 #[tokio::test]
+async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
+    for (target, expected) in [
+        (
+            3,
+            "Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required to use this target.",
+        ),
+        (
+            0,
+            "restart target executable or handoff format is incompatible",
+        ),
+    ] {
+        let f = Fixture::new().await;
+        // protocol 0 is a broken description, not a version difference.
+        f.describe_target_protocol(target);
+        let failure = result(&f, f.request("protocol-mismatch").await)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::InvalidRequest);
+        assert_eq!(failure.retry, RetryAdvice::Never);
+        assert!(failure.message.starts_with(expected), "{}", failure.message);
+        for leaked in [f.root().to_str().unwrap(), "target.sh", "/bin/sh"] {
+            assert!(!failure.message.contains(leaked), "{}", failure.message);
+        }
+        f.assert_running_untouched();
+        f.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn public_cancel_checks_revision_and_existing_capture_boundary() {
     use core_launcher::handoff::{
         ProbeLimits,

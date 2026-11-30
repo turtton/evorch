@@ -460,6 +460,18 @@ impl Fixture {
             services,
         }
     }
+    /// Make the described target claim another workbench protocol than the
+    /// running core's (1). It stays a valid description.
+    pub fn describe_target_protocol(&self, protocol: u32) {
+        let path = self.root().join("target.sh");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"protocol\":1"));
+        std::fs::write(
+            path,
+            text.replace("\"protocol\":1", &format!("\"protocol\":{protocol}")),
+        )
+        .unwrap();
+    }
     pub fn root(&self) -> &std::path::Path {
         self.dir.path()
     }

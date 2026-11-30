@@ -2,7 +2,7 @@
 use super::*;
 use config::RestartTargetConfig;
 use core_launcher::handoff::{
-    ProbeLimits,
+    ProbeLimits, ProtocolMismatch,
     targets::{RestartTarget, TargetRequirements, TargetSelection},
 };
 use std::{
@@ -138,16 +138,24 @@ impl LocalTargets {
         )
         .await
         .map(|target| TargetPlan::Fixed(Box::new(target)))
-        .map_err(|_| incompatible(self.requirements.restart, self.requirements.snapshot))
+        .map_err(|error| {
+            incompatible(
+                &error,
+                self.requirements.restart,
+                self.requirements.snapshot,
+            )
+        })
     }
 
+    /// The cause stays an `io::Error`: the resolver path only logs it, since
+    /// the request was already acknowledged.
     pub(super) async fn preflight_resolved(
         &self,
         binding: &RestartBinding,
         plan: &CommandPlan,
         output: &Path,
         cancel: impl Future<Output = ()>,
-    ) -> Result<RestartTarget, AdminFailure> {
+    ) -> io::Result<RestartTarget> {
         let path = output.join(&plan.suffix);
         RestartTarget::preflight_resolved(
             TargetSelection {
@@ -162,7 +170,6 @@ impl LocalTargets {
             cancel,
         )
         .await
-        .map_err(|_| incompatible(self.requirements.restart, self.requirements.snapshot))
     }
 
     fn requirements(&self) -> TargetRequirements<'_> {
@@ -205,7 +212,19 @@ impl LocalTargets {
     }
 }
 
-fn incompatible(restart_format: u32, snapshot_format: u32) -> AdminFailure {
+/// Only the two protocol numbers are shown; the error's own text, which may
+/// describe a path or probe output, never is.
+pub(super) fn protocol_mismatch_text(mismatch: ProtocolMismatch) -> String {
+    format!(
+        "Workbench protocol mismatch: running core v{}, restart target v{}. A cold restart is required to use this target.",
+        mismatch.required, mismatch.target
+    )
+}
+
+fn incompatible(cause: &io::Error, restart_format: u32, snapshot_format: u32) -> AdminFailure {
+    if let Some(mismatch) = ProtocolMismatch::of(cause) {
+        return error(ErrorCode::InvalidRequest, &protocol_mismatch_text(mismatch));
+    }
     error(
         ErrorCode::InvalidRequest,
         &format!(
