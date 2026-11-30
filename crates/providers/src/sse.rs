@@ -113,21 +113,32 @@ impl SseParser {
     /// [`SseParseError`] を返します。エラー時、当該の行はバッファから取り除かれた
     /// 状態になります。
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
-        self.buffer.extend_from_slice(chunk);
+        // 処理中は `process_line(&mut self, ..)` と行のスライスを両立させるため、
+        // バッファを一時的に取り出す。消費済みの先頭は行ごとに drain せず、
+        // 消費位置 `start` だけを進めて最後に 1 回だけ詰める。
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        loop {
-            let Some(offset) = self.buffer[self.scanned..].iter().position(|&b| b == b'\n') else {
-                self.scanned = self.buffer.len();
-                break;
-            };
-            let pos = self.scanned + offset;
-            // \n 込みで取り出し、行本体だけを処理に渡す
-            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
-            self.scanned = 0;
+        let mut start = 0;
+        let mut from = self.scanned;
+        let mut outcome = Ok(());
+        while let Some(offset) = buffer[from..].iter().position(|&b| b == b'\n') {
+            let pos = from + offset;
+            // \n 込みの行を消費済みにし、行本体だけを処理に渡す
+            let line = &buffer[start..=pos];
+            start = pos + 1;
+            from = start;
             self.block_bytes = self.block_bytes.saturating_add(line.len());
-            self.process_line(&line[..line.len() - 1], &mut frames)?;
+            if let Err(error) = self.process_line(&line[..line.len() - 1], &mut frames) {
+                outcome = Err(error);
+                break;
+            }
         }
-        Ok(frames)
+        buffer.drain(..start);
+        // エラー時は当該の行までが取り除かれ、残りは次回の先頭から走査し直す
+        self.scanned = if outcome.is_ok() { buffer.len() } else { 0 };
+        self.buffer = buffer;
+        outcome.map(|()| frames)
     }
 
     /// ストリームの終端を通知し、未確定の残りを最終フレームとして返します。
@@ -629,6 +640,25 @@ mod tests {
             [SseFrame {
                 event: None,
                 data: "ok".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn lines_after_an_invalid_line_in_the_same_chunk_survive_the_error() {
+        // Given: 同一チャンクに 正常な行・不正な行・正常な行・未完結の行 が並ぶ
+        let mut parser = SseParser::new();
+        // When: feed する(2 行目で失敗する)
+        let result = parser.feed(b"data: a\ndata: \xff\ndata: b\ndata: c");
+        // Then: エラーになり、不正な行までは取り除かれ、後続の行と未完結の行は残る
+        assert!(result.is_err());
+        let mut frames = parser.feed(b"\n\n").unwrap();
+        frames.extend(parser.finish().unwrap());
+        assert_eq!(
+            frames,
+            [SseFrame {
+                event: None,
+                data: "a\nb\nc".into()
             }]
         );
     }
