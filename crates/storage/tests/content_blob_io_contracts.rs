@@ -170,7 +170,12 @@ const C_GC: u64 = 24;
 const V85_SCHEMA_FRAMES: u64 = 11;
 // v86 upgrades restart headers and pre-populates the persistent DB identity.
 const V86_RESTART_FRAMES: u64 = 12;
-const MIGRATION_FRAMES: u64 = V86_RESTART_FRAMES
+// v87 swaps the usage ledger's parent index for one that also holds the child run. On this
+// test's empty ledger the drop and create add 3 frames to the full-chain probe (866 against
+// the 863 the budget summed to before it) and no VM steps that follow the rows; reserve 4.
+const V87_PARENT_INDEX_FRAMES: u64 = 4;
+const MIGRATION_FRAMES: u64 = V87_PARENT_INDEX_FRAMES
+    + V86_RESTART_FRAMES
     + V85_SCHEMA_FRAMES
     + 8
     + 9
@@ -436,6 +441,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v87.sql"),
                     include_str!("../undo/undo_v86.sql"),
                     include_str!("../undo/undo_v85.sql"),
                     include_str!("../undo/undo_v84.sql"),
@@ -555,6 +561,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v87.sql"),
                 include_str!("../undo/undo_v86.sql"),
                 include_str!("../undo/undo_v85.sql"),
                 include_str!("../undo/undo_v84.sql"),
