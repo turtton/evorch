@@ -161,8 +161,10 @@ impl Inner {
         self.start_locked(state, key, interests)
     }
 
-    /// [`Self::start_or_join`] when `wanted` still holds. It is judged under the state lock that
-    /// registers the flight, so nothing can change between the judgement and the start.
+    /// [`Self::start_or_join`], except that a flight is *started* only while `wanted` holds. It
+    /// is judged under the state lock that registers the flight, so nothing can change between
+    /// the judgement and the start. A flight that is already under way is always joined: it
+    /// can still take the interests, and what it serves is not fetched again.
     pub(crate) fn start_if(
         self: &Arc<Self>,
         key: PullRequestKey,
@@ -170,7 +172,7 @@ impl Inner {
         wanted: impl FnOnce(&State) -> bool,
     ) -> Option<Arc<Flight>> {
         let state = self.lock();
-        if !wanted(&state) {
+        if !state.flights.contains_key(&key) && !wanted(&state) {
             return None;
         }
         Some(self.start_locked(state, key, interests))

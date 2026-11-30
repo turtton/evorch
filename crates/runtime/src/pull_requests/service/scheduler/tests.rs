@@ -482,6 +482,55 @@ async fn a_round_does_not_start_a_fetch_that_was_served_since_it_decided() {
     assert_eq!(process.source.calls().len(), 2);
 }
 
+// The fetch that met the refresh is still taking its delivery targets: the round, which decided
+// before it, joins it instead of dropping its own threads.
+#[tokio::test(start_paused = true)]
+async fn a_round_joins_the_flight_that_met_its_request_while_it_can_still_take_targets() {
+    let world = World::new();
+    let process = manual_process(&world).await;
+    let inner = process.service.inner();
+    process.link_directly("a", 1);
+    process.link_directly("b", 1);
+    let first_answer = process.source.push_gate(&key(1));
+    inner.round().await;
+    let first = current_flight(inner).unwrap();
+    finish_fetch(&first, first_answer).await;
+    process.service.refresh("a").await.unwrap();
+    let path = world.dir.path().to_path_buf();
+    process
+        .environment
+        .set_resolution(CheckoutResolution::Found(Checkout {
+            path,
+            head_sha: "b".repeat(40),
+            remote: "origin".into(),
+        }));
+
+    let (decided, start) = pause_at(inner, Stage::StartPlanned);
+    let round = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.round().await }
+    });
+    decided.await.unwrap();
+    let review_answer = process.source.push_gate(&key(1));
+    let review = review(&process, "b");
+    review_answer.arrived().await;
+    let second = current_flight(inner).unwrap();
+    start.send(()).unwrap();
+    round.await.unwrap();
+    assert!(Arc::ptr_eq(&second, &current_flight(inner).unwrap()));
+    review_answer.release_ok(merged());
+    wait_for_merged(&second).await;
+    assert_eq!(review.await.unwrap(), ReviewRefresh::Refreshed);
+    assert_eq!(
+        process.state("a").local_head.unwrap().head_sha,
+        "b".repeat(40),
+        "the round's own thread was served by the review's fetch"
+    );
+    inner.round().await;
+    assert!(current_flight(inner).is_none());
+    assert_eq!(process.source.calls().len(), 2);
+}
+
 // A child waiting for the pull request needs a fetch even when the threads' reason is gone.
 #[tokio::test(start_paused = true)]
 async fn a_waiting_child_is_started_even_when_the_threads_reason_is_gone() {
