@@ -2385,6 +2385,26 @@ fn wal_wait_owner_handoff_inherits_since_without_extending_the_deadline() {
 }
 
 #[test]
+fn a_stale_owner_cannot_clear_the_wal_wait_a_successor_recorded() {
+    let mut fx = Fixture::new(512 * MIB);
+    let lease = fx.lease(&gui(), S);
+    assert_eq!(super::wait::set_since(fx.conn(), 2 * S).unwrap(), 2 * S);
+    fx.control(3 * S).release_lease(&lease).unwrap();
+    let mut peer = fx.peer();
+    let successor = peer.lease(&cli(), 3 * S);
+    assert!(successor.epoch > lease.epoch);
+    // The successor ends the inherited wait and records a new one.
+    assert!(work::clear_wait_if_owner(peer.conn(), &successor, 4 * S).unwrap());
+    assert_eq!(super::wait::set_since(peer.conn(), 5 * S).unwrap(), 5 * S);
+    // The previous owner's late clear, whose lease check passed earlier, must
+    // neither report success nor touch the new start.
+    assert!(!work::clear_wait_if_owner(fx.conn(), &lease, 6 * S).unwrap());
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(5 * S));
+    assert!(work::clear_wait_if_owner(peer.conn(), &successor, 6 * S).unwrap());
+    assert_eq!(super::wait::get_since(peer.conn()).unwrap(), None);
+}
+
+#[test]
 fn wal_wait_cancellation_does_not_cancel_shared_work_or_expire_cancelled_targets() {
     use super::wait::WAL_WAIT_LIMIT_NS;
     let mut fx = Fixture::new(512 * MIB);

@@ -69,7 +69,7 @@ pub enum ConfigError {
     },
     /// カテゴリをサポートしない、または所属と異なるロールにカテゴリが指定された。
     #[error(
-        "category `{category}` is not allowed for role `{role}`; categories are only allowed on worker and reviewer"
+        "category `{category}` is not allowed for role `{role}`; categories are only allowed on worker, reviewer and advisor"
     )]
     CategoryNotAllowedForRole { role: String, category: String },
     /// 指定された名前のプリセットが同梱・ユーザーのどちらにも存在しない。

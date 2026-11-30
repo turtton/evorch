@@ -16,6 +16,9 @@ use workbench_protocol::{commands::*, ids::*, views::*};
 use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
+use super::features::diagnostics::metrics::{
+    CACHE_HINT, RATE_HINT, TTFT_HINT, cache_text, context_metric, rate_text, ttft_text,
+};
 use super::features::diagnostics::{cost_hint, cost_text};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
@@ -23,6 +26,7 @@ use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView
 use super::features::pull_requests::{PullRequestBar, PullRequestChips};
 use super::features::workspace::ProjectSkills;
 use super::features::{FeatureId, Navigation, Selection};
+use super::find::{Change, Target};
 use super::run_tabs::RunTab;
 use super::shell::{CoreTab, Effect};
 use super::transcript::{self, Scope, TranscriptView};
@@ -99,6 +103,8 @@ pub struct ConversationPane {
     projection: u64,
     /// The selected thread's side question is still being answered, as of the last frame.
     btw_asking: bool,
+    /// Ctrl+F: the bar that searches the transcript of the thread or run tab it was opened in.
+    pub(super) find: super::find::Find,
 }
 
 impl Default for ConversationPane {
@@ -127,11 +133,27 @@ impl Default for ConversationPane {
             requested_bodies: BTreeSet::new(),
             projection: 0,
             btw_asking: false,
+            find: super::find::Find::default(),
         }
     }
 }
 
 impl ConversationPane {
+    /// Before the dock is drawn: Ctrl+F opens the find bar for `open_for` (see
+    /// [`super::find::Find::begin_frame`]), and Esc closes it with the cursor back in the
+    /// composer of a thread.
+    pub(super) fn find_begin_frame(
+        &mut self,
+        ctx: &egui::Context,
+        open_for: Option<super::find::Target>,
+    ) -> super::find::Change {
+        let change = self.find.begin_frame(ctx, open_for);
+        if matches!(change, super::find::Change::Closed(Target::Thread(_))) {
+            self.request_composer_focus();
+        }
+        change
+    }
+
     pub(super) fn sync_model_picker(
         &mut self,
         thread: Option<&ThreadId>,
@@ -293,6 +315,13 @@ pub fn show(
             if let Some((_, card)) = lane.filter(|(lane_thread, _)| *lane_thread == &thread) {
                 lane_card(ui, io.cache, &card, pane.composer_role, effects);
             }
+            pane.find.leave_other_thread(&thread);
+            if matches!(
+                pane.find.bar(ui, &Target::Thread(thread.clone())),
+                Change::Closed(_)
+            ) {
+                pane.request_composer_focus();
+            }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
             // The panels are declared bottom first, so the composer takes its height before
@@ -318,7 +347,7 @@ pub fn show(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     composer::composer(ui, pane, io, &project, &thread, activity, effects);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    status_strip(ui, io.cache, &thread, activity, io.thread_usage);
+                    status_strip(ui, io.cache, &thread, root, activity, io.thread_usage);
                 });
             let questions = open_questions(io.cache, &thread);
             // Read here: inside its panel the height is the panel's own, from the last frame.
@@ -400,6 +429,9 @@ pub fn run_tab(
                     crate::panes::phase_indicator::phase_indicator_with_ack(ui, phase, unread);
                 }
             });
+            let target = Target::Run(tab.run.clone());
+            pane.find.bar(ui, &target);
+            let find = pane.find.frame(&target);
             transcript::transcript(
                 ui,
                 &mut pane.requested_bodies,
@@ -412,11 +444,15 @@ pub fn run_tab(
                     base,
                     chips: chips.as_ref(),
                     branch: None,
+                    find: find.as_ref(),
                 },
                 |ui| run_transcript_empty(ui, name),
                 |_, _| {},
                 effects,
             );
+            if let Some(frame) = find {
+                pane.find.end_frame(ui.ctx(), frame);
+            }
         });
     });
 }
@@ -755,6 +791,8 @@ fn thread_transcript(
         });
     }
     transcript::explain::begin(ui.ctx());
+    let target = Target::Thread(thread.clone());
+    let find = pane.find.frame(&target);
     transcript::render_transcript(
         ui,
         &mut pane.requested_bodies,
@@ -764,6 +802,7 @@ fn thread_transcript(
             base: io.link_base,
             chips,
             branch,
+            find: find.as_ref(),
         },
         |ui| {
             if !waiting && !older && !failed && !loading {
@@ -791,6 +830,9 @@ fn thread_transcript(
     );
     if let Some(selection) = transcript::explain::finish(ui, thread, io.connected) {
         composer::explain(pane, thread, &selection, effects);
+    }
+    if let Some(frame) = find {
+        pane.find.end_frame(ui.ctx(), frame);
     }
 }
 
@@ -1104,10 +1146,19 @@ fn status_strip(
     ui: &mut Ui,
     cache: &Cache,
     thread: &ThreadId,
+    root: Option<&RunId>,
     activity: Activity,
     usage: Option<&ThreadUsage>,
 ) {
-    ui.horizontal(|ui| {
+    let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
+    let usage = usage.filter(|usage| &usage.thread == thread);
+    let latest = usage
+        .and_then(|usage| usage.current_root_latest.as_ref())
+        .filter(|latest| root.or_else(|| current.map(|run| &run.id)) == Some(&latest.run))
+        .map_or_else(Default::default, |latest| latest.latest);
+    let average = usage.map_or_else(Default::default, |usage| usage.conversation_average);
+    let main_agent = usage.map(|usage| &usage.conversation);
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(SP_2);
         let phase = thread_phase(cache, thread, activity);
         phase_circle(ui, phase);
@@ -1121,15 +1172,35 @@ fn status_strip(
             Some(ThreadState::Failed) => "Failed",
         };
         ui.label(muted(state).size(FONT_SMALL));
-        let main_agent = usage
-            .filter(|usage| &usage.thread == thread)
-            .map(|usage| &usage.conversation);
         metric_detailed(
             ui,
             &cost_text(main_agent),
             &cost_hint("Main agent cost (excludes subagents)", main_agent),
             false,
         );
+        metric_detailed(ui, &cache_text(main_agent), CACHE_HINT, false);
+        metric_detailed(
+            ui,
+            &format!(
+                "{} (avg {})",
+                rate_text(latest.tokens_per_second_x10),
+                rate_text(average.tokens_per_second_x10),
+            ),
+            RATE_HINT,
+            false,
+        );
+        metric_detailed(
+            ui,
+            &format!(
+                "TTFT {} (avg {})",
+                ttft_text(latest.ttft_ms),
+                ttft_text(average.ttft_ms),
+            ),
+            TTFT_HINT,
+            false,
+        );
+        let (label, hint) = context_metric(current.and_then(|run| run.context));
+        metric_detailed(ui, &label, &hint, false);
         let subagents = activity.running_children;
         if subagents > 0 {
             ui.label(
@@ -1149,6 +1220,8 @@ fn status_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use workbench_protocol::namespaces::diagnostics::{RequestTiming, RootTiming};
 
     fn cache(runs: &[(&str, Option<&str>, &str)]) -> Cache {
         let mut cache = Cache::default();
@@ -1161,6 +1234,55 @@ mod tests {
             cache.runs.insert((*id).into(), run);
         }
         cache
+    }
+
+    #[test]
+    fn status_strip_ignores_an_old_roots_latest_but_keeps_the_conversation_average() {
+        let thread = ThreadId::new("thr").unwrap();
+        let root = RunId::new("current").unwrap();
+        let mut cache = cache(&[("old", None, "done"), ("current", None, "running")]);
+        cache.runs.get_mut("old").unwrap().context = Some(RunContextUsage {
+            used_tokens: 4_000,
+            window_tokens: 4_000,
+        });
+        cache.runs.get_mut("current").unwrap().context = Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        });
+        let usage = ThreadUsage {
+            thread: thread.clone(),
+            total: Default::default(),
+            conversation: Default::default(),
+            current_root_latest: Some(RootTiming {
+                run: RunId::new("old").unwrap(),
+                latest: RequestTiming {
+                    tokens_per_second_x10: Some(333),
+                    ttft_ms: Some(840),
+                },
+            }),
+            conversation_average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ttft_ms: Some(1_200),
+            },
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(260.0, 160.0))
+            .build_ui(|ui| {
+                status_strip(
+                    ui,
+                    &cache,
+                    &thread,
+                    Some(&root),
+                    Activity::default(),
+                    Some(&usage),
+                );
+            });
+        harness.run();
+        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("TTFT — (avg 1.2s)");
+        harness.get_by_label("ctx 25%");
+        assert!(harness.query_by_label("ctx 100%").is_none());
+        assert_eq!(harness.query_all_by_label("$—").count(), 1);
     }
 
     fn of(cache: &Cache, root: Option<&str>) -> Activity {

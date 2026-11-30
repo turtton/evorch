@@ -7,6 +7,7 @@ pub mod branches;
 pub mod cache;
 mod composing;
 mod disconnect_log;
+mod find;
 pub mod restart;
 use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;
@@ -198,6 +199,16 @@ impl Shared {
         self.connected = true;
         self.status = CONNECTED.into();
         self.status_detail = None;
+    }
+
+    /// Context-only events still update the cache and redraw the UI, but do not
+    /// invalidate the execution feature's structural reads.
+    fn deliver_event(&mut self, event: workbench_protocol::events::EventEnvelope) -> bool {
+        self.cache.event_delivering(event, |event, context_only| {
+            if !context_only {
+                self.features.event(event);
+            }
+        })
     }
 
     fn transcript_cut(&self, thread: &ThreadId) -> TranscriptCut {
@@ -1178,6 +1189,35 @@ impl CoreClientScreen {
         // Ctrl+K, and while the search is open every key belongs to it, not to the chords.
         self.thread_search
             .begin_frame(ui.ctx(), self.project.as_ref());
+        let find_target = if self.thread_search.is_open()
+            || self.local.terminals.focused
+            || features::browser::page_has_focus(ui.ctx())
+        {
+            None
+        } else {
+            let focused = self.dock.find_active_focused().map(|(_, tab)| *tab);
+            match focused {
+                Some(shell::CoreTab::Run(id)) => self
+                    .run_tabs
+                    .get(id)
+                    .map(|tab| find::Target::Run(tab.run.clone())),
+                _ => self
+                    .selected
+                    .clone()
+                    .filter(|thread| {
+                        self.project.as_ref().is_none_or(|project| {
+                            shared.new_conversations.get(project) != Some(thread)
+                        })
+                    })
+                    .map(find::Target::Thread),
+            }
+        };
+        let opens_in_conversation = matches!(find_target, Some(find::Target::Thread(_)));
+        if self.conversation.find_begin_frame(ui.ctx(), find_target) == find::Change::Opened
+            && opens_in_conversation
+        {
+            effects.push(shell::Effect::Open(shell::CoreTab::Conversation));
+        }
         // The core is asked to search the text of the project's threads for the query
         // the modal holds; closing the modal, a blank query or a lost connection drops it.
         let search_scope = shared
@@ -1213,12 +1253,7 @@ impl CoreClientScreen {
             .then(|| shared.features.diagnostics())
             .flatten()
             .zip(selection.thread.as_ref())
-            .and_then(|(diagnostics, thread)| {
-                if let Some(wait) = diagnostics.thread_usage_wake_in(now) {
-                    ui.ctx().request_repaint_after(wait);
-                }
-                diagnostics.thread_usage(thread).cloned()
-            });
+            .and_then(|(diagnostics, thread)| diagnostics.thread_usage(thread).cloned());
         let project_name = selection
             .project
             .as_ref()
@@ -1271,6 +1306,7 @@ impl CoreClientScreen {
             let thread = selection.thread.as_ref();
             let current = thread
                 .and_then(|thread| conversation::current_root(&s.cache, thread, root.as_ref()));
+            pass.observe_usage_root(root.as_ref().or_else(|| current.map(|run| &run.id)));
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
             let mut viewer = shell::Viewer {

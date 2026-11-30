@@ -528,33 +528,56 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        if let Some(marks) = options.text_marks_fn {
+            let breaks = match &event {
+                pulldown_cmark::Event::Start(tag) => !is_inline_tag(tag),
+                pulldown_cmark::Event::End(tag) => !is_inline_tag_end(tag),
+                pulldown_cmark::Event::HardBreak | pulldown_cmark::Event::Rule => true,
+                _ => false,
+            };
+            if breaks {
+                marks(crate::TextPiece::Break);
+            }
+        }
         match event {
             pulldown_cmark::Event::Start(tag) => self.start_tag(ui, tag, cache, options),
             pulldown_cmark::Event::End(tag) => self.end_tag(ui, tag, cache, options, max_width),
             pulldown_cmark::Event::Text(text) => {
-                self.event_text(text, ui);
+                self.event_text(text, ui, options);
             }
             pulldown_cmark::Event::Code(text) => {
                 self.text_style.code = true;
-                self.event_text(text, ui);
+                self.event_text(text, ui, options);
                 self.text_style.code = false;
             }
             pulldown_cmark::Event::InlineHtml(text) => {
-                self.event_text(text, ui);
+                self.event_text(text, ui, options);
             }
 
             pulldown_cmark::Event::Html(text) => {
                 if options.html_fn.is_some() {
                     self.html_block.push_str(&text);
                 } else {
-                    self.event_text(text, ui);
+                    self.event_text(text, ui, options);
                 }
             }
             pulldown_cmark::Event::FootnoteReference(footnote) => {
                 footnote_start(ui, &footnote);
             }
             pulldown_cmark::Event::SoftBreak => {
-                soft_break(ui);
+                let mark = options
+                    .text_marks_fn
+                    .and_then(|marks| marks(crate::TextPiece::Space).into_iter().next());
+                if let Some(mark) = mark {
+                    let space = egui::RichText::new(" ").background_color(mark.fill);
+                    let response =
+                        egui_commonmark_backend::text_observer::label(ui, |ui| ui.label(space));
+                    if mark.reveal {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                } else {
+                    soft_break(ui);
+                }
             }
             pulldown_cmark::Event::HardBreak => newline(ui),
             pulldown_cmark::Event::Rule => {
@@ -589,17 +612,68 @@ impl CommonMarkViewerInternal {
         }
     }
 
-    fn event_text(&mut self, text: CowStr, ui: &mut Ui) {
-        let rich_text = self.text_style.to_richtext(ui, &text);
+    fn event_text(&mut self, text: CowStr, ui: &mut Ui, options: &CommonMarkOptions) {
         if let Some(image) = &mut self.image {
-            image.alt_text.push(rich_text);
+            image.alt_text.push(self.text_style.to_richtext(ui, &text));
         } else if let Some(block) = &mut self.code_block {
             block.content.push_str(&text);
-        } else if let Some(link) = &mut self.link {
-            link.text.push(rich_text);
         } else {
-            egui_commonmark_backend::text_observer::label(ui, |ui| ui.label(rich_text));
+            let pieces = self.marked_pieces(ui, &text, options);
+            if let Some(link) = &mut self.link {
+                for (rich_text, reveal) in pieces {
+                    link.text.push(rich_text);
+                    link.reveal |= reveal;
+                }
+            } else {
+                for (rich_text, reveal) in pieces {
+                    let response = egui_commonmark_backend::text_observer::label(ui, |ui| {
+                        ui.label(rich_text)
+                    });
+                    if reveal {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                }
+            }
         }
+    }
+
+    /// `text` in the current style, split where the marks `options` asks for begin and end,
+    /// each with whether it is to be scrolled into view.
+    fn marked_pieces(
+        &self,
+        ui: &Ui,
+        text: &str,
+        options: &CommonMarkOptions,
+    ) -> Vec<(egui::RichText, bool)> {
+        let Some(marks_fn) = options.text_marks_fn else {
+            return vec![(self.text_style.to_richtext(ui, text), false)];
+        };
+        let mut marks = marks_fn(crate::TextPiece::Text(text));
+        marks.sort_by_key(|mark| mark.range.start);
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for mark in marks {
+            let (start, end) = (mark.range.start, mark.range.end.min(text.len()));
+            if start < at
+                || start >= end
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+            {
+                continue;
+            }
+            if at < start {
+                pieces.push((self.text_style.to_richtext(ui, &text[at..start]), false));
+            }
+            let marked = self
+                .text_style
+                .to_marked_richtext(ui, &text[start..end], mark.fill);
+            pieces.push((marked, mark.reveal));
+            at = end;
+        }
+        if at < text.len() || pieces.is_empty() {
+            pieces.push((self.text_style.to_richtext(ui, &text[at..]), false));
+        }
+        pieces
     }
 
     fn start_tag(
@@ -703,6 +777,7 @@ impl CommonMarkViewerInternal {
                 self.link = Some(crate::Link {
                     destination: dest_url.to_string(),
                     text: Vec::new(),
+                    reveal: false,
                 });
             }
             pulldown_cmark::Tag::Image { dest_url, .. } => {
@@ -828,4 +903,32 @@ impl CommonMarkViewerInternal {
             self.line.try_insert_end(ui);
         }
     }
+}
+
+/// Whether a tag only styles the text inside it, so the text on either side of its
+/// start continues as one run.
+fn is_inline_tag(tag: &pulldown_cmark::Tag) -> bool {
+    matches!(
+        tag,
+        pulldown_cmark::Tag::Emphasis
+            | pulldown_cmark::Tag::Strong
+            | pulldown_cmark::Tag::Strikethrough
+            | pulldown_cmark::Tag::Superscript
+            | pulldown_cmark::Tag::Subscript
+            | pulldown_cmark::Tag::Link { .. }
+            | pulldown_cmark::Tag::Image { .. }
+    )
+}
+
+fn is_inline_tag_end(tag: &pulldown_cmark::TagEnd) -> bool {
+    matches!(
+        tag,
+        pulldown_cmark::TagEnd::Emphasis
+            | pulldown_cmark::TagEnd::Strong
+            | pulldown_cmark::TagEnd::Strikethrough
+            | pulldown_cmark::TagEnd::Superscript
+            | pulldown_cmark::TagEnd::Subscript
+            | pulldown_cmark::TagEnd::Link
+            | pulldown_cmark::TagEnd::Image
+    )
 }

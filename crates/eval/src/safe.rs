@@ -39,3 +39,18 @@ pub(crate) fn value(item: &impl serde::Serialize) -> Value {
     secret_guard::redact_json_to_fixed_point(&SecretRedactor::from_env(), &mut value);
     value
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_structured_result_keeps_a_label_after_an_escape_for_a_letter() {
+        let suffix = ["gh", "p_", &"E".repeat(36)].concat();
+        let input = serde_json::json!({"label": format!(r"\u0042{suffix}")});
+        let result = success(&input);
+        let expected = format!(r#"{{"label":"\\u0042{suffix}"}}"#);
+        assert!(result.content == expected);
+        assert!(!result.has_agent_redactions() && !result.agent_body_omitted());
+    }
+}

@@ -223,6 +223,13 @@ fn finish_with_redactor(
         } else {
             output_room
         };
+        // A long configured spelling can require more right context than
+        // the existing display cut leaves in the retained text.
+        let raw_room = if raw_room < output_bytes {
+            raw_room.min(output_bytes.saturating_sub(display.redactor.max_credential_len()))
+        } else {
+            raw_room
+        };
         display.capped_console(&output, raw_room)
     } else {
         (display.before_cut(output, output_room), 0)
@@ -1563,6 +1570,47 @@ wrote: /w/b.rs; warnings: write #2: comment checker flagged /w/b.rs]"
         assert!(
             kept == ordinary && dropped == part.len() + continuation.len(),
             "capped display failed to drop a match that crosses its raw window"
+        );
+    }
+
+    #[test]
+    fn physical_console_uses_the_length_of_an_escaped_known_value_for_context() {
+        let limits = config::RunJsConfig::default();
+        let empty = finish(Run::default(), done(Value::Null), "", 1000, &limits);
+        let right_margin = empty.content.len() + RETURN_BYTES + FAILURE_BYTES + NOTES_BYTES;
+        // One JSON spelling is six bytes per control character; only the
+        // escaped spelling exceeds the normal margin.
+        let known = format!(
+            "opaque-window-sample {}\n",
+            "\u{0001}".repeat(right_margin / 3)
+        );
+        let quoted = serde_json::to_string(&known).unwrap();
+        let escaped = &quoted[1..quoted.len() - 1];
+        let redactor = SecretRedactor::with_known_values([known.clone()]);
+        assert!(known.len() < right_margin && escaped.len() > right_margin);
+
+        let safe_end = CAPTURE_BYTES - escaped.len();
+        let anchor = "ordinary console prefix\n";
+        let mut state = Run::default();
+        state.push_output(anchor);
+        state.push_output(&" ".repeat(safe_end - anchor.len() - 1));
+        // The new raw window ends inside this character and must round down.
+        state.push_output("界");
+        state.push_output(escaped);
+        assert_eq!(state.output.len(), CAPTURE_BYTES);
+        assert_eq!(state.output_dropped, 2);
+
+        let result = finish_with_redactor(state, done(Value::Null), "", 1000, &limits, redactor);
+        assert!(result.content.starts_with(anchor));
+        assert!(!result.content.contains("opaque-window-sample") && !result.content.contains('界'));
+        let dropped = escaped.len() + 3;
+        assert!(result.content.contains(&format!(
+            "[output truncated by run_js: {dropped} bytes dropped]"
+        )));
+        assert!(result.content.ends_with("[run_js: 0 calls, 0 failed]"));
+        assert_eq!(
+            result.detail.as_ref().unwrap()["run_js"]["limit_hit"],
+            "output"
         );
     }
 

@@ -17,8 +17,7 @@ use std::{
 /// meaningless; the mock provider does not check it.
 pub const KEY_ENV: &str = "EVORCH_F4P_PROVIDER_KEY";
 
-/// The deadline of the failure watchdog for a product to become ready.
-pub const READY_WATCHDOG: Duration = Duration::from_secs(120);
+/// The deadline of the failure watchdog for a product to exit.
 pub const EXIT_WATCHDOG: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -137,19 +136,13 @@ impl ProductProcess<'_> {
     }
 
     /// Waits for the readiness line, which the core prints only after both of
-    /// its listeners are bound. A product that exits first is an `Exited`
-    /// error with its stderr, not a timeout.
-    pub fn wait_ready(&mut self) -> Result<Ready, LaunchError> {
-        let (value, at) = self
-            .process
-            .wait_for(READY_WATCHDOG, Self::ready_line)
-            .map_err(LaunchError::Wait)?;
-        self.remember_ready(value, at)
-    }
-
-    /// Ready/exit event wait with no per-test deadline. Hang detection belongs
-    /// to the runner. This also waits for a successor Ready after exec.
+    /// its listeners are bound, or for the product's exit: a product that exits
+    /// first is an `Exited` error with its stderr. There is no per-test
+    /// deadline; hang detection belongs to the runner. This also waits for a
+    /// successor Ready after exec.
     pub fn wait_ready_event(&mut self) -> Result<Ready, LaunchError> {
+        // No deadline: the last line printed names what a hung test was waiting for.
+        eprintln!("waiting for the product's Ready line (or its exit)");
         let (value, at) = self
             .process
             .wait_for_event(Self::ready_line)
@@ -185,7 +178,7 @@ impl ProductProcess<'_> {
     }
 
     pub fn ready(&self) -> &Ready {
-        self.ready.as_ref().expect("wait_ready succeeded")
+        self.ready.as_ref().expect("wait_ready_event succeeded")
     }
 
     /// PID, image, children and descriptors right now.

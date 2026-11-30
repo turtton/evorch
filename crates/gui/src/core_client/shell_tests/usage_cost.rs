@@ -130,6 +130,8 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
                 thread: get.thread,
                 total: value(14, 2_500_000, true),
                 conversation: value(9, 750_000, false),
+                current_root_latest: None,
+                conversation_average: Default::default(),
             }),
         })),
     );

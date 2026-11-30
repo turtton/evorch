@@ -11,11 +11,17 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
     successor
         .iter()
         .map(|tool| {
-            previous
+            let mut old = previous
                 .iter()
                 .find(|old| old.name == tool.name)
                 .unwrap_or(tool)
-                .clone()
+                .clone();
+            // The categories were reorganized after this capture; their transition is the
+            // `category_schema` scenario's, so this one keeps the schema of the build under test.
+            if tool.name == "delegate" {
+                old.input_schema.clone_from(&tool.input_schema);
+            }
+            old
         })
         .collect()
 }

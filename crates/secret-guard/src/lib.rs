@@ -96,14 +96,21 @@ impl SecretRedactor {
         let mut known_values: Vec<_> = values
             .into_iter()
             .filter(|value| value.len() >= MIN_KNOWN_VALUE_LEN && !value.trim().is_empty())
+            .flat_map(|value| {
+                // Serialize only the original value, not the added spelling.
+                let quoted = serde_json::Value::String(value.clone()).to_string();
+                let escaped = &quoted[1..quoted.len() - 1];
+                let extra = (escaped != value).then(|| escaped.to_owned());
+                std::iter::once(value).chain(extra)
+            })
             .collect();
-        known_values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        known_values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         known_values.dedup();
         Self { known_values }
     }
 
-    /// The longest credential, in bytes, this redactor must be able to mask: the
-    /// design bound [`MAX_CREDENTIAL_BYTES`], or a longer configured value.
+    /// The design bound [`MAX_CREDENTIAL_BYTES`], or the byte length of the
+    /// longest configured credential spelling (including JSON escapes), if greater.
     #[must_use]
     pub fn max_credential_len(&self) -> usize {
         self.known_values
@@ -152,7 +159,7 @@ impl SecretRedactor {
         for &(prefix, label, minimum, body) in PREFIX_RULES {
             collect_spans(
                 text,
-                |remaining| scan_prefixed(remaining, prefix, minimum, body),
+                |text, from, boundary| scan_prefixed(text, from, prefix, minimum, body, boundary),
                 SecretRule::ApiKeyShape(label),
                 &mut spans,
             );
@@ -182,7 +189,6 @@ impl SecretRedactor {
             offset = end;
         }
         // Merge overlapping matches (e.g. a configured key inside a PEM block).
-        // Every matcher scans forward, avoiding quadratic rescans for secret-heavy logs.
         spans.sort_unstable_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
         let mut merged: Vec<(usize, usize, SecretRule)> = Vec::new();
         for (start, end, rule) in spans {
@@ -217,7 +223,26 @@ impl SecretRedactor {
     /// whose opening was cut off, however much redaction later shortens the text.
     #[must_use]
     pub fn redact_streaming_after(&self, text: &str, skip: usize) -> RedactedText {
-        let merged = self.merged_spans(text);
+        let mut merged = self.merged_spans(text);
+        // Check raw suffixes before replacement can hide the start of one. A
+        // complete match inside an unfinished longer value must not expose the rest.
+        if !merged.is_empty()
+            && let Some(start) = self.known_prefix_start(text)
+        {
+            let first = merged.partition_point(|&(_, end, _)| end <= start);
+            if let Some(&(first_start, first_end, _)) = merged.get(first)
+                && (first_start > start || first_end < text.len())
+            {
+                let start = start.min(first_start);
+                merged.truncate(first);
+                merged.push((
+                    start,
+                    text.len(),
+                    SecretRule::ApiKeyShape("partial-credential"),
+                ));
+                return render(text, &merged, skip.min(start)).0;
+            }
+        }
         let (mut redacted, mut shown_from) = render(text, &merged, skip);
         let token_start = redacted
             .text
@@ -225,17 +250,22 @@ impl SecretRedactor {
             .rev()
             .find(|(_, character)| !is_token_character(*character))
             .map_or(0, |(index, character)| index + character.len_utf8());
-        let token = &redacted.text[token_start..];
-        let mut cut = STREAMING_PREFIXES
-            .iter()
-            .any(|prefix| token.starts_with(prefix))
-            .then_some(token_start);
-        let known_start = self
-            .known_values
-            .iter()
-            .filter_map(|known| known_prefix_start(&redacted.text, known))
+        // The trailing token may start with the letters/digits of an escape.
+        let mut cut = [token_start, token_start + 1, token_start + 5]
+            .into_iter()
+            .find(|&start| {
+                redacted.text.get(start..).is_some_and(|token| {
+                    STREAMING_PREFIXES
+                        .iter()
+                        .any(|prefix| token.starts_with(prefix))
+                        && (start == token_start
+                            || ends_in_non_word_escape(&redacted.text.as_bytes()[..start]))
+                })
+            });
+        cut = cut
+            .into_iter()
+            .chain(self.known_prefix_start(&redacted.text))
             .min();
-        cut = cut.into_iter().chain(known_start).min();
         if let Some(start) = cut {
             redacted.text.truncate(start);
             redacted.text.push_str("[REDACTED:partial-credential]");
@@ -245,6 +275,13 @@ impl SecretRedactor {
         }
         redacted.text.drain(..shown_from);
         redacted
+    }
+
+    fn known_prefix_start(&self, text: &str) -> Option<usize> {
+        self.known_values
+            .iter()
+            .filter_map(|known| known_prefix_start(text, known))
+            .min()
     }
 
     /// Redact textual JSON payloads, including credential-shaped object keys.
@@ -336,19 +373,43 @@ fn render(text: &str, spans: &[(usize, usize, SecretRule)], skip: usize) -> (Red
     )
 }
 
+#[derive(Clone, Copy)]
+enum ShapeBoundary {
+    Legacy,
+    JsonEscape,
+}
+
 fn collect_spans<'a>(
     text: &'a str,
-    matcher: impl Fn(&'a str) -> Option<&'a str>,
+    matcher: impl Fn(&'a str, usize, ShapeBoundary) -> Option<(usize, &'a str)>,
     rule: SecretRule,
     spans: &mut Vec<(usize, usize, SecretRule)>,
 ) {
+    // Preserve the coverage from before #998. An escape-aware match can
+    // consume text that the legacy scan needed to confirm an earlier copy.
     let mut offset = 0;
-    while let Some(matched) = matcher(&text[offset..]) {
+    while let Some((_, matched)) = matcher(&text[offset..], 0, ShapeBoundary::Legacy) {
         let start = offset
             + text[offset..]
                 .find(matched)
                 .expect("matched credential exists");
         let end = start + matched.len();
+        spans.push((start, end, rule));
+        offset = end;
+    }
+
+    let mut offset = 0;
+    while let Some((start, matched)) = matcher(text, offset, ShapeBoundary::JsonEscape) {
+        let end = start + matched.len();
+        // A boundary-confirmed spelling is also sensitive where it occurred
+        // earlier inside a word. Visit the preceding window only once.
+        for (relative, _) in text[offset..end].match_indices(matched) {
+            let earlier = offset + relative;
+            if earlier == start {
+                break;
+            }
+            spans.push((earlier, earlier + matched.len(), rule));
+        }
         spans.push((start, end, rule));
         offset = end;
     }
@@ -380,16 +441,56 @@ const fn base64url(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
+/// Preserve the original left context even when a scan resumes from an offset.
+fn has_token_boundary(text: &str, index: usize, boundary: ShapeBoundary) -> bool {
+    let before = &text.as_bytes()[..index];
+    !before.last().is_some_and(u8::is_ascii_alphanumeric)
+        || (matches!(boundary, ShapeBoundary::JsonEscape) && ends_in_non_word_escape(before))
+}
+
+/// Recognize a JSON escape at the end of arbitrary text, without parsing it.
+fn ends_in_non_word_escape(before: &[u8]) -> bool {
+    let escape_start = match before {
+        [.., b'\\', b'b' | b'f' | b'n' | b'r' | b't'] => before.len() - 2,
+        [.., b'\\', b'u', _, _, _, _] => {
+            let hex = &before[before.len() - 4..];
+            let Some(unit) = std::str::from_utf8(hex)
+                .ok()
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+            else {
+                return false;
+            };
+            // A lone surrogate is a valid escape and not an ASCII alphanumeric.
+            if u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_alphanumeric()) {
+                return false;
+            }
+            before.len() - 6
+        }
+        _ => return false,
+    };
+    before[..=escape_start]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
 /// `prefix + 本体` 形状を走査します。接頭辞の直前が英数字の場合は語中の
 /// 偶然一致（例: `ask-...` 中の `sk-`）なので棄却します。
 fn scan_prefixed<'a>(
     text: &'a str,
+    from: usize,
     prefix: &str,
     min_body: usize,
     body_char: fn(u8) -> bool,
-) -> Option<&'a str> {
-    for (index, _) in text.match_indices(prefix) {
-        if index > 0 && text.as_bytes()[index - 1].is_ascii_alphanumeric() {
+    boundary: ShapeBoundary,
+) -> Option<(usize, &'a str)> {
+    for (relative, _) in text[from..].match_indices(prefix) {
+        let index = from + relative;
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let body_start = index + prefix.len();
@@ -398,7 +499,7 @@ fn scan_prefixed<'a>(
             .take_while(|&&byte| body_char(byte))
             .count();
         if body_len >= min_body {
-            return Some(&text[index..body_start + body_len]);
+            return Some((index, &text[index..body_start + body_len]));
         }
     }
     None
@@ -425,7 +526,7 @@ const MIN_KNOWN_PREFIX_LEN: usize = 4;
 
 /// Start of the longest ending of `text` that is a proper beginning of `known`.
 fn known_prefix_start(text: &str, known: &str) -> Option<usize> {
-    (MIN_KNOWN_PREFIX_LEN..known.len())
+    (MIN_KNOWN_PREFIX_LEN..=text.len().min(known.len() - 1))
         .rev()
         .filter(|length| known.is_char_boundary(*length))
         .find(|length| text.ends_with(&known[..*length]))
@@ -462,26 +563,34 @@ const PREFIX_RULES: &[Rule] = &[
 
 fn detect_key_shape(text: &str) -> Option<(SecretRule, &str)> {
     for (prefix, label, min_body, body_char) in PREFIX_RULES {
-        if let Some(matched) = scan_prefixed(text, prefix, *min_body, *body_char) {
+        if let Some((_, matched)) = scan_prefixed(
+            text,
+            0,
+            prefix,
+            *min_body,
+            *body_char,
+            ShapeBoundary::JsonEscape,
+        ) {
             return Some((SecretRule::ApiKeyShape(label), matched));
         }
     }
-    if let Some(matched) = detect_slack_token(text) {
+    if let Some((_, matched)) = detect_slack_token(text, 0, ShapeBoundary::JsonEscape) {
         return Some((SecretRule::ApiKeyShape("slack-token"), matched));
     }
     if let Some(matched) = detect_private_key_block(text) {
         return Some((SecretRule::ApiKeyShape("private-key-block"), matched));
     }
-    if let Some(matched) = detect_jwt(text) {
+    if let Some((_, matched)) = detect_jwt(text, 0, ShapeBoundary::JsonEscape) {
         return Some((SecretRule::ApiKeyShape("jwt"), matched));
     }
     None
 }
 
 /// Slack token 形状 `xox[baprs]-...` を検出します。
-fn detect_slack_token(text: &str) -> Option<&str> {
-    for (index, _) in text.match_indices("xox") {
-        if index > 0 && text.as_bytes()[index - 1].is_ascii_alphanumeric() {
+fn detect_slack_token(text: &str, from: usize, boundary: ShapeBoundary) -> Option<(usize, &str)> {
+    for (relative, _) in text[from..].match_indices("xox") {
+        let index = from + relative;
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let bytes = &text.as_bytes()[index..];
@@ -497,7 +606,7 @@ fn detect_slack_token(text: &str) -> Option<&str> {
             .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'-')
             .count();
         if body_len >= 10 {
-            return Some(&text[index..body_start + body_len]);
+            return Some((index, &text[index..body_start + body_len]));
         }
     }
     None
@@ -535,9 +644,10 @@ fn detect_private_key_block(text: &str) -> Option<&str> {
 }
 
 /// JWT 形状（`eyJ` 始まりの三区分 base64url）を検出します。
-fn detect_jwt(text: &str) -> Option<&str> {
-    for (index, _) in text.match_indices("eyJ") {
-        if index > 0 && text.as_bytes()[index - 1].is_ascii_alphanumeric() {
+fn detect_jwt(text: &str, from: usize, boundary: ShapeBoundary) -> Option<(usize, &str)> {
+    for (relative, _) in text[from..].match_indices("eyJ") {
+        let index = from + relative;
+        if !has_token_boundary(text, index, boundary) {
             continue;
         }
         let bytes = &text.as_bytes()[index..];
@@ -559,7 +669,7 @@ fn detect_jwt(text: &str) -> Option<&str> {
         if third < 16 {
             continue;
         }
-        return Some(&text[index..index + first + second + third + 2]);
+        return Some((index, &text[index..index + first + second + third + 2]));
     }
     None
 }
@@ -678,6 +788,153 @@ mod tests {
         assert!(debug.contains("<1 redacted>"));
         assert!(!debug.contains(KNOWN_VALUE));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn json_escaped_known_values_are_protected_in_console_text() {
+    let value = "synthetic\nknown \"value\" \\ with \u{0001}";
+    let guard = SecretRedactor::with_known_values([
+        value.to_owned(),
+        "a\u{0001}".to_owned(),
+        "\n\t\r\n\t\r\n\t\r".to_owned(),
+        value.to_owned(),
+    ]);
+    let object = serde_json::json!({ (value): [value] });
+    let input = format!("before {value} {object} after\n");
+    let marker = "[REDACTED:known-credential-value]";
+    let expected = format!("before {marker} {{\"{marker}\":[\"{marker}\"]}} after\n");
+    assert!(
+        guard.redact(&input).text == expected,
+        "the once-escaped known value must not survive in either key or value"
+    );
+    assert_eq!(
+        guard.detect(&object.to_string()),
+        Some(SecretRule::KnownCredentialValue)
+    );
+    assert_eq!(
+        guard.redaction_counts(&input),
+        [(SecretRule::KnownCredentialValue, 3)]
+    );
+    let safe = redact_text_to_fixed_point(&guard, &input);
+    assert!(safe.text == expected && safe.replacements == 3 && !safe.omitted);
+    assert_eq!(
+        guard.known_values.len(),
+        2,
+        "origins and spellings must be deduplicated"
+    );
+    for ordinary in [r"a\u0001", r"\n\t\r\n\t\r\n\t\r"] {
+        assert_eq!(guard.detect(ordinary), None);
+    }
+    // Exercise the backslash itself, so no unescaped candidate is a substring.
+    let once = serde_json::to_string(value).unwrap();
+    let twice = serde_json::to_string(&once[1..once.len() - 1]).unwrap();
+    assert_eq!(guard.detect(&twice), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_confirmed_shape_also_masks_the_earlier_identical_spelling() {
+    let guard = SecretRedactor::with_known_values([]);
+    let sample = ["gh", "p_", &"G".repeat(36)].concat();
+    let word = format!("word{sample}");
+    let rule = SecretRule::ApiKeyShape("github-token");
+    assert_eq!(guard.detect(&word), None);
+    assert!(guard.redact(&word).text == word);
+
+    let input = format!("{word} other {sample}!");
+    let expected = "word[REDACTED:github-token] other [REDACTED:github-token]!";
+    assert_eq!(guard.detect(&input), Some(rule));
+    assert!(
+        guard.redact(&input).text == expected,
+        "a confirmed spelling was left visible earlier in the result"
+    );
+    assert_eq!(guard.redaction_counts(&input), [(rule, 2)]);
+    let shown = guard.redact_streaming_after(&input, "word".len() + 5);
+    assert!(shown.text == " other [REDACTED:github-token]!" && shown.count == 2);
+}
+
+#[cfg(test)]
+#[test]
+fn token_shapes_use_the_same_escaped_boundary_for_detection_and_replacement() {
+    let guard = SecretRedactor::with_known_values([]);
+    let github = ["gh", "p_", &"G".repeat(36)].concat();
+    let slack = ["xo", "xb-", &"S".repeat(20)].concat();
+    let jwt = format!(
+        "ey{}{}.{}.{}",
+        'J',
+        "A".repeat(12),
+        "B".repeat(18),
+        "C".repeat(20)
+    );
+    for (sample, label) in [
+        (github, "github-token"),
+        (slack, "slack-token"),
+        (jwt, "jwt"),
+    ] {
+        let rule = SecretRule::ApiKeyShape(label);
+        let marker = format!("[REDACTED:{label}]");
+        for escape in [
+            r"\b", r"\f", r"\n", r"\r", r"\t", r"\u000A", r"\uD800", r"\\\n",
+        ] {
+            let input = format!(r#""{escape}{sample}""#);
+            assert_eq!(guard.detect(&input), Some(rule));
+            assert_eq!(guard.redaction_counts(&input), [(rule, 1)]);
+            assert!(guard.redact(&input).text == format!(r#""{escape}{marker}""#));
+        }
+        for ordinary in [
+            "word", r"\\n", r"\\u000a", r"\q", r"\u000g", r"\u000", r"\u0041", r"\u0039",
+        ] {
+            let input = format!(r#""{ordinary}{sample}""#);
+            assert!(guard.detect(&input).is_none() && guard.redaction_counts(&input).is_empty());
+            assert!(guard.redact(&input).text == input);
+        }
+        // Once the spelling is confirmed at a valid boundary, mask its earlier copy too.
+        let input = format!(r"word{sample} \n{sample}\t{sample}\u001F{sample}!");
+        let expected = format!(r"word{marker} \n{marker}\t{marker}\u001F{marker}!");
+        assert!(guard.redact(&input).text == expected);
+        assert_eq!(guard.redaction_counts(&input), [(rule, 4)]);
+    }
+    // Without a delimiter the two bodies form one continuous match.
+    let access_key = ["AK", "IA", &"A".repeat(16)].concat();
+    let input = format!("{access_key}{access_key}");
+    assert_eq!(guard.redact(&input).count, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_hides_escaped_partials_and_matches_across_skip() {
+    let value = "opaque\nfixture\\with-controls";
+    let guard = SecretRedactor::with_known_values([value.to_owned()]);
+    for prefix in [r"\n", r"\u001f", r"\uDFFF", r"\\\t"] {
+        let partial = ["gh", "p_", "abc"].concat();
+        let text = format!("{prefix}{partial}");
+        let shown = guard.redact_streaming_after(&text, prefix.len() + 5);
+        assert!(shown.text == "[REDACTED:partial-credential]" && shown.count == 1);
+        let complete = format!("{text}{} tail", "A".repeat(36));
+        let shown = guard.redact_streaming_after(&complete, prefix.len() + 5);
+        assert!(shown.text == " tail" && shown.count == 1);
+    }
+    for ordinary in [r"\\n", r"\u00ZZ", r"\u0030", r"\u005", "word", "file."] {
+        let partial = format!("{ordinary}{}{}abc", "gh", "p_");
+        let shown = guard.redact_streaming(&partial);
+        assert!(shown.text == partial && shown.count == 0);
+    }
+    for input in [r#"before "opaque\nfixture"#, "before opaque\nfixt"] {
+        let shown = guard.redact_streaming(input);
+        assert!(shown.text.starts_with("before ") && !shown.text.contains("opaque"));
+        let shown = guard.redact_streaming_after(input, input.len() - 3);
+        assert!(shown.text == "[REDACTED:partial-credential]" && shown.count == 1);
+    }
+    let complete = serde_json::to_string(value).unwrap();
+    let shown = guard.redact_streaming_after(&complete, 10);
+    assert!(shown.text == "\"" && shown.count == 1);
+
+    let overlapping =
+        SecretRedactor::with_known_values(["opaque\nfi".to_owned(), value.to_owned()]);
+    let partial = r"opaque\nfixture";
+    let shown = overlapping.redact_streaming_after(partial, 12);
+    assert!(shown.text == "[REDACTED:partial-credential]");
 }
 
 #[cfg(test)]

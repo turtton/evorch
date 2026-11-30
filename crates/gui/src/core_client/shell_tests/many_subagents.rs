@@ -3,7 +3,21 @@
 //! queue of 64, every request answered between two frames.
 use super::*;
 use crate::core_client::QUEUE_FULL;
-use workbench_protocol::namespaces::{ExecutionQuery, execution::RunScope, teams::TeamsQuery};
+use workbench_protocol::{
+    events::{EventEnvelope, UiEvent},
+    ids::{OperationId, SubscriptionId},
+    namespaces::{
+        ExecutionEvent, ExecutionQuery,
+        diagnostics::{
+            DiagnosticsQuery, DiagnosticsReply, GetRunUsage, ReadOutcome, RequestTiming,
+            RootTiming, RunUsage, ThreadUsage,
+        },
+        execution::RunScope,
+        teams::TeamsQuery,
+    },
+    operation::{OperationState, OperationView},
+    views::RunContextUsage,
+};
 
 const COUNT: usize = workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize + 1;
 const OUTBOX: usize = 64;
@@ -31,20 +45,33 @@ fn listed(index: usize) -> serde_json::Value {
 
 /// What the core answers: a page of run-1's subagents (unnamed), each one by itself, the goal with
 /// eight criteria, and a team board with a page of tasks.
-fn answer_query(query: &Query) -> Option<QueryReply> {
+fn answer_query(query: &Query, rows: usize) -> Option<QueryReply> {
     let execution = |payload| view(json!({"type": "execution", "payload": payload}));
     let teams = |payload| view(json!({"type": "teams", "payload": payload}));
     Some(match query {
         Query::Workspace(query) => QueryReply::Workspace(answer(query)),
         Query::Execution(ExecutionQuery::ListRunDetails(list)) => {
-            let items: Vec<_> = match &list.scope {
+            let first_page = list.page.cursor.is_none();
+            let page_size = COUNT - 1;
+            let range = match &list.scope {
                 RunScope::Children { parent } if parent.as_str() == "run-1" => {
-                    (0..COUNT - 1).map(listed).collect()
+                    if first_page {
+                        0..rows.min(page_size)
+                    } else {
+                        page_size..rows
+                    }
                 }
-                _ => Vec::new(),
+                _ => 0..0,
             };
-            execution(json!({"type": "run_details",
-                "payload": {"items": items, "snapshot_revision": "1"}}))
+            let more = first_page && !range.is_empty() && rows > page_size;
+            let mut page = json!({
+                "items": range.map(if rows == COUNT { listed } else { detail }).collect::<Vec<_>>(),
+                "snapshot_revision": "1",
+            });
+            if more {
+                page["next_cursor"] = json!("next");
+            }
+            execution(json!({"type": "run_details", "payload": page}))
         }
         Query::Execution(ExecutionQuery::GetRun(target)) => {
             let index = target.run.as_str()["run-1-".len()..].parse().unwrap();
@@ -80,8 +107,14 @@ impl Screen {
     /// Two frames, then every query asked is answered, as the e2e's connection does.
     /// Returns how many requests the frames left in the client's queue.
     fn flush_answering(&mut self) -> usize {
+        let (queued, _) = self.flush_recording(COUNT);
+        queued
+    }
+
+    fn flush_recording(&mut self, rows: usize) -> (usize, Vec<(u64, Query)>) {
         self.harness.run_steps(2);
         let mut queued = 0;
+        let mut queries = Vec::new();
         while let Ok(action) = self.actions.try_recv() {
             queued += 1;
             if let Action::Feature(FeatureAction {
@@ -89,17 +122,19 @@ impl Screen {
                 tag,
                 request: FeatureRequest::Query(query),
             }) = action
-                && let Some(reply) = answer_query(&query)
             {
-                let reply = FeatureReply::Query(Ok(reply));
-                self.shared
-                    .lock()
-                    .unwrap()
-                    .features
-                    .reply(feature, tag, reply);
+                if let Some(reply) = answer_query(&query, rows) {
+                    let reply = FeatureReply::Query(Ok(reply));
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .features
+                        .reply(feature, tag, reply);
+                }
+                queries.push((tag, query));
             }
         }
-        queued
+        (queued, queries)
     }
 
     /// Flushes until `done`, each time checking that the client's queue kept room. The
@@ -225,4 +260,320 @@ fn a_window_opened_on_many_running_subagents_opens_them_all_and_keeps_its_areas_
         assert!(screen.in_window(control), "{control} is out of the window");
     }
     screen.capture("many-subagents");
+}
+
+fn metrics_ready(operation_id: OperationId) -> OperationView {
+    OperationView {
+        operation_id,
+        state: OperationState::Ready,
+        revision: Revision(1),
+        result: None,
+    }
+}
+
+fn reply_usage(screen: &Screen, tag: u64, reply: DiagnosticsReply) {
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Diagnostics,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Diagnostics(reply))),
+    );
+}
+
+#[test]
+fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
+    const ROWS: usize = 75;
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let mut pending = Vec::<(u64, GetRunUsage)>::new();
+    let mut thread_settled = false;
+    let mut second_page = false;
+    let mut inspect = |screen: &Screen, queries: Vec<(u64, Query)>| {
+        for (tag, query) in queries {
+            match query {
+                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get)) => {
+                    assert!(
+                        pending.is_empty(),
+                        "thread usage should go before new card reads"
+                    );
+                    assert!(!thread_settled);
+                    reply_usage(
+                        screen,
+                        tag,
+                        DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
+                            operation: metrics_ready(get.operation_id),
+                            data: Some(ThreadUsage {
+                                thread: get.thread,
+                                total: Default::default(),
+                                conversation: Default::default(),
+                                current_root_latest: Some(RootTiming {
+                                    run: RunId::new("run-1").unwrap(),
+                                    latest: RequestTiming {
+                                        tokens_per_second_x10: Some(333),
+                                        ttft_ms: Some(840),
+                                    },
+                                }),
+                                conversation_average: RequestTiming {
+                                    tokens_per_second_x10: Some(500),
+                                    ttft_ms: Some(1_200),
+                                },
+                            }),
+                        })),
+                    );
+                    thread_settled = true;
+                }
+                Query::Diagnostics(DiagnosticsQuery::GetRunUsage(get)) => {
+                    assert!(pending.iter().all(|(_, read)| read.run != get.run));
+                    pending.push((tag, get));
+                    assert!(pending.len() <= 4);
+                }
+                Query::Execution(ExecutionQuery::ListRunDetails(get))
+                    if get.page.cursor.is_some() =>
+                {
+                    second_page = true;
+                }
+                _ => {}
+            }
+        }
+    };
+    for _ in 0..4 {
+        let (_, queries) = screen.flush_recording(ROWS);
+        inspect(&screen, queries);
+    }
+    screen.harness.get_by_label("33.3 tok/s (avg 50.0 tok/s)");
+    screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
+    screen
+        .harness
+        .get_by_label("Loading more runs…")
+        .scroll_to_me();
+    for _ in 0..4 {
+        let (_, queries) = screen.flush_recording(ROWS);
+        inspect(&screen, queries);
+    }
+    assert!(thread_settled && second_page);
+    assert!(!pending.is_empty());
+    assert!(
+        pending
+            .iter()
+            .any(|(_, get)| get.run.as_str() == "run-1-000")
+    );
+    assert!(
+        pending
+            .iter()
+            .all(|(_, get)| get.run.as_str() != "run-1-025")
+    );
+    for (tag, get) in pending {
+        reply_usage(
+            &screen,
+            tag,
+            DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
+                operation: metrics_ready(get.operation_id),
+                data: Some(RunUsage {
+                    run: get.run,
+                    total: Default::default(),
+                    latest: Default::default(),
+                    average: Default::default(),
+                }),
+            })),
+        );
+    }
+    screen.harness.get_by_label("kid 74").scroll_to_me();
+    let mut fresh = Vec::new();
+    for _ in 0..4 {
+        let (_, queries) = screen.flush_recording(ROWS);
+        fresh.extend(queries.into_iter().filter_map(|(_, query)| match query {
+            Query::Diagnostics(DiagnosticsQuery::GetRunUsage(get)) => Some(get.run),
+            _ => None,
+        }));
+    }
+    assert!(!fresh.is_empty() && fresh.len() <= 4);
+    assert!(
+        fresh.iter().all(|run| run.as_str() >= "run-1-048"),
+        "{fresh:?}"
+    );
+    assert!(
+        fresh.iter().any(|run| run.as_str() >= "run-1-050"),
+        "{fresh:?}"
+    );
+}
+
+#[test]
+fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let cursor = |n| EventCursor {
+        core_epoch: InstanceEpoch(7),
+        sequence: Sequence(n),
+    };
+    let child = subagent(0);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.at(cursor(0));
+        shared
+            .cache
+            .runs
+            .insert(child.id.to_string(), child.clone());
+    }
+    for _ in 0..4 {
+        for (tag, query) in screen.flush_recording(1).1 {
+            if let Query::Diagnostics(DiagnosticsQuery::GetRunUsage(get)) = query {
+                assert_eq!(get.run, child.id);
+                reply_usage(
+                    &screen,
+                    tag,
+                    DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
+                        operation: metrics_ready(get.operation_id),
+                        data: Some(RunUsage {
+                            run: get.run,
+                            total: Default::default(),
+                            latest: RequestTiming {
+                                tokens_per_second_x10: Some(333),
+                                ttft_ms: Some(840),
+                            },
+                            average: RequestTiming {
+                                tokens_per_second_x10: Some(500),
+                                ttft_ms: Some(1_200),
+                            },
+                        }),
+                    })),
+                );
+            }
+        }
+    }
+    screen.harness.get_by_label("kid 0");
+    screen.harness.get_by_label("TTFT 840ms");
+    screen.harness.get_by_label("33.3 tok/s").hover();
+    let (_, after_hover) = screen.flush_recording(1);
+    assert!(
+        !after_hover.iter().any(|(_, query)| matches!(
+            query,
+            Query::Diagnostics(DiagnosticsQuery::GetRunUsage(_))
+        ))
+    );
+    let deliver = |screen: &Screen, n, run| {
+        assert!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .deliver_event(run_event(n, run))
+        );
+    };
+    let mut root = screen.shared.lock().unwrap().cache.runs["run-1"].clone();
+    root.context = Some(RunContextUsage {
+        used_tokens: 3_000,
+        window_tokens: 12_000,
+    });
+    root.revision = Revision(5);
+    deliver(&screen, 1, root.clone());
+    deliver(
+        &screen,
+        2,
+        RunSummary {
+            context: Some(RunContextUsage {
+                used_tokens: 6_000,
+                window_tokens: 12_000,
+            }),
+            revision: Revision(5),
+            ..child
+        },
+    );
+    let structural = |query: &Query| {
+        matches!(
+            query,
+            Query::Execution(
+                ExecutionQuery::ListRunDetails(_) | ExecutionQuery::GetThreadExecution(_)
+            )
+        )
+    };
+    let (_, after_context) = screen.flush_recording(1);
+    assert!(!after_context.iter().any(|(_, query)| structural(query)));
+    screen.harness.get_by_label("ctx 25%");
+    screen.harness.get_by_label("ctx 50%");
+
+    root.phase = RunPhase::Done;
+    root.revision = Revision(6);
+    deliver(&screen, 3, root);
+    let (_, after_phase) = screen.flush_recording(1);
+    assert!(
+        after_phase
+            .iter()
+            .any(|(_, query)| matches!(query, Query::Execution(ExecutionQuery::ListRunDetails(_))))
+    );
+    assert!(after_phase.iter().any(|(_, query)| matches!(
+        query,
+        Query::Execution(ExecutionQuery::GetThreadExecution(_))
+    )));
+}
+
+fn run_event(sequence: u64, run: RunSummary) -> EventEnvelope {
+    EventEnvelope {
+        subscription_id: SubscriptionId::new("sub").unwrap(),
+        cursor: EventCursor {
+            core_epoch: InstanceEpoch(7),
+            sequence: Sequence(sequence),
+        },
+        caused_by_request_id: None,
+        event: UiEvent::Execution(ExecutionEvent::RunChanged { run }),
+    }
+}
+
+#[test]
+fn a_context_delta_buffered_during_snapshot_adds_no_reads_to_session_initialization() {
+    let open = |with_delta: bool| {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        // Record only the replacement session's reads, not those from opening the window.
+        for _ in 0..4 {
+            screen.flush_recording(1);
+        }
+        let mut child = subagent(0);
+        {
+            let mut shared = screen.shared.lock().unwrap();
+            let mut cut = std::mem::take(&mut shared.cache);
+            cut.at(EventCursor {
+                core_epoch: InstanceEpoch(7),
+                sequence: Sequence(0),
+            });
+            cut.runs.insert(child.id.to_string(), child.clone());
+            let buffered = with_delta.then(|| {
+                let mut root = cut.runs["run-1"].clone();
+                root.context = Some(RunContextUsage {
+                    used_tokens: 3_000,
+                    window_tokens: 12_000,
+                });
+                root.revision = Revision(5);
+                child.context = Some(RunContextUsage {
+                    used_tokens: 6_000,
+                    window_tokens: 12_000,
+                });
+                child.revision = Revision(5);
+                [run_event(1, root), run_event(2, child)]
+            });
+            let delivered = crate::core_client::connection::apply_snapshot_events(
+                &mut cut,
+                buffered.into_iter().flatten(),
+            )
+            .unwrap();
+            shared.begin_session(
+                cut,
+                Capability::IMPLEMENTED.to_vec(),
+                &delivered,
+                Vec::new(),
+            );
+        }
+        let mut counts = (0, 0);
+        for _ in 0..4 {
+            for (_, query) in screen.flush_recording(1).1 {
+                match query {
+                    Query::Execution(ExecutionQuery::ListRunDetails(_)) => counts.0 += 1,
+                    Query::Execution(ExecutionQuery::GetThreadExecution(_)) => counts.1 += 1,
+                    _ => {}
+                }
+            }
+        }
+        (screen, counts)
+    };
+    let (_, baseline) = open(false);
+    assert_eq!(baseline, (1, 1));
+    let (screen, buffered) = open(true);
+    assert_eq!(buffered, baseline);
+    screen.harness.get_by_label("ctx 25%");
+    screen.harness.get_by_label("ctx 50%");
 }

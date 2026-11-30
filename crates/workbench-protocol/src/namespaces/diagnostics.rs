@@ -36,8 +36,8 @@ pub use quota::*;
 mod usage;
 pub use usage::{
     GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage,
-    MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, RunUsage, ThreadUsage,
-    UsageChange, UsageValue,
+    MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, RequestTiming, RootTiming,
+    RunUsage, ThreadUsage, UsageChange, UsageValue,
 };
 
 pub const COMMAND_OPERATIONS: &[&str] = &[];

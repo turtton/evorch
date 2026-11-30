@@ -510,6 +510,7 @@ pub(crate) async fn run_agent(
         (history_only && restored.turn_completed).then_some(restored.messages.len())
     });
     let mut restored_prompt_index = None;
+    let mut presented_completion = None;
     let restored_host_inputs = restored
         .as_ref()
         .map(|restored| restored.host_inputs.clone())
@@ -537,7 +538,14 @@ pub(crate) async fn run_agent(
                 context.provenance = restored.provenance;
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
-                    Some(trigger) => context.push_user(&messages::format_agent_message(&trigger)),
+                    Some(trigger) => {
+                        context.push_user(&messages::format_agent_message(&trigger.message));
+                        if let crate::mailbox::completion::MessageOrigin::CompletionNotice(notice) =
+                            trigger.origin
+                        {
+                            presented_completion = Some(notice);
+                        }
+                    }
                     None if !history_only && !prompt_after_recovery_waits => {
                         context.push_user(&task.prompt);
                         restored_prompt_index = Some(context.messages.len() - 1);
@@ -590,6 +598,13 @@ pub(crate) async fn run_agent(
     state.inherited_mcp_snapshot = mcp_snapshot;
     state.tool_descriptions = tool_descriptions;
     state.budget.spawn_credits = state.task.config.spawn_credits.clone();
+    if let Some(notice) = presented_completion {
+        crate::meta::ChildProgress::new(&notice.child.to_string(), Some(notice.generation))
+            .presented(&mut state.budget);
+        if let Some(runtime) = state.runtime() {
+            runtime.observe_completion(&notice);
+        }
+    }
     state.thread_id = thread_id;
     state.boundary_pending = boundary_pending;
     state.continuity = continuity;
@@ -1516,7 +1531,6 @@ impl LoopState {
                     return;
                 }
             }
-            self.publish_context(&visible_messages, estimated, window);
             if let Some(runtime) = self.runtime() {
                 match runtime.goal_model_request(
                     self.task.run_id,
@@ -1551,6 +1565,7 @@ impl LoopState {
             {
                 return;
             }
+            self.publish_context(&visible_messages, estimated, window);
             self.provider_request_started = true;
             let completion = tokio::select! {
                 biased;
@@ -1586,6 +1601,17 @@ impl LoopState {
                     self.input_selection_transition = None;
                 }
                 self.last_provider_input = Some(input);
+            }
+            if let Ok(response) = &completion
+                && response.usage_reported
+            {
+                let usage = response.usage;
+                self.observe_context_usage(
+                    usage
+                        .context_tokens
+                        .unwrap_or_else(|| usage.input_tokens.saturating_add(usage.output_tokens)),
+                    window,
+                );
             }
             self.activity(event_bus::RunActivity::Idle);
             let response = match completion {

@@ -439,7 +439,7 @@ fn status_line(ui: &mut egui::Ui, search: &SearchView<'_>) -> Option<Request> {
 /// and in the frame that commits it. An empty preedit alone is no conversion: a conversion
 /// ends with one, and Fcitx5 repeats it after every commit until the field loses focus, so
 /// it must not hold the keys back.
-fn ime_keys(events: &[egui::Event], mut composing: bool) -> (bool, bool) {
+pub(super) fn ime_keys(events: &[egui::Event], mut composing: bool) -> (bool, bool) {
     let mut for_ime = composing;
     for event in events {
         if let egui::Event::Ime(ime) = event {

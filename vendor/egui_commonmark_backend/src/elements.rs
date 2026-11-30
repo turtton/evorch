@@ -94,6 +94,7 @@ pub fn code_block<'t>(
     max_width: f32,
     text: &str,
     layouter: &'t mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> std::sync::Arc<egui::Galley>,
+    reveal: Option<usize>,
 ) {
     let mut text = text.strip_suffix('\n').unwrap_or(text);
 
@@ -113,6 +114,16 @@ pub fn code_block<'t>(
             .show(ui)
     });
 
+    // Scrolls to the character `reveal` (an index in chars) rather than to the whole block.
+    if let Some(char_index) = reveal {
+        let rect = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(char_index));
+        ui.scroll_to_rect(
+            rect.translate(output.galley_pos.to_vec2()),
+            Some(egui::Align::Center),
+        );
+    }
     // Background color + frame (This is lost when TextEdit it not editable)
     let frame_rect = output.response.rect;
     ui.painter().set(

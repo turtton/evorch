@@ -78,6 +78,7 @@ CACHE_CONTRACT_FILTER='
   | (package(=routing) & binary(=claude_identity))
   | (package(=runtime) & (
       binary(=cache_preservation_e2e)
+      | (binary(=delegation) & test(=held_reports::restored_subagent_does_not_wait_for_its_presented_completion_again))
       | (kind(lib) & test(agent_loop::tools_waiting))
       | (kind(lib) & test(quiesce::recovery_cache_tests))
       | (kind(lib) & test(quiesce::recovery_06b_tests::prepared_adoption::models))

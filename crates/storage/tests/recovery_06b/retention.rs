@@ -195,6 +195,25 @@ fn prepared_claim_is_an_owner_hold_not_a_partial_deletion() {
     assert_eq!(f.tombstones(), 0);
 }
 #[test]
+fn offline_finalization_holds_an_adopted_cold_member_before_tombstoning() {
+    let f = Retention::new("committed", false);
+    let states = f.settle();
+    f.sql()
+        .execute_batch(
+            "INSERT INTO restart_transactions
+             (restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json,purpose)
+             VALUES('restart','capture',0,'adopted','{}','[]','clean_stop');
+             INSERT INTO restart_expected_members(restart_id,run_id,root_run_id,member_json)
+             VALUES('restart','run-a','run-a','{}');",
+        )
+        .unwrap();
+    assert_eq!(
+        f.finalize(&states[0].0, u64::MAX),
+        FinalizeOutcome::Blocked(BlockReason::SafetyHold("restart evidence retained".into()))
+    );
+    assert_eq!(f.tombstones(), 0);
+}
+#[test]
 fn capture_committed_after_explore_invalidates_the_fixed_point() {
     let f = Retention::new("partial", false);
     assert_eq!(f.settle().len(), 2);

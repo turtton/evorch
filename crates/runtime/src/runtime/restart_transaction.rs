@@ -954,6 +954,13 @@ impl AgentRuntime {
         &self,
         proof: core_instance::InheritedHandoffProof,
     ) -> Result<(), Box<RestartAdoptionError>> {
+        if self.shared.cold_adoption.get().is_some() {
+            return Err(Box::new(RestartAdoptionError {
+                error: error("clean cold adoption cannot become a planned handoff"),
+                proof,
+                failure: RestartAdoptionFailure::Rejected,
+            }));
+        }
         if let Err((error, failure)) = self.validate_restart_adoption(&proof) {
             return Err(Box::new(RestartAdoptionError {
                 error,
@@ -1075,8 +1082,10 @@ impl AgentRuntime {
     /// Called before ordinary startup scans. Completed handoffs are left alone;
     /// pending components are quarantined, never granted a replacement authority.
     pub fn quarantine_cold_restarts(&self) -> Result<(), RuntimeError> {
-        if self.shared.planned_adoption.get().is_some() {
-            return Err(error("planned successor is not a cold boot"));
+        if self.has_restart_adoption() {
+            return Err(error(
+                "adopted startup cannot blanket-quarantine its authority",
+            ));
         }
         let store = self
             .shared

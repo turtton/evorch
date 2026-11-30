@@ -360,6 +360,192 @@ async fn resumed_child_completion_wakes_terminal_root_and_subagent() {
 }
 
 #[tokio::test]
+async fn restored_subagent_does_not_wait_for_its_presented_completion_again() {
+    use event_bus::ProviderEvent;
+    use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+    use mock_openai::{ResponseGate, ScriptedResponse, StreamingMockOpenAi};
+    use serde_json::{Value, json};
+
+    struct ReleaseOnDrop(ResponseGate);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    const MODEL: &str = "gpt-4o";
+    const CHILD_OUTPUT: &str = "unique held completion output";
+    let (gate, arrived) = ResponseGate::new();
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            ScriptedResponse::text_stream("ancestor", MODEL, ["ancestor done"])
+                .with_gate(gate.clone()),
+            ScriptedResponse::text_stream("parent", MODEL, ["parent done"]),
+            ScriptedResponse::text_stream("child", MODEL, [CHILD_OUTPUT]),
+            ScriptedResponse::tool_call("restored", MODEL, 0, "after-restore", "wait", ["{}"]),
+            ScriptedResponse::text_stream("after-wait", MODEL, ["handled"]),
+        ],
+        vec![MODEL.into()],
+    );
+    let _release = ReleaseOnDrop(gate);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(config::PROJECT_CONFIG_DIR)).unwrap();
+    std::fs::write(
+        config::project_main_config_path(root),
+        format!(
+            r#"
+[providers.local]
+type = "openai-compatible"
+api_protocol = "openai-completions"
+base_url = "{}"
+api_key_env = "HELD_TEST_KEY"
+models = ["{MODEL}"]
+default_model = "{MODEL}"
+[[routing.routes.orchestrator]]
+profile = "local"
+[[routing.routes.worker]]
+profile = "local"
+"#,
+            mock.base_url(),
+        ),
+    )
+    .unwrap();
+    let config = config::Config::load(&config::LoadOptions {
+        project_dir: Some(root.into()),
+        user_config_dir: Some(root.join(config::PROJECT_CONFIG_DIR)),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let bus = Arc::new(EventBus::new(512));
+    let model = runtime::compose::compose_routed_model(
+        &config,
+        routing::ComposeDeps {
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(root.join("credentials")).unwrap(),
+            ),
+            event_bus: Some(bus.clone()),
+            env: Arc::new(routing::MapEnv::from_iter([("HELD_TEST_KEY", "test-key")])),
+            catalog: model::ModelCatalog::new(),
+            factory: Default::default(),
+        },
+        Some(test_support::model_catalog_dir()),
+    )
+    .unwrap();
+    let storage_config = StorageConfig {
+        db_path: root.join("held.db"),
+        ..Default::default()
+    };
+    let storage = Storage::open(storage_config.clone()).unwrap();
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus.clone())), model)
+        .with_run_store(RunStore::open(&storage_config, storage.handle()).unwrap());
+
+    // Keep the ancestor live without letting it make another provider request.
+    let ancestor =
+        runtime.delegate_background(Role::Orchestrator, "ancestor".into(), RunConfig::default());
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    let parent = runtime
+        .delegate_background_as_child(ancestor, Role::Worker, "parent", RunConfig::default())
+        .unwrap();
+    assert_eq!(runtime.wait(parent).await.unwrap(), AgentRunPhase::Done);
+    let parent_id = parent.to_string();
+    let mut events = bus.subscribe();
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
+
+    let mut usage = Vec::new();
+    let mut held = 0;
+    loop {
+        match events.recv().await.unwrap().kind {
+            EventKind::AgentMessage(AgentMessageEvent::Delivered {
+                message,
+                disposition: DeliveryDisposition::Held,
+            }) if message.sender_run_id == child.to_string()
+                && message.recipient_run_id == parent_id =>
+            {
+                held += 1;
+            }
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == parent_id => usage.push((input_tokens, cache_read_tokens)),
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+                if run_id == parent_id
+                    && matches!(to, AgentRunPhase::Done | AgentRunPhase::Error) =>
+            {
+                assert_eq!(to, AgentRunPhase::Done);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(held, 1);
+    assert_eq!(runtime.wait(parent).await.unwrap(), AgentRunPhase::Done);
+
+    let requests = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
+        .collect::<Vec<_>>();
+    let [_, before_restore, _, restored, after_wait] = requests.as_slice() else {
+        panic!("expected five requests, got {}", requests.len());
+    };
+    assert_eq!(
+        restored["messages"]
+            .to_string()
+            .matches(CHILD_OUTPUT)
+            .count(),
+        1
+    );
+    let content = after_wait["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "after-restore")
+        .expect("wait ToolResult")["content"]
+        .as_str()
+        .unwrap();
+    let result: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(result["status"], "no_wait_sources", "{result}");
+    assert_eq!(result["completed_run_ids"], json!([]));
+    assert!(!content.contains(CHILD_OUTPUT), "{content}");
+
+    assert_append_only(CacheProtocol::OpenAi, before_restore, restored).unwrap();
+    assert_append_only(CacheProtocol::OpenAi, restored, after_wait).unwrap();
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert!(usage[0].0 > 0 && usage[1].1 >= usage[0].0, "{usage:?}");
+
+    let snapshot = storage::Database::open(&storage_config)
+        .unwrap()
+        .run_context(&parent_id)
+        .unwrap()
+        .unwrap();
+    let config: Value = serde_json::from_str(&snapshot.config_json).unwrap();
+    let credits = &config["spawn_credits"];
+    let observed = credits["observed"].as_array().unwrap();
+    let [observed] = observed.as_slice() else {
+        panic!("expected one child progress record: {credits}");
+    };
+    let key = observed.as_str().unwrap();
+    assert!(
+        key.strip_prefix(&format!("{child}:turn-"))
+            .is_some_and(|generation| generation.parse::<u64>().is_ok()),
+        "{credits}"
+    );
+    assert_eq!(credits["wait_events"], json!([format!("completed:{key}")]));
+    runtime.cancel(ancestor).unwrap();
+    runtime.wait(ancestor).await.unwrap();
+}
+
+#[tokio::test]
 async fn woken_root_receives_held_report_once_while_another_child_is_live() {
     // Given: a root finished while both background children were still working.
     let fixture = fixture().await;

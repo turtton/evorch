@@ -38,14 +38,13 @@ fn producer_display_protects_decoded_values_and_keys() {
         !redactor.redaction_counts(&plain).is_empty(),
         "decoded sample not detected"
     );
-    assert!(
-        redactor.redaction_counts(&format!("{plain:?}")).is_empty(),
-        "existing Debug boundary changed"
-    );
-    assert!(
-        redactor.redaction_counts(&nested.to_string()).is_empty(),
-        "existing JSON boundary changed"
-    );
+    for (display, expected) in [(format!("{plain:?}"), 1), (nested.to_string(), 2)] {
+        let safe = redactor.redact(&display);
+        assert!(
+            safe.count == expected && !safe.text.contains(&sample),
+            "the escaped display must protect the same slots as decoded text"
+        );
+    }
     let safe_debug = quote_redacted(&redactor, &plain);
     assert!(
         safe_debug.replacements == 1 && !safe_debug.omitted && !safe_debug.text.contains(&sample),

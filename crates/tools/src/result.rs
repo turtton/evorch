@@ -61,7 +61,8 @@ pub struct ToolResult {
     agent_redacted: bool,
     agent_body_omitted: bool,
     agent_body_bounded: bool,
-    // Separate from the legacy live capture so owner-facing events stay unchanged.
+    // Keep agent-specific structured/marker processing out of the owner-facing
+    // preview, which still uses the shared text redactor.
     agent_capture: Option<Box<ToolResult>>,
     retry_interrupted: Option<RetryInterruption>,
     /// Some producers append compact JSON on the final line. Do not try to
@@ -437,6 +438,16 @@ impl ProducerRedactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_keeps_json_like_file_text_with_an_incomplete_escape() {
+        let suffix = ["gh", "p_", &"X".repeat(36)].concat();
+        let original = format!(r#"{{ "ordinary": "\u000{suffix}" }}"#);
+        let mut file = ToolResult::success(original.clone());
+        file.redact_with(&SecretRedactor::with_known_values([]), false);
+        assert!(file.content == original && !file.has_agent_redactions());
+        assert!(!file.agent_body_omitted());
+    }
 
     #[test]
     fn text_preserves_format_while_structured_payload_redacts_decoded_keys_and_values() {

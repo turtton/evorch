@@ -1580,6 +1580,50 @@ mod run_tabs {
         assert_eq!(copied, ["run-1a"]);
     }
 
+    // Given: a subagent's run tab holding a message, beside the conversation holding another
+    // When: Ctrl+F is pressed with the run tab in front and focused, and its text is searched
+    // Then: the bar opens in the run tab, and counts and marks only that run's messages, not the
+    //       conversation's
+    #[test]
+    fn find_in_a_run_tab_searches_that_runs_column_only() {
+        let mut screen = with_subagent();
+        screen.open_subagent();
+        let page = Page {
+            items: vec![child_message()],
+            next_cursor: None,
+            snapshot_revision: Revision(1),
+        };
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .run_history_page("run-1a", page, false);
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(CHILD_TEXT).click();
+        screen.harness.run_steps(2);
+        screen
+            .harness
+            .key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        screen.harness.run_steps(3);
+        let find = |screen: &Screen| screen.harness.state().conversation.find.count();
+        screen
+            .harness
+            .get_by_label(crate::core_client::find::QUERY_LABEL)
+            .type_text("redirect");
+        screen.harness.run_steps(4);
+        assert_eq!(
+            find(&screen),
+            1,
+            "the run's own message, not the conversation's"
+        );
+        let drawn = screen.harness.state().conversation.find.drawn().to_vec();
+        assert!(
+            drawn.iter().all(|mark| mark.message.starts_with("run-1a/")),
+            "{drawn:?}"
+        );
+    }
+
     // Given: thr-1's root run-1 has subagents that run, wait for an approval and are done
     // When: the Subagents tab is drawn, at a wide and a narrow window
     // Then: they are its first level, without a breadcrumb, and each subagent is a card of the
@@ -3252,7 +3296,7 @@ mod local_panes {
     }
 
     impl Screen {
-        fn open_panel(&mut self, label: &str) {
+        pub(super) fn open_panel(&mut self, label: &str) {
             self.harness.get_by_label("⚙").click();
             self.harness.run_steps(2);
             self.harness.get_by_label("Panels").click();
@@ -3619,6 +3663,7 @@ mod history_refresh;
 
 mod settings;
 
+mod find;
 mod lanes;
 mod sidebar_lanes;
 

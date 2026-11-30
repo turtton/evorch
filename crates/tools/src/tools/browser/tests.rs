@@ -733,13 +733,13 @@ fn credential() -> (String, String) {
 }
 
 #[test]
-fn credential_fixture_is_detected_decoded_and_hidden_once_quoted() {
+fn credential_fixture_is_detected_decoded_and_once_quoted() {
     let (pem, _) = credential();
     let redactor = secret_guard::SecretRedactor::from_env();
     let decoded = redactor.detect(&pem).is_some();
-    let quoted = redactor.detect(&format!("{pem:?}")).is_none();
+    let quoted = redactor.detect(&format!("{pem:?}")).is_some();
     assert!(decoded, "fixture is not detected");
-    assert!(quoted, "fixture is detected even when quoted");
+    assert!(quoted, "once-quoted fixture is not detected");
 }
 
 #[tokio::test]

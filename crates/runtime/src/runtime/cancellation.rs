@@ -29,6 +29,9 @@ struct PublicationFence {
     gate: Mutex<()>,
     incarnation: RunId,
     cancelled: AtomicBool,
+    // Each task writes only to its own token. Restoring/replacing an execution
+    // installs a fresh token, so a late completion cannot update the new one.
+    context_usage: Mutex<Option<crate::RunContextUsage>>,
 }
 
 impl ExecutionControl {
@@ -72,6 +75,7 @@ impl ExecutionControl {
                 gate: Mutex::new(()),
                 incarnation,
                 cancelled: AtomicBool::new(cancelled),
+                context_usage: Mutex::default(),
             })),
             cancel_tx: watch::channel(if cancelled {
                 RunInterrupt::Cancel
@@ -198,6 +202,14 @@ impl ExecutionControl {
 }
 
 impl PublicationToken {
+    pub(crate) fn set_context_usage(&self, usage: crate::RunContextUsage) {
+        *self.0.context_usage.lock().unwrap() = Some(usage);
+    }
+
+    pub(super) fn context_usage(&self) -> Option<crate::RunContextUsage> {
+        *self.0.context_usage.lock().unwrap()
+    }
+
     pub(crate) fn incarnation(&self) -> String {
         self.0.incarnation.to_string()
     }
@@ -502,6 +514,11 @@ pub(crate) enum HookPoint {
     RecoveryPublished,
     RecoveryGateOpened,
     SnapshotCommitted,
+    BeforeToolBatchValidation,
+    BeforeNextDelegateValidation,
+    BeforeLocalToolValidation,
+    BeforeDelegateWaveExitValidation,
+    BeforeToolWaveExitValidation,
 }
 #[cfg(test)]
 type ExecutionHook = (HookPoint, Weak<ExecutionControl>, Box<dyn FnOnce() + Send>);

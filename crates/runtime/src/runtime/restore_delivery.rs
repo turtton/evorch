@@ -309,7 +309,7 @@ impl AgentRuntime {
                 "msg-{}",
                 self.shared.next_message_id.fetch_add(1, Ordering::Relaxed)
             );
-            restored.trigger = Some(queued.message.clone());
+            restored.trigger = Some(queued.clone());
             let question_notice = queued.question_notice().cloned();
             self.register_restored(
                 &mut runs,

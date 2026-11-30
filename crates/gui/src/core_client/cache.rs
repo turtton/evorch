@@ -61,6 +61,9 @@ pub struct Cache {
     /// ([`Self::regains`]), so the view gets back what it showed.
     reach: BTreeMap<String, (RunId, workbench_protocol::wire::Sequence)>,
     pub bodies: BTreeMap<String, String>,
+    /// The bodies (by id) whose read failed and have not been read since: not read yet, but
+    /// not on their way either ([`Self::body_failed`]).
+    body_failed: std::collections::BTreeSet<String>,
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
     pub live_tools: LiveTools,
@@ -207,7 +210,7 @@ impl Cache {
 
     /// False means this projection cannot be continued and needs a fresh cut.
     pub fn event(&mut self, envelope: EventEnvelope) -> bool {
-        self.event_delivering(envelope, |_| {})
+        self.event_delivering(envelope, |_, _| {})
     }
 
     /// Like [`Self::event`], and hands a delivered (not duplicate) event to
@@ -216,7 +219,7 @@ impl Cache {
     pub fn event_delivering(
         &mut self,
         envelope: EventEnvelope,
-        deliver: impl FnOnce(&UiEvent),
+        deliver: impl FnOnce(&UiEvent, bool),
     ) -> bool {
         if envelope.event.ends_subscription() {
             self.composing.clear();
@@ -228,12 +231,27 @@ impl Cache {
         };
         match cursor.observe(envelope.cursor) {
             CursorDecision::Duplicate => return true,
-            CursorDecision::Deliver => deliver(&envelope.event),
+            CursorDecision::Deliver => {}
             CursorDecision::EpochMismatch => {
                 self.composing.clear();
                 return false;
             }
         }
+        let context_only = match &envelope.event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                self.runs.get(run.id.as_str()).is_some_and(|old| {
+                    old.context != run.context
+                        && *old
+                            == RunSummary {
+                                context: old.context,
+                                revision: old.revision,
+                                ..run.clone()
+                            }
+                })
+            }
+            _ => false,
+        };
+        deliver(&envelope.event, context_only);
         match envelope.event {
             UiEvent::Lifecycle(LifecycleEvent::CoreStatusChanged { .. }) => (),
             UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
@@ -389,6 +407,27 @@ impl Cache {
 
     pub fn older_read_failed(&self, id: &str) -> bool {
         self.older_failed.contains(id)
+    }
+
+    /// The body `id` is read.
+    pub fn body_read(&mut self, id: &str, text: String) {
+        self.body_failed.remove(id);
+        self.bodies.insert(id.into(), text);
+    }
+
+    /// The read of the body `id` failed. It is read again when the person retries.
+    pub fn body_failed(&mut self, id: &str) {
+        self.body_failed.insert(id.into());
+    }
+
+    /// A read of the body `id` that failed is made again: it is on its way once more.
+    pub fn body_retrying(&mut self, id: &str) {
+        self.body_failed.remove(id);
+    }
+
+    /// The body `id` is on its way: asked for, and neither read nor failed.
+    pub fn body_in_flight(&self, id: &str) -> bool {
+        !self.bodies.contains_key(id) && !self.body_failed.contains(id)
     }
 
     /// The first page of a wanted `run` could not be read. Its tab offers to read it
@@ -555,6 +594,22 @@ fn messages_key_in_page(message: &CommittedMessage, page: &[CommittedMessage]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Given: a body that is asked for
+    // When: its read fails, is tried again, and succeeds
+    // Then: it is on its way, not while it is failed, on its way again during the retry, and not
+    //       once it is read
+    #[test]
+    fn a_body_is_in_flight_until_it_fails_and_again_while_it_is_retried() {
+        let mut cache = Cache::default();
+        assert!(cache.body_in_flight("b"));
+        cache.body_failed("b");
+        assert!(!cache.body_in_flight("b"));
+        cache.body_retrying("b");
+        assert!(cache.body_in_flight("b"));
+        cache.body_read("b", "text".into());
+        assert!(!cache.body_in_flight("b"));
+    }
     use workbench_protocol::{
         namespaces::ConversationEvent,
         wire::{InstanceEpoch, Revision, Sequence},
@@ -754,6 +809,61 @@ mod tests {
             event,
         });
         assert!(delivered);
+    }
+
+    #[test]
+    fn only_a_delivered_context_delta_of_a_known_run_is_context_only() {
+        use workbench_protocol::ids::SubscriptionId;
+
+        let mut cache = Cache::default();
+        cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+        let run = RunSummary {
+            id: RunId::new("run-1").unwrap(),
+            thread: ThreadId::new("thread").unwrap(),
+            parent_run: None,
+            role: RunRole::Worker,
+            phase: RunPhase::Running,
+            context: None,
+            revision: Revision(1),
+        };
+        let envelope = |sequence, epoch, run| EventEnvelope {
+            subscription_id: SubscriptionId::new("sub").unwrap(),
+            caused_by_request_id: None,
+            cursor: EventCursor {
+                core_epoch: InstanceEpoch(epoch),
+                sequence: Sequence(sequence),
+            },
+            event: UiEvent::Execution(ExecutionEvent::RunChanged { run }),
+        };
+        let mut deliver = |e, expected| {
+            let mut classification = None;
+            let valid =
+                cache.event_delivering(e, |_, context_only| classification = Some(context_only));
+            assert_eq!(classification, expected);
+            valid
+        };
+        assert!(deliver(envelope(1, 1, run.clone()), Some(false)));
+        let updated = RunSummary {
+            context: Some(RunContextUsage {
+                used_tokens: 3_000,
+                window_tokens: 12_000,
+            }),
+            revision: Revision(2),
+            ..run
+        };
+        assert!(deliver(envelope(2, 1, updated.clone()), Some(true)));
+        assert!(deliver(envelope(2, 1, updated.clone()), None));
+        assert!(!deliver(envelope(3, 2, updated.clone()), None));
+        let terminal = RunSummary {
+            phase: RunPhase::Done,
+            context: None,
+            ..updated
+        };
+        assert!(deliver(envelope(3, 1, terminal.clone()), Some(false)));
+        assert_eq!(cache.runs.get("run-1"), Some(&terminal));
     }
 
     fn started(call: &str) -> UiEvent {

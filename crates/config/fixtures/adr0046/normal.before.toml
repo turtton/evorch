@@ -1,0 +1,76 @@
+# ADR 0046 PR1 migration fixture (anonymized from a real configuration: provider
+# profile names, accounts and endpoints are replaced; route names stay because
+# they are the migration candidates). Models are examples of the assignment, not
+# a rule of the category.
+version = 3
+
+[providers.provider-a]
+[providers.provider-b]
+
+[routing.routes]
+claude-fable = [{ profile = "provider-a" }]
+claude-haiku = [{ profile = "provider-a" }]
+claude-opus = [{ profile = "provider-a" }]
+claude-sonnet = [{ profile = "provider-a" }]
+command-review = [{ profile = "provider-b" }]
+gemini = [{ profile = "provider-b" }]
+gemini-flash = [{ profile = "provider-b" }]
+gpt-astra = [{ profile = "provider-b" }]
+gpt-sol = [{ profile = "provider-b" }]
+gpt-terra = [{ profile = "provider-b" }]
+"gpt-luna+fast" = [{ profile = "provider-b" }]
+
+[agents.orchestrator]
+models = [{ route = "claude-opus", reasoning_effort = "medium" }, { route = "gpt-sol", reasoning_effort = "medium" }]
+
+[agents.explorer]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }, { route = "gpt-luna+fast", reasoning_effort = "medium" }]
+
+[agents.worker]
+models = [{ route = "claude-opus", reasoning_effort = "high" }]
+
+[agents.worker.categories.deep]
+models = [{ route = "claude-sonnet", reasoning_effort = "high" }, { route = "claude-opus", reasoning_effort = "xhigh" }]
+
+[agents.worker.categories.high-reasoning]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.worker.categories.quick]
+models = [{ route = "gpt-luna+fast", reasoning_effort = "xhigh" }]
+
+[agents.worker.categories.research]
+models = [{ route = "gpt-luna+fast", reasoning_effort = "medium" }]
+
+[agents.worker.categories.visual]
+models = [{ route = "claude-opus", reasoning_effort = "high" }]
+
+[agents.worker.categories.writing]
+models = [{ route = "gemini-flash" }, { route = "gemini" }, { route = "claude-haiku", reasoning_effort = "high" }, { route = "gpt-sol", reasoning_effort = "medium" }]
+
+[agents.reviewer]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.reviewer.categories.plan-review]
+models = [{ route = "claude-fable", reasoning_effort = "xhigh" }]
+
+[agents.reviewer.categories.tool-execution]
+models = [{ route = "command-review" }]
+
+[agents.roles.web_researcher]
+models = [{ route = "gpt-terra", reasoning_effort = "medium" }, { route = "gpt-luna+fast", reasoning_effort = "high" }]
+
+[agents.roles.planner]
+models = [{ route = "gpt-astra", reasoning_effort = "xhigh" }, { route = "claude-opus", reasoning_effort = "max" }]
+
+[agents.roles.advisor]
+models = [{ route = "claude-fable", reasoning_effort = "xhigh" }]
+
+[agents.roles.multimodal_looker]
+models = [{ route = "gpt-sol", reasoning_effort = "xhigh" }]
+
+[agents.roles.evaluator]
+models = [{ route = "claude-opus", reasoning_effort = "xhigh" }]
+
+[tools.run_js]
+enabled = true
+scopes = ["worker:deep", "worker:high-reasoning"]

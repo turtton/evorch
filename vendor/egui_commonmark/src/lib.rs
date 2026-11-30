@@ -80,6 +80,7 @@ pub use egui_commonmark_backend::text_observer;
 
 pub use egui_commonmark_backend::RenderHtmlFn;
 pub use egui_commonmark_backend::LinkFilterFn;
+pub use egui_commonmark_backend::{TextMark, TextMarksFn, TextPiece};
 pub use egui_commonmark_backend::RenderLinkMenuFn;
 pub use egui_commonmark_backend::RenderMathFn;
 pub use egui_commonmark_backend::alerts::{Alert, AlertBundle};
@@ -224,7 +225,7 @@ impl<'f> CommonMarkViewer<'f> {
 
     /// Allows custom handling of html. Enabling this will disable plain text rendering
     /// of html blocks. Nodes are included in the provided text
-    pub fn render_html_fn(mut self, func: Option<&'f RenderHtmlFn>) -> Self {
+    pub fn render_html_fn(mut self, func: Option<&'f RenderHtmlFn<'f>>) -> Self {
         self.options.html_fn = func;
         self
     }
@@ -240,6 +241,14 @@ impl<'f> CommonMarkViewer<'f> {
     /// click, no menu and no `OpenUrl`.
     pub fn link_filter_fn(mut self, func: Option<&'f LinkFilterFn>) -> Self {
         self.options.link_filter_fn = func;
+        self
+    }
+
+    /// Draws parts of the text with a background. `func` is offered each piece of the text
+    /// in the order it is drawn, so a run of text split by styles or links can be marked as
+    /// one; see [`TextPiece`].
+    pub fn text_marks_fn(mut self, func: Option<&'f TextMarksFn<'f>>) -> Self {
+        self.options.text_marks_fn = func;
         self
     }
 

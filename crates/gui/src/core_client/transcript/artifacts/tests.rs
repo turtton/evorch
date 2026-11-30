@@ -63,6 +63,7 @@ fn harness(cache: Cache) -> Harness<'static, State> {
                     base: None,
                     chips: None,
                     branch: None,
+                    find: None,
                 },
                 |_| {},
                 |_, _| {},
