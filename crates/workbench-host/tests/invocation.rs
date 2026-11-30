@@ -301,11 +301,16 @@ fn losing_the_connection_stops_what_that_client_started_and_nothing_else() {
         AgentRunPhase::Stopped
     );
     // The run can end before the disconnect operation finishes durable Stop.
-    // Read the invocation's terminal observation before checking its lease.
-    assert_eq!(
-        view(&host, "inv-1", &cli()).unwrap().state,
-        InvocationState::Stopped
-    );
+    // Read the invocation's terminal observation before checking its lease: it
+    // reports the end once the invocation has read it from the run.
+    let state = loop {
+        let state = view(&host, "inv-1", &cli()).unwrap().state;
+        if state != InvocationState::Running {
+            break state;
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(state, InvocationState::Stopped);
     assert!(is_live(&host, runtime_run(&kept.run)));
     assert_eq!(host.service().restart_gate().running_invocations(), 1);
 }

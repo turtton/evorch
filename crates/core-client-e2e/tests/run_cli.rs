@@ -422,6 +422,17 @@ async fn view_of(cli: &WorkbenchClient, id: &InvocationId) -> InvocationView {
     }
 }
 
+/// The view once the invocation has read its run's end (until then it is Running).
+async fn settled_view_of(cli: &WorkbenchClient, id: &InvocationId) -> InvocationView {
+    loop {
+        let view = view_of(cli, id).await;
+        if view.state != InvocationState::Running {
+            return view;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 fn never() -> impl std::future::Future<Output = ()> {
     std::future::pending()
 }
@@ -671,7 +682,7 @@ async fn a_run_that_ends_in_error_reports_its_reason() {
     let phase = core.runtime.wait(run).await.unwrap();
     assert_eq!(phase, AgentRunPhase::Error);
 
-    let view = view_of(&cli, &id).await;
+    let view = settled_view_of(&cli, &id).await;
     assert_eq!(view.state, InvocationState::Failed, "{view:?}");
     let detail = view.detail.expect("a failed invocation says why");
     assert!(detail.starts_with("the run failed: "), "{detail}");
@@ -687,7 +698,7 @@ async fn a_long_multibyte_reason_is_cut_to_the_wire_bound() {
     let run: RunId = started.run.as_str().parse().unwrap();
     assert_eq!(core.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
 
-    let view = view_of(&cli, &id).await;
+    let view = settled_view_of(&cli, &id).await;
     assert_eq!(view.state, InvocationState::Failed, "{view:?}");
     let detail = view.detail.expect("a failed invocation says why");
     assert!(
@@ -709,7 +720,7 @@ async fn a_failed_invocation_keeps_its_own_reason_after_the_run_is_resumed() {
     let started = start_invocation(&core, &cli, &id, "fail").await;
     let run: RunId = started.run.as_str().parse().unwrap();
     assert_eq!(core.runtime.wait(run).await.unwrap(), AgentRunPhase::Error);
-    let before = view_of(&cli, &id).await;
+    let before = settled_view_of(&cli, &id).await;
     assert_eq!(before.state, InvocationState::Failed, "{before:?}");
 
     // A screen continues the same conversation: the same run id, a new execution.

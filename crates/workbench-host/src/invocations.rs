@@ -256,27 +256,22 @@ impl InvocationRegistry {
     fn watch(self: &Arc<Self>, id: String, run: RunId, incarnation: Option<String>) {
         let registry = self.clone();
         self.handle.spawn(async move {
-            let phase = registry.runtime.wait(run).await;
-            let text = registry.runtime.run_result(run).ok().flatten();
-            let reason = registry
-                .runtime
-                .run_terminal_reason(run, incarnation.as_deref())
-                .ok()
-                .flatten();
-            registry.settle(&id, phase, text, reason);
+            // Without an incarnation there is no execution to follow: the run was
+            // not known when the invocation was recorded.
+            let end = match incarnation {
+                Some(incarnation) => registry.runtime.wait_incarnation(run, &incarnation).await,
+                None => Err(runtime::RuntimeError::UnknownRun {
+                    run_id: run.to_string(),
+                }),
+            };
+            registry.settle(&id, end);
         });
     }
 
-    fn settle(
-        &self,
-        id: &str,
-        phase: Result<AgentRunPhase, runtime::RuntimeError>,
-        text: Option<String>,
-        reason: Option<String>,
-    ) {
+    fn settle(&self, id: &str, end: Result<Option<RunEnd>, runtime::RuntimeError>) {
         let mut state = lock(&self.state);
         if let Some(record) = state.records.get_mut(id) {
-            record.settled = Some(settled(phase, text, reason));
+            record.settled = Some(settled(end));
             record.lease = None;
         }
     }
@@ -442,7 +437,7 @@ impl InvocationRegistry {
         id: &InvocationId,
         caller: &ClientId,
     ) -> Result<InvocationView, InvocationError> {
-        let (record_client, thread, owned, incarnation, input, ended, settled) = {
+        let (record_client, thread, owned, input, ended, settled) = {
             let state = lock(&self.state);
             let record = state
                 .records
@@ -452,7 +447,6 @@ impl InvocationRegistry {
                 record.client.clone(),
                 record.thread.clone(),
                 record.owned,
-                record.incarnation.clone(),
                 record.input.clone(),
                 record.ended.is_some(),
                 record.settled.as_ref().map(|s| Settled {
@@ -478,8 +472,7 @@ impl InvocationRegistry {
             detail: None,
         };
         if let Some(run) = owned {
-            let (state, text, detail) =
-                self.owned_state(run, incarnation.as_deref(), settled, ended);
+            let (state, text, detail) = self.owned_state(run, settled, ended);
             view.state = state;
             view.final_text = text;
             view.detail = detail;
@@ -509,13 +502,12 @@ impl InvocationRegistry {
     fn owned_state(
         &self,
         run: RunId,
-        incarnation: Option<&str>,
         settled: Option<Settled>,
         ended: bool,
     ) -> (InvocationState, Option<String>, Option<String>) {
-        // What the invocation's own execution ended with, as the watcher read it,
-        // stays its result: a screen resuming the same run id starts another
-        // execution that is not this invocation's.
+        // How the invocation's own execution ended is only what the watcher read
+        // for it: the run id may be resumed by someone else, and the run it names
+        // then is another execution.
         if let Some(s) = settled {
             return (s.state, s.final_text, s.detail);
         }
@@ -524,25 +516,20 @@ impl InvocationRegistry {
             Err(_) => None,
         };
         match live {
-            Some(AgentRunPhase::Pending | AgentRunPhase::Running) => {
-                (InvocationState::Running, None, None)
-            }
+            // An end not settled yet is reported once the watcher has read it.
+            Some(
+                AgentRunPhase::Pending
+                | AgentRunPhase::Running
+                | AgentRunPhase::Done
+                | AgentRunPhase::Error
+                | AgentRunPhase::Stopped,
+            ) => (InvocationState::Running, None, None),
             Some(AgentRunPhase::Waiting) => {
                 if self.blocked_on_user(run) {
                     (InvocationState::WaitingForInput, None, None)
                 } else {
                     (InvocationState::Running, None, None)
                 }
-            }
-            Some(phase @ (AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)) => {
-                let text = self.runtime.run_result(run).ok().flatten();
-                let reason = self
-                    .runtime
-                    .run_terminal_reason(run, incarnation)
-                    .ok()
-                    .flatten();
-                let s = settled_from(phase, text, reason);
-                (s.state, s.final_text, s.detail)
             }
             None if ended => (InvocationState::Ended, None, None),
             // Not registered: provider admission is pending, or it refused the
@@ -605,13 +592,19 @@ impl InvocationRegistry {
     }
 }
 
-fn settled(
-    phase: Result<AgentRunPhase, runtime::RuntimeError>,
-    text: Option<String>,
-    reason: Option<String>,
-) -> Settled {
-    match phase {
-        Ok(phase) => settled_from(phase, text, reason),
+/// How an execution ended: its phase, final text and terminal reason.
+type RunEnd = (AgentRunPhase, Option<String>, Option<String>);
+
+fn settled(end: Result<Option<RunEnd>, runtime::RuntimeError>) -> Settled {
+    match end {
+        Ok(Some((phase, text, reason))) => settled_from(phase, text, reason),
+        // Someone resumed the run id before its end was read; what it does now
+        // is not this invocation's result.
+        Ok(None) => Settled {
+            state: InvocationState::Failed,
+            final_text: None,
+            detail: Some("another client continued the run before its result was read".to_owned()),
+        },
         // The run never started (provider admission refused it, say): the
         // runtime's error is the reason.
         Err(error) => Settled {

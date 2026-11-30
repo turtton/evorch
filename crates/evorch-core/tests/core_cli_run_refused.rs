@@ -201,18 +201,26 @@ profile = "local"
         started.run.as_str().parse().unwrap()
     }
 
+    /// The view once the invocation has read its run's end (until then it is Running).
     async fn view(&self, invocation: InvocationId) -> InvocationView {
-        let QueryReply::Execution(ExecutionReply::Invocation(view)) = self
-            .client
-            .query(Query::Execution(ExecutionQuery::GetInvocation(
-                GetInvocation { invocation },
-            )))
-            .await
-            .unwrap()
-        else {
-            panic!("invocation reply")
-        };
-        *view
+        loop {
+            let QueryReply::Execution(ExecutionReply::Invocation(view)) = self
+                .client
+                .query(Query::Execution(ExecutionQuery::GetInvocation(
+                    GetInvocation {
+                        invocation: invocation.clone(),
+                    },
+                )))
+                .await
+                .unwrap()
+            else {
+                panic!("invocation reply")
+            };
+            if view.state != InvocationState::Running {
+                return *view;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }
 

@@ -3950,22 +3950,48 @@ impl AgentRuntime {
         Ok(entry.result_rx.borrow().clone())
     }
 
-    /// Why a run ended in `Error` (or was cancelled), once it has ended; `None`
-    /// while it runs or when it ended without a reason. With `incarnation` the
-    /// reason is only the one of that execution: a run id resumed since has
-    /// another, and its reason is not the caller's.
+    /// Waits until the execution `incarnation` of `run_id` has ended and returns
+    /// its final phase, final text and terminal reason (the reason of an `Error`
+    /// end), read together. A run id resumed since is another execution:
+    /// `Ok(None)` then, whenever that is noticed, and nothing of the new
+    /// execution is returned. [`Self::wait`] and [`Self::run_result`] follow the
+    /// run id and cannot tell.
     ///
     /// # Errors
-    /// Returns [`RuntimeError::UnknownRun`] if the run is not registered.
-    pub fn run_terminal_reason(
+    /// As [`Self::wait_admission`], and [`RuntimeError::UnknownRun`] if the run
+    /// is not registered.
+    pub async fn wait_incarnation(
         &self,
         run_id: RunId,
-        incarnation: Option<&str>,
-    ) -> Result<Option<String>, RuntimeError> {
-        let entry = self.entry(run_id)?;
-        let current = incarnation
-            .is_none_or(|incarnation| entry.execution.publication().incarnation() == incarnation);
-        Ok(current.then(|| entry.terminal_reason.clone()).flatten())
+        incarnation: &str,
+    ) -> Result<Option<(AgentRunPhase, Option<String>, Option<String>)>, RuntimeError> {
+        self.wait_admission(run_id).await?;
+        loop {
+            let mut phase_rx = {
+                let entry = self.entry(run_id)?;
+                if entry.execution.publication().incarnation() != incarnation {
+                    return Ok(None);
+                }
+                let phase = *entry.phase_rx.borrow();
+                if matches!(
+                    phase,
+                    AgentRunPhase::Stopped | AgentRunPhase::Done | AgentRunPhase::Error
+                ) {
+                    return Ok(Some((
+                        phase,
+                        entry.result_rx.borrow().clone(),
+                        entry.terminal_reason.clone(),
+                    )));
+                }
+                // Terminal publication holds the runs lock, so no end slips in
+                // between the check above and this receiver.
+                let mut phase_rx = entry.phase_rx.clone();
+                phase_rx.borrow_and_update();
+                phase_rx
+            };
+            // The phase changed, or the entry was replaced (its sender dropped).
+            let _ = phase_rx.changed().await;
+        }
     }
 
     /// Changes the next completion's selection without interrupting an in-flight request.
@@ -5313,6 +5339,66 @@ mod stop_cancel_tests {
         let fresh = spawn(&runtime, Some(root));
         assert!(!runtime.spawn_cancelled(fresh));
         runtime.cancel_subtree(root).unwrap();
+    }
+
+    /// Fails every request.
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl AgentModel for Failing {
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "failing-test".into()
+        }
+        async fn complete(
+            &self,
+            _: &crate::AgentInvocationContext,
+            _: Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, RuntimeError> {
+            Err(RuntimeError::Model {
+                reason: "first execution failed".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_execution_is_followed_by_incarnation_past_a_resume_of_its_run_id() {
+        let bus = Arc::new(EventBus::new(64));
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("incarnation.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(ToolExecutor::new(bus)),
+            Arc::new(Failing),
+        )
+        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        let run = spawn(&runtime, None);
+        let first = runtime.run_incarnation(run).unwrap();
+
+        let (phase, text, reason) = runtime
+            .wait_incarnation(run, &first)
+            .await
+            .unwrap()
+            .expect("the execution's own end");
+        assert_eq!(phase, AgentRunPhase::Error);
+        assert_eq!(text, None);
+        assert!(reason.is_some_and(|reason| reason.contains("first execution failed")));
+
+        // Someone continues the same run id: it is another execution now. A wait
+        // by run id would follow that one; this one reports it is not the caller's.
+        assert_eq!(
+            runtime
+                .continue_goal(run, "again".into(), RunConfig::default())
+                .unwrap(),
+            run
+        );
+        assert_ne!(runtime.run_incarnation(run).unwrap(), first);
+        assert_eq!(runtime.wait_incarnation(run, &first).await.unwrap(), None);
     }
 
     #[tokio::test]
