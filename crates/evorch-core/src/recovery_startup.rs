@@ -66,6 +66,14 @@ impl From<CurrentAuthorityProblem> for StartupBlocked {
         }
     }
 }
+type CommandBindings = Vec<(String, workbench_host::lane::ThreadBinding)>;
+
+#[cfg(target_os = "linux")]
+pub(crate) enum ColdPreviewRejection {
+    Component(StartupBlocked),
+    Transaction(runtime::RuntimeError),
+}
+
 pub struct StartupInputs<'a> {
     pub runtime: &'a AgentRuntime,
     pub storage: &'a storage::StorageConfig,
@@ -208,7 +216,11 @@ impl<'a> StartupCoordinator<'a> {
             } else {
                 None
             };
-            let disposition = if header.superseded {
+            let disposition = if header.component.as_ref().is_some_and(|component| {
+                component.disposition == storage::recovery::restart::RestartDisposition::Quarantined
+            }) {
+                Disposition::NeedsAttention
+            } else if header.superseded {
                 Disposition::Superseded
             } else {
                 match &record {
@@ -218,7 +230,7 @@ impl<'a> StartupCoordinator<'a> {
                         .map(|(_, claim)| claim.as_ref().map(|c| &c.state))
                     {
                         Some(Ok(RecoveryClaimState::Prepared))
-                            if self.inputs.runtime.require_planned_manifest(id).is_ok() =>
+                            if self.inputs.runtime.require_recovery_manifest(id).is_ok() =>
                         {
                             Disposition::Prepared
                         }
@@ -401,39 +413,13 @@ impl<'a> StartupCoordinator<'a> {
         self.prepare_current(id, true)
     }
 
-    fn prepare_current(
+    fn current_authority(
         &self,
-        id: &str,
-        existing_only: bool,
-    ) -> Result<PreparedStartupComponent, StartupBlocked> {
-        // Select once before any preparation side effect. A missing or changed
-        // claim must not fall through to the automatic new-Prepared branch.
-        let selected = if existing_only {
-            let claim = self.claim(id)?.ok_or(StartupBlocked::NeedsAttention)?;
-            match claim.state {
-                RecoveryClaimState::Prepared => Some(claim),
-                RecoveryClaimState::Activated => return Err(StartupBlocked::AlreadyActivated),
-                RecoveryClaimState::Released { .. } => return Err(StartupBlocked::Released),
-            }
-        } else {
-            None
-        };
-        let scan = self.scan()?;
-        let status = scan
-            .components
-            .iter()
-            .find(|c| c.manifest_id == id)
-            .ok_or(StartupBlocked::NeedsAttention)?;
-        match status.disposition {
-            Disposition::AlreadyActivated => return Err(StartupBlocked::AlreadyActivated),
-            Disposition::Released => return Err(StartupBlocked::Released),
-            Disposition::Prepared | Disposition::AwaitingAuthority => {}
-            _ => return Err(StartupBlocked::NeedsAttention),
-        }
+        manifest: &RecoveryManifestRecord,
+    ) -> Result<(CurrentRecoveryAuthority, CommandBindings), StartupBlocked> {
         if !self.catalog.is_available() {
             return Err(StartupBlocked::CatalogUnavailable);
         }
-        let manifest = self.manifest(id)?;
         let records = manifest
             .members
             .iter()
@@ -489,12 +475,77 @@ impl<'a> StartupCoordinator<'a> {
                     return Err(StartupBlocked::CurrentBindingRequired);
                 }
                 command_bindings.push((thread.to_owned(), binding));
-                if !existing_only {
-                    self.inputs
-                        .runtime
-                        .bind_thread_root(thread, record.run_id)
-                        .map_err(|_| StartupBlocked::NeedsAttention)?;
-                }
+            }
+        }
+        Ok((authority, command_bindings))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn preview_cold(
+        &self,
+        boot: &runtime::ColdRestartBoot,
+        seal: &storage::recovery::restart::clean_stop::GenuineSeal,
+        manifest: &RecoveryManifestRecord,
+    ) -> Result<(), ColdPreviewRejection> {
+        let (authority, bindings) = self
+            .current_authority(manifest)
+            .map_err(ColdPreviewRejection::Component)?;
+        let roots = bindings
+            .into_iter()
+            .map(|(thread, binding)| (binding.root, thread))
+            .collect();
+        let models = self.catalog.pin(self.inputs.runtime, &authority);
+        self.inputs.runtime.validate_clean_stop_component(
+            boot.storage_evidence(), seal, &manifest.manifest_id, &authority, &models, &roots,
+        ).map_err(|rejection| match rejection {
+            runtime::ColdComponentRejection::ComponentNeedsAttention(error) => {
+                tracing::debug!(%error, manifest = %manifest.manifest_id, "cold component preview refused");
+                ColdPreviewRejection::Component(StartupBlocked::NeedsAttention)
+            }
+            runtime::ColdComponentRejection::TransactionNeedsAttention { reason, .. } => {
+                ColdPreviewRejection::Transaction(reason)
+            }
+        })?;
+        Ok(())
+    }
+
+    fn prepare_current(
+        &self,
+        id: &str,
+        existing_only: bool,
+    ) -> Result<PreparedStartupComponent, StartupBlocked> {
+        // Select once before any preparation side effect. A missing or changed
+        // claim must not fall through to the automatic new-Prepared branch.
+        let selected = if existing_only {
+            let claim = self.claim(id)?.ok_or(StartupBlocked::NeedsAttention)?;
+            match claim.state {
+                RecoveryClaimState::Prepared => Some(claim),
+                RecoveryClaimState::Activated => return Err(StartupBlocked::AlreadyActivated),
+                RecoveryClaimState::Released { .. } => return Err(StartupBlocked::Released),
+            }
+        } else {
+            None
+        };
+        let scan = self.scan()?;
+        let status = scan
+            .components
+            .iter()
+            .find(|c| c.manifest_id == id)
+            .ok_or(StartupBlocked::NeedsAttention)?;
+        match status.disposition {
+            Disposition::AlreadyActivated => return Err(StartupBlocked::AlreadyActivated),
+            Disposition::Released => return Err(StartupBlocked::Released),
+            Disposition::Prepared | Disposition::AwaitingAuthority => {}
+            _ => return Err(StartupBlocked::NeedsAttention),
+        }
+        let manifest = self.manifest(id)?;
+        let (authority, command_bindings) = self.current_authority(&manifest)?;
+        if !existing_only {
+            for (thread, binding) in &command_bindings {
+                self.inputs
+                    .runtime
+                    .bind_thread_root(thread, binding.root)
+                    .map_err(|_| StartupBlocked::NeedsAttention)?;
             }
         }
         let models = self.catalog.pin(self.inputs.runtime, &authority);

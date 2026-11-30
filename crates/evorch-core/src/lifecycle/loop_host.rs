@@ -70,6 +70,18 @@ impl LoopHost<'_> {
             },
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn clean_stop(
+        &mut self,
+        coordinator: &crate::restart::RestartCoordinator,
+        origin: crate::restart::clean_stop::CleanStopOrigin,
+        receipts: u64,
+    ) -> Result<crate::restart::clean_stop::CleanStop, String> {
+        let Self::Owned { host, context, .. } = self else {
+            return Err("clean stop requires the product host and instance".into());
+        };
+        coordinator.request_clean_stop(host, origin, receipts, context.clean_metadata(host)?)
+    }
     pub(super) fn close_finalization(&mut self) {
         #[cfg(target_os = "linux")]
         if let Self::Owned { inbox, .. } = self {

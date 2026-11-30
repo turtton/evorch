@@ -146,12 +146,16 @@ async fn serve(
         .ok_or("cannot resolve ownership state directory")?
         .join("evorch");
     // Same owner registry as the unchanged GUI (ADR 0024).
+    let bootstrap = BootstrapOptions {
+        config_dir,
+        ownership_root: state_dir.join("threads"),
+        project_root: std::env::current_dir()?,
+    };
+    #[cfg(target_os = "linux")]
+    let mut host = BootstrappedHost::open_cold_product(bootstrap, &instance.identity).await?;
+    #[cfg(not(target_os = "linux"))]
     let mut host = BootstrappedHost::open_for_core_with_identity(
-        BootstrapOptions {
-            config_dir,
-            ownership_root: state_dir.join("threads"),
-            project_root: std::env::current_dir()?,
-        },
+        bootstrap,
         &CoreGraphRecovery,
         &instance.identity,
     )
@@ -160,10 +164,10 @@ async fn serve(
     if let Err(error) = sandbox::scratch::request_orphan_scratch_cleanup() {
         tracing::warn!(%error, "orphan scratch collection request failed");
     }
-    let backend = Arc::new(HostBackend::new(
-        host.host.clone(),
-        instance.identity.clone(),
-    ));
+    let backend = HostBackend::new(host.host.clone(), instance.identity.clone());
+    #[cfg(target_os = "linux")]
+    let backend = backend.with_cold_startup_fence();
+    let backend = Arc::new(backend);
     #[cfg(target_os = "linux")]
     let signals = OperatorSignals::from_inbox(inbox)?;
     #[cfg(not(target_os = "linux"))]
@@ -179,10 +183,6 @@ async fn serve(
         lifecycle.control_drain(),
         options,
     );
-    let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
-    #[cfg(target_os = "linux")]
-    let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
-    evorch_core::admin_composition::install(&inputs);
     let web_config = WebServerConfig {
         enabled: web || host.config.web.enabled,
         bind: ([127, 0, 0, 1], host.config.web.port).into(),
@@ -219,6 +219,24 @@ async fn serve(
         host.shutdown().await?;
         return Err(e.into());
     }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = host
+        .activate_cold_product(&CoreGraphRecovery::for_cold_product(instance.clone()))
+        .await
+    {
+        backend.close();
+        if let Some(s) = server {
+            s.shutdown().await?;
+        }
+        host.shutdown().await?;
+        return Err(error);
+    }
+    let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
+    #[cfg(target_os = "linux")]
+    let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
+    evorch_core::admin_composition::install(&inputs);
+    #[cfg(target_os = "linux")]
+    backend.finish_cold_startup();
     drop(launch); // close only; never unlock the parent/child shared OFD
     // Explicit readiness AFTER both listeners bind. stdout is machine-readable.
     println!(

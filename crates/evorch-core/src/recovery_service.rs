@@ -41,6 +41,8 @@ pub struct RecoveryStartupReport {
     pub components: Vec<RecoveryDiagnostic>,
 }
 pub mod admin;
+#[cfg(target_os = "linux")]
+mod clean_cold;
 use admin::{
     RecoveryAdminActor, RecoveryAdminContext, RecoveryAdminHandler, RecoveryRequest,
     UnsupportedRecoveryAdmin,
@@ -94,7 +96,7 @@ impl CoreStartupHook for CoreGraphRecovery {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, Arc::new(UnsupportedRecoveryAdmin))
+        start_recovery(inputs, services, Arc::new(UnsupportedRecoveryAdmin), None)
     }
 }
 /// Installs the leaf implementation without introducing a host-to-core dependency.
@@ -112,13 +114,14 @@ impl CoreStartupHook for CoreGraphRecoveryWithAdmin {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a> {
-        start_recovery(inputs, services, self.0.clone())
+        start_recovery(inputs, services, self.0.clone(), None)
     }
 }
 fn start_recovery<'a>(
     inputs: CoreStartupInputs,
     services: &'a mut BackgroundServices,
     handler: Arc<dyn RecoveryAdminHandler>,
+    cold_instance: Option<Arc<core_instance::Instance>>,
 ) -> CoreStartupFuture<'a> {
     Box::pin(async move {
         match inputs.mode {
@@ -126,11 +129,13 @@ fn start_recovery<'a>(
                 if inputs.runtime.has_planned_restart_handoff() {
                     return Err("planned proof in cold bootstrap".into());
                 }
-                inputs.runtime.quarantine_cold_restarts()?;
+                if cold_instance.is_none() {
+                    inputs.runtime.quarantine_cold_restarts()?;
+                }
                 inputs.runtime.quarantine_cold_learning_from_proc()?;
             }
             workbench_host::bootstrap::core_startup::CoreBootMode::PlannedHandoff => {
-                if !inputs.runtime.has_planned_restart_handoff() {
+                if cold_instance.is_some() || !inputs.runtime.has_planned_restart_handoff() {
                     return Err("planned bootstrap requires inherited proof".into());
                 }
             }
@@ -164,12 +169,23 @@ fn start_recovery<'a>(
                     runtime: &inputs.runtime,
                     storage: &inputs.storage, writer: &inputs.writer,
                     options: &inputs.options, projects: &inputs.projects,
-                }, inputs.startup, catalog) {
+                }, inputs.startup.try_clone()?, catalog) {
                     Ok(coordinator) => coordinator,
                     Err(reason) => {
                         let _ = ready.send(Err(format!("graph startup fence: {reason:?}")));
                         return Ok(());
                     }
+                };
+                #[cfg(target_os = "linux")]
+                let refused = match cold_instance {
+                    Some(instance) => match clean_cold::classify(&inputs, &coordinator, instance) {
+                        Ok(refused) => refused,
+                        Err(error) => {
+                            let _ = ready.send(Err(format!("cold graph classification: {error}")));
+                            return Ok(());
+                        }
+                    },
+                    None => Default::default(),
                 };
                 let scan = match coordinator.scan() {
                     Ok(scan) => scan,
@@ -188,7 +204,11 @@ fn start_recovery<'a>(
                     drop(job);
                     match outcome {
                         AutomaticAttempt::Finished(outcome) => {
-
+                            #[cfg(target_os = "linux")]
+                            let outcome = RecoveryDiagnostic {
+                                reason: refused.get(&component.manifest_id).copied().or(outcome.reason),
+                                ..outcome
+                            };
                             report.components.push(outcome);
                         }
                         AutomaticAttempt::Capacity => { retry.insert(component.manifest_id.clone()); }
@@ -378,7 +398,11 @@ pub(crate) fn attempt_observed(
     let mut observation_confirmed = true;
     let (retained, _archive_lease) = match reservation
         .as_ref()
-        .filter(|_| runtime.has_planned_restart_handoff())
+        .filter(|_| {
+            runtime
+                .require_recovery_manifest(&component.manifest_id)
+                .is_ok()
+        })
         .map(|reservation| {
             disposition_archived_waiting(runtime, host, &component.manifest_id, reservation)
         })
@@ -522,6 +546,29 @@ fn disposition_archived_waiting(
     else {
         return Ok((false, None));
     };
+    let (lease, current, archived) = observe_archived_waiting(runtime, host, &captured)?;
+    // Keep the file lock through ordinary activation if the successor's
+    // current authority is unarchived, as well as through passive publication.
+    let retained = if archived {
+        runtime
+            .retain_planned_archived_waiting(manifest, reservation, current)
+            .map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+    Ok((retained, Some(lease)))
+}
+
+type ArchiveObservation = (
+    SidebarArchiveLease,
+    storage::recovery::restart::ArchivedWaitingThread,
+    bool,
+);
+fn observe_archived_waiting(
+    runtime: &runtime::AgentRuntime,
+    host: &std::sync::Mutex<workbench_host::CommandHost>,
+    captured: &storage::recovery::restart::ArchivedWaitingThread,
+) -> Result<ArchiveObservation, String> {
     let archive = host
         .lock()
         .map_err(|_| "host archive authority unavailable")?
@@ -545,17 +592,7 @@ fn disposition_archived_waiting(
     {
         return Err("archive Waiting authority changed".into());
     }
-    drop(db);
-    // Keep the file lock through ordinary activation if the successor's
-    // current authority is unarchived, as well as through passive publication.
-    let retained = if archived {
-        runtime
-            .retain_planned_archived_waiting(manifest, reservation, current)
-            .map_err(|e| e.to_string())?
-    } else {
-        false
-    };
-    Ok((retained, Some(lease)))
+    Ok((lease, current, archived))
 }
 
 #[cfg(test)]

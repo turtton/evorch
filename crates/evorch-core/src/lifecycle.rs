@@ -76,6 +76,10 @@ pub mod finalization;
 mod loop_host;
 #[cfg(target_os = "linux")]
 pub mod product_exit;
+#[cfg(target_os = "linux")]
+pub mod stop;
+#[cfg(target_os = "linux")]
+use crate::restart::clean_stop::{CleanStop, CleanStopOrigin, CleanStopProgress};
 use loop_host::LoopHost;
 pub struct LifecycleDriver {
     #[cfg(target_os = "linux")]
@@ -87,6 +91,10 @@ pub struct LifecycleDriver {
     finalization: finalization::FinalizationHandle,
     #[cfg(target_os = "linux")]
     finalization_inbox: Option<finalization::FinalizationInbox>,
+    #[cfg(target_os = "linux")]
+    stop: stop::StopHandle,
+    #[cfg(target_os = "linux")]
+    stop_requests: tokio::sync::mpsc::UnboundedReceiver<stop::Request>,
     idle: IdleGrace,
     #[cfg(test)]
     drain_barrier: Option<(
@@ -100,6 +108,8 @@ impl LifecycleDriver {
         let restart = crate::restart::RestartCoordinator::new(host);
         #[cfg(target_os = "linux")]
         let (finalization, inbox) = finalization::channel(restart.clone());
+        #[cfg(target_os = "linux")]
+        let (stop, stop_requests) = tokio::sync::mpsc::unbounded_channel();
         Self {
             #[cfg(target_os = "linux")]
             watchdog: None,
@@ -110,6 +120,10 @@ impl LifecycleDriver {
             finalization,
             #[cfg(target_os = "linux")]
             finalization_inbox: Some(inbox),
+            #[cfg(target_os = "linux")]
+            stop: stop::StopHandle(stop),
+            #[cfg(target_os = "linux")]
+            stop_requests,
             #[cfg(test)]
             drain_barrier: None,
             idle: IdleGrace::new(Duration::from_secs(host.config.core.idle_grace_secs)),
@@ -133,6 +147,11 @@ impl LifecycleDriver {
     pub fn finalization(&self) -> finalization::FinalizationHandle {
         self.finalization.clone()
     }
+    #[cfg(target_os = "linux")]
+    pub fn stop_handle(&self) -> stop::StopHandle {
+        self.stop.clone()
+    }
+
     /// Product entry exclusively borrows the stack-owned host. Only this loop
     /// can dispatch prepared commands; no storage/probe work is awaited here.
     pub async fn run_owned_with_web(
@@ -277,6 +296,8 @@ impl LifecycleDriver {
         let index_work = host.get().thread_index_work_notify();
         let adoption = host.get().runtime.input_adoption_notifier();
         let mut restart = self.restart.subscribe();
+        #[cfg(target_os = "linux")]
+        let mut clean_stop = None;
         let outcome = loop {
             host.get().host.lock().unwrap().service_mut().poll();
             let (web_count, web_busy) = web_activity.observe(&mut self.idle);
@@ -293,12 +314,32 @@ impl LifecycleDriver {
             );
             let expired = clock.expired(deadline);
             let grace_over = clock.expired(renderer_grace);
+            #[cfg(target_os = "linux")]
+            let stop_request = self.stop_requests.recv();
+            #[cfg(not(target_os = "linux"))]
+            let stop_request = std::future::pending::<Option<()>>();
             tokio::select! {
-                _ = signals.received() => break Ok(()),
+                _ = signals.received() => {
+                    #[cfg(target_os = "linux")]
+                    { clean_stop = start_signal_stop(&mut host, &self.restart, &signals); }
+                    break Ok(());
+                },
+                request = stop_request => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(reply) = request {
+                        let accepted = host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0);
+                        clean_stop = accepted.as_ref().ok().cloned();
+                        let _ = reply.send(accepted);
+                        if clean_stop.is_some() { break Ok(()); }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = request;
+                }
                 command = host.recv_finalization() => {
                     #[cfg(target_os = "linux")]
                     if let Some(command) = command
                         && !host.dispatch(command, &self.finalization, &mut signals).await {
+                        clean_stop = start_signal_stop(&mut host, &self.restart, &signals);
                         break Ok(());
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -394,16 +435,27 @@ impl LifecycleDriver {
                 },
             }
         };
+        #[cfg(target_os = "linux")]
+        let cleaning = clean_stop.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let cleaning = false;
         let approvals = host.get().runtime.pending_approvals().len();
-        if approvals > 0 {
+        if !cleaning && approvals > 0 {
             tracing::warn!(
                 approvals,
                 "core is shutting down with pending approvals; they are lost and are not restored"
             );
         }
         host.close_finalization();
-        self.restart.transition_to_shutdown();
         drop(listener);
+        #[cfg(target_os = "linux")]
+        if let Some(operation) = clean_stop {
+            self.finish_clean_stop(operation, &mut signals).await;
+        } else {
+            self.restart.transition_to_shutdown();
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.restart.transition_to_shutdown();
         backend.close();
         let _ = shutdown.send(true);
         while clients.join_next().await.is_some() {}
@@ -414,6 +466,51 @@ impl LifecycleDriver {
         }
         outcome
     }
+
+    #[cfg(target_os = "linux")]
+    async fn finish_clean_stop(&mut self, operation: CleanStop, signals: &mut OperatorSignals) {
+        let mut receipts = signals.receipts();
+        let mut readable = true;
+        let outcome = loop {
+            tokio::select! {
+                outcome = operation.finished() => break outcome,
+                incoming = signals.next_receipt(receipts), if readable => match incoming {
+                    Some(count) => {
+                        operation.observe_signals(count - receipts);
+                        receipts = count;
+                    }
+                    None => readable = false,
+                },
+                Some(reply) = self.stop_requests.recv() => {
+                    let _ = reply.send(Ok(operation.clone()));
+                }
+            }
+        };
+        match outcome {
+            CleanStopProgress::Sealed { id, revision, .. } => {
+                tracing::info!(%id, revision, "clean stop sealed");
+            }
+            CleanStopProgress::Unsealed { id, reason }
+            | CleanStopProgress::Unconfirmed { id, reason } => {
+                tracing::warn!(?id, %reason, "clean stop exited without a confirmed seal");
+            }
+            _ => unreachable!("terminal operation receipt"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_signal_stop(
+    host: &mut LoopHost<'_>,
+    coordinator: &crate::restart::RestartCoordinator,
+    signals: &OperatorSignals,
+) -> Option<CleanStop> {
+    let count = signals.receipts();
+    if count == 0 {
+        return None;
+    }
+    host.clean_stop(coordinator, CleanStopOrigin::Signal, count)
+        .ok()
 }
 #[cfg(test)]
 mod idle;

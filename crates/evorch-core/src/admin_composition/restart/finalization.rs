@@ -52,9 +52,11 @@ impl ProductFinalizationOwner {
             storage: inputs.storage_config().clone(),
             projection: inputs.backend.projection.clone(),
             config_identity: context.instance().identity.clone(),
-            old_build: crate::handoff_description::describe()
+            old_build: context
+                .description()
                 .map_err(|_| unavailable())?
-                .build_identity,
+                .build_identity
+                .clone(),
             builtin_names: inputs.host.runtime.restart_builtin_tool_names(),
         })
     }

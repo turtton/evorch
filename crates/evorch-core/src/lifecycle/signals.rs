@@ -16,6 +16,8 @@ struct Reader {
     watchdog: Option<super::shutdown_watchdog::Observer>,
     inbox: Option<AsyncFd<ShutdownInbox>>,
     shutdown: bool,
+    receipts: u64,
+    read_failed: bool,
     wake: Option<Waker>,
 }
 /// Exclusive stopped-reader ownership. Drop restores shutdown handling even
@@ -36,6 +38,8 @@ impl OperatorSignals {
             watchdog: None,
             inbox: Some(AsyncFd::new(inbox)?),
             shutdown: false,
+            receipts: 0,
+            read_failed: false,
             wake: None,
         }))))
     }
@@ -52,15 +56,30 @@ impl OperatorSignals {
         Ok(())
     }
     pub async fn received(&mut self) {
+        let _ = self.wait_for_shutdown_or_signal(None).await;
+    }
+
+    /// Unlike the exec prohibition latch, the sequence advances only on an
+    /// actual read. A prior latch, reader transfer or IO error is not a signal.
+    pub(super) async fn next_receipt(&mut self, after: u64) -> Option<u64> {
+        self.wait_for_shutdown_or_signal(Some(after)).await
+    }
+
+    async fn wait_for_shutdown_or_signal(&mut self, after: Option<u64>) -> Option<u64> {
         std::future::poll_fn(|cx| {
             let mut state = self.0.lock().unwrap();
-            if state.shutdown {
-                return Poll::Ready(());
+            if after.is_some_and(|after| state.receipts > after) {
+                return Poll::Ready(Some(state.receipts));
+            }
+            if state.read_failed || (state.shutdown && after.is_none()) {
+                return Poll::Ready(None);
             }
             state.wake = Some(cx.waker().clone());
             let Reader {
                 inbox,
                 shutdown,
+                receipts,
+                read_failed,
                 watchdog,
                 ..
             } = &mut *state;
@@ -71,13 +90,14 @@ impl OperatorSignals {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(_)) => {
                     *shutdown = true;
-                    return Poll::Ready(());
+                    *read_failed = true;
+                    return Poll::Ready(None);
                 }
                 Poll::Ready(Ok(ready)) => ready,
             };
             // Latch before consuming. Only an empty/spurious readiness clears
             // this provisional latch, under the same transfer-excluding mutex.
-            *shutdown = true;
+            let previously_latched = std::mem::replace(shutdown, true);
             let result = ready.try_io(|inbox| match watchdog {
                 Some(observer) => observer.read_pending(inbox.get_ref().as_raw_fd(), || {
                     inbox.get_ref().read_pending()
@@ -87,17 +107,27 @@ impl OperatorSignals {
             drop(ready);
             match result {
                 Err(_) => {
-                    *shutdown = false;
+                    *shutdown = previously_latched;
                     Poll::Pending
                 }
                 Ok(Ok(signals)) if signals.is_empty() => {
-                    *shutdown = false;
+                    *shutdown = previously_latched;
                     Poll::Pending
                 }
-                _ => Poll::Ready(()),
+                Ok(Ok(signals)) => {
+                    *receipts = receipts.saturating_add(signals.len() as u64);
+                    Poll::Ready(Some(*receipts))
+                }
+                Ok(Err(_)) => {
+                    *read_failed = true;
+                    Poll::Ready(None)
+                }
             }
         })
         .await
+    }
+    pub(super) fn receipts(&self) -> u64 {
+        self.0.lock().unwrap().receipts
     }
     pub fn stop(&self) -> io::Result<StoppedSignals> {
         let inbox = self
@@ -137,11 +167,18 @@ impl StoppedSignals {
             Some(observer) => observer.read_pending(inbox.as_raw_fd(), || inbox.read_pending()),
             None => inbox.read_pending(),
         };
-        if matches!(&pending, Ok(signals) if signals.is_empty()) {
-            state.shutdown = already_requested;
-        } else {
-            if let Some(wake) = state.wake.take() {
-                wake.wake();
+        match &pending {
+            Ok(signals) if signals.is_empty() => state.shutdown = already_requested,
+            pending => {
+                match pending {
+                    Ok(signals) => {
+                        state.receipts = state.receipts.saturating_add(signals.len() as u64);
+                    }
+                    Err(_) => state.read_failed = true,
+                }
+                if let Some(wake) = state.wake.take() {
+                    wake.wake();
+                }
             }
         }
         pending?;
