@@ -260,13 +260,64 @@ fn screen_patched(patch: impl FnOnce(&mut Shared)) -> Screen {
     )
 }
 
+/// What a lane can wait on the user for, and so what the thread above it says in a note.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Approval,
+    Question,
+}
+
+impl Ask {
+    /// Makes `thread` wait for this.
+    fn add_to(self, shared: &mut Shared, thread: &str) {
+        match self {
+            Ask::Approval => {
+                let approval: ApprovalView = view(json!({
+                    "id": "ap-9", "core_epoch": "7", "revision": "2", "thread": thread,
+                    "run": "run-9", "tool_name": "shell", "summary": "cargo test",
+                    "summary_truncated": false, "input_bytes": "10", "state": "pending",
+                }));
+                shared.cache.approvals.insert("ap-9".into(), approval);
+            }
+            Ask::Question => {
+                let question: QuestionView = view(json!({
+                    "id": "q-9",
+                    "requester": {"run": "run-9", "thread": thread, "root_run": "run-9"},
+                    "target": {"type": "user"},
+                    "management_revision": "1", "routing_revision": "1", "blocking": true,
+                    "title": "Which branch should the lane use?",
+                    "options": ["main", "next"],
+                    "revision": "2",
+                    "raised_by": {"actor": "agent", "agent_run_id": "run-9", "surface": "none"},
+                }));
+                shared.cache.questions.insert("q-9".into(), question);
+            }
+        }
+    }
+
+    /// The label of the note a thread's row has while a collapsed child waits for this.
+    fn hidden_note(self) -> String {
+        let note = match self {
+            Ask::Approval => crate::panes::sidebar_widgets::APPROVAL_HIDDEN_NOTE,
+            Ask::Question => crate::panes::sidebar_widgets::QUESTION_HIDDEN_NOTE,
+        };
+        format!("Thread attention: {note}")
+    }
+}
+
 // Given: thr-7, whose children are folded, with lane "Lane 1" and, under that lane, "Lane 2"
-//        that waits for an approval; Lane 1's list is hidden
+//        that waits for an approval, or for an answer; Lane 1's list is hidden
 // When: the sidebar is drawn
-// Then: neither lane shows, and thr-7's row still says an approval waits below it, though the
-//       approval is on a lane the limit left out under a lane that is itself folded away
+// Then: neither lane shows, and thr-7's row still says an approval or an answer waits below it,
+//       though it is on a lane the limit left out under a lane that is itself folded away
 #[test]
 fn a_folded_thread_still_shows_what_a_limited_lane_below_its_child_asks() {
+    for ask in [Ask::Approval, Ask::Question] {
+        a_folded_thread_shows_what_a_limited_lane_below_its_child_asks(ask);
+    }
+}
+
+fn a_folded_thread_shows_what_a_limited_lane_below_its_child_asks(ask: Ask) {
     let mut screen = screen_patched(|shared| {
         add_lane(shared, "thr-lane-1", "Lane 1", "thr-7", 1_793_800_001_000);
         add_lane(
@@ -276,12 +327,7 @@ fn a_folded_thread_still_shows_what_a_limited_lane_below_its_child_asks() {
             "thr-lane-1",
             1_793_800_002_000,
         );
-        let approval: ApprovalView = view(json!({
-            "id": "ap-9", "core_epoch": "7", "revision": "2", "thread": "thr-lane-2",
-            "run": "run-9", "tool_name": "shell", "summary": "cargo test", "summary_truncated": false,
-            "input_bytes": "10", "state": "pending",
-        }));
-        shared.cache.approvals.insert("ap-9".into(), approval);
+        ask.add_to(shared, "thr-lane-2");
         let workspace = shared.features.workspace_mut().unwrap();
         workspace.restore_closed_lanes(["thr-lane-1".to_owned()]);
         workspace.restore_folded_threads(["thr-7".to_owned()]);
@@ -289,10 +335,7 @@ fn a_folded_thread_still_shows_what_a_limited_lane_below_its_child_asks() {
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Lane 1").is_none());
     assert!(screen.harness.query_by_label("↳ Lane 2").is_none());
-    screen.harness.get_by_label(&format!(
-        "Thread attention: {}",
-        crate::panes::sidebar_widgets::APPROVAL_HIDDEN_NOTE
-    ));
+    screen.harness.get_by_label(&ask.hidden_note());
 }
 
 // Given: the archived thr-5 with seven lanes and the lane list the person hid
@@ -570,24 +613,23 @@ fn nested_lane_lists_are_limited_each_on_its_own() {
     assert_eq!(screen.lane_titles().len(), 8);
 }
 
-// Given: thr-7 with seven lanes, the oldest waiting for an approval, so the page leaves it out
+// Given: thr-7 with seven lanes, the oldest waiting for an approval, or for an answer, so the
+//        page leaves it out
 // When: the sidebar is drawn, "See more" is pressed, then "Hide lanes"
-// Then: thr-7's row says an approval waits below it while the lane is left out, the lane's own
-//       row says it once shown, and thr-7's row says it again once the list is hidden
+// Then: thr-7's row says it waits below it while the lane is left out, the lane's own row says
+//       it once shown, and thr-7's row says it again once the list is hidden
 #[test]
 fn what_a_lane_left_out_or_hidden_asks_shows_on_the_thread() {
-    let hidden_note = format!(
-        "Thread attention: {}",
-        crate::panes::sidebar_widgets::APPROVAL_HIDDEN_NOTE
-    );
+    for ask in [Ask::Approval, Ask::Question] {
+        a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask);
+    }
+}
+
+fn a_lane_left_out_or_hidden_shows_what_it_asks_on_the_thread(ask: Ask) {
+    let hidden_note = ask.hidden_note();
     let mut screen = screen_patched(|shared| {
         add_other_lanes(shared, 7);
-        let approval: ApprovalView = view(json!({
-            "id": "ap-9", "core_epoch": "7", "revision": "2", "thread": "thr-olane-1",
-            "run": "run-9", "tool_name": "shell", "summary": "cargo test",
-            "summary_truncated": false, "input_bytes": "10", "state": "pending",
-        }));
-        shared.cache.approvals.insert("ap-9".into(), approval);
+        ask.add_to(shared, "thr-olane-1");
     });
     screen.settle_with_listed_lanes();
     assert!(screen.harness.query_by_label("↳ Other lane 1").is_none());

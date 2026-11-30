@@ -25,10 +25,14 @@ fn save_selection(dir: &Path, saved: SavedSelection) -> ClientStateStore {
 }
 
 fn restored(store: ClientStateStore, connected: bool) -> Screen {
+    restored_from(store, connected, populated())
+}
+
+fn restored_from(store: ClientStateStore, connected: bool, shared: Shared) -> Screen {
     let (tx, actions) = tokio::sync::mpsc::channel(256);
     let shared = Arc::new(Mutex::new(Shared {
         connected,
-        ..populated()
+        ..shared
     }));
     let screen = CoreClientScreen::new(shared.clone(), tx, None, None)
         .with_local_panes(super::super::local::LocalPanes::new(
@@ -433,6 +437,69 @@ fn hiding_and_showing_a_lane_list_is_kept_across_windows() {
     second.harness.get_by_label(LANE_ROW);
     second.harness.state().save_state();
     assert!(store.load().unwrap().closed_lanes.is_empty());
+}
+
+/// The fixture with thr-1's lane list grown to eight lanes: "Lane 1" to "Lane 7" besides
+/// "Auth regression tests".
+fn populated_with_many_lanes() -> Shared {
+    let mut shared = populated();
+    for number in 1..=7u64 {
+        let id = format!("thr-lane-{number}");
+        let thread: ThreadSummary = view(json!({
+            "id": id, "project": "proj-1", "title": format!("Lane {number}"), "state": "idle",
+            "lead_thread": "thr-1", "revision": "3",
+            "updated_at": (1_793_800_000_000 + number * 1000).to_string(),
+        }));
+        shared.cache.threads.insert(id, thread);
+    }
+    shared
+}
+
+/// How many of thr-1's eight lanes show.
+fn lane_rows_shown(screen: &Screen) -> usize {
+    [
+        "Auth regression tests",
+        "Lane 1",
+        "Lane 2",
+        "Lane 3",
+        "Lane 4",
+        "Lane 5",
+        "Lane 6",
+        "Lane 7",
+    ]
+    .into_iter()
+    .filter(|title| {
+        let label = format!("↳ {title}");
+        screen.harness.query_by_label(&label).is_some()
+    })
+    .count()
+}
+
+// Given: a window whose thr-1 has eight lanes, "See more" pressed so all eight show, its lane
+//        list not hidden
+// When: the state is saved and a new window reads the file
+// Then: nothing is saved as hidden, and the new window shows the list open at five lanes with
+//       "See more (3)", not at the eight the first window showed
+#[test]
+fn what_see_more_showed_is_not_kept_across_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    store.save(&SavedState::default()).unwrap();
+    let mut first = restored_from(store.clone(), true, populated_with_many_lanes());
+    first.settle();
+    assert_eq!(lane_rows_shown(&first), 5);
+    first.harness.get_by_label("See more (3)").click();
+    first.settle();
+    first.harness.run_steps(2);
+    assert_eq!(lane_rows_shown(&first), 8);
+    first.harness.state().save_state();
+    assert!(store.load().unwrap().closed_lanes.is_empty());
+
+    let mut second = restored_from(store, true, populated_with_many_lanes());
+    second.settle();
+    assert_eq!(lane_rows_shown(&second), 5);
+    second.harness.get_by_label("See more (3)");
+    second.harness.get_by_label("Hide lanes");
 }
 
 // Given: a session file written before lane lists were open at first, whose only lane
