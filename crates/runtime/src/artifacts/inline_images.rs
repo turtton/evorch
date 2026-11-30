@@ -465,9 +465,16 @@ fn rejection(label: &Path, failures: &[(&str, String)]) -> String {
         failures.len(),
         if failures.len() == 1 { "" } else { "s" }
     );
+    let redactor = secret_guard::SecretRedactor::from_env();
     for (written, reason) in failures.iter().take(MAX_LISTED) {
-        let mut quoted = written.chars().take(MAX_QUOTED).collect::<String>();
-        if written.chars().count() > MAX_QUOTED {
+        // The reference is page text: protect it whole before it is cut and quoted.
+        let safe = secret_guard::redact_text_to_fixed_point(&redactor, written);
+        if safe.omitted {
+            message.push_str(&format!("\n- {} {reason}", safe.text));
+            continue;
+        }
+        let mut quoted = safe.text.chars().take(MAX_QUOTED).collect::<String>();
+        if safe.text.chars().count() > MAX_QUOTED {
             quoted.push('…');
         }
         message.push_str(&format!("\n- {quoted:?} {reason}"));

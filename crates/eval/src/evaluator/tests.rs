@@ -666,3 +666,24 @@ async fn reports_are_listed_summarized_and_read_only_under_the_evaluation_direct
     assert!(escaped.is_error);
     assert!(absolute.is_error);
 }
+
+#[test]
+fn a_json_result_is_protected_by_its_decoded_values_and_reports_it() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let result = respond(Ok(serde_json::json!({"diff": format!("+key\n{secret}")})));
+    let safe = !result.content.contains(&secret);
+    assert!(safe, "the escaped result kept the credential");
+    assert!(
+        result.has_agent_redactions(),
+        "the redaction was not reported"
+    );
+}
+
+#[test]
+fn a_json_result_without_a_credential_is_unchanged() {
+    let value = serde_json::json!({"b": ["x\ny"], "a": 1});
+    let expected = value.to_string();
+    let result = respond(Ok(value));
+    assert!(result.content == expected, "the result changed");
+    assert!(!result.has_agent_redactions());
+}

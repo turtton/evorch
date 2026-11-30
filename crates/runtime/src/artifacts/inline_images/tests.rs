@@ -661,3 +661,33 @@ fn local_references_resolve_like_a_browser_from_the_html_directory() {
     }
     assert_eq!(browser_url("  \t img/\na.png \n"), "img/a.png");
 }
+
+#[test]
+fn rejection_protects_a_reference_before_it_is_cut_and_quoted() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let reason = "was not found".to_owned();
+    // A newline would make the quoted form escape the credential's left boundary.
+    let escaped = format!("img/\n{secret}.png");
+    // A cut at the quote limit would leave the head of a credential.
+    let straddling = format!("{} {secret}", "p".repeat(MAX_QUOTED - 7));
+    for written in [escaped, straddling] {
+        let message = rejection(
+            Path::new("page.html"),
+            &[(written.as_str(), reason.clone())],
+        );
+        let safe = !message.contains("AKIA");
+        assert!(safe, "the rejection showed a credential or its head");
+    }
+}
+
+#[test]
+fn rejection_without_a_credential_quotes_as_before() {
+    let message = rejection(
+        Path::new("page.html"),
+        &[("img/a\nb.png", "was not found".to_owned())],
+    );
+    assert!(
+        message.contains("\n- \"img/a\\nb.png\" was not found"),
+        "the quoted reference changed"
+    );
+}

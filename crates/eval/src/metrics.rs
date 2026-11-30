@@ -336,7 +336,13 @@ pub fn child_outputs(record: &RunRecord) -> Vec<ChildOutput> {
     children
 }
 
+/// Protect `text` whole, then fold its whitespace and cut it: a cut never splits
+/// a credential, and what is shown is never an escaped or cut form of one.
 pub(crate) fn clip(text: &str, chars: usize) -> String {
+    cut(&crate::safe::text(text), chars)
+}
+
+fn cut(text: &str, chars: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(chars) {
         Some((end, _)) => format!("{}…", &text[..end]),
@@ -351,8 +357,8 @@ fn role_of(roles: &HashMap<&str, &str>, run: Option<&String>) -> String {
 }
 
 fn input_text(input: Option<&serde_json::Value>) -> String {
-    clip(
-        &input.map(ToString::to_string).unwrap_or_default(),
+    cut(
+        &input.map(crate::safe::json).unwrap_or_default(),
         INPUT_CHARS,
     )
 }

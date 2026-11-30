@@ -371,3 +371,29 @@ fn lane_suppressions_are_notable_in_the_timeline() {
         );
     }
 }
+
+fn credential() -> String {
+    ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat()
+}
+
+#[test]
+fn clip_protects_a_credential_before_the_cut_can_split_it() {
+    let text = format!("{}{}", "p ".repeat(8), credential());
+    let shown = clip(&text, 19);
+    let safe = !shown.contains("AKI");
+    assert!(safe, "the cut left the head of a credential");
+}
+
+#[test]
+fn tool_input_is_protected_by_its_decoded_value_before_it_is_serialized() {
+    let input = serde_json::json!({"command": format!("echo\n{}", credential())});
+    let shown = input_text(Some(&input));
+    let safe = !shown.contains(&credential());
+    assert!(safe, "the escaped input kept the credential");
+}
+
+#[test]
+fn clip_without_a_credential_still_folds_whitespace_and_cuts() {
+    assert!(clip("a  b\n c", 100) == "a b c");
+    assert!(clip("abcdef", 3) == "abc…");
+}

@@ -1083,3 +1083,20 @@ fn a_large_meta_directory_is_walked_in_budgeted_steps() {
     }
     assert_eq!((scanned, calls), (2_000, 20));
 }
+
+#[test]
+fn artifact_tool_result_is_redacted_in_the_agent_copy() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let ok = finish(Ok(json!({"title": format!("mock\n{secret}")})));
+    let live_kept = ok.result.content.contains(&secret);
+    assert!(live_kept, "the live body was rewritten");
+    let prepared = ok.result.prepare_for_agent();
+    let safe = !prepared.content.contains(&secret);
+    assert!(safe, "the agent copy kept the credential");
+    let failed = finish(Err(format!(
+        "{{\"code\":\"x\",\"message\":\"a\\n{secret}\"}}"
+    )));
+    let prepared = failed.result.prepare_for_agent();
+    let safe = !prepared.content.contains(&secret);
+    assert!(safe, "the agent copy of the error kept the credential");
+}

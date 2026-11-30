@@ -182,13 +182,24 @@ pub(crate) fn parse_run_id(value: &str) -> Result<RunId, String> {
 
 pub(super) fn serialize(value: &impl serde::Serialize) -> DispatchResult {
     match serde_json::to_string(value) {
-        Ok(json) => {
-            let mut dispatch = success(json);
-            dispatch.result.mark_structured_tail();
-            dispatch
-        }
+        Ok(json) => structured_success(json),
         Err(serialize_error) => error(format!("serialization failed: {serialize_error}")),
     }
+}
+
+/// A success whose whole body is one line of JSON the host just serialized.
+/// The mark lets the agent-facing copy redact decoded keys and strings, before
+/// an escape can hide what a rule matches; the live body stays as written.
+pub(crate) fn structured_success(json: String) -> DispatchResult {
+    let mut dispatch = success(json);
+    dispatch.result.mark_structured_tail();
+    dispatch
+}
+
+/// Protect a decoded string before the host cuts it, so that a cut can neither
+/// split a credential nor leave the head of one for a later pass to miss.
+pub(crate) fn redacted_text(text: &str) -> String {
+    secret_guard::redact_text_to_fixed_point(&secret_guard::SecretRedactor::from_env(), text).text
 }
 
 pub(super) fn success(content: impl Into<String>) -> DispatchResult {
@@ -200,10 +211,20 @@ pub(super) fn success(content: impl Into<String>) -> DispatchResult {
     }
 }
 
+/// An error message may be one line of serialized JSON (`{"code": ...}`), which
+/// the producers pass on as a `String`; the shape decides. Such a body is marked
+/// like [`serialize`] does. Any other message is plain text.
 pub(super) fn error(content: impl Into<String>) -> DispatchResult {
+    let mut result = ToolResult::error(content);
+    let one_line_object = result.content.starts_with('{')
+        && !result.content.contains('\n')
+        && serde_json::from_str::<serde_json::Value>(&result.content).is_ok();
+    if one_line_object {
+        result.mark_structured_tail();
+    }
     DispatchResult {
         observations: Observations::default(),
-        result: ToolResult::error(content),
+        result,
         live_content: None,
         terminal: Terminal::Continue,
     }
@@ -232,6 +253,48 @@ mod result_tests {
         let expected = serde_json::to_string(&value).unwrap();
         let prepared = super::serialize(&value).result.prepare_for_agent();
         assert_eq!(prepared.content, expected);
+        assert!(!prepared.has_agent_redactions());
+    }
+
+    fn credential() -> String {
+        ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat()
+    }
+
+    #[test]
+    fn json_error_body_is_redacted_in_the_agent_copy_before_an_escape_hides_it() {
+        let secret = credential();
+        let body =
+            serde_json::json!({"code": "storage_failure", "message": format!("failed\n{secret}")})
+                .to_string();
+        let dispatch = super::error(body);
+        let prepared = dispatch.result.prepare_for_agent();
+        let safe = !prepared.content.contains(&secret);
+        assert!(safe, "the agent copy kept the credential");
+        assert!(
+            prepared.has_agent_redactions(),
+            "the redaction was not reported"
+        );
+    }
+
+    #[test]
+    fn error_text_that_is_not_one_json_line_stays_plain() {
+        for text in [
+            "{\n  \"code\": 1\n}",
+            "{not json",
+            "plain failure: {\"code\": 1}",
+        ] {
+            let prepared = super::error(text).result.prepare_for_agent();
+            assert!(prepared.content == text, "plain error text changed");
+            assert!(!prepared.has_agent_redactions());
+        }
+    }
+
+    #[test]
+    fn json_error_without_a_credential_is_byte_identical() {
+        let marker = ["<", "system-reminder>"].concat();
+        let body = serde_json::json!({"code": "x", "message": marker, "n": 2}).to_string();
+        let prepared = super::error(body.clone()).result.prepare_for_agent();
+        assert!(prepared.content == body, "a secret-free body changed");
         assert!(!prepared.has_agent_redactions());
     }
 }

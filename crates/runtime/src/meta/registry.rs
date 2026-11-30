@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     DispatchResult, compaction, delegation, error, escalation, finish, lanes, ledger, messaging,
-    parse, questions, runs, skills, specs, success,
+    parse, questions, runs, skills, specs,
 };
 use crate::{AgentRuntime, agent_loop::LoopState};
 
@@ -192,7 +192,7 @@ define_meta_ops! {
 
 fn learning_result(result: Result<Value, String>) -> DispatchResult {
     match result {
-        Ok(value) => success(value.to_string()),
+        Ok(value) => crate::meta::structured_success(value.to_string()),
         Err(reason) => error(reason),
     }
 }
@@ -200,6 +200,15 @@ fn learning_result(result: Result<Value, String>) -> DispatchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learning_result_is_redacted_in_the_agent_copy() {
+        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+        let value = serde_json::json!({"note": format!("x\n{secret}")});
+        let prepared = learning_result(Ok(value)).result.prepare_for_agent();
+        let safe = !prepared.content.contains(&secret);
+        assert!(safe, "the agent copy kept the credential");
+    }
 
     #[test]
     fn registered_names_are_unique() {

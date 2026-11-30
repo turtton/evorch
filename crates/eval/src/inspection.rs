@@ -271,7 +271,11 @@ impl EvaluationInspector {
             return Artifact::Problem(ArtifactProblem::new(
                 ProblemKind::Malformed,
                 &group_dir.join(GROUP_FILE),
-                format!("belongs to group {:?}, not {id:?}", record.id),
+                format!(
+                    "belongs to group {}, not {}",
+                    crate::safe::quoted(&record.id),
+                    crate::safe::quoted(id)
+                ),
             ));
         }
         Artifact::Present(record)
@@ -816,7 +820,7 @@ fn open_group_dir(root: &Dir, id: &str) -> Artifact<Dir> {
         return Artifact::Problem(ArtifactProblem::new(
             ProblemKind::UnsafePath,
             root.path(),
-            format!("{id:?} is not an evaluation group id"),
+            format!("{} is not an evaluation group id", crate::safe::quoted(id)),
         ));
     }
     let groups = present!(root.open_dir(GROUPS_DIR));
