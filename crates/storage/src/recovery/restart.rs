@@ -886,13 +886,8 @@ fn validate_capture_members(
             }
             if check_live_intent {
                 super::evidence(conn, member, member.intent_revision)?;
-                if tx.metadata.purpose == RestartPurpose::CleanStop
-                    && (expected.snapshot.is_some()
-                        != expected.clean_snapshot_header_revision.is_some()
-                        || crate::repo::run_messages::header_revision(conn, &member.run_id)?
-                            != expected.clean_snapshot_header_revision)
-                {
-                    return Err(invalid("clean recovery snapshot header changed"));
+                if tx.metadata.purpose == RestartPurpose::CleanStop {
+                    clean_stop::validate_snapshot_header(conn, expected)?;
                 }
                 validate_follow_up_cut(conn, expected)?;
             }
@@ -1025,6 +1020,10 @@ pub(super) fn quarantine_cold(
     if changed != 1 {
         return Err(invalid("restart cold quarantine revision conflict"));
     }
-    conn.execute("UPDATE restart_components SET disposition='quarantined',reason='cold boot has no inherited proof',revision=revision+1 WHERE restart_id=?1 AND disposition='retry_pending'",[id])?;
+    quarantine_pending(conn, id, "cold boot has no inherited proof")
+}
+
+fn quarantine_pending(conn: &Connection, id: &str, reason: &str) -> Result<(), StorageError> {
+    conn.execute("UPDATE restart_components SET disposition='quarantined',reason=?2,revision=revision+1 WHERE restart_id=?1 AND disposition='retry_pending'",params![id, reason])?;
     Ok(())
 }

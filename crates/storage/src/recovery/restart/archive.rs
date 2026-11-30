@@ -240,6 +240,41 @@ fn waiting_thread_identity(
     )))
 }
 
+pub(super) fn validate_cold_executable(
+    conn: &Connection,
+    manifest: &str,
+) -> Result<Option<String>, StorageError> {
+    let graph = super::super::load_for_restart(conn, manifest)?;
+    for member in graph.members.iter().filter(|member| member.resume) {
+        let record = exact_json(&member.record_json)?;
+        let policy = record.pointer("/recipe/policy");
+        if policy.and_then(|p| p.get("owner")).and_then(|v| v.as_str())
+            != Some("core_owned_archived_waiting")
+        {
+            continue;
+        }
+        let thread: ArchivedWaitingThread = serde_json::from_value(
+            policy
+                .and_then(|p| p.get("thread"))
+                .cloned()
+                .ok_or_else(|| invalid("archived Waiting thread missing from clean member"))?,
+        )
+        .map_err(|_| invalid("invalid archived Waiting thread in clean member"))?;
+        if !waiting_thread_identity(conn, &thread.thread_id, &thread.root_run_id)?.is_some_and(
+            |(row, archived)| {
+                !archived
+                    && thread.same_authority_scope(&row)
+                    && row.archive_revision > thread.archive_revision
+            },
+        ) {
+            return Ok(Some(
+                "cold Waiting requires current unarchived authority for execution".into(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn retain(
     conn: &Connection,
     tx: &RestartTransaction,

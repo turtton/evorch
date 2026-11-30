@@ -336,7 +336,7 @@ fn initial_reclaim_page_includes_an_empty_sql_family_key() {
 #[test]
 fn supplemental_protection_must_clear_before_confirmation() {
     let (db, req) = fixture();
-    db.conn.execute_batch("INSERT INTO restart_transactions(restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json) VALUES('restart','capture',0,'captured','{}','[]');
+    db.conn.execute_batch("INSERT INTO restart_transactions(restart_id,capture_id,revision,phase,metadata_json,old_builtin_tool_names_json,purpose) VALUES('restart','capture',0,'adopted','{}','[]','clean_stop');
         INSERT INTO restart_expected_members(restart_id,run_id,root_run_id,member_json) VALUES('restart','ra','ra','{}');").unwrap();
     assert_hold(&db, &req, OnlineBudget::default(), "RestartEvidence");
     db.conn

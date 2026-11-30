@@ -25,13 +25,17 @@ impl CommandHost {
             command,
             WorkspaceCommand::RegisterProject(_) | WorkspaceCommand::RenameProject(_)
         );
+        let restoring = match &command {
+            WorkspaceCommand::SetFamilyArchived(c) if !c.archived => Some(&c.expected_family),
+            WorkspaceCommand::SetFamilyPinned(c) if c.pinned => Some(&c.expected_family),
+            _ => None,
+        };
         if archive_waiting.is_none()
-            && let WorkspaceCommand::SetFamilyArchived(c) = &command
-            && !c.archived
+            && let Some(family) = restoring
             && !self
                 .service()
                 .runtime()
-                .retained_waiting_family(c.expected_family.key.as_str())
+                .retained_waiting_family(family.key.as_str())
                 .is_empty()
         {
             return Err(crate::ingress::restart::busy());

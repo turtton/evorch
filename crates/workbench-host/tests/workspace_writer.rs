@@ -1125,7 +1125,7 @@ fn a_command_that_changes_nothing_leaves_the_file_byte_identical() {
 }
 
 #[test]
-fn archive_and_pin_of_a_family_are_projected_into_the_threads_table() {
+fn archive_and_pin_of_a_family_exclude_each_other_in_the_threads_table() {
     let mut f = fixture(vec![
         thread("root"),
         fork_of("fork", "root"),
@@ -1145,26 +1145,6 @@ fn archive_and_pin_of_a_family_are_projected_into_the_threads_table() {
         |_| false,
     )
     .with_mirror(storage.handle());
-    let family = f
-        .families()
-        .into_iter()
-        .find(|family| family.members == 2)
-        .unwrap();
-    applied(
-        f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
-            thread: wire_thread("fork"),
-            archived: true,
-            expected_family: identity_of(&family),
-            expected_revision: family.archive_revision,
-        })),
-    );
-    applied(f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
-        thread: wire_thread("root"),
-        pinned: true,
-        expected_family: identity_of(&family),
-        expected_revision: family.pin_revision,
-    })));
-    storage.close();
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let row = |id: &str| -> Option<(bool, bool)> {
         conn.query_row(
@@ -1174,13 +1154,56 @@ fn archive_and_pin_of_a_family_are_projected_into_the_threads_table() {
         )
         .ok()
     };
-    assert_eq!(row("root"), Some((true, true)));
-    assert_eq!(row("fork"), Some((true, true)));
+    let family = || {
+        f.families()
+            .into_iter()
+            .find(|family| family.members == 2)
+            .unwrap()
+    };
+    let pin = |pinned: bool| {
+        let family = family();
+        applied(f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+            thread: wire_thread("root"),
+            pinned,
+            expected_family: identity_of(&family),
+            expected_revision: family.pin_revision,
+        })))
+    };
+    let archive = |archived: bool| {
+        let family = family();
+        applied(
+            f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                thread: wire_thread("fork"),
+                archived,
+                expected_family: identity_of(&family),
+                expected_revision: family.archive_revision,
+            })),
+        )
+    };
+
+    pin(true);
+    assert_eq!(
+        (row("root"), row("fork")),
+        (Some((false, true)), Some((false, true)))
+    );
+    // Archiving the pinned family drops its pin.
+    archive(true);
+    assert_eq!(
+        (row("root"), row("fork")),
+        (Some((true, false)), Some((true, false)))
+    );
+    // Pinning the archived family restores it.
+    pin(true);
+    assert_eq!(
+        (row("root"), row("fork")),
+        (Some((false, true)), Some((false, true)))
+    );
     assert_eq!(
         row("other"),
         Some((false, false)),
         "a thread outside the family is untouched"
     );
+    storage.close();
 }
 
 #[test]
@@ -1226,7 +1249,7 @@ fn a_failed_database_projection_converges_after_restart_without_an_edit() {
     for id in ["root", "fork"] {
         let state = saved.sidebar.resolve_states()[&ThreadId::new(id)].clone();
         assert!(
-            state.archived && state.pinned,
+            !state.archived && state.pinned,
             "sidebar remains authoritative for {id}"
         );
     }
@@ -1277,7 +1300,7 @@ fn a_failed_database_projection_converges_after_restart_without_an_edit() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(state, (true, true));
+        assert_eq!(state, (false, true));
     }
     assert_eq!(
         std::fs::read(f.store.path()).unwrap(),
@@ -1448,16 +1471,12 @@ fn a_pin_after_a_detach_is_applied_to_the_repaired_family_only() {
         f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
             thread: wire_thread("lane-thread"),
             archived: true,
-            expected_family: detached.clone(),
+            expected_family: detached,
             expected_revision: Revision(2),
         })),
     );
-    applied(f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
-        thread: wire_thread("lane-thread"),
-        pinned: false,
-        expected_family: detached,
-        expected_revision: Revision(3),
-    })));
+    // Archiving dropped the pin: the lane is archived and unpinned in one edit.
+    assert!(f.detail("lane-thread").archived && !f.detail("lane-thread").pinned);
     assert!(
         handle
             .pending_lane_management_projections(20)
@@ -1718,16 +1737,10 @@ fn a_delayed_core_sidebar_mirror_cannot_ack_old_membership_or_roll_back_edits() 
             f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
                 thread: wire_thread("lane-thread"),
                 archived: true,
-                expected_family: detached.clone(),
+                expected_family: detached,
                 expected_revision: Revision(0),
             })),
         );
-        applied(f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
-            thread: wire_thread("lane-thread"),
-            pinned: false,
-            expected_family: detached,
-            expected_revision: Revision(1),
-        })));
         resume_tx.send(()).unwrap();
         service.join().unwrap();
     });
@@ -1915,4 +1928,196 @@ fn a_deleted_lane_thread_is_not_listed_again() {
         before
     );
     storage.close();
+}
+
+fn pin_family_of(f: &Fixture, thread: &str, pinned: bool) -> WorkspaceResult {
+    let family = f
+        .families()
+        .into_iter()
+        .find(|family| family.members == 2)
+        .unwrap();
+    f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+        thread: wire_thread(thread),
+        pinned,
+        expected_family: identity_of(&family),
+        expected_revision: family.pin_revision,
+    }))
+}
+
+fn archive_family_of(f: &Fixture, thread: &str) -> WorkspaceResult {
+    let family = f
+        .families()
+        .into_iter()
+        .find(|family| family.members == 2)
+        .unwrap();
+    f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+        thread: wire_thread(thread),
+        archived: true,
+        expected_family: identity_of(&family),
+        expected_revision: family.archive_revision,
+    }))
+}
+
+#[test]
+fn a_pinned_family_with_an_open_lane_is_not_archived_and_a_closed_lane_does_not_carry_the_pin() {
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    let (f, storage, lane) = attached_lane_fixture();
+    let handle = storage.handle();
+    let sql = rusqlite::Connection::open(f.config.join("host.db")).unwrap();
+    let row = |id: &str| -> (bool, bool) {
+        sql.query_row(
+            "SELECT archived, pinned FROM threads WHERE thread_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    applied(pin_family_of(&f, "lead", true));
+    assert!(f.detail("lead").pinned && f.detail("lane-thread").pinned);
+
+    // Given a pinned family whose lane no close has ended, archiving it is refused and
+    // nothing is written.
+    let saved = std::fs::read(f.store.path()).unwrap();
+    assert!(matches!(
+        rejected(archive_family_of(&f, "lead")),
+        WorkspaceRejection::Invalid { .. }
+    ));
+    assert_eq!(std::fs::read(f.store.path()).unwrap(), saved);
+    assert!(f.detail("lead").pinned && !f.detail("lead").archived);
+    assert!(!f.detail("lane-thread").archived);
+
+    // When a human closes the lane, which archives it
+    let context = handle.lane_close_context(lane.lane_id.clone()).unwrap();
+    handle
+        .close_lane(CloseLane {
+            closer: LaneCloser::Human {
+                surface: "web".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::Discarded,
+            lane_id: lane.lane_id.clone(),
+            ready_seq: None,
+            expected_management_revision: context.management_revision,
+            expected_request_revision: context.request_revision,
+            note: "ending this lane".into(),
+            verification_id: None,
+            at_ns: 30_000_000_000,
+        })
+        .unwrap();
+
+    // Then the lane is archived without the lead's pin, in the view and in the
+    // threads table, while the lead keeps its pin
+    let lane_detail = f.detail("lane-thread");
+    assert!(lane_detail.archived && !lane_detail.pinned);
+    let lead = f.detail("lead");
+    assert!(lead.pinned && !lead.archived);
+    assert_eq!(row("lane-thread"), (true, false));
+    assert_eq!(row("lead"), (false, true));
+
+    // And once no lane is open the pinned family may be archived, which drops its pin
+    applied(archive_family_of(&f, "lead"));
+    for id in ["lead", "lane-thread"] {
+        let detail = f.detail(id);
+        assert!(detail.archived && !detail.pinned, "{id}");
+        assert_eq!(row(id), (true, false), "{id}");
+    }
+    storage.close();
+}
+
+#[test]
+fn a_family_saved_both_archived_and_pinned_loads_restored_and_pinned() {
+    let f = fixture(vec![thread("root"), fork_of("fork", "root")]);
+    let mut document = f.on_disk();
+    document
+        .sidebar
+        .set_family_archived(&ThreadId::new("root"), true, 500)
+        .unwrap();
+    document.sidebar.families[0].pinned = true;
+    document.sidebar.families[0].pin_revision = 3;
+    {
+        let lock = f.store.lock().unwrap();
+        f.store.write(&lock, &document).unwrap();
+    }
+
+    for id in ["root", "fork"] {
+        let detail = f.detail(id);
+        assert!(detail.pinned && !detail.archived, "{id}");
+    }
+    let family = f.families().remove(0);
+    assert_eq!(family.pin_revision, Revision(3));
+    assert_eq!(family.archive_revision, Revision(2));
+}
+
+#[test]
+fn a_stale_pin_of_an_archived_family_is_refused_before_any_attachment_is_removed() {
+    use rustix::fs::OFlags;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    let mut f = fixture(vec![thread("root")]);
+    let runtime = common::runtime();
+    runtime.set_thread_scratch(Arc::new(runtime::scratch::ThreadScratch::at(
+        f._base.path().join("scratch"),
+    )));
+    let root = runtime.attachment_root().unwrap();
+    let files = root.files("root").unwrap();
+    files
+        .file("old.txt", OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)
+        .unwrap()
+        .write_all(b"old")
+        .unwrap();
+    f.area = WorkspaceArea::with_store(
+        SidebarStore::new(f.config.join("sidebar.json")),
+        Some(runtime.clone()),
+        vec![f.config.clone()],
+        None,
+        |_| false,
+    );
+    let family = || {
+        f.families()
+            .into_iter()
+            .find(|family| family.key == wire_thread("root"))
+            .unwrap()
+    };
+    let pin = |expected: Revision| {
+        let family = family();
+        f.send(WorkspaceCommand::SetFamilyPinned(SetFamilyPinned {
+            thread: wire_thread("root"),
+            pinned: true,
+            expected_family: identity_of(&family),
+            expected_revision: expected,
+        }))
+    };
+    // Given an archived family whose archive removal did not finish
+    let archive = family();
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(matches!(
+        rejected(
+            f.send(WorkspaceCommand::SetFamilyArchived(SetFamilyArchived {
+                thread: wire_thread("root"),
+                archived: true,
+                expected_family: identity_of(&archive),
+                expected_revision: archive.archive_revision,
+            }))
+        ),
+        WorkspaceRejection::StorageFailed { .. }
+    ));
+    std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(f.detail("root").archived && files.path().exists());
+
+    // When a pin decided on an older pin revision arrives
+    let current = family().pin_revision;
+    let stale = Revision(current.0 + 5);
+    assert!(matches!(
+        rejected(pin(stale)),
+        WorkspaceRejection::Conflict { .. }
+    ));
+
+    // Then it is refused, and the attachments and the archive are as they were
+    assert!(files.path().exists(), "a refused request removes nothing");
+    assert!(f.detail("root").archived && !f.detail("root").pinned);
+
+    // And the current request restores the family, pinned, and finishes the removal
+    applied(pin(current));
+    assert!(!f.detail("root").archived && f.detail("root").pinned);
+    assert!(!files.path().exists());
+    runtime.remove_thread_attachments("root").unwrap();
 }
