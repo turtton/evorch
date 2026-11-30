@@ -502,6 +502,11 @@ pub(crate) enum HookPoint {
     RecoveryPublished,
     RecoveryGateOpened,
     SnapshotCommitted,
+    BeforeToolBatchValidation,
+    BeforeNextDelegateValidation,
+    BeforeLocalToolValidation,
+    BeforeDelegateWaveExitValidation,
+    BeforeToolWaveExitValidation,
 }
 #[cfg(test)]
 type ExecutionHook = (HookPoint, Weak<ExecutionControl>, Box<dyn FnOnce() + Send>);
