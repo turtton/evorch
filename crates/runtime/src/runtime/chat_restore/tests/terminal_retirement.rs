@@ -40,11 +40,15 @@ impl AgentModel for FailNextTurn {
     }
 }
 
-fn store(fixture: &Fixture) -> &crate::RunStore {
+pub(super) fn store(fixture: &Fixture) -> &crate::RunStore {
     fixture.runtime.shared.run_store.get().unwrap()
 }
 
-fn install_retirement_failure(conn: &rusqlite::Connection, run: RunId, incarnation: &str) {
+pub(super) fn install_retirement_failure(
+    conn: &rusqlite::Connection,
+    run: RunId,
+    incarnation: &str,
+) {
     conn.execute_batch(&format!(
         "CREATE TABLE full_probe(id INTEGER PRIMARY KEY AUTOINCREMENT);
          INSERT INTO full_probe(id) VALUES(9223372036854775807);
@@ -108,7 +112,7 @@ async fn assert_failed_retirement(fixture: &Fixture, run: RunId, incarnation: &s
     );
 }
 
-fn allow_retirement(conn: &rusqlite::Connection) {
+pub(super) fn allow_retirement(conn: &rusqlite::Connection) {
     conn.execute_batch("DROP TRIGGER retire_full;").unwrap();
 }
 
@@ -127,7 +131,7 @@ fn incarnation(runtime: &AgentRuntime, run: RunId) -> String {
         .incarnation()
 }
 
-fn restored_events(events: &[event_bus::Event], run: RunId) -> usize {
+pub(super) fn restored_events(events: &[event_bus::Event], run: RunId) -> usize {
     events
         .iter()
         .filter(|event| {

@@ -392,6 +392,8 @@ impl Coordinator {
         let previous = if let Some(old) = inner.intents.get(&intent.run_id) {
             Some(old.clone())
         } else if let Some(store) = store {
+            // Using the DB generation as the CAS expectation assumes all replacements go through
+            // this coordinator. Outside writers would need replaced-generation fencing (#1090).
             let read = store
                 .with_database(|db| db.resume_intent(&intent.run_id.to_string()))
                 .map_err(AdmissionError::Storage)
@@ -716,6 +718,8 @@ impl Coordinator {
                 tracing::debug!(run = %run, old = incarnation, current = %current, "resume intent superseded by another owner");
                 // A successor already owns the durable row. Remove only this
                 // obsolete local copy so later cleanup cannot update it again.
+                // All product replacements go through this coordinator; an outside writer
+                // would require recording Replaced for (run, obsolete incarnation) (#1090).
                 inner.intents.remove(&run);
                 inner.persisted.remove(&run);
                 inner.clear_pending_retirement(run, incarnation);
