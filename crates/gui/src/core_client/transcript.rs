@@ -53,6 +53,66 @@ const LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 /// Height of the row above the first message that stands for the older ones.
 const OLDER_ROW_HEIGHT: f32 = 28.0;
 
+fn thread_rows<'a>(
+    cache: &'a Cache,
+    thread: &ThreadId,
+    inherited: &branching::Inheritance<'a>,
+) -> impl Iterator<Item = &'a CommittedMessage> {
+    let prefix = match inherited {
+        branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
+        _ => &[],
+    };
+    let own = cache
+        .history
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|m| cache.shows_in_thread(m));
+    prefix.iter().copied().chain(own)
+}
+
+pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
+    thread_rows(cache, thread, &branching::inheritance(cache, thread)).any(drawn)
+}
+
+pub(super) enum HistoryArrival {
+    Reading(Option<branching::Pull>),
+    Settled,
+}
+
+/// Whether a replacement transcript can take over. Only committed, drawable rows
+/// count: a live event before the first page or a bare turn boundary is not enough.
+pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArrival {
+    use branching::{Inheritance, Pull};
+    let id = thread.as_str();
+    if !cache.threads.contains_key(id)
+        || cache.history_read_failed(id)
+        || branching::unavailable_ancestry(cache, thread)
+    {
+        return HistoryArrival::Settled;
+    }
+    if !cache.older.contains_key(id) {
+        // The selected thread's first page has its own loader.
+        return HistoryArrival::Reading(None);
+    }
+    let inherited = branching::inheritance(cache, thread);
+    if thread_rows(cache, thread, &inherited).any(drawn) || cache.older_read_failed(id) {
+        return HistoryArrival::Settled;
+    }
+    let top = match inherited {
+        Inheritance::Reading(pull) => return HistoryArrival::Reading(pull),
+        Inheritance::Unreadable { .. } => return HistoryArrival::Settled,
+        Inheritance::Ready { top, .. } => top,
+        _ => thread,
+    };
+    let id = top.as_str();
+    if matches!(cache.older.get(id), Some(Some(_))) && !cache.older_read_failed(id) {
+        HistoryArrival::Reading((!cache.older_loading(id)).then(|| Pull::Older(top.clone())))
+    } else {
+        HistoryArrival::Settled
+    }
+}
+
 /// Draws the messages of `scope` in a scroll area that follows the newest one. While
 /// older ones exist, the row above the first message reads the next older page once it
 /// scrolls into view, with a spinner while that page is read. `empty` is drawn when no
@@ -64,6 +124,18 @@ pub(super) fn transcript(
     empty: impl FnOnce(&mut Ui),
     cards: impl FnOnce(&mut Ui, &mut Vec<Effect>),
     effects: &mut Vec<Effect>,
+) {
+    render_transcript(ui, requested_bodies, view, empty, cards, effects, false);
+}
+
+pub(super) fn render_transcript(
+    ui: &mut Ui,
+    requested_bodies: &mut BTreeSet<String>,
+    view: TranscriptView<'_>,
+    empty: impl FnOnce(&mut Ui),
+    cards: impl FnOnce(&mut Ui, &mut Vec<Effect>),
+    effects: &mut Vec<Effect>,
+    read_only: bool,
 ) {
     let TranscriptView {
         cache,
@@ -93,21 +165,11 @@ pub(super) fn transcript(
     let mut failed = None;
     let (salt, messages, older, earlier): (_, Vec<_>, _, _) = match scope {
         Scope::Thread(thread) => {
-            let own = cache
-                .history
-                .get(thread.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|m| cache.shows_in_thread(m));
-            let inherited_rows = match &inherited {
-                branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
-                _ => &[],
-            };
             // What the branch inherited has its older pages above it, not the branch's own.
             let top = top.unwrap_or(thread);
             (
                 ("core-transcript", thread.as_str()),
-                inherited_rows.iter().copied().chain(own).collect(),
+                thread_rows(cache, thread, &inherited).collect(),
                 cache.older.get(top.as_str()),
                 (top.clone(), None),
             )
@@ -195,6 +257,13 @@ pub(super) fn transcript(
     let mut near_top = false;
     let mut ticking = false;
     let effects_before = effects.len();
+    // Reading the held display must not mark a body requested in the new cut.
+    let mut ignored_bodies = BTreeSet::new();
+    let requested_bodies = if read_only {
+        &mut ignored_bodies
+    } else {
+        requested_bodies
+    };
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
         .stick_to_bottom(true)
@@ -202,89 +271,104 @@ pub(super) fn transcript(
         .show(ui, |ui| {
             view.origin = ui.cursor().min.y;
             view.top = ui.clip_rect().min.y;
-            ui.add_space(SP_2);
-            if older.is_some_and(Option::is_some) {
-                if older_failed {
+            let rows = |ui: &mut Ui| {
+                ui.add_space(SP_2);
+                if older.is_some_and(Option::is_some) {
+                    if older_failed {
+                        ui.horizontal(|ui| {
+                            ui.label(muted("Could not read earlier messages"));
+                            if ui.add(ghost("Retry")).clicked() {
+                                effects.push(retry_earlier());
+                            }
+                        });
+                    } else {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        near_top = ui.is_rect_visible(row);
+                        if loading {
+                            let spinner =
+                                egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
+                            ui.put(spinner, egui::Spinner::new().size(16.0));
+                        }
+                    }
+                }
+                if let Some(retry) = failed {
                     ui.horizontal(|ui| {
-                        ui.label(muted("Could not read earlier messages"));
+                        ui.label(muted("Could not read this run's history"));
                         if ui.add(ghost("Retry")).clicked() {
-                            effects.push(retry_earlier());
+                            effects.push(Effect::send(retry));
                         }
                     });
-                } else {
-                    let (row, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
-                        egui::Sense::hover(),
-                    );
-                    near_top = ui.is_rect_visible(row);
-                    if loading {
-                        let spinner =
-                            egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
-                        ui.put(spinner, egui::Spinner::new().size(16.0));
-                    }
                 }
-            }
-            if let Some(retry) = failed {
-                ui.horizontal(|ui| {
-                    ui.label(muted("Could not read this run's history"));
-                    if ui.add(ghost("Retry")).clicked() {
-                        effects.push(Effect::send(retry));
-                    }
+                branching::inheritance_status(ui, &inherited, effects);
+                let items = items_with(&messages, |message| {
+                    footers
+                        .as_ref()
+                        .is_some_and(|footers| footers.wants(message))
                 });
-            }
-            branching::inheritance_status(ui, &inherited, effects);
-            let items = items_with(&messages, |message| {
-                footers
-                    .as_ref()
-                    .is_some_and(|footers| footers.wants(message))
-            });
-            if items.is_empty() && previews.is_empty() {
-                empty(ui);
-            }
-            for item in items {
-                match item {
-                    Item::Message(message) => {
-                        let top = ui.cursor().min.y;
-                        message_row(ui, requested_bodies, cache, base, chips, message, effects);
-                        view.visit(message_key(message), top, ui.cursor().min.y, true);
-                    }
-                    Item::Tools { rows, folded } => {
-                        let mut env = cards::Env {
-                            requested_bodies,
-                            cache,
-                            chips,
-                            effects,
-                        };
-                        if folded {
-                            tool_group(ui, &mut env, &rows, &mut view);
-                        } else {
-                            cards::rows(ui, &mut env, &rows, &mut view);
-                        }
-                    }
-                    Item::Footer(boundary) => {
-                        if let Some(footers) = &footers {
-                            footers.draw(ui, boundary, effects);
-                        }
-                    }
+                if items.is_empty() && previews.is_empty() {
+                    empty(ui);
                 }
-                ui.add_space(SP_2);
+                for item in items {
+                    match item {
+                        Item::Message(message) => {
+                            let top = ui.cursor().min.y;
+                            message_row(ui, requested_bodies, cache, base, chips, message, effects);
+                            view.visit(message_key(message), top, ui.cursor().min.y, true);
+                        }
+                        Item::Tools { rows, folded } => {
+                            let mut env = cards::Env {
+                                requested_bodies,
+                                cache,
+                                chips,
+                                effects,
+                            };
+                            if folded {
+                                tool_group(ui, &mut env, &rows, &mut view);
+                            } else {
+                                cards::rows(ui, &mut env, &rows, &mut view);
+                            }
+                        }
+                        Item::Footer(boundary) => {
+                            if let Some(footers) = &footers {
+                                footers.draw(ui, boundary, effects);
+                            }
+                        }
+                    }
+                    ui.add_space(SP_2);
+                }
+                if !live.is_empty() {
+                    let mut env = cards::Env {
+                        requested_bodies,
+                        cache,
+                        chips,
+                        effects,
+                    };
+                    let now = cache.live_tools.now();
+                    ticking = cards::live(ui, &mut env, &live, now, &mut view);
+                    ui.add_space(SP_2);
+                }
+                composing::rows(ui, &previews);
+            };
+            if read_only {
+                // Leave the scroll area and the current-cut cards interactive, but
+                // suppress actions from the rows, including an already-open link menu.
+                let commands_before = ui.ctx().output(|out| out.commands.len());
+                ui.add_enabled_ui(false, rows);
+                effects.truncate(effects_before);
+                ui.ctx()
+                    .output_mut(|out| out.commands.truncate(commands_before));
+            } else if matches!(scope, Scope::Thread(_)) {
+                ui.add_enabled_ui(true, rows);
+            } else {
+                rows(ui);
             }
-            if !live.is_empty() {
-                let mut env = cards::Env {
-                    requested_bodies,
-                    cache,
-                    chips,
-                    effects,
-                };
-                let now = cache.live_tools.now();
-                ticking = cards::live(ui, &mut env, &live, now, &mut view);
-                ui.add_space(SP_2);
-            }
-            composing::rows(ui, &previews);
             cards(ui, effects);
             ui.add_space(SP_2);
         });
-    if ticking {
+    if ticking && !read_only {
         ui.ctx().request_repaint_after(LIVE_TICK);
     }
     let shift = match (&view.previous, view.moved_to) {
@@ -307,7 +391,7 @@ pub(super) fn transcript(
         // is not what the person sees: the next frame asks for what is.
         shell_output::drop_reads(effects, effects_before);
         ui.ctx().request_repaint();
-    } else if near_top && !loading && !older_failed {
+    } else if !read_only && near_top && !loading && !older_failed {
         effects.push(load_earlier());
     }
 }

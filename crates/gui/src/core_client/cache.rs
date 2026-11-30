@@ -394,6 +394,9 @@ impl Cache {
     /// page is to be asked for so the view shows a root's message: no kept message
     /// shows, an older page exists, and it was not asked for yet.
     pub fn read_older_for_roots(&mut self, thread: &str) -> bool {
+        if self.older_read_failed(thread) {
+            return false;
+        }
         let Some(Some(cursor)) = self.older.get(thread) else {
             return false;
         };

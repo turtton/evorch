@@ -64,6 +64,8 @@ impl Draft {
 #[derive(Default)]
 pub struct Shared {
     pub cache: cache::Cache,
+    /// The last displayable cut, owned separately while a replacement transcript loads.
+    pub previous_transcript: Option<cache::Cache>,
     pub drafts: BTreeMap<String, Draft>,
     pub attachment_drafts: BTreeMap<String, Vec<ClientAttachmentDraft>>,
     /// The new conversation each project has open and not yet sent: a thread id made
@@ -91,8 +93,6 @@ pub struct Shared {
     /// Changes with the selected project/thread, even if the user returns to
     /// the same conversation before the connection drains its queue.
     pub conversation_selection_epoch: u64,
-    /// The conversation to refresh alongside a replacement projection.
-    pub selected_thread: Option<ThreadId>,
     /// What the window says until the first projection is in (see `launch_progress`).
     pub launch: launch_progress::LaunchProgress,
     /// The branch being created from a completed turn, and why the last one was refused.
@@ -205,7 +205,11 @@ impl Shared {
                 }
             }
         }
-        self.cache = cache;
+        let previous = std::mem::replace(&mut self.cache, cache);
+        // Another resync can arrive before this cut displays any history.
+        if self.previous_transcript.is_none() && !previous.history.is_empty() {
+            self.previous_transcript = Some(previous);
+        }
         self.projection += 1;
     }
 }
@@ -786,7 +790,6 @@ fn apply_navigation(
     if previous.0 != *project || previous.1 != *selected {
         shared.conversation_selection_epoch += 1;
     }
-    shared.selected_thread.clone_from(selected);
     conversation::queue_selected(shared, selected.as_ref());
     opened
 }
@@ -1183,6 +1186,17 @@ impl CoreClientScreen {
         let workspace_rect = ui.available_rect_before_wrap();
         let mut frame = {
             let s = &mut *shared;
+            let held_transcript = s
+                .previous_transcript
+                .as_ref()
+                .zip(selection.thread.as_ref())
+                .filter(|(old, thread)| {
+                    matches!(
+                        transcript::history_arrival(&s.cache, thread),
+                        transcript::HistoryArrival::Reading(_)
+                    ) && transcript::has_thread_rows(old, thread)
+                })
+                .map(|(old, _)| old);
             let view = FeatureView {
                 connected: s.connected,
                 capabilities: &s.capabilities,
@@ -1202,6 +1216,7 @@ impl CoreClientScreen {
                 conversation: &mut self.conversation,
                 io: conversation::ConversationIo {
                     cache: &s.cache,
+                    held_transcript,
                     connected: s.connected,
                     drafts: &mut s.drafts,
                     attachment_drafts: &s.attachment_drafts,
@@ -1362,20 +1377,29 @@ impl CoreClientScreen {
         if save_now {
             self.save_with(&shared, true);
         }
-        if shared.connected {
-            if let Some(thread) = &self.selected
-                && shared.cache.want_history(thread.as_str())
-                && shared.cache.threads.contains_key(thread.as_str())
-            {
-                enqueue(
-                    &self.actions,
-                    &mut shared,
-                    Action::History(thread.clone(), None, false),
-                );
-                if shared.cache.want_history(thread.as_str()) {
-                    ui.ctx().request_repaint();
-                }
+        if shared.connected
+            && let Some(thread) = &self.selected
+            && shared.cache.want_history(thread.as_str())
+            && shared.cache.threads.contains_key(thread.as_str())
+        {
+            enqueue(
+                &self.actions,
+                &mut shared,
+                Action::History(thread.clone(), None, false),
+            );
+            if shared.cache.want_history(thread.as_str()) {
+                ui.ctx().request_repaint();
             }
+        }
+        let arrival = self
+            .selected
+            .as_ref()
+            .filter(|_| shared.previous_transcript.is_some())
+            .map(|thread| transcript::history_arrival(&shared.cache, thread));
+        if !matches!(arrival, Some(transcript::HistoryArrival::Reading(_))) {
+            shared.previous_transcript = None;
+        }
+        if shared.connected {
             // A tab drawn reads its run's history, and so does one whose history a new
             // session's projection (a reconnect or resync) lacks. A window opened on
             // many subagents asks a few per frame, so the client's queue keeps room for
@@ -1392,18 +1416,27 @@ impl CoreClientScreen {
                     reads += 1;
                 }
             }
-            if let Some(thread) = &self.selected
-                && shared.cache.read_older_for_roots(thread.as_str())
-            {
-                let action = Action::History(thread.clone(), None, true);
-                enqueue(&self.actions, &mut shared, action);
-            }
-            // A branch shows its parent's rows through the branch point: the pages that hold
-            // them are read as the view needs them.
-            if let Some(thread) = &self.selected
-                && let Some(pull) = transcript::branching::pull(&shared.cache, thread)
-            {
-                enqueue(&self.actions, &mut shared, pull.action());
+            if let Some(thread) = &self.selected {
+                if let Some(old) = &shared.previous_transcript
+                    && transcript::has_thread_rows(old, thread)
+                    && let Some(transcript::HistoryArrival::Reading(pull)) = arrival
+                {
+                    // The held rows can't drive near-top reads for the new cut.
+                    if let Some(pull) = pull {
+                        enqueue(&self.actions, &mut shared, pull.action());
+                        ui.ctx().request_repaint(); // Retry next frame if the queue was full.
+                    }
+                } else {
+                    if shared.cache.read_older_for_roots(thread.as_str()) {
+                        let action = Action::History(thread.clone(), None, true);
+                        enqueue(&self.actions, &mut shared, action);
+                    }
+                    // A branch shows its parent's rows through the branch point: the pages that
+                    // hold them are read as the view needs them.
+                    if let Some(pull) = transcript::branching::pull(&shared.cache, thread) {
+                        enqueue(&self.actions, &mut shared, pull.action());
+                    }
+                }
             }
             if shared
                 .features
