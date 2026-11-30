@@ -527,6 +527,11 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread, objective, criteria)
                 .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
         }
+        if operator_resume {
+            let runs = lock_runs(&self.shared.runs);
+            self.retry_published_retirement(run_id, runs.get(&run_id), store)
+                .map_err(crate::quiesce::runtime::error)?;
+        }
         let new_input = prompt.map(|_| crate::quiesce::DurableInput {
             id: prompt_id.clone().unwrap_or_else(|| "initial".into()),
             text: sent.unwrap_or_default().into(),
