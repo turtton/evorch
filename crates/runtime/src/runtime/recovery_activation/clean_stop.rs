@@ -275,6 +275,28 @@ impl AgentRuntime {
     }
 }
 
+fn validate_clean_lane(
+    record: &crate::quiesce::RunRecoveryRecord,
+    lane: &storage::lanes::LaneRecord,
+) -> Result<(), RuntimeError> {
+    if record.clean_lane.as_ref().is_some_and(|witness| {
+        witness.id == lane.lane_id
+            && witness.generation == lane.generation
+            && witness.management_revision == lane.management_revision
+            && witness.generation > 0
+    }) && record.thread.as_deref() == Some(lane.thread_id.as_str())
+        && record.recipe.lane == Some(lane.scope)
+        && lane.start_blocked_reason.is_none()
+        && lane.root_run_id.as_deref() == Some(record.root.to_string().as_str())
+    {
+        Ok(())
+    } else {
+        Err(error(
+            "cold lane generation, management or start authority changed",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,7 +307,7 @@ mod tests {
     #[test]
     fn cold_lane_requires_unchanged_generation_and_management_witness() {
         let root = RunId::new(19);
-        let mut record = RunRecoveryRecord {
+        let record = RunRecoveryRecord {
             version: 1,
             run_id: root,
             old_incarnation: "old".into(),
@@ -348,6 +370,7 @@ mod tests {
             updated_at_ns: 0,
             last_activity_at_ns: 0,
         };
+        let mut record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
         assert!(validate_clean_lane(&record, &lane).is_ok());
         for ledger in [
             LaneRecord {
@@ -366,27 +389,5 @@ mod tests {
         assert!(!json.contains("clean_lane"));
         let record = serde_json::from_str(&json).unwrap();
         assert!(validate_clean_lane(&record, &lane).is_err());
-    }
-}
-
-fn validate_clean_lane(
-    record: &crate::quiesce::RunRecoveryRecord,
-    lane: &storage::lanes::LaneRecord,
-) -> Result<(), RuntimeError> {
-    if record.clean_lane.as_ref().is_some_and(|witness| {
-        witness.id == lane.lane_id
-            && witness.generation == lane.generation
-            && witness.management_revision == lane.management_revision
-            && witness.generation > 0
-    }) && record.thread.as_deref() == Some(lane.thread_id.as_str())
-        && record.recipe.lane == Some(lane.scope)
-        && lane.start_blocked_reason.is_none()
-        && lane.root_run_id.as_deref() == Some(record.root.to_string().as_str())
-    {
-        Ok(())
-    } else {
-        Err(error(
-            "cold lane generation, management or start authority changed",
-        ))
     }
 }
