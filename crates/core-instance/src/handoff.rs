@@ -381,6 +381,7 @@ impl Instance {
                 socket,
                 config: config.clone(),
                 _lifetime: lifetime,
+                cold_start: false,
             },
             proof,
         ))

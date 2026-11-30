@@ -315,11 +315,17 @@ impl SealCommit {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ColdBoot(ColdBootIdentity, Option<Arc<ColdBootLeases>>);
+
 #[derive(Debug)]
-pub struct ColdBoot(ColdBootIdentity);
+struct ColdBootLeases {
+    startup: crate::RecoveryStartupComplete,
+    ownership_root: std::path::PathBuf,
+}
 
 /// The durable identity to compare, not itself proof of the instance lock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ColdBootIdentity {
     pub db_identity: String,
     pub config_identity: String,
@@ -331,14 +337,50 @@ pub struct ColdBootIdentity {
 }
 
 impl ColdBoot {
+    /// Bind storage-side boot identity to the current writer's live startup
+    /// leases. The runtime must separately require physical cold-instance proof;
+    /// startup completion alone is not permission to execute a saved graph.
+    pub fn from_startup(
+        identity: ColdBootIdentity,
+        startup: crate::RecoveryStartupComplete,
+        writer: &crate::StorageHandle,
+        db_path: &std::path::Path,
+        ownership_root: &std::path::Path,
+    ) -> Result<Self, StorageError> {
+        writer.validate_recovery_startup(&startup, db_path, ownership_root)?;
+        Ok(Self(
+            identity,
+            Some(Arc::new(ColdBootLeases {
+                startup,
+                ownership_root: ownership_root.to_path_buf(),
+            })),
+        ))
+    }
+
     pub fn identity(&self) -> &ColdBootIdentity {
         &self.0
     }
 
-    /// Production boot proof is deliberately not issued in PR3a.
+    fn validate_leases(&self, conn: &Connection) -> Result<(), StorageError> {
+        if let Some(leases) = &self.1 {
+            let db = conn
+                .path()
+                .ok_or_else(|| invalid("cold adoption requires a persistent database"))?;
+            return leases
+                .startup
+                .validate(std::path::Path::new(db), &leases.ownership_root);
+        }
+        #[cfg(any(test, feature = "recovery-test-support"))]
+        return Ok(());
+        #[cfg(not(any(test, feature = "recovery-test-support")))]
+        Err(invalid("cold startup lease evidence missing"))
+    }
+
+    /// Synthetic storage evidence cannot be passed to the runtime's physical
+    /// cold-boot admission API.
     #[cfg(any(test, feature = "recovery-test-support"))]
     pub fn fixture(identity: ColdBootIdentity) -> Self {
-        Self(identity)
+        Self(identity, None)
     }
 }
 
@@ -490,13 +532,65 @@ impl crate::Database {
         Ok(seal)
     }
 
+    /// Same-ID adoption readback and later TX-scoped authorization. The seal is
+    /// immutable; component dispositions and the transaction revision may have
+    /// advanced since consumption. Live intents are checked by claim/activation,
+    /// not against the predecessor incarnation after it has been activated.
+    pub fn adopted_clean_stop(
+        &self,
+        boot: &ColdBoot,
+        seal: &GenuineSeal,
+        completed: bool,
+    ) -> Result<RestartTransaction, StorageError> {
+        let read = self.conn.unchecked_transaction()?;
+        boot.validate_leases(&read)?;
+        let b = boot.identity();
+        let db = validate_db(&read, b.storage_version)?;
+        let tx = load(&read, seal.id())?.ok_or_else(|| invalid("adopted clean stop missing"))?;
+        require_clean(&tx)?;
+        let header = format::restart_header(&read, seal.id())?
+            .and_then(|header| header.authority)
+            .ok_or_else(|| invalid("adopted clean stop authority missing"))?;
+        if db != b.db_identity
+            || tx.metadata.config_identity != b.config_identity
+            || tx.metadata.handoff_version != b.handoff_version
+            || tx.metadata.snapshot_version != b.snapshot_version
+            || tx.metadata.storage_version != b.storage_version
+            || tx.metadata.old_epoch == b.epoch
+            || tx.adopted_epoch != Some(b.epoch)
+            || tx.adopted_build.as_deref() != Some(b.build.as_str())
+            || header.db_identity != b.db_identity
+            || header.seal_revision != Some(seal.revision())
+            || header.seal_digest.as_deref() != Some(seal.digest())
+            || header.adopted_epoch != Some(b.epoch)
+            || header.adopted_build.as_deref() != Some(b.build.as_str())
+            || tx.revision <= seal.revision()
+            || !(tx.phase == RestartPhase::Adopted
+                || completed && tx.phase == RestartPhase::Completed)
+        {
+            return Err(invalid("adopted clean stop proof mismatch"));
+        }
+        let capture = tx
+            .manifest_digest
+            .as_deref()
+            .ok_or_else(|| invalid("adopted clean stop capture missing"))?;
+        let inventory = complete_capture(&read, &tx, capture)?;
+        if seal_digest(&tx, &db, &inventory, seal.revision())? != seal.digest() {
+            return Err(invalid("adopted clean stop immutable seal changed"));
+        }
+        read.commit()?;
+        Ok(tx)
+    }
+
     pub fn clean_stop_manifest(
         &self,
         tx: &RestartTransaction,
         manifest: &str,
     ) -> Result<crate::recovery::RecoveryManifestRecord, StorageError> {
         require_clean(tx)?;
-        phase(tx.phase, RestartPhase::Sealed)?;
+        if !matches!(tx.phase, RestartPhase::Sealed | RestartPhase::Adopted) {
+            return Err(invalid("clean stop manifest is not sealed or adopted"));
+        }
         if !tx.components.iter().any(|c| c.manifest_id == manifest) {
             return Err(invalid("manifest does not belong to clean stop"));
         }
@@ -529,6 +623,7 @@ fn examine(conn: &Connection, id: &str, db_identity: &str) -> Result<Examined, S
 }
 
 fn candidates(conn: &Connection, boot: &ColdBoot) -> Result<Vec<GenuineSeal>, StorageError> {
+    boot.validate_leases(conn)?;
     let b = &boot.0;
     if b.epoch == 0
         || b.build.is_empty()

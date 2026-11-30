@@ -18,6 +18,8 @@ mod chat_restore;
 pub use chat_restore::ChatResumeObservation;
 mod child_renewal;
 mod clean_stop;
+mod cold_restart;
+pub use cold_restart::{ColdRestartAdoptionError, ColdRestartBoot};
 mod completion_relay;
 mod disposal_authority;
 mod disposal_support;
@@ -268,6 +270,7 @@ pub(crate) struct Shared {
     next_message_id: AtomicU64,
     active_restart_capture: OnceLock<String>,
     planned_adoption: OnceLock<core_instance::InheritedHandoffProof>,
+    cold_adoption: OnceLock<cold_restart::AdoptedCleanStop>,
     graph_observer: OnceLock<Arc<dyn graph_observation::GraphObserver>>,
     graph_reservations: Mutex<recovery_control::GraphReservations>,
     #[cfg(any(test, feature = "recovery-test-support"))]
@@ -933,6 +936,7 @@ impl AgentRuntime {
                 next_message_id: AtomicU64::new(1),
                 active_restart_capture: OnceLock::new(),
                 planned_adoption: OnceLock::new(),
+                cold_adoption: OnceLock::new(),
                 graph_observer: OnceLock::new(),
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]
@@ -1381,6 +1385,7 @@ impl AgentRuntime {
                 next_message_id: AtomicU64::new(1),
                 active_restart_capture: OnceLock::new(),
                 planned_adoption: OnceLock::new(),
+                cold_adoption: OnceLock::new(),
                 graph_observer: OnceLock::new(),
                 graph_reservations: Mutex::new(Default::default()),
                 #[cfg(any(test, feature = "recovery-test-support"))]

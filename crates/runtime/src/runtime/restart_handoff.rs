@@ -485,7 +485,7 @@ impl AgentRuntime {
         mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
     ) -> Result<(), RuntimeError> {
-        self.read_adopted_restart(false)?;
+        self.read_adopted_recovery(false)?;
         let (candidate, catalog, policy) = self.restart_tool_candidate(
             run,
             input,
@@ -666,7 +666,7 @@ impl AgentRuntime {
         new_catalog: &[providers::ToolSpec],
         permissions_fingerprint: &str,
     ) -> Result<RestartToolsEvidence, RuntimeError> {
-        let tx = self.read_adopted_restart(false)?;
+        let tx = self.read_adopted_recovery(false)?;
         let old_input = self.captured_provider_input(&tx, run, incarnation)?;
         let store = self
             .shared
@@ -744,7 +744,7 @@ impl AgentRuntime {
         evidence: RestartToolsEvidence,
         new: crate::quiesce::ProviderInput,
     ) -> Result<Option<PlannedToolSchemaBoundary>, RuntimeError> {
-        let tx = self.read_adopted_restart(false)?;
+        let tx = self.read_adopted_recovery(false)?;
         let run = evidence.run_id.parse::<RunId>().map_err(error)?;
         let old = self.captured_provider_input(&tx, run, &evidence.incarnation)?;
         let mut expected = old.clone();
@@ -787,7 +787,7 @@ impl AgentRuntime {
         if !evidence.boundary {
             return Ok(None);
         }
-        let tx = self.read_adopted_restart(false)?;
+        let tx = self.read_adopted_recovery(false)?;
         store
             .handle
             .mutate_restart(

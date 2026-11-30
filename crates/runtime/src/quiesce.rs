@@ -12,6 +12,8 @@ mod deferred;
 mod force;
 pub(crate) use force::ForceRequest;
 pub use force::LifecycleInterrupt;
+#[cfg(all(test, target_os = "linux"))]
+mod cold_restart_tests;
 #[cfg(test)]
 mod fixture;
 mod host_restart;

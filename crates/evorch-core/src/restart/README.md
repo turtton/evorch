@@ -68,7 +68,7 @@ someone able to rewrite the state DB.
 | Evidence | Source of truth | Validation point and owner |
 |---|---|---|
 | Seal, revision and DB identity | Same DB's relational header and immutable capture: metadata, expected members, manifests, edges, inventory and tools rows | PR3a `verify_seal` recomputes the digest in the writer transaction. `examine` excludes identified candidates with missing or malformed values or mismatches, without mutating them. An unreadable candidate ID, SQLite execution failure or unclassified error aborts the scan. |
-| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b supplies proof of the live instance lock and current eligibility before product adoption. |
+| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b (3a) binds the actual Linux cold instance lock/build/epoch and current writer startup leases, then consumes/readbacks this same seal. Only tests call this API until (3b). |
 | Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b (1/3) issues the receipt for a typed shutdown at a pre-dispatch approval gate. The clean coordinator will also fence dispatch and settle other not-yet-dispatched calls. |
 | Joined interruption or interrupted retry | Separate dispatch/join record for call/run, incarnation, attempt, wave, task and typed outcome; original `ToolUse` and normalized `ToolResult` from the message wave | PR3a runtime reconstructs the expected evidence from the join and compares the whole record. The join's call digest covers the full `ToolUse` block from the messages before executor argument rewriting, not the executor's internal arguments. The wave must contain one use and result per call. |
 | Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b (1/3) records the call digest at dispatch and binds it to that task's join. It checks the registry epoch, run, execution owner and original call ID in process and binds the current incarnation and provider wave. It does not infer provenance from tool text, a name fallback, or an approval registration. |
@@ -134,6 +134,33 @@ exercise the production registry with a fixed provider model, and refuse a
 component whose actual request omitted plan tools. PR3b (3/3) must measure
 whether a catalog mismatch affects ordinary chats and verify that they resume
 without loosening the comparison.
+
+### PR3b (3a): Transaction-scoped cold authority (not product startup)
+
+`ColdBootProof` retains the actual cold instance lifetime lock and records the
+running ELF identity, never a stored build string or a serialized boot-mode
+flag. An inherited planned instance cannot issue it. `ColdRestartBoot` combines
+that proof with the current writer's startup leases and binds it to one runtime.
+Seal consumption rechecks current durable state, performs the existing writer
+CAS, and reads back the same ID/revision/digest and actual adoption epoch/build.
+An uncertain ACK retains those same capabilities; it does not retry another
+seal or replace existing authority.
+
+The resulting authority covers only pending manifests in that transaction.
+Claim preparation/reconstruction, FULL activation, restored follow-ups, tools
+evidence and archived-Waiting retention use this scoped gate. Activation and
+claim reconstruction repeat current capability/catalog checks. Passive archive
+publication still follows durable CAS/readback, with no executable claim or
+provider request. The existing graph-owned lane exclusion scan remains in place.
+Cold never sets `has_planned_restart_handoff()`; physical handoff, planned boot
+progress and learning restoration keep their planned-only gates.
+
+The proof/lease types and readback are memory-only additions: restart, snapshot,
+storage and protocol formats do not change. Product blanket cold quarantine and
+signal handling remain unchanged, and only tests obtain cold adoption authority.
+Product startup ordering, notifications, ordinary-chat tools alignment, signal/
+internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to
+PR3b (3b).
 
 ---
 

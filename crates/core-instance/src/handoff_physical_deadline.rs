@@ -239,6 +239,7 @@ mod tests {
                 config: config.clone(),
                 socket: std::path::PathBuf::new(),
                 _lifetime: crate::lock(&config.lifetime_path()).unwrap(),
+                cold_start: false,
             });
             let deadline = BootDeadline::start().unwrap();
             let timer = PhysicalAdoptDeadline::start(deadline).unwrap();

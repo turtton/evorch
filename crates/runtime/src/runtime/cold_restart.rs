@@ -1,0 +1,230 @@
+//! Cold authority is scoped to the one seal consumed by this actual boot.
+use super::*;
+use storage::recovery::restart::{
+    RestartDisposition, RestartMutation, RestartPhase, RestartTransaction,
+    clean_stop::{ColdBoot, GenuineSeal},
+};
+
+/// Live instance and storage capabilities, not a serialized boot-mode flag.
+/// Prepared here, consumed only by a same-ID adoption CAS/readback.
+pub struct ColdRestartBoot {
+    runtime: Weak<Shared>,
+    physical: core_instance::ColdBootProof,
+    storage: ColdBoot,
+}
+
+impl std::fmt::Debug for ColdRestartBoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdRestartBoot")
+            .field("physical", &self.physical)
+            .field("storage", &self.storage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ColdRestartBoot {
+    /// Read-only inspection and current-authority comparison before adoption.
+    pub fn storage_evidence(&self) -> &ColdBoot {
+        &self.storage
+    }
+}
+
+#[derive(Debug)]
+pub struct ColdRestartAdoptionError {
+    pub error: RuntimeError,
+    pub failure: RestartAdoptionFailure,
+    pub boot: ColdRestartBoot,
+    pub seal: GenuineSeal,
+}
+
+impl std::fmt::Display for ColdRestartAdoptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+impl std::error::Error for ColdRestartAdoptionError {}
+
+pub(super) struct AdoptedCleanStop {
+    pub(super) boot: ColdRestartBoot,
+    pub(super) seal: GenuineSeal,
+}
+
+impl AgentRuntime {
+    /// The core supplies its compiled snapshot format and newly issued physical
+    /// proof after acquiring the instance lock and ending exclusive DB startup.
+    /// This API neither classifies old headers nor publishes any endpoints.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_clean_cold_boot(
+        &self,
+        physical: core_instance::ColdBootProof,
+        startup: storage::RecoveryStartupComplete,
+        ownership_root: &std::path::Path,
+        snapshot_version: u32,
+    ) -> Result<ColdRestartBoot, RuntimeError> {
+        if self.has_restart_adoption() || snapshot_version == 0 {
+            return Err(error("cold boot proof cannot replace startup adoption"));
+        }
+        self.validate_recovery_startup(&startup, ownership_root)?;
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| error("no run store"))?;
+        let identity = storage::recovery::restart::clean_stop::ColdBootIdentity {
+            db_identity: store
+                .with_database(|db| db.retention_identity())
+                .map_err(error)?,
+            config_identity: physical.config_identity().into(),
+            epoch: physical.epoch(),
+            build: physical.build().into(),
+            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            snapshot_version,
+            storage_version: *storage::supported_schema_versions().map_err(error)?.end(),
+        };
+        let storage = ColdBoot::from_startup(
+            identity,
+            startup,
+            &store.handle,
+            &store.db_path,
+            ownership_root,
+        )
+        .map_err(error)?;
+        Ok(ColdRestartBoot {
+            runtime: Arc::downgrade(&self.shared),
+            physical,
+            storage,
+        })
+    }
+
+    /// No task or provider request is started by consuming the seal. On an
+    /// uncertain ACK the caller retains these same capabilities and seal; a
+    /// retry reads back this ID rather than issuing another capture/adoption.
+    pub fn adopt_clean_restart(
+        &self,
+        boot: ColdRestartBoot,
+        seal: GenuineSeal,
+    ) -> Result<(), Box<ColdRestartAdoptionError>> {
+        if let Err((error, failure)) = self.validate_clean_restart_adoption(&boot, &seal) {
+            return Err(Box::new(ColdRestartAdoptionError {
+                error,
+                failure,
+                boot,
+                seal,
+            }));
+        }
+        self.shared
+            .cold_adoption
+            .set(AdoptedCleanStop { boot, seal })
+            .map_err(|adopted| {
+                Box::new(ColdRestartAdoptionError {
+                    error: error("cold adoption already installed"),
+                    failure: RestartAdoptionFailure::Rejected,
+                    boot: adopted.boot,
+                    seal: adopted.seal,
+                })
+            })
+    }
+
+    fn validate_clean_restart_adoption(
+        &self,
+        boot: &ColdRestartBoot,
+        seal: &GenuineSeal,
+    ) -> Result<(), (RuntimeError, RestartAdoptionFailure)> {
+        use RestartAdoptionFailure::{Rejected, Unconfirmed};
+        if !Weak::ptr_eq(&boot.runtime, &Arc::downgrade(&self.shared))
+            || self.has_restart_adoption()
+        {
+            return Err((error("foreign or already adopted cold boot"), Rejected));
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| (error("no run store"), Rejected))?;
+        let before = store
+            .with_database(|db| db.restart_transaction(seal.id()))
+            .map_err(|err| (error(err), Unconfirmed))?
+            .ok_or_else(|| (error("clean restart missing"), Rejected))?;
+        let write = match before.phase {
+            RestartPhase::Sealed => {
+                store
+                    .with_database(|db| db.validate_clean_stop_current(&boot.storage, seal))
+                    .map_err(|err| (error(err), Rejected))?;
+                Some(store.handle.mutate_restart(
+                    seal.id().into(),
+                    Some(seal.revision()),
+                    RestartMutation::AdoptCleanStop {
+                        seal_digest: seal.digest().into(),
+                        boot: boot.storage.clone(),
+                    },
+                ))
+            }
+            RestartPhase::Adopted
+                if before.adopted_epoch == Some(boot.physical.epoch())
+                    && before.adopted_build.as_deref() == Some(boot.physical.build()) =>
+            {
+                None
+            }
+            _ => return Err((error("clean restart is not adoptable"), Rejected)),
+        };
+        store
+            .with_database(|db| db.adopted_clean_stop(&boot.storage, seal, false))
+            .map_err(|readback| {
+                let reason = write.and_then(Result::err).map_or_else(
+                    || readback.to_string(),
+                    |write| format!("{write}; {readback}"),
+                );
+                (error(reason), Unconfirmed)
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn has_restart_adoption(&self) -> bool {
+        self.has_planned_restart_handoff() || self.shared.cold_adoption.get().is_some()
+    }
+
+    pub(super) fn read_adopted_recovery(
+        &self,
+        completed: bool,
+    ) -> Result<RestartTransaction, RuntimeError> {
+        let Some(adopted) = self.shared.cold_adoption.get() else {
+            return self.read_adopted_restart(completed);
+        };
+        if self.has_planned_restart_handoff() {
+            return Err(error("mixed planned and cold authority"));
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| error("no run store"))?;
+        store
+            .with_database(|db| {
+                db.adopted_clean_stop(&adopted.boot.storage, &adopted.seal, completed)
+            })
+            .map_err(error)
+    }
+
+    /// A cold proof authorizes only its own transaction and pending component,
+    /// never another manifest in this database or a separate startup scan.
+    pub(super) fn require_recovery_manifest(&self, manifest: &str) -> Result<(), RuntimeError> {
+        if self.shared.cold_adoption.get().is_none() {
+            return self.require_planned_manifest(manifest);
+        }
+        let tx = self.read_adopted_recovery(false)?;
+        if tx.components.iter().any(|component| {
+            component.manifest_id == manifest
+                && component.disposition == RestartDisposition::RetryPending
+        }) {
+            Ok(())
+        } else {
+            Err(error(
+                "manifest is not eligible in the adopted clean restart",
+            ))
+        }
+    }
+}
+
+fn error(reason: impl ToString) -> RuntimeError {
+    crate::quiesce::runtime::error(reason)
+}

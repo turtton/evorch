@@ -68,7 +68,7 @@ impl AgentRuntime {
         let ResumePolicy::CoreOwnedArchivedWaiting { thread } = &record.recipe.policy else {
             return Ok(false);
         };
-        self.require_planned_manifest(id)?;
+        self.require_recovery_manifest(id)?;
         self.check_automatic_archive_reservation(reservation, id)?;
         let _dispatch = self.dispatch_registration_guard()?;
         if graph.manifest.members.iter().filter(|m| m.resume).count() != 1
