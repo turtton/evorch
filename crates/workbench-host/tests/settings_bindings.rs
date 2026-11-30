@@ -46,7 +46,7 @@ models = [{ route = "fast" }]
 models = [{ route = "slow", reasoning_effort = "high" }]
 generation = { temperature = 0.2 }
 
-[agents.worker.categories.deep]
+[agents.worker.categories.wide]
 models = [{ route = "fast" }]
 preset = "careful"
 generation = { max_tokens = 4000 }
@@ -442,7 +442,7 @@ async fn the_view_shows_the_profile_of_the_saved_file() {
         .iter()
         .find(|route| route.name == "fast")
         .unwrap();
-    assert_eq!(fast.explicit_users, ["explorer", "worker.categories.deep"]);
+    assert_eq!(fast.explicit_users, ["explorer", "worker.categories.wide"]);
     assert!(fast.fits_conversation && !fast.fits_image_generation);
     assert_eq!(fast.candidates[0].kind, Some(ModelKind::Chat));
     assert!(fast.efforts.contains(&"high".to_owned()));
@@ -467,12 +467,12 @@ async fn the_view_shows_the_profile_of_the_saved_file() {
             .as_deref(),
         Some("high")
     );
-    let deep = role(&view, "worker")
+    let wide = role(&view, "worker")
         .categories
         .iter()
-        .find(|category| category.category == "deep")
+        .find(|category| category.category == "wide")
         .unwrap();
-    assert_eq!(deep.binding.preset.as_deref(), Some("careful"));
+    assert_eq!(wide.binding.preset.as_deref(), Some("careful"));
     assert!(role(&view, "explorer").categories.is_empty());
     assert_eq!(
         f.binding_view(Some("gone")).unwrap_err().code,
@@ -571,7 +571,7 @@ async fn a_rename_moves_the_explicit_references_in_one_write() {
     );
     assert_eq!(config.agents.explorer.models[0].route, "quick");
     assert_eq!(
-        config.agents.worker.categories["deep"].models[0].route,
+        config.agents.worker.categories["wide"].models[0].route,
         "quick"
     );
     assert_eq!(config.agents.worker.base.models[0].route, "slow");
@@ -582,7 +582,7 @@ async fn a_rename_moves_the_explicit_references_in_one_write() {
         Some("high")
     );
     assert_eq!(
-        config.agents.worker.categories["deep"]
+        config.agents.worker.categories["wide"]
             .generation
             .max_tokens,
         Some(4000)
@@ -632,7 +632,7 @@ async fn deleting_a_route_leaves_the_references_and_the_core_refuses_dangling_on
         .find(|route| route.name == "fast")
         .unwrap()
         .explicit_users;
-    assert_eq!(deep_users, &["worker.categories.deep".to_owned()]);
+    assert_eq!(deep_users, &["worker.categories.wide".to_owned()]);
 }
 
 // Given: a worker with a category / When: the worker is saved with new values
@@ -644,8 +644,8 @@ async fn a_role_is_saved_with_its_categories_only() {
     let mut worker = chain(&["slow"]);
     worker.models[0].reasoning_effort = Some("high".into());
     worker.generation.temperature = Some("0".into());
-    let deep = CategoryBinding {
-        category: "deep".into(),
+    let wide = CategoryBinding {
+        category: "wide".into(),
         binding: BindingValue {
             preset: None,
             generation: GenerationOverrides {
@@ -656,12 +656,12 @@ async fn a_role_is_saved_with_its_categories_only() {
         },
     };
     let (state, message) = f
-        .save_role("save-worker", "worker", worker, vec![deep])
+        .save_role("save-worker", "worker", worker, vec![wide])
         .await;
     assert_eq!(state, OperationState::Ready, "{message}");
     let config = saved(&f);
     assert_eq!(config.agents.worker.base.generation.temperature, Some(0.0));
-    assert_eq!(config.agents.worker.categories["deep"].preset, None);
+    assert_eq!(config.agents.worker.categories["wide"].preset, None);
     assert_eq!(config.agents.explorer.models[0].route, "fast");
     let view = f.binding_view(None).unwrap();
     assert_eq!(
@@ -680,14 +680,95 @@ async fn a_role_is_saved_with_its_categories_only() {
             "worker",
             chain(&["slow"]),
             vec![CategoryBinding {
-                category: "deep".into(),
+                category: "wide".into(),
                 binding: BindingValue::default(),
             }],
         )
         .await;
     assert_eq!(state, OperationState::Ready, "{message}");
-    assert!(!saved(&f).agents.worker.categories.contains_key("deep"));
+    assert!(!saved(&f).agents.worker.categories.contains_key("wide"));
     assert_eq!(saved(&f).agents.worker.base.generation.temperature, None);
+}
+
+// Given: the advisor / When: its view is read and its binding saved with a category
+// Then: the screens offer its own categories only, a saved category lands under
+// agents.roles.advisor, and a category of another role or a retired one is refused
+#[tokio::test(flavor = "multi_thread")]
+async fn the_advisor_offers_and_saves_its_own_categories() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    let view = f.binding_view(None).unwrap();
+    let offered: Vec<_> = role(&view, "roles.advisor")
+        .categories
+        .iter()
+        .map(|category| category.category.as_str())
+        .collect();
+    assert_eq!(offered, ["requirements", "optimization"]);
+    assert!(role(&view, "roles.planner").categories.is_empty());
+
+    let optimization = CategoryBinding {
+        category: "optimization".into(),
+        binding: chain(&["fast"]),
+    };
+    let (state, message) = f
+        .save_role(
+            "save-advisor",
+            "roles.advisor",
+            chain(&["slow"]),
+            vec![optimization],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let config = saved(&f);
+    assert_eq!(config.agents.roles.advisor.base.models[0].route, "slow");
+    assert_eq!(
+        config.agents.roles.advisor.categories["optimization"].models[0].route,
+        "fast"
+    );
+    assert!(
+        !config
+            .agents
+            .roles
+            .advisor
+            .categories
+            .contains_key("requirements")
+    );
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(
+        role(&view, "roles.advisor").categories[1].binding.models[0].route,
+        "fast"
+    );
+    assert!(
+        view.routes
+            .iter()
+            .find(|route| route.name == "fast")
+            .unwrap()
+            .explicit_users
+            .contains(&"roles.advisor.categories.optimization".to_owned())
+    );
+
+    let before = f.state();
+    for (id, category) in [
+        ("other-role", "wide"),
+        ("review", "plan-review"),
+        ("retired", "deep"),
+    ] {
+        let (state, message) = f
+            .save_role(
+                id,
+                "roles.advisor",
+                chain(&["slow"]),
+                vec![CategoryBinding {
+                    category: category.into(),
+                    binding: chain(&["fast"]),
+                }],
+            )
+            .await;
+        assert!(
+            matches!(state, OperationState::Failed { .. }),
+            "{id}: {message}"
+        );
+        assert_eq!(f.state(), before, "{id}");
+    }
 }
 
 // Given: roles and chains that do not fit / When: they are saved
@@ -707,7 +788,7 @@ async fn a_role_save_that_does_not_fit_is_refused() {
             "wrong-category",
             "explorer",
             chain(&["fast"]),
-            vec![category("deep")],
+            vec![category("wide")],
         ),
         (
             "unknown-category",

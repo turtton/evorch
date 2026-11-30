@@ -91,7 +91,11 @@ fn chains(config: &Config, address: &str) -> RoleChains {
             None,
         ),
         "roles.planner" => (to_json(&agents.roles.planner), &agents.roles.planner, None),
-        "roles.advisor" => (to_json(&agents.roles.advisor), &agents.roles.advisor, None),
+        "roles.advisor" => (
+            to_json(&agents.roles.advisor),
+            &agents.roles.advisor.base,
+            Some(&agents.roles.advisor.categories),
+        ),
         "roles.multimodal_looker" => (
             to_json(&agents.roles.multimodal_looker),
             &agents.roles.multimodal_looker,

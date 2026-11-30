@@ -124,6 +124,16 @@ pub fn build_catalog(
             );
         }
     }
+    for (category, category_binding) in &input.config.agents.roles.advisor.categories {
+        if let Some(preset) = &category_binding.preset {
+            builder = builder.category_appendix_preset(
+                Role::Advisor,
+                category.as_str(),
+                preset,
+                appendix_body(&sources, preset),
+            );
+        }
+    }
     for (family_key, body) in &sources.family_sections {
         builder = builder.family_section(format!("family-{family_key}"), body.as_str());
     }

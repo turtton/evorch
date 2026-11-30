@@ -189,7 +189,7 @@ fn saving_run_js_scopes_rewrites_the_list_in_place_and_keeps_the_comments() {
     let path = root.path().join("user/config.toml");
     put(
         &path,
-        "version = 3\n[tools.run_js]\nenabled = true\n# scopes before\nscopes = [\"worker:deep\"] # scopes after\nmax_tool_calls = 50\n",
+        "version = 3\n[tools.run_js]\nenabled = true\n# scopes before\nscopes = [\"worker:wide\"] # scopes after\nmax_tool_calls = 50\n",
     );
     let options = user_options(root.path());
     let features = AgentFeatures {
@@ -231,7 +231,7 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
     let path = root.path().join("user/config.toml");
     put(
         &path,
-        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    # deep worker\n    \"worker:deep\",\n    # high reasoning worker\n    \"worker:high-reasoning\",\n    # end of scopes\n]\n",
+        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    # wide worker\n    \"worker:wide\",\n    # focused worker\n    \"worker:focused\",\n    # end of scopes\n]\n",
     );
     let options = user_options(root.path());
 
@@ -239,8 +239,8 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
     let added = AgentFeatures {
         run_js_enabled: true,
         run_js_scopes: vec![
-            "worker:deep".into(),
-            "worker:high-reasoning".into(),
+            "worker:wide".into(),
+            "worker:focused".into(),
             "reviewer:plan-review".into(),
         ],
         ..AgentFeatures::default()
@@ -251,11 +251,11 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("# deep worker\n    \"worker:deep\","),
+        text.contains("# wide worker\n    \"worker:wide\","),
         "{text}"
     );
     assert!(
-        text.contains("# high reasoning worker\n    \"worker:high-reasoning\","),
+        text.contains("# focused worker\n    \"worker:focused\","),
         "{text}"
     );
     assert!(text.contains("\n    \"reviewer:plan-review\","), "{text}");
@@ -276,10 +276,7 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
     // array's trailing comment/comma.
     let removed = AgentFeatures {
         run_js_enabled: true,
-        run_js_scopes: vec![
-            "worker:high-reasoning".into(),
-            "reviewer:plan-review".into(),
-        ],
+        run_js_scopes: vec!["worker:focused".into(), "reviewer:plan-review".into()],
         ..AgentFeatures::default()
     };
     LayeredSaveContext::new(&options)
@@ -288,11 +285,11 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        !text.contains("# deep worker"),
+        !text.contains("# wide worker"),
         "the removed entry's comment should be removed with it: {text}"
     );
     assert!(
-        text.contains("# high reasoning worker\n    \"worker:high-reasoning\","),
+        text.contains("# focused worker\n    \"worker:focused\","),
         "{text}"
     );
     assert!(text.contains("\n    \"reviewer:plan-review\","), "{text}");
@@ -311,7 +308,7 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
 
     let removed_last = AgentFeatures {
         run_js_enabled: true,
-        run_js_scopes: vec!["worker:high-reasoning".into()],
+        run_js_scopes: vec!["worker:focused".into()],
         ..AgentFeatures::default()
     };
     LayeredSaveContext::new(&options)
@@ -320,7 +317,7 @@ fn saving_multiline_run_js_scopes_keeps_element_and_trailing_comments() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("# high reasoning worker\n    \"worker:high-reasoning\","),
+        text.contains("# focused worker\n    \"worker:focused\","),
         "{text}"
     );
     assert!(!text.contains("reviewer:plan-review"), "{text}");
@@ -344,13 +341,13 @@ fn run_js_scopes_follow_the_requested_gui_edit_order() {
     let path = root.path().join("user/config.toml");
     put(
         &path,
-        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker:deep\", \"worker:high-reasoning\"]\n",
+        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker:wide\", \"worker:focused\"]\n",
     );
     let options = user_options(root.path());
     let edit_sequence = [
-        vec!["worker:deep"],
-        vec!["worker:deep", "worker:quick"],
-        vec!["worker:deep", "worker:quick", "worker:high-reasoning"],
+        vec!["worker:wide"],
+        vec!["worker:wide", "worker:quick"],
+        vec!["worker:wide", "worker:quick", "worker:focused"],
     ];
 
     // Removing and re-adding categories in the UI must keep their visible
@@ -378,9 +375,9 @@ fn run_js_scopes_follow_the_requested_gui_edit_order() {
 #[test]
 fn new_run_js_scopes_keep_the_requested_beginning_middle_or_end_position() {
     let ordered_scopes = [
-        vec!["worker:quick", "worker:deep", "worker:high-reasoning"],
-        vec!["worker:deep", "worker:quick", "worker:high-reasoning"],
-        vec!["worker:deep", "worker:high-reasoning", "worker:quick"],
+        vec!["worker:quick", "worker:wide", "worker:focused"],
+        vec!["worker:wide", "worker:quick", "worker:focused"],
+        vec!["worker:wide", "worker:focused", "worker:quick"],
     ];
 
     for ordered_scopes in ordered_scopes {
@@ -388,7 +385,7 @@ fn new_run_js_scopes_keep_the_requested_beginning_middle_or_end_position() {
         let path = root.path().join("user/config.toml");
         put(
             &path,
-            "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker:deep\", \"worker:high-reasoning\"]\n",
+            "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\"worker:wide\", \"worker:focused\"]\n",
         );
         let options = user_options(root.path());
         let expected = ordered_scopes
@@ -420,7 +417,7 @@ fn removing_a_scope_keeps_the_previous_values_comma_comment() {
     let path = root.path().join("user/config.toml");
     put(
         &path,
-        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    \"worker:deep\", # keep this explanation\n    \"worker:high-reasoning\",\n]\n",
+        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    \"worker:wide\", # keep this explanation\n    \"worker:focused\",\n]\n",
     );
     let options = user_options(root.path());
 
@@ -429,7 +426,7 @@ fn removing_a_scope_keeps_the_previous_values_comma_comment() {
             &path,
             &AgentFeatures {
                 run_js_enabled: true,
-                run_js_scopes: vec!["worker:deep".into()],
+                run_js_scopes: vec!["worker:wide".into()],
                 ..AgentFeatures::default()
             },
         )
@@ -437,13 +434,13 @@ fn removing_a_scope_keeps_the_previous_values_comma_comment() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("\"worker:deep\", # keep this explanation\n"),
+        text.contains("\"worker:wide\", # keep this explanation\n"),
         "{text}"
     );
-    assert!(!text.contains("worker:high-reasoning"), "{text}");
+    assert!(!text.contains("worker:focused"), "{text}");
     assert_eq!(
         Config::load_strict(&options).unwrap().tools.run_js.scopes,
-        ["worker:deep"]
+        ["worker:wide"]
     );
 }
 
@@ -453,7 +450,7 @@ fn reordering_scopes_keeps_comments_with_their_values() {
     let path = root.path().join("user/config.toml");
     put(
         &path,
-        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    # deep worker\n    \"worker:deep\", # deep explanation\n    # high reasoning worker\n    \"worker:high-reasoning\",\n    # end of scopes\n]\n",
+        "version = 3\n[tools.run_js]\nenabled = true\nscopes = [\n    # wide worker\n    \"worker:wide\", # wide explanation\n    # focused worker\n    \"worker:focused\",\n    # end of scopes\n]\n",
     );
     let options = user_options(root.path());
 
@@ -462,7 +459,7 @@ fn reordering_scopes_keeps_comments_with_their_values() {
             &path,
             &AgentFeatures {
                 run_js_enabled: true,
-                run_js_scopes: vec!["worker:high-reasoning".into(), "worker:deep".into()],
+                run_js_scopes: vec!["worker:focused".into(), "worker:wide".into()],
                 ..AgentFeatures::default()
             },
         )
@@ -470,17 +467,17 @@ fn reordering_scopes_keeps_comments_with_their_values() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("# high reasoning worker\n    \"worker:high-reasoning\","),
+        text.contains("# focused worker\n    \"worker:focused\","),
         "{text}"
     );
     assert!(
-        text.contains("# deep worker\n    \"worker:deep\", # deep explanation\n"),
+        text.contains("# wide worker\n    \"worker:wide\", # wide explanation\n"),
         "{text}"
     );
     assert!(text.contains("# end of scopes\n]"), "{text}");
     assert_eq!(
         Config::load_strict(&options).unwrap().tools.run_js.scopes,
-        ["worker:high-reasoning", "worker:deep"]
+        ["worker:focused", "worker:wide"]
     );
 }
 

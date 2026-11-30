@@ -20,6 +20,7 @@
         },
         "roles": {
           "advisor": {
+            "categories": {},
             "generation": {}
           },
           "compactor": {
@@ -282,8 +283,8 @@
           "max_tool_calls": 1000,
           "memory_limit_mib": 64,
           "scopes": [
-            "worker:deep",
-            "worker:high-reasoning"
+            "worker:wide",
+            "worker:focused"
           ]
         }
       }
@@ -311,8 +312,9 @@
       "type": "object",
       "properties": {
         "advisor": {
-          "$ref": "#/$defs/RoleBindingConfig",
+          "$ref": "#/$defs/CategorizedRoleBindingConfig",
           "default": {
+            "categories": {},
             "generation": {}
           }
         },
@@ -387,6 +389,7 @@
           "$ref": "#/$defs/AdditionalRoleBindings",
           "default": {
             "advisor": {
+              "categories": {},
               "generation": {}
             },
             "compactor": {
@@ -1691,6 +1694,7 @@
             },
             "roles": {
               "advisor": {
+                "categories": {},
                 "generation": {}
               },
               "compactor": {
@@ -1843,11 +1847,11 @@
           "minimum": 0
         },
         "scopes": {
-          "description": "Where `run_js` is offered, when `enabled`. Each entry is a role\n(`\"worker\"`: every category of it and runs without one) or a role with\none category (`\"worker:deep\"`), spelled as in `agents.<role>` and\n`agents.<role>.categories.<name>`. A role without the `run_js`\ncapability never gets it, whatever is listed.",
+          "description": "Where `run_js` is offered, when `enabled`. Each entry is a role\n(`\"worker\"`: every category of it and runs without one) or a role with\none category (`\"worker:wide\"`), spelled as in `agents.<role>` and\n`agents.<role>.categories.<name>`. A role without the `run_js`\ncapability never gets it, whatever is listed.",
           "type": "array",
           "default": [
-            "worker:deep",
-            "worker:high-reasoning"
+            "worker:wide",
+            "worker:focused"
           ],
           "items": {
             "type": "string"
@@ -2066,8 +2070,8 @@
             "max_tool_calls": 1000,
             "memory_limit_mib": 64,
             "scopes": [
-              "worker:deep",
-              "worker:high-reasoning"
+              "worker:wide",
+              "worker:focused"
             ]
           }
         }
@@ -2112,7 +2116,7 @@
       "type": "object",
       "properties": {
         "categories": {
-          "description": "カテゴリ別のバインディング (キーは固定 6 カテゴリ名)。",
+          "description": "カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/CategoryBindingConfig"

@@ -26,7 +26,8 @@ pub struct AgentsConfig {
 /// agents 内の明示的な route 参照 (チェーンの要素) を旧名→新名で置き換える。
 ///
 /// 各 role (orchestrator/explorer/worker/reviewer/roles.web_researcher/roles.planner/
-/// roles.advisor/roles.multimodal_looker/roles.evaluator) と worker.categories / reviewer.categories の全 category が対象。
+/// roles.advisor/roles.multimodal_looker/roles.evaluator) と worker.categories / reviewer.categories /
+/// roles.advisor.categories の全 category が対象。
 /// `models` が空 (暗黙の role 名参照) のものは変更しない。
 /// 変換は元の値に対する1回の map lookup で行い、chain/swap での連続置換誤接続を防ぐ。
 pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, String>) {
@@ -41,7 +42,7 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
         &mut agents.reviewer.base.models,
         &mut agents.roles.web_researcher.models,
         &mut agents.roles.planner.models,
-        &mut agents.roles.advisor.models,
+        &mut agents.roles.advisor.base.models,
         &mut agents.roles.multimodal_looker.models,
         &mut agents.roles.evaluator.models,
         &mut agents.roles.compactor.models,
@@ -58,6 +59,14 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
     .chain(
         agents
             .reviewer
+            .categories
+            .values_mut()
+            .map(|binding| &mut binding.models),
+    )
+    .chain(
+        agents
+            .roles
+            .advisor
             .categories
             .values_mut()
             .map(|binding| &mut binding.models),
@@ -97,6 +106,7 @@ pub fn explicit_refs(agents: &AgentsConfig) -> Vec<(String, String)> {
     for (role, categories) in [
         ("worker", &agents.worker.categories),
         ("reviewer", &agents.reviewer.categories),
+        ("roles.advisor", &agents.roles.advisor.categories),
     ] {
         for (category, binding) in categories {
             for entry in &binding.models {
@@ -129,6 +139,8 @@ pub fn chain_at_mut<'a>(
             let (categories, category) =
                 if let Some(category) = address.strip_prefix("worker.categories.") {
                     (&mut agents.worker.categories, category)
+                } else if let Some(category) = address.strip_prefix("roles.advisor.categories.") {
+                    (&mut agents.roles.advisor.categories, category)
                 } else {
                     (
                         &mut agents.reviewer.categories,
@@ -185,7 +197,7 @@ pub struct AdditionalRoleBindings {
     pub web_researcher: RoleBindingConfig,
     pub planner: RoleBindingConfig,
     #[serde(alias = "oracle")]
-    pub advisor: RoleBindingConfig,
+    pub advisor: CategorizedRoleBindingConfig,
     pub multimodal_looker: RoleBindingConfig,
     pub evaluator: RoleBindingConfig,
     /// 要約 (compaction) にだけ使うチェーン。agent としては起動しない。
@@ -225,7 +237,7 @@ impl AgentsConfig {
         let role = if role == "oracle" { "advisor" } else { role };
         if let Some(category) = category
             && category_for_role(role, category).is_none()
-            && (!matches!(role, "worker" | "reviewer")
+            && (!matches!(role, "worker" | "reviewer" | "advisor")
                 || CATEGORIES
                     .iter()
                     .any(|defined| defined.id.as_str() == category))
@@ -242,7 +254,7 @@ impl AgentsConfig {
             "reviewer" => &self.reviewer.base,
             "web_researcher" => &self.roles.web_researcher,
             "planner" => &self.roles.planner,
-            "advisor" => &self.roles.advisor,
+            "advisor" => &self.roles.advisor.base,
             "multimodal_looker" => &self.roles.multimodal_looker,
             "evaluator" => &self.roles.evaluator,
             other => {
@@ -262,6 +274,7 @@ impl AgentsConfig {
         let category_binding = match role {
             "worker" => category.and_then(|name| self.worker.categories.get(name)),
             "reviewer" => category.and_then(|name| self.reviewer.categories.get(name)),
+            "advisor" => category.and_then(|name| self.roles.advisor.categories.get(name)),
             _ => None,
         };
         let models = category_binding
@@ -350,7 +363,7 @@ impl std::ops::DerefMut for CategorizedRoleBindingConfig {
 pub struct WorkerBindingConfig {
     #[serde(flatten)]
     pub base: RoleBindingConfig,
-    /// カテゴリ別のバインディング (キーは固定 6 カテゴリ名)。
+    /// カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。
     pub categories: BTreeMap<String, CategoryBindingConfig>,
 }
 
@@ -472,6 +485,10 @@ mod tests {
             categories_for_role("worker")
                 .map(|category| format!("worker.categories.{}", category.id.as_str())),
         )
+        .chain(
+            categories_for_role("advisor")
+                .map(|category| format!("roles.advisor.categories.{}", category.id.as_str())),
+        )
         .collect::<Vec<_>>();
         let document = addresses
             .iter()
@@ -506,7 +523,7 @@ mod tests {
             .insert("quick".into(), Default::default());
         agents.explorer.models = vec![ChainEntryConfig::route("explore")];
         agents.worker.categories.insert(
-            "deep".into(),
+            "wide".into(),
             CategoryBindingConfig {
                 models: vec![ChainEntryConfig::route("reason")],
                 ..Default::default()
@@ -519,7 +536,7 @@ mod tests {
             refs,
             BTreeMap::from([
                 ("explorer".into(), "explore".into()),
-                ("worker.categories.deep".into(), "reason".into()),
+                ("worker.categories.wide".into(), "reason".into()),
             ])
         );
         assert!(explicit_refs(&AgentsConfig::default()).is_empty());
@@ -622,8 +639,22 @@ models = [{ route = "old" }]
                 },
             );
         }
+        for category in categories_for_role("advisor") {
+            agents.roles.advisor.categories.insert(
+                category.id.as_str().into(),
+                CategoryBindingConfig {
+                    models: vec![ChainEntryConfig::route("old")],
+                    ..Default::default()
+                },
+            );
+        }
         let mut expected = agents.clone();
-        for binding in expected.worker.categories.values_mut() {
+        for binding in expected
+            .worker
+            .categories
+            .values_mut()
+            .chain(expected.roles.advisor.categories.values_mut())
+        {
             binding.models = vec![ChainEntryConfig::route("new")];
         }
 
@@ -681,7 +712,7 @@ models = [{ route = "A" }]
 models = [{ route = "B" }]
 [agents.worker.categories.quick]
 models = [{ route = "A" }]
-[agents.worker.categories.deep]
+[agents.worker.categories.wide]
 models = [{ route = "B" }]
 "#,
         )
@@ -697,7 +728,7 @@ models = [{ route = "B" }]
         expected.reviewer.models = vec![ChainEntryConfig::route("C")];
         expected.worker.categories.get_mut("quick").unwrap().models =
             vec![ChainEntryConfig::route("B")];
-        expected.worker.categories.get_mut("deep").unwrap().models =
+        expected.worker.categories.get_mut("wide").unwrap().models =
             vec![ChainEntryConfig::route("C")];
 
         rename_route_refs(
@@ -716,7 +747,7 @@ models = [{ route = "B" }]
         expected.reviewer.models = vec![ChainEntryConfig::route("A")];
         expected.worker.categories.get_mut("quick").unwrap().models =
             vec![ChainEntryConfig::route("B")];
-        expected.worker.categories.get_mut("deep").unwrap().models =
+        expected.worker.categories.get_mut("wide").unwrap().models =
             vec![ChainEntryConfig::route("A")];
 
         rename_route_refs(
@@ -980,18 +1011,73 @@ max_tokens = 2048
             ("worker", "plan-review"),
             ("worker", "tool-execution"),
             ("planner", "plan-review"),
+            ("advisor", "quick"),
+            ("advisor", "plan-review"),
+            ("worker", "requirements"),
+            ("reviewer", "optimization"),
+            ("planner", "requirements"),
         ] {
             assert!(matches!(
                 agents.binding_for(role, Some(category)),
                 Err(ConfigError::CategoryNotAllowedForRole { .. })
             ));
         }
-        for role in ["worker", "reviewer"] {
+        for role in ["worker", "reviewer", "advisor", "oracle"] {
             assert!(matches!(
                 agents.binding_for(role, Some("unknown")),
                 Err(ConfigError::UnknownCategory { .. })
             ));
         }
+        // Retired names are unknown: no alias, so they never resolve to a new category.
+        for category in ["deep", "high-reasoning"] {
+            assert!(matches!(
+                agents.binding_for("worker", Some(category)),
+                Err(ConfigError::UnknownCategory { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn advisor_category_bindings_merge_per_field_and_fall_back_to_base() {
+        let config: Config = toml::from_str(
+            r#"
+[agents.roles.advisor]
+models = [{ route = "base" }]
+preset = "base-preset"
+[agents.roles.advisor.generation]
+temperature = 0.2
+max_tokens = 100
+
+[agents.roles.advisor.categories.optimization]
+models = [{ route = "tuned", reasoning_effort = "high" }]
+[agents.roles.advisor.categories.optimization.generation]
+max_tokens = 200
+"#,
+        )
+        .unwrap();
+        let tuned = config
+            .agents
+            .binding_for("advisor", Some("optimization"))
+            .unwrap();
+        assert_eq!(
+            tuned.models,
+            [ChainEntryConfig::with_effort("tuned", "high")]
+        );
+        assert_eq!(tuned.preset.as_deref(), Some("base-preset"));
+        assert_eq!(tuned.generation.temperature, Some(0.2));
+        assert_eq!(tuned.generation.max_tokens, Some(200));
+        for (role, category) in [("advisor", Some("requirements")), ("oracle", None)] {
+            let inherited = config.agents.binding_for(role, category).unwrap();
+            assert_eq!(inherited.models, [ChainEntryConfig::route("base")]);
+            assert_eq!(inherited.generation.max_tokens, Some(100));
+        }
+        assert_eq!(
+            config
+                .agents
+                .binding_for("oracle", Some("optimization"))
+                .unwrap(),
+            tuned
+        );
     }
 
     #[test]

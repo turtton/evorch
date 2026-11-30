@@ -82,7 +82,7 @@ fn unknown_chain_entry_field_reports_indexed_path() {
     std::fs::write(
         tmp.path().join("config.toml"),
         "[[routing.routes.claude]]\nprofile = 'claude'\n\
-         [agents.worker.categories.deep]\nmodels = [{ route = 'claude', weight = 2 }]\n",
+         [agents.worker.categories.wide]\nmodels = [{ route = 'claude', weight = 2 }]\n",
     )
     .expect("config");
 
@@ -91,7 +91,7 @@ fn unknown_chain_entry_field_reports_indexed_path() {
     assert!(
         error
             .to_string()
-            .contains("agents.worker.categories.deep.models[0].weight"),
+            .contains("agents.worker.categories.wide.models[0].weight"),
         "{error}"
     );
 }

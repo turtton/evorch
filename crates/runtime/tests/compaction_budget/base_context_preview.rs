@@ -212,7 +212,7 @@ async fn preview_reports_where_each_preset_comes_from() {
     let runtime = fixture.runtime(Arc::new(ScriptedModel::new([])), ProjectTrust::Approved);
     let report = runtime
         .preview_base_context(BaseContextRequest {
-            category: Some("deep".into()),
+            category: Some("wide".into()),
             ..BaseContextRequest::new(Role::Worker)
         })
         .await
@@ -243,7 +243,7 @@ async fn preview_reports_where_each_preset_comes_from() {
     assert_eq!(
         source_of(ContextSectionKind::CategoryOverlay),
         ContextSource::BundledPreset {
-            name: "category-deep".into()
+            name: "category-wide".into()
         }
     );
     assert!(
@@ -318,9 +318,9 @@ async fn preview_offers_run_js_only_where_the_scopes_name_the_role_and_category(
     let allowed = ["orchestrator", "multimodal_looker", "evaluator"];
 
     for (scopes, role, category, expected) in [
-        (&["worker:deep"][..], Role::Worker, Some("deep"), true),
-        (&["worker:deep"][..], Role::Worker, None, false),
-        (&["worker:deep"][..], Role::Worker, Some("quick"), false),
+        (&["worker:wide"][..], Role::Worker, Some("wide"), true),
+        (&["worker:wide"][..], Role::Worker, None, false),
+        (&["worker:wide"][..], Role::Worker, Some("quick"), false),
         (&["worker"][..], Role::Worker, None, true),
         (&["worker"][..], Role::Worker, Some("quick"), true),
         (&["worker"][..], Role::Explorer, None, false),
@@ -338,7 +338,7 @@ async fn preview_offers_run_js_only_where_the_scopes_name_the_role_and_category(
             None,
             true,
         ),
-        (&[][..], Role::Worker, Some("deep"), false),
+        (&[][..], Role::Worker, Some("wide"), false),
         (&allowed[..], Role::Orchestrator, None, false),
         (&allowed[..], Role::Evaluator, None, false),
         (&allowed[..], Role::MultimodalLooker, None, false),

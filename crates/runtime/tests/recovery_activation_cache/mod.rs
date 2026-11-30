@@ -5,6 +5,7 @@ use runtime::{AgentModel, CurrentRecoveryAuthority};
 use std::collections::BTreeMap;
 
 mod apply_patch_description;
+mod category_schema;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
@@ -28,6 +29,8 @@ enum SchemaCase {
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
+    Categories,
+    CategoriesUnchanged,
     ApplyPatchDescription,
     ApplyPatchDescriptionUnchanged,
     ShellPoll,
@@ -242,6 +245,7 @@ async fn recover_case(
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
+    let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
         schema_case,
         SchemaCase::ApplyPatchDescription | SchemaCase::ApplyPatchDescriptionUnchanged
@@ -259,12 +263,16 @@ async fn recover_case(
         || output_attachments
         || question_listing
         || lane_send
+        || categories
         || apply_patch_description_change
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
     // control must run as one too or it would not carry the tool at all.
     let orchestrator = (schema_change && !apply_patch_description && !shell_poll)
-        || matches!(schema_case, SchemaCase::LaneSendUnchanged);
+        || matches!(
+            schema_case,
+            SchemaCase::LaneSendUnchanged | SchemaCase::CategoriesUnchanged
+        );
     let mut script = if tools_case {
         vec![
             read_response(0),
@@ -299,6 +307,9 @@ async fn recover_case(
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
+    }
+    if categories {
+        script.insert(0, category_schema::legacy_call());
     }
     if wait_schema {
         // The successor rejects this retired call, but its historical name, input,
@@ -364,6 +375,7 @@ async fn recover_case(
             output_attachments,
             question_listing,
             lane_send,
+            categories,
             wait_liveness,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
@@ -646,7 +658,8 @@ async fn recover_case(
         }
         let evidence = comparison.unwrap();
         assert_eq!(evidence.boundary, changed_tool || schema_change);
-        if wait_schema || wait_liveness || question_listing || lane_send || shell_poll {
+        if wait_schema || wait_liveness || question_listing || lane_send || categories || shell_poll
+        {
             wait_schema::assert_evidence(&evidence);
         }
         if plan_schema && schema_change {
@@ -712,7 +725,13 @@ async fn recover_case(
                 .restart_tools_evidence("routed-wire", &run.to_string(), incarnation)
                 .unwrap()
                 .unwrap();
-            if wait_schema || wait_liveness || question_listing || lane_send || shell_poll {
+            if wait_schema
+                || wait_liveness
+                || question_listing
+                || lane_send
+                || categories
+                || shell_poll
+            {
                 wait_schema::assert_evidence(&saved);
             }
             if plan_schema {
@@ -953,6 +972,29 @@ async fn recover_case(
                 "the unchanged control must carry lane_send"
             );
         }
+    }
+    if matches!(schema_case, SchemaCase::CategoriesUnchanged) {
+        for request in &requests {
+            let tools = request["tools"].to_string();
+            assert!(
+                tools.contains("\"delegate\"") && tools.contains("focused"),
+                "the unchanged control must carry the current delegate categories"
+            );
+        }
+    }
+    if categories {
+        category_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
     }
     if wait_schema {
         wait_schema::assert_transition(

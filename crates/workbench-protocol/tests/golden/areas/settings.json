@@ -190,7 +190,7 @@
               ],
               "preset": "careful"
             },
-            "category": "deep"
+            "category": "wide"
           }
         ],
         "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -330,7 +330,7 @@
                   "generation": {},
                   "models": []
                 },
-                "category": "deep"
+                "category": "wide"
               }
             ],
             "role": "worker"
@@ -351,7 +351,7 @@
             ],
             "explicit_users": [
               "worker",
-              "worker.categories.deep"
+              "worker.categories.wide"
             ],
             "fits_conversation": true,
             "fits_image_generation": false,

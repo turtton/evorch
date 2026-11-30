@@ -35,7 +35,7 @@ pub struct RunJsConfig {
     pub max_tool_calls: u32,
     /// Where `run_js` is offered, when `enabled`. Each entry is a role
     /// (`"worker"`: every category of it and runs without one) or a role with
-    /// one category (`"worker:deep"`), spelled as in `agents.<role>` and
+    /// one category (`"worker:wide"`), spelled as in `agents.<role>` and
     /// `agents.<role>.categories.<name>`. A role without the `run_js`
     /// capability never gets it, whatever is listed.
     pub scopes: Vec<String>,
@@ -56,8 +56,8 @@ pub const RUN_JS_SCOPE_ROLES: &[&str] = &[
     "evaluator",
 ];
 
-/// Scopes of the default config: the strongest Worker categories only.
-pub const DEFAULT_RUN_JS_SCOPES: &[&str] = &["worker:deep", "worker:high-reasoning"];
+/// Scopes of the default config: the exploring Worker categories (`wide`, `focused`) only.
+pub const DEFAULT_RUN_JS_SCOPES: &[&str] = &["worker:wide", "worker:focused"];
 
 /// Checks one `scopes` entry: a known role, optionally with `:<category>` that
 /// is registered for that role (the rule of `agents.<role>.categories`).
@@ -215,14 +215,14 @@ mod tests {
     }
 
     #[test]
-    fn run_js_scopes_default_to_the_strong_worker_categories() {
+    fn run_js_scopes_default_to_the_exploring_worker_categories() {
         let config = RunJsConfig {
             enabled: true,
             ..RunJsConfig::default()
         };
-        assert_eq!(config.scopes, ["worker:deep", "worker:high-reasoning"]);
-        assert!(config.offered_to("worker", Some("deep")));
-        assert!(config.offered_to("worker", Some("high-reasoning")));
+        assert_eq!(config.scopes, ["worker:wide", "worker:focused"]);
+        assert!(config.offered_to("worker", Some("wide")));
+        assert!(config.offered_to("worker", Some("focused")));
         assert!(!config.offered_to("worker", None));
         assert!(!config.offered_to("worker", Some("quick")));
         assert!(!config.offered_to("explorer", None));
@@ -248,7 +248,7 @@ mod tests {
         assert!(!role.offered_to("reviewer", Some("tool-execution")));
         assert!(!role.offered_to("explorer", None));
 
-        assert!(!parse("[]").offered_to("worker", Some("deep")));
+        assert!(!parse("[]").offered_to("worker", Some("wide")));
         let off = RunJsConfig {
             enabled: false,
             ..role
@@ -260,7 +260,8 @@ mod tests {
     fn scope_validation_names_unknown_roles_and_categories() {
         for valid in [
             "worker",
-            "worker:deep",
+            "worker:wide",
+            "advisor:optimization",
             "reviewer:plan-review",
             "web_researcher",
             "orchestrator",
@@ -274,7 +275,16 @@ mod tests {
             ("worker:", "unknown category ``"),
             ("worker:nope", "unknown category `nope` for role `worker`"),
             ("worker:plan-review", "unknown category `plan-review`"),
-            ("explorer:deep", "role `explorer` has no categories"),
+            ("worker:deep", "unknown category `deep` for role `worker`"),
+            (
+                "worker:high-reasoning",
+                "expected one of: quick, wide, focused",
+            ),
+            (
+                "advisor:quick",
+                "unknown category `quick` for role `advisor`",
+            ),
+            ("explorer:wide", "role `explorer` has no categories"),
         ] {
             let error = validate_run_js_scope(invalid).unwrap_err();
             assert!(error.contains(expected), "{invalid}: {error}");
