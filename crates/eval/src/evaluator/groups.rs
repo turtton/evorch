@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use event_bus::event::diagnostic_codes;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event};
 use sandbox::owned::{OwnedChild, OwnedCommand};
+use secret_guard::{SecretRedactor, project_window};
 use serde_json::{Value, json};
 
 use super::{Shared, read_json};
@@ -421,9 +422,7 @@ fn tail(path: &Path) -> String {
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim();
-    let skip = text.chars().count().saturating_sub(TAIL_CHARS);
-    text.chars().skip(skip).collect()
+    crate::safe::trimmed_tail(&text, TAIL_CHARS)
 }
 
 fn inspector(shared: &Shared, root: &Path) -> EvaluationInspector {
@@ -494,7 +493,12 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
         "candidate": group
             .candidate
             .present()
-            .map(|overlay| overlay.text.chars().take(super::ANALYSIS_CHARS).collect::<String>()),
+            .map(|overlay| {
+                let raw = &overlay.text;
+                let end = raw.char_indices().nth(super::ANALYSIS_CHARS).map_or(raw.len(), |(index, _)| index);
+                project_window(&SecretRedactor::from_env(), "", &raw[..end], &raw[end..])
+                    .text.chars().take(super::ANALYSIS_CHARS).collect::<String>()
+            }),
         "evaluations": evaluations,
         "note": "read one evaluation in full with eval_report and its dir",
     });
@@ -611,6 +615,9 @@ mod launch_tests {
         assert_eq!(ledger.child_stats().registered, 1);
     }
 }
+
+#[cfg(test)]
+mod projection_tests;
 
 #[cfg(test)]
 mod lifecycle_tests {

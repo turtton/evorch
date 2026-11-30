@@ -10,6 +10,8 @@ pub mod file_access;
 mod file_diff;
 pub mod git_diff;
 pub mod grep;
+#[cfg(test)]
+mod projection_test;
 pub mod read;
 pub mod run_js;
 pub mod shell;

@@ -44,6 +44,98 @@ pub fn redact_text_to_fixed_point(redactor: &SecretRedactor, text: &str) -> Fixe
     }
 }
 
+#[cfg(test)]
+mod projection_tests;
+
+/// Protect an already selected display window using contiguous, already read
+/// text on either side. Each side supplies at most the maximum credential
+/// length plus one adjacent character for boundary detection.
+///
+/// The result keeps only the interval shared by the fixed points of the
+/// window, the window with right context, and the window with both contexts.
+/// It never copies context into the display. Without contextual removal the
+/// count is the window's own replacement count; if context removes any of the
+/// window's fixed point, the count is at least one (even if no marker survives).
+/// A fixed-point omission takes precedence over projection.
+pub fn project_window(
+    redactor: &SecretRedactor,
+    left: &str,
+    display: &str,
+    right: &str,
+) -> FixedPointText {
+    let (left, right) = bounded_context(left, right, redactor.max_credential_len());
+    if left.is_empty() && right.is_empty() {
+        return redact_text_to_fixed_point(redactor, display);
+    }
+
+    let mut input = String::with_capacity(left.len() + display.len() + right.len());
+    input.push_str(left);
+    input.push_str(display);
+    input.push_str(right);
+    let full = redact_text_to_fixed_point(redactor, &input);
+    if full.omitted {
+        return full;
+    }
+    if full.replacements == 0 {
+        return FixedPointText {
+            text: display.to_owned(),
+            ..full
+        };
+    }
+
+    let mut window = redact_text_to_fixed_point(redactor, display);
+    if window.omitted {
+        return window;
+    }
+    let right_only;
+    let middle = if right.is_empty() {
+        &window
+    } else if left.is_empty() {
+        &full
+    } else {
+        right_only = redact_text_to_fixed_point(redactor, &input[left.len()..]);
+        if right_only.omitted {
+            return right_only;
+        }
+        &right_only
+    };
+    let range = projected_interval(&window.text, &middle.text, &full.text);
+    if range.len() < window.text.len() {
+        window.replacements = window.replacements.max(1);
+        window.text.truncate(range.end);
+        window.text.drain(..range.start);
+    }
+    window
+}
+
+fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> (&'a str, &'a str) {
+    let left_edge = left.ceil_char_boundary(left.len().saturating_sub(max));
+    let adjacent = left[..left_edge]
+        .chars()
+        .next_back()
+        .map_or(0, char::len_utf8);
+    let right_edge = right.floor_char_boundary(max);
+    let next = right[right_edge..].chars().next().map_or(0, char::len_utf8);
+    (&left[left_edge - adjacent..], &right[..right_edge + next])
+}
+
+fn projected_interval(window: &str, middle: &str, full: &str) -> std::ops::Range<usize> {
+    let prefix = window
+        .bytes()
+        .zip(middle.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = middle
+        .bytes()
+        .rev()
+        .zip(full.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = middle.ceil_char_boundary(middle.len() - suffix);
+    let end = middle.floor_char_boundary(prefix);
+    if start < end { start..end } else { 0..0 }
+}
+
 fn omission_text(redactor: &SecretRedactor) -> String {
     if redactor.redaction_counts(OMITTED).is_empty() {
         OMITTED.into()
