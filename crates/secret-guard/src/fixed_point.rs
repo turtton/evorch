@@ -38,13 +38,17 @@ pub fn redact_text_to_fixed_point(redactor: &SecretRedactor, text: &str) -> Fixe
         current = std::borrow::Cow::Owned(safe.text);
     }
     FixedPointText {
-        text: if redactor.redaction_counts(OMITTED).is_empty() {
-            OMITTED.into()
-        } else {
-            String::new()
-        },
+        text: omission_text(redactor),
         replacements,
         omitted: true,
+    }
+}
+
+fn omission_text(redactor: &SecretRedactor) -> String {
+    if redactor.redaction_counts(OMITTED).is_empty() {
+        OMITTED.into()
+    } else {
+        String::new()
     }
 }
 
@@ -70,6 +74,32 @@ pub fn redact_json_to_fixed_point(redactor: &SecretRedactor, value: &mut Value) 
     }
     *value = Value::Null;
     (replacements, true)
+}
+
+/// Protect a decoded string before formatting it as a Rust Debug string.
+/// An omission is a display notice, not a quoted string.
+pub fn quote_redacted(redactor: &SecretRedactor, text: &str) -> FixedPointText {
+    let mut safe = redact_text_to_fixed_point(redactor, text);
+    if !safe.omitted {
+        safe.text = format!("{:?}", safe.text);
+    }
+    safe
+}
+
+/// Protect decoded keys and strings before formatting the value as compact JSON.
+/// On omission the text is a display notice, **not** a serialized JSON value.
+pub fn json_redacted(redactor: &SecretRedactor, value: &Value) -> FixedPointText {
+    let mut safe = value.clone();
+    let (replacements, omitted) = redact_json_to_fixed_point(redactor, &mut safe);
+    FixedPointText {
+        text: if omitted {
+            omission_text(redactor)
+        } else {
+            safe.to_string()
+        },
+        replacements,
+        omitted,
+    }
 }
 
 #[cfg(test)]

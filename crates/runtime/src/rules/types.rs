@@ -14,7 +14,7 @@ pub enum ProjectTrust {
 
 impl ProjectTrust {
     /// ホストが宣言した信頼状態 `declared` のもとで、プロジェクトのリポジトリ
-    /// skill (`.evorch/skills`・`.agents/skills`) が run に届くかを返す。
+    /// skill (`.agents/evorch/skills`・`.agents/skills`) が run に届くかを返す。
     ///
     /// 宣言のないプロジェクトは信頼状態の導入前と同じく届く。runtime の run と
     /// ホスト側の `@name` 展開が同じ判定に従うよう、ここを唯一の判定とする。

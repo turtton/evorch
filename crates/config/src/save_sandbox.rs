@@ -17,6 +17,11 @@ pub(crate) fn save_sandbox_in_scope(
 ) -> Result<(), ConfigError> {
     let mut doc = crate::save::read_document(path)?;
     let mut section = toml_edit::Table::new();
+    // This operation edits the interactive settings, not CPU policy. Preserve
+    // the destination's explicit entry, never a value inherited from another file.
+    if let Some(limit) = doc.get("sandbox").and_then(|item| item.get("cpu_limit")) {
+        section.insert("cpu_limit", limit.clone());
+    }
     section.insert(
         "web_tools_enabled",
         toml_edit::value(sandbox.web_tools_enabled),

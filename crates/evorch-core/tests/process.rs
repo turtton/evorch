@@ -174,6 +174,10 @@ async fn foreground_web_health_handshake_rejection_and_sigterm_release_the_lock(
         ])
         .env("XDG_STATE_HOME", dir.sockets().join("state"))
         .env("XDG_RUNTIME_DIR", dir.sockets())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
         .current_dir(dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -254,6 +258,10 @@ async fn foreground_web_health_handshake_rejection_and_sigterm_release_the_lock(
     let duplicate = tokio::process::Command::new(&executable)
         .args(["--config-dir", dir.path().to_str().unwrap()])
         .env_remove("XDG_RUNTIME_DIR")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
         .current_dir(dir.path())
         .output()
         .await
@@ -313,6 +321,10 @@ fn cold_spawned_real_core_adopts_launch_and_publishes_handshake_epoch() {
         .arg("--web")
         .env("XDG_STATE_HOME", dir.sockets().join("state"))
         .env("XDG_RUNTIME_DIR", dir.sockets())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            test_support::absent_user_bus(dir.sockets()),
+        )
         .current_dir(dir.path())
         .stdout(Stdio::piped());
     let mut child = Child(launch.spawn(command).unwrap());

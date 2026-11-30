@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,9 @@ pub enum EscalationApproval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
+    /// Aggregate CPU quota in logical cores for sandbox shells. Omission uses a host default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<NonZeroU32>,
     /// Enables Web tools exposed by a role; each call still follows its tool policy.
     pub web_tools_enabled: bool,
     #[serde(default)]
@@ -30,6 +35,7 @@ pub struct SandboxConfig {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            cpu_limit: None,
             web_tools_enabled: true,
             escalation_approval: EscalationApproval::default(),
             escalate_to_user_on_deny: false,

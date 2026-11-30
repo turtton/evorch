@@ -50,8 +50,9 @@ absolute executable path.
 The prompt override is optional.
 
 Comment checker settings are accepted only from user/global configuration.
-Project configuration (`.evorch/config.toml`) may only select a role profile, so
-it can neither select executable code nor disable checking.
+Project configuration (`.agents/evorch/config.toml`) can select a role profile and
+tighten `sandbox.cpu_limit`. It can neither select executable code nor disable
+checking.
 
 Empty or relative PATH entries are not used. Executables inside the original
 project or actual worktree are rejected, including symlinks pointing there.

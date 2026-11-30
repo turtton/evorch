@@ -86,14 +86,11 @@ impl ProviderTypeConfig {
         match self {
             Self::KimiSubscription => &["kimi-code-plan-global", "kimi-code-plan-cn"],
             Self::OpenAi | Self::OpenAiCodex => &["openai"],
+            Self::Anthropic | Self::AnthropicSubscription => &["anthropic"],
             Self::Cursor => &["cursor"],
             Self::OpenCodeGo => &["opencode-go"],
             Self::Neuralwatt => &["neuralwatt"],
-            Self::Anthropic
-            | Self::AnthropicSubscription
-            | Self::GithubCopilot
-            | Self::Openrouter
-            | Self::OpenAiCompatible => &[],
+            Self::GithubCopilot | Self::Openrouter | Self::OpenAiCompatible => &[],
         }
     }
 }
@@ -1013,13 +1010,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn anthropic_provider_types_use_anthropic_catalog_metadata() {
+        for provider_type in [
+            ProviderTypeConfig::Anthropic,
+            ProviderTypeConfig::AnthropicSubscription,
+        ] {
+            assert_eq!(
+                provider_type.models_dev_provider_candidates(),
+                ["anthropic"]
+            );
+        }
+    }
+
     // Given: 既知の対応がないプロバイダ種別 / When: models.dev 候補を取得する
     // Then: 既知の候補がなく空スライスを返す
     #[test]
     fn other_provider_types_have_no_models_dev_candidates() {
         let provider_types = [
-            ProviderTypeConfig::Anthropic,
-            ProviderTypeConfig::AnthropicSubscription,
             ProviderTypeConfig::GithubCopilot,
             ProviderTypeConfig::Openrouter,
             ProviderTypeConfig::OpenAiCompatible,

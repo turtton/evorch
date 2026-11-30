@@ -67,6 +67,32 @@ fn archive(
     }
 }
 
+// Waiting is published before the run releases its scratch usage. The
+// completed-turn event is emitted after that release for an interactive turn.
+async fn completed_turn(core: &mut Core, run: RunId) {
+    let id = run.to_string();
+    loop {
+        match core.events.recv().await.unwrap().kind {
+            EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. }) if run_id == id => {
+                return;
+            }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                reason,
+                ..
+            }) if run_id == id => assert!(
+                !matches!(
+                    to,
+                    AgentRunPhase::Error | AgentRunPhase::Done | AgentRunPhase::Stopped
+                ),
+                "{run_id} ended before the turn completed: {to:?} {reason:?}"
+            ),
+            _ => {}
+        }
+    }
+}
+
 async fn closed_lane_before_projection() -> (
     Core,
     runtime::lanes::LaneOpened,
@@ -78,12 +104,10 @@ async fn closed_lane_before_projection() -> (
     core.phase(&[lead], AgentRunPhase::Waiting).await;
     let rt = core.boot.runtime.clone();
     let lane = rt.open_lane(lead, "a", brief()).unwrap();
-    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
-        .await;
+    completed_turn(&mut core, lane.root_run_id).await;
     let attachment = upload(&core, &lane.thread_id, "before-close");
     core.report_ready(lane.root_run_id, "ready to close");
-    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
-        .await;
+    completed_turn(&mut core, lane.root_run_id).await;
     let before = core
         .boot
         .storage_writer()
@@ -100,6 +124,12 @@ async fn closed_lane_before_projection() -> (
             ),
         )
         .unwrap();
+    // Ready and Closed notifications can start new lead turns. Attachment
+    // cleanup checks scratch usage across all runs, so stop the lead and wait
+    // for it to finish before arranging the intended cleanup race.
+    rt.stop(lead, runtime::StopScope::SelfOnly).unwrap();
+    core.phase(&[lead], AgentRunPhase::Stopped).await;
+    rt.wait_retention_task(lead).await.unwrap();
     core.boot.enable_retention_producers_for_test().unwrap();
     (core, lane, closed.at_ns, attachment)
 }
@@ -108,11 +138,12 @@ async fn closed_lane_before_projection() -> (
 async fn accepted_input_after_attachment_check_keeps_existing_attachment() {
     let (mut core, lane, now, attachment) = closed_lane_before_projection().await;
     let db = storage::Database::open(core.boot.storage_config()).unwrap();
-    core.boot.tick_retention_for_test(now).unwrap();
+    let projection = core.boot.tick_retention_for_test(now).unwrap();
     let row = db.thread(&lane.thread_id).unwrap().unwrap();
-    assert!(row.archived);
+    assert!(row.archived, "{projection:?}");
     let writer = core.boot.storage_writer().clone();
     let run_id = lane.root_run_id.to_string();
+    let (committed, receipt) = std::sync::mpsc::channel();
     core.boot
         .scratch
         .before_next_close_cleanup_for_test(CleanupTarget::Attachments, move || {
@@ -137,8 +168,14 @@ async fn accepted_input_after_attachment_check_keeps_existing_attachment() {
                     },
                 )
                 .unwrap();
+            committed.send(()).unwrap();
         });
     let report = core.boot.tick_retention_for_test(now).unwrap();
+    assert_eq!(
+        receipt.try_recv(),
+        Ok(()),
+        "cleanup hook did not run: {report:?}"
+    );
     assert_eq!(
         core.boot
             .storage_writer()

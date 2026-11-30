@@ -138,6 +138,7 @@ fn fixture_for_runtime(
         runtime.delegate_background(Role::Orchestrator, "parent".into(), RunConfig::default());
     let mailbox = Arc::new(RunMailbox::new());
     let state = LoopState {
+        clean_retired: false,
         input_selection_transition: None,
         recovery_waits: Vec::new(),
         delegate_wait_calls: Vec::new(),

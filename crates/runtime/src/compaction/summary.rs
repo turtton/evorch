@@ -296,7 +296,9 @@ fn summary_text(response: &ChatResponse) -> Result<String, SummarizeError> {
         FinishReason::Length => Some("length".to_string()),
         FinishReason::ToolUse => Some("tool_use".to_string()),
         FinishReason::ContentFilter => Some("content_filter".to_string()),
-        FinishReason::Other(reason) => Some(format!("other: {reason}")),
+        // `Other` carries arbitrary upstream text. Compaction failures become diagnostics, so
+        // retain only the stable classification; the run's user-facing reason is separate.
+        FinishReason::Other(_) => Some("other".to_string()),
     };
     if let Some(reason) = finish_reason {
         return Err(SummarizeError::AbnormalFinish { reason });
@@ -1187,16 +1189,13 @@ mod tests {
         assert_eq!(error.to_string(), "summary model returned empty summary");
     }
 
-    // Given: non-terminal finish reasons not accepted by the summary boundary
-    // When: model summarization validates each response
-    // Then: tool-use and provider-specific stops fail closed with named reasons
     #[tokio::test]
     async fn model_summary_rejects_tool_use_and_other_finishes() {
         let cases = [
             (FinishReason::ToolUse, "tool_use"),
             (
-                FinishReason::Other("provider_pause".to_string()),
-                "other: provider_pause",
+                FinishReason::Other("UPSTREAM_SECRET_990".to_string()),
+                "other",
             ),
         ];
 
@@ -1234,9 +1233,17 @@ mod tests {
                 .await
                 .expect_err("non-stop summary must fail");
 
+            let diagnostic =
+                crate::compaction::CompactionError::SummarizeFailed(error.to_string()).to_string();
             assert_eq!(
-                error.to_string(),
-                format!("summary model returned abnormal finish reason: {expected_reason}")
+                diagnostic,
+                format!(
+                    "compaction summary failed: summary model returned abnormal finish reason: {expected_reason}"
+                )
+            );
+            assert!(
+                !diagnostic.contains("UPSTREAM_SECRET_990"),
+                "compaction diagnostic leaked upstream finish text: {diagnostic}"
             );
         }
     }

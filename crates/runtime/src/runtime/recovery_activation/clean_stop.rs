@@ -1,0 +1,393 @@
+//! Read-only cold admission checks. The writer still has to consume the seal,
+//! and the ordinary recovery activation checks must run before publication.
+use super::*;
+use crate::{RunStore, restore::RestoredState};
+use storage::recovery::restart::{
+    clean_stop::{ColdBoot, GenuineSeal},
+    tools::RestartToolsEvidence,
+};
+
+#[derive(Debug)]
+pub enum ColdComponentRejection {
+    TransactionNeedsAttention {
+        restart_id: String,
+        reason: RuntimeError,
+    },
+    ComponentNeedsAttention(RuntimeError),
+}
+
+impl AgentRuntime {
+    pub fn inspect_clean_stop_seals(
+        &self,
+        boot: &ColdBoot,
+    ) -> Result<Vec<GenuineSeal>, RuntimeError> {
+        if self.has_planned_restart_handoff() {
+            return Err(error("planned successor cannot inspect cold authority"));
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| error("no run store"))?;
+        store
+            .with_database(|db| db.clean_stop_seals(boot))
+            .map_err(error)
+    }
+
+    /// Uses current configuration and concrete model pins, not a RunConfig or
+    /// catalog recovered from the old graph. Neither success nor the returned
+    /// tool comparisons authorizes activation or installs planned proof.
+    pub fn validate_clean_stop_component(
+        &self,
+        boot: &ColdBoot,
+        seal: &GenuineSeal,
+        manifest_id: &str,
+        authority: &CurrentRecoveryAuthority,
+        models: &RecoveryModels,
+    ) -> Result<Vec<RestartToolsEvidence>, ColdComponentRejection> {
+        let reject = |reason| ColdComponentRejection::TransactionNeedsAttention {
+            restart_id: seal.id().into(),
+            reason,
+        };
+        if self.has_planned_restart_handoff() {
+            return Err(reject(error(
+                "planned successor cannot validate cold authority",
+            )));
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| reject(error("no run store")))?;
+        let tx = store
+            .with_database(|db| db.validate_clean_stop_current(boot, seal))
+            .map_err(|err| reject(error(err)))?;
+        let checked = self.compare_clean_stop_component(
+            boot,
+            seal,
+            manifest_id,
+            authority,
+            models,
+            store,
+            &tx,
+        );
+        // Recheck the whole cut even if current authority for one component
+        // failed; a concurrently changed intent must not look component-local.
+        store
+            .with_database(|db| db.validate_clean_stop_current(boot, seal))
+            .map_err(|err| reject(error(err)))?;
+        checked.map_err(ColdComponentRejection::ComponentNeedsAttention)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_clean_stop_component(
+        &self,
+        boot: &ColdBoot,
+        seal: &GenuineSeal,
+        manifest_id: &str,
+        authority: &CurrentRecoveryAuthority,
+        models: &RecoveryModels,
+        store: &RunStore,
+        tx: &storage::recovery::restart::RestartTransaction,
+    ) -> Result<Vec<RestartToolsEvidence>, RuntimeError> {
+        let manifest = store
+            .with_database(|db| db.clean_stop_manifest(tx, manifest_id))
+            .map_err(error)?;
+        let records = manifest
+            .members
+            .iter()
+            .map(|member| {
+                serde_json::from_str::<RunRecoveryRecord>(&member.record_json).map_err(error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if super::super::recovery_graph::edges(&records) != manifest.edges {
+            return Err(error("cold graph edge differs from the checkpoint"));
+        }
+        let expected = manifest
+            .members
+            .iter()
+            .zip(&records)
+            .filter_map(|(member, record)| member.resume.then_some(record.run_id))
+            .collect::<BTreeSet<_>>();
+        if expected != authority.members.keys().copied().collect() {
+            return Err(error("cold authority membership mismatch"));
+        }
+        models.validate_members(self, &expected)?;
+        let mut checks = Vec::new();
+        for (member, record) in manifest.members.iter().zip(&records) {
+            let (row, bundle, old) = store
+                .with_database(|db| {
+                    Ok((
+                        db.resume_intent(&member.run_id)?,
+                        db.snapshot_bundle(&member.run_id)
+                            .map_err(crate::restore::provenance::storage_error)?,
+                        db.restart_tool_snapshot(seal.id(), &member.run_id, &member.incarnation)?,
+                    ))
+                })
+                .map_err(error)?;
+            let intent = ResumeIntent::decode(row.ok_or_else(|| error("cold intent missing"))?)
+                .map_err(error)?;
+            if record.version != 1
+                || record.run_id.to_string() != member.run_id
+                || record.old_incarnation != member.incarnation
+                || record.intent_revision != member.intent_revision
+                || intent.run_id != record.run_id
+                || intent.incarnation != member.incarnation
+                || intent.parent_run_id != record.parent
+                || intent.role != record.role
+                || record.next_message_id > store.next_recovery_message_id
+                || member.resume != (intent.active && intent.stop_reason.is_none())
+                || !record.recipe.policy.core_owned()
+                || record.recipe.team.is_some()
+                || record.recipe.goal_id.is_some()
+            {
+                return Err(error("cold member differs from capture"));
+            }
+            let expected_member = tx
+                .expected
+                .iter()
+                .find(|expected| expected.run_id == member.run_id)
+                .ok_or_else(|| error("cold member missing from sealed inventory"))?;
+            match &expected_member.lane_id {
+                None if record.clean_lane.is_none() && record.recipe.lane.is_none() => {}
+                Some(id) => {
+                    let lane = store.with_database(|db| db.lane(id)).map_err(error)?;
+                    let lane = lane.ok_or_else(|| error("cold lane ledger missing"))?;
+                    validate_clean_lane(record, &lane)?;
+                }
+                _ => return Err(error("cold lane witness missing or inconsistent")),
+            }
+            if let crate::quiesce::ResumePolicy::CoreOwnedArchivedWaiting { thread } =
+                &record.recipe.policy
+            {
+                let current = store
+                    .with_database(|db| {
+                        db.waiting_thread_identity(&thread.thread_id, &thread.root_run_id)
+                    })
+                    .map_err(error)?;
+                if !current.is_some_and(|(current, archived)| {
+                    current.lineage == thread.lineage
+                        && current.project_id == thread.project_id
+                        && current.project_root == thread.project_root
+                        && (if archived {
+                            current.archive_revision == thread.archive_revision
+                        } else {
+                            current.archive_revision > thread.archive_revision
+                        })
+                }) {
+                    return Err(error("cold retained Waiting thread authority changed"));
+                }
+            }
+            use super::super::restart_handoff::{
+                predecessor_wire_snapshot, tool_snapshot, wire_tool_snapshot,
+            };
+            let old_tools = match (&intent.provider_input, old) {
+                (None, None) => None,
+                (Some(input), Some(old)) => {
+                    let wire = predecessor_wire_snapshot(old.clone(), input)?;
+                    Some((input, old, wire))
+                }
+                _ => return Err(error("cold provider input and tool evidence disagree")),
+            };
+            let Some(config) = authority.members.get(&record.run_id) else {
+                continue;
+            };
+            self.validate_recovery_config(record, config)?;
+            let model = models.current(self, record.run_id, config)?;
+            let role = Role::from_name(&record.role).map_err(error)?;
+            crate::policy::authorize_child_role(record.parent, role)?;
+            model.validate_checkpoint_compatibility(
+                &crate::AgentInvocationContext {
+                    run_id: member.run_id.clone(),
+                    category: config.category.clone(),
+                    model_preference: config.model_preference.clone(),
+                    ..Default::default()
+                },
+                role,
+                &intent.route_pins,
+                intent.provider_input.as_ref(),
+            )?;
+            if intent.checkpoint.as_ref().is_some_and(|checkpoint| {
+                checkpoint.boundary == crate::checkpoint::CheckpointBoundary::ToolsWaiting
+            }) == record.waits.is_empty()
+            {
+                return Err(error("cold continuation boundary mismatch"));
+            }
+            let state = match (&member.snapshot, bundle.as_ref()) {
+                (Some(receipt), Some(bundle)) if receipt.matches(&bundle.record) => {
+                    Some(RestoredState::from_recovery_bundle(bundle, &record.waits)?)
+                }
+                (None, None) if intent.initial_input.is_some() && record.waits.is_empty() => None,
+                _ => return Err(error("cold snapshot changed")),
+            };
+            let Some((input, old, old_wire)) = old_tools else {
+                continue;
+            };
+            if state
+                .as_ref()
+                .and_then(|s| s.mcp_snapshot.as_ref())
+                .is_some_and(|snapshot| !snapshot.tools.is_empty())
+            {
+                return Err(error(
+                    "current consent and availability for external tools is not proven at cold boot",
+                ));
+            }
+            let (candidate, catalog, policy) = self.restart_tool_candidate(
+                record.run_id,
+                input,
+                config,
+                role,
+                record.parent,
+                &model,
+                state.as_ref().and_then(|s| s.mcp_snapshot.as_ref()),
+                state.as_ref().and_then(|s| s.tool_descriptions.as_ref()),
+                // The model check above verified this choice against the
+                // reconstructed route pins, without installing them in the live model.
+                Some(input.edit_tool),
+            )?;
+            let build = &boot.identity().build;
+            if build == &tx.metadata.old_build {
+                let new = tool_snapshot(&candidate, &catalog, &policy)?;
+                if old.stable_context != new.stable_context {
+                    return Err(error("cold stable provider context mismatch"));
+                }
+                if old.builtins != new.builtins {
+                    return Err(error("same-build cold built-in catalog mismatch"));
+                }
+                if old.effective != new.effective {
+                    return Err(error("same-build cold effective tool mismatch"));
+                }
+            }
+            checks.push(
+                RestartToolsEvidence::compare_with_old_wire(
+                    member.run_id.clone(),
+                    member.incarnation.clone(),
+                    tx.metadata.old_build.clone(),
+                    build.clone(),
+                    old,
+                    old_wire,
+                    wire_tool_snapshot(&candidate, &catalog, &policy)?,
+                )
+                .map_err(error)?,
+            );
+        }
+        Ok(checks)
+    }
+}
+
+fn validate_clean_lane(
+    record: &crate::quiesce::RunRecoveryRecord,
+    lane: &storage::lanes::LaneRecord,
+) -> Result<(), RuntimeError> {
+    if record.clean_lane.as_ref().is_some_and(|witness| {
+        witness.id == lane.lane_id
+            && witness.generation == lane.generation
+            && witness.management_revision == lane.management_revision
+            && witness.generation > 0
+    }) && record.thread.as_deref() == Some(lane.thread_id.as_str())
+        && record.recipe.lane == Some(lane.scope)
+        && lane.start_blocked_reason.is_none()
+        && lane.root_run_id.as_deref() == Some(record.root.to_string().as_str())
+    {
+        Ok(())
+    } else {
+        Err(error(
+            "cold lane generation, management or start authority changed",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quiesce::{CleanLaneWitness, RecoveryRecipe, ResumePolicy};
+    use event_bus::lane::{LaneBrief, LanePolicy, LaneScope};
+    use storage::lanes::LaneRecord;
+
+    #[test]
+    fn cold_lane_requires_unchanged_generation_and_management_witness() {
+        let root = RunId::new(19);
+        let record = RunRecoveryRecord {
+            version: 1,
+            run_id: root,
+            old_incarnation: "old".into(),
+            intent_revision: 10,
+            parent: None,
+            root,
+            thread: Some("thread".into()),
+            project: None,
+            role: "worker".into(),
+            recipe: RecoveryRecipe {
+                settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                policy: ResumePolicy::CoreOwned,
+                goal_id: None,
+                team: None,
+                lane: Some(LaneScope::Lane),
+                descriptor: None,
+            },
+            clean_lane: Some(CleanLaneWitness {
+                id: "lane".into(),
+                generation: 2,
+                management_revision: 3,
+            }),
+            waits: vec![],
+            deliveries: vec![],
+            next_message_id: 1,
+            completion: None,
+            completion_generation: None,
+            auto_wakes: 0,
+            user_reset_generation: 0,
+            input_ids: vec![],
+        };
+        let lane: LaneRecord = LaneRecord {
+            lane_id: "lane".into(),
+            thread_id: "thread".into(),
+            origin_thread_id: "old-thread".into(),
+            origin_run_id: "lead".into(),
+            creation_key: "call".into(),
+            scope: LaneScope::Lane,
+            lead_thread_id: None,
+            policy: LanePolicy::Detached,
+            management_revision: 3,
+            detached_since_management_revision: Some(3),
+            brief: LaneBrief {
+                verification_requirements: Default::default(),
+                objective: "test".into(),
+                inputs: vec![],
+                deliverables: vec![],
+                acceptance_criteria: vec![],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: LanePolicy::Detached,
+            },
+            brief_revision: 1,
+            start_seed: "unused".into(),
+            start_blocked_reason: None,
+            root_run_id: Some(root.to_string()),
+            generation: 2,
+            latest_report_seq: 0,
+            created_at_ns: 0,
+            updated_at_ns: 0,
+            last_activity_at_ns: 0,
+        };
+        let mut record = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(validate_clean_lane(&record, &lane).is_ok());
+        for ledger in [
+            LaneRecord {
+                generation: 3,
+                ..lane.clone()
+            },
+            LaneRecord {
+                management_revision: 4,
+                ..lane.clone()
+            },
+        ] {
+            assert!(validate_clean_lane(&record, &ledger).is_err());
+        }
+        record.clean_lane = None;
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("clean_lane"));
+        let record = serde_json::from_str(&json).unwrap();
+        assert!(validate_clean_lane(&record, &lane).is_err());
+    }
+}

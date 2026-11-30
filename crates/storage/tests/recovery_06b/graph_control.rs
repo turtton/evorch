@@ -54,6 +54,7 @@ fn graph(f: &Fixture, claimed: bool) -> (GraphControlWrite, RecoveryActivationRe
             thread_id: Some(m.run_id.clone()),
             intent_revision: m.intent_revision,
             snapshot: m.snapshot.clone(),
+            clean_snapshot_header_revision: None,
             pending_follow_up_ids: Vec::new(),
             lane_id: None,
         })

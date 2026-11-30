@@ -53,6 +53,111 @@ const LIVE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 /// Height of the row above the first message that stands for the older ones.
 const OLDER_ROW_HEIGHT: f32 = 28.0;
 
+fn thread_rows<'a>(
+    cache: &'a Cache,
+    thread: &ThreadId,
+    inherited: &branching::Inheritance<'a>,
+) -> impl Iterator<Item = &'a CommittedMessage> + Clone {
+    let prefix = match inherited {
+        branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
+        _ => &[],
+    };
+    let own = cache
+        .history
+        .get(thread.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|m| cache.shows_in_thread(m));
+    prefix.iter().copied().chain(own)
+}
+
+pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
+    rows_match(cache, thread, &branching::inheritance(cache, thread), drawn)
+}
+
+fn rows_match(
+    cache: &Cache,
+    thread: &ThreadId,
+    inherited: &branching::Inheritance<'_>,
+    count: impl FnMut(&CommittedMessage) -> bool,
+) -> bool {
+    let messages = thread_rows(cache, thread, inherited);
+    messages.clone().any(count) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+}
+
+fn can_replace_held_row(message: &CommittedMessage) -> bool {
+    // Don't replace a held reply with whitespace alone. In the old cut, keep
+    // the row even if it might be blank: Markdown can give it a code frame.
+    drawn(message)
+        && !matches!(
+            (&message.role, &message.content),
+            (MessageRole::Assistant, MessageContent::Inline { text }) if text.trim().is_empty()
+        )
+}
+
+fn live_rows<'a>(
+    cache: &'a Cache,
+    scope: Scope<'_>,
+    messages: impl Iterator<Item = &'a CommittedMessage>,
+) -> Vec<&'a LiveTool> {
+    // A committed row is the record of the call, so a live card must not duplicate it.
+    let recorded: std::collections::HashSet<_> = messages
+        .filter_map(|m| Some((m.run.as_str(), m.tool.as_ref()?.call_id.as_str())))
+        .collect();
+    cache.live_tools.shown(|live| {
+        let tool = &live.tool;
+        let in_scope = match scope {
+            Scope::Thread(thread) => {
+                &tool.thread == thread
+                    && cache
+                        .runs
+                        .get(tool.run.as_str())
+                        .is_none_or(|run| run.parent_run.is_none())
+            }
+            Scope::Run { run, .. } => &tool.run == run,
+        };
+        in_scope && !recorded.contains(&(tool.run.as_str(), tool.call_id.as_str()))
+    })
+}
+
+pub(super) enum HistoryArrival {
+    Reading(Option<branching::Pull>),
+    Settled,
+}
+
+/// Whether a replacement transcript can take over. Only drawable rows count;
+/// a commit delivered with the snapshot can show before the first page.
+pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArrival {
+    use branching::{Inheritance, Pull};
+    let id = thread.as_str();
+    if !cache.threads.contains_key(id)
+        || cache.history_read_failed(id)
+        || branching::unavailable_ancestry(cache, thread)
+    {
+        return HistoryArrival::Settled;
+    }
+    let inherited = branching::inheritance(cache, thread);
+    if rows_match(cache, thread, &inherited, can_replace_held_row) || cache.older_read_failed(id) {
+        return HistoryArrival::Settled;
+    }
+    if !cache.older.contains_key(id) {
+        // The selected thread's first page has its own loader.
+        return HistoryArrival::Reading(None);
+    }
+    let top = match inherited {
+        Inheritance::Reading(pull) => return HistoryArrival::Reading(pull),
+        Inheritance::Unreadable { .. } => return HistoryArrival::Settled,
+        Inheritance::Ready { top, .. } => top,
+        _ => thread,
+    };
+    let id = top.as_str();
+    if matches!(cache.older.get(id), Some(Some(_))) && !cache.older_read_failed(id) {
+        HistoryArrival::Reading((!cache.older_loading(id)).then(|| Pull::Older(top.clone())))
+    } else {
+        HistoryArrival::Settled
+    }
+}
+
 /// Draws the messages of `scope` in a scroll area that follows the newest one. While
 /// older ones exist, the row above the first message reads the next older page once it
 /// scrolls into view, with a spinner while that page is read. `empty` is drawn when no
@@ -64,6 +169,18 @@ pub(super) fn transcript(
     empty: impl FnOnce(&mut Ui),
     cards: impl FnOnce(&mut Ui, &mut Vec<Effect>),
     effects: &mut Vec<Effect>,
+) {
+    render_transcript(ui, requested_bodies, view, empty, cards, effects, false);
+}
+
+pub(super) fn render_transcript(
+    ui: &mut Ui,
+    requested_bodies: &mut BTreeSet<String>,
+    view: TranscriptView<'_>,
+    empty: impl FnOnce(&mut Ui),
+    cards: impl FnOnce(&mut Ui, &mut Vec<Effect>),
+    effects: &mut Vec<Effect>,
+    read_only: bool,
 ) {
     let TranscriptView {
         cache,
@@ -93,21 +210,11 @@ pub(super) fn transcript(
     let mut failed = None;
     let (salt, messages, older, earlier): (_, Vec<_>, _, _) = match scope {
         Scope::Thread(thread) => {
-            let own = cache
-                .history
-                .get(thread.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|m| cache.shows_in_thread(m));
-            let inherited_rows = match &inherited {
-                branching::Inheritance::Ready { rows, .. } => rows.as_slice(),
-                _ => &[],
-            };
             // What the branch inherited has its older pages above it, not the branch's own.
             let top = top.unwrap_or(thread);
             (
                 ("core-transcript", thread.as_str()),
-                inherited_rows.iter().copied().chain(own).collect(),
+                thread_rows(cache, thread, &inherited).collect(),
                 cache.older.get(top.as_str()),
                 (top.clone(), None),
             )
@@ -131,18 +238,29 @@ pub(super) fn transcript(
         }
     };
     let load_earlier = || Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), true));
-    // A cursor into an ancestor's history may no longer be valid (the core refuses one whose
-    // history changed), so a retry there reads the ancestor again from its newest page, and
-    // the pages in between come back by themselves ([`Cache::regains`]).
-    let inherited_top =
-        matches!(scope, Scope::Thread(thread) if top.is_some_and(|top| top != thread));
+    // A cursor into the history of a branch or of an ancestor it inherits from, or into a
+    // run's, may no longer be valid (the core refuses one whose history changed), so a retry
+    // there reads the thread or run again from its newest page, and the pages in between come
+    // back by themselves ([`Cache::regains`] for a thread, the row of older messages coming
+    // into view for a run). Any other cursor is asked for again as it is.
+    let rereads_newest = match scope {
+        Scope::Thread(thread) => {
+            top.is_some_and(|top| top != thread) || branching::is_branch(cache, thread)
+        }
+        Scope::Run { .. } => true,
+    };
     let retry_earlier = || {
-        if inherited_top {
-            Effect::send(Action::History(earlier.0.clone(), None, false))
+        if rereads_newest {
+            Effect::send(Action::History(earlier.0.clone(), earlier.1.clone(), false))
         } else {
             load_earlier()
         }
     };
+    // The newest page of a thread is being read again: a second Retry would ask for it twice.
+    // A run's is marked by the older read it stands for ([`Cache::older_loading`]).
+    let rereading = rereads_newest
+        && matches!(scope, Scope::Thread(_))
+        && cache.history_loading(earlier.0.as_str());
     let older_id = match scope {
         Scope::Thread(thread) => top.unwrap_or(thread).as_str(),
         Scope::Run { run, .. } => run.as_str(),
@@ -158,26 +276,7 @@ pub(super) fn transcript(
     // spans the top is the second choice: it may grow itself.
     let memory = ui.make_persistent_id(salt).with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
-    // The calls running, unless their committed rows are among the messages: the row is the
-    // record, and a card that outlived it would be drawn twice.
-    let recorded: std::collections::HashSet<_> = messages
-        .iter()
-        .filter_map(|m| Some((m.run.as_str(), m.tool.as_ref()?.call_id.as_str())))
-        .collect();
-    let live = cache.live_tools.shown(|live| {
-        let tool = &live.tool;
-        let in_scope = match scope {
-            Scope::Thread(thread) => {
-                &tool.thread == thread
-                    && cache
-                        .runs
-                        .get(tool.run.as_str())
-                        .is_none_or(|run| run.parent_run.is_none())
-            }
-            Scope::Run { run, .. } => &tool.run == run,
-        };
-        in_scope && !recorded.contains(&(tool.run.as_str(), tool.call_id.as_str()))
-    });
+    let live = live_rows(cache, scope, messages.iter().copied());
     let shown = data_fingerprint(
         cache,
         &messages,
@@ -194,6 +293,13 @@ pub(super) fn transcript(
     let mut near_top = false;
     let mut ticking = false;
     let effects_before = effects.len();
+    // Reading the held display must not mark a body requested in the new cut.
+    let mut ignored_bodies = BTreeSet::new();
+    let requested_bodies = if read_only {
+        &mut ignored_bodies
+    } else {
+        requested_bodies
+    };
     let output = egui::ScrollArea::vertical()
         .id_salt(salt)
         .stick_to_bottom(true)
@@ -201,89 +307,110 @@ pub(super) fn transcript(
         .show(ui, |ui| {
             view.origin = ui.cursor().min.y;
             view.top = ui.clip_rect().min.y;
-            ui.add_space(SP_2);
-            if older.is_some_and(Option::is_some) {
-                if older_failed {
+            let rows = |ui: &mut Ui| {
+                ui.add_space(SP_2);
+                if older.is_some_and(Option::is_some) {
+                    if older_failed {
+                        ui.horizontal(|ui| {
+                            ui.label(muted("Could not read earlier messages"));
+                            // A run whose newest page failed has the Retry of that notice, which
+                            // reads the same page.
+                            if rereading {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            } else if failed.is_none() && ui.add(ghost("Retry")).clicked() {
+                                effects.push(retry_earlier());
+                            }
+                        });
+                    } else {
+                        let (row, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        near_top = ui.is_rect_visible(row);
+                        if loading {
+                            let spinner =
+                                egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
+                            ui.put(spinner, egui::Spinner::new().size(16.0));
+                        }
+                    }
+                }
+                if let Some(retry) = failed {
                     ui.horizontal(|ui| {
-                        ui.label(muted("Could not read earlier messages"));
-                        if ui.add(ghost("Retry")).clicked() {
-                            effects.push(retry_earlier());
+                        ui.label(muted("Could not read this run's history"));
+                        if cache.older_loading(older_id) {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        } else if ui.add(ghost("Retry")).clicked() {
+                            effects.push(Effect::send(retry));
                         }
                     });
-                } else {
-                    let (row, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), OLDER_ROW_HEIGHT),
-                        egui::Sense::hover(),
-                    );
-                    near_top = ui.is_rect_visible(row);
-                    if loading {
-                        let spinner =
-                            egui::Rect::from_center_size(row.center(), egui::vec2(16.0, 16.0));
-                        ui.put(spinner, egui::Spinner::new().size(16.0));
-                    }
                 }
-            }
-            if let Some(retry) = failed {
-                ui.horizontal(|ui| {
-                    ui.label(muted("Could not read this run's history"));
-                    if ui.add(ghost("Retry")).clicked() {
-                        effects.push(Effect::send(retry));
-                    }
+                branching::inheritance_status(ui, &inherited, effects);
+                let items = items_with(&messages, |message| {
+                    footers
+                        .as_ref()
+                        .is_some_and(|footers| footers.wants(message))
                 });
-            }
-            branching::inheritance_status(ui, &inherited, effects);
-            let items = items_with(&messages, |message| {
-                footers
-                    .as_ref()
-                    .is_some_and(|footers| footers.wants(message))
-            });
-            if items.is_empty() && previews.is_empty() {
-                empty(ui);
-            }
-            for item in items {
-                match item {
-                    Item::Message(message) => {
-                        let top = ui.cursor().min.y;
-                        message_row(ui, requested_bodies, cache, base, chips, message, effects);
-                        view.visit(message_key(message), top, ui.cursor().min.y, true);
-                    }
-                    Item::Tools { rows, folded } => {
-                        let mut env = cards::Env {
-                            requested_bodies,
-                            cache,
-                            chips,
-                            effects,
-                        };
-                        if folded {
-                            tool_group(ui, &mut env, &rows, &mut view);
-                        } else {
-                            cards::rows(ui, &mut env, &rows, &mut view);
-                        }
-                    }
-                    Item::Footer(boundary) => {
-                        if let Some(footers) = &footers {
-                            footers.draw(ui, boundary, effects);
-                        }
-                    }
+                if !read_only && items.is_empty() && previews.is_empty() {
+                    empty(ui);
                 }
-                ui.add_space(SP_2);
+                for item in items {
+                    match item {
+                        Item::Message(message) => {
+                            let top = ui.cursor().min.y;
+                            message_row(ui, requested_bodies, cache, base, chips, message, effects);
+                            view.visit(message_key(message), top, ui.cursor().min.y, true);
+                        }
+                        Item::Tools { rows, folded } => {
+                            let mut env = cards::Env {
+                                requested_bodies,
+                                cache,
+                                chips,
+                                effects,
+                            };
+                            if folded {
+                                tool_group(ui, &mut env, &rows, &mut view);
+                            } else {
+                                cards::rows(ui, &mut env, &rows, &mut view);
+                            }
+                        }
+                        Item::Footer(boundary) => {
+                            if let Some(footers) = &footers {
+                                footers.draw(ui, boundary, effects);
+                            }
+                        }
+                    }
+                    ui.add_space(SP_2);
+                }
+                if !live.is_empty() {
+                    let mut env = cards::Env {
+                        requested_bodies,
+                        cache,
+                        chips,
+                        effects,
+                    };
+                    let now = cache.live_tools.now();
+                    ticking = cards::live(ui, &mut env, &live, now, &mut view);
+                    ui.add_space(SP_2);
+                }
+                composing::rows(ui, &previews);
+            };
+            if read_only {
+                // Leave the scroll area and the current-cut cards interactive, but
+                // suppress actions from the rows, including an already-open link menu.
+                let commands_before = ui.ctx().output(|out| out.commands.len());
+                ui.add_enabled_ui(false, rows);
+                effects.truncate(effects_before);
+                ui.ctx()
+                    .output_mut(|out| out.commands.truncate(commands_before));
+            } else if matches!(scope, Scope::Thread(_)) {
+                ui.add_enabled_ui(true, rows);
+            } else {
+                rows(ui);
             }
-            if !live.is_empty() {
-                let mut env = cards::Env {
-                    requested_bodies,
-                    cache,
-                    chips,
-                    effects,
-                };
-                let now = cache.live_tools.now();
-                ticking = cards::live(ui, &mut env, &live, now, &mut view);
-                ui.add_space(SP_2);
-            }
-            composing::rows(ui, &previews);
             cards(ui, effects);
             ui.add_space(SP_2);
         });
-    if ticking {
+    if ticking && !read_only {
         ui.ctx().request_repaint_after(LIVE_TICK);
     }
     let shift = match (&view.previous, view.moved_to) {
@@ -306,7 +433,7 @@ pub(super) fn transcript(
         // is not what the person sees: the next frame asks for what is.
         shell_output::drop_reads(effects, effects_before);
         ui.ctx().request_repaint();
-    } else if near_top && !loading && !older_failed {
+    } else if !read_only && near_top && !loading && !older_failed {
         effects.push(load_earlier());
     }
 }
@@ -1266,7 +1393,16 @@ mod tests {
             committed("r", 2, "error", "The request failed"),
         ]));
         harness.run_steps(3);
-        harness.get_by_label_contains("Reasoning");
+        // The heading carries the lightbulb, not the brain that marks Memory.
+        harness.get_by_label_contains(&crate::theme::icons::with_icon(
+            crate::theme::icons::LIGHTBULB,
+            "Reasoning",
+        ));
+        assert!(
+            harness
+                .query_by_label_contains(crate::theme::icons::BRAIN)
+                .is_none()
+        );
         harness.get_by_label("Switched to the fallback model");
         harness.get_by_label("The request failed");
         assert!(harness.state().requested.is_empty());

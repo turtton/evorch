@@ -508,7 +508,7 @@ fn group_value(group: &EvaluationGroupSnapshot, reports: &[Option<Report>]) -> V
 pub(super) fn detail(shared: &Shared, root: &Path, id: &str) -> Result<Value, String> {
     match inspector(shared, root).inspect_group(id, false) {
         Artifact::Present(inspected) => Ok(group_value(&inspected.snapshot, &inspected.reports)),
-        Artifact::Missing => Err(format!("no evaluation group {id:?}")),
+        Artifact::Missing => Err(format!("no evaluation group {}", crate::safe::quoted(id))),
         Artifact::Problem(problem) => Err(problem.to_string()),
     }
 }

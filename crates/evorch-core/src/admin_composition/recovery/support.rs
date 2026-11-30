@@ -141,6 +141,7 @@ pub(in crate::admin_composition) fn seed(
             thread_id: threads.then(|| run.into()),
             intent_revision: 0,
             snapshot: None,
+            clean_snapshot_header_revision: None,
             pending_follow_up_ids: Vec::new(),
             lane_id: None,
         };

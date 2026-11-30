@@ -16,6 +16,7 @@ mod shell_handles;
 mod skill_mention_paths;
 mod skill_mentions;
 mod stop_pending;
+mod terminal_retirement;
 mod thread_deleted;
 mod thread_lineage;
 mod thread_start;

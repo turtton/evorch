@@ -30,7 +30,10 @@ pub const LANE_REF_MAX_BYTES: usize = 256;
 pub const LANE_REASON_CODE_MAX_BYTES: usize = 64;
 /// Largest objective of a brief, in UTF-8 bytes.
 pub const LANE_OBJECTIVE_MAX_BYTES: usize = 2048;
-/// Largest single list entry of a brief (input, deliverable, criterion, constraint).
+/// Inputs can carry longer evidence context than the brief's authored output lists.
+/// This separate budget is measured in UTF-8 bytes.
+pub const LANE_BRIEF_INPUT_MAX_BYTES: usize = 4096;
+/// Keeps authored output lists bounded independently of evidence context.
 pub const LANE_BRIEF_ITEM_MAX_BYTES: usize = 1024;
 /// Most entries one list of a brief carries.
 pub const LANE_BRIEF_ITEMS_MAX: usize = 32;
@@ -315,6 +318,13 @@ impl fmt::Display for LaneValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             LaneValidationKind::Empty => write!(formatter, "{} must not be empty", self.field),
+            LaneValidationKind::TooLarge { max, actual } if self.field == "inputs" => {
+                write!(
+                    formatter,
+                    "{} is {actual} bytes; at most {max} are allowed\nKeep one lane focused; split larger work across lanes or provide details via a file.",
+                    self.field
+                )
+            }
             LaneValidationKind::TooLarge { max, actual } => write!(
                 formatter,
                 "{} is {actual} bytes; at most {max} are allowed",
@@ -517,7 +527,7 @@ impl LaneBrief {
             ));
         }
         self.inputs.iter().try_for_each(|input| {
-            required_text("inputs", &input.value, LANE_BRIEF_ITEM_MAX_BYTES)
+            required_text("inputs", &input.value, LANE_BRIEF_INPUT_MAX_BYTES)
         })?;
         optional_text(
             "workspace.branch",
@@ -765,6 +775,29 @@ mod tests {
     }
 
     #[test]
+    fn brief_input_accepts_4096_bytes_and_refuses_4097_with_guidance() {
+        let mut brief = brief();
+        brief.inputs = vec![LaneInput {
+            kind: LaneInputKind::Description,
+            value: "x".repeat(LANE_BRIEF_INPUT_MAX_BYTES),
+        }];
+        assert_eq!(brief.validate(), Ok(()));
+
+        brief.inputs[0].value.push('x');
+        let error = brief.validate().unwrap_err();
+        assert_eq!(error.field, "inputs");
+        assert!(matches!(
+            error.kind,
+            LaneValidationKind::TooLarge { max, actual }
+                if max == LANE_BRIEF_INPUT_MAX_BYTES && actual == LANE_BRIEF_INPUT_MAX_BYTES + 1
+        ));
+        assert_eq!(
+            error.to_string(),
+            "inputs is 4097 bytes; at most 4096 are allowed\nKeep one lane focused; split larger work across lanes or provide details via a file."
+        );
+    }
+
+    #[test]
     fn brief_as_a_whole_is_bounded() {
         let mut brief = brief();
         brief.deliverables = vec!["d".repeat(LANE_BRIEF_ITEM_MAX_BYTES); LANE_BRIEF_ITEMS_MAX];
@@ -871,10 +904,10 @@ pub enum LaneNotificationKind {
         routing_revision: u64,
     },
     /// Addressed to the current lead after the user answered a question that the lead
-    /// had routed to the user. A body-less reference: the answer text goes only to the
-    /// lane (`Answer`) and is never copied to the lead, which is not a recipient of the
-    /// question and gains no `user_answers` or trusted-user evidence from it. It is
-    /// informational and never wakes a completed lead by itself.
+    /// had routed to the user. A body-less reference; the answer can be resolved for
+    /// informational presentation to the routing lead. The lead is not a recipient
+    /// of the question and gains no `user_answers` or trusted-user evidence from it.
+    /// This notice never wakes a completed lead by itself.
     UserAnswered {
         question_id: String,
         routing_revision: u64,

@@ -249,7 +249,10 @@ There is no `navigate`, `back` or `forward`: the tool takes no URL and the page
 cannot navigate, so nothing leaves CEF. Refused navigations and
 popups are listed in the next outline. Nobody sees the page's JS dialogs:
 `alert` is closed, `confirm` and `prompt` are dismissed (`false` and `null`),
-`beforeunload` leaves, and the next outline lists each under "Dialogs:".
+`beforeunload` leaves, and the next outline lists each under "Dialogs:" by
+its kind and what was done, such as `confirm (dismissed)`, never with the
+page's own text. Known limitation: the question a `confirm` or `prompt` asked
+is therefore not shown to the agent.
 
 - Who can use it: visual Workers, and the conversation's root Worker or root
   Orchestrator, the same agents that capture or present artifacts. Ownership

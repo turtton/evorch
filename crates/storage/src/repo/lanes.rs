@@ -531,12 +531,17 @@ pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, S
             LaneConflictReason::IdentityTaken,
         ));
     }
+    // The project can list this lane by its root before the sidebar adopts
+    // it. Carry the origin's project ID only when the stored roots agree.
     let written = tx.execute(
         "INSERT INTO threads (thread_id, project_id, project_root, title, chat_role, lineage_kind, \
             created_at_ns, updated_at_ns, source) \
-         VALUES (?1, ?2, ?3, ?4, 'Orchestrator', 'lane', ?5, ?5, 'runtime') \
+         VALUES (?1, COALESCE(?2, (SELECT project_id FROM threads WHERE thread_id = ?6 \
+             AND project_root = ?3)), ?3, ?4, 'Orchestrator', 'lane', ?5, ?5, 'runtime') \
          ON CONFLICT(thread_id) DO UPDATE SET lineage_kind = 'lane', \
-            project_id = COALESCE(threads.project_id, excluded.project_id), \
+            project_id = COALESCE(threads.project_id, ?2, \
+                CASE WHEN threads.project_root IS NULL OR threads.project_root = excluded.project_root \
+                    THEN excluded.project_id END), \
             project_root = COALESCE(threads.project_root, excluded.project_root), \
             title = COALESCE(threads.title, excluded.title), \
             chat_role = COALESCE(threads.chat_role, excluded.chat_role) \
@@ -546,7 +551,8 @@ pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, S
             new.project_id,
             new.project_root,
             title,
-            new.at_ns
+            new.at_ns,
+            new.origin_thread_id
         ],
     )?;
     if written == 0 {

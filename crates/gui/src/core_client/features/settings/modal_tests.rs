@@ -1821,6 +1821,263 @@ fn reread_settings(screen: &mut Harness<'static, Screen>) {
     end(screen, &refresh, OperationState::Ready);
 }
 
+// Given: a route saved on an unconfirmed save, then the unreadable post-save view
+// When: Re-read is pressed and the refresh fails, is cancelled, or the view that follows it
+//       times out or cannot be used
+// Then: the footer says why, Re-read is offered again, and a re-read that works ends the warning
+#[test]
+fn a_failed_reread_says_why_and_can_be_tried_again() {
+    enum Fail {
+        Refresh(OperationState, &'static str),
+        View(FeatureReply, &'static str),
+    }
+    let unusable = BindingSettingsView::unavailable(
+        revision('e'),
+        "default".into(),
+        SettingsProblem::InvalidConfig,
+    );
+    let cases = [
+        Fail::Refresh(
+            OperationState::Failed {
+                code: ErrorCode::StorageUnavailable,
+            },
+            "The settings file cannot be written.",
+        ),
+        Fail::Refresh(
+            OperationState::Cancelled {
+                reason: CancelReason::Restart,
+            },
+            "The operation did not run because of a restart or shutdown.",
+        ),
+        Fail::View(
+            FeatureReply::Query(Err(FeatureError::new(
+                "The settings view request timed out.",
+            ))),
+            "The settings view request timed out.",
+        ),
+        Fail::View(
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::BindingSettings(
+                Box::new(unusable),
+            )))),
+            "The settings file is not a valid configuration.",
+        ),
+    ];
+    for case in cases {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        add_route(&mut screen, "slow");
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        end(&mut screen, &save, OperationState::Ready);
+        let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+        answer(
+            &mut screen,
+            tag,
+            FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+        );
+        screen.get_by_label(UNCONFIRMED);
+
+        click(&mut screen, "Re-read settings");
+        let refresh = typed_save(&mut screen);
+        let reason = match case {
+            Fail::Refresh(state, reason) => {
+                end(&mut screen, &refresh, state);
+                reason
+            }
+            Fail::View(reply, reason) => {
+                end(&mut screen, &refresh, OperationState::Ready);
+                let (tag, _) = view_query(&asked(&mut screen)).expect("the view is read");
+                answer(&mut screen, tag, reply);
+                reason
+            }
+        };
+        screen.run();
+        screen.get_by_label_contains(reason);
+        screen.get_by_label_contains(UNCONFIRMED);
+        assert!(!disabled(&screen, "Re-read settings"));
+
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label_contains("Re-read failed").is_none());
+        assert!(screen.query_by_label_contains(UNCONFIRMED).is_none());
+    }
+}
+
+// Given: a save whose operation the core no longer knows after a reconnect
+// When: the draft is re-read
+// Then: the draft stays a draft that cannot be deleted from its card, whether it is a route
+//       that was added or one that was renamed
+#[test]
+fn a_reread_after_losing_the_operation_on_reconnect_does_not_allow_deleting_the_route_draft() {
+    for new in [false, true] {
+        let mut screen = loaded_with(DOCUMENT, None);
+        open_modal(&mut screen, "Routing");
+        if new {
+            add_route(&mut screen, "faster");
+        } else {
+            open_route(&mut screen, "fast");
+            click(&mut screen, "Rename route fast");
+            type_into(&mut screen, "Logical model name", "faster");
+            click(&mut screen, "Accept name");
+        }
+        click(&mut screen, "Save routing");
+        let save = typed_save(&mut screen);
+        screen.state_mut().feature.reset();
+        for action in asked(&mut screen) {
+            match query_of(&action) {
+                Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                    answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+                }
+                Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                    assert_eq!(operation_id, save.operation_id());
+                    answer(
+                        &mut screen,
+                        action.tag,
+                        FeatureReply::Query(Err(
+                            FeatureError::new("operation not found").with_code(ErrorCode::NotFound)
+                        )),
+                    );
+                }
+                other => panic!("unexpected query {other:?}"),
+            }
+        }
+        screen.get_by_label(UNCONFIRMED);
+        assert!(disabled(&screen, "Delete route faster"));
+
+        assert!(view_query(&asked(&mut screen)).is_none());
+        reread_settings(&mut screen);
+        answer_view(&mut screen, bindings_view('f'));
+        assert!(screen.query_by_label(UNCONFIRMED).is_none());
+        assert!(disabled(&screen, "Delete route faster"));
+        assert!(screen.query_by_label("Delete route").is_none());
+        assert!(asked(&mut screen).is_empty());
+        let modal = settings(&mut screen).modal.as_mut().unwrap();
+        assert!(
+            modal
+                .delete_route(if new { "new-route" } else { "fast" })
+                .is_none()
+        );
+        assert!(modal.dirty());
+    }
+}
+
+fn delete_prompt_in(screen: &mut Harness<'static, Screen>, key: &str) -> String {
+    let model = &settings(screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded")
+        .model;
+    super::routing::delete_prompt_of(model, key)
+}
+
+// Given: routes that a role names explicitly in the settings file, that only a role's own name
+//        reaches, and that nothing uses there
+// When: the deletion of each is asked for
+// Then: the confirmation says what the file shown here holds and that the core's refusal depends
+//       on the effective settings (drop-ins included), never that it will or will not refuse
+#[test]
+fn the_delete_confirmation_does_not_claim_more_than_the_settings_file_shows() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    let mut view = bindings_view('a');
+    let mut planner = view_route("planner", vec![candidate("local", None, ModelKind::Chat)]);
+    planner.implicit_users = vec!["roles.planner".into()];
+    view.routes.push(planner);
+    view.routes.push(slow_route());
+    open_with(&mut screen, "Routing", view);
+    for (route, said) in [
+        (
+            "fast",
+            "Delete route fast? In the settings file, Explorer name it explicitly: if the effective settings (config.d included) still do, the core refuses to delete it (unknown route).",
+        ),
+        (
+            "planner",
+            "Delete route planner? In the settings file no role names it explicitly, but Planner reach it by their own name and will have no route. Other settings files (config.d) are not checked here",
+        ),
+        (
+            "slow",
+            "Delete route slow? In the settings file nothing uses it. Other settings files (config.d) are not checked here",
+        ),
+    ] {
+        let prompt = delete_prompt_in(&mut screen, route);
+        assert!(prompt.starts_with(said), "{prompt}");
+        assert!(prompt.contains("config.d"), "{prompt}");
+        assert!(!prompt.contains("Nothing uses it"), "{prompt}");
+        open_route(&mut screen, route);
+        click(&mut screen, &format!("Delete route {route}"));
+        screen.get_by_label("Delete route");
+        click(&mut screen, "Cancel");
+    }
+}
+
+// Given: a saved route renamed in the draft and not saved
+// When: its deletion is asked for and confirmed
+// Then: the confirmation names the saved route, which is what is sent and checked, and says the
+//       typed name is not used
+#[test]
+fn the_delete_confirmation_names_the_saved_route_not_an_unsaved_rename() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Rename route fast");
+    type_into(&mut screen, "Logical model name", "faster");
+    click(&mut screen, "Accept name");
+    let prompt = delete_prompt_in(&mut screen, "fast");
+    assert!(
+        prompt.starts_with("Delete route fast? (the unsaved name faster is not used)"),
+        "{prompt}"
+    );
+    click(&mut screen, "Delete route faster");
+    click(&mut screen, "Delete route");
+    let SettingsCommand::DeleteRoute(sent) = typed_save(&mut screen) else {
+        panic!("a route deletion was expected");
+    };
+    assert_eq!(sent.name, "fast");
+}
+
+// Given: a Re-read whose refresh was sent, and a reconnect before its end was seen
+// When: asking the core about that operation is refused for a reason other than NotFound
+// Then: the footer shows that reason, not only the general warning
+#[test]
+fn a_reread_whose_operation_cannot_be_asked_about_shows_the_core_error() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+    );
+    click(&mut screen, "Re-read settings");
+    let refresh = typed_save(&mut screen);
+    screen.state_mut().feature.reset();
+    for action in asked(&mut screen) {
+        match query_of(&action) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+            }
+            Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                assert_eq!(operation_id, refresh.operation_id());
+                answer(
+                    &mut screen,
+                    action.tag,
+                    FeatureReply::Query(Err(
+                        FeatureError::new("the core is stopping").with_code(ErrorCode::Busy)
+                    )),
+                );
+            }
+            other => panic!("unexpected query {other:?}"),
+        }
+    }
+    screen.get_by_label_contains("the core is stopping");
+    screen.get_by_label_contains(UNCONFIRMED);
+    assert!(!disabled(&screen, "Re-read settings"));
+}
+
 #[test]
 fn losing_the_post_ready_read_ends_confirmation_without_retry() {
     let mut screen = loaded_with(DOCUMENT, None);

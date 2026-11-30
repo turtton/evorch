@@ -30,6 +30,9 @@ const CELLS: &[&str] = &[
     "observer_escaped",
     "observer_stale_ancestor",
     "observer_trace_thread",
+    "observer_trace_reap",
+    "observer_pty_fd_close",
+    "observer_pty_fd_reuse",
     "shell",
     "shell_pty",
     "grep",
@@ -109,6 +112,12 @@ fn run() -> std::io::Result<()> {
             }
         }
         return Ok(());
+    }
+    match selected[0].as_str() {
+        "observer_trace_reap" => return trace::reap_control(),
+        "observer_pty_fd_close" => return pty::fd_scan_control(false),
+        "observer_pty_fd_reuse" => return pty::fd_scan_control(true),
+        _ => {}
     }
     observer::ProcessTree::enable_controller_subreaper()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

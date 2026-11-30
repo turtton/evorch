@@ -1,5 +1,5 @@
 //! Project MCP server settings: list, add, edit, disable, delete and override
-//! removal for `.evorch/mcp.toml` (with `.mcp.json` as a read-only import),
+//! removal for `.agents/evorch/mcp.toml` (with `.mcp.json` as a read-only import),
 //! plus the privileged actions: approval, revocation, connection tests and
 //! storing secrets in the OS keychain.
 //!

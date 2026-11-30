@@ -59,12 +59,16 @@ async fn chromium(say: fn(&str)) -> Result<Box<dyn Any + Send>, String> {
     use browser::agent::{AgentBrowser, LaunchOptions, PageProvider};
     let url = std::env::var("EVORCH_EXPIRY_BROWSER_URL").map_err(|e| e.to_string())?;
     let executable = std::env::var_os("CHROME").map(std::path::PathBuf::from);
-    let browser = AgentBrowser::new(LaunchOptions {
-        executable,
-        policy: std::sync::Arc::new(Loopback),
-        max_pages: 1,
-        max_tabs: 1,
-    });
+    // This cell measures expiry *after* navigation, not cold-start speed.
+    let browser = AgentBrowser::new_with_startup_timeout_for_test(
+        LaunchOptions {
+            executable,
+            policy: std::sync::Arc::new(Loopback),
+            max_pages: 1,
+            max_tabs: 1,
+        },
+        START,
+    );
     let page = browser.page("expiry").await.map_err(|e| e.to_string())?;
     page.navigate(&url).await.map_err(|e| e.to_string())?;
     let text = page.snapshot().await.map_err(|e| e.to_string())?.text;

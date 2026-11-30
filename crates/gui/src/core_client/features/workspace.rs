@@ -85,7 +85,10 @@ enum Inflight {
     Projects(Attempt),
     Detail(String, u8),
     Skills(String, u64),
-    Command(String),
+    Command {
+        thread: String,
+        model_choice: bool,
+    },
     Access(String, u8),
     TrustCommand(String),
     ProjectCommand(String),
@@ -162,9 +165,9 @@ struct SidebarView {
     /// The threads whose children the person folded; the rest show theirs. Kept in the
     /// session file, so a restart does not unfold them.
     folded_threads: BTreeSet<String>,
-    /// The threads whose lane list the person opened; the rest keep it collapsed. Kept in
-    /// the session file like the folds.
-    opened_lanes: BTreeSet<String>,
+    /// The threads whose lane list the person hid; the rest show theirs. Kept in the
+    /// session file like the folds. How many lanes "See more" has shown is not kept.
+    closed_lanes: BTreeSet<String>,
 }
 
 impl Default for SidebarView {
@@ -173,7 +176,7 @@ impl Default for SidebarView {
             sort: ProjectSort::Name,
             collapsed: BTreeSet::new(),
             folded_threads: BTreeSet::new(),
-            opened_lanes: BTreeSet::new(),
+            closed_lanes: BTreeSet::new(),
         }
     }
 }
@@ -189,14 +192,14 @@ impl WorkspaceFeature {
         self.view.folded_threads = threads.into_iter().collect();
     }
 
-    /// The threads whose lane list is open in the sidebar, for the session file.
-    pub fn opened_lanes(&self) -> Vec<String> {
-        self.view.opened_lanes.iter().cloned().collect()
+    /// The threads whose lane list is hidden in the sidebar, for the session file.
+    pub fn closed_lanes(&self) -> Vec<String> {
+        self.view.closed_lanes.iter().cloned().collect()
     }
 
-    /// Opens the lane lists the session file kept.
-    pub fn restore_opened_lanes(&mut self, threads: impl IntoIterator<Item = String>) {
-        self.view.opened_lanes = threads.into_iter().collect();
+    /// Hides the lane lists the session file kept hidden.
+    pub fn restore_closed_lanes(&mut self, threads: impl IntoIterator<Item = String>) {
+        self.view.closed_lanes = threads.into_iter().collect();
     }
 }
 
@@ -263,6 +266,9 @@ pub struct WorkspaceFeature {
     /// Details and accesses that may be out of date. They stay shown until the fresh
     /// one replaces them, but nothing is decided on them.
     refetch_details: BTreeSet<String>,
+    /// Only model saves wait for their readback before the composer can send.
+    /// A background refresh of the same detail does not block sending.
+    refetch_model_choices: BTreeSet<String>,
     /// Threads the core answered NotFound for since its last change. They are not asked
     /// for again until the core reports a change or the snapshot is replaced, so they cannot
     /// keep the detail queries at their cap every pass.
@@ -397,12 +403,11 @@ impl WorkspaceFeature {
     }
 
     pub fn model_choice_pending(&self, thread: &str) -> bool {
-        self.intents.contains_key(thread)
-            || self
-                .inflight
-                .values()
-                .any(|i| matches!(i, Inflight::Command(t) if t == thread))
-            || self.refetch_details.contains(thread)
+        matches!(self.intents.get(thread), Some(Intent::ModelChoice(_)))
+            || self.inflight.values().any(
+                |i| matches!(i, Inflight::Command { thread: t, model_choice: true } if t == thread),
+            )
+            || self.refetch_model_choices.contains(thread)
     }
 
     fn want_model_catalog(&mut self, project: &workbench_protocol::ids::ProjectId) {
@@ -578,6 +583,7 @@ impl WorkspaceFeature {
         let Some(intent) = self.intents.remove(thread) else {
             return;
         };
+        let model_choice = matches!(intent, Intent::ModelChoice(_));
         let command = match intent {
             Intent::ModelChoice(choice) => WorkspaceCommand::SetThreadModelChoice(
                 workbench_protocol::namespaces::workspace::SetThreadModelChoice {
@@ -626,9 +632,21 @@ impl WorkspaceFeature {
                 })
             }
         };
-        let tag = self.tag(Inflight::Command(thread.to_owned()));
+        let tag = self.tag(Inflight::Command {
+            thread: thread.to_owned(),
+            model_choice,
+        });
         self.outbox
             .push(Outgoing::Command(tag, Command::Workspace(command)));
+    }
+
+    fn refresh_after_thread_command(&mut self, thread: &str, model_choice: bool) {
+        self.refetch_details.insert(thread.to_owned());
+        if model_choice {
+            self.refetch_model_choices.insert(thread.to_owned());
+        }
+        self.want_detail(thread);
+        self.stale = true;
     }
 
     /// Whether `thread` or a member of `family` had a working run at the last pass.
@@ -885,25 +903,28 @@ impl WorkspaceFeature {
                     return;
                 }
                 self.refetch_details.remove(&thread);
+                self.refetch_model_choices.remove(&thread);
                 self.model.details.insert(thread.clone(), *detail);
                 if self.intents.contains_key(&thread) {
                     self.send_intent(&thread);
                 }
             }
-            (Inflight::Command(thread), FeatureReply::Command(Ok(reply))) => {
+            (
+                Inflight::Command {
+                    thread,
+                    model_choice,
+                },
+                FeatureReply::Command(Ok(reply)),
+            ) => {
                 match reply.result.as_deref() {
                     Some(CommandResult::Workspace(WorkspaceResult::Applied(_))) => {
-                        self.refetch_details.insert(thread.clone());
-                        self.want_detail(&thread);
-                        self.stale = true;
+                        self.refresh_after_thread_command(&thread, model_choice);
                     }
                     Some(CommandResult::Workspace(WorkspaceResult::Rejected(rejection))) => {
                         self.notice = Some(rejection_text(rejection));
                         // Whatever it was decided on is not current any more.
                         self.model.details.remove(&thread);
-                        self.refetch_details.insert(thread.clone());
-                        self.want_detail(&thread);
-                        self.stale = true;
+                        self.refresh_after_thread_command(&thread, model_choice);
                     }
                     _ => self.notice = Some("the core answered something unexpected".into()),
                 }
@@ -958,6 +979,13 @@ impl WorkspaceFeature {
             && (gave_up || error.code == Some(workbench_protocol::errors::ErrorCode::NotFound))
         {
             self.absent_details.insert(thread.clone());
+            // The thread list comes from the core's thread rows and the details from its
+            // sidebar, so a listed thread may be one the sidebar does not hold. The sidebar
+            // asks for every listed thread's detail by itself: that refusal is not about
+            // anything the person did, and is not shown unless they asked for the thread.
+            if !gave_up && !self.intents.contains_key(thread) {
+                return;
+            }
         }
         if let Inflight::Access(project, _) = what
             && gave_up
@@ -994,11 +1022,11 @@ impl WorkspaceFeature {
                     self.stale = true;
                     self.want_access(&project);
                 }
-                Inflight::Command(thread) => {
-                    let thread = thread.clone();
-                    self.refetch_details.insert(thread.clone());
-                    self.want_detail(&thread);
-                    self.stale = true;
+                Inflight::Command {
+                    thread,
+                    model_choice,
+                } => {
+                    self.refresh_after_thread_command(thread, *model_choice);
                 }
                 Inflight::Register => self.stale = true,
                 _ => {}
@@ -1061,6 +1089,7 @@ impl Feature for WorkspaceFeature {
         self.model_catalog_generation += 1;
         self.forget_skills();
         self.refetch_details.clear();
+        self.refetch_model_choices.clear();
         self.refetch_access.clear();
         self.absent_access.clear();
         // Replies can queue reads between frames. Keep those not-yet-sent
@@ -2558,6 +2587,58 @@ mod tests {
         );
     }
 
+    // Given: a project dialog open and a listed thread the core's sidebar does not hold
+    // When: the background detail read of that thread is answered NotFound, and the person
+    //       then asks to register a project
+    // Then: nothing is shown for the background read, so it cannot be mistaken for the
+    //       outcome of the registration, and the registration is still sent
+    #[test]
+    fn a_background_detail_not_found_is_not_shown_as_a_project_failure() {
+        let mut harness = screen(true);
+        harness
+            .state_mut()
+            .cache
+            .threads
+            .insert("gone".into(), summary("gone", ThreadState::Idle));
+        harness.state_mut().feature.dialog = Some(Dialog::AddProject);
+        harness.run();
+        let asked = detail_asks(harness.state_mut());
+        let [(tag, id)] = asked.as_slice() else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(id, "gone");
+        harness.state_mut().feature.reply(*tag, not_found());
+        harness.run();
+
+        let feature = &mut harness.state_mut().feature;
+        assert_eq!(feature.notice(), None);
+        feature.register_project("demo", "/work/demo");
+        assert!(matches!(
+            feature.take_outbox().as_slice(),
+            [Outgoing::Command(
+                _,
+                Command::Workspace(WorkspaceCommand::RegisterProject(_))
+            )]
+        ));
+    }
+
+    // Given: the person asked to rename a thread, whose detail the core answers NotFound
+    // When: the answer arrives
+    // Then: the refusal is shown, since the request was theirs
+    #[test]
+    fn a_requested_thread_whose_detail_is_not_found_is_shown() {
+        let mut feature = WorkspaceFeature::default();
+        feature.ask("gone", Intent::Rename("x".into()));
+        let reads = feature.take_outbox();
+        let [Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_)))] =
+            reads.as_slice()
+        else {
+            panic!("{reads:?}")
+        };
+        feature.reply(*tag, not_found());
+        assert_eq!(feature.notice(), Some("unknown thread"));
+    }
+
     // Given: unknown threads sorting first, sixteen threads whose details a change always
     //        makes out of date, one thread the core registers only after a few passes, and
     //        one it knows, with the core reporting a change after every pass
@@ -2936,19 +3017,28 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_reply_is_reported_as_unknown_and_not_resent() {
+    fn renaming_the_thread_does_not_block_its_composer() {
         let mut feature = WorkspaceFeature::default();
-        feature
-            .model
-            .details
-            .insert("t1".into(), detail("t1", 1, "t1"));
-        feature.ask("t1", Intent::Rename("x".into()));
-        let (tag, _) = only_command(feature.take_outbox());
-        feature.reply(
+        feature.ask("t1", Intent::Rename("new title".into()));
+        assert!(!feature.model_choice_pending("t1"));
+
+        let reads = feature.take_outbox();
+        let [Outgoing::Query(read_tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_)))] =
+            reads.as_slice()
+        else {
+            panic!("{reads:?}");
+        };
+        feature.on_reply(*read_tag, detail_reply(detail("t1", 1, "t1")));
+        let (tag, command) = only_command(feature.take_outbox());
+        assert!(matches!(command, WorkspaceCommand::RenameThread(_)));
+        assert!(!feature.model_choice_pending("t1"));
+
+        feature.on_reply(
             tag,
             FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
         );
         assert!(feature.notice().unwrap().contains("not known"));
+        assert!(!feature.model_choice_pending("t1"));
         assert!(matches!(
             feature.take_outbox().as_slice(),
             [Outgoing::Query(
@@ -2968,13 +3058,17 @@ mod tests {
         });
         for outcome in ["applied", "conflict", "unknown"] {
             let mut feature = WorkspaceFeature::default();
-            feature
-                .model
-                .details
-                .insert("t1".into(), detail("t1", 1, "t1"));
             feature.ask("t1", Intent::ModelChoice(choice.clone()));
             assert!(feature.model_choice_pending("t1"));
             assert!(!feature.model_choice_pending("t2"));
+            let reads = feature.take_outbox();
+            let [Outgoing::Query(read_tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_)))] =
+                reads.as_slice()
+            else {
+                panic!("{reads:?}")
+            };
+            feature.on_reply(*read_tag, detail_reply(detail("t1", 1, "t1")));
+            assert!(feature.model_choice_pending("t1"));
             let (tag, command) = only_command(feature.take_outbox());
             let WorkspaceCommand::SetThreadModelChoice(command) = command else {
                 panic!()

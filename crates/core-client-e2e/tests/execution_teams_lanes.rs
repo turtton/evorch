@@ -881,12 +881,19 @@ impl Desktop {
         self.scroll_list_inset_to(first_row, 0.0, label).await;
     }
 
-    /// [`Desktop::scroll_list_to`] for a list of cards: the first card's name sits
-    /// [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
+    /// [`Desktop::scroll_list_to`] for a list of cards, given the `list` bounds taken before the
+    /// list was scrolled (a scrolled list's first card is above its top): the first card's name
+    /// sits [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
     /// label's centre must also clear the card's bottom edge by a few points.
-    async fn scroll_cards_to(&mut self, first_card: &str, label: &str) {
-        self.scroll_list_inset_to(first_card, CARD_PADDING + 4.0, label)
-            .await;
+    async fn scroll_cards_in(&mut self, list: egui::Rect, label: &str) {
+        let mut cards = list;
+        cards.max.y -= CARD_PADDING + 4.0;
+        self.wheel_until(
+            label,
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| d.within(label, cards),
+        )
+        .await;
     }
 
     async fn scroll_list_inset_to(&mut self, first_row: &str, inset: f32, label: &str) {
@@ -1217,8 +1224,8 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
         .until_close_dialog_read("Close lane (unverified)")
         .await;
     desktop.type_reason("checked by hand").await;
-    // The close is a ledger operation, but its notice asynchronously wakes the lead.
-    // Keep that turn in flight while checking the clients' views of the close.
+    // Closing records the lane in the ledger, but its notice can wake the lead
+    // before either client checks that record. Hold the lead's turn at that point.
     let runtime = &world.boot.runtime;
     assert_eq!(
         runtime.inspect_agent(world.lead).unwrap().phase,
@@ -1227,6 +1234,19 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     let mut events = runtime.event_bus().subscribe();
     world.model.1.send_replace(false);
     desktop.click("Close lane").await;
+    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
+    let lead_id = world.lead.to_string();
+    desktop
+        .until(|d| {
+            d.shared
+                .lock()
+                .unwrap()
+                .cache
+                .runs
+                .get(&lead_id)
+                .is_some_and(|run| run.phase == workbench_protocol::views::RunPhase::Running)
+        })
+        .await;
     desktop
         .until(|d| d.shows_part("Lane ended: ") && d.shows("Lane close: closed (unverified)"))
         .await;
@@ -1241,8 +1261,7 @@ async fn a_lane_closed_from_the_screen_is_the_ledgers_record_for_every_client_an
     assert_eq!(standing.kind, LaneCloseRecordKind::HumanClosed);
     let after = world.web_close_preview("web-after", &lane.lane_id).await;
     assert_eq!(after.current_close, Some(standing.clone()));
-    // The same lead run takes the notice; the close does not stop or wake the lane.
-    phase_changed(&mut events, world.lead, AgentRunPhase::Running).await;
+    // The lane run itself was neither stopped nor woken by the close.
     assert_eq!(
         runtime.inspect_agent(lane.root_run_id).unwrap().phase,
         AgentRunPhase::Waiting
@@ -1931,21 +1950,42 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The lead's subagents are the tab's first level.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
-    desktop.until(|d| d.shows("Load more runs")).await;
+    desktop.until(|d| d.shows("Loading more runs…")).await;
     // One Open pane per card, drawn for the rows scrolled out of the list too.
     let rows = |d: &Desktop| d.harness.query_all_by_label("Open pane").count();
     let before = rows(&desktop);
+    // The list holds a full page, so its end is out of view until a person scrolls the list
+    // to it: that, not a button, asks for the next page.
+    let first_row = first.items[0].name.clone();
     desktop
-        .scroll_window_to("Load more runs", &["Subagents", "Teams"])
+        .scroll_window_to(&first_row, &["Subagents", "Teams"])
         .await;
-    desktop.click("Load more runs").await;
+    let list = desktop.list_of(&first_row);
+    assert_eq!(
+        rows(&desktop),
+        before,
+        "nothing is read before the end is reached"
+    );
+    // Scrolling stops when the end is in view: the page arrives on its own, and a scroll
+    // that went on until then would pass the list's end on to the window.
+    desktop
+        .wheel_until(
+            "Loading more runs…",
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| rows(d) > before || d.within("Loading more runs…", list),
+        )
+        .await;
     desktop.until(|d| rows(d) > before).await;
 
     // The far run's own drill-down button is the only one: bring it into the list's view.
-    let first_row = first.items[0].name.clone();
-    desktop.scroll_cards_to(&first_row, "Subagents (1)").await;
+    desktop.scroll_cards_in(list, "Subagents (1)").await;
     desktop.click("Subagents (1)").await;
-    desktop.until(|d| d.shows(&grandchild_name)).await;
+    // The grandchild's name is a role label also drawn on the cards before the drill: the
+    // drilled level is told by its path and by holding that one card.
+    desktop
+        .until(|d| d.shows(far.summary.id.as_str()) && rows(d) == 1)
+        .await;
+    assert!(desktop.shows(&grandchild_name));
     assert!(
         desktop.shows(far.summary.id.as_str()),
         "the path shows the run that was entered"

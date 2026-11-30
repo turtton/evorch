@@ -571,7 +571,7 @@ fn store(runtime: &AgentRuntime) -> Result<Arc<ArtifactStore>, String> {
 
 fn finish(result: Result<Value, String>) -> DispatchResult {
     match result {
-        Ok(value) => crate::meta::success(value.to_string()),
+        Ok(value) => crate::meta::structured_success(value.to_string()),
         Err(reason) => crate::meta::error(reason),
     }
 }

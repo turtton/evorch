@@ -318,6 +318,21 @@ fn error(reason: impl ToString) -> RuntimeError {
     crate::quiesce::runtime::error(reason)
 }
 impl AgentRuntime {
+    pub(crate) async fn drain_clean_stop_dispatch(&self) -> Result<(), RuntimeError> {
+        let tails = &self.shared.dispatch_tails;
+        loop {
+            tails.idle().await;
+            if tails.try_close() {
+                return tails.result();
+            }
+        }
+    }
+
+    pub(crate) fn clean_dispatch_drained(&self) -> bool {
+        let state = self.shared.dispatch_tails.state.lock().unwrap();
+        state.closed && state.count == 0 && state.failure.is_none()
+    }
+
     pub(crate) fn seal_dispatch_fence(
         &self,
         fence: &DispatchDrainFence,

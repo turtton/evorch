@@ -221,8 +221,16 @@ impl KeyState {
 pub(crate) struct State {
     pub(crate) keys: HashMap<PullRequestKey, KeyState>,
     pub(crate) flights: HashMap<PullRequestKey, Arc<Flight>>,
-    /// Threads a person or a finished command asked to fetch for now.
+    /// Threads a finished command asked to fetch for now. A hint for one round, not a promise.
     pub(crate) forced: HashSet<String>,
+    /// Fetches that a link or a refresh asked for, by the exact link they were made for. A
+    /// request stays until a flight is started or joined that serves it, and is dropped only
+    /// there (or when its link ends), never by a round that merely planned it.
+    pub(crate) requests: HashSet<(Target, RequestReason)>,
+    /// For each thread, the newest of its links that was seen to end. A link made before it is
+    /// over, so a request that arrives late for it (its command resumed after the unlink) is
+    /// refused instead of reviving it.
+    ended: HashMap<String, u64>,
     /// Head attribution is intentionally process-local (restart means unknown).
     attribution: policy::Attribution,
     /// In-flight log preparation; never a second delivery queue.
@@ -233,6 +241,79 @@ pub(crate) struct State {
     pub(crate) resolving: HashSet<String>,
     /// When a pending inheritance is tried again.
     pub(crate) inheritance_due: HashMap<String, Instant>,
+}
+
+/// Why a fetch was requested for a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RequestReason {
+    /// A new link (or revision) has not been fetched yet: it waits until a flight delivers to it.
+    InitialLink,
+    /// A person asked for an update while no fetch was running: any fetch of the pull request
+    /// that starts afterwards serves it, whoever it is for.
+    ExplicitRefresh,
+}
+
+impl State {
+    /// A flight of `key` was started or joined: drops the requests it serves. A refresh is
+    /// served by any flight, since none can have started before it (it is registered only
+    /// while no flight exists, under this lock). An initial link is served only by a flight that
+    /// delivers to that very link.
+    pub(crate) fn settle_requests(&mut self, key: &PullRequestKey, flight: &Flight) {
+        self.requests.retain(|(target, reason)| {
+            target.key != *key
+                || match reason {
+                    RequestReason::ExplicitRefresh => false,
+                    RequestReason::InitialLink => !flight.covers(target.clone()),
+                }
+        });
+    }
+
+    /// A flight of `key` that is under way takes `interests` and, with them, what it serves.
+    pub(crate) fn join_flight(
+        &mut self,
+        key: &PullRequestKey,
+        flight: &Flight,
+        interests: Vec<Interest>,
+    ) {
+        flight.join(interests);
+        self.settle_requests(key, flight);
+    }
+
+    /// Registers a request unless its link is already over.
+    fn register(&mut self, target: Target, reason: RequestReason) {
+        let over = self
+            .ended
+            .get(&target.thread_id)
+            .is_some_and(|ended| target.link_id <= *ended);
+        if !over {
+            self.requests.insert((target, reason));
+        }
+    }
+
+    /// Asks for the first fetch of a link, unless a flight that is under way already serves it.
+    pub(crate) fn request_initial_link(&mut self, target: Target) {
+        let covered = self
+            .flights
+            .get(&target.key)
+            .is_some_and(|flight| flight.covers(target.clone()));
+        if !covered {
+            self.register(target, RequestReason::InitialLink);
+        }
+    }
+
+    /// Whether any request was made for one of `targets`.
+    fn requested(&self, targets: &[Target]) -> bool {
+        self.requests
+            .iter()
+            .any(|(target, _)| targets.contains(target))
+    }
+
+    fn forget_requests_of(&mut self, link: &storage::pull_requests::PullRequestLink) {
+        let ended = Target::of(link);
+        self.requests.retain(|(target, _)| *target != ended);
+        let newest = self.ended.entry(ended.thread_id).or_default();
+        *newest = (*newest).max(ended.link_id);
+    }
 }
 
 /// Lifecycle boundaries where tests simulate concurrent changes or await completion.
@@ -246,9 +327,27 @@ pub(crate) enum Stage {
     Planned,
     /// A write for a thread is about to run in storage.
     Write,
+    /// A flight has sealed its delivery targets, but has not applied its result.
+    #[cfg(test)]
+    InterestsSealed,
     /// An asynchronous PR preparation has released its single-flight slot.
     #[cfg(test)]
     PrPreparationFinished,
+    /// A link is stored and its command has not yet asked for its first fetch.
+    #[cfg(test)]
+    LinkStored,
+    /// A link's first fetch was asked for.
+    #[cfg(test)]
+    LinkRegistered,
+    /// The scheduler found what to start and has not yet registered the flights.
+    #[cfg(test)]
+    StartPlanned,
+}
+
+#[cfg(test)]
+struct StageGate {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 pub(crate) struct Inner {
@@ -271,6 +370,8 @@ pub(crate) struct Inner {
     tasks: tasks::ServiceTasks,
     #[cfg(test)]
     pub(crate) stage_hooks: Mutex<HashMap<Stage, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    stage_gates: Mutex<HashMap<Stage, StageGate>>,
 }
 
 impl Inner {
@@ -315,6 +416,15 @@ impl Inner {
         let hook = self.stage_hooks.lock().unwrap().remove(&stage);
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_at_stage(&self, stage: Stage) {
+        let gate = self.stage_gates.lock().unwrap().remove(&stage);
+        if let Some(gate) = gate {
+            let _ = gate.arrived.send(());
+            let _ = gate.release.await;
         }
     }
 
@@ -465,27 +575,24 @@ impl Inner {
                 Ok(receipt)
             })
             .await??;
+        #[cfg(test)]
+        self.wait_at_stage(Stage::LinkStored).await;
         {
             let mut state = self.lock();
             let link = &receipt.link;
             if receipt.changed {
                 state.attribution.linked(thread_id, link.link_revision);
             }
+            if let Some(old) = &receipt.superseded {
+                state.forget_requests_of(old);
+            }
             // A round can see the stored link before this command resumes. If its flight
             // already serves this link, don't queue another fetch that could outlive it.
-            let covered = state.flights.get(&link.key).is_some_and(|flight| {
-                flight.covers(Target {
-                    thread_id: thread_id.to_owned(),
-                    key: link.key.clone(),
-                    link_id: link.link_id,
-                    link_revision: link.link_revision,
-                })
-            });
-            if !covered {
-                state.forced.insert(thread_id.to_owned());
-            }
+            state.request_initial_link(Target::of(link));
         }
         self.wake.notify_one();
+        #[cfg(test)]
+        self.wait_at_stage(Stage::LinkRegistered).await;
         Ok(receipt)
     }
 
@@ -645,6 +752,8 @@ impl PullRequestService {
             tasks: tasks::ServiceTasks::default(),
             #[cfg(test)]
             stage_hooks: Mutex::default(),
+            #[cfg(test)]
+            stage_gates: Mutex::default(),
         });
         let receiver = inner.bus.subscribe();
         let resumes = inner.delivery.subscribe_resumes();
@@ -755,6 +864,9 @@ impl PullRequestService {
                 Ok(receipt)
             })
             .await??;
+        if let Some(ended) = &receipt.ended {
+            inner.lock().forget_requests_of(ended);
+        }
         inner.wake.notify_one();
         Ok(receipt)
     }
@@ -778,7 +890,7 @@ impl PullRequestService {
             if let Some(flight) = state.flights.get(&link.key) {
                 flight.request_refresh();
             } else {
-                state.forced.insert(thread_id.to_owned());
+                state.register(Target::of(&link), RequestReason::ExplicitRefresh);
             }
         }
         inner.wake.notify_one();

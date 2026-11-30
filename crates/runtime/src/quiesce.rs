@@ -3,6 +3,7 @@
 use crate::{RunId, RunStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
+use storage::resume_intent::ResumeIntentWriteOutcome;
 use tokio::sync::watch;
 
 mod blockers;
@@ -29,9 +30,11 @@ pub use host_restart::{
     InvocationBlock, SealedRestart,
 };
 pub use stop_boundary::{StopBoundary, StopDelivery};
+mod clean_stop;
 pub(crate) mod runtime;
 mod safe_point;
 mod shell;
+pub use clean_stop::{CleanStopAttempt, CleanStopCapture};
 pub use restart::{RestartAttempt, RestartAttemptState, ResumeReceipt};
 pub use shell::RestartShellJob;
 #[cfg(test)]
@@ -57,6 +60,11 @@ pub use continuity::*;
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
+    // Set at clean stop acceptance, before waiting for accepted manual writers.
+    clean_admission_closed: std::sync::atomic::AtomicBool,
+    // A Stop intent can be updated before its cancellation is delivered.
+    // General quiesce updates must not wake unrelated stream/admission owners.
+    clean_retirement: watch::Sender<bool>,
     pub(crate) checkpoint_gate: Mutex<()>,
     pub(crate) manual_launch_gate: Mutex<()>,
     #[cfg(test)]
@@ -69,6 +77,15 @@ struct Inner {
     // Storage health is sticky, but only an explicit request gates normal turns.
     requested: bool,
     planned: bool,
+    clean_stop: bool,
+    clean_dispatch_closed: bool,
+    clean_approvals_fenced: bool,
+    clean_capture: bool,
+    clean_retire: bool,
+    clean_running_shells: BTreeSet<RunId>,
+    clean_settle_approvals: BTreeSet<RunId>,
+    clean_initial_active: BTreeSet<RunId>,
+    clean_stops_in_flight: usize,
     shell_scope: Option<(u64, String, String)>,
     force: Option<ForceRequest>,
     generation: u64,
@@ -85,9 +102,36 @@ struct Inner {
     blockers: BTreeMap<RunId, RestartBlocker>,
     intents: BTreeMap<RunId, ResumeIntent>,
     persisted: BTreeSet<RunId>,
+    pending_retirements: BTreeMap<RunId, PendingRetirement>,
     snapshot_commits: SnapshotCommits,
 }
+struct PendingRetirement {
+    incarnation: String,
+    reason: StopReason,
+    last_error: String,
+}
+
 impl Inner {
+    fn clear_pending_retirement(&mut self, run: RunId, incarnation: &str) {
+        if self
+            .pending_retirements
+            .get(&run)
+            .is_some_and(|pending| pending.incarnation == incarnation)
+        {
+            self.pending_retirements.remove(&run);
+        }
+    }
+
+    fn clear_superseded_retirement(&mut self, intent: &ResumeIntent) {
+        if self
+            .pending_retirements
+            .get(&intent.run_id)
+            .is_some_and(|pending| pending.incarnation != intent.incarnation)
+        {
+            self.pending_retirements.remove(&intent.run_id);
+        }
+    }
+
     fn set_failure(&mut self, error: crate::RuntimeError) {
         if !matches!(self.phase, QuiesceState::Failed { .. }) {
             let reason = match &error {
@@ -136,7 +180,7 @@ pub(crate) enum StorageStep {
     Barrier,
 }
 
-/// Keep storage failure classes intact for answered-child retry policy.
+/// Keep storage failure classes intact for recovery and admission callers.
 #[derive(Debug)]
 pub(crate) enum AdmissionError {
     Storage(storage::StorageError),
@@ -174,6 +218,8 @@ impl Default for Coordinator {
         Self {
             inner: Mutex::default(),
             version: watch::channel(0).0,
+            clean_admission_closed: std::sync::atomic::AtomicBool::new(false),
+            clean_retirement: watch::channel(false).0,
             checkpoint_gate: Mutex::new(()),
             manual_launch_gate: Mutex::new(()),
             #[cfg(test)]
@@ -375,6 +421,7 @@ impl Coordinator {
         if store.is_some() {
             inner.persisted.insert(intent.run_id);
         }
+        inner.clear_superseded_retirement(&intent);
         inner.intents.insert(intent.run_id, intent);
         self.changed();
         Ok((start, receipt))
@@ -404,6 +451,7 @@ impl Coordinator {
                 inner.unstarted.remove(&intent.run_id);
             }
             inner.acks.remove(&intent.run_id);
+            inner.clear_superseded_retirement(&intent);
             inner.intents.insert(intent.run_id, intent);
             if inner.requested && inner.phase == QuiesceState::Checkpointed {
                 inner.phase = QuiesceState::WaitingForSafePoints;
@@ -421,6 +469,7 @@ impl Coordinator {
         {
             inner.intents.remove(&run);
             inner.persisted.remove(&run);
+            inner.clear_pending_retirement(run, incarnation);
             self.changed();
         }
     }
@@ -474,7 +523,72 @@ impl Coordinator {
         store: Option<&RunStore>,
         reason: StopReason,
     ) -> Result<(), String> {
-        self.finish_intent_update(run, incarnation, store, reason, true)
+        self.finish_intent_update(&mut self.lock(), run, incarnation, store, reason, true)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    /// Record only failed end_intent writes, before terminal phase publication.
+    pub(crate) fn retire_terminal(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: Option<&RunStore>,
+        reason: StopReason,
+    ) -> Result<(), String> {
+        let mut inner = self.lock();
+        self.finish_intent_update(&mut inner, run, incarnation, store, reason, true)
+            .map(|_| ())
+            .map_err(|error| {
+                let last_error = error.to_string();
+                inner.pending_retirements.insert(
+                    run,
+                    PendingRetirement {
+                        incarnation: incarnation.into(),
+                        reason,
+                        last_error: last_error.clone(),
+                    },
+                );
+                last_error
+            })
+    }
+
+    /// The caller has proved terminal publication for this exact RunEntry.
+    /// A replacement ACK retires our local ownership, not the current DB row.
+    pub(crate) fn retry_terminal_retirement(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: &RunStore,
+    ) -> Result<(), AdmissionError> {
+        let mut inner = self.lock();
+        let Some(pending) = inner
+            .pending_retirements
+            .get(&run)
+            .filter(|pending| pending.incarnation == incarnation)
+        else {
+            return Ok(());
+        };
+        if !inner
+            .intents
+            .get(&run)
+            .is_some_and(|intent| intent.incarnation == incarnation && intent.active)
+        {
+            return Ok(());
+        }
+        tracing::debug!(run = %run, incarnation, last_error = %pending.last_error, "retrying terminal resume intent retirement");
+        let reason = pending.reason;
+        match self.finish_intent_update(&mut inner, run, incarnation, Some(store), reason, true) {
+            Ok(ResumeIntentWriteOutcome::Saved) => Ok(()),
+            Ok(ResumeIntentWriteOutcome::Replaced { .. }) => {
+                Err("stale resume intent incarnation".into())
+            }
+            Err(error) => {
+                if let Some(pending) = inner.pending_retirements.get_mut(&run) {
+                    pending.last_error = error.to_string();
+                }
+                Err(error)
+            }
+        }
     }
     pub(crate) fn stop_unregistered(
         &self,
@@ -483,24 +597,25 @@ impl Coordinator {
         store: Option<&RunStore>,
         reason: StopReason,
     ) -> Result<(), String> {
-        self.finish_intent_update(run, incarnation, store, reason, false)
+        self.finish_intent_update(&mut self.lock(), run, incarnation, store, reason, false)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
     fn finish_intent_update(
         &self,
+        inner: &mut Inner,
         run: RunId,
         incarnation: &str,
         store: Option<&RunStore>,
         reason: StopReason,
         completed: bool,
-    ) -> Result<(), String> {
-        use storage::resume_intent::ResumeIntentWriteOutcome;
-        let mut inner = self.lock();
+    ) -> Result<ResumeIntentWriteOutcome, AdmissionError> {
         let Some(old) = inner
             .intents
             .get(&run)
             .filter(|old| old.incarnation == incarnation)
         else {
-            return Ok(());
+            return Ok(ResumeIntentWriteOutcome::Saved);
         };
         let mut intent = old.clone();
         if completed {
@@ -526,54 +641,64 @@ impl Coordinator {
             intent.release_inactive_provider_messages();
         }
         if *old == intent {
-            return Ok(());
+            return Ok(ResumeIntentWriteOutcome::Saved);
         }
-        let saved = (|| {
+        let saved = (|| -> Result<_, AdmissionError> {
+            // A failed retirement can only be retried as a conditional update,
+            // even if the store was first attached during the original write.
+            let retry = completed
+                && inner
+                    .pending_retirements
+                    .get(&run)
+                    .is_some_and(|pending| pending.incarnation == incarnation);
             if let Some(store) = store
-                && inner.persisted.contains(&run)
+                && (inner.persisted.contains(&run) || retry)
             {
-                self.storage_step(StorageStep::Save)?;
+                self.storage_step(StorageStep::Save)
+                    .map_err(storage::StorageError::Io)?;
                 let record = storage::resume_intent::ResumeIntentRecord {
                     run_id: run.to_string(),
                     incarnation: incarnation.into(),
-                    payload: serde_json::to_string(&intent).map_err(|error| error.to_string())?,
+                    payload: serde_json::to_string(&intent)
+                        .map_err(|error| storage::StorageError::Serialization(error.to_string()))?,
                 };
                 if completed {
                     store.handle.retire_resume_intent(record)
                 } else {
                     store.handle.stop_unregistered_resume_intent(record)
                 }
-                .map_err(|error| error.to_string())
+                .map_err(AdmissionError::Storage)
             } else {
                 // With no run store this is local-only. A newly attached store
                 // still uses the strict initial-insert CAS until first persisted.
                 self.save(store, &intent, None, None)
                     .map(|_| ResumeIntentWriteOutcome::Saved)
-                    .map_err(|error| error.to_string())
             }
         })();
-        match saved {
+        match &saved {
             Ok(ResumeIntentWriteOutcome::Replaced { current }) => {
                 tracing::debug!(run = %run, old = incarnation, current = %current, "resume intent superseded by another owner");
                 // A successor already owns the durable row. Remove only this
                 // obsolete local copy so later cleanup cannot update it again.
                 inner.intents.remove(&run);
                 inner.persisted.remove(&run);
+                inner.clear_pending_retirement(run, incarnation);
             }
             Ok(ResumeIntentWriteOutcome::Saved) => {
                 if store.is_some() {
                     inner.persisted.insert(run);
                 }
+                if !intent.active {
+                    inner.clear_pending_retirement(run, incarnation);
+                }
                 inner.intents.insert(run, intent);
             }
             Err(error) => {
-                inner.set_storage_failure(&error);
-                self.changed();
-                return Err(error);
+                inner.set_storage_failure(error);
             }
         }
         self.changed();
-        Ok(())
+        saved
     }
 
     pub(crate) fn begin(&self) -> Result<u64, crate::RuntimeError> {
@@ -600,7 +725,11 @@ impl Coordinator {
         if let Some(error) = &inner.failure {
             return Err(error.clone());
         }
-        if inner.shutting_down || inner.cancelling {
+        if inner.shutting_down
+            || inner.cancelling
+            || self.clean_admission_closed()
+            || inner.clean_stop
+        {
             return Err(crate::RuntimeError::RestartBusy);
         }
         // Acquire the ledger last. Its check never holds the ledger while

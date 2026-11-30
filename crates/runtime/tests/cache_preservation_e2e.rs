@@ -18,6 +18,8 @@ mod image_generation_cache;
 mod lane_cache;
 #[path = "cache_preservation_e2e/malformed_arguments.rs"]
 mod malformed_arguments_cache;
+#[path = "cache_preservation_e2e/meta_result_redaction.rs"]
+mod meta_result_redaction;
 mod model_tool_descriptions_cache;
 #[path = "output_attachments_cache/mod.rs"]
 mod output_attachments_cache;
@@ -5926,7 +5928,7 @@ fn instructed_dir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
     write("AGENTS.md", &format!("{name}-root-rule"));
     write("sub/AGENTS.md", &format!("{name}-sub-rule"));
     write(
-        ".evorch/skills/deploy/SKILL.md",
+        ".agents/evorch/skills/deploy/SKILL.md",
         "---\nname: deploy\ndescription: Deploy steps\n---\ndeploy body\n",
     );
     dir

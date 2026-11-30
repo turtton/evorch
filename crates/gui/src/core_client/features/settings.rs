@@ -247,6 +247,33 @@ fn failure_label(code: ErrorCode) -> &'static str {
     }
 }
 
+fn failed_text(code: ErrorCode, message: Option<&str>) -> String {
+    match message {
+        Some(message) if code != ErrorCode::StaleRevision => {
+            format!("{} {message}", failure_label(code))
+        }
+        _ => failure_label(code).to_owned(),
+    }
+}
+
+fn cancelled_text(reason: CancelReason) -> &'static str {
+    match reason {
+        CancelReason::Requested => "The operation was cancelled.",
+        CancelReason::Restart | CancelReason::Shutdown => {
+            "The operation did not run because of a restart or shutdown."
+        }
+    }
+}
+
+/// Why an operation that ended did not succeed (`None`: it succeeded).
+fn operation_failure(state: &OperationState, message: Option<&str>) -> Option<String> {
+    match state {
+        OperationState::Failed { code } => Some(failed_text(*code, message)),
+        OperationState::Cancelled { reason } => Some(cancelled_text(*reason).to_owned()),
+        OperationState::Ready | OperationState::Pending => None,
+    }
+}
+
 fn applied_label(snapshot: &SettingsSnapshot) -> String {
     // Unknown (a reload failed part-way) is not "applied", whatever the
     // saved file looks like: the models may be a mixture.
@@ -355,7 +382,7 @@ impl SettingsFeature {
     /// the draft is kept as it is, and the snapshot is read again (a draft
     /// made from a revision the file has left is then offered a re-read, not
     /// replaced).
-    fn operation_lost(&mut self, id: &OperationId) {
+    fn operation_lost(&mut self, id: &OperationId, asked_failure: Option<&str>) {
         if !self.operations.contains_key(id) {
             return;
         }
@@ -374,7 +401,15 @@ impl SettingsFeature {
             modal.save_lost(save.job);
         }
         if let Some(modal) = &mut self.modal {
-            modal.refresh_ended(id, false);
+            modal.refresh_ended(
+                id,
+                Some(match asked_failure {
+                    Some(error) => {
+                        format!("The result of the re-read could not be asked for: {error}")
+                    }
+                    None => "The result of the re-read could not be confirmed (the core may have restarted).".into(),
+                }),
+            );
         }
         self.drop_login_after(id);
         self.fetch_lost(
@@ -470,7 +505,7 @@ impl SettingsFeature {
         if state.is_final()
             && let Some(modal) = &mut self.modal
         {
-            modal.refresh_ended(&id, state == OperationState::Ready);
+            modal.refresh_ended(&id, operation_failure(&state, message.as_deref()));
         }
         if state.is_final() {
             self.finish_provider_save(&id, state == OperationState::Ready, revision.clone());
@@ -512,12 +547,7 @@ impl SettingsFeature {
                 self.stale = true;
             }
             OperationState::Failed { code } => {
-                self.status = match message {
-                    Some(message) if code != ErrorCode::StaleRevision => {
-                        format!("{} {message}", failure_label(code))
-                    }
-                    _ => failure_label(code).to_owned(),
-                };
+                self.status = failed_text(code, message.as_deref());
                 if code == ErrorCode::StaleRevision
                     && let (Some(save), Some(modal)) = (&current_save, &mut self.modal)
                 {
@@ -542,13 +572,7 @@ impl SettingsFeature {
                 self.stale = true;
             }
             OperationState::Cancelled { reason } => {
-                self.status = match reason {
-                    CancelReason::Requested => "The operation was cancelled.",
-                    CancelReason::Restart | CancelReason::Shutdown => {
-                        "The operation did not run because of a restart or shutdown."
-                    }
-                }
-                .into();
+                self.status = cancelled_text(reason).into();
             }
         }
     }
@@ -769,11 +793,13 @@ impl Feature for SettingsFeature {
                     self.operation_update(view);
                 }
                 Ok(_) => {}
-                Err(error) if error.code == Some(ErrorCode::NotFound) => self.operation_lost(&id),
+                Err(error) if error.code == Some(ErrorCode::NotFound) => {
+                    self.operation_lost(&id, None)
+                }
                 Err(error) => {
                     // Nothing asks for this operation again, so it is not left holding the
                     // modal busy until a reconnect.
-                    self.operation_lost(&id);
+                    self.operation_lost(&id, Some(&error.message));
                     self.status = format!("{} {}", self.status, error.message);
                 }
             },
@@ -812,7 +838,7 @@ impl Feature for SettingsFeature {
                         self.provider_quoted.remove(&id);
                         self.modal_saves.remove(&id);
                         if let Some(modal) = &mut self.modal {
-                            modal.refresh_ended(&id, false);
+                            modal.refresh_ended(&id, Some(error.message.clone()));
                         }
                         self.finish_provider_save(&id, false, None);
                     }

@@ -704,6 +704,13 @@ pub(crate) fn get(
 
 /// The record and snapshot revision of a run, ignoring tombstones (the caller has
 /// checked them).
+pub(crate) fn header_revision(conn: &Connection, run: &str) -> Result<Option<u64>, StorageError> {
+    Ok(conn
+        .prepare_cached("SELECT header_rev FROM run_contexts WHERE run_id = ?1")?
+        .query_row([run], |row| row.get(0))
+        .optional()?)
+}
+
 pub(crate) fn get_with_revision(
     conn: &Connection,
     run_id: &str,

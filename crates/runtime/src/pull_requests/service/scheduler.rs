@@ -28,6 +28,15 @@ const PAGE: usize = 200;
 /// Most pending inheritances looked at in one round.
 const MAX_CHILDREN_PER_ROUND: usize = 1_000;
 
+/// A fetch the round found a reason for, before it is registered.
+#[derive(Default)]
+struct Candidate {
+    interests: Vec<Interest>,
+    /// The tracking threads the reason is about (empty when only a child waits).
+    targets: Vec<Target>,
+    child_waits: bool,
+}
+
 struct Plan {
     targets: Vec<Target>,
     /// For each key with stored facts: their `success_seq`, and whether they say merged or closed.
@@ -218,6 +227,8 @@ impl Inner {
             }
         };
         self.run_stage_hook(Stage::Planned);
+        #[cfg(test)]
+        self.wait_at_stage(Stage::Planned).await;
         // Planning waited on the database: tracking may have been switched off meanwhile, and then nothing is started from this plan.
         if !self.config().enabled {
             return None;
@@ -242,6 +253,9 @@ impl Inner {
                 let forced = targets
                     .iter()
                     .any(|target| state.forced.contains(&target.thread_id));
+                // A request counts only when this plan holds the very link it was made for; a
+                // plan read before a relink says nothing about the new one.
+                let requested = state.requested(&targets);
                 let (stored_seq, terminal) = plan.stored.get(&key).copied().unwrap_or((0, false));
                 let entry = state
                     .keys
@@ -261,13 +275,15 @@ impl Inner {
                     entry.next_due = Some(now);
                 }
                 let next_due = entry.next_due;
-                let interests: Vec<Interest> = targets.into_iter().map(Interest::Thread).collect();
-                if let Some(flight) = state.flights.get(&key) {
-                    flight.join(interests);
+                let interests: Vec<Interest> =
+                    targets.iter().cloned().map(Interest::Thread).collect();
+                if let Some(flight) = state.flights.get(&key).cloned() {
+                    state.join_flight(&key, &flight, interests);
                     continue;
                 }
                 match next_due {
-                    Some(due) if due <= now => start.push((key, interests)),
+                    _ if requested => start.push((key, interests, targets)),
+                    Some(due) if due <= now => start.push((key, interests, targets)),
                     Some(due) => earliest = earlier(earliest, due),
                     None => {}
                 }
@@ -305,18 +321,49 @@ impl Inner {
             }
         }
         // One fetch per pull request, started with every party that waits for it.
-        let mut fetches: HashMap<PullRequestKey, Vec<Interest>> = start.into_iter().collect();
-        for (child, key) in &resolve {
-            fetches
-                .entry(key.clone())
-                .or_default()
-                .push(Interest::Child {
-                    child: child.clone(),
-                });
+        let mut fetches: HashMap<PullRequestKey, Candidate> = HashMap::new();
+        for (key, interests, targets) in start {
+            fetches.insert(
+                key,
+                Candidate {
+                    interests,
+                    targets,
+                    child_waits: false,
+                },
+            );
         }
+        for (child, key) in &resolve {
+            let candidate = fetches.entry(key.clone()).or_default();
+            candidate.child_waits = true;
+            candidate.interests.push(Interest::Child {
+                child: child.clone(),
+            });
+        }
+        #[cfg(test)]
+        self.wait_at_stage(Stage::StartPlanned).await;
+        // The state lock was released since the reasons above were found. The reason of the
+        // threads is looked at again where the flight is registered, so a fetch that served them
+        // meanwhile is not repeated; a waiting child needs a fetch whatever happened.
         let flights: HashMap<PullRequestKey, Arc<Flight>> = fetches
             .into_iter()
-            .map(|(key, interests)| (key.clone(), self.start_or_join(key, interests)))
+            .filter_map(|(key, candidate)| {
+                let Candidate {
+                    interests,
+                    targets,
+                    child_waits,
+                } = candidate;
+                let flight = self.start_if(key.clone(), interests, |state| {
+                    child_waits
+                        || (!targets.is_empty()
+                            && (state.requested(&targets)
+                                || state
+                                    .keys
+                                    .get(&key)
+                                    .and_then(|entry| entry.next_due)
+                                    .is_some_and(|due| due <= now)))
+                })?;
+                Some((key, flight))
+            })
             .collect();
         for (child, key) in resolve {
             if let Some(flight) = flights.get(&key) {

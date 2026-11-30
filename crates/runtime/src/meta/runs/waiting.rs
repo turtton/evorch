@@ -51,11 +51,14 @@ pub(in crate::meta) struct WaitArgs {
     mode: Option<WaitMode>,
 }
 
-/// Removes arguments that older transcripts taught models to send and that a
-/// wait now ignores, before schema validation: `timeout_ms`, from the time a
-/// wait had a deadline. Valid targetless modes also normalize to the implicit
-/// Any contract. The recorded tool call keeps the original input.
+/// Normalizes a meta call's arguments before schema validation. Every meta op
+/// first has empty strings and arrays for optional properties treated as
+/// omitted. Then, for a wait, it removes arguments that older transcripts
+/// taught models to send and that a wait now ignores: `timeout_ms`, from the
+/// time a wait had a deadline. Valid targetless modes also normalize to the
+/// implicit Any contract. The recorded tool call keeps the original input.
 pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
+    crate::meta::arguments::omit_empty_optional_arguments(name, input);
     if name == "wait"
         && let Some(object) = input.as_object_mut()
     {
@@ -326,15 +329,29 @@ async fn wait_with(
     } else {
         let mut quiesce = runtime.shared.quiesce.subscribe();
         state.quiesce_tools_waiting().await;
+        if state.clean_retired {
+            return error("wait suspended for core shutdown");
+        }
         let observation = observe(runtime, caller, &request, state.channels.cancel_rx.clone());
         tokio::pin!(observation);
         loop {
             tokio::select! {
                 biased;
+                () = AgentRuntime::wait_clean_stop_retirement(std::sync::Arc::downgrade(&runtime.shared)),
+                    if !state.channels.cancel_rx.borrow().is_interrupted() =>
+                {
+                    state.clean_retired = true;
+                    return error("wait suspended for core shutdown");
+                },
                 // Keep observation alive when discarding a withdrawn input;
                 // receiving a tombstone must not interrupt the wait.
                 result = &mut observation => break result,
-                _ = quiesce.changed() => state.quiesce_tools_waiting().await,
+                _ = quiesce.changed() => {
+                    state.quiesce_tools_waiting().await;
+                    if state.clean_retired {
+                        return error("wait suspended for core shutdown");
+                    }
+                },
                 Some(message) = state.channels.inbox_rx.recv() => {
                     // Inject after ToolResults, never between ToolUse and ToolResult.
                     state.queue_user_message(message);

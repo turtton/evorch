@@ -1,10 +1,10 @@
-use std::io;
+use std::{io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     time::Instant,
 };
 
-pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+pub(in crate::agent) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const TOTAL: usize = 256 * 1024;
 const LINE: usize = 16 * 1024;
 const PREFIX: &str = "DevTools listening on ";
@@ -13,13 +13,17 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-pub(super) async fn read(reader: impl AsyncRead + Unpin, deadline: Instant) -> io::Result<String> {
-    tokio::time::timeout_at(deadline, parse(reader))
+pub(super) async fn read(
+    reader: impl AsyncRead + Unpin,
+    exec_ok: Instant,
+    timeout: Duration,
+) -> io::Result<String> {
+    tokio::time::timeout_at(exec_ok + timeout, parse(reader))
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Chromium endpoint exceeded absolute 20s deadline",
+                format!("Chromium endpoint exceeded absolute {timeout:?} deadline"),
             )
         })?
 }

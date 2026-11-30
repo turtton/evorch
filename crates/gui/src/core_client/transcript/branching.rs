@@ -84,6 +84,26 @@ fn origin_of<'a>(cache: &'a Cache, thread: &ThreadId) -> Option<&'a BranchOrigin
     cache.threads.get(thread.as_str())?.branch_origin.as_ref()
 }
 
+/// Whether `thread` was made by branching another.
+pub(in crate::core_client) fn is_branch(cache: &Cache, thread: &ThreadId) -> bool {
+    origin_of(cache, thread).is_some()
+}
+
+/// The snapshot can rule out inheritance before any history pages arrive.
+pub(in crate::core_client) fn unavailable_ancestry<'a>(
+    cache: &'a Cache,
+    mut thread: &'a ThreadId,
+) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(origin) = origin_of(cache, thread) {
+        thread = &origin.parent_thread;
+        if !cache.threads.contains_key(thread.as_str()) || !visited.insert(thread) {
+            return true;
+        }
+    }
+    false
+}
+
 fn own<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a CommittedMessage> {
     cache
         .history
@@ -225,6 +245,11 @@ pub(in crate::core_client) fn inheritance<'a>(
 /// own history is still unread.
 pub(in crate::core_client) fn pull(cache: &Cache, thread: &ThreadId) -> Option<Pull> {
     cache.older.get(thread.as_str())?;
+    // A branch's own older read failed and its history was read again from the newest page:
+    // its own pages are read back by themselves, as far as they had been.
+    if is_branch(cache, thread) && cache.regains(thread.as_str()) {
+        return Some(Pull::Older(thread.clone()));
+    }
     match resolve(cache, thread) {
         Inheritance::Reading(pull) => pull,
         // The rows are shown; what was read before a failure and a read from the newest page

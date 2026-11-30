@@ -6,10 +6,14 @@ use std::collections::BTreeMap;
 
 use egui_kittest::kittest::Queryable;
 use workbench_protocol::commands::Command;
+use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::PageCursor;
 use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::namespaces::workspace::WorkspaceEvent;
 
+use super::history_refresh::replace_with_snapshot;
 use super::*;
+use egui_kittest::kittest::NodeT;
 
 const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
 const BRANCH: &str = "ここから分岐";
@@ -482,6 +486,74 @@ fn an_unsent_branch_shows_its_inheritance_and_holds_the_composer_to_the_source_r
     screen.capture("branch-inherited");
 }
 
+#[test]
+fn enter_sends_to_the_branch_while_workspace_details_refresh() {
+    let child = "thr-branch-f";
+    let (mut screen, core) = world(&[(child, "thr-1", "run-1", 2)], &[], 100);
+    select(&mut screen, child);
+    drive(&mut screen, &core, &mut Ledger::default());
+
+    screen.harness.get_by_label("Message").focus();
+    screen.harness.step();
+    screen
+        .harness
+        .get_by_label("Message")
+        .type_text("child message");
+    screen.harness.step();
+    assert!(screen.harness.get_by_label("Message").is_focused());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        assert_eq!(shared.drafts[child].text, "child message");
+        assert!(
+            shared
+                .features
+                .workspace()
+                .unwrap()
+                .model()
+                .details
+                .contains_key(child)
+        );
+        // A background invalidation is not a model edit. Hold the detail reply until
+        // after Enter so that the refresh and the keystroke always overlap.
+        shared
+            .features
+            .event(&UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged {
+                revision: Revision(2),
+            }));
+    }
+
+    screen.harness.key_press(egui::Key::Enter);
+    screen.harness.step();
+    let actions: Vec<_> = std::iter::from_fn(|| screen.actions.try_recv().ok()).collect();
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Feature(FeatureAction {
+            feature: FeatureId::Workspace,
+            request: FeatureRequest::Query(Query::Workspace(WorkspaceQuery::GetThreadDetail(target))),
+            ..
+        }) if target.thread.as_str() == child
+    )));
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        Action::Feature(FeatureAction {
+            feature: FeatureId::Workspace,
+            request: FeatureRequest::Command(_),
+            ..
+        })
+    )));
+    let chats: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Command {
+                command: Command::Conversation(ConversationCommand::SendChat(chat)),
+                ..
+            } => Some((chat.thread.as_str(), chat.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chats, [(child, "child message")]);
+}
+
 // Given: a branch of the first of three turns, the parent's newest page holding only the last
 //        turn, and pages of three rows
 // When: the branch is selected
@@ -521,6 +593,126 @@ fn an_old_branch_point_is_found_by_reading_older_pages_by_itself() {
     assert!(shows(&screen, "one reply"));
     assert!(!shows(&screen, "two question"));
     assert!(!shows(&screen, "three reply"));
+}
+
+fn displaying_only_inherited_history() -> (Screen, Core) {
+    let (mut screen, core) = world(&[("fork", "thr-1", "run-1", 2)], &[], 100);
+    select(&mut screen, "fork");
+    drive(&mut screen, &core, &mut Ledger::default());
+    assert!(shows(&screen, "one reply"));
+    (screen, core)
+}
+
+#[test]
+fn refresh_keeps_inherited_messages_past_sixteen_pages_and_a_boundary_only_page() {
+    let (mut screen, mut core) = displaying_only_inherited_history();
+    core.page = 1;
+    // The parent grew since the last cut. One-row pages put the branch point on a
+    // different page from its reply, beyond even the previous sixteen-page limit.
+    let mut parent = turn("thr-1", "run-1", 0, "refreshed", 2);
+    parent.extend((3..22).map(|i| row("thr-1", "run-1", i, "assistant", "after fork", None)));
+    let pages_to_the_point = parent.len() - 2;
+    core.rows.insert("thr-1".into(), parent);
+    replace_with_snapshot(&screen, |_| {});
+
+    let ask = |screen: &mut Screen, expected: &str, earlier: bool| {
+        let reads: Vec<_> = screen
+            .settle()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::History(thread, None, older) => Some((thread.to_string(), older)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shows(screen, "one reply"),
+            "waiting for {expected}, {reads:?}"
+        );
+        assert!(!shows(screen, "refreshed reply"));
+        assert_eq!(reads, [(expected.into(), earlier)]);
+        assert!(
+            screen
+                .harness
+                .get_by_label(BRANCH)
+                .accesskit_node()
+                .is_disabled()
+        );
+        core.answer(screen, &ThreadId::new(expected).unwrap(), earlier);
+    };
+    ask(&mut screen, "fork", false);
+    for count in 0..pages_to_the_point {
+        ask(&mut screen, "thr-1", count != 0);
+    }
+    // The point is now present, but even its branch footer is not a replacement for
+    // the inherited reply. The next page must come without scrolling the old cut.
+    ask(&mut screen, "thr-1", true);
+    screen.settle();
+    assert!(!shows(&screen, "one reply"));
+    assert!(shows(&screen, "refreshed reply"));
+    assert!(!shows(&screen, "after fork"));
+    assert!(
+        !screen
+            .harness
+            .get_by_label(BRANCH)
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn refresh_does_not_keep_history_from_a_deleted_parent() {
+    let (mut screen, core) = displaying_only_inherited_history();
+    replace_with_snapshot(&screen, |cache| {
+        cache.threads.remove("thr-1");
+    });
+    let initial = screen.settle();
+    assert!(!shows(&screen, "one reply"));
+    assert!(
+        !initial
+            .iter()
+            .any(|a| matches!(a, Action::History(t, _, _) if t.as_str() == "thr-1"))
+    );
+    read_first_page(&screen, &core, "fork");
+    screen.settle();
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("継承した履歴を読めません")
+            .is_some()
+    );
+    assert!(!shows(&screen, "one reply"));
+}
+
+#[test]
+fn refresh_releases_inherited_rows_on_a_failed_parent_read() {
+    let (mut screen, mut core) = displaying_only_inherited_history();
+    core.page = 1;
+    replace_with_snapshot(&screen, |_| {});
+    screen.settle();
+    read_first_page(&screen, &core, "fork");
+    screen.settle();
+    read_first_page(&screen, &core, "thr-1");
+    assert!(
+        screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(t, None, true) if t.as_str() == "thr-1"))
+    );
+    assert!(shows(&screen, "one reply"));
+    screen.shared.lock().unwrap().cache.older_failed("thr-1");
+    assert!(
+        !screen
+            .settle()
+            .iter()
+            .any(|a| matches!(a, Action::History(..)))
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("継承した履歴を読めません")
+            .is_some()
+    );
+    assert!(!shows(&screen, "one reply"));
 }
 
 // Given: a branch whose point is found in the parent's second older page, which still has older
@@ -1122,5 +1314,211 @@ fn a_failed_older_read_of_an_inherited_section_is_retried_from_the_newest_page_a
     );
     assert!(shared.cache.older["thr-1"].is_none());
     drop(shared);
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}
+// Given: a branch whose own history was read back by scrolling until an older page was refused
+//        because its cursor went stale (the core accepting only the cursors of the newest page
+//        it last sent), the parent not being read further
+// When: Retry is pressed
+// Then: the branch is read again from its newest page rather than with the stale cursor, and
+//       the pages in between are read back by themselves to the oldest row held before, then
+//       the page whose read failed is read again (nothing being scrolled)
+#[test]
+fn a_failed_older_read_of_a_branchs_own_history_is_retried_from_the_newest_page_and_read_back() {
+    let tall = "line\n".repeat(120);
+    let rows: Vec<_> = (0..3)
+        .flat_map(|turn| {
+            let first = turn * 3;
+            [
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first,
+                    "user",
+                    &format!("q{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first + 1,
+                    "assistant",
+                    &format!("{tall}a{turn}"),
+                    None,
+                ),
+                row(
+                    "thr-branch-c",
+                    "run-c",
+                    first + 2,
+                    "turn_boundary",
+                    "",
+                    Some(first + 2),
+                ),
+            ]
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-c", "thr-1", "run-1", 5)],
+        &[("thr-branch-c", rows)],
+        2,
+    );
+    select(&mut screen, "thr-branch-c");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    assert!(
+        ledger.reads.contains(&("thr-branch-c".to_owned(), false)),
+        "{:?}",
+        ledger.reads
+    );
+    // Scrolling read older pages back to row 3; the next one is refused.
+    let child = ThreadId::new("thr-branch-c").unwrap();
+    while screen.shared.lock().unwrap().cache.history["thr-branch-c"]
+        .first()
+        .unwrap()
+        .index
+        .get()
+        > 3
+    {
+        screen
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .older_asked("thr-branch-c");
+        core.answer(&screen, &child, true);
+    }
+    let stale = {
+        let _ = screen.settle();
+        let mut shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-branch-c"]
+                .first()
+                .unwrap()
+                .index
+                .get(),
+            3
+        );
+        shared.cache.older_asked("thr-branch-c");
+        shared.cache.older_failed("thr-branch-c");
+        shared.cache.older["thr-branch-c"].clone().unwrap()
+    };
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Could not read earlier messages");
+    screen.harness.get_by_label("Retry").click();
+
+    // The cursors a newest page came with are valid until the next newest page.
+    let mut stale = Some(stale);
+    let mut again = Vec::new();
+    for _ in 0..40 {
+        let mut answered = false;
+        for action in screen.settle() {
+            let Action::History(thread, None, older) = action else {
+                continue;
+            };
+            again.push((thread.to_string(), older));
+            answered = true;
+            let refused = older && {
+                let shared = screen.shared.lock().unwrap();
+                shared.cache.older.get(thread.as_str()).cloned().flatten() == stale
+            };
+            if refused {
+                let mut shared = screen.shared.lock().unwrap();
+                shared.cache.older_failed(thread.as_str());
+            } else {
+                if !older {
+                    stale = None;
+                }
+                core.answer(&screen, &thread, older);
+            }
+        }
+        if !answered {
+            break;
+        }
+    }
+    screen.harness.run_steps(2);
+    let branch = |older| ("thr-branch-c".to_owned(), older);
+    assert_eq!(
+        again,
+        [branch(false), branch(true), branch(true), branch(true)],
+        "the newest page, the pages back to row 3, and the page that failed"
+    );
+    {
+        let shared = screen.shared.lock().unwrap();
+        assert_eq!(
+            shared.cache.history["thr-branch-c"]
+                .first()
+                .unwrap()
+                .index
+                .get(),
+            1,
+            "the page whose read failed (rows 1 and 2) is read again without any scrolling"
+        );
+        assert!(!shared.cache.regains("thr-branch-c"));
+    }
+    assert!(!shows(&screen, "Could not read earlier messages"));
+}
+
+// Given: a branch whose own older read failed, and Retry pressed, so its newest page is being
+//        read again
+// When: frames are drawn before the page arrives, then the page arrives
+// Then: no Retry is offered meanwhile, so the newest page is asked for once; the failure is
+//       gone once the page is in
+#[test]
+fn a_branch_does_not_offer_older_retry_while_its_newest_page_is_read_again() {
+    let rows: Vec<_> = (0..3)
+        .flat_map(|index| {
+            turn(
+                "thr-branch-r",
+                "run-r",
+                index * 3,
+                &format!("q{index}"),
+                index * 3 + 2,
+            )
+        })
+        .collect();
+    let (mut screen, core) = world(
+        &[("thr-branch-r", "thr-1", "run-1", 5)],
+        &[("thr-branch-r", rows)],
+        2,
+    );
+    select(&mut screen, "thr-branch-r");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        assert!(matches!(
+            shared.cache.older.get("thr-branch-r"),
+            Some(Some(_))
+        ));
+        shared.cache.older_asked("thr-branch-r");
+        shared.cache.older_failed("thr-branch-r");
+    }
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label("Could not read earlier messages");
+    screen.harness.get_by_label("Retry").click();
+
+    let newest = |actions: &[Action]| {
+        actions
+            .iter()
+            .filter(|action| {
+                matches!(action, Action::History(thread, None, false)
+                    if thread.as_str() == "thr-branch-r")
+            })
+            .count()
+    };
+    assert_eq!(newest(&screen.settle()), 1);
+    screen.harness.run_steps(3);
+    assert!(
+        !shows(&screen, "Retry"),
+        "the newest page is being read, a second Retry would ask for it again"
+    );
+    assert_eq!(newest(&screen.settle()), 0);
+
+    core.answer(&screen, &ThreadId::new("thr-branch-r").unwrap(), false);
+    screen.harness.run_steps(3);
     assert!(!shows(&screen, "Could not read earlier messages"));
 }

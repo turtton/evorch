@@ -3,6 +3,7 @@ mod args;
 mod endpoint;
 mod owner;
 use chromiumoxide::handler::HandlerConfig;
+pub(super) use endpoint::DEFAULT_STARTUP_TIMEOUT;
 pub(super) use owner::Chromium;
 
 pub(super) fn handler_config() -> HandlerConfig {

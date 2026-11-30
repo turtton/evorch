@@ -52,7 +52,8 @@ fn targets(overlay: &toml::Value, current: &Config) -> Result<Targets, String> {
             for (name, profile) in profiles {
                 if !current.role_profiles.contains_key(name) {
                     return Err(format!(
-                        "role profile {name:?} does not exist in the user configuration"
+                        "role profile {} does not exist in the user configuration",
+                        crate::safe::quoted(name)
                     ));
                 }
                 let profile = profile
@@ -278,9 +279,8 @@ impl Tool for ApplyConfig {
         } = match prepared {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
-                return Ok(ToolResult::success(
-                    json!({"changed": false, "note": "the user configuration already holds this overlay"})
-                        .to_string(),
+                return Ok(crate::safe::success(
+                    &json!({"changed": false, "note": "the user configuration already holds this overlay"}),
                 ));
             }
             Err(message) => return Ok(ToolResult::error(message)),
@@ -340,17 +340,14 @@ impl Tool for ApplyConfig {
                 "The models could not be recomposed; the change applies after the GUI restarts or the settings are saved again."
             }
         };
-        Ok(ToolResult::success(
-            json!({
-                "changed": true,
-                "written": change.path,
-                "sections": change.sections,
-                "diff": metrics::clip(&diff, DIFF_CHARS),
-                "overridden_by_config_d": change.overridden,
-                "reload_error": reloaded.err(),
-                "note": format!("{note} A project's .evorch/config.toml role_profile selection still decides which profile a project uses."),
-            })
-            .to_string(),
-        ))
+        Ok(crate::safe::success(&json!({
+            "changed": true,
+            "written": change.path,
+            "sections": change.sections,
+            "diff": metrics::clip(&diff, DIFF_CHARS),
+            "overridden_by_config_d": change.overridden,
+            "reload_error": reloaded.err(),
+            "note": format!("{note} A project's .agents/evorch/config.toml role_profile selection still decides which profile a project uses."),
+        })))
     }
 }

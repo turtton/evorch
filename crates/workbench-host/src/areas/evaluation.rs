@@ -93,6 +93,7 @@ impl EvaluationArea {
             config_dir: handles.config_dir.clone(),
             database: handles.database.clone(),
             credentials: handles.credentials.clone(),
+            shell_cpu_budget: handles.shell_cpu_budget.clone(),
             seams: JobSeams::default(),
         });
         if let Some(jobs) = &area.jobs {

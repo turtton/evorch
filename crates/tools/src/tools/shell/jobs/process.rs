@@ -1,5 +1,5 @@
 //! Process and PTY supervision for shell jobs.
-use super::super::{io_failed, spawn_failed};
+use super::super::io_failed;
 use super::{Completion, Input, Job, JobGroup};
 use crate::ToolError;
 use sandbox::WrappedCommand;
@@ -16,6 +16,7 @@ pub(super) async fn run_pipe(
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
 ) -> Result<Completion, ToolError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if *cancel.borrow() {
@@ -36,14 +37,15 @@ pub(super) async fn run_pipe(
         });
     // Dropping this future mid-launch leaves the child to its owner's Drop,
     // which kills and reaps its group.
-    let mut child = OwnedChild::spawn_blocking(
+    let mut child = OwnedChild::spawn_blocking_with_cpu(
         job.ledger.clone(),
         ChildKind::ShellJob,
         Some("shell-pipe".to_owned()),
         command,
+        cpu,
     )
     .await
-    .map_err(|error| spawn_failed(&wrapped.program, error))?;
+    .map_err(|error| job.launch_failed(&wrapped.program, error))?;
     job.register_process(Some(JobGroup::Owned(child.group().clone())));
     let result = async {
         let mut stdout = child
@@ -106,6 +108,7 @@ pub(super) async fn run_pty(
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    cpu: Option<sandbox::ShellCpuPlacement>,
 ) -> Result<Completion, ToolError> {
     if *cancel.borrow() {
         return Ok(Completion {
@@ -114,7 +117,7 @@ pub(super) async fn run_pty(
             error: None,
         });
     }
-    let (mut child, master) = OwnedPtyChild::spawn_blocking(
+    let (mut child, master) = OwnedPtyChild::spawn_blocking_with_cpu(
         job.ledger.clone(),
         ChildKind::ShellJob,
         Some("shell-pty".into()),
@@ -125,9 +128,10 @@ pub(super) async fn run_pty(
             pixel_width: 0,
             pixel_height: 0,
         },
+        cpu,
     )
     .await
-    .map_err(|error| spawn_failed(&wrapped.program, error))?;
+    .map_err(|error| job.launch_failed(&wrapped.program, error))?;
     let group = child.group().clone();
     // Also covers abandonment after the child moves into the blocking waiter.
     let _stop_on_drop = StopPty(group.clone());

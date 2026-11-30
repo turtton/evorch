@@ -100,6 +100,31 @@ pub(super) fn main_paged_list(
     next_page.is_some_and(|label| ui.button(label).clicked())
 }
 
+/// The rows of the list a tab is about, in an area that scrolls inside the same bound as
+/// [`main_paged_list`], with no pager below it: the caller ends the rows with
+/// [`end_of_list`] to read the next page once the end scrolls into view.
+pub(super) fn main_list<R>(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    rows: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    bounded_list_sharing(ui, id, MAIN_LIST_TAB_SHARE, rows)
+}
+
+/// The end of a list's rows, drawn by `content`. Returns whether any of it is in the
+/// visible part of the scroll area, so a list that does not fill the area, or has been
+/// scrolled to its end, shows that it wants more rows.
+pub(super) fn end_of_list(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> bool {
+    let rect = ui
+        .scope(|ui| {
+            ui.set_min_height(ui.spacing().interact_size.y);
+            content(ui);
+        })
+        .response
+        .rect;
+    ui.is_rect_visible(rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

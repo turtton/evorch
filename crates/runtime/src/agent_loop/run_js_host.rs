@@ -247,6 +247,7 @@ fn check_arguments(name: &str, args: &mut Value, remaining: Duration) -> Result<
             "input",
             "close_stdin",
             "return_on",
+            "max_wait_ms",
         ] {
             if object.contains_key(key) {
                 return Err(SHELL_ONLY_START.to_owned());

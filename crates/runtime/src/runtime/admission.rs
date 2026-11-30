@@ -92,6 +92,34 @@ impl Admission {
 }
 
 impl AgentRuntime {
+    pub(super) async fn join_clean_stop_admissions(&self) -> Result<(), RuntimeError> {
+        // Unlike ordinary shutdown, remove only process-local launch authority.
+        // A durable lane seed is not an operator cancellation.
+        {
+            let _registration = self.shared.spawn_intents.lock().unwrap();
+            let mut admissions = self.shared.admissions.lock().unwrap();
+            for (run, admission) in admissions.iter_mut() {
+                if admission.queued.take().is_some() {
+                    admission.finish_queued(*run);
+                }
+            }
+        }
+        self.join_dispatch_admissions().await?;
+        let (mut tasks, failure) = {
+            let mut state = self.shared.lane_admissions.state.lock().unwrap();
+            state.reap();
+            state.executions.clear();
+            (std::mem::take(&mut state.tasks), state.failure.take())
+        };
+        let mut failure = failure;
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), |error| Err(crate::quiesce::runtime::error(error)))
+    }
+
     pub(crate) fn complete_restart_safe_points(&self) -> Result<bool, RuntimeError> {
         // I -> quiesce. Prepared has no live LoopState and only activation can
         // open its start gate; that producer must acquire I and dispatch first.
@@ -493,11 +521,16 @@ impl AgentRuntime {
             };
             let model = runtime.shared.model_for(&config);
             let mut cancellation = execution.cancel_tx.subscribe();
+            let mut clean_retired = false;
             let admission = crate::panic_capture::catch_panic(async {
                 tokio::select! {
                     biased;
                     _ = cancellation.wait_for(|signal| matches!(signal, RunInterrupt::Stop | RunInterrupt::Cancel)) =>
                         Err(RuntimeError::RunTerminated { run_id: run_id.to_string() }),
+                    () = AgentRuntime::wait_clean_stop_retirement(Arc::downgrade(&runtime.shared)) => {
+                        clean_retired = true;
+                        Err(RuntimeError::RestartBusy)
+                    }
                     result = model.admit(&invocation, role) => result,
                 }
             }).await;
@@ -549,6 +582,14 @@ impl AgentRuntime {
                 .get(&run_id)
                 .and_then(|i| i.execution.as_ref())
                 .is_some_and(|e| Arc::ptr_eq(e, &execution));
+            clean_retired |= runtime.clean_retiring() && !execution.cancelled();
+            if clean_retired {
+                drop(admissions);
+                drop(intents);
+                drop(continuation);
+                result.send_replace(Some(Err(RuntimeError::RestartBusy)));
+                return;
+            }
             if !current
                 || execution.cancelled()
                 || intents.get(&run_id).is_some_and(|i| i.cancelled)
@@ -683,6 +724,13 @@ impl AgentRuntime {
         }
     }
 
+    /// Why provider admission refused `run_id`, while the run is not registered.
+    /// `None` while admission is pending, after it succeeded, or for an unknown run.
+    #[must_use]
+    pub fn admission_failure(&self, run_id: RunId) -> Option<RuntimeError> {
+        self.admission_snapshot(run_id)?.result?.err()
+    }
+
     /// Preserve the parent boundary before provider admission registers the run.
     /// Never acquire admissions while holding runs: registration locks admissions first.
     pub(crate) fn admission_snapshot(&self, run_id: RunId) -> Option<AdmissionSnapshot> {
@@ -692,6 +740,53 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admissions.get(&run_id).map(Admission::snapshot)
+    }
+
+    /// As [`Self::wait_admission`], for the execution `incarnation` only: `Ok(false)`
+    /// when the admission held for `run_id` is another execution's (the run id was
+    /// resumed), whose result is not the caller's.
+    pub(crate) async fn wait_admission_of(
+        &self,
+        run_id: RunId,
+        incarnation: &str,
+    ) -> Result<bool, RuntimeError> {
+        let mut previous: Option<watch::Receiver<Option<Result<(), RuntimeError>>>> = None;
+        loop {
+            let mut receiver = {
+                let admissions = self
+                    .shared
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match admissions.get(&run_id) {
+                    None => return Ok(true),
+                    Some(admission)
+                        if admission.execution.publication().incarnation() != incarnation =>
+                    {
+                        return Ok(false);
+                    }
+                    Some(admission) => admission.result.clone(),
+                }
+            };
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous.same_channel(&receiver))
+            {
+                return Err(RuntimeError::Model {
+                    reason: "provider admission was interrupted".into(),
+                });
+            }
+            loop {
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result.map(|()| true);
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+            // The admission was replaced: look at what holds the run id now.
+            previous = Some(receiver);
+        }
     }
 
     pub(crate) async fn wait_admission(&self, run_id: RunId) -> Result<(), RuntimeError> {

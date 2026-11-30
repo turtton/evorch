@@ -1,7 +1,7 @@
 //! Archived idle root through two authenticated restart requests and real execs.
 use super::{product_exec, public_restart_product as common};
 use mock_openai::{
-    ScriptedResponse,
+    ResponseGate, ScriptedResponse,
     cache_contract::{CacheProtocol, assert_append_only},
 };
 use product_exec::{
@@ -119,11 +119,19 @@ fn verify_retained(env: &IsolatedEnv, count: usize, stderr: &str) {
 
 pub fn drive(artifact: &ProductArtifact) {
     let env = IsolatedEnv::new();
-    let provider = MockProvider::scripted(
-        ["before-archive", "after-unarchive", "following-turn"]
-            .map(|id| ScriptedResponse::text_stream(id, "mock-model", [id]))
-            .into(),
-    );
+    let (after_gate, after_arrivals) = ResponseGate::new();
+    let (next_gate, next_arrivals) = ResponseGate::new();
+    let provider = MockProvider::scripted(vec![
+        ScriptedResponse::text_stream("before-archive", "mock-model", ["before-archive"]),
+        ScriptedResponse::text_stream("after-unarchive", "mock-model", ["after-unarchive"])
+            .with_gate(after_gate.clone()),
+        ScriptedResponse::text_stream("following-turn", "mock-model", ["following-turn"])
+            .with_gate(next_gate.clone()),
+    ]);
+    let _release = [
+        common::ReleaseOnDrop(after_gate.clone()),
+        common::ReleaseOnDrop(next_gate.clone()),
+    ];
     env.write_product_config(&provider.base_url(), KEY_ENV);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -214,16 +222,25 @@ pub fn drive(artifact: &ProductArtifact) {
     drop(third_clients);
     rt.block_on(async {
         let client = common::connect(&third.socket, "third-successor", LocalSurface::Desktop).await;
-        let mut events = events(&client).await;
         assert!(client.server_hello().instance_epoch > third_epoch);
         assert_eq!(provider.chat_requests().len(), 1);
-        for (id, input) in [
-            ("after", "Continue this same conversation."),
-            ("again", "Confirm the same history."),
+        for (id, input, gate, arrivals) in [
+            (
+                "after",
+                "Continue this same conversation.",
+                &after_gate,
+                &after_arrivals,
+            ),
+            (
+                "again",
+                "Confirm the same history.",
+                &next_gate,
+                &next_arrivals,
+            ),
         ] {
             let reply = client.command(common::chat(id, input)).await.unwrap();
             assert_eq!(reply.run_id.as_ref(), Some(&run), "{reply:?}");
-            common::until_waiting(&client, &mut events, run.as_str()).await;
+            common::finish_turn(&client, run.as_str(), gate, arrivals).await;
         }
     });
     let (report, footprint) = product.stop_on_exit_event();

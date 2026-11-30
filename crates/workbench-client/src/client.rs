@@ -6,7 +6,7 @@ use crate::subscription::{
     Queued, Subscription, SubscriptionEnd, SubscriptionEntry, SubscriptionGuard, SubscriptionParts,
 };
 use crate::transport::{FrameSink, FrameSource, Transport, framing_error};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -98,12 +98,16 @@ pub(crate) enum Completed {
 }
 
 type Waiter = oneshot::Sender<Result<Completed, ClientError>>;
+type Reply = oneshot::Receiver<Result<Completed, ClientError>>;
 
 struct Pending {
     kind: PendingKind,
     /// The writer has begun handing this request's frame to the transport, so
     /// the core may have received it.
     started: bool,
+    /// A query whose caller gave up. It is still sent, still counts as unanswered
+    /// against the negotiated limit, and its late reply is accepted and dropped.
+    abandoned: bool,
     waiter: Option<Waiter>,
 }
 
@@ -115,6 +119,8 @@ struct Outgoing {
 #[derive(Default)]
 struct State {
     pending: HashMap<RequestId, Pending>,
+    /// Abandoned queries still pending: the ones in `pending` marked `abandoned`.
+    abandoned: VecDeque<RequestId>,
     subscriptions: HashMap<SubscriptionId, SubscriptionEntry>,
     closed: Option<TransportError>,
     /// Numbers each registration so a stale owner of a reused id can be told apart.
@@ -179,7 +185,7 @@ impl Shared {
         &self,
         body: RequestBody,
         kind: PendingKind,
-    ) -> Result<Option<oneshot::Receiver<Result<Completed, ClientError>>>, ClientError> {
+    ) -> Result<(RequestId, Option<Reply>), ClientError> {
         if let Some(capability) = body.required_capability()
             && !self.hello.has(capability)
         {
@@ -193,6 +199,20 @@ impl Shared {
             return Err(reason_for_new_request(reason).into());
         }
         if state.pending.len() >= limits.max_in_flight_requests as usize {
+            // Every unanswered request is one nobody waits for any more: the core is
+            // not answering, and no reply can ever free a slot for this caller. The
+            // connection is closed so that the usual reconnect recovers; nothing is
+            // resent, and no command is in flight to lose its outcome.
+            let stuck = state.abandoned.len() >= limits.max_in_flight_requests as usize;
+            drop(state);
+            if stuck {
+                tracing::warn!(
+                    limit = limits.max_in_flight_requests,
+                    "every in-flight request was given up on and none is answered; closing the connection"
+                );
+                self.close(TransportError::Disconnected);
+                return Err(TransportError::Disconnected.into());
+            }
             return Err(TransportError::QueueFull.into());
         }
         let number = self.counter.fetch_add(1, Ordering::Relaxed);
@@ -214,6 +234,7 @@ impl Shared {
             Pending {
                 kind,
                 started: false,
+                abandoned: false,
                 waiter,
             },
         );
@@ -228,7 +249,24 @@ impl Shared {
             state.pending.remove(&request_id);
             return Err(TransportError::QueueFull.into());
         }
-        Ok(receiver)
+        Ok((request_id, receiver))
+    }
+
+    /// The caller of a query stopped waiting for it. The request stays pending
+    /// until the core answers or the connection closes, so that the negotiated
+    /// limit on unanswered requests still holds and its late reply is not
+    /// mistaken for a stray one. `submit` ends a connection on which nothing but
+    /// such requests is left and the limit is reached.
+    fn abandon(&self, request_id: &RequestId) {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.get_mut(request_id) else {
+            return;
+        };
+        if pending.kind != PendingKind::Query || pending.abandoned {
+            return;
+        }
+        pending.abandoned = true;
+        state.abandoned.push_back(request_id.clone());
     }
 
     fn mark_started(&self, request_id: &RequestId) -> bool {
@@ -266,6 +304,7 @@ impl Shared {
             // they read `closed`, so the state must already say so.
             self.connection
                 .send_replace(ConnectionState::Closed(reason.clone()));
+            state.abandoned.clear();
             (
                 std::mem::take(&mut state.pending),
                 std::mem::take(&mut state.subscriptions),
@@ -332,7 +371,14 @@ impl Shared {
     }
 
     fn handle_reply(self: &Arc<Self>, reply: ReplyEnvelope) -> Result<(), TransportError> {
-        let Some(pending) = self.lock().pending.remove(&reply.request_id) else {
+        let Some(pending) = ({
+            let mut state = self.lock();
+            let pending = state.pending.remove(&reply.request_id);
+            if pending.as_ref().is_some_and(|pending| pending.abandoned) {
+                state.abandoned.retain(|id| *id != reply.request_id);
+            }
+            pending
+        }) else {
             return Err(violation(format!(
                 "reply for unknown or already answered request {}",
                 reply.request_id
@@ -704,13 +750,28 @@ impl Inner {
         body: RequestBody,
         kind: PendingKind,
     ) -> Result<Completed, ClientError> {
-        let receiver = self
-            .shared
-            .submit(body, kind)?
-            .expect("only discarded requests have no waiter");
+        let (request_id, receiver) = self.shared.submit(body, kind)?;
+        let receiver = receiver.expect("only discarded requests have no waiter");
+        let _release = AbandonOnDrop {
+            shared: &self.shared,
+            request_id,
+        };
         receiver
             .await
             .unwrap_or_else(|_| Err(TransportError::Disconnected.into()))
+    }
+}
+
+/// Frees the in-flight slot of a query whose caller stopped waiting. Harmless
+/// once the request was answered.
+struct AbandonOnDrop<'a> {
+    shared: &'a Shared,
+    request_id: RequestId,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        self.shared.abandon(&self.request_id);
     }
 }
 

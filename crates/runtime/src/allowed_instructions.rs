@@ -362,7 +362,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let allowed = base.join("allowed");
-        skill(&allowed, ".evorch/skills", "local");
+        skill(&allowed, ".agents/evorch/skills", "local");
         skill(&base.join("outside"), "skills", "foreign");
         std::fs::create_dir_all(allowed.join(".agents")).unwrap();
         std::os::unix::fs::symlink(base.join("outside/skills"), allowed.join(".agents/skills"))

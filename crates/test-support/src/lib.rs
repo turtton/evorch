@@ -13,6 +13,23 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Point a product fixture away from the developer's user manager even when
+/// the fixture inherits its parent's environment.
+pub fn absent_user_bus(runtime_dir: impl AsRef<Path>) -> String {
+    use std::fmt::Write;
+    let socket = runtime_dir.as_ref().join("absent-user-bus.sock");
+    assert!(socket.is_absolute() && !socket.exists());
+    let mut address = "unix:path=".to_owned();
+    for &byte in socket.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte) {
+            address.push(char::from(byte));
+        } else {
+            write!(&mut address, "%{byte:02x}").expect("write to string");
+        }
+    }
+    address
+}
+
 /// This process's private state. Statics are never dropped, so the directory
 /// is removed by [`remove_state`] when the process exits instead.
 static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();

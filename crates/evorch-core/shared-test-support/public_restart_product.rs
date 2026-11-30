@@ -70,7 +70,7 @@ pub struct Evidence {
 }
 
 /// The mock joins its workers on drop, so a held response must be let go on every exit path.
-struct ReleaseOnDrop(ResponseGate);
+pub(super) struct ReleaseOnDrop(pub(super) ResponseGate);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         self.0.release();
@@ -200,7 +200,7 @@ pub fn drive_queued_input(artifact: &ProductArtifact) -> Evidence {
     drive(artifact, true, true, false)
 }
 
-async fn finish_turn(
+pub(super) async fn finish_turn(
     client: &WorkbenchClient,
     run: &str,
     gate: &ResponseGate,
@@ -663,13 +663,17 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
         restart::{RequestRestart, RestartCommand},
     };
     let env = IsolatedEnv::new();
+    let (gate, arrivals) = ResponseGate::new();
     let provider = MockProvider::scripted(vec![
         ScriptedResponse::text_stream("turn-1", "mock-model", ["first"]),
-        ScriptedResponse::text_stream("turn-2", "mock-model", ["second"]),
+        ScriptedResponse::text_stream("turn-2", "mock-model", ["second"]).with_gate(gate.clone()),
     ]);
+    let _release = ReleaseOnDrop(gate.clone());
     env.write_product_config(&provider.base_url(), KEY_ENV);
     let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
-    let ready = product.wait_ready().expect("the product reports Ready");
+    let ready = product
+        .wait_ready_event()
+        .expect("the product reports Ready");
     let pid_before = product.pid();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -691,6 +695,7 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                 .unwrap();
             let run = reply.run_id.expect("a run").as_str().to_owned();
             until_waiting(&desktop, &mut events, &run).await;
+            events.unsubscribe().await.unwrap();
             let admin_client = connect(&ready.socket, "refusal-cli", LocalSurface::Cli).await;
             let admin = RestartAdmin::new(&admin_client);
             let epoch_before = admin_client.server_hello().instance_epoch.0;
@@ -737,7 +742,7 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                 .await
                 .expect("the core that refused still serves the run");
             let follow_up_run = reply.run_id.expect("a run").as_str().to_owned();
-            until_waiting(&desktop, &mut events, &run).await;
+            finish_turn(&desktop, &follow_up_run, &gate, &arrivals).await;
             (
                 run,
                 epoch_before,
@@ -757,7 +762,7 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
         })
         .count();
     let provider_requests = provider.chat_requests().len();
-    let (report, footprint) = product.stop();
+    let (report, footprint) = product.stop_on_exit_event();
     assert!(report.success(), "{:?} {}", report.status, report.stderr);
     drop(env);
     assert!(footprint.remains().is_empty());

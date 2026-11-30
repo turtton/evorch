@@ -1,6 +1,6 @@
 use super::*;
-use crate::RunRestoreFailure;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
+use crate::{RunRestoreFailure, RunStore};
 
 mod registration;
 #[cfg(test)]
@@ -9,6 +9,30 @@ mod tests;
 mod authorization;
 
 impl AgentRuntime {
+    // Read phase and incarnation from the same registered entry under runs;
+    // a closed mailbox alone is not evidence that finalization has published.
+    pub(super) fn retry_published_retirement(
+        &self,
+        run: RunId,
+        entry: Option<&RunEntry>,
+        store: &RunStore,
+    ) -> Result<(), crate::quiesce::AdmissionError> {
+        if let Some(entry) = entry
+            && entry.archived_waiting.is_none()
+            && matches!(
+                *entry.phase_rx.borrow(),
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+            )
+        {
+            self.shared.quiesce.retry_terminal_retirement(
+                run,
+                &entry.execution.publication().incarnation(),
+                store,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_and_deliver(
         &self,
         sender: RunId,
@@ -249,6 +273,10 @@ impl AgentRuntime {
             let write = restored
                 .provenance
                 .write(record.clone(), expected)
+                .map_err(|error| {
+                    fail(RunRestoreFailure::SnapshotConsumeFailed(error.to_string()))
+                })?;
+            self.retry_published_retirement(recipient, runs.get(&recipient), store)
                 .map_err(|error| {
                     fail(RunRestoreFailure::SnapshotConsumeFailed(error.to_string()))
                 })?;

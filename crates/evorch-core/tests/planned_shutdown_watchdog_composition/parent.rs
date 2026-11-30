@@ -32,6 +32,10 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
             .env("EVORCH_WATCHDOG_SOCKETS", sockets.path())
             .env("XDG_RUNTIME_DIR", sockets.path())
             .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(sockets.path()),
+            )
+            .env(
                 "XDG_STATE_HOME",
                 if product_case {
                     sockets.path().to_path_buf()

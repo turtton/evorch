@@ -321,7 +321,7 @@ fn plain(name: &str) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{name:?} is not a plain file name"),
+            format!("{} is not a plain file name", crate::safe::quoted(name)),
         ))
     }
 }

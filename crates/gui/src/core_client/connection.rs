@@ -1556,6 +1556,43 @@ mod tests {
         assert_eq!(view.revision, SettingsRevision::from_bytes(&[2; 32]));
     }
 
+    // Given: a core that never answers the binding reads
+    // When: as many of them time out as the connection allows unanswered, and one more is made
+    // Then: each of the first times out on its own, and the one more ends the connection, which
+    //       the usual reconnect replaces, instead of waiting for slots that nothing will free
+    #[tokio::test(start_paused = true)]
+    async fn binding_reads_the_core_never_answers_end_the_connection_at_its_limit() {
+        let (client, mut core) = connect().await;
+        let slots = client.server_hello().limits.max_in_flight_requests;
+        let query = Query::Settings(
+            workbench_protocol::namespaces::settings::SettingsQuery::GetBindingSettings {
+                profile: None,
+            },
+        );
+        for _ in 0..slots {
+            let read = tokio::spawn({
+                let client = client.clone();
+                let query = query.clone();
+                async move { feature_query(&client, query).await }
+            });
+            core.recv_request().await.unwrap();
+            tokio::time::advance(BINDING_VIEW_TIMEOUT).await;
+            assert_eq!(
+                read.await.unwrap().unwrap_err().message,
+                "The settings view request timed out."
+            );
+        }
+        assert_eq!(
+            client.connection_state(),
+            workbench_client::ConnectionState::Connected
+        );
+        assert!(feature_query(&client, query).await.is_err());
+        assert_eq!(
+            client.connection_state(),
+            workbench_client::ConnectionState::Closed(TransportError::Disconnected)
+        );
+    }
+
     #[tokio::test]
     async fn a_probe_of_the_core_does_not_hold_back_a_reconnect_or_the_window_closing() {
         let (tx, mut rx) = mpsc::channel(4);

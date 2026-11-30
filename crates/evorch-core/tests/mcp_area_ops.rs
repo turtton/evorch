@@ -126,7 +126,7 @@ impl Area {
         traces::capture();
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join(".evorch")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/evorch")).unwrap();
         std::fs::write(
             root.join("sidebar.json"),
             serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[{"id":"p","name":"p","repo_root":root,"allowed_directories":[]}],"threads":[]}).to_string(),
@@ -157,7 +157,7 @@ impl Area {
             .canonicalize()
             .unwrap();
         std::fs::write(
-            root.join(".evorch/mcp.toml"),
+            root.join(".agents/evorch/mcp.toml"),
             format!(
                 "version=1\n[servers.fixture]\ntype=\"stdio\"\ncommand={command:?}\nargs=[{:?}]\nroles=[\"worker\"]\n[servers.fixture.env]\nTOKEN={{keychain=\"token\"}}\n",
                 dir.sockets().join("control")
@@ -449,7 +449,7 @@ impl Area {
             assert!(!seen.contains(secret), "secret reached the client: {seen}");
         }
         traces::assert_redacted(secret);
-        let config = std::fs::read_to_string(self.root.join(".evorch/mcp.toml")).unwrap();
+        let config = std::fs::read_to_string(self.root.join(".agents/evorch/mcp.toml")).unwrap();
         assert!(!config.contains(secret), "secret reached the config file");
     }
 }
@@ -531,7 +531,7 @@ async fn an_edit_after_the_preview_makes_the_confirmation_fail_and_approves_noth
         panic!("preview expected");
     };
     // Another writer changes the project's configuration after the preview.
-    let path = area.root.join(".evorch/mcp.toml");
+    let path = area.root.join(".agents/evorch/mcp.toml");
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("\n# edited after the preview\n[servers.other]\ntype=\"stdio\"\ncommand=\"/bin/true\"\nroles=[\"worker\"]\n");
     std::fs::write(&path, text).unwrap();
@@ -1034,7 +1034,7 @@ async fn a_secret_save_of_unknown_outcome_is_settled_by_reading_the_files_again(
     let (_, definition) = area.definition("fixture").await;
     // Another writer changes the files right after the keychain was written:
     // the settings save conflicts, and the rotated value stays in the keychain.
-    let file = area.root.join(".evorch/mcp.toml");
+    let file = area.root.join(".agents/evorch/mcp.toml");
     area.keychain
         .after_set
         .lock()

@@ -6,6 +6,24 @@ use super::*;
 use crate::source::tests::Recorded;
 use crate::test_support::{ScriptedModel, Step, decision, text, tool};
 
+#[tokio::test]
+async fn only_production_replay_with_a_host_budget_gets_cpu_placement() {
+    let fixture = Fixture::new().await;
+    let mut deps = fixture.deps(vec![], vec![]);
+    let root = fixture.user.path();
+    deps.isolation = Isolation::Production;
+    assert!(deps.replay_cpu_placement(root).is_none());
+    deps.shell_cpu_budget = Some(Arc::new(sandbox::ShellCpuBudget::new(
+        &"a".repeat(64),
+        std::num::NonZeroU32::new(1),
+        Arc::new(|_| None),
+        sandbox::SpawnLedger::new(),
+    )));
+    assert!(deps.replay_cpu_placement(root).is_some());
+    deps.isolation = Isolation::DirectUnchecked;
+    assert!(deps.replay_cpu_placement(root).is_none());
+}
+
 struct Fixture {
     recorded: Recorded,
     user: tempfile::TempDir,
@@ -47,6 +65,7 @@ impl Fixture {
             sandbox::credential::FileCredentialStore::open(self.user.path().join("credentials"))
                 .unwrap();
         RunnerDeps {
+            shell_cpu_budget: None,
             env: Arc::new(routing::MapEnv::default()),
             isolation: Isolation::DirectUnchecked,
             models: Some(FixedModels {
@@ -153,7 +172,7 @@ async fn preflight_checks_candidate_child_roles_before_starting_any_baseline() {
         toml::to_string(&config).unwrap(),
     )
     .unwrap();
-    let project_config = fixture.recorded.source.root().join(".evorch");
+    let project_config = fixture.recorded.source.root().join(".agents/evorch");
     std::fs::create_dir_all(&project_config).unwrap();
     std::fs::write(
         project_config.join("config.toml"),
@@ -1398,9 +1417,9 @@ async fn the_project_layer_is_read_from_the_rebuilt_start_not_the_live_checkout(
     )
     .unwrap();
     let live_root = fixture.recorded.source.root();
-    std::fs::create_dir_all(live_root.join(".evorch")).unwrap();
+    std::fs::create_dir_all(live_root.join(".agents/evorch")).unwrap();
     std::fs::write(
-        live_root.join(".evorch/config.toml"),
+        live_root.join(".agents/evorch/config.toml"),
         "role_profile = 'post_capture'\n",
     )
     .unwrap();

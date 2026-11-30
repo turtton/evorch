@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+startup-test-support = []
+
 [dependencies]
 async-trait.workspace = true
 async-tungstenite = { version = "0.32", default-features = false, features = ["tokio-runtime"] }
@@ -18,6 +21,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = { workspace = true, default-features = false, features = ["jpeg"] }
 sandbox = { path = "../sandbox" }
+secret-guard = { path = "../secret-guard" }
 dunce = "1"
 serde.workspace = true
 serde_json.workspace = true

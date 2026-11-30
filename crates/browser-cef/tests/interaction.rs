@@ -94,9 +94,17 @@ fn harness(copies: Arc<Copies>) -> Harness<'static, Pane> {
             pane,
         );
     harness.step();
-    let browser = harness.state().view.browser();
-    browser
-        .wait_for(|status| status.title == "ready" && !status.loading && browser.frame_seq() > 0);
+    // Chromium routes input by the hit-test data a painted frame of the loaded
+    // page carries, and drops input sent earlier. The title and any first frame
+    // do not mean the page is there yet (the first click was lost, and the test
+    // waited for its popup for ever), so wait as the agent pages do.
+    harness
+        .state()
+        .view
+        .browser()
+        // nextest's slow-timeout bounds the wait; it has no other deadline.
+        .wait_settled(Duration::MAX)
+        .expect("the page settles");
     harness
 }
 
@@ -266,9 +274,9 @@ document.getElementById("out").textContent = "confirm=" + kept + " prompt=" + na
     assert_eq!(
         page.take_dialogs(),
         [
-            r#"alert "Hello" (closed)"#,
-            r#"confirm "Keep?" (dismissed)"#,
-            r#"prompt "Name?" (dismissed)"#,
+            "alert (closed)",
+            "confirm (dismissed)",
+            "prompt (dismissed)",
         ]
     );
     assert!(page.take_dialogs().is_empty());

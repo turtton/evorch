@@ -260,6 +260,24 @@ A `base_url` without `/v1` has it appended, so `https://host` and
 `api_protocol` values are rejected; use `openai-compatible` for Chat
 Completions endpoints.
 
+### OpenAI Chat Completions tool-result content
+
+A single-text tool result is sent as a string, while a redacted result with its
+following notice is sent as ordered text parts. What was and was not checked:
+
+- OpenAI's Chat Completions type definition allows a tool message's `content` to
+  be a string or a non-empty array of text content parts
+  ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)).
+  This was confirmed through search results; the original page was not fetched.
+- vLLM [issue #39614](https://github.com/vllm-project/vllm/issues/39614) is a
+  related report about a model's chat template. It does not show that an
+  endpoint rejected array content.
+- Not checked: OpenRouter, Groq, DeepSeek, Mistral, Together, Fireworks, Ollama,
+  llama.cpp, Gemini-compatible endpoints, xAI, Cerebras, OpenCode and
+  Neuralwatt. No live endpoint was tested either.
+
+Revisit this format if an endpoint is confirmed to reject array content.
+
 ### Responses encrypted reasoning replay
 
 Normal `openai` and `openai-codex` requests explicitly include

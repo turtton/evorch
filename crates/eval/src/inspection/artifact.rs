@@ -244,7 +244,10 @@ impl Dir {
             return Artifact::Problem(ArtifactProblem::new(
                 ProblemKind::UnsafePath,
                 &path,
-                format!("{name:?} is not a plain directory name"),
+                format!(
+                    "{} is not a plain directory name",
+                    crate::safe::quoted(name)
+                ),
             ));
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -265,7 +268,7 @@ impl Dir {
             return Artifact::Problem(ArtifactProblem::new(
                 ProblemKind::UnsafePath,
                 &path,
-                format!("{name:?} is not a plain file name"),
+                format!("{} is not a plain file name", crate::safe::quoted(name)),
             ));
         }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -340,7 +343,10 @@ impl Dir {
                     return Artifact::Problem(ArtifactProblem::new(
                         ProblemKind::UnsupportedSchema,
                         &path,
-                        format!("schema {found}, this reader understands {supported}"),
+                        format!(
+                            "schema {}, this reader understands {supported}",
+                            crate::safe::json(found)
+                        ),
                     ));
                 }
                 match serde_json::from_value(value) {

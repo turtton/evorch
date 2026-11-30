@@ -20,7 +20,7 @@ use workbench_protocol::queries::{Query, QueryReply};
 
 use crate::ingress::CommandHost;
 
-/// The runtime's continuation texts of the title pages (`host:titles:<n>` and
+/// The runtime's continuation texts of the title pages (`host:titles:<ranking key>` and
 /// `host:body-start`). Both start with this prefix, and no body cursor does.
 /// A page that ends in one has searched titles only. The runtime keeps the
 /// constants private; a real-runtime test pins this reading.

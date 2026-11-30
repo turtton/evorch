@@ -187,7 +187,6 @@ fn targetless_modes_normalize_without_hiding_invalid_arguments() {
     for input in [
         json!({"mode":"bad"}),
         json!({"run_id":null,"mode":"all"}),
-        json!({"run_ids":[],"mode":"all"}),
         json!({"run_id":"run-1","run_ids":["run-2"],"mode":"all"}),
         json!({"unknown":true,"mode":"all"}),
     ] {

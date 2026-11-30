@@ -18,6 +18,17 @@ mod result_tests {
         assert!(bounded(Value::String("a".repeat(RESULT_BYTES - 1))).is_err());
         assert!(bounded(Value::String("\u{0001}".repeat(4096))).is_err());
     }
+
+    #[test]
+    fn plan_result_is_redacted_in_the_agent_copy_and_keeps_its_size_rejection() {
+        let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+        let value = json!({"title": format!("step\n{secret}")});
+        let prepared = reply(Ok(value)).result.prepare_for_agent();
+        let safe = !prepared.content.contains(&secret);
+        assert!(safe, "the agent copy kept the credential");
+        let rejected = reply(Ok(Value::String("a".repeat(RESULT_BYTES))));
+        assert!(rejected.result.is_error, "an oversized plan was accepted");
+    }
 }
 
 #[derive(Deserialize)]
@@ -47,7 +58,7 @@ fn bounded(value: Value) -> Result<String, String> {
 }
 fn reply(result: Result<Value, String>) -> crate::meta::DispatchResult {
     match result.and_then(bounded) {
-        Ok(text) => crate::meta::success(text),
+        Ok(text) => crate::meta::structured_success(text),
         Err(reason) => crate::meta::error(reason),
     }
 }

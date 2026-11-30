@@ -1,7 +1,10 @@
 use super::{McpToolRegistry, McpToolTransport, registry::McpToolBinding, types::FrozenMcpTool};
-use crate::{Permissions, Tool, ToolError, ToolExecutionContext, ToolResult};
+use crate::{
+    Permissions, Tool, ToolError, ToolExecutionContext, ToolResult, result::ProducerRedactions,
+};
 use event_bus::event::diagnostic_codes;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus};
+use secret_guard::{SecretRedactor, json_redacted, redact_text_to_fixed_point};
 use std::sync::Arc;
 
 /// Explicit public binding plus the original remote definition. Startup consent
@@ -46,15 +49,9 @@ impl McpTool {
                     metadata.insert("class".into(), serde_json::json!("tool_rejected"));
                 }
                 (
-                    with_images(
-                        if result.is_error {
-                            ToolResult::error(result_text(&result))
-                        } else {
-                            ToolResult::success(result_text(&result))
-                        }
-                        .with_structured_content(result.structured_content.is_some()),
-                        &result,
-                    ),
+                    render_result_with(&result, &SecretRedactor::from_env(), |bytes, extension| {
+                        crate::output::save_file(bytes, extension).ok()
+                    }),
                     detail,
                     if result.is_error {
                         DiagnosticSeverity::Error
@@ -89,13 +86,15 @@ impl McpTool {
 // Metadata is untrusted too: bound and JSON-quote it (including control bytes).
 const MEDIA_METADATA_BYTES: usize = 512;
 const MAX_MEDIA_ARTIFACTS: usize = 8;
-fn metadata(value: &str) -> String {
-    let mut end = value.len().min(MEDIA_METADATA_BYTES);
-    while !value.is_char_boundary(end) {
-        end -= 1;
+fn metadata(value: &str, redactor: &SecretRedactor, notes: &mut ProducerRedactions) -> String {
+    let safe = redact_text_to_fixed_point(redactor, value);
+    notes.include(&safe);
+    if safe.omitted {
+        return safe.text;
     }
-    let truncated = end < value.len();
-    let value = serde_json::to_string(&value[..end]).expect("string serialization");
+    let end = safe.text.floor_char_boundary(MEDIA_METADATA_BYTES);
+    let truncated = end < safe.text.len();
+    let value = serde_json::to_string(&safe.text[..end]).expect("string serialization");
     if truncated {
         format!("{value}…")
     } else {
@@ -103,10 +102,79 @@ fn metadata(value: &str) -> String {
     }
 }
 
-fn result_text(result: &super::McpToolResult) -> String {
-    result_text_with(result, |bytes, extension| {
-        crate::output::save_file(bytes, extension).ok()
-    })
+fn render_result_with(
+    result: &super::McpToolResult,
+    redactor: &SecretRedactor,
+    save: impl FnMut(&[u8], &str) -> Option<std::path::PathBuf>,
+) -> ToolResult {
+    let mut notes = ProducerRedactions::default();
+    let text = result_text_with(result, redactor, &mut notes, save);
+    let mut shown = if result.is_error {
+        ToolResult::error(text)
+    } else {
+        ToolResult::success(text)
+    }
+    .with_structured_content(result.structured_content.is_some());
+    append_images(&mut shown, result, redactor, &mut notes);
+    notes.apply(&mut shown);
+    shown
+}
+
+/// Per-result artifact budget shared by every retained payload.
+struct Artifacts<S> {
+    save: S,
+    saved: usize,
+}
+
+impl<S: FnMut(&[u8], &str) -> Option<std::path::PathBuf>> Artifacts<S> {
+    /// Keep a payload exactly. It uses one slot; a payload the store would cut
+    /// is never written, so a partial copy cannot pass for the original.
+    fn keep(&mut self, bytes: &[u8], extension: &str) -> Result<std::path::PathBuf, &'static str> {
+        if self.saved == MAX_MEDIA_ARTIFACTS {
+            return Err("artifact omitted: per-result artifact limit reached");
+        }
+        self.saved += 1;
+        if bytes.len() > crate::output::CAPTURE_BYTES {
+            return Err("artifact unavailable");
+        }
+        (self.save)(bytes, extension).ok_or("artifact unavailable")
+    }
+
+    fn retain(&mut self, bytes: &[u8], extension: &str) -> String {
+        match self.keep(bytes, extension) {
+            Ok(path) => format!("artifact: {}", path.display()),
+            Err(unavailable) => unavailable.to_owned(),
+        }
+    }
+
+    /// An embedded text resource keeps its original. The `artifact:` that is
+    /// read again points at a redacted view of the whole file when anything
+    /// is detected, so no later read window can split a value; a failed or
+    /// omitted view never falls back to the original as `artifact:`.
+    fn text(
+        &mut self,
+        text: &str,
+        redactor: &SecretRedactor,
+        notes: &mut ProducerRedactions,
+    ) -> String {
+        let original = match self.keep(text.as_bytes(), "txt") {
+            Ok(path) => path,
+            Err(unavailable) => return unavailable.to_owned(),
+        };
+        let original = original.display();
+        let safe = redact_text_to_fixed_point(redactor, text);
+        notes.include(&safe);
+        if safe.omitted || safe.text.len() > crate::output::CAPTURE_BYTES {
+            return format!("text view omitted; original: {original}");
+        }
+        if safe.replacements == 0 {
+            return format!("artifact: {original}");
+        }
+        match (self.save)(safe.text.as_bytes(), "txt") {
+            Some(view) => format!("artifact: {}; original: {original}", view.display()),
+            None => format!("text view unavailable; original: {original}"),
+        }
+    }
 }
 
 /// Never fetch a resource URI. Unsupported payloads become local artifacts, not
@@ -114,21 +182,13 @@ fn result_text(result: &super::McpToolResult) -> String {
 /// is written; failure to retain it is explicit and never exposes an OS error.
 fn result_text_with(
     result: &super::McpToolResult,
-    mut save: impl FnMut(&[u8], &str) -> Option<std::path::PathBuf>,
+    redactor: &SecretRedactor,
+    notes: &mut ProducerRedactions,
+    save: impl FnMut(&[u8], &str) -> Option<std::path::PathBuf>,
 ) -> String {
     use super::types::McpToolContent;
     use base64::Engine;
-    let mut saved = 0;
-    let mut retain = |bytes: &[u8], extension: &str| {
-        if saved == MAX_MEDIA_ARTIFACTS {
-            return "artifact omitted: per-result artifact limit reached".to_owned();
-        }
-        saved += 1;
-        save(bytes, extension).map_or_else(
-            || "artifact unavailable".into(),
-            |path| format!("artifact: {}", path.display()),
-        )
-    };
+    let mut artifacts = Artifacts { save, saved: 0 };
     let mut parts = Vec::new();
     for content in &result.content {
         match content {
@@ -136,28 +196,34 @@ fn result_text_with(
             McpToolContent::Image { .. } => {} // handled by with_images
             McpToolContent::Audio { data, mime_type } => {
                 let retained = match base64::engine::general_purpose::STANDARD.decode(data) {
-                    Ok(bytes) => format!("{} bytes; {}", bytes.len(), retain(&bytes, "bin")),
+                    Ok(bytes) => {
+                        format!("{} bytes; {}", bytes.len(), artifacts.retain(&bytes, "bin"))
+                    }
                     Err(_) => "invalid base64; omitted".into(),
                 };
                 parts.push(format!(
                     "[audio mimeType={}; playback unsupported; {retained}]",
-                    metadata(mime_type)
+                    metadata(mime_type, redactor, notes)
                 ));
             }
             McpToolContent::ResourceLink { uri, name } => {
-                let retained = if uri.len() > MEDIA_METADATA_BYTES
-                    || name.len() > MEDIA_METADATA_BYTES
-                {
-                    let reference = serde_json::to_vec(&serde_json::json!({"uri":uri,"name":name}))
-                        .expect("JSON value serialization");
-                    format!("; {}", retain(&reference, "json"))
-                } else {
-                    String::new()
-                };
+                let retained =
+                    if uri.len() > MEDIA_METADATA_BYTES || name.len() > MEDIA_METADATA_BYTES {
+                        let reference =
+                            json_redacted(redactor, &serde_json::json!({"uri":uri,"name":name}));
+                        notes.include(&reference);
+                        if reference.omitted {
+                            "; reference artifact omitted by redaction".into()
+                        } else {
+                            format!("; {}", artifacts.retain(reference.text.as_bytes(), "json"))
+                        }
+                    } else {
+                        String::new()
+                    };
                 parts.push(format!(
                     "[resource_link name={} uri={}; reference only; not fetched{retained}]",
-                    metadata(name),
-                    metadata(uri)
+                    metadata(name, redactor, notes),
+                    metadata(uri, redactor, notes)
                 ));
             }
             McpToolContent::Resource { resource } => {
@@ -174,14 +240,18 @@ fn result_text_with(
                     retained.push(format!(
                         "text {} bytes; {}",
                         text.len(),
-                        retain(text.as_bytes(), "txt")
+                        artifacts.text(text, redactor, notes)
                     ));
                 }
                 if let Some(blob) = resource.get("blob").and_then(serde_json::Value::as_str) {
                     retained.push(
                         match base64::engine::general_purpose::STANDARD.decode(blob) {
                             Ok(bytes) => {
-                                format!("binary {} bytes; {}", bytes.len(), retain(&bytes, "bin"))
+                                format!(
+                                    "binary {} bytes; {}",
+                                    bytes.len(),
+                                    artifacts.retain(&bytes, "bin")
+                                )
                             }
                             Err(_) => "invalid base64; omitted".into(),
                         },
@@ -192,8 +262,8 @@ fn result_text_with(
                 }
                 parts.push(format!(
                     "[embedded resource uri={} mimeType={}; {}; URI not fetched]",
-                    metadata(uri),
-                    metadata(mime),
+                    metadata(uri, redactor, notes),
+                    metadata(mime, redactor, notes),
                     retained.join("; ")
                 ));
             }
@@ -205,7 +275,12 @@ fn result_text_with(
     parts.join("\n")
 }
 
-fn with_images(mut tool_result: ToolResult, result: &super::McpToolResult) -> ToolResult {
+fn append_images(
+    tool_result: &mut ToolResult,
+    result: &super::McpToolResult,
+    redactor: &SecretRedactor,
+    notes: &mut ProducerRedactions,
+) {
     let mut images = 0;
     let mut omitted = 0;
     for content in &result.content {
@@ -218,11 +293,11 @@ fn with_images(mut tool_result: ToolResult, result: &super::McpToolResult) -> To
         }
         images += 1;
         match mcp_image(data, mime_type) {
-            Ok(image) => tool_result = tool_result.with_image(image),
+            Ok(image) => tool_result.images.push(image),
             Err(reason) => {
                 tool_result.content.push_str(&format!(
                     "\n[image {} omitted: {reason}]",
-                    metadata(mime_type)
+                    metadata(mime_type, redactor, notes)
                 ));
             }
         }
@@ -232,7 +307,6 @@ fn with_images(mut tool_result: ToolResult, result: &super::McpToolResult) -> To
             "\n[{omitted} more images omitted: per-result image limit reached]"
         ));
     }
-    tool_result
 }
 
 fn mcp_image(data: &str, mime_type: &str) -> Result<crate::ToolImage, String> {
@@ -291,6 +365,31 @@ mod tests {
 
     use super::super::types::McpToolContent;
     use super::*;
+
+    fn result_text(result: &super::super::McpToolResult) -> String {
+        result_text_with(result, |bytes, extension| {
+            crate::output::save_file(bytes, extension).ok()
+        })
+    }
+
+    fn result_text_with(
+        result: &super::super::McpToolResult,
+        save: impl FnMut(&[u8], &str) -> Option<std::path::PathBuf>,
+    ) -> String {
+        super::result_text_with(
+            result,
+            &SecretRedactor::from_env(),
+            &mut ProducerRedactions::default(),
+            save,
+        )
+    }
+
+    fn with_images(mut shown: ToolResult, result: &super::super::McpToolResult) -> ToolResult {
+        let mut notes = ProducerRedactions::default();
+        append_images(&mut shown, result, &SecretRedactor::from_env(), &mut notes);
+        notes.apply(&mut shown);
+        shown
+    }
 
     #[test]
     fn valid_images_attach_and_invalid_ones_leave_a_note() {
@@ -430,5 +529,291 @@ mod tests {
         });
         assert_eq!(saves, MAX_MEDIA_ARTIFACTS);
         assert!(text.contains("artifact limit reached"));
+    }
+
+    #[test]
+    fn resource_link_reference_does_not_store_decoded_secrets() {
+        let sample = ["gh", "p_", &"b".repeat(36)].concat();
+        let result = super::super::McpToolResult {
+            content: vec![McpToolContent::ResourceLink {
+                uri: format!("https://invalid/{}\n{sample}", "x".repeat(512)),
+                name: format!("link\t{sample}"),
+            }],
+            is_error: true,
+            structured_content: None,
+        };
+        let mut saved = None;
+        let shown = render_result_with(
+            &result,
+            &SecretRedactor::with_known_values([]),
+            |bytes, _| {
+                saved = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+                Some("/fixture/reference.json".into())
+            },
+        );
+        let stored = saved.expect("missing reference JSON");
+        assert!(
+            !stored.to_string().contains(&sample),
+            "raw value in saved reference"
+        );
+        assert!(
+            stored["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.contains("[REDACTED:")),
+            "missing marker in saved URI"
+        );
+        assert!(
+            !shown.content.contains(&sample) && shown.content.contains("[REDACTED:"),
+            "unsafe displayed metadata"
+        );
+        assert!(
+            shown.is_error && shown.has_agent_redactions(),
+            "MCP error lost redaction facts"
+        );
+    }
+
+    fn embedded(resources: Vec<serde_json::Value>) -> super::super::McpToolResult {
+        serde_json::from_value(serde_json::json!({
+            "content": resources
+                .into_iter()
+                .map(|resource| serde_json::json!({"type":"resource","resource":resource}))
+                .collect::<Vec<_>>()
+        }))
+        .unwrap()
+    }
+
+    fn render_saved(
+        result: &super::super::McpToolResult,
+        fail_on_call: Option<usize>,
+    ) -> (ToolResult, Vec<(Vec<u8>, String)>) {
+        let mut saved: Vec<(Vec<u8>, String)> = Vec::new();
+        let shown = render_result_with(
+            result,
+            &SecretRedactor::with_known_values([]),
+            |bytes, extension| {
+                saved.push((bytes.to_vec(), extension.to_owned()));
+                (Some(saved.len()) != fail_on_call)
+                    .then(|| format!("/fixture/{}.{extension}", saved.len()).into())
+            },
+        );
+        (shown, saved)
+    }
+
+    #[test]
+    fn detected_embedded_text_points_artifact_at_the_redacted_view_and_keeps_the_original() {
+        let sample = ["gh", "p_", &"d".repeat(36)].concat();
+        let text = format!("before\n{sample}\nafter\n");
+        let blob = [&[0u8, 0xff][..], sample.as_bytes()].concat();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let result = embedded(vec![
+            serde_json::json!({"uri":"file:///a.txt","text":text}),
+            serde_json::json!({"uri":"file:///a.bin","blob":encoded}),
+        ]);
+
+        let (shown, saved) = render_saved(&result, None);
+
+        assert_eq!(
+            saved,
+            vec![
+                (text.clone().into_bytes(), "txt".into()),
+                (
+                    b"before\n[REDACTED:github-token]\nafter\n".to_vec(),
+                    "txt".into()
+                ),
+                (blob, "bin".into()),
+            ]
+        );
+        assert!(
+            shown.content.contains(&format!(
+                "text {} bytes; artifact: /fixture/2.txt; original: /fixture/1.txt;",
+                text.len()
+            )),
+            "the shown reference does not name the view and the original"
+        );
+        assert!(
+            shown
+                .content
+                .contains("binary 42 bytes; artifact: /fixture/3.bin;")
+        );
+        assert!(!shown.content.contains(&sample) && !shown.content.contains(&encoded));
+        assert!(shown.has_agent_redactions() && !shown.agent_body_omitted());
+    }
+
+    #[test]
+    fn undetected_embedded_text_reuses_the_original_without_a_second_copy() {
+        let text = "  plain\r\n{\"keep\": [1,\n 2]}\t\n";
+        let result = embedded(vec![serde_json::json!({"uri":"file:///a.txt","text":text})]);
+
+        let (shown, saved) = render_saved(&result, None);
+
+        assert_eq!(saved, vec![(text.as_bytes().to_vec(), "txt".into())]);
+        assert!(shown.content.contains("; artifact: /fixture/1.txt;"));
+        assert!(!shown.content.contains("original:"));
+        assert!(!shown.has_agent_redactions());
+    }
+
+    #[test]
+    fn embedded_text_failures_never_promote_the_original_to_artifact() {
+        let sample = ["gh", "p_", &"e".repeat(36)].concat();
+        let result = embedded(vec![
+            serde_json::json!({"uri":"file:///a.txt","text":sample}),
+        ]);
+
+        let (lost_original, saved) = render_saved(&result, Some(1));
+        assert_eq!(
+            saved.len(),
+            1,
+            "a view must not be made without an original"
+        );
+        assert!(
+            lost_original
+                .content
+                .contains("text 40 bytes; artifact unavailable;")
+        );
+        assert!(
+            !lost_original.content.contains("original:") && !lost_original.has_agent_redactions()
+        );
+
+        let (lost_view, saved) = render_saved(&result, Some(2));
+        assert_eq!(saved.len(), 2);
+        assert!(
+            lost_view
+                .content
+                .contains("text 40 bytes; text view unavailable; original: /fixture/1.txt;")
+        );
+        assert!(!lost_view.content.contains("artifact:") && lost_view.has_agent_redactions());
+    }
+
+    #[test]
+    fn embedded_text_that_never_reaches_a_fixed_point_keeps_only_the_original() {
+        // A known value inside its own replacement marker never converges.
+        let result = embedded(vec![
+            serde_json::json!({"uri":"file:///a.txt","text":"REDACTED value"}),
+        ]);
+        let mut saved = Vec::new();
+        let shown = render_result_with(
+            &result,
+            &SecretRedactor::with_known_values(["REDACTED".into()]),
+            |bytes, _| {
+                saved.push(bytes.to_vec());
+                Some(format!("/fixture/{}.txt", saved.len()).into())
+            },
+        );
+
+        assert_eq!(saved, vec![b"REDACTED value".to_vec()]);
+        assert!(
+            shown
+                .content
+                .contains("text 14 bytes; text view omitted; original: /fixture/1.txt;")
+        );
+        assert!(!shown.content.contains("artifact:"));
+        assert!(shown.has_agent_redactions() && shown.agent_body_omitted());
+    }
+
+    #[test]
+    fn embedded_text_beyond_the_store_limit_is_not_saved_as_a_partial_original() {
+        let result = embedded(vec![serde_json::json!({
+            "uri":"file:///huge.txt",
+            "text":"x".repeat(crate::output::CAPTURE_BYTES + 1)
+        })]);
+
+        let (shown, saved) = render_saved(&result, None);
+
+        assert!(saved.is_empty());
+        assert!(shown.content.contains("; artifact unavailable;"));
+    }
+
+    #[test]
+    fn embedded_text_view_does_not_use_the_per_result_artifact_budget() {
+        let sample = ["gh", "p_", &"f".repeat(36)].concat();
+        let result = embedded(
+            (0..MAX_MEDIA_ARTIFACTS + 1)
+                .map(|index| serde_json::json!({"uri":format!("file:///{index}"),"text":sample}))
+                .collect(),
+        );
+
+        let (shown, saved) = render_saved(&result, None);
+
+        assert_eq!(saved.len(), 2 * MAX_MEDIA_ARTIFACTS);
+        assert_eq!(shown.content.matches("artifact limit reached").count(), 1);
+        assert_eq!(
+            shown.content.matches("original: /fixture/").count(),
+            MAX_MEDIA_ARTIFACTS
+        );
+    }
+
+    #[test]
+    fn metadata_bounds_decoded_utf8_and_preserves_json_quoting() {
+        let redactor = SecretRedactor::with_known_values([]);
+        let mut notes = ProducerRedactions::default();
+        let exact = format!("{}\u{7}", "x".repeat(511));
+        let quote = serde_json::to_string(&exact).unwrap();
+        assert!(
+            metadata(&exact, &redactor, &mut notes) == quote,
+            "changed exact-boundary metadata"
+        );
+        let prefix = "x".repeat(511);
+        let wide = format!("{prefix}界");
+        let shown = metadata(&wide, &redactor, &mut notes);
+        assert!(
+            shown == format!("\"{prefix}\"…"),
+            "not cut at a decoded UTF-8 boundary"
+        );
+    }
+
+    #[test]
+    fn reference_tracks_artifact_only_redactions_and_skips_omitted_json() {
+        let sample = ["gh", "p_", &"h".repeat(36)].concat();
+        let uri = format!("https://invalid/{}\n{sample}", "x".repeat(512));
+        let name = "plain link";
+        let result = super::super::McpToolResult {
+            content: vec![McpToolContent::ResourceLink {
+                uri: uri.clone(),
+                name: name.into(),
+            }],
+            is_error: false,
+            structured_content: None,
+        };
+        let mut saved = None;
+        let redactor = SecretRedactor::with_known_values([]);
+        let shown = render_result_with(&result, &redactor, |bytes, _| {
+            saved = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+            Some("/fixture/reference.json".into())
+        });
+        let saved = saved.expect("missing reference JSON");
+        assert!(
+            saved["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.contains("[REDACTED:") && !uri.contains(&sample)),
+            "reference URI was not protected"
+        );
+        assert!(
+            shown.has_agent_redactions() && !shown.content.contains("[REDACTED:"),
+            "artifact-only redaction not recorded"
+        );
+
+        let uri = "x".repeat(513);
+        let redactor = SecretRedactor::with_known_values([
+            serde_json::json!({"uri":uri,"name":name}).to_string(),
+        ]);
+        let response = super::super::McpToolResult {
+            content: vec![McpToolContent::ResourceLink {
+                uri,
+                name: name.into(),
+            }],
+            ..result
+        };
+        let omitted = render_result_with(&response, &redactor, |_, _| {
+            panic!("omitted reference called save")
+        });
+        assert!(
+            omitted.has_agent_redactions() && omitted.agent_body_omitted(),
+            "missing omission facts"
+        );
+        assert!(
+            omitted.content.contains("reference artifact omitted")
+                && !omitted.content.contains("artifact:"),
+            "missing omission display or fake path"
+        );
     }
 }

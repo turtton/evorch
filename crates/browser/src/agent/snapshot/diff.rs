@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{Line, MAX_SNAPSHOT_LINES};
+use super::{Line, MAX_SNAPSHOT_LINES, Redaction};
 
 /// Changed lines, with the unchanged lines that hold them as context.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub struct Diff {
     pub changes: usize,
     /// Lines in `text`, context included.
     pub lines: usize,
+    /// What redaction changed in the lines of `text`.
+    pub redaction: Redaction,
 }
 
 #[derive(Clone, Copy)]
@@ -75,11 +77,18 @@ pub fn diff(old: &[Line], new: &[Line]) -> Diff {
             Entry::Same(line) => format!("  {}", indented(line)),
             Entry::Added(line) => format!("+ {}", indented(line)),
             Entry::Removed(line) => format!("- {}", indented(line)),
-            Entry::Changed { old, new } if old.text == new.text => {
+            Entry::Changed { old, new } if old.source == new.source => {
                 format!("~ {} (moved)", indented(new))
             }
-            Entry::Changed { old, new } => format!("~ {} (was: {})", indented(new), old.text),
+            Entry::Changed { old, new } => {
+                out.redaction.merge(old.redaction);
+                format!("~ {} (was: {})", indented(new), old.text)
+            }
         };
+        out.redaction.merge(match entry {
+            Entry::Same(line) | Entry::Added(line) | Entry::Removed(line) => line.redaction,
+            Entry::Changed { new, .. } => new.redaction,
+        });
         out.text.push_str(&line);
         out.text.push('\n');
     }
@@ -111,9 +120,9 @@ fn keys(lines: &[Line]) -> Vec<Key<'_>> {
         .map(|line| match line.node {
             Some(node) => Key::Node(node),
             None => {
-                let count = seen.entry((&line.text, line.depth)).or_default();
+                let count = seen.entry((&line.source, line.depth)).or_default();
                 *count += 1;
-                Key::Text(&line.text, line.depth, *count)
+                Key::Text(&line.source, line.depth, *count)
             }
         })
         .collect()
@@ -196,11 +205,7 @@ mod tests {
     use super::*;
 
     fn line(depth: usize, text: &str, node: Option<i64>) -> Line {
-        Line {
-            depth,
-            text: text.into(),
-            node,
-        }
+        Line::new(depth, text, node)
     }
 
     #[test]

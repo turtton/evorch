@@ -239,7 +239,7 @@ pub(crate) fn delete_role_profile_in_scope(
     crate::save::write_document_in_scope(path, &doc, scope)
 }
 
-/// プロジェクト設定 (`<project>/.evorch/config.toml`) の `role_profile` を設定・削除する。
+/// プロジェクト設定 (`<project>/.agents/evorch/config.toml`) の `role_profile` を設定・削除する。
 ///
 /// `None` と `"default"` はキーを削除する。ディレクトリとファイルは必要なら作成する。
 ///

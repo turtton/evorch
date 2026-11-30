@@ -168,6 +168,7 @@ pub struct ToolExecutor {
     default_cwd: RwLock<Option<std::path::PathBuf>>,
     post_edit_hook: Option<Arc<dyn PostEditHook>>,
     spawn_ledger: Option<sandbox::SpawnLedger>,
+    shell_cpu: Option<sandbox::ShellCpuPlacement>,
     workspace_boundary: RwLock<Option<std::path::PathBuf>>,
     file_boundary: RwLock<Option<sandbox::SandboxBoundary>>,
     file_escalation: RwLock<Option<Arc<dyn crate::tools::shell_escalation::ShellEscalationGate>>>,
@@ -180,7 +181,29 @@ pub struct ToolExecutor {
     host_tools: Vec<Arc<dyn Tool>>,
 }
 
+#[derive(Default)]
+struct DispatchShutdown {
+    closed: std::sync::atomic::AtomicBool,
+    nested: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
 impl ToolExecutor {
+    pub fn close_new_dispatch(bus: &EventBus) {
+        bus.shared_state(DispatchShutdown::default)
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn dispatch_closed(bus: &EventBus) -> bool {
+        bus.get_shared_state::<DispatchShutdown>()
+            .is_some_and(|state| state.closed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    pub fn nested_dispatch_excluded(bus: &EventBus, run: &str) -> bool {
+        bus.get_shared_state::<DispatchShutdown>()
+            .is_some_and(|state| state.nested.lock().unwrap().contains(run))
+    }
+
     /// イベントバスを紐付いた空の実行器を生成する。
     pub fn new(event_bus: Arc<EventBus>) -> Self {
         Self {
@@ -191,6 +214,7 @@ impl ToolExecutor {
             default_cwd: RwLock::new(None),
             post_edit_hook: None,
             spawn_ledger: None,
+            shell_cpu: None,
             workspace_boundary: RwLock::new(None),
             file_boundary: RwLock::new(None),
             file_escalation: RwLock::new(None),
@@ -287,6 +311,7 @@ impl ToolExecutor {
             ),
             post_edit_hook: self.post_edit_hook.clone(),
             spawn_ledger: self.spawn_ledger.clone(),
+            shell_cpu: self.shell_cpu.clone(),
             workspace_boundary: RwLock::new(
                 self.workspace_boundary
                     .read()
@@ -400,6 +425,12 @@ impl ToolExecutor {
             hook.set_spawn_ledger(ledger.clone());
         }
         self.spawn_ledger = Some(ledger);
+        self
+    }
+
+    #[must_use]
+    pub fn with_shell_cpu(mut self, placement: Option<sandbox::ShellCpuPlacement>) -> Self {
+        self.shell_cpu = placement;
         self
     }
 
@@ -964,6 +995,11 @@ impl ToolExecutor {
         call_id: &str,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
+        if Self::dispatch_closed(&self.event_bus) {
+            return Err(ToolError::Io {
+                detail: "core shutdown closed new tool dispatch".into(),
+            });
+        }
         let ctx = ToolExecutionContext {
             call_id: Some(call_id.into()),
             ..ctx.clone()
@@ -982,13 +1018,35 @@ impl ToolExecutor {
         authorized: Option<Action>,
         search_provider: Option<&dyn crate::search::SearchProvider>,
     ) -> Result<ToolResult, ToolError> {
-        let work =
-            self.execute_stamped_inner(ctx, tool_name, call_id, args, authorized, search_provider);
-        if let Some(stamp) = &self.browser_execution {
+        let work = async {
+            if ctx.parent_call_id.is_some() && Self::dispatch_closed(&self.event_bus) {
+                self.exclude_nested_dispatch(ctx);
+                return Err(ToolError::Io {
+                    detail: "core shutdown closed nested tool dispatch".into(),
+                });
+            }
+            self.execute_stamped_inner(ctx, tool_name, call_id, args, authorized, search_provider)
+                .await
+        };
+        let outcome = if let Some(stamp) = &self.browser_execution {
             browser::agent::observation::with_execution_stamp(stamp.clone(), work).await
         } else {
             work.await
+        };
+        if ctx.parent_call_id.is_some() && Self::dispatch_closed(&self.event_bus) {
+            // The parent only joins the JS result, not the provider-facing
+            // child call. It cannot issue a v5 receipt for a nested operation.
+            self.exclude_nested_dispatch(ctx);
         }
+        outcome
+    }
+    fn exclude_nested_dispatch(&self, ctx: &ToolExecutionContext) {
+        self.event_bus
+            .shared_state(DispatchShutdown::default)
+            .nested
+            .lock()
+            .unwrap()
+            .insert(ctx.run_id.clone());
     }
     #[allow(clippy::too_many_arguments)]
     async fn execute_stamped_inner(
@@ -1064,13 +1122,23 @@ impl ToolExecutor {
             self.emit_completed(ctx, tool_name, call_id, Err(&error));
             return Err(error);
         }
-        let outcome = match action {
-            Action::Proceed => {
+        let execute = async |args| {
+            if self.shell_cpu.is_some()
+                && let Some(shell) =
+                    (registered.tool.as_ref() as &dyn std::any::Any).downcast_ref::<Shell>()
+            {
+                shell
+                    .execute_with_cpu(ctx, args, self.shell_cpu.clone())
+                    .await
+            } else {
                 registered
                     .tool
                     .execute_with_search_provider(ctx, args, search_provider)
                     .await
             }
+        };
+        let outcome = match action {
+            Action::Proceed => execute(args).await,
             Action::Deny => {
                 return self.deny(ctx, tool_name, call_id, "policy により拒否されました");
             }
@@ -1094,12 +1162,7 @@ impl ToolExecutor {
                     })
                     .await
                 {
-                    ApprovalOutcome::Approved => {
-                        registered
-                            .tool
-                            .execute_with_search_provider(ctx, args, search_provider)
-                            .await
-                    }
+                    ApprovalOutcome::Approved => execute(args).await,
                     ApprovalOutcome::Denied | ApprovalOutcome::Cancelled => {
                         return self.deny(ctx, tool_name, call_id, "承認要求が拒否されました");
                     }
@@ -1115,10 +1178,7 @@ impl ToolExecutor {
                 }
             }
             Action::AskOnFailure => {
-                let first = registered
-                    .tool
-                    .execute_with_search_provider(ctx, args.clone(), search_provider)
-                    .await;
+                let first = execute(args.clone()).await;
                 if !is_failure(&first) || matches!(first, Err(ToolError::ApprovalShutdown(_))) {
                     first
                 } else if let Some(gate) = &self.gate {
@@ -1140,10 +1200,7 @@ impl ToolExecutor {
                         .await
                     {
                         ApprovalOutcome::Approved => {
-                            let retry = registered
-                                .tool
-                                .execute_with_search_provider(ctx, args, search_provider)
-                                .await;
+                            let retry = execute(args).await;
                             if matches!(retry, Err(ToolError::ApprovalShutdown(_))) {
                                 Ok(first_with_interruption(
                                     first,

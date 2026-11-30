@@ -718,13 +718,19 @@ fn product_that_cannot_start_fails_with_its_exit_and_leaves_nothing() {
         .start()
         .unwrap();
     match product.wait_ready() {
-        Err(LaunchError::Wait(WaitError::Exited(status, stderr))) => {
+        // The stderr in `Exited` is only what the reader had taken when the exit was
+        // seen; the join below is what guarantees the reader has drained.
+        Err(LaunchError::Wait(WaitError::Exited(status, _))) => {
             assert_eq!(status.code(), Some(1));
-            assert!(stderr.contains("usage: evorch-core"), "{stderr}");
         }
         other => panic!("expected an exit before Ready, got {other:?}"),
     }
     let (report, _) = product.finish();
+    assert!(
+        report.stderr.contains("usage: evorch-core"),
+        "{}",
+        report.stderr
+    );
     assert!(report.orphans.is_empty());
     drop(env);
     assert!(footprint.remains().is_empty());

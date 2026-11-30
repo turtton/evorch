@@ -170,7 +170,15 @@ const C_GC: u64 = 24;
 const V85_SCHEMA_FRAMES: u64 = 11;
 // v86 upgrades restart headers and pre-populates the persistent DB identity.
 const V86_RESTART_FRAMES: u64 = 12;
-const MIGRATION_FRAMES: u64 = V86_RESTART_FRAMES
+// v87 adds one index on an empty ledger. Two measured effects, kept apart:
+// - the full v39-to-latest probe writes 867 frames at 100,000 rows where the budget
+//   summed to 863 before v87, so v87 itself adds 4 (VM steps do not follow the rows);
+// - the v81-v85 probe starts from a database whose v87 index the undo chain dropped,
+//   which costs it 1 more frame (49 against the 48 it wrote before).
+const V87_UNDO_START_FRAMES: u64 = 1;
+const V87_INDEX_FRAMES: u64 = 5;
+const MIGRATION_FRAMES: u64 = V87_INDEX_FRAMES
+    + V86_RESTART_FRAMES
     + V85_SCHEMA_FRAMES
     + 8
     + 9
@@ -436,6 +444,7 @@ fn migration_cost(rows: i64) -> (u64, u64) {
              PRAGMA wal_checkpoint(TRUNCATE);",
             undo_v46 = concat!(
                 concat!(
+                    include_str!("../undo/undo_v87.sql"),
                     include_str!("../undo/undo_v86.sql"),
                     include_str!("../undo/undo_v85.sql"),
                     include_str!("../undo/undo_v84.sql"),
@@ -555,6 +564,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
         let observer = Connection::open(&path).unwrap();
         observer
             .execute_batch(concat!(
+                include_str!("../undo/undo_v87.sql"),
                 include_str!("../undo/undo_v86.sql"),
                 include_str!("../undo/undo_v85.sql"),
                 include_str!("../undo/undo_v84.sql"),
@@ -590,7 +600,7 @@ fn recent_schema_has_fixed_cost_for_unrelated_thread_history() {
     let large = cost(100_000);
     println!("v81 through v85: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
     assert!(
-        small.0 > 0 && large.0 <= 29 + 8 + V85_SCHEMA_FRAMES,
+        small.0 > 0 && large.0 <= 29 + 8 + V85_SCHEMA_FRAMES + V87_UNDO_START_FRAMES,
         "bounded empty-schema DDL"
     );
     assert!(small.1 > 0, "profiler must observe DDL");
@@ -622,7 +632,10 @@ fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
         drop(Database::open(&config(&path)).unwrap());
         let observer = Connection::open(&path).unwrap();
         observer
-            .execute_batch(include_str!("../undo/undo_v86.sql"))
+            .execute_batch(concat!(
+                include_str!("../undo/undo_v87.sql"),
+                include_str!("../undo/undo_v86.sql"),
+            ))
             .unwrap();
         observer
             .execute_batch(&format!(

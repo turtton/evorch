@@ -420,10 +420,15 @@ impl ApprovalRegistry {
     /// Order the fence with register/resolve and settle all pending waits.
     /// Nothing awaits or performs storage I/O under the registry lock.
     pub fn fence_for_shutdown(self: &Arc<Self>) -> ApprovalShutdownFence {
+        self.fence_for_shutdown_and_owners().0
+    }
+
+    pub fn fence_for_shutdown_and_owners(self: &Arc<Self>) -> (ApprovalShutdownFence, Vec<String>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owners = Vec::new();
         if !state.shutdown {
             let fenced_at = Instant::now();
             state.shutdown = true;
@@ -435,10 +440,15 @@ impl ApprovalRegistry {
                 .collect();
             for id in pending {
                 self.refresh_at(&mut state, &id, fenced_at);
+                if let Some(entry) = state.entries.get(&id)
+                    && entry.snapshot.state == ApprovalState::Pending
+                {
+                    owners.push(entry.snapshot.run_id.clone());
+                }
                 self.finish(&mut state, &id, ApprovalState::Shutdown, None);
             }
         }
-        ApprovalShutdownFence(Arc::downgrade(self))
+        (ApprovalShutdownFence(Arc::downgrade(self)), owners)
     }
     /// The sole decision ingress. Terminal status takes precedence over a stale
     /// revision. Deadline/owner checks and Pending -> terminal are one CAS lock.

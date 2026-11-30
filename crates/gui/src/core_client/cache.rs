@@ -374,6 +374,11 @@ impl Cache {
     pub fn run_failed(&mut self, run: &str) {
         if self.run_history.contains_key(run) {
             self.run_failed.insert(run.into());
+            // A newest page read again for a failed older read failed too: that older read
+            // is still to be retried.
+            if self.older_loading.remove(run) && matches!(self.run_older.get(run), Some(Some(_))) {
+                self.older_failed.insert(run.into());
+            }
         }
     }
 
@@ -394,6 +399,9 @@ impl Cache {
     /// page is to be asked for so the view shows a root's message: no kept message
     /// shows, an older page exists, and it was not asked for yet.
     pub fn read_older_for_roots(&mut self, thread: &str) -> bool {
+        if self.older_read_failed(thread) {
+            return false;
+        }
         let Some(Some(cursor)) = self.older.get(thread) else {
             return false;
         };
@@ -488,6 +496,7 @@ impl Cache {
         } else {
             self.run_failed.remove(run);
             self.older_failed.remove(run);
+            self.older_loading.remove(run);
         }
     }
 }

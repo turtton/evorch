@@ -690,7 +690,15 @@ impl StorageHandle {
 
     /// Appends to a cross-session stream, retaining daily, event and database limits.
     pub fn append_stream_event(&self, stream_id: &str, event: &Event) -> Result<(), StorageError> {
-        self.request(|reply| Command::AppendStreamEvent(stream_id.into(), event.clone(), reply))
+        let result = self
+            .request(|reply| Command::AppendStreamEvent(stream_id.into(), event.clone(), reply));
+        // The event bridge writes every event of a running core through here, so the commit
+        // observers (the host projection reads the committed rows when woken) hear of it as
+        // they do of `append_event`.
+        if result.is_ok() {
+            self.3.notify();
+        }
+        result
     }
 
     /// Append a complete, guarded note revision of up to 8192 bytes; empty clears it.

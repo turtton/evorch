@@ -12,10 +12,10 @@ use workbench_host::areas::workspace::WorkspaceArea;
 use workbench_host::provenance::local_desktop;
 use workbench_protocol::commands::{CommandReply, CommandResult, ThreadTarget};
 use workbench_protocol::envelope::Provenance;
+use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::{ProjectId as WireProject, RunId, ThreadId as WireThread};
-use workbench_protocol::namespaces::WorkspaceQuery;
-use workbench_protocol::namespaces::WorkspaceReply;
 use workbench_protocol::namespaces::workspace::*;
+use workbench_protocol::namespaces::{WorkspaceEvent, WorkspaceQuery, WorkspaceReply};
 use workbench_protocol::queries::PageRequest;
 use workbench_protocol::wire::Revision;
 use workspace_state::{
@@ -206,6 +206,92 @@ fn title_on_disk(fixture: &Fixture, id: &str) -> Option<String> {
         .iter()
         .find(|t| t.id.to_string() == id)
         .map(|t| t.title.clone())
+}
+
+#[test]
+fn renaming_a_thread_refreshes_the_projection_and_emits_thread_changed() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("repo");
+    let config = base.path().join("config");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let root = root.canonicalize().unwrap();
+    let (runtime, storage) = common::runtime_with_store(base.path());
+    let host = common::host_with_project(&rt, runtime.clone(), &root);
+    let projection = host.projection();
+    storage
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "t1".into(),
+            project_id: Some(common::project().to_string()),
+            project_root: Some(root.to_string_lossy().into_owned()),
+            title: Some("before".into()),
+            ..Default::default()
+        }])
+        .unwrap();
+
+    let sidebar = SidebarStore::new(config.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(ProjectId::new("project-1"), "repo", &root)
+        .unwrap();
+    document.sidebar.threads.push(ThreadRecord::new(
+        ThreadId::new("t1"),
+        ProjectId::new("project-1"),
+        "before",
+    ));
+    document.sidebar.refresh_derived();
+    {
+        let lock = sidebar.lock().unwrap();
+        sidebar.write(&lock, &document).unwrap();
+    }
+
+    let mut subscription = projection
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+    let area = WorkspaceArea::with_store(
+        sidebar,
+        Some(runtime),
+        vec![],
+        Some(projection.source("workspace").unwrap()),
+        |_| false,
+    )
+    .with_mirror(storage.handle());
+    let WorkspaceReply::ThreadDetail(before) = area
+        .query(&WorkspaceQuery::GetThreadDetail(ThreadTarget {
+            thread: wire_thread("t1"),
+        }))
+        .unwrap()
+    else {
+        panic!("thread detail")
+    };
+
+    let applied = applied(result_of(
+        area.command(
+            WorkspaceCommand::RenameThread(RenameThread {
+                thread: wire_thread("t1"),
+                title: "after".into(),
+                expected_revision: before.revision,
+            }),
+            &local_desktop(),
+        )
+        .unwrap(),
+    ));
+    assert!(applied.changed);
+
+    let event = rt
+        .block_on(subscription.recv())
+        .expect("thread update event");
+    let UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) = event.event else {
+        panic!("expected ThreadChanged before the workspace refresh notice, got {event:?}")
+    };
+    assert_eq!(thread.id.as_str(), "t1");
+    assert_eq!(thread.title, "after");
 }
 
 #[derive(Default)]

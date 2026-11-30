@@ -183,12 +183,12 @@ pub(super) fn register(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn record_unconfirmed_launch(inner: &Inner) {
+pub(super) fn record_unconfirmed_launch(inner: &Inner, registered: bool) {
     let mut table = locked(&inner.children);
     let id = ChildId(table.next);
     table.next += 1;
     table.unconfirmed.insert(id);
-    table.stats.registered += 1;
+    table.stats.registered += u64::from(registered);
     table.stats.unconfirmed += 1;
     table.epoch += 1;
     inner.children_activity.send_replace(table.activity());
@@ -289,6 +289,12 @@ impl SpawnLedger {
     }
 
     /// A watch on the live child count; for observers and event-driven waits.
+    ///
+    /// Do not call ledger read methods such as [`Self::child_stats`] while
+    /// holding the `watch::Ref` returned by this receiver's `borrow()`.
+    /// Ledger updates lock the ledger before writing to this watch, so this
+    /// reverses the lock order and can deadlock. Copy or clone the watched
+    /// value, then drop the `Ref` before reading the ledger.
     pub fn watch_children(&self) -> tokio::sync::watch::Receiver<ChildActivity> {
         self.inner.children_activity.subscribe()
     }

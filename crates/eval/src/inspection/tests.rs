@@ -1675,3 +1675,41 @@ fn trials_left_out_of_the_listing_still_count_and_keep_the_cost_partial() {
     assert_eq!((baseline.counted, baseline.planned), (1, 2));
     assert!(baseline.is_partial());
 }
+
+#[test]
+fn a_group_id_is_protected_before_it_is_quoted_into_a_problem() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let root = Dir::open_root(dir.path());
+    let Artifact::Present(root) = root else {
+        panic!("the root did not open");
+    };
+    let shown = match open_group_dir(&root, &format!("x\n{secret}")) {
+        Artifact::Problem(problem) => problem.to_string(),
+        _ => panic!("an unsafe id was accepted"),
+    };
+    let safe = !shown.contains(&secret);
+    assert!(safe, "the problem quoted the credential");
+}
+
+#[test]
+fn an_unsupported_schema_value_is_protected_in_the_problem() {
+    let secret = ["AK", "IA", "ABCDEFGHIJKLMNOP"].concat();
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.group_dir(GROUP)).unwrap();
+    std::fs::write(
+        fixture.group_dir(GROUP).join(GROUP_FILE),
+        serde_json::json!({"schema": format!("v\n{secret}")}).to_string(),
+    )
+    .unwrap();
+    let shown = match fixture.inspector().inspect_group(GROUP, false) {
+        Artifact::Problem(problem) => problem.to_string(),
+        _ => panic!("an unsupported schema was accepted"),
+    };
+    let safe = !shown.contains(&secret);
+    assert!(safe, "the problem quoted the credential");
+    assert!(
+        shown.contains("this reader understands"),
+        "the problem changed"
+    );
+}

@@ -190,13 +190,20 @@ async fn run(cell: &str) -> io::Result<()> {
             let chrome = fixtures::require_absolute_file("CHROME")?;
             let fixture = tls::Fixture::start(false).await?;
             fixtures::trust_ca(&root, &home, &fixture.ca_pem).await?;
+            // The fixture runtime dir has no bus; a dead explicit address can
+            // make Chromium flatten cmdline and defeat exact argv matching.
             command
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .env("EVORCH_EXPIRY_BROWSER", "chromium")
                 .env("EVORCH_EXPIRY_BROWSER_URL", fixture.url())
                 .env("CHROME", chrome);
             served = Some(fixture);
         }
         Engine::Cef => {
+            command.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                test_support::absent_user_bus(&sockets),
+            );
             let real = fixtures::require_absolute_file("EVORCH_RENDERER_EXE")?;
             check(
                 real.with_file_name("evorch-cef-helper").is_file(),
@@ -227,11 +234,11 @@ async fn run(cell: &str) -> io::Result<()> {
         }
     });
     let mut stderr = child.stderr.take().unwrap();
-    let stderr = tokio::spawn(async move {
+    let mut stderr = Some(tokio::spawn(async move {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text).await;
         text
-    });
+    }));
     let marker = root.to_str().unwrap().to_owned();
     let mut marked: Vec<PinnedProcess> = Vec::new();
     let result = async {
@@ -373,7 +380,7 @@ async fn run(cell: &str) -> io::Result<()> {
         )?;
         let status = bounded(EXIT, "worker reap", async { child.wait().await }).await?;
         let text = bounded(EXIT, "worker stderr", async {
-            (&mut { stderr }).await.map_err(io::Error::other)
+            stderr.take().unwrap().await.map_err(io::Error::other)
         })
         .await
         .unwrap_or_default();
@@ -431,5 +438,18 @@ async fn run(cell: &str) -> io::Result<()> {
     }
     let cleanup = tree.cleanup(CLEANUP).await;
     let _ = bounded(EXIT, "worker final reap", async { child.wait().await }).await;
+    if result.is_err()
+        && let Some(stderr) = stderr
+    {
+        match bounded(EXIT, "worker stderr", async {
+            stderr.await.map_err(io::Error::other)
+        })
+        .await
+        {
+            Ok(text) if !text.is_empty() => eprintln!("worker stderr:\n{text}"),
+            Err(error) => eprintln!("{error}"),
+            _ => {}
+        }
+    }
     result.and(cleanup)
 }

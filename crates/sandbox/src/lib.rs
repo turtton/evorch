@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod boundary;
 pub mod bwrap;
 pub mod composition;
+mod cpu_budget;
 pub mod credential;
 pub mod error;
 pub mod exec;
@@ -28,6 +29,7 @@ pub use boundary::{
 };
 pub use bwrap::{BwrapConfig, BwrapSandbox};
 pub use composition::production_sandbox;
+pub use cpu_budget::{ShellCpuBudget, ShellCpuPlacement};
 pub use credential::{
     CredentialStore, FileCredentialStore, Secret, open_default, open_keychain_only,
 };

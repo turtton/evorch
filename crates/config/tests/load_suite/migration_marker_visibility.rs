@@ -51,7 +51,7 @@ fn assert_project_route_warning(route: &str, effort: &str) {
     for file in ["config.toml", "config.d/10-route.toml"] {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
-        let path = project.join(".evorch").join(file);
+        let path = project.join(".agents/evorch").join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -96,7 +96,7 @@ fn project_oracle_effort_route_warning_has_no_internal_markers() {
 fn project_user_key_with_internal_prefix_is_still_reported() {
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("project");
-    let path = project.join(".evorch/config.toml");
+    let path = project.join(".agents/evorch/config.toml");
     // file_overrides is also used by GUI save previews.
     let options = LoadOptions {
         project_dir: Some(project),

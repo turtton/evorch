@@ -405,7 +405,7 @@ impl AgentRuntime {
             .set(raw)
             .map_err(|_| error("fixture builtin catalog already fixed"))
     }
-    fn validated_restart_builtin_catalog(
+    pub(super) fn validated_restart_builtin_catalog(
         &self,
         executor: &::tools::ToolExecutor,
         effective: &[providers::ToolSpec],
@@ -486,6 +486,47 @@ impl AgentRuntime {
         descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
     ) -> Result<(), RuntimeError> {
         self.read_adopted_restart(false)?;
+        let (candidate, catalog, policy) = self.restart_tool_candidate(
+            run,
+            input,
+            config,
+            role,
+            parent,
+            model,
+            mcp,
+            descriptions,
+            None,
+        )?;
+        let evidence =
+            self.prepare_restart_tool_evidence(run, incarnation, &candidate, &catalog, &policy)?;
+        if let Some(boundary) = self.consume_restart_tool_boundary(evidence, candidate.clone())?
+            && boundary.apply(input)? != candidate
+        {
+            return Err(error("tool boundary candidate changed"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn restart_tool_candidate(
+        &self,
+        run: RunId,
+        input: &crate::quiesce::ProviderInput,
+        config: &RunConfig,
+        role: Role,
+        parent: Option<RunId>,
+        model: &Arc<dyn AgentModel>,
+        mcp: Option<&::tools::mcp::types::FrozenMcpSnapshot>,
+        descriptions: Option<&crate::tool_descriptions::FrozenToolDescriptions>,
+        validated_edit: Option<config::EditToolConfig>,
+    ) -> Result<
+        (
+            crate::quiesce::ProviderInput,
+            Vec<providers::ToolSpec>,
+            String,
+        ),
+        RuntimeError,
+    > {
         let project = self.shared.run_project(config);
         let shared = loop_shared(&Arc::downgrade(&self.shared), project.as_deref())
             .ok_or_else(|| error("no runtime"))?;
@@ -533,29 +574,20 @@ impl AgentRuntime {
             },
         );
         // Compare provider-visible tools, not the wider authorized catalog.
-        let effective = crate::edit_tools::preview(
-            model.as_ref(),
-            &run.to_string(),
-            role,
-            config.category.as_deref(),
-            &effective,
-        )?;
+        let effective = match validated_edit {
+            Some(edit) => crate::edit_tools::narrow(&effective, edit),
+            None => crate::edit_tools::preview(
+                model.as_ref(),
+                &run.to_string(),
+                role,
+                config.category.as_deref(),
+                &effective,
+            )?,
+        };
         let catalog = self.validated_restart_builtin_catalog(&shared.executor, &effective)?;
         let mut candidate = input.clone();
         candidate.request.tools = effective;
-        let evidence = self.prepare_restart_tool_evidence(
-            run,
-            incarnation,
-            &candidate,
-            &catalog,
-            &policy_fingerprint(&policy)?,
-        )?;
-        if let Some(boundary) = self.consume_restart_tool_boundary(evidence, candidate.clone())?
-            && boundary.apply(input)? != candidate
-        {
-            return Err(error("tool boundary candidate changed"));
-        }
-        Ok(())
+        Ok((candidate, catalog, policy_fingerprint(&policy)?))
     }
     pub fn persist_restart_tool_snapshot(
         &self,
@@ -788,7 +820,7 @@ pub(super) fn tool_snapshot(
     })
 }
 
-fn wire_tool_snapshot(
+pub(super) fn wire_tool_snapshot(
     input: &crate::quiesce::ProviderInput,
     catalog: &[providers::ToolSpec],
     permissions: &str,
@@ -803,7 +835,7 @@ fn wire_tool_snapshot(
     Ok(snapshot)
 }
 
-fn predecessor_wire_snapshot(
+pub(super) fn predecessor_wire_snapshot(
     mut snapshot: ToolSnapshot,
     input: &crate::quiesce::ProviderInput,
 ) -> Result<ToolSnapshot, RuntimeError> {
