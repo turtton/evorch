@@ -3,14 +3,15 @@
 //! sends only the inherited turn to the model, and choosing the parent, a sibling or the
 //! branch again, also from a second connection, only selects: it never sends a command or
 //! reaches the model. Every wait is on a change the connection reported or on a frame the
-//! screen asked for at once.
+//! screen asked for at once. Also exercises independent answers and reconnect
+//! for a batch of questions using the same desktop/core harness.
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use egui::Key;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{By, Queryable};
+use egui_kittest::kittest::{By, NodeT, Queryable};
 use gui::core_client::{
     CoreClientScreen, Shared,
     connection::{Action, serve},
@@ -18,7 +19,7 @@ use gui::core_client::{
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::commands::Command;
 use workbench_protocol::ids::{ProjectId, ThreadId};
-use workbench_protocol::namespaces::ConversationCommand;
+use workbench_protocol::namespaces::{ConversationCommand, QuestionsCommand};
 use workbench_protocol::views::MessageRole;
 
 const BRANCH: &str = "ここから分岐";
@@ -230,6 +231,35 @@ impl Desktop {
         }
     }
 
+    async fn open_new_chat(&mut self, text: &str) -> (ProjectId, ThreadId) {
+        self.until(|d| d.shows_part("New thread in")).await;
+        self.harness
+            .query_all_by_label_contains("New thread in")
+            .next()
+            .unwrap()
+            .click();
+        self.until(|d| d.shows_part("What should we do in")).await;
+        self.type_message(text).await;
+        self.until(|d| {
+            d.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    Command::Conversation(ConversationCommand::CreateExecution(_))
+                )
+            })
+        })
+        .await;
+        self.commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Conversation(ConversationCommand::CreateExecution(chat)) => {
+                    Some((chat.project.clone(), chat.thread.clone()))
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
     async fn type_message(&mut self, text: &str) {
         self.harness.get_by_label("Message").focus();
         self.harness.run_steps(2);
@@ -394,47 +424,7 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
     let mut desktop = core.desktop(None);
 
     // The parent: three turns, each completed (its boundary reported) before the next.
-    desktop.until(|d| d.shows_part("New thread in")).await;
-    desktop
-        .harness
-        .query_all_by_label_contains("New thread in")
-        .next()
-        .unwrap()
-        .click();
-    desktop
-        .until(|d| d.shows_part("What should we do in"))
-        .await;
-    desktop.type_message("first message").await;
-    desktop
-        .until(|d| {
-            d.commands.iter().any(|command| {
-                matches!(
-                    command,
-                    Command::Conversation(ConversationCommand::CreateExecution(_))
-                )
-            })
-        })
-        .await;
-    let parent = desktop
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            Command::Conversation(ConversationCommand::CreateExecution(chat)) => {
-                Some(chat.thread.clone())
-            }
-            _ => None,
-        })
-        .unwrap();
-    let project = desktop
-        .shared
-        .lock()
-        .unwrap()
-        .cache
-        .projects
-        .keys()
-        .next()
-        .map(|id| ProjectId::new(id.clone()).unwrap())
-        .unwrap();
+    let (project, parent) = desktop.open_new_chat("first message").await;
     assert!(mentions(&model.recv().await.unwrap(), "first message"));
     desktop.until(|d| d.boundaries(&parent).len() == 1).await;
     for (turn, text) in [(2, "second message"), (3, "third message")] {
@@ -527,4 +517,218 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
     );
     assert!(again.commands.is_empty(), "{:?}", again.commands);
     assert!(model.try_recv().is_err(), "reconnecting reached the model");
+}
+
+struct BatchQuestionModel(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);
+
+#[async_trait]
+impl runtime::AgentModel for BatchQuestionModel {
+    async fn complete(
+        &self,
+        _: &runtime::AgentInvocationContext,
+        _: runtime::Role,
+        messages: &[providers::Message],
+        _: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        use providers::{ContentBlock, FinishReason};
+        self.0.send(messages.to_vec()).unwrap();
+        let (content, finish_reason) = if messages.iter().flat_map(|message| &message.content).any(|block| matches!(block, ContentBlock::ToolResult { tool_call_id, .. } if tool_call_id == "ask-pair")) {
+            (ContentBlock::Text { text: "Done for now".into() }, FinishReason::Stop)
+        } else {
+            (ContentBlock::ToolUse {
+                id: "ask-pair".into(), name: "ask_user".into(),
+                input: serde_json::json!({"questions":[
+                    {"title":"Which delivery format?","options":["Plain text", "Rich text"]},
+                    {"title":"Which test scope?","options":["Smoke tests", "Regression tests"]}
+                ]}),
+            }, FinishReason::ToolUse)
+        };
+        Ok(providers::ChatResponse {
+            usage_reported: true,
+            message: providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![content],
+            },
+            usage: Default::default(),
+            finish_reason,
+        })
+    }
+
+    fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
+        "question-model".into()
+    }
+}
+
+impl Desktop {
+    async fn answer_visible_question(&mut self, choice: &str) {
+        self.until(|d| d.shows_part(choice)).await;
+        // The dock may resize as the transcript arrives; address the widget,
+        // not the coordinates from the previous frame.
+        self.harness.get_by_label(choice).click_accesskit();
+        self.flush().await;
+        let submit = self.harness.get_by_label("Send answer");
+        assert!(!submit.accesskit_node().is_disabled());
+        submit.click_accesskit();
+        self.flush().await;
+        assert!(self.commands.iter().any(|command| matches!(command,
+            Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)) if answer.answer == choice
+        )));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnect() {
+    let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::start(Arc::new(BatchQuestionModel(requests))).await;
+    let mut desktop = core.desktop(None);
+
+    let (project, thread) = desktop
+        .open_new_chat("Ask for decisions about formatting and tests")
+        .await;
+
+    desktop
+        .until(|d| {
+            d.shows_part("Which delivery format?") && d.shows_part("1 more question(s) waiting")
+        })
+        .await;
+
+    let (first, second) = {
+        let shared = desktop.shared.lock().unwrap();
+        let by_title = |title| {
+            shared
+                .cache
+                .questions
+                .values()
+                .find(|question| question.title == title)
+                .unwrap()
+                .clone()
+        };
+        (
+            by_title("Which delivery format?"),
+            by_title("Which test scope?"),
+        )
+    };
+    assert_ne!(first.id, second.id);
+    assert!(first.sequence < second.sequence);
+    assert_eq!(first.requester.run, second.requester.run);
+    let run = first.requester.run.as_str().parse().unwrap();
+    let runtime = &core._boot.runtime;
+    let runtime::RunWait::BlockedOnUser(questions) =
+        runtime.wait_or_blocked_on_user(run).await.unwrap()
+    else {
+        panic!("the run finished before either answer");
+    };
+    assert_eq!(
+        questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+        [first.id.as_str(), second.id.as_str()]
+    );
+
+    let initial = model.recv().await.unwrap();
+    let asked = model.recv().await.unwrap();
+    assert_eq!(&asked[..initial.len()], &initial);
+    assert_eq!(
+        asked
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block,
+                providers::ContentBlock::ToolUse { name, .. } if name == "ask_user"
+            ))
+            .count(),
+        1
+    );
+
+    desktop.answer_visible_question("Plain text").await;
+    desktop
+        .until(|d| {
+            d.harness
+                .query_all_by_label("Regression tests")
+                .next()
+                .is_some()
+                && d.shared
+                    .lock()
+                    .unwrap()
+                    .cache
+                    .questions
+                    .get(first.id.as_str())
+                    .is_some_and(|q| q.answer.is_some())
+        })
+        .await;
+    let runtime::RunWait::BlockedOnUser(remaining) =
+        runtime.wait_or_blocked_on_user(run).await.unwrap()
+    else {
+        panic!("the second blocking question was released without its own answer");
+    };
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second.id.as_str());
+
+    desktop.actions.send(Action::Shutdown).await.unwrap();
+
+    let mut again = core.desktop(Some((project, thread)));
+    again
+        .until(|d| {
+            d.harness
+                .query_all_by_label("Regression tests")
+                .next()
+                .is_some()
+        })
+        .await;
+    assert!(
+        again
+            .harness
+            .query_all_by_label("Plain text")
+            .next()
+            .is_none()
+    );
+
+    again.answer_visible_question("Regression tests").await;
+    again
+        .until(|d| {
+            d.harness.query_all_by_label("Send answer").next().is_none()
+                && d.shared
+                    .lock()
+                    .unwrap()
+                    .cache
+                    .questions
+                    .get(second.id.as_str())
+                    .is_some_and(|q| q.answer.is_some())
+        })
+        .await;
+
+    let answers = runtime.user_answers(run).unwrap();
+    assert_eq!(
+        answers
+            .iter()
+            .map(|q| (q.id.as_str(), q.answer.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (first.id.as_str(), Some("Plain text")),
+            (second.id.as_str(), Some("Regression tests")),
+        ]
+    );
+    let sent: Vec<_> = [&desktop, &again]
+        .iter()
+        .flat_map(|d| &d.commands)
+        .filter_map(|command| match command {
+            Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)) => {
+                Some(&answer.question_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [&first.id, &second.id]);
+
+    // The turn after the second reply has the two answer notices appended, not
+    // a replacement of the already-sent tool call and its result.
+
+    loop {
+        let next = model.recv().await.unwrap();
+        assert_eq!(&next[..asked.len()], &asked);
+        if mentions(&next, "Regression tests") {
+            assert!(mentions(&next, "Plain text"));
+            break;
+        }
+    }
+
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
 }

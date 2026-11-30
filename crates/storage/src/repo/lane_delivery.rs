@@ -270,38 +270,53 @@ fn responder_thread(responder: &QuestionResponder) -> Result<Option<&str>, Stora
     }
 }
 
-pub(crate) fn create_question(
+pub(crate) fn create_questions(
     conn: &Connection,
     lane_id: &str,
-    mut question: UserQuestion,
+    mut questions: Vec<UserQuestion>,
     requester: QuestionRequester,
     binding: LaneDeliveryBinding,
     at_ns: i64,
-) -> Result<LaneQuestionCreated, StorageError> {
+) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, StorageError> {
+    use crate::repo::user_questions;
+
     let tx = transaction(conn)?;
     let current = lane(&tx, lane_id)?;
-    if requester.run_id != question.run_id
-        || requester.root_run_id != question.root_run_id
-        || requester.thread_id != current.thread_id
-    {
+    if questions.is_empty() || requester.thread_id != current.thread_id {
         return Err(conflict("requester_mismatch"));
     }
-    if let Some(old) = crate::repo::user_questions::get(&tx, &question.id)? {
-        let route = routing(&tx, &question.id)?.ok_or_else(|| conflict("question_id_reused"))?;
-        if route.lane_id != lane_id
-            || route.requester != requester
-            || old.title != question.title
-            || old.options != question.options
-            || old.blocking != question.blocking
-        {
+    let mut ids = std::collections::HashSet::with_capacity(questions.len());
+    let mut payloads = Vec::with_capacity(questions.len());
+    for question in &mut questions {
+        if requester.run_id != question.run_id || requester.root_run_id != question.root_run_id {
+            return Err(conflict("requester_mismatch"));
+        }
+        if !ids.insert(question.id.clone()) {
             return Err(conflict("question_id_reused"));
         }
-        return Ok(LaneQuestionCreated::Created(Box::new(old)));
+        // An exact replay of an existing question is idempotent and consumes no quota.
+        if let Some(old) = user_questions::get(&tx, &question.id)? {
+            let route =
+                routing(&tx, &question.id)?.ok_or_else(|| conflict("question_id_reused"))?;
+            if route.lane_id != lane_id
+                || route.requester != requester
+                || old.title != question.title
+                || old.options != question.options
+                || old.blocking != question.blocking
+            {
+                return Err(conflict("question_id_reused"));
+            }
+            *question = old;
+            payloads.push(None);
+        } else {
+            question.responder = None;
+            question.routing_revision = 0;
+            question.management_revision = None;
+            payloads.push(Some(user_questions::prepare(question)?));
+        }
     }
-    question.responder = None;
-    question.routing_revision = 0;
-    question.management_revision = None;
-    match crate::repo::user_questions::create(&tx, &question) {
+    match user_questions::check_capacity(&tx, &requester.run_id, payloads.iter().flatten().count())
+    {
         Ok(()) => (),
         Err(StorageError::QuestionCapacity(capacity)) => {
             let previous: Option<String> = tx.query_row(
@@ -314,13 +329,13 @@ pub(crate) fn create_question(
                 .map(parse::<QuestionCapacityBlocked>)
                 .transpose()?
                 .unwrap_or(QuestionCapacityBlocked {
-                    requester_run_id: question.run_id.clone(),
+                    requester_run_id: requester.run_id.clone(),
                     capacity,
                     attempts: 0,
                     first_at_ns: at_ns,
                     last_at_ns: at_ns,
                 });
-            diagnostic.requester_run_id = question.run_id.clone();
+            diagnostic.requester_run_id = requester.run_id.clone();
             diagnostic.capacity = capacity;
             diagnostic.attempts = diagnostic.attempts.saturating_add(1);
             diagnostic.last_at_ns = at_ns;
@@ -333,16 +348,36 @@ pub(crate) fn create_question(
         }
         Err(error) => return Err(error),
     }
+    let responder = binding.responder(current.policy, current.lead_thread_id.as_deref());
+    for (question, payload) in questions.iter_mut().zip(payloads) {
+        if let Some(payload) = payload {
+            user_questions::insert(&tx, question, &payload)?;
+            insert_question_route(&tx, &current, question, &requester, &responder, at_ns)?;
+        }
+    }
+    tx.commit()?;
+    Ok(LaneQuestionCreated::Created(questions))
+}
+
+fn insert_question_route(
+    conn: &Connection,
+    current: &crate::lanes::LaneRecord,
+    question: &mut UserQuestion,
+    requester: &QuestionRequester,
+    responder: &QuestionResponder,
+    at_ns: i64,
+) -> Result<(), StorageError> {
+    let lane_id = &current.lane_id;
     let route = QuestionRouting {
         question_id: question.id.clone(),
-        lane_id: lane_id.into(),
-        requester,
-        responder: binding.responder(current.policy, current.lead_thread_id.as_deref()),
+        lane_id: lane_id.clone(),
+        requester: requester.clone(),
+        responder: responder.clone(),
         management_revision: current.management_revision,
         routing_revision: 1,
     };
-    tx.execute("INSERT INTO lane_question_routes(question_id,lane_id,requester_run_id,requester_root_run_id,requester_thread_id,responder_thread_id,management_revision,routing_revision,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![route.question_id,lane_id,route.requester.run_id,route.requester.root_run_id,route.requester.thread_id,responder_thread(&route.responder)?,route.management_revision,route.routing_revision,json(&route)?])?;
-    project(&mut question, &route);
+    conn.execute("INSERT INTO lane_question_routes(question_id,lane_id,requester_run_id,requester_root_run_id,requester_thread_id,responder_thread_id,management_revision,routing_revision,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![route.question_id,lane_id,route.requester.run_id,route.requester.root_run_id,route.requester.thread_id,responder_thread(&route.responder)?,route.management_revision,route.routing_revision,json(&route)?])?;
+    project(question, &route);
     // Raw UTF-8 limits do not bound JSON escaping. A successfully created
     // question must fit the first slot of a lane_questions page; rejecting here
     // rolls back the question and route before an outbox notice can be queued.
@@ -355,15 +390,15 @@ pub(crate) fn create_question(
     {
         return Err(conflict("question_exceeds_page_bytes"));
     }
-    save_projection(&tx, &question)?;
+    save_projection(conn, question)?;
     if let QuestionResponder::Lead { thread_id } = &route.responder {
         enqueue(
-            &tx,
+            conn,
             LaneNotification {
                 notification_id: String::new(),
-                lane_id: lane_id.into(),
+                lane_id: lane_id.clone(),
                 management_revision: route.management_revision,
-                source_thread_id: current.thread_id,
+                source_thread_id: current.thread_id.clone(),
                 destination_thread_id: thread_id.clone(),
                 kind: LaneNotificationKind::Question {
                     question_id: question.id.clone(),
@@ -374,8 +409,7 @@ pub(crate) fn create_question(
             },
         )?;
     }
-    tx.commit()?;
-    Ok(LaneQuestionCreated::Created(Box::new(question)))
+    Ok(())
 }
 
 pub(crate) fn mutate_question(

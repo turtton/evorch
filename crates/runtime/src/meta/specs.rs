@@ -304,11 +304,20 @@ pub(super) fn submit_lesson_review(name: &str) -> ToolSpec {
 }
 
 pub(super) fn ask_user(name: &str) -> ToolSpec {
+    use super::questions::{MAX_OPTION_BYTES, MAX_OPTIONS, MAX_QUESTIONS, MAX_TITLE_BYTES};
     object_spec(
         name,
-        "Ask a focused scope question and return {question_id, status:pending, blocking, delivery} immediately. For a subagent this asks its Orchestrator parent. An attached lane root asks its lead only when durable delivery is bound; other root questions ask the user. Follow the returned delivery field. Answers clarify the task and never grant execution permissions. title is required (1-2048 UTF-8 bytes); options is optional (up to 3 nonempty choices, each up to 256 UTF-8 bytes). blocking defaults to true: finish is refused until required answers arrive and are observed in a subsequent model turn. Continue independent work while the question is pending; answers are injected automatically, so do not poll for progress. Unknown arguments, invalid sizes, unavailable storage, a requester that already has 32 unanswered questions is rejected (answering frees a slot). Capacity returns status=question_capacity_blocked without creating a question; do not automatically retry.",
-        json!({"title":{"type":"string","minLength":1,"maxLength":2048},"options":{"type":"array","maxItems":3,"items":{"type":"string","minLength":1,"maxLength":256}},"blocking":{"type":"boolean","default":true}}),
-        &["title"],
+        "Ask focused scope questions in one call. All are created together and answered separately. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically.",
+        json!({"questions":{"type":"array","minItems":1,"maxItems":MAX_QUESTIONS,"items":{
+            "type":"object",
+            "properties":{
+                "title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes."},
+                "options":{"type":"array","maxItems":MAX_OPTIONS,"items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES,"description":"Nonblank; up to 256 UTF-8 bytes."}},
+                "blocking":{"type":"boolean","default":true}
+            },
+            "required":["title"],"additionalProperties":false
+        }}}),
+        &["questions"],
         true,
     )
 }

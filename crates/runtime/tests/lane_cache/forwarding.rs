@@ -167,7 +167,7 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
         call(
             "child-ask",
             "ask_user",
-            json!({"title":"scope decision?","blocking":false}),
+            json!({"questions":[{"title":"scope decision?","blocking":false}]}),
         ),
         text_response("independent work observed").with_gate(initial_gate.clone()),
         text_response("independent work observed").with_gate(initial_gate.clone()),
@@ -194,7 +194,10 @@ async fn child_forward_answer_nudge_ready_verify_close_are_append_only() {
     h.runtime.wait(child).await.unwrap();
     through_lane_requests(&mut h.receiver, &mut events, initial_start, lane, 2).await;
     let asked = result(&h, "child-ask");
-    let id = asked["question_id"].as_str().unwrap().to_owned();
+    let id = asked["questions"][0]["question_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let before = h.runtime.user_question(&id).unwrap().unwrap();
     input(
         &mut h,

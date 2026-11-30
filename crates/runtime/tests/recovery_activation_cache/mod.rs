@@ -5,6 +5,7 @@ use runtime::{AgentModel, CurrentRecoveryAuthority};
 use std::collections::BTreeMap;
 
 mod apply_patch_description;
+mod ask_user_schema;
 mod category_schema;
 mod child_completion;
 mod lane_send_schema;
@@ -29,6 +30,8 @@ enum SchemaCase {
     OutputAttachments,
     OutputAttachmentsUnchanged,
     QuestionListing,
+    AskUser,
+    AskUserUnchanged,
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
@@ -292,6 +295,7 @@ async fn recover_case(
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
+    let ask_user = matches!(schema_case, SchemaCase::AskUser);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
@@ -311,6 +315,7 @@ async fn recover_case(
         || wait_schema
         || output_attachments
         || question_listing
+        || ask_user
         || lane_send
         || categories
         || apply_patch_description_change
@@ -323,6 +328,7 @@ async fn recover_case(
             SchemaCase::LaneSendUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ChildCompletionUnchanged
+                | SchemaCase::AskUserUnchanged
         );
     let mut script = if tools_case {
         vec![
@@ -355,6 +361,9 @@ async fn recover_case(
     }
     if question_listing {
         script.insert(0, question_listing_schema::legacy_call());
+    }
+    if ask_user {
+        script.insert(0, ask_user_schema::legacy_call());
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
@@ -425,6 +434,7 @@ async fn recover_case(
             plan: plan_schema,
             output_attachments,
             question_listing,
+            ask_user,
             lane_send,
             categories,
             wait_liveness,
@@ -715,6 +725,7 @@ async fn recover_case(
             || wait_liveness
             || child_completion
             || question_listing
+            || ask_user
             || lane_send
             || categories
             || shell_poll
@@ -788,6 +799,7 @@ async fn recover_case(
                 || wait_liveness
                 || child_completion
                 || question_listing
+                || ask_user
                 || lane_send
                 || categories
                 || shell_poll
@@ -1100,6 +1112,20 @@ async fn recover_case(
     }
     if question_listing {
         question_listing_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if ask_user {
+        ask_user_schema::assert_transition(
             h.wire,
             &requests,
             after_index,

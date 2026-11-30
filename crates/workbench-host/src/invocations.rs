@@ -808,7 +808,7 @@ mod tests {
                 ContentBlock::ToolUse {
                     id: "ask".into(),
                     name: "ask_user".into(),
-                    input: serde_json::json!({"title": "Which one?", "blocking": true}),
+                    input: serde_json::json!({"questions":[{"title": "Which one?", "blocking": true}]}),
                 },
                 FinishReason::ToolUse,
             )),

@@ -286,8 +286,8 @@ pub(super) fn run_writer_with_index(
                 record_event_failure(&mut state, &result);
                 let _ = reply.send(result);
             }
-            Ok(Command::CreateUserQuestion(question, reply)) => {
-                let result = crate::repo::user_questions::create(&state.conn, &question);
+            Ok(Command::CreateUserQuestions(questions, reply)) => {
+                let result = crate::repo::user_questions::create_batch(&state.conn, &questions);
                 let _ = reply.send(result);
             }
             Ok(Command::BindUserQuestions(source, target, ids, reply)) => {

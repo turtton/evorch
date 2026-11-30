@@ -141,12 +141,15 @@ mod tests {
 
     #[test]
     fn empty_values_of_another_type_are_left_for_validation_to_reject() {
-        let ask = json!({"title":"t","blocking":""});
+        let ask = json!({"questions":[{"title":"t","blocking":""}]});
         let ask_out = normalized("ask_user", ask.clone());
         assert_eq!(ask_out, ask);
         let validator = jsonschema::validator_for(&tool_spec("ask_user").input_schema).unwrap();
         assert!(!validator.is_valid(&ask_out));
-        assert!(validator.is_valid(&normalized("ask_user", json!({"title":"t","options":[]}))));
+        assert!(validator.is_valid(&normalized(
+            "ask_user",
+            json!({"questions":[{"title":"t","options":[]}]})
+        )));
 
         let mut brief = json!({
             "objective":"o","inputs":[],"deliverables":[],"acceptance_criteria":[],

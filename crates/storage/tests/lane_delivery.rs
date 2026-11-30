@@ -256,13 +256,14 @@ fn unbound_and_legacy_questions_stay_user_routed_without_retroactive_reports() {
 fn question_route_and_outbox_roll_back_together() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
-    f.sql().execute_batch("CREATE TRIGGER fail_notice BEFORE INSERT ON lane_notifications BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    // Fail after the first question is fully written, not at prevalidation.
+    f.sql().execute_batch("CREATE TRIGGER fail_second_notice BEFORE INSERT ON lane_notifications WHEN (SELECT COUNT(*) FROM lane_notifications) = 1 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     let q = question(1, 0);
     let error = f
         .h()
-        .create_lane_question(
+        .create_lane_questions(
             "lane-1".into(),
-            q.clone(),
+            vec![q.clone(), question(1, 1)],
             QuestionRequester {
                 run_id: q.run_id,
                 root_run_id: q.root_run_id,
@@ -281,6 +282,43 @@ fn question_route_and_outbox_roll_back_together() {
     ] {
         assert_eq!(f.count(table), 0, "{table}");
     }
+}
+
+#[test]
+fn concurrent_question_batches_do_not_split_or_exceed_the_inherited_quota() {
+    let f = Fixture::new();
+    let inherited = question(2, 0);
+    f.h().create_user_question(&inherited).unwrap();
+    f.h()
+        .bind_user_questions("run-2", "run-1", &[inherited.id])
+        .unwrap();
+    f.h()
+        .create_user_questions((0..29).map(|n| question(1, n)).collect())
+        .unwrap();
+
+    let barrier = std::sync::Barrier::new(2);
+    let submit = |start| {
+        let h = f.h();
+        barrier.wait();
+        h.create_user_questions(vec![question(1, start + 1), question(1, start)])
+    };
+    let (left, right) = std::thread::scope(|threads| {
+        let left = threads.spawn(|| submit(30));
+        let right = threads.spawn(|| submit(32));
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let start = match (left, right) {
+        (Ok(()), Err(StorageError::QuestionCapacity(QuestionCapacity::Requester))) => 30,
+        (Err(StorageError::QuestionCapacity(QuestionCapacity::Requester)), Ok(())) => 32,
+        other => panic!("one full batch must win: {other:?}"),
+    };
+    let stored = Database::open(&f.config)
+        .unwrap()
+        .user_questions_for_run("run-1")
+        .unwrap();
+    assert_eq!(stored.len(), 32);
+    assert_eq!(stored[30].id, question(1, start + 1).id);
+    assert_eq!(stored[31].id, question(1, start).id);
 }
 #[test]
 fn report_semantics_deduplicate_summary_and_sequence_but_not_revision_or_episode() {
@@ -848,9 +886,35 @@ fn lead_inbox_exceeds_32_without_inheritance_and_pages_all_40() {
 fn capacity_boundaries_are_typed_and_diagnostic_is_bounded() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
-    for q in 0..32 {
+    for q in 0..31 {
         f.create(1, q, LaneDeliveryBinding::Bound);
     }
+    let blocked = f
+        .h()
+        .create_lane_questions(
+            "lane-1".into(),
+            vec![question(1, 31), question(1, 32)],
+            QuestionRequester {
+                run_id: "run-1".into(),
+                root_run_id: "run-1".into(),
+                thread_id: "thread-1".into(),
+            },
+            LaneDeliveryBinding::Bound,
+            2,
+        )
+        .unwrap();
+    let LaneQuestionCreated::CapacityBlocked(blocked) = blocked else {
+        panic!("two questions must not fit in the one remaining slot");
+    };
+    assert_eq!(blocked.attempts, 1);
+    for table in [
+        "user_questions",
+        "lane_question_routes",
+        "lane_notifications",
+    ] {
+        assert_eq!(f.count(table), 31, "{table}");
+    }
+    f.create(1, 31, LaneDeliveryBinding::Bound);
     assert!(matches!(
         f.h().create_user_question(&question(1, 33)),
         Err(StorageError::QuestionCapacity(QuestionCapacity::Requester))
@@ -868,7 +932,7 @@ fn capacity_boundaries_are_typed_and_diagnostic_is_bounded() {
             .unwrap()
             .unwrap()
             .attempts,
-        4
+        5
     );
     // There is no workbench-wide cap: other requesters are unaffected by a full one,
     // however many unanswered questions exist overall.

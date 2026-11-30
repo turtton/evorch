@@ -266,7 +266,7 @@ async fn a_run_blocked_on_its_own_question_retains_until_answered() {
         providers::ContentBlock::ToolUse {
             id: "blocking-question".into(),
             name: "ask_user".into(),
-            input: serde_json::json!({"title": "Which scope?", "blocking": true}),
+            input: serde_json::json!({"questions":[{"title": "Which scope?", "blocking": true}]}),
         },
     );
     let responder = tokio::spawn({

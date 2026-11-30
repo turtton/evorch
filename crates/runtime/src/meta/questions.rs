@@ -50,47 +50,68 @@ pub(super) struct AnswerSubagentQuestionArgs {
     question_id: String,
     answer: String,
 }
+pub(super) const MAX_QUESTIONS: usize = 5;
+pub(super) const MAX_TITLE_BYTES: usize = 2048;
+pub(super) const MAX_OPTIONS: usize = 3;
+pub(super) const MAX_OPTION_BYTES: usize = 256;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AskArgs {
-    title: String,
-    #[serde(default)]
-    options: Vec<String>,
-    #[serde(default = "blocking_default")]
-    blocking: bool,
+    questions: Vec<crate::runtime::questions::QuestionPrompt>,
 }
-fn blocking_default() -> bool {
-    true
+
+fn parse_batch(input: serde_json::Value) -> Result<AskArgs, String> {
+    let args = parse::<AskArgs>(input)?;
+    if !(1..=MAX_QUESTIONS).contains(&args.questions.len()) {
+        return Err(format!("questions must contain 1..={MAX_QUESTIONS} items"));
+    }
+    for (i, question) in args.questions.iter().enumerate() {
+        let index = i + 1;
+        if question.title.trim().is_empty() || question.title.len() > MAX_TITLE_BYTES {
+            return Err(format!(
+                "question {index}: title must be nonblank and at most {MAX_TITLE_BYTES} UTF-8 bytes"
+            ));
+        }
+        if question.options.len() > MAX_OPTIONS
+            || question
+                .options
+                .iter()
+                .any(|option| option.trim().is_empty() || option.len() > MAX_OPTION_BYTES)
+        {
+            return Err(format!(
+                "question {index}: at most {MAX_OPTIONS} choices, each nonblank and at most {MAX_OPTION_BYTES} UTF-8 bytes"
+            ));
+        }
+    }
+    Ok(args)
 }
+
 pub(super) fn ask_user(
     state: &LoopState,
     runtime: &AgentRuntime,
     input: serde_json::Value,
 ) -> DispatchResult {
-    let args = match parse::<AskArgs>(input) {
+    let args = match parse_batch(input) {
         Ok(a) => a,
         Err(e) => return error(e),
     };
-    match runtime.request_user_question_outcome(
-        state.caller_run_id(),
-        args.title,
-        args.options,
-        args.blocking,
-    ) {
-        Ok(storage::lane_delivery::LaneQuestionCreated::Created(q)) => {
-            let delivery = if matches!(
-                q.responder,
-                Some(event_bus::lane::QuestionResponder::Lead { .. })
-            ) {
-                "Your lane lead will answer or route this question to the user. Continue independent work; do not poll."
-            } else if q.run_id == q.root_run_id {
-                "The user can answer at a turn boundary. Continue independent work; do not poll."
-            } else {
-                "Your Orchestrator parent will answer or ask the user. Continue independent work; do not poll."
-            };
-            serialize(
-                &serde_json::json!({"question_id":q.id,"status":"pending","blocking":q.blocking,"delivery":delivery}),
-            )
+    match runtime.request_user_questions(state.caller_run_id(), args.questions) {
+        Ok(storage::lane_delivery::LaneQuestionCreated::Created(questions)) => {
+            let results: Vec<_> = questions.iter().map(|q| {
+                let delivery = if matches!(
+                    q.responder,
+                    Some(event_bus::lane::QuestionResponder::Lead { .. })
+                ) {
+                    "Your lane lead will answer or route this question to the user."
+                } else if q.run_id == q.root_run_id {
+                    "The user can answer at a turn boundary."
+                } else {
+                    "Your Orchestrator parent will answer or ask the user."
+                };
+                serde_json::json!({"question_id":q.id,"status":"pending","blocking":q.blocking,"delivery":delivery})
+            }).collect();
+            serialize(&serde_json::json!({"questions":results}))
         }
         Ok(storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(diagnostic)) => {
             serialize(&serde_json::json!({
@@ -183,5 +204,56 @@ pub(super) async fn answer_subagent_question(
     {
         Ok(question) => serialize(&question),
         Err(e) => error(e),
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_five_questions_at_the_byte_limits_and_defaults_to_blocking() {
+        let title = "界".repeat(682) + "ab";
+        let option = "界".repeat(85) + "a";
+        let args = parse_batch(json!({"questions": [
+            {"title": title, "options": [option, "B", "C"]},
+            {"title": "2", "options": []},
+            {"title": "3", "blocking": false},
+            {"title": "4"},
+            {"title": "5"}
+        ]}))
+        .unwrap();
+        assert_eq!(args.questions.len(), 5);
+        assert_eq!(args.questions[0].title.len(), 2048);
+        assert_eq!(args.questions[0].options[0].len(), 256);
+        assert!(args.questions[0].blocking);
+        assert!(!args.questions[2].blocking);
+    }
+
+    #[test]
+    fn rejects_old_form_invalid_counts_and_invalid_fields_in_any_question() {
+        for input in [
+            json!({"title":"Old form","options":[],"blocking":false}),
+            json!({"questions":[]}),
+            json!({"questions": vec![json!({"title":"Q"}); 6]}),
+            json!({"questions":[{"title":"Q"}],"extra":true}),
+        ] {
+            assert!(parse_batch(input.clone()).is_err(), "accepted {input}");
+        }
+        for invalid in [
+            json!({"title":" \u{3000}"}),
+            json!({"title":"界".repeat(683)}),
+            json!({"title":"Q","options":["界".repeat(86)]}),
+            json!({"title":"Q","options":["A", "B", "C", "D"]}),
+            json!({"title":"Q","options":[" \t"]}),
+            json!({"title":"Q","extra":true}),
+            json!({"title":"Q","blocking":""}),
+        ] {
+            assert!(
+                parse_batch(json!({"questions":[{"title":"valid"}, invalid]})).is_err(),
+                "accepted {invalid}"
+            );
+        }
     }
 }

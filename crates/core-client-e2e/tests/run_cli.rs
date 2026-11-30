@@ -100,11 +100,11 @@ impl AgentModel for Model {
                 ContentBlock::ToolUse {
                     id: "ask-1".into(),
                     name: "ask_user".into(),
-                    input: serde_json::json!({
+                    input: serde_json::json!({"questions":[{
                         "title": "Which format?",
                         "options": ["JSON", "YAML"],
                         "blocking": true
-                    }),
+                    }]}),
                 },
                 FinishReason::ToolUse,
             )

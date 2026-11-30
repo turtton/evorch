@@ -15,7 +15,7 @@ fn ask() -> providers::ChatResponse {
     tool_response(
         "ask",
         "ask_user",
-        serde_json::json!({"title":"Required scope"}),
+        serde_json::json!({"questions":[{"title":"Required scope"}]}),
     )
 }
 fn escalate() -> providers::ChatResponse {

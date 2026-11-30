@@ -238,7 +238,7 @@ async fn bound_question_wakes_lead_and_agent_answer_wakes_lane_without_user_perm
         ContentBlock::ToolUse {
             id: "ask-bound".into(),
             name: "ask_user".into(),
-            input: serde_json::json!({"title":"Which task scope?","blocking":false}),
+            input: serde_json::json!({"questions":[{"title":"Which task scope?","blocking":false}]}),
         },
     );
     f.runtime

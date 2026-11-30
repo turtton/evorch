@@ -113,7 +113,7 @@ enum Command {
     SaveThreadStartState(crate::thread_start::ThreadStartState, ReplyTx<bool>),
     SaveEvalSample(crate::eval_sample::EvalSample, ReplyTx),
     DeleteEvalSample(String, ReplyTx<bool>),
-    CreateUserQuestion(event_bus::UserQuestion, ReplyTx),
+    CreateUserQuestions(Vec<event_bus::UserQuestion>, ReplyTx),
     BindUserQuestions(String, String, Vec<String>, ReplyTx),
     AnswerUserQuestion(
         String,
@@ -614,7 +614,15 @@ impl StorageHandle {
         &self,
         question: &event_bus::UserQuestion,
     ) -> Result<(), StorageError> {
-        self.request(|reply| Command::CreateUserQuestion(question.clone(), reply))
+        self.create_user_questions(vec![question.clone()])
+    }
+
+    /// Insert a requester's questions in input order, or insert none.
+    pub fn create_user_questions(
+        &self,
+        questions: Vec<event_bus::UserQuestion>,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::CreateUserQuestions(questions, reply))
     }
     /// Link explicitly selected questions from a prior run to its continuation.
     pub fn bind_user_questions(

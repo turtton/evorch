@@ -55,7 +55,7 @@ async fn fixture_with_role(
                 Ok(tool_response(
                     "question",
                     "ask_user",
-                    serde_json::json!({"title":"Which implementation?","blocking":blocking}),
+                    serde_json::json!({"questions":[{"title":"Which implementation?","blocking":blocking}]}),
                 )),
                 Ok(text_response(
                     "Independent work completed",

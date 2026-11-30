@@ -42,34 +42,53 @@ impl runtime::lane_delivery::LaneDeliveryHost for Host {
         100
     }
 }
-async fn bound_question(
+async fn bound_question_pair(
     h: &mut Harness,
     lane: RunId,
-    id: &str,
     events: &mut Vec<Event>,
-) -> UserQuestion {
+) -> [UserQuestion; 2] {
     input(
         h,
         lane,
         "ask the managing lead",
         vec![
-            call(id, "ask_user", json!({"title":id,"blocking":false})),
+            call(
+                "bound-pair",
+                "ask_user",
+                json!({"questions":[
+                    {"title":"question-cache-agent","blocking":false},
+                    {"title":"question-cache-human","blocking":false}
+                ]}),
+            ),
             text_response("asked bound"),
         ],
         events,
     )
     .await;
-    let response = result(h, id);
-    let question = h
-        .runtime
-        .user_question(response["question_id"].as_str().unwrap())
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        question.responder,
-        Some(QuestionResponder::Lead { .. })
-    ));
-    question
+    let response = result(h, "bound-pair");
+    let results = response["questions"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let questions = std::array::from_fn(|i| {
+        let entry = &results[i];
+        assert_eq!(entry["status"], "pending");
+        assert_eq!(entry["blocking"], false);
+        assert!(entry["delivery"].as_str().unwrap().contains("lane lead"));
+        let question = h
+            .runtime
+            .user_question(entry["question_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            question.responder,
+            Some(QuestionResponder::Lead {
+                thread_id: "lead".into()
+            })
+        );
+        question
+    });
+    assert_eq!(questions[0].title, "question-cache-agent");
+    assert_eq!(questions[1].title, "question-cache-human");
+    questions
 }
 fn answer_input(q: &UserQuestion, operation: &str, action: Value) -> Value {
     json!({"question_id":q.id,"management_revision":q.management_revision.unwrap(),
@@ -128,7 +147,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
             call(
                 "unbound",
                 "ask_user",
-                json!({"title":"unbound?","blocking":false}),
+                json!({"questions":[{"title":"unbound?","blocking":false}]}),
             ),
             text_response("asked"),
         ],
@@ -136,6 +155,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
     )
     .await;
     let unbound = result(&h, "unbound");
+    let unbound = &unbound["questions"][0];
     assert_eq!(unbound["status"], "pending");
     assert!(unbound["delivery"].as_str().unwrap().contains("user"));
     let template = h
@@ -159,8 +179,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
         .bind_lane_delivery_host(host.clone())
         .unwrap()
         .abort();
-    let answered = bound_question(&mut h, lane, "question-cache-agent", &mut events).await;
-    let routed = bound_question(&mut h, lane, "question-cache-human", &mut events).await;
+    let [answered, routed] = bound_question_pair(&mut h, lane, &mut events).await;
     // The lead receives both durable questions as one bounded append. Saved
     // answers remain held on the explicitly stopped lane until user resumption.
     h.runtime.stop(lane, runtime::StopScope::SelfOnly).unwrap();
@@ -450,7 +469,7 @@ async fn ask_user_capacity_returns_a_bounded_success_without_retry() {
         )
         .unwrap();
     let mut events = through_phase(&mut h.receiver, lead, AgentRunPhase::Waiting).await;
-    for i in 0..32 {
+    for i in 0..31 {
         h.runtime
             .request_user_question(lead, format!("question {i}?"), vec![], false)
             .unwrap();
@@ -458,9 +477,13 @@ async fn ask_user_capacity_returns_a_bounded_success_without_retry() {
     input(
         &mut h,
         lead,
-        "ask one more",
+        "ask two more",
         vec![
-            call("capacity", "ask_user", json!({"title":"excess?"})),
+            call(
+                "capacity",
+                "ask_user",
+                json!({"questions":[{"title":"fits alone?"},{"title":"excess?"}]}),
+            ),
             text_response("capacity understood, no retry"),
         ],
         &mut events,
@@ -470,9 +493,10 @@ async fn ask_user_capacity_returns_a_bounded_success_without_retry() {
     assert_eq!(blocked["status"], "question_capacity_blocked");
     assert_eq!(blocked["limit"], 32);
     assert_eq!(blocked["retry_automatically"], false);
+    assert!(blocked.get("questions").is_none());
     assert!(blocked.get("question_id").is_none());
     assert!(blocked.to_string().len() < 512);
-    assert_eq!(h.runtime.user_answers(lead).unwrap().len(), 32);
+    assert_eq!(h.runtime.user_answers(lead).unwrap().len(), 31);
     let requests = lead_requests(&h, Wire::ChatCompletions);
     assert_eq!(requests.len(), 3);
     for pair in requests.windows(2) {

@@ -1204,7 +1204,11 @@ async fn inherited_question_answer_preserves_each_runs_wire_prefix_after_escalat
     };
     let mut harness = harness(
         vec![
-            call("ask", "ask_user", json!({"title":"Required scope"})),
+            call(
+                "ask",
+                "ask_user",
+                json!({"questions":[{"title":"Required scope"}]}),
+            ),
             call(
                 "handoff",
                 "handoff_to_lane",
@@ -1312,7 +1316,7 @@ async fn answering_a_completed_child_preserves_its_wire_prefix() {
                 0,
                 "child-question",
                 "ask_user",
-                [json!({"title":"Which scope?", "blocking":false}).to_string()],
+                [json!({"questions":[{"title":"Which scope?", "blocking":false}]}).to_string()],
             ),
             text_response("Completed the independent investigation"),
             read_response(0),

@@ -531,7 +531,7 @@ async fn blocking_question_and_refused_finish_do_not_interrupt() {
     f.add(run);
     f.respond(Action::Tool(
         "ask_user",
-        json!({"title":"choose","blocking":true}),
+        json!({"questions":[{"title":"choose","blocking":true}]}),
     ));
     f.model.entered.notified().await;
     assert_eq!(

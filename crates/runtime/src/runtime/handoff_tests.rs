@@ -419,7 +419,7 @@ impl crate::AgentModel for RepeatedHandoffModel {
                     providers::ContentBlock::ToolUse {
                         id: format!("question-{call}"),
                         name: "ask_user".into(),
-                        input: serde_json::json!({"title":format!("decision-{call}"),"blocking":false}),
+                        input: serde_json::json!({"questions":[{"title":format!("decision-{call}"),"blocking":false}]}),
                     },
                     providers::FinishReason::ToolUse,
                 )

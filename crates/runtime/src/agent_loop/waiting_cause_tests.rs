@@ -122,7 +122,7 @@ async fn an_unanswered_nonblocking_question_makes_the_boundary_a_plain_input_bou
     let asked = crate::meta::dispatch(
         &mut state,
         "ask_user",
-        serde_json::json!({"title":"later","blocking":false}),
+        serde_json::json!({"questions":[{"title":"later","blocking":false}]}),
     )
     .await;
     assert!(!asked.result.is_error, "{:?}", asked.result.content);

@@ -346,7 +346,7 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
         tool(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"Which task scope?","blocking":false}),
+            serde_json::json!({"questions":[{"title":"Which task scope?","blocking":false}]}),
         ),
         "ask the managing lead",
     );
