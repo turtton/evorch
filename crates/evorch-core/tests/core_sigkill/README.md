@@ -128,10 +128,17 @@ entry also proves the bind-before-logging exclusion. CLI is an actual build
 from this source; its SHA256 is recorded separately from release core.
 
 Daemonized strace (-D -ff --decode-pids=pidns) is independent evidence and never kills tracees. -ff writes one log per TID, so the no-spawn check follows every thread of the worker (thread ids are mapped from the tracee namespace to the host by --decode-pids=pidns, followed through nested CLONE_THREAD clones, exited threads included): thread-creating clones are allowed, while fork, vfork and process-creating clone/clone3 are violations in any thread. An execve after the initial exec is also rejected in the leader and, best effort, in other threads. Detecting a *successful* exec in a non-leader thread is a follow-up: strace splits it into `execve(... <pid changed to ...>` and `<... execve resumed>) = 0`, which this check does not join. The acceptance criterion is that no new process is created. The negative control observer_trace_thread runs a real strace of a process whose only thread forks a short-lived child and requires rejection; a thread-only process is accepted.
-It records group SIGKILL before root wait4 and rejects later group signals.
+It requires group SIGKILL before a `wait4` that successfully returns the root
+PID, and rejects later group signals. The guard's raw trace is emitted before
+validation so a failed assertion still leaves the trace in the CI evidence.
+`observer_trace_reap` exercises failed, incomplete and successful waits and
+checks that the evidence is emitted even when validation fails.
 For `shell_pty`, after READY the controller duplicates the core's existing PTY
 master with `pidfd_getfd`, matching its slave to the live guard target's stdin
-by device/inode. It keeps that master until target pidfd death and tracer exit,
+by device/inode. A candidate closed or reused after its `fdinfo` read does
+not end the search; the `observer_pty_fd_close` and `observer_pty_fd_reuse`
+controls inject each change at the duplication boundary. The controller
+keeps the matched master until target pidfd death and tracer exit,
 then checks the reap order and the absence of forwarded SIGHUP. No terminal
 input or signal is injected. Closing the last master at core SIGKILL would
 otherwise send HUP/CONT to the guard, which forwards HUP to bwrap concurrently
