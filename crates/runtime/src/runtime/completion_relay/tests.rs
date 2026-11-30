@@ -368,7 +368,7 @@ async fn background_completion_survives_full_parent_mailbox() {
                 child,
                 parent,
                 AgentMessageKind::Send,
-                &index.to_string(),
+                index.to_string(),
                 None,
             )
             .unwrap();
