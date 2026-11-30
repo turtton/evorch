@@ -1961,13 +1961,23 @@ fn a_reread_after_losing_the_operation_on_reconnect_does_not_allow_deleting_the_
     }
 }
 
-// Given: routes that a role names explicitly, that only a role's own name reaches, and that
-//        nothing uses
+fn delete_prompt_in(screen: &mut Harness<'static, Screen>, key: &str) -> String {
+    let model = &settings(screen)
+        .modal
+        .as_ref()
+        .and_then(|modal| modal.routing.as_ref())
+        .expect("seeded")
+        .model;
+    super::routing::delete_prompt_of(model, key)
+}
+
+// Given: routes that a role names explicitly in the settings file, that only a role's own name
+//        reaches, and that nothing uses there
 // When: the deletion of each is asked for
-// Then: the confirmation says what the core will do: refuse the first as an unknown route, and
-//       delete the others (the second leaving that role without a route)
+// Then: the confirmation says what the file shown here holds and that the core's refusal depends
+//       on the effective settings (drop-ins included), never that it will or will not refuse
 #[test]
-fn the_delete_confirmation_matches_what_the_core_does() {
+fn the_delete_confirmation_does_not_claim_more_than_the_settings_file_shows() {
     let mut screen = loaded_with(DOCUMENT, None);
     let mut view = bindings_view('a');
     let mut planner = view_route("planner", vec![candidate("local", None, ModelKind::Chat)]);
@@ -1978,26 +1988,94 @@ fn the_delete_confirmation_matches_what_the_core_does() {
     for (route, said) in [
         (
             "fast",
-            "Delete route fast? The core refuses to delete a route that roles name explicitly (unknown route): Explorer. Point them at another route first.",
+            "Delete route fast? In the settings file, Explorer name it explicitly: if the effective settings (config.d included) still do, the core refuses to delete it (unknown route).",
         ),
         (
             "planner",
-            "Delete route planner? No role names it explicitly, but Planner reach it by their own name and will have no route.",
+            "Delete route planner? In the settings file no role names it explicitly, but Planner reach it by their own name and will have no route. Other settings files (config.d) are not checked here",
         ),
-        ("slow", "Delete route slow? Nothing uses it."),
+        (
+            "slow",
+            "Delete route slow? In the settings file nothing uses it. Other settings files (config.d) are not checked here",
+        ),
     ] {
-        let model = &settings(&mut screen)
-            .modal
-            .as_ref()
-            .and_then(|modal| modal.routing.as_ref())
-            .expect("seeded")
-            .model;
-        assert_eq!(super::routing::delete_prompt_of(model, route), said);
+        let prompt = delete_prompt_in(&mut screen, route);
+        assert!(prompt.starts_with(said), "{prompt}");
+        assert!(prompt.contains("config.d"), "{prompt}");
+        assert!(!prompt.contains("Nothing uses it"), "{prompt}");
         open_route(&mut screen, route);
         click(&mut screen, &format!("Delete route {route}"));
         screen.get_by_label("Delete route");
         click(&mut screen, "Cancel");
     }
+}
+
+// Given: a saved route renamed in the draft and not saved
+// When: its deletion is asked for and confirmed
+// Then: the confirmation names the saved route, which is what is sent and checked, and says the
+//       typed name is not used
+#[test]
+fn the_delete_confirmation_names_the_saved_route_not_an_unsaved_rename() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    open_route(&mut screen, "fast");
+    click(&mut screen, "Rename route fast");
+    type_into(&mut screen, "Logical model name", "faster");
+    click(&mut screen, "Accept name");
+    let prompt = delete_prompt_in(&mut screen, "fast");
+    assert!(
+        prompt.starts_with("Delete route fast? (the unsaved name faster is not used)"),
+        "{prompt}"
+    );
+    click(&mut screen, "Delete route faster");
+    click(&mut screen, "Delete route");
+    let SettingsCommand::DeleteRoute(sent) = typed_save(&mut screen) else {
+        panic!("a route deletion was expected");
+    };
+    assert_eq!(sent.name, "fast");
+}
+
+// Given: a Re-read whose refresh was sent, and a reconnect before its end was seen
+// When: asking the core about that operation is refused for a reason other than NotFound
+// Then: the footer shows that reason, not only the general warning
+#[test]
+fn a_reread_whose_operation_cannot_be_asked_about_shows_the_core_error() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_modal(&mut screen, "Routing");
+    add_route(&mut screen, "slow");
+    click(&mut screen, "Save routing");
+    let save = typed_save(&mut screen);
+    end(&mut screen, &save, OperationState::Ready);
+    let (tag, _) = view_query(&asked(&mut screen)).unwrap();
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Query(Err(FeatureError::new("the query failed"))),
+    );
+    click(&mut screen, "Re-read settings");
+    let refresh = typed_save(&mut screen);
+    screen.state_mut().feature.reset();
+    for action in asked(&mut screen) {
+        match query_of(&action) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => {
+                answer(&mut screen, action.tag, snapshot_reply('e', DOCUMENT, None));
+            }
+            Query::Settings(SettingsQuery::GetSettingsOperation { operation_id }) => {
+                assert_eq!(operation_id, refresh.operation_id());
+                answer(
+                    &mut screen,
+                    action.tag,
+                    FeatureReply::Query(Err(
+                        FeatureError::new("the core is stopping").with_code(ErrorCode::Busy)
+                    )),
+                );
+            }
+            other => panic!("unexpected query {other:?}"),
+        }
+    }
+    screen.get_by_label_contains("the core is stopping");
+    screen.get_by_label_contains(UNCONFIRMED);
+    assert!(!disabled(&screen, "Re-read settings"));
 }
 
 #[test]

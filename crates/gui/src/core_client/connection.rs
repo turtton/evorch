@@ -1557,10 +1557,11 @@ mod tests {
     }
 
     // Given: a core that never answers the binding reads
-    // When: more of them time out than the client has in-flight slots
-    // Then: every one still times out on its own, none is refused for want of a slot
+    // When: as many of them time out as the connection allows unanswered, and one more is made
+    // Then: each of the first times out on its own, and the one more ends the connection, which
+    //       the usual reconnect replaces, instead of waiting for slots that nothing will free
     #[tokio::test(start_paused = true)]
-    async fn timed_out_binding_reads_do_not_use_up_the_in_flight_slots() {
+    async fn binding_reads_the_core_never_answers_end_the_connection_at_its_limit() {
         let (client, mut core) = connect().await;
         let slots = client.server_hello().limits.max_in_flight_requests;
         let query = Query::Settings(
@@ -1568,27 +1569,28 @@ mod tests {
                 profile: None,
             },
         );
-        for _ in 0..=slots {
-            let mut read = tokio::spawn({
+        for _ in 0..slots {
+            let read = tokio::spawn({
                 let client = client.clone();
                 let query = query.clone();
                 async move { feature_query(&client, query).await }
             });
-            tokio::select! {
-                biased;
-                request = core.recv_request() => {
-                    request.unwrap();
-                }
-                outcome = &mut read => {
-                    panic!("the read ended before it was sent: {:?}", outcome.unwrap().unwrap_err().message);
-                }
-            }
+            core.recv_request().await.unwrap();
             tokio::time::advance(BINDING_VIEW_TIMEOUT).await;
             assert_eq!(
                 read.await.unwrap().unwrap_err().message,
                 "The settings view request timed out."
             );
         }
+        assert_eq!(
+            client.connection_state(),
+            workbench_client::ConnectionState::Connected
+        );
+        assert!(feature_query(&client, query).await.is_err());
+        assert_eq!(
+            client.connection_state(),
+            workbench_client::ConnectionState::Closed(TransportError::Disconnected)
+        );
     }
 
     #[tokio::test]

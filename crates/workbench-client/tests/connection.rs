@@ -493,55 +493,82 @@ async fn dropping_a_request_future_does_not_cancel_the_request() {
     assert_eq!(client.connection_state(), ConnectionState::Connected);
 }
 
-// Given: every in-flight slot held by queries whose callers gave up (the futures were dropped)
-//        and the core has answered none of them
-// When: another query is made
-// Then: it is queued and answered, the abandoned queries were still sent, and a late answer to
-//       one of them neither closes the connection nor reaches anybody
+fn status_reply() -> ReplyResult {
+    ok(ReplyPayload::Query(QueryReply::Lifecycle(
+        LifecycleReply::CoreStatus(status()),
+    )))
+}
+
+// Given: a connection at its limit of two unanswered requests, one of them a query nobody waits for
+// When: another query is made, then the core answers the abandoned one late
+// Then: the new query is refused while two are unanswered and is sent only once a slot is free,
+//       so the core never sees more unanswered requests than the limit; the late answer is
+//       accepted, and a second answer to the same request is still a violation
 #[tokio::test]
-async fn a_query_whose_caller_gave_up_frees_its_slot_but_its_late_reply_is_accepted() {
+async fn an_abandoned_query_counts_as_unanswered_until_the_core_answers() {
     let (client, mut server) = connected_with(server_hello(limits(2))).await;
-    let mut first = Box::pin(client.query(status_query()));
-    let mut second = Box::pin(client.query(status_query()));
-    poll_once(&mut first).await;
-    poll_once(&mut second).await;
-    drop(first);
-    drop(second);
+    let mut abandoned = Box::pin(client.query(status_query()));
+    let mut waited_on = Box::pin(client.query(status_query()));
+    poll_once(&mut abandoned).await;
+    poll_once(&mut waited_on).await;
+    drop(abandoned);
 
-    let mut third = Box::pin(client.query(status_query()));
-    let polled = std::future::poll_fn(|cx| {
-        std::task::Poll::Ready(std::future::Future::poll(third.as_mut(), cx))
-    })
-    .await;
-    assert!(
-        polled.is_pending(),
-        "the slots of the abandoned queries were not freed: {polled:?}"
+    let first = server.recv_request().await.unwrap();
+    let second = server.recv_request().await.unwrap();
+    assert_eq!(
+        client.query(status_query()).await,
+        Err(ClientError::Transport(TransportError::QueueFull)),
+        "two requests are still unanswered"
     );
+    assert_eq!(client.connection_state(), ConnectionState::Connected);
 
-    let status = || {
-        ok(ReplyPayload::Query(QueryReply::Lifecycle(
-            LifecycleReply::CoreStatus(status()),
-        )))
-    };
-    let abandoned = [
-        server.recv_request().await.unwrap(),
-        server.recv_request().await.unwrap(),
-    ];
-    let wanted = server.recv_request().await.unwrap();
-    server.reply(&wanted.request_id, status());
-    third.await.unwrap();
+    server.reply(&first.request_id, status_reply());
+    server.reply(&second.request_id, status_reply());
+    waited_on.await.unwrap();
+    let later = tokio::spawn({
+        let client = client.clone();
+        async move { client.query(status_query()).await }
+    });
+    let sent = server.recv_request().await.unwrap();
+    assert!(sent.request_id != first.request_id && sent.request_id != second.request_id);
+    server.reply(&sent.request_id, status_reply());
+    later.await.unwrap().unwrap();
 
-    // The late answers to the abandoned queries are tolerated, once each.
-    for request in &abandoned {
-        server.reply(&request.request_id, status());
-    }
     barrier(&client, &mut server).await;
     assert_eq!(client.connection_state(), ConnectionState::Connected);
-    server.reply(&abandoned[0].request_id, status());
+    server.reply(&first.request_id, status_reply());
     assert!(
         matches!(client.closed().await, TransportError::ProtocolViolation(_)),
         "a second answer to the same request is still a violation"
     );
+}
+
+// Given: every unanswered request is a query nobody waits for, at the negotiated limit
+// When: another request is made
+// Then: the request is refused and the connection is closed (the usual reconnect recovers); the
+//       abandoned queries are not sent again
+#[tokio::test]
+async fn a_connection_held_full_by_abandoned_queries_is_closed_for_the_reconnect_to_recover() {
+    let (client, mut server) = connected_with(server_hello(limits(2))).await;
+    for _ in 0..2 {
+        let mut query = Box::pin(client.query(status_query()));
+        poll_once(&mut query).await;
+        drop(query);
+    }
+    let sent = [
+        server.recv_request().await.unwrap(),
+        server.recv_request().await.unwrap(),
+    ];
+    assert_eq!(
+        client.query(status_query()).await,
+        Err(ClientError::Transport(TransportError::Disconnected))
+    );
+    assert_eq!(client.closed().await, TransportError::Disconnected);
+    assert_eq!(
+        client.query(status_query()).await,
+        Err(ClientError::Transport(TransportError::Disconnected))
+    );
+    assert_ne!(sent[0].request_id, sent[1].request_id);
 }
 
 // --- losing the connection ---------------------------------------------------

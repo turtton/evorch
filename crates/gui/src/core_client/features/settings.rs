@@ -382,7 +382,7 @@ impl SettingsFeature {
     /// the draft is kept as it is, and the snapshot is read again (a draft
     /// made from a revision the file has left is then offered a re-read, not
     /// replaced).
-    fn operation_lost(&mut self, id: &OperationId) {
+    fn operation_lost(&mut self, id: &OperationId, asked_failure: Option<&str>) {
         if !self.operations.contains_key(id) {
             return;
         }
@@ -403,7 +403,12 @@ impl SettingsFeature {
         if let Some(modal) = &mut self.modal {
             modal.refresh_ended(
                 id,
-                Some("The result of the re-read could not be confirmed (the core may have restarted).".into()),
+                Some(match asked_failure {
+                    Some(error) => {
+                        format!("The result of the re-read could not be asked for: {error}")
+                    }
+                    None => "The result of the re-read could not be confirmed (the core may have restarted).".into(),
+                }),
             );
         }
         self.drop_login_after(id);
@@ -788,11 +793,13 @@ impl Feature for SettingsFeature {
                     self.operation_update(view);
                 }
                 Ok(_) => {}
-                Err(error) if error.code == Some(ErrorCode::NotFound) => self.operation_lost(&id),
+                Err(error) if error.code == Some(ErrorCode::NotFound) => {
+                    self.operation_lost(&id, None)
+                }
                 Err(error) => {
                     // Nothing asks for this operation again, so it is not left holding the
                     // modal busy until a reconnect.
-                    self.operation_lost(&id);
+                    self.operation_lost(&id, Some(&error.message));
                     self.status = format!("{} {}", self.status, error.message);
                 }
             },

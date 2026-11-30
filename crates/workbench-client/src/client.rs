@@ -29,10 +29,6 @@ use workbench_protocol::wire::Nonce;
 /// Longest client id: request ids are `<client id>.<number>` and ids are capped at 128 bytes.
 const MAX_CLIENT_ID_BYTES: usize = 96;
 
-/// How many queries whose caller stopped waiting are remembered, so that their late replies
-/// are told apart from stray ones.
-const MAX_ABANDONED_QUERIES: usize = 1024;
-
 /// How to introduce this client to a core.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -109,8 +105,8 @@ struct Pending {
     /// The writer has begun handing this request's frame to the transport, so
     /// the core may have received it.
     started: bool,
-    /// A query whose caller gave up. It is still sent and its late reply is
-    /// accepted and dropped, but it no longer holds an in-flight slot.
+    /// A query whose caller gave up. It is still sent, still counts as unanswered
+    /// against the negotiated limit, and its late reply is accepted and dropped.
     abandoned: bool,
     waiter: Option<Waiter>,
 }
@@ -123,7 +119,7 @@ struct Outgoing {
 #[derive(Default)]
 struct State {
     pending: HashMap<RequestId, Pending>,
-    /// Abandoned queries, oldest first: the ones in `pending` marked `abandoned`.
+    /// Abandoned queries still pending: the ones in `pending` marked `abandoned`.
     abandoned: VecDeque<RequestId>,
     subscriptions: HashMap<SubscriptionId, SubscriptionEntry>,
     closed: Option<TransportError>,
@@ -202,7 +198,21 @@ impl Shared {
         if let Some(reason) = &state.closed {
             return Err(reason_for_new_request(reason).into());
         }
-        if state.pending.len() - state.abandoned.len() >= limits.max_in_flight_requests as usize {
+        if state.pending.len() >= limits.max_in_flight_requests as usize {
+            // Every unanswered request is one nobody waits for any more: the core is
+            // not answering, and no reply can ever free a slot for this caller. The
+            // connection is closed so that the usual reconnect recovers; nothing is
+            // resent, and no command is in flight to lose its outcome.
+            let stuck = state.abandoned.len() >= limits.max_in_flight_requests as usize;
+            drop(state);
+            if stuck {
+                tracing::warn!(
+                    limit = limits.max_in_flight_requests,
+                    "every in-flight request was given up on and none is answered; closing the connection"
+                );
+                self.close(TransportError::Disconnected);
+                return Err(TransportError::Disconnected.into());
+            }
             return Err(TransportError::QueueFull.into());
         }
         let number = self.counter.fetch_add(1, Ordering::Relaxed);
@@ -242,11 +252,11 @@ impl Shared {
         Ok((request_id, receiver))
     }
 
-    /// The caller of a query stopped waiting for it. The request stays known, so
-    /// that its late reply is not mistaken for a stray one, but it stops holding
-    /// an in-flight slot: a core that never answers must not use the slots up.
-    /// Only a bounded number of such requests is remembered; the oldest is
-    /// forgotten first.
+    /// The caller of a query stopped waiting for it. The request stays pending
+    /// until the core answers or the connection closes, so that the negotiated
+    /// limit on unanswered requests still holds and its late reply is not
+    /// mistaken for a stray one. `submit` ends a connection on which nothing but
+    /// such requests is left and the limit is reached.
     fn abandon(&self, request_id: &RequestId) {
         let mut state = self.lock();
         let Some(pending) = state.pending.get_mut(request_id) else {
@@ -257,11 +267,6 @@ impl Shared {
         }
         pending.abandoned = true;
         state.abandoned.push_back(request_id.clone());
-        if state.abandoned.len() > MAX_ABANDONED_QUERIES
-            && let Some(oldest) = state.abandoned.pop_front()
-        {
-            state.pending.remove(&oldest);
-        }
     }
 
     fn mark_started(&self, request_id: &RequestId) -> bool {

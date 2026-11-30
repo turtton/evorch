@@ -192,23 +192,31 @@ impl RouteInfo {
     }
 }
 
-/// What the deletion confirmation says. The core refuses to delete a route a role names
-/// explicitly (an unknown route); a route only reached by a role's own name goes, and that role
-/// then has no route.
+/// What the deletion confirmation says. The references listed are those of the settings file
+/// shown here; the core also checks the drop-ins (`config.d`), so whether it refuses is stated
+/// as a condition, never as a fact. The route named is the saved one the deletion is sent for,
+/// not a name typed and not yet saved.
 fn delete_prompt(info: &RouteInfo) -> String {
-    let name = &info.name;
+    const DROP_INS: &str = "Other settings files (config.d) are not checked here: the core refuses to delete a route that any role still names explicitly (unknown route).";
+    let target = if info.new { &info.name } else { &info.key };
+    let renamed = if !info.new && info.name != info.key {
+        format!(" (the unsaved name {} is not used)", info.name)
+    } else {
+        String::new()
+    };
+    let head = format!("Delete route {target}?{renamed}");
     if !info.users.is_empty() {
         format!(
-            "Delete route {name}? The core refuses to delete a route that roles name explicitly (unknown route): {}. Point them at another route first.",
+            "{head} In the settings file, {} name it explicitly: if the effective settings (config.d included) still do, the core refuses to delete it (unknown route). Point them at another route first.",
             info.users.join(", ")
         )
     } else if !info.implicit_users.is_empty() {
         format!(
-            "Delete route {name}? No role names it explicitly, but {} reach it by their own name and will have no route.",
+            "{head} In the settings file no role names it explicitly, but {} reach it by their own name and will have no route. {DROP_INS}",
             info.implicit_users.join(", ")
         )
     } else {
-        format!("Delete route {name}? Nothing uses it.")
+        format!("{head} In the settings file nothing uses it. {DROP_INS}")
     }
 }
 
