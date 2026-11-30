@@ -52,6 +52,16 @@ impl Database {
         Ok(Self { conn })
     }
 
+    /// Run the real migration prefix without applying subsequent migrations.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn migrate_fixture_to(config: &StorageConfig, version: u32) -> Result<(), StorageError> {
+        let conn = Connection::open(&config.db_path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        pragma_init(&conn)?;
+        crate::migrations::apply_up_to(&conn, version)
+    }
+
     /// メモリ上のデータベースを開き、接続設定と移行を適用します。
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;

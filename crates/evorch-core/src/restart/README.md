@@ -153,9 +153,21 @@ evidence and archived-Waiting retention use this scoped gate. Activation and
 claim reconstruction repeat current capability/catalog checks. Before a claim,
 FULL activation or passive retention, the writer also checks the live intents,
 snapshot headers and inputs of every pending component in the same transaction.
-A matching Prepared claim accounts for its own revision increment; Stop or
-other stale evidence quarantines the whole remaining cut, not just its component.
-Already disposed components can legitimately have changed their old intents.
+This is a defensive recheck: storage v88 invalidates an adopted cold TX and
+quarantines its remaining pending components in the **same write** as a
+persistent change to its predecessor evidence. A later release cannot erase
+the verdict. Already activated or passively retained components have consumed
+that evidence; permission and tool mismatches still affect only one component.
+
+| Writer entrance | Table and observed transition (migration `v88.sql`) | Exception or earlier fence |
+|---|---|---|
+| Save/Retire/Stop unregistered, Recovery Stop, snapshot-bundled intent, startup intent cleanup | `resume_intents`: insertion, deletion or revision advance (payload/incarnation writes automatically advance it) | Exact Prepared reservation; successful activation marks the component consumed before writing its successor intent. |
+| Online retention confirmation; offline retention finalization | Shared `write_tombstones` → `run_tombstones`: insertion | Both admission checks hold uncompleted restart evidence before the shared write. The trigger still fences a tombstone at that write boundary. |
+| Recovery claim release | `recovery_claims`: Prepared → Released with a changed or absent reserved intent | A healthy release is allowed; a preceding Stop has already invalidated the TX, and no later disposition clears that verdict. |
+| Manifest replacement, legacy discard, retention graph erasure | `recovery_manifests`: superseded or deleted | FULL activation and passive retention mark their component consumed before superseding; non-cold transactions keep their prior triggers. |
+| Snapshot save, restore-state CAS/invalidation, maintenance/reclaim | `run_contexts`: header inserted/deleted or header revision changed | Only unconsumed predecessor evidence is fenced. |
+| Receipt settlement (transition, reconcile or mark unknown), retention reclaim | `host_input_receipts`: captured `Accepted` follow-up leaves Accepted or is deleted | New and unrelated receipt IDs do not change the cut. |
+
 The writer permits executable recovery of an archived-at-capture Waiting root
 only with a newer, currently unarchived thread in the same authority scope.
 Passive archive publication follows durable CAS/readback, with no executable
@@ -164,8 +176,10 @@ in place.
 Cold never sets `has_planned_restart_handoff()`; physical handoff, planned boot
 progress and learning restoration keep their planned-only gates.
 
-The proof/lease types and readback are memory-only additions: restart, snapshot,
-storage and protocol formats do not change. Product blanket cold quarantine and
+The proof/lease types and readback are memory-only additions. Storage schema
+v88 adds the triggers without changing stored restart/snapshot payloads or the
+protocol. Planned exec's peer must support the running storage schema.
+Product blanket cold quarantine and
 signal handling remain unchanged, and only tests obtain cold adoption authority.
 Product startup ordering, notifications, ordinary-chat tools alignment, signal/
 internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to

@@ -759,11 +759,11 @@ fn prepare_claim(
             .map(|(_, new)| new)
             .filter(|new| !new.is_empty() && *new != &m.incarnation)
             .ok_or_else(|| invalid("missing new recovery incarnation"))?;
+        conn.execute("INSERT INTO recovery_claim_members(claim_id,run_id,old_incarnation,reserved_revision,new_incarnation) VALUES(?1,?2,?3,?4,?5)",params![request.claim_id,m.run_id,m.incarnation,m.intent_revision+1,new])?;
         let changed=conn.execute("UPDATE resume_intents SET revision=revision+1 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",params![m.run_id,m.incarnation,m.intent_revision])?;
         if changed != 1 {
             return Err(invalid("recovery claim CAS conflict"));
         }
-        conn.execute("INSERT INTO recovery_claim_members(claim_id,run_id,old_incarnation,reserved_revision,new_incarnation) VALUES(?1,?2,?3,?4,?5)",params![request.claim_id,m.run_id,m.incarnation,m.intent_revision+1,new])?;
     }
     claim(conn, &request.claim_id)
 }

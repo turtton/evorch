@@ -404,87 +404,216 @@ async fn cold_activation_rechecks_current_authority_without_publishing_a_task() 
     );
 }
 
-#[tokio::test]
-async fn cold_full_activation_rejects_the_whole_pending_cut_after_prepared_sibling_stop() {
-    for stop in [false, true] {
-        let mut f = ColdFixture::new();
-        let a = f.old.start();
-        let b = f.old.start();
-        let tx = f
-            .capture_runs(
-                BTreeMap::from([(a, ResumePolicy::CoreOwned), (b, ResumePolicy::CoreOwned)]),
-                "siblings",
-            )
-            .await;
-        let seal = f.seal_capture(tx);
-        let boot = f.boot(&f.runtime, 2);
-        f.runtime.adopt_clean_restart(boot, seal).unwrap();
-        let plan = f.runtime.recovery_plan().unwrap();
-        assert_eq!(plan.components.len(), 2);
-        let prepare = |run| {
-            let component = plan.components.iter().find(|c| c.runs == [run]).unwrap();
-            let (startup, root) = f.startup();
-            f.runtime
-                .prepare_component(component, startup, &root)
-                .unwrap()
-        };
-        let a_claim = prepare(a);
-        let mut b_claim = prepare(b);
-        f.runtime
-            .restore_relations_and_continuations(&mut b_claim)
-            .unwrap();
-        let reservation = f
+#[derive(Clone, Copy, Debug)]
+enum SiblingWrite {
+    None,
+    HealthyRelease,
+    Stop,
+    StopThenRelease,
+    Terminal,
+    Tombstone,
+    ManifestSupersede,
+    ManifestDelete,
+    SnapshotHeader,
+    FollowUp,
+}
+
+async fn exercise_sibling_write(write: SiblingWrite) {
+    let mut f = ColdFixture::new();
+    let a = f.old.start();
+    let b = f.old.start();
+    let follow_up = "captured-follow-up";
+    if matches!(write, SiblingWrite::SnapshotHeader | SiblingWrite::FollowUp) {
+        f.old.runtime.begin_clean_stop().unwrap();
+        f.old
             .runtime
-            .reserve_automatic_activation(&b_claim.claim().manifest_id)
+            .send_user_input(a, "queued".into(), Some(follow_up.into()))
             .unwrap();
-        if stop {
+    }
+    let tx = f
+        .capture_runs(
+            BTreeMap::from([(a, ResumePolicy::CoreOwned), (b, ResumePolicy::CoreOwned)]),
+            "siblings",
+        )
+        .await;
+    let a_member = tx
+        .expected
+        .iter()
+        .find(|m| m.run_id == a.to_string())
+        .unwrap();
+    if matches!(write, SiblingWrite::SnapshotHeader | SiblingWrite::FollowUp) {
+        assert!(a_member.clean_snapshot_header_revision.is_some());
+        assert_eq!(a_member.pending_follow_up_ids, [follow_up]);
+    }
+    let seal = f.seal_capture(tx);
+    let boot = f.boot(&f.runtime, 2);
+    f.runtime.adopt_clean_restart(boot, seal).unwrap();
+    let plan = f.runtime.recovery_plan().unwrap();
+    assert_eq!(plan.components.len(), 2);
+    let prepare = |run| {
+        let component = plan.components.iter().find(|c| c.runs == [run]).unwrap();
+        let (startup, root) = f.startup();
+        f.runtime
+            .prepare_component(component, startup, &root)
+            .unwrap()
+    };
+    let a_claim = prepare(a);
+    let mut b_claim = prepare(b);
+    f.runtime
+        .restore_relations_and_continuations(&mut b_claim)
+        .unwrap();
+    let reservation = f
+        .runtime
+        .reserve_automatic_activation(&b_claim.claim().manifest_id)
+        .unwrap();
+    let writer = f.old._storage.handle();
+    let run = a.to_string();
+    match write {
+        SiblingWrite::None => (),
+        SiblingWrite::HealthyRelease => f
+            .runtime
+            .release_prepared_component(&a_claim, "manual retry")
+            .unwrap(),
+        SiblingWrite::Stop | SiblingWrite::StopThenRelease => {
             f.runtime.stop(a, crate::StopScope::SelfOnly).unwrap();
-            let observed = f
-                .db()
-                .recovery_claim_snapshot(&a_claim.claim().claim_id)
-                .unwrap();
-            let intent = ResumeIntent::decode(observed.intents[0].intent.clone().unwrap()).unwrap();
+            let intent =
+                ResumeIntent::decode(f.db().resume_intent(&run).unwrap().unwrap()).unwrap();
             assert_eq!(intent.stop_reason, Some(StopReason::OperatorStopped));
+            if matches!(write, SiblingWrite::StopThenRelease) {
+                assert_eq!(
+                    f.db()
+                        .restart_transaction("siblings")
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    RestartPhase::Invalidated
+                );
+                f.runtime
+                    .release_prepared_component(&a_claim, "stopped")
+                    .unwrap();
+            }
         }
-        let activated =
-            f.runtime
-                .activate_component(b_claim, ColdFixture::authority(b), reservation);
-        let current = f.db().restart_transaction("siblings").unwrap().unwrap();
-        if stop {
-            let Err(rejected) = activated else {
-                panic!("stopped sibling did not fence activation")
-            };
-            assert!(
-                rejected.to_string().contains("transaction needs attention"),
-                "{rejected}"
-            );
-            assert_eq!(current.phase, RestartPhase::Invalidated);
-            assert!(
-                current
-                    .components
-                    .iter()
-                    .all(|c| c.disposition == RestartDisposition::Quarantined)
-            );
-            assert!(
-                f.db()
-                    .recovery_claims()
-                    .unwrap()
-                    .iter()
-                    .all(|c| c.state == RecoveryClaimState::Prepared)
-            );
-            assert!(f.runtime.list_agents().is_empty());
-            assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0);
-        } else {
-            let (runs, active) = activated.unwrap();
-            assert_eq!(runs, [b]);
-            assert_eq!(current.phase, RestartPhase::Adopted);
-            active.release();
-            f.old.model.entered.notified().await;
-            assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
-            f.runtime.cancel(b).unwrap();
-            f.runtime.wait(b).await.unwrap();
+        SiblingWrite::Terminal => {
+            let mut record = f.db().resume_intent(&run).unwrap().unwrap();
+            let mut intent = ResumeIntent::decode(record.clone()).unwrap();
+            intent.active = false;
+            intent.stop_reason = Some(StopReason::Terminal);
+            record.payload = serde_json::to_string(&intent).unwrap();
+            assert!(matches!(
+                writer.retire_resume_intent(record).unwrap(),
+                storage::resume_intent::ResumeIntentWriteOutcome::Saved
+            ));
+        }
+        SiblingWrite::SnapshotHeader => writer.invalidate_run_context(&run).unwrap(),
+        SiblingWrite::FollowUp => {
+            let applied = writer
+                .transition_host_inputs(&[storage::HostInputTransition {
+                    prompt_id: follow_up.into(),
+                    status: storage::HostInputStatus::Withdrawn,
+                    reason: None,
+                }])
+                .unwrap();
+            assert_eq!(applied.len(), 1);
+        }
+        SiblingWrite::Tombstone
+        | SiblingWrite::ManifestSupersede
+        | SiblingWrite::ManifestDelete => {
+            let db = rusqlite::Connection::open(&f.old.config.db_path).unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            let changed = match write {
+                // Both retention paths refuse live restart evidence before
+                // reaching their common terminal INSERT. Exercise it directly.
+                SiblingWrite::Tombstone => db.execute("INSERT INTO run_tombstones (run_id,thread_id,family_key) VALUES (?1,'thread','family')", [&run]),
+                SiblingWrite::ManifestSupersede => db.execute("UPDATE recovery_manifests SET superseded=1 WHERE manifest_id=?1", [&a_claim.claim().manifest_id]),
+                SiblingWrite::ManifestDelete => db.execute("DELETE FROM recovery_manifests WHERE manifest_id=?1", [&a_claim.claim().manifest_id]),
+                _ => unreachable!(),
+            }.unwrap();
+            assert_eq!(changed, 1);
         }
     }
+    // Read back before trying B. Publication's defensive check must not be
+    // what first notices A's committed mutation.
+    let durable = f.db().restart_transaction("siblings").unwrap().unwrap();
+    let activated = f
+        .runtime
+        .activate_component(b_claim, ColdFixture::authority(b), reservation);
+    if matches!(write, SiblingWrite::None | SiblingWrite::HealthyRelease) {
+        assert_eq!(durable.phase, RestartPhase::Adopted, "{write:?}");
+        if matches!(write, SiblingWrite::HealthyRelease) {
+            assert!(
+                durable
+                    .components
+                    .iter()
+                    .any(|c| c.disposition == RestartDisposition::Released)
+            );
+        }
+        let (runs, active) = activated.unwrap();
+        assert_eq!(runs, [b]);
+        assert_eq!(
+            f.db()
+                .restart_transaction("siblings")
+                .unwrap()
+                .unwrap()
+                .phase,
+            RestartPhase::Adopted
+        );
+        active.release();
+        f.old.model.entered.notified().await;
+        assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 1);
+        f.runtime.cancel(b).unwrap();
+        f.runtime.wait(b).await.unwrap();
+        return;
+    }
+    assert_eq!(durable.phase, RestartPhase::Invalidated, "{write:?}");
+    assert!(
+        durable
+            .failure_reason
+            .unwrap()
+            .contains("transaction needs attention"),
+        "{write:?}"
+    );
+    assert!(
+        durable
+            .components
+            .iter()
+            .all(|c| c.disposition == RestartDisposition::Quarantined),
+        "{write:?}"
+    );
+    assert!(activated.is_err(), "{write:?}");
+    if matches!(write, SiblingWrite::StopThenRelease) {
+        let claim = f
+            .db()
+            .recovery_claims()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.claim_id == a_claim.claim().claim_id)
+            .unwrap();
+        assert!(matches!(claim.state, RecoveryClaimState::Released { .. }));
+    }
+    assert!(f.runtime.list_agents().is_empty(), "{write:?}");
+    assert_eq!(f.old.model.calls.load(Ordering::SeqCst), 0, "{write:?}");
+}
+
+#[tokio::test]
+async fn cold_writer_invalidates_sibling_publication_at_each_evidence_change() {
+    for write in [
+        SiblingWrite::None,
+        SiblingWrite::HealthyRelease,
+        SiblingWrite::Stop,
+        SiblingWrite::Terminal,
+        SiblingWrite::Tombstone,
+        SiblingWrite::ManifestSupersede,
+        SiblingWrite::ManifestDelete,
+        SiblingWrite::SnapshotHeader,
+        SiblingWrite::FollowUp,
+    ] {
+        exercise_sibling_write(write).await;
+    }
+}
+
+#[tokio::test]
+async fn cold_stop_then_release_cannot_reopen_sibling_activation() {
+    exercise_sibling_write(SiblingWrite::StopThenRelease).await;
 }
 
 async fn captured_archived_waiting() -> (
