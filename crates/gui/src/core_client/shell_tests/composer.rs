@@ -1330,3 +1330,38 @@ fn an_unsent_branch_sends_its_first_message_as_a_chat_whatever_the_team_toggle_s
         "the toggle is still on in an ordinary thread: {commands:?}"
     );
 }
+
+// Given: a window at a fractional scale (1.5), where the input's one-row height is not a
+//        whole number of pixels, and the cursor in the empty input
+// When: characters are typed one at a time until the text wraps, at several window widths
+// Then: after each character the input's height stops changing within a few frames; a
+//       row that ends exactly at the right edge does not wrap and unwrap on alternate frames
+#[test]
+fn the_composer_input_height_settles_when_text_reaches_the_right_edge() {
+    for (width, glyph) in [(900.0, "a"), (915.0, "a"), (930.0, "a"), (906.0, "あ")] {
+        let mut screen = screen(egui::vec2(width, 900.0));
+        screen.harness.set_pixels_per_point(1.5);
+        screen.settle();
+        screen.harness.get_by_label("Message").focus();
+        screen.harness.run_steps(3);
+        let mut heights = std::collections::BTreeSet::new();
+        for typed in 1..=45 {
+            screen.harness.get_by_label("Message").type_text(glyph);
+            screen.harness.run_steps(3);
+            let mut after = Vec::new();
+            for _ in 0..6 {
+                screen.harness.run_steps(1);
+                after.push(screen.harness.get_by_label("Message").rect().height());
+            }
+            assert!(
+                after.windows(2).all(|pair| pair[0] == pair[1]),
+                "the input height keeps changing at width {width} after {typed} x {glyph:?}: {after:?}"
+            );
+            heights.insert((after[0] * 100.0) as i32);
+        }
+        assert!(
+            heights.len() >= 2,
+            "the text wrapped at width {width}: {heights:?}"
+        );
+    }
+}

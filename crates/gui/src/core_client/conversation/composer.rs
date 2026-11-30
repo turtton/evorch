@@ -330,7 +330,14 @@ pub(super) fn composer(
                                 .inner
                             })
                             .inner;
-                        measured = input.rect.height().clamp(min_input, COMPOSER_MAX_HEIGHT);
+                        // The scroll area snaps its content outward to whole pixels and shows
+                        // its bar when that is taller than the viewport. At a fractional scale
+                        // a viewport taken from the unsnapped rect is a fraction of a pixel
+                        // short, so the bar would take 6 pt of the width, and a row ending at
+                        // the right edge would wrap and unwrap on alternate frames.
+                        let pixel = ui.pixels_per_point();
+                        measured = ((input.rect.height() * pixel).ceil() / pixel)
+                            .clamp(min_input, COMPOSER_MAX_HEIGHT);
                         input.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Message")
                         });
