@@ -200,6 +200,16 @@ impl Shared {
         self.status_detail = None;
     }
 
+    /// Context-only events still update the cache and redraw the UI, but do not
+    /// invalidate the execution feature's structural reads.
+    fn deliver_event(&mut self, event: workbench_protocol::events::EventEnvelope) -> bool {
+        self.cache.event_delivering(event, |event, context_only| {
+            if !context_only {
+                self.features.event(event);
+            }
+        })
+    }
+
     fn transcript_cut(&self, thread: &ThreadId) -> TranscriptCut {
         use transcript::HistoryArrival;
         let Some(previous) = &self.previous_transcript else {
@@ -1213,12 +1223,7 @@ impl CoreClientScreen {
             .then(|| shared.features.diagnostics())
             .flatten()
             .zip(selection.thread.as_ref())
-            .and_then(|(diagnostics, thread)| {
-                if let Some(wait) = diagnostics.thread_usage_wake_in(now) {
-                    ui.ctx().request_repaint_after(wait);
-                }
-                diagnostics.thread_usage(thread).cloned()
-            });
+            .and_then(|(diagnostics, thread)| diagnostics.thread_usage(thread).cloned());
         let project_name = selection
             .project
             .as_ref()
@@ -1271,6 +1276,7 @@ impl CoreClientScreen {
             let thread = selection.thread.as_ref();
             let current = thread
                 .and_then(|thread| conversation::current_root(&s.cache, thread, root.as_ref()));
+            pass.observe_usage_root(root.as_ref().or_else(|| current.map(|run| &run.id)));
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
             let mut viewer = shell::Viewer {

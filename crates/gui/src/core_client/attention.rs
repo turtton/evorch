@@ -143,6 +143,7 @@ mod tests {
             thread: ThreadId::new(thread).unwrap(),
             parent_run: parent.map(|parent| RunId::new(parent).unwrap()),
             role: RunRole::Orchestrator,
+            context: None,
             phase,
             revision: Revision(1),
         }

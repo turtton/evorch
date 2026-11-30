@@ -27,11 +27,7 @@ pub(super) enum CardAction {
     Stop,
 }
 
-pub(super) fn metrics(
-    ui: &mut egui::Ui,
-    usage: Option<&RunUsage>,
-    context: Option<RunContextUsage>,
-) {
+fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunContextUsage>) {
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
@@ -57,7 +53,12 @@ pub(super) fn metrics(
     });
 }
 
-pub(super) fn run_card(ui: &mut egui::Ui, run: &RunDetail) -> Option<CardAction> {
+pub(super) fn run_card(
+    ui: &mut egui::Ui,
+    run: &RunDetail,
+    usage: Option<&RunUsage>,
+    context: Option<RunContextUsage>,
+) -> (Option<CardAction>, bool) {
     let id = run.summary.id.as_str();
     let drillable = run.child_count > 0;
     let status = format!(
@@ -77,25 +78,30 @@ pub(super) fn run_card(ui: &mut egui::Ui, run: &RunDetail) -> Option<CardAction>
         model: &model,
         model_hover: None,
     };
-    card(ui, id, |ui| {
-        let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
-        ui.horizontal_wrapped(|ui| {
-            if open_pane_button(ui) {
-                action = Some(CardAction::Open);
-            }
-            if drillable
-                && ui
-                    .add(ghost(muted(format!("Subagents ({})", run.child_count))))
-                    .clicked()
-            {
-                action = Some(CardAction::Drill);
-            }
-            if stop_run_button(ui, id, is_stoppable(run)) {
-                action = Some(CardAction::Stop);
-            }
-        });
-        action
-    })
+    let row = ui.scope(|ui| {
+        card(ui, id, |ui| {
+            let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
+            metrics(ui, usage, context);
+            ui.horizontal_wrapped(|ui| {
+                if open_pane_button(ui) {
+                    action = Some(CardAction::Open);
+                }
+                if drillable
+                    && ui
+                        .add(ghost(muted(format!("Subagents ({})", run.child_count))))
+                        .clicked()
+                {
+                    action = Some(CardAction::Drill);
+                }
+                if stop_run_button(ui, id, is_stoppable(run)) {
+                    action = Some(CardAction::Stop);
+                }
+            });
+            action
+        })
+    });
+    let visible = ui.is_visible() && ui.clip_rect().intersect(row.response.rect).is_positive();
+    (row.inner, visible)
 }
 
 /// Whether Stop is offered: only a run the runtime still holds and that is

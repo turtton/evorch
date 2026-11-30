@@ -2176,6 +2176,7 @@ mod tests {
             thread: thread(thread_id),
             parent_run: None,
             role: RunRole::Orchestrator,
+            context: None,
             phase,
             revision: Revision(1),
         }

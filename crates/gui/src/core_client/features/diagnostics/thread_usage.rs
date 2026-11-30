@@ -312,16 +312,9 @@ mod tests {
                 .is_none()
         );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use workbench_protocol::namespaces::diagnostics::UsageTotals;
-
     fn value(requests: u64, micro: u64, unpriced: u64, incomplete: bool) -> UsageValue {
         UsageValue {
-            totals: UsageTotals {
+            totals: workbench_protocol::namespaces::diagnostics::UsageTotals {
                 requests,
                 recorded_cost_micro_usd: micro,
                 unpriced_tokens: unpriced,
