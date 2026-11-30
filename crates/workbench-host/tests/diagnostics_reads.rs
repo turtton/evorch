@@ -262,7 +262,8 @@ use storage::{RunContextRecord, threads::ThreadUpsert};
 use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::ids::ThreadId;
 use workbench_protocol::namespaces::diagnostics::{
-    DiagnosticsEvent, GetLiveUsage, GetRunUsage, GetThreadUsage, LiveUsage, RunUsage, ThreadUsage,
+    DiagnosticsEvent, GetLiveUsage, GetRunUsage, GetThreadUsage, LiveUsage, RequestTiming,
+    RunUsage, ThreadUsage,
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -425,6 +426,105 @@ fn a_run_counts_itself_and_not_the_runs_it_started() {
     assert_eq!(child.total.totals.requests, 2);
     assert_eq!(child.total.totals.recorded_cost_micro_usd, 4_000_000);
     assert!(!root.total.incomplete && !child.total.incomplete);
+}
+
+#[test]
+fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requests() {
+    let w = diagnostics_world_keeping(0);
+    let writer = w.store.handle();
+    writer
+        .upsert_thread_runtime(&ThreadUpsert {
+            root_run_id: Some("root-2".into()),
+            ..thread_row("t", 1)
+        })
+        .unwrap();
+    for run in [
+        run_row("root-1", None, "t"),
+        run_row("root-2", None, "t"),
+        run_row("child", Some("root-2"), "t"),
+    ] {
+        writer.upsert_run_context(&run).unwrap();
+    }
+    let request = |id, run, at, duration_ms, ttft_ms| UsageRequestRecord {
+        output_tokens: 100,
+        duration_ms,
+        ttft_ms,
+        ..request_of(id, Some(run), Some(0.1), at)
+    };
+    let write = |rows| {
+        writer.record_usage_requests(rows).unwrap();
+        writer.flush_usage_now().unwrap();
+    };
+    write(vec![
+        request("b", "root-2", 2, 3_000, Some(840)),
+        UsageRequestRecord {
+            purpose: Some("agent".into()),
+            ..request("a", "root-2", 2, 1_000, Some(1_560))
+        },
+        UsageRequestRecord {
+            purpose: Some("title".into()),
+            ..request("title", "root-2", 3, 1, Some(1))
+        },
+        UsageRequestRecord {
+            status: UsageStatus::Failed,
+            ..request("failed", "root-2", 4, 1, Some(1))
+        },
+    ]);
+    let timing = |tokens_per_second_x10, ttft_ms| RequestTiming {
+        tokens_per_second_x10,
+        ttft_ms,
+    };
+    let run = w.read(|| ask_run_usage(&w, "r", "root-2")).data.unwrap();
+    assert_eq!(run.latest, timing(Some(333), Some(840)));
+    assert_eq!(run.average, timing(Some(500), Some(1_200)));
+    let read_thread = |id| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap();
+    let thread = read_thread("before-child");
+    let root = thread.current_root_latest.unwrap();
+    assert_eq!(root.run.as_str(), "root-2");
+    assert_eq!(root.latest, run.latest);
+    assert_eq!(thread.conversation_average, run.average);
+
+    write(vec![request("child", "child", 5, 5, Some(5))]);
+    let with_child = read_thread("with-child");
+    assert_eq!(with_child.current_root_latest.as_ref(), Some(&root));
+    assert_eq!(with_child.conversation_average, run.average);
+    assert_eq!(with_child.conversation, thread.conversation);
+
+    write(vec![request("past-root", "root-1", 6, 1_000, None)]);
+    let with_past = read_thread("with-past");
+    assert_eq!(with_past.current_root_latest.as_ref(), Some(&root));
+    assert_eq!(
+        with_past.conversation_average,
+        timing(Some(600), Some(1_200))
+    );
+
+    write(vec![UsageRequestRecord {
+        usage_reported: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: None,
+        ..request("unreported", "root-2", 7, 3_000, Some(300))
+    }]);
+    let unreported = read_thread("unreported");
+    assert_eq!(
+        unreported.current_root_latest.unwrap().latest,
+        timing(None, Some(300))
+    );
+    assert_eq!(
+        unreported.conversation_average,
+        timing(Some(600), Some(900))
+    );
+
+    write(vec![request("zero-duration", "root-2", 8, 0, None)]);
+    let zero_duration = read_thread("zero-duration");
+    assert_eq!(
+        zero_duration.current_root_latest.unwrap().latest,
+        timing(None, None)
+    );
+    assert_eq!(
+        zero_duration.conversation_average,
+        unreported.conversation_average
+    );
 }
 
 #[test]

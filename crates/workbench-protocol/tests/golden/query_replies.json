@@ -122,6 +122,10 @@
       "payload": {
         "items": [
           {
+            "context": {
+              "used_tokens": 3000,
+              "window_tokens": 12000
+            },
             "id": "run-1",
             "parent_run": "run-0",
             "phase": "waiting_for_approval",

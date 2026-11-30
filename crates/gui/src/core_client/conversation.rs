@@ -16,6 +16,9 @@ use workbench_protocol::{commands::*, ids::*, views::*};
 use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
+use super::features::diagnostics::metrics::{
+    CACHE_HINT, RATE_HINT, TTFT_HINT, cache_text, context_metric, rate_text, ttft_text,
+};
 use super::features::diagnostics::{cost_hint, cost_text};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
@@ -318,7 +321,7 @@ pub fn show(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     composer::composer(ui, pane, io, &project, &thread, activity, effects);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    status_strip(ui, io.cache, &thread, activity, io.thread_usage);
+                    status_strip(ui, io.cache, &thread, root, activity, io.thread_usage);
                 });
             let questions = open_questions(io.cache, &thread);
             // Read here: inside its panel the height is the panel's own, from the last frame.
@@ -1104,10 +1107,19 @@ fn status_strip(
     ui: &mut Ui,
     cache: &Cache,
     thread: &ThreadId,
+    root: Option<&RunId>,
     activity: Activity,
     usage: Option<&ThreadUsage>,
 ) {
-    ui.horizontal(|ui| {
+    let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
+    let usage = usage.filter(|usage| &usage.thread == thread);
+    let latest = usage
+        .and_then(|usage| usage.current_root_latest.as_ref())
+        .filter(|latest| root.or_else(|| current.map(|run| &run.id)) == Some(&latest.run))
+        .map_or_else(Default::default, |latest| latest.latest);
+    let average = usage.map_or_else(Default::default, |usage| usage.conversation_average);
+    let main_agent = usage.map(|usage| &usage.conversation);
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(SP_2);
         let phase = thread_phase(cache, thread, activity);
         phase_circle(ui, phase);
@@ -1121,15 +1133,35 @@ fn status_strip(
             Some(ThreadState::Failed) => "Failed",
         };
         ui.label(muted(state).size(FONT_SMALL));
-        let main_agent = usage
-            .filter(|usage| &usage.thread == thread)
-            .map(|usage| &usage.conversation);
         metric_detailed(
             ui,
             &cost_text(main_agent),
             &cost_hint("Main agent cost (excludes subagents)", main_agent),
             false,
         );
+        metric_detailed(ui, &cache_text(main_agent), CACHE_HINT, false);
+        metric_detailed(
+            ui,
+            &format!(
+                "{} (avg {})",
+                rate_text(latest.tokens_per_second_x10),
+                rate_text(average.tokens_per_second_x10),
+            ),
+            RATE_HINT,
+            false,
+        );
+        metric_detailed(
+            ui,
+            &format!(
+                "TTFT {} (avg {})",
+                ttft_text(latest.ttft_ms),
+                ttft_text(average.ttft_ms),
+            ),
+            TTFT_HINT,
+            false,
+        );
+        let (label, hint) = context_metric(current.and_then(|run| run.context));
+        metric_detailed(ui, &label, &hint, false);
         let subagents = activity.running_children;
         if subagents > 0 {
             ui.label(
@@ -1149,6 +1181,8 @@ fn status_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use workbench_protocol::namespaces::diagnostics::{RequestTiming, RootTiming};
 
     fn cache(runs: &[(&str, Option<&str>, &str)]) -> Cache {
         let mut cache = Cache::default();
@@ -1161,6 +1195,55 @@ mod tests {
             cache.runs.insert((*id).into(), run);
         }
         cache
+    }
+
+    #[test]
+    fn status_strip_ignores_an_old_roots_latest_but_keeps_the_conversation_average() {
+        let thread = ThreadId::new("thr").unwrap();
+        let root = RunId::new("current").unwrap();
+        let mut cache = cache(&[("old", None, "done"), ("current", None, "running")]);
+        cache.runs.get_mut("old").unwrap().context = Some(RunContextUsage {
+            used_tokens: 4_000,
+            window_tokens: 4_000,
+        });
+        cache.runs.get_mut("current").unwrap().context = Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        });
+        let usage = ThreadUsage {
+            thread: thread.clone(),
+            total: Default::default(),
+            conversation: Default::default(),
+            current_root_latest: Some(RootTiming {
+                run: RunId::new("old").unwrap(),
+                latest: RequestTiming {
+                    tokens_per_second_x10: Some(333),
+                    ttft_ms: Some(840),
+                },
+            }),
+            conversation_average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ttft_ms: Some(1_200),
+            },
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(260.0, 160.0))
+            .build_ui(|ui| {
+                status_strip(
+                    ui,
+                    &cache,
+                    &thread,
+                    Some(&root),
+                    Activity::default(),
+                    Some(&usage),
+                );
+            });
+        harness.run();
+        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("TTFT — (avg 1.2s)");
+        harness.get_by_label("ctx 25%");
+        assert!(harness.query_by_label("ctx 100%").is_none());
+        assert_eq!(harness.query_all_by_label("$—").count(), 1);
     }
 
     fn of(cache: &Cache, root: Option<&str>) -> Activity {

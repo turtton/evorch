@@ -292,13 +292,24 @@ async fn snapshot_delivering(
         }
     }
     cache.at(started.high_water);
+    let delivered = apply_snapshot_events(&mut cache, buffered)
+        .ok_or("snapshot epoch changed; resync required")?;
+    Ok((cache, delivered))
+}
+
+pub(super) fn apply_snapshot_events(
+    cache: &mut Cache,
+    buffered: impl IntoIterator<Item = EventEnvelope>,
+) -> Option<Vec<UiEvent>> {
     let mut delivered = Vec::new();
     for event in buffered {
-        if !cache.event_delivering(event, |event| delivered.push(event.clone())) {
-            return Err("snapshot epoch changed; resync required".into());
+        // begin_session resets the features before replay. Its structural reads
+        // are already stale, so the buffered path needs no invalidation hint.
+        if !cache.event_delivering(event, |event, _| delivered.push(event.clone())) {
+            return None;
         }
     }
-    Ok((cache, delivered))
+    Some(delivered)
 }
 
 pub async fn serve(
@@ -482,7 +493,7 @@ pub async fn serve(
                         }
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                         update(&shared, &ctx, |s| {
-                            let _ = s.cache.event_delivering(event, |e| s.features.event(e));
+                            let _ = s.deliver_event(event);
                         });
                     }
                     break;
@@ -501,7 +512,7 @@ pub async fn serve(
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                         let ending = event.event.ends_subscription().then(|| format!("{:?}", event.event));
                         let mut valid = false;
-                        update(&shared, &ctx, |s| valid = s.cache.event_delivering(event, |e| s.features.event(e)));
+                        update(&shared, &ctx, |s| valid = s.deliver_event(event));
                         if !valid {
                             if let Some(ending) = ending {
                                 tracing::info!(stage = "session", ended_by = %ending, "the core ended the subscription; reading the session again");
@@ -569,7 +580,7 @@ pub async fn serve(
                 {
                     orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                     update(&shared, &ctx, |s| {
-                        let _ = s.cache.event_delivering(event, |e| s.features.event(e));
+                        let _ = s.deliver_event(event);
                     });
                 }
             }

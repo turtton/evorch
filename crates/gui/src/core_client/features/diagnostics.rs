@@ -8,7 +8,7 @@
 //!
 //! The footer's cost of today is a read of its own, asked whether or not the tab is
 //! drawn and again every [`TODAY_REFRESH`], as the embedded workbench refreshes it.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::layout::paged_list;
@@ -21,11 +21,11 @@ use workbench_protocol::{
     errors::ErrorCode,
     events::UiEvent,
     handshake::Capability,
-    ids::{OperationId, PageCursor, RunId},
+    ids::{OperationId, PageCursor, RunId, ThreadId},
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
-        GetRunContext, GetUsageSummary, LiveUsage, RunContextOverview, ThreadUsage, UsageRange,
-        UsageTotals,
+        GetRunContext, GetRunUsage, GetUsageSummary, LiveUsage, RunContextOverview, RunUsage,
+        ThreadUsage, UsageRange, UsageTotals,
     },
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
@@ -33,8 +33,10 @@ use workbench_protocol::{
 
 mod context;
 mod live;
+pub(crate) mod metrics;
 pub mod quota;
 pub(crate) mod read;
+mod run_usage;
 mod thread_usage;
 mod usage;
 
@@ -83,12 +85,13 @@ impl View {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Pending {
     Quota,
     Usage { generation: u64 },
     Today { generation: u64 },
     Thread { generation: u64 },
+    Run(GetRunUsage),
     Live { generation: u64 },
     Context { generation: u64, append: bool },
 }
@@ -122,6 +125,7 @@ pub struct DiagnosticsFeature {
     today: Option<UsageTotals>,
     today_next: Option<Instant>,
     thread_usage: thread_usage::ThreadUsageState,
+    run_usage: run_usage::RunUsageState,
     live_read: Read,
     live_request: Option<GetLiveUsage>,
     live: Option<LiveUsage>,
@@ -162,6 +166,7 @@ impl Default for DiagnosticsFeature {
             today: None,
             today_next: None,
             thread_usage: thread_usage::ThreadUsageState::default(),
+            run_usage: run_usage::RunUsageState::default(),
             live_read: Read::default(),
             live_request: None,
             live: None,
@@ -243,6 +248,35 @@ impl DiagnosticsFeature {
     /// The cost of `thread`, once the core answered for it.
     pub fn thread_usage(&self, thread: &workbench_protocol::ids::ThreadId) -> Option<&ThreadUsage> {
         self.thread_usage.usage(thread)
+    }
+
+    pub(super) fn observe_root(&mut self, thread: Option<&ThreadId>, root: Option<&RunId>) {
+        self.thread_usage.observe_root(thread, root);
+    }
+
+    pub(super) fn run_usage(&self, thread: &ThreadId, run: &RunId) -> Option<&RunUsage> {
+        self.run_usage.usage(thread, run)
+    }
+
+    /// Called after the dock has drawn and maintained its features, so the
+    /// thread usage can be sent before we fill any run slots.
+    pub(super) fn keep_card_usage(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        visible: BTreeSet<RunId>,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.run_usage.follow(ctx.selection().thread.as_ref());
+        let mut requests = self.run_usage.recover();
+        requests.extend(self.run_usage.start_visible(visible, now));
+        for request in requests {
+            let tag = self.tag(Pending::Run(request.clone()));
+            ctx.query(
+                tag,
+                Query::Diagnostics(DiagnosticsQuery::GetRunUsage(request)),
+            );
+        }
+        self.run_usage.wake_in(now)
     }
 
     /// How long until a notice about the selected thread may be asked, so the screen
@@ -626,6 +660,8 @@ impl Feature for DiagnosticsFeature {
 
     fn selection_changed(&mut self, ctx: &mut FeatureContext<'_>) {
         let thread = ctx.selection().thread.as_ref();
+        self.thread_usage.follow(thread);
+        self.run_usage.follow(thread);
         let kept = self.run.as_ref().is_some_and(|run| {
             ctx.cache()
                 .runs
@@ -650,6 +686,7 @@ impl Feature for DiagnosticsFeature {
         self.usage_due = true;
         self.usage_next = None;
         self.thread_usage.forget();
+        self.run_usage = run_usage::RunUsageState::default();
         self.live_read.forget();
         self.live = None;
         self.live_due = true;
@@ -670,6 +707,7 @@ impl Feature for DiagnosticsFeature {
                 self.context_read.event(view);
                 self.today_read.event(view);
                 self.thread_usage.read().event(view);
+                self.run_usage.event(view);
                 self.live_read.event(view);
             }
             DiagnosticsEvent::UsageChanged { change } => {
@@ -677,6 +715,7 @@ impl Feature for DiagnosticsFeature {
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
                 self.thread_usage.notice(change);
+                self.run_usage.notice(change);
             }
             DiagnosticsEvent::ProviderQuotasChanged {} => self.live_due = true,
         }
@@ -706,7 +745,15 @@ impl Feature for DiagnosticsFeature {
                         self.today_read.fail(generation, error.message);
                     }
                     Pending::Thread { generation } => {
-                        self.thread_usage.read().fail(generation, error.message);
+                        self.thread_usage.reject(
+                            generation,
+                            error.code.unwrap_or(ErrorCode::Busy),
+                            error.message,
+                        );
+                    }
+                    Pending::Run(request) => {
+                        self.run_usage
+                            .reply(&request, Err(error.code.unwrap_or(ErrorCode::Busy)));
                     }
                     Pending::Live { generation } => {
                         self.live_read.fail(generation, error.message);
@@ -736,13 +783,10 @@ impl Feature for DiagnosticsFeature {
                 }
             }
             (Pending::Thread { generation }, DiagnosticsReply::ThreadUsage(outcome)) => {
-                if let Some(usage) =
-                    self.thread_usage
-                        .read()
-                        .accept(generation, &outcome.operation, outcome.data)
-                {
-                    self.thread_usage.accept(usage);
-                }
+                self.thread_usage.reply(generation, *outcome);
+            }
+            (Pending::Run(request), DiagnosticsReply::RunUsage(outcome)) => {
+                self.run_usage.reply(&request, Ok(*outcome));
             }
             (Pending::Live { generation }, DiagnosticsReply::LiveUsage(outcome)) => {
                 if let Some(live) =
