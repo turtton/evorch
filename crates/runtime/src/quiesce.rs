@@ -57,6 +57,11 @@ pub use recovery::*;
 mod continuity;
 pub use continuity::*;
 
+enum InactiveCompactions {
+    Release,
+    RetainForPreparedRecovery,
+}
+
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
@@ -518,6 +523,43 @@ impl Coordinator {
         store: Option<&RunStore>,
         change: impl FnOnce(&mut ResumeIntent),
     ) -> Result<(), String> {
+        self.update_with_retention(
+            run,
+            incarnation,
+            store,
+            InactiveCompactions::Release,
+            change,
+        )
+    }
+    pub(crate) fn stop_paused_recovery(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: &RunStore,
+        reason: StopReason,
+    ) -> Result<(), String> {
+        // Stop advances the revision but does not release the prepared claim.
+        // The bulk sweep can trim the compaction copy once its fence is gone.
+        self.update_with_retention(
+            run,
+            incarnation,
+            Some(store),
+            InactiveCompactions::RetainForPreparedRecovery,
+            |intent| {
+                intent.active = false;
+                intent.resume_requested = false;
+                intent.stop_reason = Some(reason);
+            },
+        )
+    }
+    fn update_with_retention(
+        &self,
+        run: RunId,
+        incarnation: &str,
+        store: Option<&RunStore>,
+        compactions: InactiveCompactions,
+        change: impl FnOnce(&mut ResumeIntent),
+    ) -> Result<(), String> {
         let mut inner = self.lock();
         let Some(old) = inner
             .intents
@@ -529,7 +571,7 @@ impl Coordinator {
         let mut intent = old.clone();
         change(&mut intent);
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads(compactions);
         }
         if *old == intent {
             return Ok(());
@@ -676,7 +718,7 @@ impl Coordinator {
             }
         }
         if old.active {
-            intent.release_inactive_provider_messages();
+            intent.release_inactive_payloads(InactiveCompactions::Release);
         }
         if *old == intent {
             return Ok(ResumeIntentWriteOutcome::Saved);

@@ -316,11 +316,11 @@ impl Storage {
         writer_lease.validate(&config.db_path)?;
         let database = Database::open(&config)?;
         writer_lease.bind_identity(&config.db_path)?;
-        let released = crate::resume_intent::release_inactive_provider_messages(&database.conn)?;
+        let released = crate::resume_intent::release_inactive_payloads(&database.conn)?;
         if released > 0 {
             tracing::info!(
                 intents = released,
-                "inactive resume intent provider messages released"
+                "inactive resume intent provider messages or compaction copies released"
             );
         }
         let lease = (db_lease, writer_lease);
