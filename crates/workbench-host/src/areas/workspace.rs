@@ -553,6 +553,13 @@ impl WorkspaceArea {
         let service = self.inner.as_ref().ok_or_else(unwired)?;
         let result = match service.run(&command, provenance, saved) {
             Ok(done) => {
+                if matches!(&command, WorkspaceCommand::RenameThread(_))
+                    && done.applied.changed
+                    && let Some(source) = &service.source
+                    && let Err(error) = source.refresh_models()
+                {
+                    tracing::warn!(%error, "renamed thread projection refresh is deferred");
+                }
                 service.publish();
                 WorkspaceResult::Applied(done.applied)
             }
