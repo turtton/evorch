@@ -441,6 +441,7 @@ mod tests {
             config: config.clone(),
             socket: std::path::PathBuf::new(),
             _lifetime: crate::lock(&config.lifetime_path()).unwrap(),
+            cold_proof: None,
         });
         let monitor = BootWatchdog::start_with_clock(
             instance,
@@ -482,6 +483,7 @@ mod tests {
                 config: config.clone(),
                 socket: std::path::PathBuf::new(),
                 _lifetime: crate::lock(&config.lifetime_path()).unwrap(),
+                cold_proof: None,
             });
             drop(launch);
             let clock = Arc::new(AtomicU64::new(0));

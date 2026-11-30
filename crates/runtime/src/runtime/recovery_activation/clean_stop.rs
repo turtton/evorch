@@ -3,6 +3,7 @@
 use super::*;
 use crate::{RunStore, restore::RestoredState};
 use storage::recovery::restart::{
+    RestartPhase,
     clean_stop::{ColdBoot, GenuineSeal},
     tools::RestartToolsEvidence,
 };
@@ -17,6 +18,36 @@ pub enum ColdComponentRejection {
 }
 
 impl AgentRuntime {
+    /// Claim reconstruction and activation must not bypass the cold checks just
+    /// because the transaction has already consumed its seal.
+    pub(super) fn validate_adopted_clean_component(
+        &self,
+        manifest_id: &str,
+        authority: &CurrentRecoveryAuthority,
+        models: &RecoveryModels,
+    ) -> Result<(), RuntimeError> {
+        let Some(adopted) = self.shared.cold_adoption.get() else {
+            return Ok(());
+        };
+        self.require_recovery_manifest(manifest_id)?;
+        let tx = self.read_adopted_recovery(false)?;
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| error("no run store"))?;
+        self.compare_clean_stop_component(
+            adopted.boot.storage_evidence(),
+            &adopted.seal,
+            manifest_id,
+            authority,
+            models,
+            store,
+            &tx,
+        )?;
+        Ok(())
+    }
+
     pub fn inspect_clean_stop_seals(
         &self,
         boot: &ColdBoot,
@@ -166,11 +197,10 @@ impl AgentRuntime {
                     })
                     .map_err(error)?;
                 if !current.is_some_and(|(current, archived)| {
-                    current.lineage == thread.lineage
-                        && current.project_id == thread.project_id
-                        && current.project_root == thread.project_root
+                    thread.same_authority_scope(&current)
                         && (if archived {
-                            current.archive_revision == thread.archive_revision
+                            tx.phase != RestartPhase::Adopted
+                                && current.archive_revision == thread.archive_revision
                         } else {
                             current.archive_revision > thread.archive_revision
                         })

@@ -738,7 +738,7 @@ impl AgentRuntime {
                         && !store
                             .with_database(|db| db.restart_for_manifest(&id))
                             .is_ok_and(|tx| tx.is_none())
-                        && self.require_planned_manifest(&id).is_err()
+                        && self.require_recovery_manifest(&id).is_err()
                     {
                         plan.report.blocked.push(RecoveryOutcome {
                             manifest_id: Some(id),

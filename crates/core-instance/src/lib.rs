@@ -1,12 +1,14 @@
 //! Config-scoped discovery and launch -> lifetime locking. No runtime, DB or GUI.
-//! Locks are released only by close; lock files are never unlinked.
+//! Ownership locks are released only by close; lock files are never unlinked.
 #[cfg(target_os = "linux")]
 pub mod handoff;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
 use sha2::{Digest, Sha256};
+mod cold_boot_proof;
 mod handoff_proof;
 pub mod log_file;
+pub use cold_boot_proof::ColdBootProof;
 pub use handoff_proof::InheritedHandoffProof;
 
 /// Synthetic physical evidence for recovery tests only. Never enabled by default.
@@ -313,9 +315,16 @@ impl LaunchGuard {
     }
     /// The temporary lifetime FD is closed before returning, before any spawn.
     pub fn lifetime_available(&self) -> Result<bool, InstanceError> {
-        match lock(&self.config.lifetime_path()) {
+        Self::lifetime_available_from_probe(lock(&self.config.lifetime_path()))
+    }
+    fn lifetime_available_from_probe(
+        probe: Result<File, InstanceError>,
+    ) -> Result<bool, InstanceError> {
+        match probe {
             Ok(f) => {
-                drop(f);
+                // An unrelated child can keep this OFD open between fork and exec.
+                // Unlike an ownership lock, this probe must release before we spawn.
+                flock(&f, FlockOperation::Unlock).map_err(io::Error::from)?;
                 Ok(true)
             }
             Err(InstanceError::AlreadyRunning) => Ok(false),
@@ -379,6 +388,8 @@ pub struct Instance {
     pub socket: PathBuf,
     config: ConfigIdentity,
     _lifetime: File,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cold_proof: Option<std::sync::OnceLock<()>>,
 }
 impl Instance {
     /// Guard is a capability: no lifetime acquisition without launch.
@@ -396,6 +407,7 @@ impl Instance {
             socket,
             config,
             _lifetime: lifetime,
+            cold_proof: Some(std::sync::OnceLock::new()),
         })
     }
     pub fn acquire_with_runtime_dir(
@@ -646,6 +658,22 @@ mod tests {
         assert!(matches!(lifetime_probe, Err(InstanceError::AlreadyRunning)));
         drop(held);
         MaintenanceGuard::inspect(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn lifetime_probe_releases_the_lock_while_a_duplicate_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigIdentity::new(dir.path()).unwrap();
+        let launch = LaunchGuard::acquire(&config).unwrap();
+        let path = config.lifetime_path();
+        let probe = lock(&path).unwrap();
+        // Like a child between fork and exec, the duplicate keeps the probe's
+        // open file description alive even after the original FD is closed.
+        let inherited = probe.try_clone().unwrap();
+        assert!(!launch.lifetime_available().unwrap());
+        assert!(LaunchGuard::lifetime_available_from_probe(Ok(probe)).unwrap());
+        let _owner = lock(&path).expect("the next owner can lock despite the inherited FD");
+        drop(inherited);
     }
 
     #[test]
