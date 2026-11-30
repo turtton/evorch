@@ -17,6 +17,7 @@ pub(super) struct PredecessorCatalog {
     pub plan: bool,
     pub output_attachments: bool,
     pub question_listing: bool,
+    pub ask_user: bool,
     pub lane_send: bool,
     pub categories: bool,
     pub wait_liveness: bool,
@@ -60,6 +61,9 @@ impl PredecessorCatalog {
         }
         if self.categories {
             return super::category_schema::old_tools(successor);
+        }
+        if self.ask_user {
+            return super::ask_user_schema::old_tools(successor);
         }
         if self.question_listing {
             return super::question_listing_schema::old_tools(successor);

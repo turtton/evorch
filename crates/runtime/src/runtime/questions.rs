@@ -1,7 +1,24 @@
 //! Durable, non-blocking clarification requests. These never grant tool permissions.
 use crate::{AgentRuntime, RunId};
 use event_bus::{AgentRunPhase, AnswerOrigin, Event, ToolEvent, UserQuestion};
-use storage::{AnswerMode, StorageError};
+use storage::{
+    AnswerMode, StorageError,
+    lane_delivery::{LaneQuestionCreated, QuestionCapacityBlocked},
+};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuestionPrompt {
+    pub title: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default = "blocking_default")]
+    pub blocking: bool,
+}
+
+fn blocking_default() -> bool {
+    true
+}
 
 #[cfg(test)]
 #[path = "questions_tests.rs"]
@@ -129,15 +146,13 @@ impl AgentRuntime {
         }
     }
 
-    /// Typed capacity result for model-facing requests. Capacity does not create a
-    /// question and must not trigger an automatic retry.
     pub(crate) fn request_user_question_outcome(
         &self,
         run: RunId,
         title: String,
         options: Vec<String>,
         blocking: bool,
-    ) -> Result<storage::lane_delivery::LaneQuestionCreated, String> {
+    ) -> Result<LaneQuestionCreated, String> {
         let _retention_admission = self.retention_run_admission(run);
         self.request_question_with_binding(
             run,
@@ -155,7 +170,47 @@ impl AgentRuntime {
         options: Vec<String>,
         blocking: bool,
         binding: event_bus::lane::LaneDeliveryBinding,
-    ) -> Result<storage::lane_delivery::LaneQuestionCreated, String> {
+    ) -> Result<LaneQuestionCreated, String> {
+        Ok(
+            match self.request_questions_with_binding(
+                run,
+                vec![QuestionPrompt {
+                    title,
+                    options,
+                    blocking,
+                }],
+                binding,
+            )? {
+                LaneQuestionCreated::Created(mut questions) => {
+                    LaneQuestionCreated::Created(Box::new(questions.remove(0)))
+                }
+                LaneQuestionCreated::CapacityBlocked(diagnostic) => {
+                    LaneQuestionCreated::CapacityBlocked(diagnostic)
+                }
+            },
+        )
+    }
+
+    /// Model-facing creation: all questions share a requester and a durable commit.
+    pub(crate) fn request_user_questions(
+        &self,
+        run: RunId,
+        prompts: Vec<QuestionPrompt>,
+    ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
+        let _retention_admission = self.retention_run_admission(run);
+        self.request_questions_with_binding(
+            run,
+            prompts,
+            routing::LaneQuestionBindingSource::lane_question_binding(self),
+        )
+    }
+
+    fn request_questions_with_binding(
+        &self,
+        run: RunId,
+        prompts: Vec<QuestionPrompt>,
+        binding: event_bus::lane::LaneDeliveryBinding,
+    ) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
         self.validate_run_mutation(run).map_err(|e| e.to_string())?;
         let store = self
             .shared
@@ -172,31 +227,42 @@ impl AgentRuntime {
                 }
             }
         };
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
-        let id = format!(
-            "question-{}",
-            random
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let question = UserQuestion {
-            responder: None,
-            routing_revision: 0,
-            management_revision: None,
-            id,
-            run_id: run.to_string(),
-            root_run_id: root.to_string(),
-            root_name: name,
-            recipient_run_ids: Vec::new(),
-            title,
-            options,
-            blocking,
-            answer: None,
-            answer_origin: None,
-            cancelled: false,
-        };
+        let questions = prompts
+            .into_iter()
+            .map(
+                |QuestionPrompt {
+                     title,
+                     options,
+                     blocking,
+                 }| {
+                    let mut random = [0_u8; 16];
+                    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+                    let id = format!(
+                        "question-{}",
+                        random
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
+                    Ok(UserQuestion {
+                        responder: None,
+                        routing_revision: 0,
+                        management_revision: None,
+                        id,
+                        run_id: run.to_string(),
+                        root_run_id: root.to_string(),
+                        root_name: name.clone(),
+                        recipient_run_ids: Vec::new(),
+                        title,
+                        options,
+                        blocking,
+                        answer: None,
+                        answer_origin: None,
+                        cancelled: false,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, String>>()?;
         self.validate_run_mutation(run).map_err(|e| e.to_string())?;
         let lane = {
             let entry = self.entry(run).map_err(|e| e.to_string())?;
@@ -219,26 +285,21 @@ impl AgentRuntime {
                 None
             }
         };
-        let question = if let Some(lane) = lane {
+        let at_ns = crate::run_store::review_time_ns();
+        let questions = if let Some(lane) = lane {
             let lane_thread = lane.thread_id.clone();
             let requester = event_bus::lane::QuestionRequester {
-                run_id: question.run_id.clone(),
-                root_run_id: question.root_run_id.clone(),
+                run_id: run.to_string(),
+                root_run_id: root.to_string(),
                 thread_id: lane.thread_id,
             };
             match store
                 .handle
-                .create_lane_question(
-                    lane.lane_id,
-                    question,
-                    requester,
-                    binding,
-                    crate::run_store::review_time_ns(),
-                )
+                .create_lane_questions(lane.lane_id, questions, requester, binding, at_ns)
                 .map_err(|e| e.to_string())?
             {
-                storage::lane_delivery::LaneQuestionCreated::Created(question) => *question,
-                blocked @ storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(_) => {
+                LaneQuestionCreated::Created(questions) => questions,
+                blocked @ LaneQuestionCreated::CapacityBlocked(_) => {
                     self.lane_state_changed(
                         &lane_thread,
                         event_bus::DiagnosticSeverity::Warning,
@@ -249,41 +310,44 @@ impl AgentRuntime {
                 }
             }
         } else {
-            match store.handle.create_user_question(&question) {
-                Ok(()) => {}
+            match store.handle.create_user_questions(questions.clone()) {
+                Ok(()) => questions,
                 Err(StorageError::QuestionCapacity(capacity)) => {
-                    return Ok(
-                        storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(
-                            storage::lane_delivery::QuestionCapacityBlocked {
-                                requester_run_id: question.run_id.clone(),
-                                capacity,
-                                attempts: 1,
-                                first_at_ns: crate::run_store::review_time_ns(),
-                                last_at_ns: crate::run_store::review_time_ns(),
-                            },
-                        ),
-                    );
+                    return Ok(LaneQuestionCreated::CapacityBlocked(
+                        QuestionCapacityBlocked {
+                            requester_run_id: run.to_string(),
+                            capacity,
+                            attempts: 1,
+                            first_at_ns: at_ns,
+                            last_at_ns: at_ns,
+                        },
+                    ));
                 }
                 Err(error) => return Err(error.to_string()),
             }
-            question
         };
-        self.cache_wait_question(&question);
-        self.queue_subagent_question(&question);
-        self.shared
-            .bus
-            .emit(Event::new(ToolEvent::UserQuestionUpdated {
-                question: question.clone(),
-            }));
+        for question in &questions {
+            self.cache_wait_question(question);
+        }
+        for question in &questions {
+            self.queue_subagent_question(question);
+            self.shared
+                .bus
+                .emit(Event::new(ToolEvent::UserQuestionUpdated {
+                    question: question.clone(),
+                }));
+        }
         self.shared
             .question_version
             .send_modify(|version| *version = version.wrapping_add(1));
-        if let Some(event_bus::lane::QuestionResponder::Lead { thread_id }) = &question.responder {
+        // A lane batch uses one routing snapshot, so it has at most one lead to wake.
+        if let Some(event_bus::lane::QuestionResponder::Lead { thread_id }) = questions
+            .first()
+            .and_then(|question| question.responder.as_ref())
+        {
             routing::LaneQuestionBindingSource::schedule_lane_question_delivery(self, thread_id);
         }
-        Ok(storage::lane_delivery::LaneQuestionCreated::Created(
-            Box::new(question),
-        ))
+        Ok(LaneQuestionCreated::Created(questions))
     }
 
     /// Read clarification requests owned by one direct child. The parent can

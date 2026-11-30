@@ -128,7 +128,7 @@ fn schemas_and_actual_argument_parsers_agree_on_required_fields() {
     );
     contract::<meta::questions::AskArgs>(
         "ask_user",
-        json!({"title":"Choose implementation scope", "options":["A","B"], "blocking":false}),
+        json!({"questions":[{"title":"Choose implementation scope", "options":["A","B"], "blocking":false}]}),
     );
     contract::<meta::questions::SubagentQuestionsArgs>(
         "subagent_questions",

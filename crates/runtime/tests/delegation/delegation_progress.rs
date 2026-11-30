@@ -496,7 +496,7 @@ async fn a_reported_question_does_not_end_the_next_wait() {
                 Ok(tool_response(
                     "ask",
                     "ask_user",
-                    json!({"title": "Which scope?", "blocking": true}),
+                    json!({"questions":[{"title": "Which scope?", "blocking": true}]}),
                 )),
                 Ok(text_response("answered", FinishReason::Stop)),
             ],

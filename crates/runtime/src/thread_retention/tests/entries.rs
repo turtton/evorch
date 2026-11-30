@@ -415,6 +415,7 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
         ("runtime/questions.rs::inherit_user_questions", "G6"),
         ("runtime/questions.rs::request_user_question", "G6"),
         ("runtime/questions.rs::request_user_question_outcome", "G6"),
+        ("runtime/questions.rs::request_user_questions", "G6"),
     ]);
     let exempt = BTreeMap::from([
         (

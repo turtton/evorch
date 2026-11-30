@@ -31,7 +31,7 @@ fn asking_runtime(
         Ok(tool_response(
             "ask",
             "ask_user",
-            json!({"title": "Which one?", "blocking": blocking}),
+            json!({"questions":[{"title": "Which one?", "blocking": blocking}]}),
         )),
         Ok(text_response("Which one?", FinishReason::Stop)),
     ]));

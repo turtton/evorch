@@ -32,7 +32,7 @@ async fn handoff_and_inherited_answer_preserve_source_target_and_unrelated_lead_
         call(
             "inherited-question",
             "ask_user",
-            json!({"title":"handoff decision","blocking":false}),
+            json!({"questions":[{"title":"handoff decision","blocking":false}]}),
         ),
         text_response("source idle"),
     ]);
@@ -41,7 +41,7 @@ async fn handoff_and_inherited_answer_preserve_source_target_and_unrelated_lead_
         .delegate_chat("source", Role::Worker, "SOURCE-CACHE".into(), interactive)
         .unwrap();
     events.extend(through_phase(&mut h.receiver, source, AgentRunPhase::Waiting).await);
-    let question = result(&h, "inherited-question")["question_id"]
+    let question = result(&h, "inherited-question")["questions"][0]["question_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -227,7 +227,7 @@ async fn failed_target_admission_recovers_its_seed_once_then_reuses_its_own_wire
             call(
                 "recover-question",
                 "ask_user",
-                json!({"title":"retain this ID","blocking":false}),
+                json!({"questions":[{"title":"retain this ID","blocking":false}]}),
             ),
             call(
                 "recover-handoff",

@@ -487,7 +487,10 @@ context_window_tokens = 1000000
             0,
             "ask",
             "ask_user",
-            [serde_json::json!({"title":"Which format?", "blocking":false}).to_string()],
+            [
+                serde_json::json!({"questions":[{"title":"Which format?", "blocking":false}]})
+                    .to_string(),
+            ],
         ),
         ScriptedResponse::text_stream("waiting", "mock-model", ["Awaiting format"]),
         ScriptedResponse::text_stream("answered", "mock-model", ["Applied JSON"]),

@@ -11,9 +11,31 @@ impl StorageHandle {
         binding: LaneDeliveryBinding,
         at_ns: i64,
     ) -> Result<LaneQuestionCreated, StorageError> {
+        Ok(
+            match self.create_lane_questions(lane_id, vec![question], requester, binding, at_ns)? {
+                LaneQuestionCreated::Created(mut questions) => {
+                    LaneQuestionCreated::Created(Box::new(questions.remove(0)))
+                }
+                LaneQuestionCreated::CapacityBlocked(diagnostic) => {
+                    LaneQuestionCreated::CapacityBlocked(diagnostic)
+                }
+            },
+        )
+    }
+
+    /// Commit all questions, routes and outbox notices, or none. A capacity
+    /// rejection commits only one diagnostic update for the entire request.
+    pub fn create_lane_questions(
+        &self,
+        lane_id: String,
+        questions: Vec<event_bus::UserQuestion>,
+        requester: QuestionRequester,
+        binding: LaneDeliveryBinding,
+        at_ns: i64,
+    ) -> Result<LaneQuestionCreated<Vec<event_bus::UserQuestion>>, StorageError> {
         self.lane_job(true, move |conn| {
-            crate::repo::lane_delivery::create_question(
-                conn, &lane_id, question, requester, binding, at_ns,
+            crate::repo::lane_delivery::create_questions(
+                conn, &lane_id, questions, requester, binding, at_ns,
             )
         })
     }

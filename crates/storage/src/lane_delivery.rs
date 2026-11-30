@@ -21,7 +21,7 @@ pub const LANE_NO_PROGRESS_LIMIT: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuestionCapacity {
-    /// The recipient already has the maximum number of unanswered questions.
+    /// The request would exceed the recipient's quota for unanswered questions.
     Requester,
 }
 impl QuestionCapacity {
@@ -44,8 +44,8 @@ pub struct QuestionCapacityBlocked {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaneQuestionCreated {
-    Created(Box<event_bus::UserQuestion>),
+pub enum LaneQuestionCreated<T = Box<event_bus::UserQuestion>> {
+    Created(T),
     CapacityBlocked(QuestionCapacityBlocked),
 }
 

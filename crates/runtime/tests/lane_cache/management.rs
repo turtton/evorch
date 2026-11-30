@@ -72,14 +72,14 @@ async fn same_run_policy_roundtrip_detach_and_reattach_preserve_brief_question_a
             call(
                 "old-question",
                 "ask_user",
-                json!({"title":"immutable management question","blocking":false}),
+                json!({"questions":[{"title":"immutable management question","blocking":false}]}),
             ),
             text_response("asked"),
         ],
         &mut events,
     )
     .await;
-    let qid = result(&h, "old-question")["question_id"]
+    let qid = result(&h, "old-question")["questions"][0]["question_id"]
         .as_str()
         .unwrap()
         .to_owned();

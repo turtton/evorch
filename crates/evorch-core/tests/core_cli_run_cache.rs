@@ -53,7 +53,9 @@ async fn a_cli_invocation_keeps_the_sent_prefix_across_its_question_and_answer()
                 0,
                 "call-ask",
                 "ask_user",
-                [r#"{"title":"Which format?","options":["JSON","YAML"],"blocking":true}"#],
+                [
+                    r#"{"questions":[{"title":"Which format?","options":["JSON","YAML"],"blocking":true}]}"#,
+                ],
             ),
             // The turn ends with the blocking question open, so the run waits
             // for the answer; the answer then starts the last turn.

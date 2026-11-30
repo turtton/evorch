@@ -263,13 +263,13 @@ async fn answer_and_host_input_wakeups_of_waits_preserve_the_wire_prefix() {
             call(
                 "ask-1",
                 "ask_user",
-                json!({"title":"Which scope?","blocking":false}),
+                json!({"questions":[{"title":"Which scope?","blocking":false}]}),
             ),
             call("reply-wait", "wait", json!({})),
             call(
                 "ask-2",
                 "ask_user",
-                json!({"title":"Which risk?","blocking":false}),
+                json!({"questions":[{"title":"Which risk?","blocking":false}]}),
             ),
             call("child-wait", "wait", json!({"run_ids":[child.to_string()]})),
             call("reply-wait-again", "wait", json!({})),

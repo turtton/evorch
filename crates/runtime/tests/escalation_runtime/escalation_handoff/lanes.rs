@@ -33,7 +33,7 @@ impl AgentModel for PreparationModel {
             return Ok(tool_response(
                 "question",
                 "ask_user",
-                json!({"title":"Keep this question ID","blocking":false}),
+                json!({"questions":[{"title":"Keep this question ID","blocking":false}]}),
             ));
         }
         if call == usize::from(self.ask) {

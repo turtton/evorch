@@ -294,7 +294,10 @@ async fn questions_from_the_root_are_answered_by_the_simulated_user() {
     // Given: an agent that asks which file to change, and a user who answers then finishes.
     let harness = Harness::new(
         [
-            tool("ask_user", serde_json::json!({"title": "Which file?"})),
+            tool(
+                "ask_user",
+                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+            ),
             text("asked"),
         ],
         10,
@@ -335,7 +338,10 @@ async fn a_question_answered_while_the_user_decides_is_not_answered_again() {
     let release = Arc::new(tokio::sync::Notify::new());
     let harness = Harness::new(
         [
-            tool("ask_user", serde_json::json!({"title": "Which file?"})),
+            tool(
+                "ask_user",
+                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+            ),
             text("asked"),
         ],
         10,
@@ -749,7 +755,10 @@ async fn a_question_answered_after_the_last_check_is_dropped_not_failed() {
     for other_answer in ["main.rs", "lib.rs"] {
         let harness = Harness::new(
             [
-                tool("ask_user", serde_json::json!({"title": "Which file?"})),
+                tool(
+                    "ask_user",
+                    serde_json::json!({"questions":[{"title": "Which file?"}]}),
+                ),
                 text("asked"),
             ],
             10,
@@ -793,7 +802,10 @@ async fn a_recorded_answer_in_the_original_conversation_is_replayed_by_one_simul
     // against an agent that asks it again.
     let mut harness = Harness::new(
         [
-            tool("ask_user", serde_json::json!({"title": "Which file?"})),
+            tool(
+                "ask_user",
+                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+            ),
             text("asked"),
         ],
         10,

@@ -4,7 +4,30 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const MAX_ANSWER_BYTES: usize = 4096;
 
-pub fn create(conn: &Connection, question: &UserQuestion) -> Result<(), StorageError> {
+pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(), StorageError> {
+    let requester = questions
+        .first()
+        .ok_or_else(|| invalid("empty question batch"))?;
+    let payloads = questions
+        .iter()
+        .map(|question| {
+            if question.run_id != requester.run_id || question.root_run_id != requester.root_run_id
+            {
+                return Err(invalid("question batch requester mismatch"));
+            }
+            prepare(question)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    check_capacity(&tx, &requester.run_id, questions.len())?;
+    for (question, payload) in questions.iter().zip(payloads) {
+        insert(&tx, question, &payload)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
     if question.id.is_empty()
         || question.id.len() > 128
         || question.run_id.is_empty()
@@ -27,14 +50,32 @@ pub fn create(conn: &Connection, question: &UserQuestion) -> Result<(), StorageE
             "invalid question: title 1..2048 bytes, at most 3 options of 1..256 bytes",
         ));
     }
-    let count = requester_question_count(conn, &question.run_id)?;
-    if count >= u64::from(crate::lane_delivery::QuestionCapacity::Requester.limit()) {
-        return Err(StorageError::QuestionCapacity(
-            crate::lane_delivery::QuestionCapacity::Requester,
-        ));
-    }
     let payload = serde_json::to_string(question).map_err(|e| invalid(&e.to_string()))?;
     SecretGuard::from_env().check_text("user_question", "payload", &payload)?;
+    Ok(payload)
+}
+
+pub(super) fn check_capacity(
+    conn: &Connection,
+    run_id: &str,
+    new_count: usize,
+) -> Result<(), StorageError> {
+    if new_count == 0 {
+        return Ok(());
+    }
+    let capacity = crate::lane_delivery::QuestionCapacity::Requester;
+    let count = requester_question_count(conn, run_id)?;
+    if count.saturating_add(new_count as u64) > u64::from(capacity.limit()) {
+        return Err(StorageError::QuestionCapacity(capacity));
+    }
+    Ok(())
+}
+
+pub(super) fn insert(
+    conn: &Connection,
+    question: &UserQuestion,
+    payload: &str,
+) -> Result<(), StorageError> {
     conn.execute("INSERT INTO user_questions(id,run_id,root_run_id,root_name,payload) VALUES (?1,?2,?3,?4,?5)",
         params![question.id, question.run_id, question.root_run_id, question.root_name, payload])?;
     Ok(())

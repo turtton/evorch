@@ -21,7 +21,7 @@ async fn question_yields_runs_independent_work_then_wakes_once_with_free_text() 
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"どの方式？","options":["A","B"]}),
+            serde_json::json!({"questions":[{"title":"どの方式？","options":["A","B"]}]}),
         )),
         Ok(tool_response(
             "independent",
@@ -116,7 +116,7 @@ async fn delayed_user_answer_does_not_exhaust_elapsed_budget() {
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"どの方式？","options":["A","B"]}),
+            serde_json::json!({"questions":[{"title":"どの方式？","options":["A","B"]}]}),
         )),
         Ok(text_response("Waiting for the answer.", FinishReason::Stop)),
         Ok(text_response("Applied the answer.", FinishReason::Stop)),
@@ -237,7 +237,7 @@ async fn pending_question_survives_cancel_and_storage_reopen() {
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"Confirm scope"}),
+            serde_json::json!({"questions":[{"title":"Confirm scope"}]}),
         )),
         Ok(text_response("waiting", FinishReason::Stop)),
     ]));
@@ -290,7 +290,7 @@ async fn unconfigured_question_storage_is_an_explicit_tool_error() {
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"scope?"}),
+            serde_json::json!({"questions":[{"title":"scope?"}]}),
         )),
         Ok(text_response("storage error handled", FinishReason::Stop)),
     ]));
@@ -328,7 +328,7 @@ impl runtime::AgentModel for FinishRaceModel {
             0 => Ok(tool_response(
                 "ask",
                 "ask_user",
-                serde_json::json!({"title":"Required scope"}),
+                serde_json::json!({"questions":[{"title":"Required scope"}]}),
             )),
             1 => {
                 // The response was computed without the answer. Publish an
@@ -426,25 +426,24 @@ async fn failed_question_read_cannot_be_interpreted_as_no_pending_answers() {
 }
 
 async fn question_waiting(events: &mut event_bus::EventReceiver, run: runtime::RunId) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-                run_id,
-                to: AgentRunPhase::Waiting,
-                ..
-            }) = events.recv().await.unwrap().kind
-                && run_id == run.to_string()
-            {
-                return;
+    loop {
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. }) =
+            events.recv().await.unwrap().kind
+            && run_id == run.to_string()
+        {
+            match to {
+                AgentRunPhase::Waiting => return,
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                    panic!("run {run} ended ({to:?}) before reaching Waiting");
+                }
+                _ => {}
             }
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 #[tokio::test]
-async fn new_chat_run_inherits_pending_question_and_receives_answer_once() {
+async fn new_chat_run_inherits_both_pending_questions_and_receives_each_answer_once() {
     let dir = tempfile::tempdir().unwrap();
     let config = StorageConfig {
         db_path: dir.path().join("inherit.sqlite3"),
@@ -457,11 +456,12 @@ async fn new_chat_run_inherits_pending_question_and_receives_answer_once() {
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"Required decision"}),
+            serde_json::json!({"questions":[{"title":"Required decision"},{"title":"Required followup"}]}),
         )),
         Ok(text_response("waiting", FinishReason::Stop)),
         Ok(text_response("resumed; still waiting", FinishReason::Stop)),
-        Ok(text_response("applied A", FinishReason::Stop)),
+        Ok(text_response("applied answer", FinishReason::Stop)),
+        Ok(text_response("applied other answer", FinishReason::Stop)),
     ]));
     let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
         .with_sequential_run_ids()
@@ -470,7 +470,10 @@ async fn new_chat_run_inherits_pending_question_and_receives_answer_once() {
         .delegate_chat("thread", Role::Worker, "work".into(), RunConfig::default())
         .unwrap();
     question_waiting(&mut events, old).await;
-    let question = runtime.user_answers(old).unwrap().remove(0);
+    let questions = runtime.user_answers(old).unwrap();
+    let [first, second]: [_; 2] = questions.clone().try_into().unwrap();
+    assert_eq!(first.title, "Required decision");
+    assert_eq!(second.title, "Required followup");
     runtime.cancel(old).unwrap();
     runtime.wait(old).await.unwrap();
     let resumed = runtime
@@ -485,22 +488,38 @@ async fn new_chat_run_inherits_pending_question_and_receives_answer_once() {
     question_waiting(&mut events, resumed).await;
     assert_eq!(
         runtime.user_answers(resumed).unwrap(),
-        vec![event_bus::UserQuestion {
-            recipient_run_ids: vec![resumed.to_string()],
-            ..question.clone()
-        }]
+        questions
+            .into_iter()
+            .map(|question| event_bus::UserQuestion {
+                recipient_run_ids: vec![resumed.to_string()],
+                ..question
+            })
+            .collect::<Vec<_>>()
     );
-    assert!(runtime.has_active_question_recipient(&question.id).unwrap());
-    runtime.answer_user_question(&question.id, "A").unwrap();
+    for question in [&first, &second] {
+        assert!(runtime.has_active_question_recipient(&question.id).unwrap());
+    }
+    runtime.answer_user_question(&first.id, "scope A").unwrap();
+    let runtime::RunWait::BlockedOnUser(remaining) =
+        runtime.wait_or_blocked_on_user(resumed).await.unwrap()
+    else {
+        panic!("the second blocking question still needs its own answer");
+    };
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second.id);
+    runtime
+        .answer_user_question(&second.id, "followup B")
+        .unwrap();
     assert_eq!(runtime.wait(resumed).await.unwrap(), AgentRunPhase::Done);
     let messages = model.observed().await;
     let last = serde_json::to_string(messages.last().unwrap()).unwrap();
-    assert_eq!(last.matches("[user-answer id=").count(), 1);
-    assert_eq!(
-        runtime.user_question(&question.id).unwrap().unwrap().run_id,
-        old.to_string()
-    );
-    assert!(!runtime.has_active_question_recipient(&question.id).unwrap());
+    assert_eq!(last.matches("[user-answer id=").count(), 2);
+    for (question, answer) in [(&first, "scope A"), (&second, "followup B")] {
+        let saved = runtime.user_question(&question.id).unwrap().unwrap();
+        assert_eq!(saved.run_id, old.to_string());
+        assert_eq!(saved.answer.as_deref(), Some(answer));
+        assert!(!runtime.has_active_question_recipient(&question.id).unwrap());
+    }
     // The next continuation already has the answer in its history and does not
     // inherit its delivery obligation again.
     model
@@ -528,7 +547,62 @@ async fn new_chat_run_inherits_pending_question_and_receives_answer_once() {
             .unwrap()
             .matches("[user-answer id=")
             .count(),
-        1
+        2
+    );
+}
+
+#[tokio::test]
+async fn invalid_second_question_creates_nothing_and_optional_batch_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: dir.path().join("batch.sqlite3"),
+        ..Default::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(128));
+    let model = Arc::new(ScriptedModel::new([
+        Ok(tool_response(
+            "invalid",
+            "ask_user",
+            serde_json::json!({"questions":[
+                {"title":"Valid alone"}, {"title":"界".repeat(683)}
+            ]}),
+        )),
+        Ok(tool_response(
+            "optional",
+            "ask_user",
+            serde_json::json!({"questions":[
+                {"title":"Optional A","blocking":false}, {"title":"Optional B","blocking":false}
+            ]}),
+        )),
+        Ok(text_response(
+            "Finished without waiting for optional answers",
+            FinishReason::Stop,
+        )),
+    ]));
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
+    let run = runtime.delegate_background(Role::Worker, "work".into(), RunConfig::default());
+    assert_eq!(
+        runtime.wait_or_blocked_on_user(run).await.unwrap(),
+        runtime::RunWait::Ended(AgentRunPhase::Done)
+    );
+    let observed = model.observed().await;
+    assert!(observed[1].iter().flat_map(|message| &message.content).any(|block| matches!(block,
+        providers::ContentBlock::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == "invalid"
+    )));
+    let questions = runtime.user_answers(run).unwrap();
+    assert_eq!(
+        questions
+            .iter()
+            .map(|question| question.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Optional A", "Optional B"]
+    );
+    assert!(
+        questions
+            .iter()
+            .all(|question| !question.blocking && question.answer.is_none())
     );
 }
 
@@ -546,7 +620,7 @@ async fn failed_question_inheritance_refuses_to_spawn_a_new_chat_run() {
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"Required decision"}),
+            serde_json::json!({"questions":[{"title":"Required decision"}]}),
         )),
         Ok(text_response("waiting", FinishReason::Stop)),
     ]));
@@ -591,7 +665,7 @@ async fn run_keeps_reading_injecting_and_continuing_past_the_unanswered_capacity
         script.push(Ok(tool_response(
             &format!("ask-{i}"),
             "ask_user",
-            serde_json::json!({"title": format!("Decision {i}")}),
+            serde_json::json!({"questions":[{"title": format!("Decision {i}")}]}),
         )));
         script.push(Ok(text_response("waiting", FinishReason::Stop)));
     }
@@ -680,7 +754,7 @@ async fn same_run_restore_does_not_reinject_an_answer_already_in_persisted_histo
         Ok(tool_response(
             "ask",
             "ask_user",
-            serde_json::json!({"title":"Required scope"}),
+            serde_json::json!({"questions":[{"title":"Required scope"}]}),
         )),
         Ok(text_response("waiting", FinishReason::Stop)),
         Ok(tool_response(
@@ -834,7 +908,7 @@ struct ResolvingParentModel {
     ask_user: bool,
 }
 
-fn question_id_from_tool_result(messages: &[providers::Message]) -> String {
+fn question_id_from_tool_result(messages: &[providers::Message], index: usize) -> String {
     messages
         .iter()
         .flat_map(|message| &message.content)
@@ -849,7 +923,10 @@ fn question_id_from_tool_result(messages: &[providers::Message]) -> String {
                 };
                 serde_json::from_str::<serde_json::Value>(text)
                     .ok()
-                    .and_then(|value| value[0]["id"].as_str().map(str::to_owned))
+                    .and_then(|value| {
+                        assert_eq!(value.as_array().unwrap().len(), 2);
+                        value[index]["id"].as_str().map(str::to_owned)
+                    })
             }),
             _ => None,
         })
@@ -874,7 +951,7 @@ impl runtime::AgentModel for ResolvingParentModel {
                     0 => tool_response(
                         "child-question",
                         "ask_user",
-                        serde_json::json!({"title":"Which implementation?","blocking":true}),
+                        serde_json::json!({"questions":[{"title":"Which implementation?"},{"title":"Which tests?"}]}),
                     ),
                     1 => text_response("Waiting for the answer", FinishReason::Stop),
                     _ => {
@@ -911,23 +988,29 @@ impl runtime::AgentModel for ResolvingParentModel {
             2 if self.ask_user => tool_response(
                 "parent-question",
                 "ask_user",
-                serde_json::json!({"title":"Which implementation?","blocking":true}),
+                serde_json::json!({"questions":[{"title":"Which implementation?","blocking":true}]}),
             ),
             3 if self.ask_user => text_response("Waiting for user judgment", FinishReason::Stop),
-            n if n == answer_turn => {
+            n if n == answer_turn || n == answer_turn + 1 => {
+                let index = n - answer_turn;
+                let answer = ["Use A", "Run B"][index];
                 if self.ask_user {
                     assert!(serde_json::to_string(messages).unwrap().contains("Use A"));
                 }
                 tool_response(
-                    "answer-child",
+                    if index == 0 {
+                        "answer-child-scope"
+                    } else {
+                        "answer-child-tests"
+                    },
                     "answer_subagent_question",
                     serde_json::json!({
-                        "question_id":question_id_from_tool_result(messages),
-                        "answer":"Use A"
+                        "question_id":question_id_from_tool_result(messages, index),
+                        "answer":answer
                     }),
                 )
             }
-            n if n == answer_turn + 1 => {
+            n if n == answer_turn + 2 => {
                 tool_response("wait-child", "wait", serde_json::json!({"run_id":"run-2"}))
             }
             _ => text_response("Parent completed", FinishReason::Stop),
@@ -959,31 +1042,34 @@ async fn resolve_child_question_through_parent(ask_user: bool) {
     let parent =
         runtime.delegate_background(Role::Orchestrator, "PARENT".into(), RunConfig::default());
     if ask_user {
-        let question = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if let EventKind::Tool(ToolEvent::UserQuestionUpdated { question }) =
-                    events.recv().await.unwrap().kind
-                    && question.run_id == parent.to_string()
-                {
-                    break question;
-                }
+        let question = loop {
+            if let EventKind::Tool(ToolEvent::UserQuestionUpdated { question }) =
+                events.recv().await.unwrap().kind
+                && question.run_id == parent.to_string()
+            {
+                break question;
             }
-        })
-        .await
-        .expect("parent asked the user");
+        };
         runtime.answer_user_question(&question.id, "Use A").unwrap();
     }
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), runtime.wait(parent))
-            .await
-            .expect("parent no longer deadlocks")
-            .unwrap(),
-        AgentRunPhase::Done
-    );
+    assert_eq!(runtime.wait(parent).await.unwrap(), AgentRunPhase::Done);
     let child = runtime::RunId::new(2);
     assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
-    let child_question = runtime.user_answers(child).unwrap().remove(0);
-    assert_eq!(child_question.answer.as_deref(), Some("Use A"));
+    let questions = runtime.user_answers(child).unwrap();
+    let [implementation, tests]: [_; 2] = questions.try_into().unwrap();
+    for (question, title, answer) in [
+        (implementation, "Which implementation?", "Use A"),
+        (tests, "Which tests?", "Run B"),
+    ] {
+        assert_eq!(question.title, title);
+        assert_eq!(question.answer.as_deref(), Some(answer));
+        assert_eq!(
+            question.answer_origin,
+            Some(event_bus::AnswerOrigin::ParentAgent {
+                answered_by_run_id: parent.to_string()
+            })
+        );
+    }
     assert_eq!(
         runtime.user_answers(parent).unwrap().len(),
         usize::from(ask_user)
@@ -1177,7 +1263,7 @@ async fn offline_cancelled_question_neither_blocks_finish_nor_is_injected_as_an_
             Ok(tool_response(
                 "ask",
                 "ask_user",
-                serde_json::json!({"title":"Required decision"}),
+                serde_json::json!({"questions":[{"title":"Required decision"}]}),
             )),
             Ok(text_response("waiting", FinishReason::Stop)),
         ]));

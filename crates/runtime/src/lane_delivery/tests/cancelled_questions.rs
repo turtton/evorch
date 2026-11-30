@@ -47,7 +47,7 @@ async fn restart_and_tick(apply_cleanup: bool) -> (usize, usize, i64) {
         ContentBlock::ToolUse {
             id: "ask-bound".into(),
             name: "ask_user".into(),
-            input: serde_json::json!({"title":"Which scope?","blocking":false}),
+            input: serde_json::json!({"questions":[{"title":"Which scope?","blocking":false}]}),
         },
     );
     let host = Arc::new(Lead {

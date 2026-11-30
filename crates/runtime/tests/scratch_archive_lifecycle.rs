@@ -364,7 +364,7 @@ async fn an_unanswered_question_keeps_the_scratch_until_the_answered_turn_ends()
             tool_response(
                 "ask",
                 "ask_user",
-                json!({"title": "Which?", "blocking": false}),
+                json!({"questions":[{"title": "Which?", "blocking": false}]}),
             ),
             done("asked"),
             done("answered"),
