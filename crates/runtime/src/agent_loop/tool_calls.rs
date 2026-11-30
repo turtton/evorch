@@ -19,6 +19,8 @@ use crate::escalation::detector::{
     EscalationDetector, ToolErrorClass, ToolObservation, patch_rewrite_paths,
 };
 use crate::network::{NetworkAccessDecision, judge_web_network_access};
+#[cfg(test)]
+use crate::runtime::HookPoint;
 use crate::{ExecutionPolicy, InterruptKind, META_OPS, is_meta_op, meta, rules};
 
 mod ledger_events;
@@ -28,6 +30,8 @@ mod network_gate;
 
 #[cfg(test)]
 mod finish_tests;
+#[cfg(test)]
+mod interrupt_classification_tests;
 #[cfg(test)]
 mod network_review_tests;
 #[cfg(test)]
@@ -854,7 +858,14 @@ impl LoopState {
             let mut validated = Vec::with_capacity(segment.len());
             for (id, name, mut input) in segment {
                 meta::drop_ignored_arguments(&name, &mut input);
-                if let Err(error) = self.validate_execution_mutation().await {
+                #[cfg(test)]
+                self.tool_mutation_hook(HookPoint::BeforeToolBatchValidation);
+                let validation = self.validate_execution_mutation().await;
+                if let Some(kind) = self.interrupted() {
+                    self.finish_interrupted(kind);
+                    return false;
+                }
+                if let Err(error) = validation {
                     self.finish_error(error.to_string());
                     return false;
                 }
@@ -1043,16 +1054,23 @@ impl LoopState {
                     let mut skipped = Vec::new();
                     let mut wave = wave.into_iter();
                     while let Some(call) = wave.next() {
-                        if let Err(error) = self.validate_execution_mutation().await {
-                            meta::cleanup_delegates(&runtime, spawned).await;
-                            self.finish_error(error.to_string());
-                            return false;
+                        #[cfg(test)]
+                        if !spawned.is_empty() {
+                            self.tool_mutation_hook(HookPoint::BeforeNextDelegateValidation);
                         }
+                        let validation = self.validate_execution_mutation().await;
+                        // A Stop can reject validation without authorizing cancellation
+                        // of previously spawned children (e.g. StopScope::SelfOnly).
                         if let Some(kind) = self.interrupted() {
                             if kind == InterruptKind::Cancel {
                                 meta::cleanup_delegates(&runtime, spawned).await;
                             }
                             self.finish_interrupted(kind);
+                            return false;
+                        }
+                        if let Err(error) = validation {
+                            meta::cleanup_delegates(&runtime, spawned).await;
+                            self.finish_error(error.to_string());
                             return false;
                         }
                         if let Some(reason) = self
@@ -1110,11 +1128,14 @@ impl LoopState {
                         return false;
                     }
                     self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
+                    #[cfg(test)]
+                    self.tool_mutation_hook(HookPoint::BeforeDelegateWaveExitValidation);
+                    let validation = self.validate_execution_mutation().await;
                     if let Some(kind) = self.interrupted() {
                         self.finish_interrupted(kind);
                         return false;
                     }
-                    if let Err(error) = self.validate_execution_mutation().await {
+                    if let Err(error) = validation {
                         self.finish_error(error.to_string());
                         return false;
                     }
@@ -1376,21 +1397,26 @@ impl LoopState {
                     if !reports_progress {
                         self.identical_calls.end_stalled();
                     }
-                    if matches!(&ready, ReadyCall::Local)
-                        && let Err(error) = self.validate_execution_mutation().await
-                    {
-                        self.finish_error(error.to_string());
-                        return false;
-                    }
-                    if matches!(&ready, ReadyCall::Local)
-                        && self.runtime().is_some_and(|rt| rt.clean_dispatch_closed())
-                    {
-                        self.record_skipped_lifecycle_call(
-                            id,
-                            &name,
-                            crate::quiesce::LifecycleInterrupt::Shutdown,
-                        );
-                        continue;
+                    if matches!(&ready, ReadyCall::Local) {
+                        #[cfg(test)]
+                        self.tool_mutation_hook(HookPoint::BeforeLocalToolValidation);
+                        let validation = self.validate_execution_mutation().await;
+                        if let Some(kind) = self.interrupted() {
+                            self.finish_interrupted(kind);
+                            return false;
+                        }
+                        if let Err(error) = validation {
+                            self.finish_error(error.to_string());
+                            return false;
+                        }
+                        if self.runtime().is_some_and(|rt| rt.clean_dispatch_closed()) {
+                            self.record_skipped_lifecycle_call(
+                                id,
+                                &name,
+                                crate::quiesce::LifecycleInterrupt::Shutdown,
+                            );
+                            continue;
+                        }
                     }
                     // Preflight rejections still report a lifecycle, except malformed
                     // envelopes: no tool (including runtime-owned tools) was started.
@@ -1638,11 +1664,14 @@ impl LoopState {
                     crate::budget_tracker::BudgetDecision::Continue => {}
                     crate::budget_tracker::BudgetDecision::Exhausted(_) => return false,
                 }
+                #[cfg(test)]
+                self.tool_mutation_hook(HookPoint::BeforeToolWaveExitValidation);
+                let validation = self.validate_execution_mutation().await;
                 if let Some(kind) = self.interrupted() {
                     self.finish_interrupted(kind);
                     return false;
                 }
-                if let Err(error) = self.validate_execution_mutation().await {
+                if let Err(error) = validation {
                     self.finish_error(error.to_string());
                     return false;
                 }
