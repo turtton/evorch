@@ -508,7 +508,14 @@ impl AgentRuntime {
         source: &RecoverySource,
         config: &RunConfig,
     ) -> Result<(), RuntimeError> {
-        let record = &source.record;
+        self.validate_recovery_config(&source.record, config)
+    }
+
+    pub(super) fn validate_recovery_config(
+        &self,
+        record: &RunRecoveryRecord,
+        config: &RunConfig,
+    ) -> Result<(), RuntimeError> {
         if record.recipe.settings_reference != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE {
             return Err(error("unknown current settings selector"));
         }

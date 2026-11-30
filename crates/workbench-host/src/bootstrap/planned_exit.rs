@@ -103,6 +103,41 @@ impl BootstrappedHost {
         if let Some(mut history) = self.history_owner.take() {
             history.stop();
         }
+        let resources = Arc::new(tokio::sync::Mutex::new(self.take_exit_resources()?));
+        self.planned_exit = Some(resources.clone());
+        Ok(resources)
+    }
+
+    pub fn take_clean_stop_exit(
+        &mut self,
+        gate: &restart::HostRestartGate,
+    ) -> Result<CleanStopExit, String> {
+        self.check_clean_stop_exit_owner(gate)?;
+        if gate.phase() != restart::HostRestartPhase::ShuttingDown {
+            return Err("clean stop does not own host shutdown".into());
+        }
+        self.graph_collector.invalidate();
+        let resources = self.take_exit_resources()?;
+        let history = self.history_owner.take();
+        if let Some(history) = &history {
+            history.request_stop();
+        }
+        Ok(CleanStopExit(resources, history))
+    }
+
+    pub fn check_clean_stop_exit_owner(
+        &self,
+        gate: &restart::HostRestartGate,
+    ) -> Result<(), String> {
+        let own = self.host.lock().unwrap().service().restart_gate();
+        if gate.same_instance(&own) && self.planned_exit.is_none() && self.bridge.is_some() {
+            Ok(())
+        } else {
+            Err("clean stop does not own host shutdown".into())
+        }
+    }
+
+    fn take_exit_resources(&mut self) -> Result<PlannedExit, String> {
         let bridge = self
             .bridge
             .take()
@@ -114,7 +149,7 @@ impl BootstrappedHost {
             .unwrap()
             .service_mut()
             .take_background_tasks();
-        let resources = Arc::new(tokio::sync::Mutex::new(PlannedExit {
+        Ok(PlannedExit {
             scratch_archive: self.scratch_archive.clone(),
             ledger: self.spawn_ledger.clone(),
             runtime: self.runtime.clone(),
@@ -139,9 +174,58 @@ impl BootstrappedHost {
                 self.restart_storage.clone(),
                 writer,
             )),
-        }));
-        self.planned_exit = Some(resources.clone());
-        Ok(resources)
+        })
+    }
+}
+
+pub struct CleanStopExit(PlannedExit, Option<storage::history::background::Owner>);
+
+impl CleanStopExit {
+    pub fn writer(&self) -> storage::StorageHandle {
+        self.0.writer()
+    }
+    /// Reaping may unblock an excluded tool wave. Its owner is still joined
+    /// by the runtime; process death alone is not proof of a tool result.
+    pub async fn reap(&mut self) -> Result<(), String> {
+        let mut failure = None;
+        for stage in [
+            ExitStage::StopRequested,
+            ExitStage::SpawnFenceClosed,
+            ExitStage::ChildrenReaped,
+        ] {
+            remember(&mut failure, self.0.run_stage(stage, false).await);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Only call after run owners are joined; the bridge must see their last
+    /// events before it stops. The qualified Barrier is the caller's next step.
+    pub async fn drain(&mut self) -> Result<(), String> {
+        let workers = self.0.run_stage(ExitStage::WorkersJoined, false).await;
+        let history = if let Some(mut history) = self.1.take() {
+            tokio::task::spawn_blocking(move || history.stop())
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
+        let archive = self.0.scratch_archive();
+        let cleanup = tokio::task::spawn_blocking(move || archive.stop_cleanup())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        let mut bridge = self.0.bridge.take().ok_or("clean storage bridge missing")?;
+        let subscriber = tokio::task::spawn_blocking(move || {
+            let flushed = bridge.flush().map_err(|e| e.to_string());
+            let joined = bridge.try_shutdown().map_err(|e| e.to_string());
+            // Keep the owning writer alive until the commit/abandon decision.
+            (bridge, flushed.and(joined))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let (bridge, result) = subscriber;
+        self.0.bridge = Some(bridge);
+        workers.and(history).and(cleanup).and(result)
     }
 }
 impl PlannedExit {

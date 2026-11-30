@@ -234,6 +234,7 @@ mod scratch_membership_tests {
                 incarnation: "inc".into(),
                 intent_revision: 0,
                 snapshot: None,
+                clean_snapshot_header_revision: None,
                 pending_follow_up_ids: Vec::new(),
                 lane_id: None,
             }],

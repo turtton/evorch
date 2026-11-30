@@ -29,9 +29,11 @@ pub use host_restart::{
     InvocationBlock, SealedRestart,
 };
 pub use stop_boundary::{StopBoundary, StopDelivery};
+mod clean_stop;
 pub(crate) mod runtime;
 mod safe_point;
 mod shell;
+pub use clean_stop::{CleanStopAttempt, CleanStopCapture};
 pub use restart::{RestartAttempt, RestartAttemptState, ResumeReceipt};
 pub use shell::RestartShellJob;
 #[cfg(test)]
@@ -57,6 +59,11 @@ pub use continuity::*;
 pub(crate) struct Coordinator {
     inner: Mutex<Inner>,
     version: watch::Sender<u64>,
+    // Set at clean stop acceptance, before waiting for accepted manual writers.
+    clean_admission_closed: std::sync::atomic::AtomicBool,
+    // A Stop intent can be updated before its cancellation is delivered.
+    // General quiesce updates must not wake unrelated stream/admission owners.
+    clean_retirement: watch::Sender<bool>,
     pub(crate) checkpoint_gate: Mutex<()>,
     pub(crate) manual_launch_gate: Mutex<()>,
     #[cfg(test)]
@@ -69,6 +76,15 @@ struct Inner {
     // Storage health is sticky, but only an explicit request gates normal turns.
     requested: bool,
     planned: bool,
+    clean_stop: bool,
+    clean_dispatch_closed: bool,
+    clean_approvals_fenced: bool,
+    clean_capture: bool,
+    clean_retire: bool,
+    clean_running_shells: BTreeSet<RunId>,
+    clean_settle_approvals: BTreeSet<RunId>,
+    clean_initial_active: BTreeSet<RunId>,
+    clean_stops_in_flight: usize,
     shell_scope: Option<(u64, String, String)>,
     force: Option<ForceRequest>,
     generation: u64,
@@ -174,6 +190,8 @@ impl Default for Coordinator {
         Self {
             inner: Mutex::default(),
             version: watch::channel(0).0,
+            clean_admission_closed: std::sync::atomic::AtomicBool::new(false),
+            clean_retirement: watch::channel(false).0,
             checkpoint_gate: Mutex::new(()),
             manual_launch_gate: Mutex::new(()),
             #[cfg(test)]
@@ -600,7 +618,11 @@ impl Coordinator {
         if let Some(error) = &inner.failure {
             return Err(error.clone());
         }
-        if inner.shutting_down || inner.cancelling {
+        if inner.shutting_down
+            || inner.cancelling
+            || self.clean_admission_closed()
+            || inner.clean_stop
+        {
             return Err(crate::RuntimeError::RestartBusy);
         }
         // Acquire the ledger last. Its check never holds the ledger while

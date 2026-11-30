@@ -4,6 +4,14 @@ use runtime::RunId;
 
 use super::{CommandService, HostEvent, NoticeOutcome, RejectKind};
 
+fn stop_rejection(error: &runtime::RuntimeError) -> RejectKind {
+    if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
+        RejectKind::Busy
+    } else {
+        RejectKind::Failed
+    }
+}
+
 impl CommandService {
     pub(super) fn stop_run(&mut self, thread_id: String, run_id: String) -> Vec<HostEvent> {
         let target = run_id.parse::<RunId>().ok();
@@ -27,7 +35,7 @@ impl CommandService {
         match self.stop_for_host(target, runtime::StopScope::SelfOnly) {
             Ok(()) => Vec::new(),
             Err(error) => vec![HostEvent::ChatRejected {
-                kind: RejectKind::Failed,
+                kind: stop_rejection(&error),
                 thread_id,
                 reason: format!(
                     "Stop could not be confirmed; any applied stop remains in effect. Retry after resolving: {error}"
@@ -90,7 +98,7 @@ impl CommandService {
         };
         if let Err(error) = self.stop_for_host(run_id, scope) {
             return vec![HostEvent::ChatRejected {
-                kind: RejectKind::Failed,
+                kind: stop_rejection(&error),
                 thread_id,
                 reason: format!(
                     "Stop could not be confirmed; any applied stop remains in effect. Retry after resolving: {error}"

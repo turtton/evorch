@@ -157,6 +157,9 @@ pub struct RunRecoveryRecord {
     pub project: Option<std::path::PathBuf>,
     pub role: String,
     pub recipe: RecoveryRecipe,
+    /// Clean stop only. Planned captures keep the existing member encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_lane: Option<CleanLaneWitness>,
     pub waits: Vec<DurableWait>,
     pub deliveries: Vec<DurableDelivery>,
     /// Exclusive runtime-wide high-watermark, including completed/expired receipts.
@@ -168,6 +171,14 @@ pub struct RunRecoveryRecord {
     pub auto_wakes: u32,
     pub user_reset_generation: u64,
     pub input_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanLaneWitness {
+    pub id: String,
+    pub generation: u64,
+    pub management_revision: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

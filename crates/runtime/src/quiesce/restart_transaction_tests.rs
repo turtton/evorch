@@ -257,6 +257,7 @@ async fn restart_quarantined_corrupt_transaction_does_not_block_new_attempt() {
                     thread_id: None,
                     intent_revision: 0,
                     snapshot: None,
+                    clean_snapshot_header_revision: None,
                     pending_follow_up_ids: Vec::new(),
                     lane_id: None,
                 }]),
