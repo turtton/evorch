@@ -330,7 +330,7 @@ async fn a_cursor_the_runtime_refuses_is_a_conflict_to_search_again_from_the_sta
     let conflict = |result: Result<ThreadSearchResults, WorkbenchError>| {
         assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
     };
-    // Not a cursor at all, a title cursor that is not a number, a cursor of
+    // Not a cursor at all, a title cursor that is not a ranking key, a cursor of
     // another query.
     conflict(w.search("p", "carrot", Some("garbage")));
     conflict(w.search("p", "carrot", Some("host:titles:x")));
