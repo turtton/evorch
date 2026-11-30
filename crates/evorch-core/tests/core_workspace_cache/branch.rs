@@ -174,11 +174,13 @@ async fn unopened_branch(world: &BranchWorld) -> BootstrappedHost {
     core
 }
 
-fn subscribe(core: &BootstrappedHost) -> workbench_host::subscriptions::Subscription {
-    core.host
-        .lock()
-        .unwrap()
-        .projection()
+fn subscribe_after_refresh(core: &BootstrappedHost) -> workbench_host::subscriptions::Subscription {
+    let projection = core.host.lock().unwrap().projection().clone();
+    // Subscribe may take its snapshot from the last published models during a
+    // concurrent refresh. Finish a refresh after fixture writes before checking
+    // the initial page; a direct SQLite write doesn't wake the projection.
+    projection.refresh().unwrap();
+    projection
         .subscribe_with_snapshot(&Subscribe {
             scope: SubscriptionScope::All,
             after: None,
@@ -290,7 +292,7 @@ pub(super) fn assert_lane_cannot_be_branch_source(
     lane_thread: &str,
 ) {
     // A client that opens the lane's thread cold learns it is a lane from the summary itself.
-    let sub = subscribe(core);
+    let sub = subscribe_after_refresh(core);
     let summary = sub
         .started
         .initial_page
@@ -346,8 +348,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
     );
     let second = turns.next(&mut core, "source", &source).await;
 
-    core.host.lock().unwrap().projection().refresh().unwrap();
-    let mut sub = subscribe(&core);
+    let mut sub = subscribe_after_refresh(&core);
     let before = db_counts(&core);
     let live_runs = core.runtime.list_agents().len();
     let provider_count = world.provider.requests().len();
@@ -534,7 +535,7 @@ async fn completed_turn_branch_preserves_both_production_wire_prefixes() {
             .unwrap();
         assert_eq!(changed, 1);
     }
-    let sub = subscribe(&core);
+    let sub = subscribe_after_refresh(&core);
     let summary = sub
         .started
         .initial_page
@@ -971,7 +972,7 @@ async fn unopened_fork_is_remirrored_after_boot_and_seeded_on_another_client() {
         [],
     ).unwrap();
     let mut core = world.open(Arc::new(event_bus::EventBus::new(256))).await;
-    let sub = subscribe(&core);
+    let sub = subscribe_after_refresh(&core);
     let child = sub
         .started
         .initial_page
