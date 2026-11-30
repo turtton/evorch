@@ -53,7 +53,8 @@ pub(crate) struct CapacityPolicy {
 /// 「Phase B 順序 5 開始ゲートの計測」), taken while the trigram FTS table
 /// still existed (dropped by migration v88). Every measured commit used at
 /// most 88.5% of the WAL bound and 75.4% of the total bound below; with the
-/// FTS writes gone the real growth is smaller, so the bound errs safe.
+/// FTS writes gone the real growth is expected to be smaller, but that is not
+/// measured (see below).
 ///
 /// The per-mille coefficients multiply the *logical charge*. Accounting
 /// version 2 no longer includes the FTS term, so the planned growth for the

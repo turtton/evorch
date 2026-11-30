@@ -844,13 +844,15 @@ fn a_store_charged_with_the_dropped_fts_term_is_reaccounted_in_place_without_evi
 
 #[test]
 fn a_reindex_requested_before_the_accounting_adjustment_settles_still_reindexes_every_run() {
-    // Given: runs indexed under the previous accounting version, not yet re-accounted.
+    // Given: runs indexed under the previous accounting version, not yet re-accounted,
+    // and a WAL that a reader pins at its limit.
     let mut fx = Fixture::new(512 * MIB);
     let runs = indexed_runs(&mut fx, 3);
     charge_as_previous_accounting(&fx, &runs);
+    let before: Vec<u64> = runs.iter().map(|run| fx.row(run).charged).collect();
+    let reader = fx.pinned_wal_reader();
 
-    // When: a request is registered before the adjustment step ran, and the owner
-    // drives both the adjustment and the request to the end.
+    // When: a request is registered before the adjustment step ran.
     let submitted = fx
         .control(4 * S)
         .submit_request(&all(), &cli(), 4 * S, HOUR)
@@ -858,14 +860,56 @@ fn a_reindex_requested_before_the_accounting_adjustment_settles_still_reindexes_
     let LeaseResult::Acquired(lease) = submitted.lease else {
         panic!("the lease is the request's own");
     };
-    assert_eq!(fx.drive(&lease, 5 * S), idle());
+
+    // Then: only the run headers moved to the current version. The charges are the
+    // adjustment step's to rewrite, under its capacity admission, so they are
+    // untouched, and the adjustment is still pending with nothing evicted.
+    for (run, charged) in runs.iter().zip(&before) {
+        let (version, indexed_version): (u32, Option<u32>) = fx
+            .conn()
+            .query_row(
+                "SELECT accounting_version, indexed_accounting_version \
+                 FROM thread_index_runs WHERE run_id = ?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, ACCOUNTING_VERSION);
+        assert_eq!(indexed_version, Some(ACCOUNTING_VERSION - 1));
+        assert_eq!(fx.row(run).charged, *charged, "a freeze must not reaccount");
+    }
+    let zero = PlannedGrowth::Bounded {
+        db: 0,
+        wal: 0,
+        shm: 0,
+    };
+    assert_eq!(
+        fx.control(4 * S).capacity_status(zero).unwrap().state,
+        CapacityState::IndexPaused(IndexPauseReason::SettingsAdjustment)
+    );
+    assert_eq!(fx.rt.counters.evictions, 0);
+    fx.config.hard_limits.max_wal_bytes = fx.sizes().wal + 1;
+    waiting(fx.drive(&lease, 5 * S));
+    for (run, charged) in runs.iter().zip(&before) {
+        assert_eq!(
+            fx.row(run).charged,
+            *charged,
+            "the pinned WAL admits no write"
+        );
+    }
+
+    // When: the WAL is released and the owner drives the adjustment and the request.
+    reader.execute_batch("ROLLBACK").unwrap();
+    fx.config.hard_limits = HardLimits::default();
+    assert_eq!(fx.drive(&lease, 6 * S), idle());
 
     // Then: every target was re-indexed; the version change alone is no gap.
-    let ReindexResult::Completed { summary, .. } = terminal(&mut fx, &submitted.request_id, 6 * S)
+    let ReindexResult::Completed { summary, .. } = terminal(&mut fx, &submitted.request_id, 7 * S)
     else {
         panic!("a request over runs that only needed re-accounting completes without gaps");
     };
     assert_eq!((summary.target_count, summary.succeeded), (3, 3));
+    assert_eq!(fx.rt.counters.evictions, 0);
     for run in &runs {
         assert_eq!(fx.row(run).state, "indexed");
         assert_eq!(fx.row(run).charged, fx.charge(run));

@@ -387,42 +387,6 @@ fn stored_accounting(conn: &Connection, run_id: &str) -> Result<IndexAccounting,
         .map_err(|error| StorageError::Serialization(format!("{error:?}")))
 }
 
-/// Re-charges one run under `accounting` from its stored totals when its
-/// accounting version is stale (the adjustment step's per-run update, without
-/// the extractor change). A run that is already current is left untouched.
-pub(super) fn reaccount_run(
-    conn: &Connection,
-    run_id: &str,
-    accounting: AccountingPolicy,
-) -> Result<(), StorageError> {
-    let stale: Option<(u64, u64, u64, u64)> = conn
-        .query_row(
-            "SELECT text_bytes, attribute_bytes, block_count, charged_bytes \
-             FROM thread_index_runs WHERE run_id = ?1 AND state <> 'deleted' AND \
-             (accounting_version <> ?2 OR (charged_bytes > 0 AND indexed_accounting_version IS NOT ?2))",
-            params![run_id, accounting.version],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    let Some((text, attributes, blocks, old)) = stale else {
-        return Ok(());
-    };
-    let charged = if old == 0 && blocks == 0 {
-        0
-    } else {
-        reaccount_index(text, attributes, blocks, accounting)
-            .map_err(|error| StorageError::Serialization(format!("{error:?}")))?
-            .charged_bytes
-    };
-    conn.execute(
-        "UPDATE thread_index_runs SET accounting_version = ?2, charged_bytes = ?3, \
-         indexed_accounting_version = \
-         CASE WHEN indexed_revision IS NOT NULL THEN ?2 ELSE NULL END WHERE run_id = ?1",
-        params![run_id, accounting.version, charged],
-    )?;
-    Ok(())
-}
-
 fn deletion_growth(
     conn: &Connection,
     rt: &IndexRuntime,

@@ -175,10 +175,13 @@ fn registering_request(
 /// commits nothing, so retrying it with the same cursor is exact; a batch that
 /// is repeated after it committed cannot add a target twice (the cursor moved).
 ///
-/// A frozen run is first brought to the `accounting` version (the stored totals
-/// are re-charged, as the adjustment step would): a target frozen at a stale
-/// accounting version would otherwise settle as `version_superseded` when the
-/// adjustment step reaches the run, before its text was re-indexed.
+/// A frozen run's header is moved to the `accounting` version, and only the
+/// header: a target frozen at a stale accounting version would otherwise settle
+/// as `version_superseded` when the adjustment step reaches the run, before its
+/// text was re-indexed. The charge stays as it is. The adjustment step still
+/// finds such a run (`charged_bytes > 0` while `indexed_accounting_version` is
+/// not current) and re-charges it under its capacity admission, so a freeze
+/// writes nothing the capacity check has not seen.
 pub(crate) fn freeze_batch(
     conn: &Connection,
     request_id: &str,
@@ -244,13 +247,13 @@ pub(crate) fn freeze_batch(
                 "evicted" if !request.include_evicted => continue,
                 _ => {}
             }
-            super::work::reaccount_run(conn, &run_id, accounting)?;
             // R2 "明示 reindex": back to pending, attempts reset, new generation.
             conn.execute(
                 "UPDATE thread_index_runs SET state = 'pending', attempt_count = 0, \
                  next_attempt_at_ns = NULL, blocked_reason = NULL, evicted_reason = NULL, \
-                 last_error_code = NULL, work_generation = work_generation + 1 WHERE run_id = ?1",
-                [&run_id],
+                 last_error_code = NULL, work_generation = work_generation + 1, \
+                 accounting_version = ?2 WHERE run_id = ?1",
+                params![run_id, accounting.version],
             )?;
             rebind_shared(conn, &run_id)?;
             conn.execute(
