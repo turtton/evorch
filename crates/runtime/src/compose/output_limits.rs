@@ -163,6 +163,28 @@ impl RoutedModel {
             .as_ref()
     }
 
+    /// Reads models.dev from the local cache once, without a lock, fetch or refresh, so the
+    /// context window of a side-question snapshot resolves without waiting on the network.
+    /// A catalog the shared cell already holds is used as is; this cell is not consulted by
+    /// the image-input decision or the output-limit generations.
+    pub(super) async fn load_cached_metadata_catalog(&self) {
+        if self.provider_configs.is_empty() || self.metadata_catalog.get().is_some() {
+            return;
+        }
+        self.cached_metadata_catalog
+            .get_or_init(|| async {
+                let directory = self
+                    .metadata_catalog_dir
+                    .clone()
+                    .unwrap_or_else(catalog::default_cache_dir);
+                catalog::ModelCatalog::load_cached(&directory)
+                    .await
+                    .ok()
+                    .map(Arc::new)
+            })
+            .await;
+    }
+
     /// Pins `run_id` to the current generation unless it is pinned already.
     pub(super) fn pin_output_limits(&self, run_id: &str) {
         self.output_limit_state().pin(run_id);
