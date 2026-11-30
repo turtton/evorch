@@ -22,6 +22,7 @@
     },
     "revision": "5",
     "routing_revision": "1",
+    "sequence": "1",
     "target": {
       "type": "user"
     },
@@ -55,6 +56,7 @@
     },
     "revision": "5",
     "routing_revision": "1",
+    "sequence": "1",
     "target": {
       "payload": {
         "lead_run": "run-1",
@@ -92,6 +94,7 @@
     },
     "revision": "5",
     "routing_revision": "1",
+    "sequence": "1",
     "target": {
       "type": "user"
     },

@@ -76,6 +76,14 @@ impl Database {
     ) -> Result<Vec<event_bus::UserQuestion>, StorageError> {
         crate::repo::user_questions::for_run(&self.conn, run_id)
     }
+    /// [`Self::user_questions_for_run`] with each question's creation order, which is
+    /// comparable across runs.
+    pub fn user_questions_with_order_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<(u64, event_bus::UserQuestion)>, StorageError> {
+        crate::repo::user_questions::for_run_ordered(&self.conn, run_id)
+    }
     pub fn user_question_recipients(&self, id: &str) -> Result<Vec<String>, StorageError> {
         crate::repo::user_questions::recipients(&self.conn, id)
     }

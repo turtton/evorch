@@ -232,6 +232,7 @@
           },
           "revision": "5",
           "routing_revision": "1",
+          "sequence": "1",
           "target": {
             "payload": {
               "lead_run": "run-lead",

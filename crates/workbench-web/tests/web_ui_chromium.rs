@@ -220,7 +220,7 @@ impl World {
                     "target": {"type": "user"},
                     "management_revision": "1", "routing_revision": "1",
                     "blocking": true, "title": QUESTION_TITLE, "options": ["はい", "いいえ"],
-                    "revision": "9000", "raised_by": agent("run-root"),
+                    "revision": "9000", "sequence": "1", "raised_by": agent("run-root"),
                 }),
                 json!({
                     "id": "q-2",
@@ -228,7 +228,7 @@ impl World {
                     "target": {"type": "lead", "payload": {"lead_thread": "thr-1", "lead_run": "run-root"}},
                     "management_revision": "1", "routing_revision": "1",
                     "blocking": false, "title": LANE_QUESTION_TITLE, "options": [],
-                    "revision": "1", "raised_by": agent("run-l1"),
+                    "revision": "1", "sequence": "2", "raised_by": agent("run-l1"),
                 }),
                 json!({
                     "id": "q-3",
@@ -236,7 +236,7 @@ impl World {
                     "target": {"type": "user"},
                     "management_revision": "1", "routing_revision": "1",
                     "blocking": true, "title": FREE_QUESTION_TITLE, "options": [],
-                    "revision": "31337", "raised_by": agent("run-l1"),
+                    "revision": "31337", "sequence": "3", "raised_by": agent("run-l1"),
                 }),
             ],
             approvals: vec![

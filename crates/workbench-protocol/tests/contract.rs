@@ -831,6 +831,52 @@ fn a_question_answer_is_bounded_on_every_received_path() {
     assert!(incoherent.validate().is_err());
 }
 
+// Given: a question title the core stores (up to 2,048 bytes), ending in a Japanese word
+// When: it travels in a query reply, a snapshot or an event, at and past the limit
+// Then: titles beyond the 1,024-byte general title limit up to 2,048 bytes are carried
+//       whole on every path, and 2,049 bytes is refused on every path
+#[test]
+fn a_question_title_up_to_the_stored_maximum_is_carried_on_every_received_path() {
+    let limits = WireLimits::default();
+    let frames = |q: QuestionView| {
+        vec![
+            reply_frame(ReplyPayload::Query(QueryReply::Questions(
+                QuestionsReply::Questions(one_page(q.clone())),
+            ))),
+            reply_frame(ReplyPayload::SubscriptionStarted(SubscriptionStarted {
+                subscription_id: sub(),
+                snapshot_id: None,
+                high_water: cursor(7, 1),
+                initial_page: Some(one_page(SnapshotItem::Question(q.clone()))),
+            })),
+            ServerFrame::Event(Box::new(event_envelope(UiEvent::Questions(
+                QuestionsEvent::QuestionChanged { question: q },
+            )))),
+        ]
+    };
+    let titled = |title: String| {
+        let mut q = question(QuestionTarget::User);
+        q.title = title;
+        q
+    };
+    let word = "終端";
+    const { assert!(MAX_QUESTION_TITLE_BYTES > MAX_TITLE_BYTES) };
+    for len in [MAX_TITLE_BYTES + 1, MAX_QUESTION_TITLE_BYTES] {
+        let title = format!("{}{word}", "x".repeat(len - word.len()));
+        assert_eq!(title.len(), len);
+        for frame in frames(titled(title)) {
+            frame.validate(&limits).unwrap();
+        }
+    }
+    let too_long = format!(
+        "{}{word}",
+        "x".repeat(MAX_QUESTION_TITLE_BYTES + 1 - word.len())
+    );
+    for frame in frames(titled(too_long)) {
+        assert!(frame.validate(&limits).is_err());
+    }
+}
+
 #[test]
 fn a_server_hello_is_checked_field_by_field() {
     server_hello().validate().unwrap();

@@ -3123,3 +3123,79 @@ fn a_query_needs_a_consistent_provenance_and_the_session_name_does_not_stand_in_
         )
     ));
 }
+
+fn plain_question(id: &str, run: &str, title: &str) -> UserQuestion {
+    UserQuestion {
+        id: id.into(),
+        run_id: run.into(),
+        root_run_id: run.into(),
+        root_name: "chat:Worker".into(),
+        recipient_run_ids: vec![],
+        title: title.into(),
+        options: vec![],
+        blocking: true,
+        answer: None,
+        answer_origin: None,
+        responder: Some(event_bus::lane::QuestionResponder::User),
+        routing_revision: 0,
+        management_revision: None,
+        cancelled: false,
+    }
+}
+
+// Given: questions the core stored with a title past 1,024 bytes up to its 2,048-byte
+//        maximum (Japanese and ASCII, the identifying word last), created in the
+//        reverse of their ID order and across two runs
+// When: a client lists them and another subscribes for a snapshot
+// Then: every title arrives whole, and the creation order key follows creation on both
+//       paths, not the ID, so a reconnect shows the same order
+#[test]
+fn long_question_titles_and_creation_order_reach_the_client_whole() {
+    let f = Fixture::new();
+    f.thread("thread-2", "run-2", "Second");
+    let japanese = format!("{}{}", "あ".repeat(680), "終端");
+    let ascii = format!("{}END", "x".repeat(2045));
+    assert!(japanese.len() > 1024 && japanese.len() <= 2048);
+    assert_eq!(ascii.len(), 2048);
+    let created = [
+        ("q-z", "run-1", japanese.as_str()),
+        ("q-m", "run-2", ascii.as_str()),
+        ("q-a", "run-1", "short"),
+    ];
+    for (id, run, title) in created {
+        f.store
+            .handle()
+            .create_user_question(&plain_question(id, run, title))
+            .unwrap();
+    }
+    let QueryReply::Questions(QuestionsReply::Questions(page)) =
+        f.query(Query::Questions(QuestionsQuery::ListQuestions(pending())))
+    else {
+        panic!()
+    };
+    let snapshot = f.subscribe();
+    let snapshot_questions: Vec<_> = snapshot
+        .started
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SnapshotItem::Question(q) => Some(q.clone()),
+            _ => None,
+        })
+        .collect();
+    for views in [page.items, snapshot_questions] {
+        assert_eq!(views.len(), 3);
+        let mut by_creation: Vec<_> = views.iter().collect();
+        by_creation.sort_by_key(|q| q.sequence);
+        let ids: Vec<_> = by_creation.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["q-z", "q-m", "q-a"]);
+        for (id, _, title) in created {
+            let view = views.iter().find(|q| q.id.as_str() == id).unwrap();
+            assert_eq!(view.title, title, "{id}");
+            view.validate().unwrap();
+        }
+    }
+}

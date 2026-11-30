@@ -226,13 +226,33 @@ fn answer_checked(
 /// truncated or fail once the lifetime total passes the capacity; omitting a
 /// delivered answer would make a restored run inject it again.
 pub fn for_run(conn: &Connection, run_id: &str) -> Result<Vec<UserQuestion>, StorageError> {
-    list(conn, FOR_RUN_SQL, run_id)
+    Ok(for_run_ordered(conn, run_id)?
+        .into_iter()
+        .map(|(_, question)| question)
+        .collect())
+}
+
+/// [`for_run`] with each question's creation order: the insertion row id, which grows with
+/// every question the core stores and so orders questions of different runs as well.
+pub fn for_run_ordered(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<(u64, UserQuestion)>, StorageError> {
+    let mut statement = conn.prepare_cached(FOR_RUN_SQL)?;
+    let rows = statement.query_map([run_id], |row| {
+        Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (order, payload) = row?;
+        Ok((order, hydrate(conn, &payload)?))
+    })
+    .collect()
 }
 
 // One OR EXISTS filter can use neither run index and scans every question. The
 // branches are disjoint (owned vs. owned by another run) and the link key allows
 // one row per question and run, so UNION ALL returns exactly the same rows.
-const FOR_RUN_SQL: &str = "SELECT payload FROM (\
+const FOR_RUN_SQL: &str = "SELECT r, payload FROM (\
      SELECT q.rowid AS r, q.payload FROM user_questions q \
      WHERE q.run_id=?1 AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones) \
      UNION ALL \

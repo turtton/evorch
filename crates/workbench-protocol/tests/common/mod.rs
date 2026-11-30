@@ -440,6 +440,7 @@ pub fn question(target: QuestionTarget) -> QuestionView {
         }),
         cancelled: false,
         revision: Revision(5),
+        sequence: QuestionOrder(1),
         raised_by: agent(),
     }
 }

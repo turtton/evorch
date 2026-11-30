@@ -7,6 +7,7 @@ use workbench_protocol::{
     envelope::{Actor, Provenance, Surface},
     handshake::{ActivityCounts, CoreState, CoreStatus},
     ids::*,
+    limits::MAX_QUESTION_TITLE_BYTES,
     views::*,
     wire::*,
 };
@@ -147,8 +148,12 @@ pub(crate) fn collect(
                             summary.revision = revision(&summary);
                             m.runs.insert(run.run_id.clone(), summary);
                         }
-                        for question in db.user_questions_for_run(&run.run_id)? {
-                            if let Some(view) = question_view(db, &question, &row.thread_id)? {
+                        for (sequence, question) in
+                            db.user_questions_with_order_for_run(&run.run_id)?
+                        {
+                            if let Some(view) =
+                                question_view(db, &question, sequence, &row.thread_id)?
+                            {
                                 m.questions.insert(question.id, view);
                             }
                         }
@@ -324,6 +329,7 @@ fn role(value: &str) -> RunRole {
 fn question_view(
     db: &storage::Database,
     q: &UserQuestion,
+    sequence: u64,
     thread: &str,
 ) -> Result<Option<QuestionView>, storage::StorageError> {
     if !db
@@ -392,7 +398,7 @@ fn question_view(
         blocking: q.blocking,
         // Masked: the CLI `--no-wait` prints the title as a diagnostic, and an
         // option is sent back as the answer, so neither is a display-only text.
-        title: protected_text(&q.title, 1024),
+        title: protected_text(&q.title, MAX_QUESTION_TITLE_BYTES),
         options: q
             .options
             .iter()
@@ -402,6 +408,7 @@ fn question_view(
         answer,
         cancelled: q.cancelled,
         revision: Revision(q.routing_revision),
+        sequence: QuestionOrder(sequence),
         raised_by,
     }))
 }

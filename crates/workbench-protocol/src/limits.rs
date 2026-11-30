@@ -14,6 +14,9 @@ pub const MAX_ID_BYTES: usize = 128;
 pub const MAX_NAME_BYTES: usize = 256;
 /// Longest single-line title or summary, in bytes.
 pub const MAX_TITLE_BYTES: usize = 1024;
+/// Longest question title, in bytes. This is what the core stores for a question, so a
+/// stored title reaches a client whole instead of being cut at [`MAX_TITLE_BYTES`].
+pub const MAX_QUESTION_TITLE_BYTES: usize = 2048;
 /// Longest chat message or answer, in bytes.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Longest goal objective, in bytes.
