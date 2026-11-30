@@ -297,6 +297,7 @@ pub fn answered_question(answer: String) -> QuestionView {
         }),
         cancelled: false,
         revision: Revision(2),
+        sequence: QuestionOrder(1),
         raised_by: Provenance::agent(run),
     }
 }

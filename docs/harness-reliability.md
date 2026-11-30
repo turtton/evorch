@@ -441,6 +441,16 @@ worker checks one slot per minute for files older than seven days; there is no
 startup scan or bulk deletion on the UI thread. Expired files are optional
 history aids, never a requirement for conversation restoration.
 
+An MCP embedded resource is the deliberate exception to "redact before writing":
+its exact payload is stored in this same store, because a binary must stay usable
+and the owner may need the original. Only a text view with detected values
+redacted is made for the reference that is read again (`artifact:`; the exact file
+is `original:`; see `mcp.md`). That does not hide the original: it has the same
+user-wide read access as any artifact, so another run of that user can open it by
+path, `read` of it is redacted only per returned window, and a file taken without
+being displayed (for example `browser_upload_file`) is not redacted. Those are
+known limits of this contract, not a confidentiality boundary.
+
 Shell temporary files live in one scratch directory per thread (ADR 0033):
 `/var/tmp/evo-<uid>-<first 8 hex digits of the ownership root's digest>/<thread>/`
 (kept short so a socket under `$TMPDIR` fits `sun_path`). A thread ID made of

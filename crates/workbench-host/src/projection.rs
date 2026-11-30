@@ -782,6 +782,12 @@ impl Projection {
             .runs
             .keys()
             .any(|id| !next.runs.contains_key(id))
+            // A changed target (for example Lead -> User after a lane policy
+            // change) invalidates everything, like a vanished ID. That is an
+            // intended simplification (#1026): it is rare, the resync is
+            // cheaper since #1043, and #1005 handles the lost history on the
+            // GUI side. If it becomes noticeable, reconsider a resync scoped
+            // to the question's subject.
             || state.models.questions.iter().any(|(id, old)| {
                 next.questions
                     .get(id)
@@ -1269,15 +1275,61 @@ impl Projection {
     }
     pub fn read_snapshot(&self, request: &ReadSnapshot) -> Result<SnapshotPage, WorkbenchError> {
         request.page.validate()?;
-        let page = self.read_snapshot_after_refresh(request);
+        let page = self.read_snapshot_page(request);
         self.models_changed();
         page
     }
-    fn read_snapshot_after_refresh(
-        &self,
-        request: &ReadSnapshot,
-    ) -> Result<SnapshotPage, WorkbenchError> {
-        self.refresh_for_snapshot()?;
+    fn read_snapshot_page(&self, request: &ReadSnapshot) -> Result<SnapshotPage, WorkbenchError> {
+        // Refreshing models here used to notice retention tombstones, but every
+        // page only returns the frozen cut. Keep the usual path cheap; if a
+        // tombstone does revoke a current model, refresh once through the
+        // serialized update path so that removal and snapshot invalidation are
+        // committed together.
+        let tombstones = self
+            .runtime
+            .with_storage_reader(|db| db.tombstones())
+            .map_err(queries::storage_error)?;
+
+        let tombstoned_model = {
+            let mut state = self.state.lock().unwrap();
+            state.expire_snapshots();
+            tombstones.as_ref().is_some_and(|tombstones| {
+                state
+                    .models
+                    .threads
+                    .keys()
+                    .any(|id| tombstones.contains_thread(id))
+                    || state
+                        .models
+                        .runs
+                        .keys()
+                        .any(|id| tombstones.contains_run(id))
+            })
+        };
+        if tombstoned_model {
+            let mut refresh = self.model_refresh.lock().unwrap();
+            // A normal refresh may have removed the tombstoned item while this
+            // page waited for serialization. Only revoke if it is still live.
+            let still_tombstoned = {
+                let state = self.state.lock().unwrap();
+                tombstones.as_ref().is_some_and(|tombstones| {
+                    state
+                        .models
+                        .threads
+                        .keys()
+                        .any(|id| tombstones.contains_thread(id))
+                        || state
+                            .models
+                            .runs
+                            .keys()
+                            .any(|id| tombstones.contains_run(id))
+                })
+            };
+            if still_tombstoned {
+                self.refresh_models_serialized(&mut refresh, &[])?;
+            }
+        }
+
         let mut state = self.state.lock().unwrap();
         state.expire_snapshots();
         let snapshot = state
@@ -1423,6 +1475,16 @@ impl ProjectionSource {
             .unwrap()
             .publish(event, projection.limits);
         Ok(())
+    }
+
+    /// Recollect models after a source has durably changed data represented by
+    /// the projection. This uses the same serialized refresh path as runtime
+    /// event notifications.
+    pub(crate) fn refresh_models(&self) -> Result<(), WorkbenchError> {
+        let projection = self.projection.upgrade().ok_or_else(|| {
+            queries::error(ErrorCode::Draining, "the projection is shutting down")
+        })?;
+        projection.refresh_models()
     }
 }
 

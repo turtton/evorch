@@ -100,6 +100,7 @@
           "exit_code": null,
           "handle": "job-1",
           "job_uid": "shell-uid",
+          "observed_seq": "7",
           "run": "run-1",
           "source_call_id": "call-1",
           "state": "running",
@@ -231,6 +232,7 @@
           },
           "revision": "5",
           "routing_revision": "1",
+          "sequence": "1",
           "target": {
             "payload": {
               "lead_run": "run-lead",

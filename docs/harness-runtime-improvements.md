@@ -27,12 +27,18 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   upper limit.
 - Explicit start `yield_ms: 0..1800000` waits for completion or its deadline,
   ignoring intermediate output, then returns a `job_id` and cursor. `poll`
-  **ignores `yield_ms` and has no deadline**: it waits until the job finishes or
-  new input arrives for the run (host input, or a message from its parent), and
-  never returns for new output alone. One poll therefore covers a long, noisy
-  build in one provider turn; the earlier sixty-second default cost a turn per
-  minute, and models often polled every second. Input ends the poll without
-  stopping the job, and the result says so. For an interactive prompt with no
+  **ignores `yield_ms`**: it waits until the job finishes or new input arrives
+  for the run (host input, or a message from its parent), and never returns for
+  new output alone. One poll waits at most 30 minutes by default; the caller can
+  change that with `max_wait_ms` (minimum 100, so a limited poll still counts as
+  having waited). At the limit the poll returns `status: running` with the
+  elapsed time and the last few lines of output, and the job keeps running; its
+  `timeout_ms` is unchanged and remains the only bound on the job's lifetime.
+  The returned cursor stays at the output not yet shown, so the next poll
+  continues from it. One poll therefore still covers a long, noisy build in one
+  provider turn; the earlier sixty-second default cost a turn per minute, and
+  models often polled every second. Input ends the poll without stopping the
+  job, and the result says so. For an interactive prompt with no
   input to send, explicitly use `return_on: "output"` on poll; that poll also
   returns once retained output exists beyond its cursor. `stdin` preserves its
   output-or-completion wait and defaults to zero; `stop` also defaults to zero

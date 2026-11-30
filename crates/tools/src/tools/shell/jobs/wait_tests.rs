@@ -369,8 +369,8 @@ async fn poll_ignores_yield_ms_and_waits_past_output_until_the_job_finishes() {
         pending(waiting.as_mut()).await;
         job.push(0, b"early output\n");
         pending(waiting.as_mut()).await;
-        // Hours of quiet do not end the poll either.
-        tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
+        // Quiet within the default poll limit does not end the poll either.
+        tokio::time::advance(Duration::from_secs(29 * 60)).await;
         pending(waiting.as_mut()).await;
         job.complete(Completion {
             status: "completed",
@@ -380,7 +380,7 @@ async fn poll_ignores_yield_ms_and_waits_past_output_until_the_job_finishes() {
         let result = ready(waiting.as_mut()).await.unwrap();
         assert!(result.content.contains("early output\n"));
         assert_eq!(result.detail.unwrap()["shell_job"]["status"], "completed");
-        assert_eq!(result.idle_wait_ms, 3 * 60 * 60 * 1000);
+        assert_eq!(result.idle_wait_ms, 29 * 60 * 1000);
     }
 }
 
@@ -517,5 +517,232 @@ fn capacity_hints_only_name_jobs_that_can_release_the_exhausted_resource() {
         let unavailable = capacity_error(&jobs, &other, resource).content;
         assert!(unavailable.contains("No "));
         assert!(!unavailable.contains("job-"));
+    }
+}
+
+#[test]
+fn poll_wait_limit_defaults_to_thirty_minutes() {
+    assert_eq!(DEFAULT_POLL_MAX_WAIT_MS, 30 * 60 * 1000);
+}
+
+/// Counts the `build step N` lines in a poll result.
+fn steps(content: &str) -> Vec<usize> {
+    content
+        .lines()
+        .filter_map(|line| line.strip_prefix("build step "))
+        .map(|step| step.parse().unwrap())
+        .collect()
+}
+
+fn poll_with_limit(max_wait_ms: Option<u64>, cursor: Option<u64>) -> ControlArgs {
+    let mut value = serde_json::json!({"action": "poll", "job_id": "job-0"});
+    if let Some(ms) = max_wait_ms {
+        value["max_wait_ms"] = ms.into();
+    }
+    if let Some(cursor) = cursor {
+        value["cursor"] = cursor.into();
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_without_max_wait_ms_returns_running_at_the_default_limit() {
+    let (registry, job, _input) = fixture();
+    let owner = owner();
+    let mut waiting = std::pin::pin!(registry.control(&owner, poll_with_limit(None, None)));
+    pending(waiting.as_mut()).await;
+    let lines: String = (0..30).map(|step| format!("build step {step}\n")).collect();
+    job.push(0, lines.as_bytes());
+    tokio::time::advance(Duration::from_millis(DEFAULT_POLL_MAX_WAIT_MS - 1)).await;
+    pending(waiting.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let limited = ready(waiting.as_mut()).await.unwrap();
+    assert_eq!(
+        limited.detail.as_ref().unwrap()["shell_job"]["status"],
+        "running"
+    );
+    // Only the latest lines: the newest is there, the earlier ones are not.
+    assert_eq!(steps(&limited.content), (22..30).collect::<Vec<_>>());
+    assert!(
+        limited
+            .content
+            .contains("Poll wait limit reached after 1800000 ms"),
+        "{}",
+        limited.content
+    );
+    assert_eq!(limited.idle_wait_ms, DEFAULT_POLL_MAX_WAIT_MS);
+    assert_eq!(limited.progress, Some(Progress::Advanced));
+    // The limit ended only the wait: the job was not stopped, the tail did not
+    // consume the output, and a later poll still observes everything.
+    assert!(job.running() && !*job.cancel.borrow());
+    assert_eq!(job.delivered_cursor(), 0);
+    let mut again = std::pin::pin!(registry.control(&owner, poll_with_limit(None, None)));
+    pending(again.as_mut()).await;
+    job.push(0, b"build step 30\n");
+    job.complete(Completion {
+        status: "completed",
+        exit_code: Some(0),
+        error: None,
+    });
+    let finished = ready(again.as_mut()).await.unwrap();
+    assert_eq!(
+        finished.detail.as_ref().unwrap()["shell_job"]["status"],
+        "completed"
+    );
+    assert_eq!(steps(&finished.content), (0..31).collect::<Vec<_>>());
+    assert!(!finished.content.contains("wait limit"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn limit_tail_ignores_the_cursor_and_is_the_real_end_of_the_log() {
+    // Nothing new since the last poll, an explicit cursor at the end, and an
+    // explicit cursor of zero all still get the retained log's last lines.
+    // Only the shown lines are the tail; the cursor stays the paging position.
+    for (cursor, more) in [(None, false), (Some(0), true), (Some(u64::MAX), false)] {
+        let (registry, job, _input) = fixture();
+        let owner = owner();
+        let lines: String = (0..500)
+            .map(|step| format!("build step {step}\n"))
+            .collect();
+        job.push(0, lines.as_bytes());
+        // Earlier polls already returned all of it.
+        while job.delivered_cursor() < job.output_end() {
+            let _ = job.snapshot(job.delivered_cursor());
+        }
+        let delivered = job.delivered_cursor();
+        assert!(delivered > 0);
+        let mut waiting =
+            std::pin::pin!(registry.control(&owner, poll_with_limit(Some(1000), cursor)));
+        pending(waiting.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        pending(waiting.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let limited = ready(waiting.as_mut()).await.unwrap();
+        assert_eq!(
+            limited.detail.as_ref().unwrap()["shell_job"]["status"],
+            "running"
+        );
+        assert_eq!(steps(&limited.content), (492..500).collect::<Vec<_>>());
+        let shell_job = &limited.detail.as_ref().unwrap()["shell_job"];
+        assert_eq!(shell_job["has_more"], more);
+        assert_eq!(shell_job["output_gap"], more);
+        assert_eq!(
+            limited.content.contains("Earlier live output omitted"),
+            more
+        );
+        assert_eq!(shell_job["cursor"], if more { 0 } else { job.output_end() });
+        assert!(
+            limited
+                .content
+                .contains("Poll wait limit reached after 1000 ms")
+        );
+        assert_eq!(limited.idle_wait_ms, 1000);
+        assert_eq!(job.delivered_cursor(), delivered);
+        assert!(job.running());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cursor_a_limit_tail_returns_pages_through_the_lines_it_did_not_show() {
+    let (registry, job, _input) = fixture();
+    let owner = owner();
+    let lines: String = (0..500)
+        .map(|step| format!("build step {step}\n"))
+        .collect();
+    job.push(0, lines.as_bytes());
+    let mut waiting = std::pin::pin!(registry.control(&owner, poll_with_limit(Some(1000), None)));
+    pending(waiting.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    let limited = ready(waiting.as_mut()).await.unwrap();
+    assert_eq!(steps(&limited.content), (492..500).collect::<Vec<_>>());
+    let mut cursor = limited.detail.as_ref().unwrap()["shell_job"]["cursor"].clone();
+    assert_eq!(cursor, 0, "nothing before the tail was delivered");
+    // Passing the returned cursor back reaches every line, with none skipped.
+    let mut paged = Vec::new();
+    loop {
+        let page = control(
+            &registry,
+            serde_json::json!({"action":"poll","job_id":"job-0","cursor":cursor,"return_on":"output"}),
+        )
+        .await;
+        paged.extend(steps(&page.content));
+        let shell_job = &page.detail.as_ref().unwrap()["shell_job"];
+        cursor = shell_job["cursor"].clone();
+        if shell_job["has_more"] == false {
+            break;
+        }
+    }
+    assert_eq!(paged, (0..500).collect::<Vec<_>>());
+}
+
+#[test]
+fn max_wait_ms_below_the_meaningful_wait_is_rejected() {
+    assert_eq!(MEANINGFUL_WAIT, Duration::from_millis(MIN_POLL_MAX_WAIT_MS));
+    for ms in [0, MIN_POLL_MAX_WAIT_MS - 1] {
+        assert!(poll_with_limit(Some(ms), None).validate_poll().is_err());
+    }
+    assert!(
+        poll_with_limit(Some(MIN_POLL_MAX_WAIT_MS), None)
+            .validate_poll()
+            .is_ok()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_limited_to_the_minimum_still_counts_as_having_waited() {
+    let (registry, job, _input) = fixture();
+    let owner = owner();
+    job.push(0, b"quiet\n");
+    let _ = job.snapshot(0);
+    let mut waiting =
+        std::pin::pin!(registry.control(&owner, poll_with_limit(Some(MIN_POLL_MAX_WAIT_MS), None)));
+    pending(waiting.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(MIN_POLL_MAX_WAIT_MS)).await;
+    let limited = ready(waiting.as_mut()).await.unwrap();
+    assert_eq!(limited.progress, Some(Progress::Advanced));
+}
+
+#[tokio::test(start_paused = true)]
+async fn limit_tail_keeps_the_byte_bound_for_very_long_lines() {
+    let (registry, job, _input) = fixture();
+    let owner = owner();
+    job.push(0, "x".repeat(PREVIEW_BYTES).as_bytes());
+    job.push(0, b"\nlast line\n");
+    let mut waiting =
+        std::pin::pin!(registry.control(&owner, poll_with_limit(Some(MIN_POLL_MAX_WAIT_MS), None)));
+    pending(waiting.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(MIN_POLL_MAX_WAIT_MS)).await;
+    let limited = ready(waiting.as_mut()).await.unwrap();
+    assert!(limited.content.contains("last line\n"));
+    assert!(limited.content.len() < PREVIEW_BYTES);
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_wait_ms_does_not_delay_a_finishing_job_or_apply_to_other_actions() {
+    let (registry, job, _input) = fixture();
+    let owner = owner();
+    let args = serde_json::from_value(
+        serde_json::json!({"action":"poll","job_id":"job-0","max_wait_ms":60_000}),
+    )
+    .unwrap();
+    let mut waiting = std::pin::pin!(registry.control(&owner, args));
+    pending(waiting.as_mut()).await;
+    job.complete(Completion {
+        status: "completed",
+        exit_code: Some(0),
+        error: None,
+    });
+    let finished = ready(waiting.as_mut()).await.unwrap();
+    assert!(!finished.content.contains("wait limit"));
+    for value in [
+        serde_json::json!({"action":"poll","job_id":"job-0","max_wait_ms":0}),
+        serde_json::json!({"action":"stop","job_id":"job-0","max_wait_ms":1000}),
+        serde_json::json!({"action":"stdin","job_id":"job-0","input":"x","max_wait_ms":1000}),
+    ] {
+        let args = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            registry.control(&owner, args).await,
+            Err(ToolError::InvalidArgs { .. })
+        ));
     }
 }

@@ -167,6 +167,14 @@ impl AgentRuntime {
             // A body page after the title pages: threads already listed as
             // title matches are not listed again. Only which threads match
             // is needed, so no hit is built and nothing is ranked.
+            //
+            // The exclusion is the title matches *now*, not a record of what
+            // earlier pages returned: the server keeps no state between pages
+            // and a cursor (1024 bytes at most) cannot carry the returned IDs.
+            // A thread listed on a title page and renamed so that its title no
+            // longer matches, while its body still does, is therefore listed
+            // again here. Like the title pages' own staleness (see
+            // `scan_titles`), this is accepted (#1032).
             let titles = title_match_ids(&scope, &title_query)?;
             tracing::debug!(stats = ?titles.stats, "thread search title dedup scan");
             search

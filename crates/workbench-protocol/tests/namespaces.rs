@@ -413,27 +413,36 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
     .unwrap();
 }
 
+// Version 3 made a question's creation order (`QuestionView::sequence`) required, which a
+// version 2 peer neither sends nor accepts, so a version 2 client must not get past the
+// handshake: it would otherwise fail at the first frame that carries a question.
 #[test]
-fn a_version_1_client_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(2));
+fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(3));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
-    let mut hello = client_hello();
-    hello.supported_versions = vec![ProtocolVersion(1)];
-    let rejected = negotiate(
-        &hello,
-        &ServerOffer {
-            core: &core,
-            versions: &[ProtocolVersion::CURRENT],
-            capabilities: &Capability::IMPLEMENTED,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(rejected.reason, RejectReason::UnsupportedVersion);
-    assert_eq!(
-        rejected.recommended_action,
-        RecommendedAction::UpgradeClient
-    );
-    assert_eq!(rejected.supported_versions, [ProtocolVersion::CURRENT]);
+    for earlier in [ProtocolVersion(1), ProtocolVersion(2)] {
+        let mut hello = client_hello();
+        hello.supported_versions = vec![earlier];
+        let rejected = negotiate(
+            &hello,
+            &ServerOffer {
+                core: &core,
+                versions: &[ProtocolVersion::CURRENT],
+                capabilities: &Capability::IMPLEMENTED,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected.reason,
+            RejectReason::UnsupportedVersion,
+            "{earlier:?}"
+        );
+        assert_eq!(
+            rejected.recommended_action,
+            RecommendedAction::UpgradeClient
+        );
+        assert_eq!(rejected.supported_versions, [ProtocolVersion::CURRENT]);
+    }
 }
 
 #[test]

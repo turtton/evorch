@@ -9,6 +9,7 @@ mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;
 mod question_listing_schema;
+mod shell_poll_schema;
 mod wait_liveness;
 mod wait_schema;
 
@@ -29,6 +30,7 @@ enum SchemaCase {
     LaneSendUnchanged,
     ApplyPatchDescription,
     ApplyPatchDescriptionUnchanged,
+    ShellPoll,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -250,7 +252,9 @@ async fn recover_case(
         SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
     );
     let retry_boundary = matches!(schema_case, SchemaCase::PlanRetry);
-    let schema_change = wait_liveness
+    let shell_poll = matches!(schema_case, SchemaCase::ShellPoll);
+    let schema_change = shell_poll
+        || wait_liveness
         || wait_schema
         || output_attachments
         || question_listing
@@ -259,7 +263,7 @@ async fn recover_case(
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
     // control must run as one too or it would not carry the tool at all.
-    let orchestrator = (schema_change && !apply_patch_description)
+    let orchestrator = (schema_change && !apply_patch_description && !shell_poll)
         || matches!(schema_case, SchemaCase::LaneSendUnchanged);
     let mut script = if tools_case {
         vec![
@@ -273,6 +277,9 @@ async fn recover_case(
     };
     if apply_patch_description {
         script.insert(0, apply_patch_description::legacy_call());
+    }
+    if shell_poll {
+        script.insert(0, shell_poll_schema::legacy_call());
     }
     // Retain all original turns, then read the same path on the successor and
     // check reuse on one more turn after that read.
@@ -329,6 +336,8 @@ async fn recover_case(
         Arc::new(BulkRead),
         if apply_patch_description {
             vec![Arc::new(tools::ApplyPatch::new())]
+        } else if shell_poll {
+            vec![shell_poll_schema::shell()]
         } else {
             Vec::new()
         },
@@ -358,11 +367,14 @@ async fn recover_case(
             wait_liveness,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
+            shell_poll,
             ..Default::default()
         })
     });
     let extra_tools = if apply_patch_description {
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
+    } else if shell_poll {
+        vec![shell_poll_schema::shell()]
     } else {
         Vec::new()
     };
@@ -634,7 +646,7 @@ async fn recover_case(
         }
         let evidence = comparison.unwrap();
         assert_eq!(evidence.boundary, changed_tool || schema_change);
-        if wait_schema || wait_liveness || question_listing || lane_send {
+        if wait_schema || wait_liveness || question_listing || lane_send || shell_poll {
             wait_schema::assert_evidence(&evidence);
         }
         if plan_schema && schema_change {
@@ -700,7 +712,7 @@ async fn recover_case(
                 .restart_tools_evidence("routed-wire", &run.to_string(), incarnation)
                 .unwrap()
                 .unwrap();
-            if wait_schema || wait_liveness || question_listing || lane_send {
+            if wait_schema || wait_liveness || question_listing || lane_send || shell_poll {
                 wait_schema::assert_evidence(&saved);
             }
             if plan_schema {
@@ -1026,6 +1038,9 @@ async fn recover_case(
                 .unwrap(),
             true,
         );
+    }
+    if shell_poll {
+        shell_poll_schema::assert_transition(&requests, after_index);
     }
     if apply_patch_description {
         if apply_patch_description_change {

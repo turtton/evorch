@@ -518,13 +518,17 @@ async fn dialogs_are_dismissed_unless_the_agent_answers_them() {
     );
     let dialogs = page.take_dialogs();
     assert_eq!(dialogs.len(), 5, "{dialogs:?}");
-    assert!(
-        dialogs[0].starts_with("confirm \"Delete it?\" dismissed"),
-        "{dialogs:?}"
+    assert_eq!(
+        dialogs,
+        [
+            "confirm (dismissed)",
+            "confirm (accepted)",
+            "prompt (dismissed)",
+            "prompt (accepted)",
+            "alert (closed)",
+        ]
+        .map(String::from)
     );
-    assert_eq!(dialogs[1], "confirm \"Delete it?\" accepted");
-    assert_eq!(dialogs[3], "prompt \"Name?\" answered \"Ada\"");
-    assert_eq!(dialogs[4], "alert \"Saved\" closed");
     assert!(browser.close("run-1").await);
 }
 

@@ -377,7 +377,7 @@ async fn page_operations_return_the_outline_and_dialogs_are_listed() {
     .await;
     let armed = run("browser_handle_dialog", json!({"accept": true})).await;
     let page = provider.page("run-a").await.unwrap();
-    let answer = page.on_dialog(browser::agent::DialogKind::Confirm, "Delete it?", None);
+    let answer = page.on_dialog(browser::agent::DialogKind::Confirm, None);
     let listed = run("browser_snapshot", json!({})).await;
     let invalid = tool(&provider, "browser_select_option")
         .execute_with_context(&context("run-a"), json!({"ref": "e5", "value": "Large"}))
@@ -400,15 +400,13 @@ async fn page_operations_return_the_outline_and_dialogs_are_listed() {
     );
     assert!(answer.accept);
     assert!(
-        listed
-            .content
-            .contains("Dialogs:\n- confirm \"Delete it?\" accepted\n"),
+        listed.content.contains("Dialogs:\n- confirm (accepted)\n"),
         "{}",
         listed.content
     );
     assert_eq!(
         listed.detail.as_ref().unwrap()["dialogs"][0],
-        "confirm \"Delete it?\" accepted"
+        "confirm (accepted)"
     );
     assert!(matches!(invalid, Err(ToolError::InvalidArgs { .. })));
     let calls = provider.calls("run-a").await;
@@ -901,73 +899,37 @@ async fn tab_titles_are_redacted_in_the_listing_and_the_detail() {
 }
 
 #[tokio::test]
-async fn dialog_messages_and_answers_are_redacted_before_the_preview() {
-    // Given: a page whose prompt message and default text hold a credential.
-    let (pem, body) = credential();
+async fn dialog_page_text_and_answers_are_omitted_from_notifications() {
+    let (pem, _) = credential();
     let provider = Arc::new(FakeProvider::default());
     let page = provider.page("run-a").await.unwrap();
 
-    // When: the agent accepts a prompt, so the page's default text answers
-    // it, and a long alert follows.
     page.answer_next_dialog(DialogAnswer {
         accept: true,
         prompt_text: None,
     });
-    let answer = page.on_dialog(
-        browser::agent::DialogKind::Prompt,
-        &format!("Enter {pem}"),
-        Some(&pem),
-    );
-    page.on_dialog(browser::agent::DialogKind::Alert, &"x".repeat(250), None);
+    let answer = page.on_dialog(browser::agent::DialogKind::Prompt, Some(&pem));
+    page.on_dialog(browser::agent::DialogKind::Alert, None);
     let listed = tool(&provider, "browser_snapshot")
         .execute_with_context(&context("run-a"), json!({}))
         .await
         .unwrap();
 
-    // Then: the entries hide it, while the page still gets its own default.
-    let leaked = listed.content.contains(&body)
-        || listed.detail.as_ref().unwrap().to_string().contains(&body);
-    assert!(!leaked, "credential reached the dialog entries");
+    let detail = listed.detail.as_ref().unwrap().to_string();
+    let leaked = listed.content.contains(&pem) || detail.contains(&pem);
+    assert!(!leaked, "page text reached the dialog notifications");
     assert!(
-        listed.content.contains("Dialogs:\n- prompt \"Enter "),
-        "the prompt entry changed"
+        listed
+            .content
+            .contains("Dialogs:\n- prompt (accepted)\n- alert (closed)\n"),
+        "dialog notifications did not contain only kind and action"
     );
-    assert!(
-        listed.content.contains("…\" closed\n"),
-        "the long alert entry changed"
+    assert_eq!(
+        listed.detail.as_ref().unwrap()["dialogs"],
+        json!(["prompt (accepted)", "alert (closed)"])
     );
     assert!(
         answer.prompt_text.as_deref() == Some(pem.as_str()),
         "the page's own default text changed"
-    );
-}
-
-#[tokio::test]
-async fn a_credential_across_the_dialog_preview_limit_leaves_no_fragment() {
-    // Given: a message whose credential starts before the 200-character
-    // preview limit and ends after it.
-    let (pem, _) = credential();
-    let message = format!("{}{pem}", "x".repeat(190));
-    let cut: String = message.chars().take(200).collect();
-    let redactor = secret_guard::SecretRedactor::from_env();
-    let straddles = cut.contains("ghp_") && redactor.detect(&cut).is_none();
-    assert!(straddles, "the fixture does not cross the preview limit");
-    let provider = Arc::new(FakeProvider::default());
-    let page = provider.page("run-a").await.unwrap();
-
-    // When: the page opens an alert with it.
-    page.on_dialog(browser::agent::DialogKind::Alert, &message, None);
-    let listed = tool(&provider, "browser_snapshot")
-        .execute_with_context(&context("run-a"), json!({}))
-        .await
-        .unwrap();
-
-    // Then: the cut preview keeps no head of the credential.
-    let detail = listed.detail.as_ref().unwrap().to_string();
-    let leaked = listed.content.contains("ghp_") || detail.contains("ghp_");
-    assert!(!leaked, "a credential fragment reached the dialog preview");
-    assert!(
-        listed.content.contains("…\" closed\n"),
-        "the preview was not cut"
     );
 }

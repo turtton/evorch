@@ -282,6 +282,7 @@ fn populated(attention: bool) -> Shared {
             "title": "不正な `next` は /home と / のどちらへ戻しますか。",
             "options": ["/home", "/"],
             "revision": "2",
+            "sequence": "1",
             "raised_by": {"actor": "agent", "agent_run_id": "run-1", "surface": "none"},
         }));
         cache.questions.insert("q-1".into(), question);
@@ -727,6 +728,7 @@ impl Built {
             command: Some("cargo build --release".into()),
             state: ShellJobState::Running,
             exit_code: None,
+            observed_seq: 0,
         };
         let mut shared = self.shared.lock().expect("the fixture is not poisoned");
         shared.cache.history.insert("thr-1".into(), history);

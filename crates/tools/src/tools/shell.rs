@@ -243,6 +243,7 @@ impl Tool for Shell {
                 "justification": {"type":"string", "description":"Why this command needs network or unsandboxed access. Required and nonempty for either mode."},
                 "cwd": {"type":"string", "description":"Start directory; cannot change an existing job's cwd."},
                 "timeout_ms": {"type":"integer", "minimum":1, "description":"Total command lifetime. Defaults to 1 hour; no cap."},
+                "max_wait_ms": {"type":"integer", "minimum":jobs::MIN_POLL_MAX_WAIT_MS, "description":"Poll only: the longest this poll waits for the job to finish, at least 100, default 1800000 (30 minutes). At the limit the poll returns status running with the elapsed time and the last few output lines; the command keeps running and its own timeout_ms is unchanged."},
                 "return_on": {"type":"string", "enum":["completion", "output"], "default":"completion", "description":"Poll only: completion waits for terminal teardown or new input, ignoring output. Select output explicitly to also return on new output (for interactive prompts). Stdin always returns on output or completion."},
                 "yield_ms": {"type":"integer", "minimum":0, "maximum":jobs::MAX_WAIT_YIELD_MS, "description":"Start, stdin and stop only. Start: 0..1800000 (30 minutes) returns a job handle after completion or this deadline, ignoring output. Stdin/stop: defaults to 0, max 60000; stdin returns on output or completion, stop waits for teardown or the deadline. Zero returns immediately. Waiting never restarts the command or extends timeout_ms."},
                 "job_id": {"type":"string", "minLength":1, "description":"Handle returned by this run's asynchronous shell start (for example, job-1)."},
@@ -254,13 +255,13 @@ impl Tool for Shell {
             "allOf": [{
                 "if": {"properties":{"action":{"enum":["poll", "stdin", "stop"]}}, "required":["action"]},
                 "then": {"required":["job_id"], "not":{"anyOf":[{"required":["command"]},{"required":["args"]},{"required":["interactive"]},{"required":["sandbox_access"]},{"required":["justification"]},{"required":["timeout_ms"]}]}},
-                "else": {"required":["command"], "not":{"anyOf":[{"required":["job_id"]},{"required":["cursor"]},{"required":["input"]},{"required":["close_stdin"]},{"required":["return_on"]}]}}
+                "else": {"required":["command"], "not":{"anyOf":[{"required":["job_id"]},{"required":["cursor"]},{"required":["input"]},{"required":["close_stdin"]},{"required":["return_on"]},{"required":["max_wait_ms"]}]}}
             }, {
                 "if": {"properties":{"action":{"enum":["stdin", "stop"]}}, "required":["action"]},
                 "then": {"properties":{"yield_ms":{"maximum":jobs::MAX_CONTROL_YIELD_MS}}}
             }, {
                 "if": {"properties":{"action":{"const":"poll"}}, "required":["action"]},
-                "else": {"not":{"required":["return_on"]}}
+                "else": {"not":{"anyOf":[{"required":["return_on"]},{"required":["max_wait_ms"]}]}}
             }]
         })
     }

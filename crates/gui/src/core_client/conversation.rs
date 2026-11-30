@@ -73,6 +73,8 @@ pub struct ConversationPane {
     model_saving: bool,
     draft_model_choices: BTreeMap<String, workbench_protocol::commands::ModelChoice>,
     answers: BTreeMap<String, String>,
+    /// The questions beyond the oldest are listed above the composer too.
+    questions_expanded: bool,
     pub(super) attachment_io: AttachmentIo,
     pub(super) attachment_imports: BTreeMap<String, (ProjectId, ThreadId)>,
     composer_role: ComposerRole,
@@ -109,6 +111,7 @@ impl Default for ConversationPane {
             model_saving: false,
             draft_model_choices: Default::default(),
             answers: BTreeMap::new(),
+            questions_expanded: false,
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
             composer_role: ComposerRole::Worker,
@@ -292,14 +295,49 @@ pub fn show(
             }
             let conversation_height = ui.available_height();
             let details_max = conversation_height * 0.3;
-            egui::Panel::bottom(ui.id().with("composer"))
+            // The panels are declared bottom first, so the composer takes its height before
+            // the questions and then the band do: a window too short for all of them
+            // squeezes the questions and the band, never the composer.
+            let composer_id = ui.id().with("composer");
+            let flush = |top: i8, bottom: i8| {
+                egui::Frame::NONE.inner_margin(egui::Margin {
+                    left: 0,
+                    right: 0,
+                    top,
+                    bottom,
+                })
+            };
+            egui::Panel::bottom(composer_id)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, SP_1 as i8)))
+                .frame(flush(0, SP_1 as i8))
+                .show(ui, |ui| {
+                    // The band and the questions sit flush on the composer, as in the
+                    // embedded workbench.
+                    let vertical_spacing = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    composer::composer(ui, pane, io, &project, &thread, activity, effects);
+                    ui.spacing_mut().item_spacing.y = vertical_spacing;
+                    status_strip(ui, io.cache, &thread, activity, io.thread_usage);
+                });
+            let questions = open_questions(io.cache, &thread);
+            // Read here: inside its panel the height is the panel's own, from the last frame.
+            let room = (ui.available_height() * 0.5).min(conversation_height * QUESTION_DOCK_MAX);
+            if !questions.is_empty() {
+                egui::Panel::bottom(composer_id.with("questions"))
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(flush(0, 0))
+                    .show(ui, |ui| {
+                        question_dock(ui, pane, &thread, &questions, room, effects);
+                    });
+            }
+            egui::Panel::bottom(composer_id.with("progress"))
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(flush(SP_1 as i8, 0))
                 .show(ui, |ui| {
                     let band = band.filter(|band| band.thread == &thread);
-                    // The band sits flush on the composer, as in the embedded workbench.
-                    let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
                     progress(ui, io, &thread, band, &queue, details_max, effects);
                     if let Some(card) = &btw
@@ -308,9 +346,6 @@ pub fn show(
                     {
                         effects.push(Effect::CloseBtw(thread.clone()));
                     }
-                    composer::composer(ui, pane, io, &project, &thread, activity, effects);
-                    ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    status_strip(ui, io.cache, &thread, activity, io.thread_usage);
                 });
             // The bar sits above the composer, as in the embedded workbench.
             if let Some(bar) = pull_request.filter(|bar| bar.thread == &thread)
@@ -689,7 +724,7 @@ fn thread_transcript(
     (chips, branch): (Option<&PullRequestChips<'_>>, Option<BranchView<'_>>),
     effects: &mut Vec<Effect>,
 ) {
-    let questions = open_questions(io.cache, thread);
+    let waiting_on_question = !open_questions(io.cache, thread).is_empty();
     let approvals = pending_approvals(io.cache, thread);
     let routed = lead_routed_count(io.cache, thread);
     let notices = pane
@@ -697,8 +732,7 @@ fn thread_transcript(
         .get(thread.as_str())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let waiting =
-        !questions.is_empty() || !approvals.is_empty() || routed > 0 || !notices.is_empty();
+    let waiting = waiting_on_question || !approvals.is_empty() || routed > 0 || !notices.is_empty();
     // While older pages exist, the thread may have messages that are not read yet.
     let older = io
         .cache
@@ -720,7 +754,6 @@ fn thread_transcript(
             }
         });
     }
-    let answers = &mut pane.answers;
     transcript::render_transcript(
         ui,
         &mut pane.requested_bodies,
@@ -745,9 +778,6 @@ fn thread_transcript(
             if routed > 0 {
                 ui.add(egui::Label::new(muted(lead_routed_notice(routed))).wrap());
             }
-            for question in questions {
-                question_card(ui, answers, thread, question, effects);
-            }
             for approval in approvals {
                 approval_card(ui, io.cache, approval, effects);
             }
@@ -763,14 +793,75 @@ fn thread_transcript(
 /// The open questions the person answers here. A lane's question routed to its lead is the
 /// lead's to answer or pass on (as in the embedded workbench), so it is not offered to the
 /// person in either thread until the lead passes it to them.
+///
+/// Oldest first: by the core's creation order, then by ID, so the order is the same after
+/// a reconnect and does not depend on how the IDs sort or when each reached this window.
 fn open_questions<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a QuestionView> {
-    cache
+    let mut questions: Vec<_> = cache
         .questions
         .values()
         .filter(|q| {
             q.is_pending() && q.target == QuestionTarget::User && &q.requester.thread == thread
         })
-        .collect()
+        .collect();
+    questions.sort_by(|a, b| (a.sequence, &a.id).cmp(&(b.sequence, &b.id)));
+    questions
+}
+
+/// The share of the conversation's height the questions above the composer may take; a
+/// longer question scrolls inside it, so the composer is never pushed out of the window.
+const QUESTION_DOCK_MAX: f32 = 0.4;
+
+/// The oldest open question and a count of the rest, directly above the composer. Answering
+/// the oldest brings up the next. The rest can be listed to answer them first.
+fn question_dock(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    thread: &ThreadId,
+    questions: &[&QuestionView],
+    max_height: f32,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(oldest) = questions.first() else {
+        return;
+    };
+    // The panel around this is as tall as the last frame's card, which the scroll area would
+    // otherwise take as its limit and never grow past; room for the scroll area and the
+    // button under it.
+    let spacing = ui.spacing();
+    ui.set_max_height(max_height + spacing.interact_size.y + spacing.item_spacing.y);
+    let rest = questions.len() - 1;
+    let shown = if pane.questions_expanded {
+        questions
+    } else {
+        std::slice::from_ref(oldest)
+    };
+    // Collapsed, the area is the oldest question's: its scroll offset must not carry over
+    // to the next question once this one is answered, which starts at its own title.
+    let scroll_key = if pane.questions_expanded {
+        (thread.as_str(), None)
+    } else {
+        (thread.as_str(), Some(oldest.id.as_str()))
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("question-dock", scroll_key))
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for question in shown {
+                question_card(ui, &mut pane.answers, thread, question, effects);
+            }
+        });
+    if rest > 0 {
+        let label = if pane.questions_expanded {
+            "Show the oldest question only".to_owned()
+        } else {
+            format!("{rest} more question(s) waiting")
+        };
+        if ui.add(ghost(label)).clicked() {
+            pane.questions_expanded = !pane.questions_expanded;
+        }
+    }
 }
 
 fn lead_routed_count(cache: &Cache, thread: &ThreadId) -> usize {
@@ -1150,6 +1241,7 @@ mod tests {
             "target": target,
             "management_revision": "1", "routing_revision": "1", "blocking": true,
             "title": id, "options": [], "revision": "1",
+            "sequence": "1",
             "raised_by": {"actor": "agent", "agent_run_id": format!("run-{thread}"), "surface": "none"},
         });
         if answered {

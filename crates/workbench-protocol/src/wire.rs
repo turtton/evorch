@@ -77,6 +77,11 @@ wire_u64!(
     Sequence
 );
 wire_u64!(
+    /// Creation order of a question in the core: larger means created later, across every
+    /// run and thread. Compare numerically for ordering only; it is not a count.
+    QuestionOrder
+);
+wire_u64!(
     /// Byte offset into a body.
     ByteOffset
 );

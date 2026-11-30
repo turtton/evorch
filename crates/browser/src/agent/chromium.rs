@@ -588,11 +588,7 @@ async fn answer_dialog(page: Arc<TabPage>, params: Value) {
         Some("beforeunload") => DialogKind::BeforeUnload,
         _ => DialogKind::Alert,
     };
-    let answer = page.agent.on_dialog(
-        kind,
-        params["message"].as_str().unwrap_or_default(),
-        params["defaultPrompt"].as_str(),
-    );
+    let answer = page.agent.on_dialog(kind, params["defaultPrompt"].as_str());
     let mut reply = json!({"accept": answer.accept});
     if let Some(text) = answer.prompt_text {
         reply["promptText"] = json!(text);

@@ -1,0 +1,1 @@
+DROP INDEX idx_usage_requests_parent_run;

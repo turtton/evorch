@@ -219,8 +219,8 @@ async fn host_reroute_race_is_storage_ordered_and_preserves_provenance() {
             .len(),
         1
     );
-    // The lead is only told by reference: no body, no answer of its own and no
-    // recipient link on the question.
+    // The outbox holds the reference, not the body, and presentation does not
+    // give the lead an answer of its own or a recipient link on the question.
     let lead_thread =
         f.db.handle()
             .lane(&lane.lane_id)

@@ -1703,7 +1703,16 @@ impl LoopState {
             }
             self.observe_retracted_delegates(&tool_uses);
             if let Err(error) = self.validate_execution_mutation().await {
-                self.finish_error(error.to_string());
+                // Stop/Cancel can be accepted after the select chose a ready
+                // response. Its mutation fence is not a new execution error.
+                // A stale incarnation without an interrupt remains an error.
+                if matches!(error, crate::RuntimeError::RunTerminated { .. })
+                    && let Some(kind) = self.interrupted()
+                {
+                    self.finish_interrupted(kind);
+                } else {
+                    self.finish_error(error.to_string());
+                }
                 return;
             }
             // Keep a complete observational copy: display/storage subscribers can

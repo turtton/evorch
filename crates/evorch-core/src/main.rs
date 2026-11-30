@@ -73,12 +73,18 @@ fn run() -> Result<(), BootstrapError> {
         args::write_read_only(&args.mode, &mut std::io::stdout(), || unreachable!())?;
         return Ok(());
     }
-    sandbox::owned::bind_installed("core").map_err(|_| "process guard bundle validation failed")?;
+    let _caller_sha256 = sandbox::owned::bind_installed("core")
+        .map_err(|_| "process guard bundle validation failed")?;
     #[cfg(target_os = "linux")]
     if entry.describe {
+        // The installed guard has already hashed /proc/self/exe to bind this
+        // caller. Do not scan the same ELF again inside the bounded probe.
+        let sha256 = _caller_sha256.ok_or("missing verified caller digest")?;
         serde_json::to_writer(
             std::io::stdout(),
-            &evorch_core::handoff_description::describe()?,
+            &evorch_core::handoff_description::describe_with_verified_identity(format!(
+                "sha256:{sha256}"
+            ))?,
         )?;
         println!();
         return Ok(());

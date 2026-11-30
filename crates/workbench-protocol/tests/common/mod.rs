@@ -440,6 +440,7 @@ pub fn question(target: QuestionTarget) -> QuestionView {
         }),
         cancelled: false,
         revision: Revision(5),
+        sequence: QuestionOrder(1),
         raised_by: agent(),
     }
 }
@@ -802,5 +803,6 @@ pub fn shell_job() -> workbench_protocol::namespaces::execution::shell::ShellJob
         command: Some("cargo check".into()),
         state: ShellJobState::Running,
         exit_code: None,
+        observed_seq: 7,
     }
 }

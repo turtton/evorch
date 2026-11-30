@@ -34,7 +34,7 @@ impl JobRegistry {
             return Err(invalid("shell process teardown is not confirmed"));
         }
         let snapshot = job.observation_locked(&state);
-        let (result, _) = job.snapshot_locked(&mut state, 0, false, false);
+        let (result, _) = job.snapshot_locked(&mut state, 0, false, None, false);
         Ok(crate::ShellJobResult { snapshot, result })
     }
     pub(in crate::tools::shell) fn acknowledge_result(

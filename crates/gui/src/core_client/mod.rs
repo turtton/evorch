@@ -228,12 +228,22 @@ impl Shared {
                 }
             }
         }
-        let showing_held = self
-            .selected_thread
-            .as_ref()
-            .is_some_and(|thread| matches!(self.transcript_cut(thread), TranscriptCut::Held(_)));
+        // Keep the existing held cut while the selected thread has nothing to
+        // draw yet: a held cut, or an intermediate cut that has no rows of the
+        // selected thread either (so a thread visited meanwhile can still
+        // return to the older cut's rows).
+        let keep_held_cut =
+            self.selected_thread
+                .as_ref()
+                .is_some_and(|thread| match self.transcript_cut(thread) {
+                    TranscriptCut::Held(_) => true,
+                    TranscriptCut::LiveWhileReading => {
+                        !transcript::has_thread_rows(&self.cache, thread)
+                    }
+                    TranscriptCut::Live => false,
+                });
         let previous = std::mem::replace(&mut self.cache, cache);
-        if !showing_held {
+        if !keep_held_cut {
             self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }
         self.projection += 1;
@@ -515,10 +525,10 @@ impl CoreClientScreen {
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
                 .collect(),
-            opened_lanes: shared
+            closed_lanes: shared
                 .features
                 .workspace()
-                .map(|workspace| workspace.opened_lanes())
+                .map(|workspace| workspace.closed_lanes())
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
@@ -630,9 +640,9 @@ impl CoreClientScreen {
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
-            workspace.restore_opened_lanes(
+            workspace.restore_closed_lanes(
                 state
-                    .opened_lanes
+                    .closed_lanes
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );

@@ -465,6 +465,73 @@ fn consecutive_resyncs_hold_the_new_selection_as_soon_as_its_page_arrives() {
 }
 
 #[test]
+fn returning_to_the_held_thread_after_a_second_resync_keeps_its_old_rows_read_only() {
+    use workbench_protocol::{
+        ids::BodyId,
+        views::{BodyRef, MessageContent},
+        wire::ByteOffset,
+    };
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let body = BodyId::new("unread").unwrap();
+    let mut unloaded = message(2, "assistant", "");
+    unloaded.content = MessageContent::Body(BodyRef {
+        body_id: body.clone(),
+        total_bytes: ByteOffset(20480),
+    });
+    let body_reads = |actions: &[Action]| {
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Body(id) if id == &body))
+            .count()
+    };
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY), unloaded],
+        false,
+        None,
+    );
+    assert_eq!(body_reads(&screen.settle()), 1);
+
+    // First resync: the old cut still shows thr-1 while its new page is unread.
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
+
+    // thr-2 has no rows in that cut; a second resync arrives before its page does.
+    screen
+        .harness
+        .get_by_label("Refactor storage writer")
+        .click();
+    assert_eq!(first_pages(&screen.settle(), "thr-2"), 1);
+    screen.harness.run_steps(2);
+    assert!(!shows(&screen, OLD_REPLY), "thr-2 must not show thr-1 rows");
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-2"), 1);
+    assert!(!shows(&screen, OLD_REPLY), "thr-2 must not show thr-1 rows");
+
+    // Back on thr-1 before its newest page: the rows from the first cut remain.
+    screen.harness.get_by_label("Fix login redirect").click();
+    let asked = screen.settle();
+    assert_eq!(first_pages(&asked, "thr-1"), 1);
+    assert_eq!(body_reads(&asked), 0, "held rows are read-only");
+    screen.harness.run_steps(2);
+    assert!(shows(&screen, OLD_REPLY));
+    assert_eq!(body_reads(&screen.settle()), 0, "held rows are read-only");
+
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", "Reply from the latest cut")],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(!shows(&screen, OLD_REPLY));
+    assert!(shows(&screen, "Reply from the latest cut"));
+}
+
+#[test]
 fn exhaustive_empty_history_replaces_the_old_transcript() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     page(

@@ -114,7 +114,7 @@ impl AgentRuntime {
         config: &RunConfig,
         history_only: bool,
         defer_registration: bool,
-        snapshot: Option<&storage::thread_index::SnapshotWrite>,
+        snapshot: Option<super::SnapshotAdmission<'_>>,
     ) -> Result<(bool, Option<storage::thread_index::SnapshotReceipt>), AdmissionError> {
         self.shared.quiesce.admit(
             ResumeIntent {

@@ -99,6 +99,20 @@ pub(crate) fn save_with_revision(
     Ok(())
 }
 
+/// Unlike ordinary saves, a continuation bound to a registered predecessor
+/// needs to distinguish a failed incarnation CAS from a storage outage.
+pub(crate) fn replace_current(
+    conn: &rusqlite::Connection,
+    record: &ResumeIntentRecord,
+    expected: &str,
+) -> Result<(), StorageError> {
+    validate_payload(record)?;
+    if write(conn, record, Some(expected))? != 1 {
+        return Err(StorageError::StaleMutation);
+    }
+    Ok(())
+}
+
 fn validate_payload(record: &ResumeIntentRecord) -> Result<serde_json::Value, StorageError> {
     let value: serde_json::Value = serde_json::from_str(&record.payload)
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
