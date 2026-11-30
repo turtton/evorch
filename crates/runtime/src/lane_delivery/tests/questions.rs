@@ -6,6 +6,171 @@ struct Hosts {
     hold_lead: AtomicBool,
     restores: Mutex<HashMap<RunId, usize>>,
 }
+
+#[test]
+fn answer_presentation_fits_the_claim_reserves() {
+    use storage::lane_delivery::{
+        LANE_DELIVERY_HEADER_RESERVE_BYTES, LANE_USER_ANSWER_FRAME_RESERVE_BYTES,
+    };
+    const {
+        assert!(
+            LANE_NOTICE_HEADER.len() + LANE_NUDGE_HEADER.len()
+                <= LANE_DELIVERY_HEADER_RESERVE_BYTES
+        );
+    }
+    let max = "x".repeat(4096);
+    for text in [Some(max.as_str()), None] {
+        let mut body = String::new();
+        append_user_answer(&mut body, text);
+        assert!(body.len() - text.map_or(0, str::len) <= LANE_USER_ANSWER_FRAME_RESERVE_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn unavailable_forwarded_answer_is_receipted_with_other_input_and_not_replayed() {
+    use storage::lane_delivery::{LaneQuestionAction, LaneQuestionMutation};
+
+    let mut f = Fixture::new();
+    let (lead, host) = f.lead().await;
+    let lane = f.lane(lead, "removed-question-owner").await;
+    let healthy = f.lane(lead, "parallel-question-and-report").await;
+    f.finish(lead).await;
+    let h = f.storage.handle();
+
+    let id = format!("question-{}-0", lane.lane_id);
+    f.question(&lane, 0);
+    h.mutate_lane_question(LaneQuestionMutation {
+        lane_id: lane.lane_id.clone(),
+        question_id: id.clone(),
+        lead_thread_id: "delivery-lead".into(),
+        expected_management_revision: 1,
+        expected_routing_revision: 1,
+        operation_id: "route-before-delete".into(),
+        action: LaneQuestionAction::RouteToUser,
+        at_ns: 100,
+    })
+    .unwrap();
+    let answer = "body of the removed question";
+    h.answer_user_question(
+        &id,
+        answer,
+        &AnswerOrigin::Host {
+            channel: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(f.drive().await, LaneDeliveryOutcome::Empty);
+    assert_eq!(host.restores.load(Ordering::SeqCst), 0);
+
+    f.sql(&format!(
+        "INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES('{}','{}','{}')",
+        lane.root_run_id, lane.thread_id, lane.thread_id
+    ));
+    let db = storage::Database::open(&f.config).unwrap();
+    assert!(db.user_question(&id).unwrap().is_none());
+    f.question(&healthy, 1);
+    f.report(&healthy, Some(1), LaneStatus::Ready);
+    f.sql("CREATE TRIGGER fail_answer_ack BEFORE UPDATE OF state ON lane_notifications WHEN NEW.state='acked' BEGIN SELECT RAISE(ABORT,'injected'); END;");
+    assert!(
+        f.runtime
+            .drive_lane_deliveries("delivery-lead")
+            .await
+            .is_err()
+    );
+    f.runtime.wait(lead).await.unwrap();
+    assert_eq!(
+        f.runtime.inspect_agent(lead).unwrap().phase,
+        AgentRunPhase::Done
+    );
+    assert_eq!(f.receipts(), 3);
+    assert!(f.runtime.user_answers(lead).unwrap().is_empty());
+
+    let snapshot = || {
+        db.run_context(&lead.to_string())
+            .unwrap()
+            .unwrap()
+            .messages_json
+    };
+    let saved = snapshot();
+    let messages: Vec<Message> = serde_json::from_str(&saved).unwrap();
+    let presentations: Vec<_> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if text.starts_with(LANE_NOTICE_HEADER) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(presentations.len(), 1);
+    let presentation = presentations[0];
+    assert!(!presentation.contains(answer));
+    let mut references = presentation.lines().skip(1);
+    assert!(
+        references
+            .by_ref()
+            .take(2)
+            .any(|line| line.contains("\"kind\":\"question\""))
+    );
+    assert!(presentation.contains("\"kind\":\"ready\""));
+    let mut lines = presentation.lines();
+    let answer_ref = lines
+        .by_ref()
+        .find(|line| line.contains("\"kind\":\"user_answered\""))
+        .unwrap();
+    assert!(answer_ref.contains(&id));
+    assert_eq!(
+        lines.next(),
+        Some("Answer text unavailable; no answer text is included.")
+    );
+    let actual = f.model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(actual.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text == presentation))
+    }));
+    let notices = h.lane_inbox("delivery-lead".into(), String::new()).unwrap();
+    let receipt_ids: Vec<_> = notices
+        .iter()
+        .map(|n| format!("lane-notification:{}", n.notification_id))
+        .collect();
+    let receipts = db.host_input_receipts(&receipt_ids).unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert!(receipts.iter().all(|r| r.evidence_id.is_none()
+        && matches!(
+            r.provenance,
+            storage::HostInputProvenance::LaneNotification { .. }
+        )));
+
+    f.sql("DROP TRIGGER fail_answer_ack");
+    host.now.fetch_add(LEASE_NS, Ordering::SeqCst);
+    let reopened = storage::Storage::open(f.config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(1024));
+    let restarted = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        f.model.clone(),
+    )
+    .with_run_store(crate::RunStore::open(&f.config, reopened.handle()).unwrap());
+    *restarted.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    assert_eq!(
+        restarted
+            .drive_lane_deliveries("delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Empty
+    );
+    assert_eq!(host.restores.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshot(), saved);
+    assert_eq!(f.receipts(), 3);
+    assert!(
+        !reopened
+            .handle()
+            .pending_lane_delivery_destinations(String::new())
+            .unwrap()
+            .contains(&"delivery-lead".into())
+    );
+}
+
 impl LaneDeliveryHost for Hosts {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
         if thread == "delivery-lead" && self.hold_lead.load(Ordering::SeqCst) {

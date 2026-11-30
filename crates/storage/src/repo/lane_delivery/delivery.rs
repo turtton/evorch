@@ -174,9 +174,15 @@ pub(crate) fn claim<N: OutboxNotice>(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let mut notifications = Vec::new();
+    let mut extra_bytes = 0;
     for value in values {
         let notice: N = parse(&value)?;
-        if json(&(&notifications, &notice))?.len() > LANE_DELIVERY_PAGE_BYTES - 1024 {
+        extra_bytes += notice.presentation_reservation(&tx, &request.destination_thread_id)?;
+        // This tuple serialization charges at least the escaped reference lines
+        // (including their newlines). PR notices reserve no extra bytes.
+        if json(&(&notifications, &notice))?.len() + extra_bytes
+            > LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
+        {
             break;
         }
         notifications.push(notice);
@@ -390,6 +396,13 @@ pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
     const RECEIPT_PREFIX: &'static str;
     const PROVENANCE_KIND: &'static str;
     fn notification_id(&self) -> &str;
+    fn presentation_reservation(
+        &self,
+        _conn: &Connection,
+        _destination: &str,
+    ) -> Result<usize, StorageError> {
+        Ok(0)
+    }
     fn provenance(&self) -> crate::HostInputProvenance;
     fn validate(
         &self,
@@ -424,6 +437,13 @@ impl OutboxNotice for LaneNotification {
                   seq, notification_id LIMIT 20";
     fn notification_id(&self) -> &str {
         &self.notification_id
+    }
+    fn presentation_reservation(
+        &self,
+        conn: &Connection,
+        destination: &str,
+    ) -> Result<usize, StorageError> {
+        super::user_answers::presentation_reservation(conn, destination, self)
     }
     fn provenance(&self) -> crate::HostInputProvenance {
         crate::HostInputProvenance::LaneNotification {
