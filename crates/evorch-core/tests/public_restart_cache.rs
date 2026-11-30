@@ -13,6 +13,8 @@
 //! (this scenario has none: its turns are text).
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
+#[path = "../shared-test-support/public_clean_stop.rs"]
+mod public_clean_stop;
 #[path = "../shared-test-support/public_restart_archive.rs"]
 mod public_restart_archive;
 #[path = "../shared-test-support/public_restart_lanes.rs"]
@@ -70,6 +72,17 @@ fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
         &ProductArtifact::require(),
         false,
     ));
+}
+
+#[test]
+fn an_empty_core_exits_and_reopens_the_same_config_in_a_new_process() {
+    public_clean_stop::empty_cycle(&ProductArtifact::require());
+}
+
+#[test]
+#[ignore = "measurement only: serial empty-core cold cycles"]
+fn measure_empty_core_cold_cycles() {
+    public_clean_stop::measure_empty_cycles(&ProductArtifact::require_for_measurement());
 }
 
 #[test]
