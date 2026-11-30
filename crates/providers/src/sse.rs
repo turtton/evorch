@@ -616,7 +616,8 @@ mod tests {
     fn a_line_split_across_many_chunks_is_found_after_an_error_on_an_earlier_line() {
         // Given: 不正な UTF-8 の行でエラーになった直後のパーサー(buffer は取り出し済み)
         let mut parser = SseParser::new();
-        assert!(parser.feed(b"data: \xff\n").is_err());
+        assert!(parser.feed(b"data: \xff").unwrap().is_empty());
+        assert!(parser.feed(b"\n").is_err());
         // When: 次の行を、改行を含まない小さなチャンクに分けて投入し、最後に改行と空行を足す
         let mut frames = Vec::new();
         for chunk in [&b"da"[..], b"ta: ", b"ok", b"\n", b"\n"] {
