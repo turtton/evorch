@@ -583,7 +583,12 @@ run の会話は、`run_contexts`（header: 構成・checkpoint 一覧・各種�
   GUI・DB への mirror・起動時の保守入力・60 秒ごとの schedule は、すべて `SidebarState::resolve_states`（同じ解決関数）を読む。
   - **採番する操作は archive / unarchive / pin / unpin だけ。** 保存ロックの中で最新の sidebar（ファイル＋手元の
     3-way merge）に対して family の該当系列だけを採番して書き（撤去前は `shared_sidebar_transact`。PR A で撤去）、直後に DB へ mirror する。
-    archive は pin を、pin は archive を動かさない。pin は family 全体（過去の版・fork・escalation を含む）に効く。
+    archive と pin は**排他**: family を archive すると pin を外し（pin 系列を 1 進める）、archived の family を pin すると
+    先に unarchive する（archive 系列を 1 進める）。両方を持つ状態（旧ファイル・merge）は `refresh_derived` が常に pin を残して
+    unarchive へ寄せる。lane の close による archive（スレッド単位の重ね合わせ）を受けたスレッドには lead の family の pin を射影しない
+    （pin の射影 revision = family の pin 系列 + そのスレッド自身の archive 系列で、開閉のたびに必ず進む）。
+    pin された family に close されていない lane があるときは、host が family の archive を拒否する。
+    pin は family 全体（過去の版・fork・escalation を含む）に効く。
     ロックを取れなければ手元の状態は変えず、エラーを表示する。no-op の操作でも、他者が保存した内容は取り込む。
   - **子の追加と版切替は所属を足すだけ。** fork・rewind・escalation の子の作成と版切替は、状態をコピーも採番もしない
     （子は family の状態をそのまま読む）。fork・rewind・版切替は、ID の重複を防ぐため保存ロックの中で行い、ロックを取れない・

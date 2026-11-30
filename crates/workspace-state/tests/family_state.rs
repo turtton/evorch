@@ -95,21 +95,45 @@ fn archiving_and_pinning_act_on_the_whole_family_and_number_their_own_series() {
     assert!(!sidebar.set_family_archived(&id("root"), true, 900).unwrap());
     assert_eq!(sidebar.families[0].archive_revision, 1);
 
-    // Pinning acts on the family too (past versions, forks and escalations), and does
-    // not touch the archive series.
+    // Pinning acts on the family too (past versions, forks and escalations). The family
+    // is archived, so the pin restores it first: both series move, once each.
     assert!(sidebar.set_family_pinned(&id("v2"), true).unwrap());
     let states = sidebar.resolve_states();
     for name in ["root", "fork", "v2", "esc"] {
+        let state = state(&states, name);
         assert_eq!(
-            (
-                state(&states, name).pinned,
-                state(&states, name).pin_revision
-            ),
-            (true, 1),
+            (state.pinned, state.pin_revision, state.archived),
+            (true, 1, false),
             "{name}"
         );
-        assert_eq!(state(&states, name).archive_revision, 1, "{name}");
+        assert_eq!(
+            (state.archived_at, state.archive_revision),
+            (None, 2),
+            "{name}"
+        );
     }
+    // Restoring an unarchived family changes nothing.
+    assert!(!sidebar.set_family_archived(&id("fork"), false, 0).unwrap());
+
+    // Archiving a pinned family drops the pin, and numbers the pin series on.
+    assert!(sidebar.set_family_archived(&id("fork"), true, 700).unwrap());
+    let archived = sidebar.resolve_states();
+    for name in ["root", "fork", "v2", "esc"] {
+        let state = state(&archived, name);
+        assert_eq!(
+            (state.archived, state.archived_at, state.archive_revision),
+            (true, Some(700), 3),
+            "{name}"
+        );
+        assert_eq!((state.pinned, state.pin_revision), (false, 2), "{name}");
+    }
+    assert!(
+        sidebar
+            .threads
+            .iter()
+            .all(|t| t.archived != t.pinned || t.id == id("other"))
+    );
+
     // Restoring clears the time and numbers on.
     sidebar.set_family_archived(&id("fork"), false, 0).unwrap();
     let restored = sidebar.resolve_states();
@@ -119,8 +143,44 @@ fn archiving_and_pinning_act_on_the_whole_family_and_number_their_own_series() {
             state(&restored, "root").archived_at,
             state(&restored, "root").archive_revision
         ),
-        (false, None, 2)
+        (false, None, 4)
     );
+}
+
+#[test]
+fn a_pinned_and_archived_family_is_restored_whatever_made_it_so() {
+    // Given: a family that carries both an archive and a pin (an older file, or a merge
+    // of two edits made on different sides)
+    let dir = TempDir::new().unwrap();
+    let mut sidebar = family(&dir);
+    sidebar.set_family_archived(&id("root"), true, 500).unwrap();
+    sidebar.families[0].pinned = true;
+    sidebar.families[0].pin_revision = 4;
+
+    // When: the derived state is recomputed (every load and every edit does)
+    sidebar.refresh_derived();
+
+    // Then: the pin stays and the archive is undone with a newer archive revision
+    let states = sidebar.resolve_states();
+    for name in ["root", "fork", "v2", "esc"] {
+        let state = state(&states, name);
+        assert_eq!(
+            (
+                state.pinned,
+                state.pin_revision,
+                state.archived,
+                state.archived_at
+            ),
+            (true, 4, false, None),
+            "{name}"
+        );
+        assert_eq!(state.archive_revision, 2, "{name}");
+    }
+    assert!(sidebar.threads.iter().all(|t| !t.archived));
+
+    // And: the invariant holds on every later recomputation, without renumbering
+    sidebar.refresh_derived();
+    assert_eq!(sidebar.resolve_states()[&id("root")].archive_revision, 2);
 }
 
 #[test]
@@ -128,7 +188,6 @@ fn adding_a_member_or_showing_a_version_changes_no_state() {
     let dir = TempDir::new().unwrap();
     let mut sidebar = family(&dir);
     sidebar.set_family_archived(&id("root"), true, 500).unwrap();
-    sidebar.set_family_pinned(&id("root"), true).unwrap();
     let before = sidebar.families.clone();
 
     // A new fork joins the family; another version is shown.
@@ -143,7 +202,7 @@ fn adding_a_member_or_showing_a_version_changes_no_state() {
     // The state is the same one, and the new member reads it.
     assert_eq!(sidebar.families, before);
     let late = &sidebar.threads.iter().find(|t| t.id == id("late")).unwrap();
-    assert!(late.archived && late.pinned);
+    assert!(late.archived && !late.pinned);
     assert_eq!(late.archived_at, Some(500));
 }
 
@@ -273,8 +332,7 @@ fn an_older_sidebar_is_converted_once_a_mixed_family_is_not_archived_and_no_time
 }
 
 #[test]
-fn a_family_archived_in_every_member_keeps_the_latest_recorded_time_and_a_pin_of_any_member_pins_it()
- {
+fn a_pin_of_any_member_pins_the_family_and_restores_it_when_every_member_was_archived() {
     let dir = TempDir::new().unwrap();
     let json = legacy(&dir, |json| {
         for (name, at) in [("root", 100), ("fork", 300), ("v2", 200)] {
@@ -292,11 +350,12 @@ fn a_family_archived_in_every_member_keeps_the_latest_recorded_time_and_a_pin_of
     let states = sidebar.resolve_states();
     for name in ["root", "fork", "v2", "esc"] {
         let state = state(&states, name);
-        assert!(state.archived && state.pinned, "{name}");
-        // Dated by the latest time any member recorded; a member without a time does
-        // not make the family undated.
-        assert_eq!(state.archived_at, Some(300), "{name}");
+        // Archiving and pinning exclude each other: the pin wins and the family is
+        // restored, numbered above everything its members carried.
+        assert!(state.pinned && !state.archived, "{name}");
+        assert_eq!(state.archived_at, None, "{name}");
         assert!(state.pin_revision > 9, "{name}");
+        assert!(state.archive_revision > 1, "{name}");
     }
 }
 
@@ -331,13 +390,13 @@ fn a_converted_state_ends_strictly_above_an_equal_projection_but_a_steady_one_is
     // the same numbers (with another value: the protective side would win there).
     let dir = TempDir::new().unwrap();
     let mut sidebar = family(&dir);
-    sidebar.set_family_archived(&id("root"), true, 10).unwrap();
     sidebar.set_family_pinned(&id("root"), true).unwrap();
+    sidebar.set_family_archived(&id("root"), true, 10).unwrap();
     let equal = |thread: &ThreadId| {
         if thread == &id("other") {
             (0, 0)
         } else {
-            (1, 1)
+            (1, 2)
         }
     };
 
@@ -351,7 +410,7 @@ fn a_converted_state_ends_strictly_above_an_equal_projection_but_a_steady_one_is
 
     // Then: it moves strictly above the projection, and once only.
     let state = &sidebar.families[0];
-    assert_eq!((state.archive_revision, state.pin_revision), (2, 2));
+    assert_eq!((state.archive_revision, state.pin_revision), (2, 3));
     assert_eq!(sidebar.raise_family_revisions(&equal, true), 0);
     // A projection that holds nothing (revision 0 / never synchronised) is no floor.
     assert_eq!(sidebar.raise_family_revisions(&|_| (0, 0), true), 0);

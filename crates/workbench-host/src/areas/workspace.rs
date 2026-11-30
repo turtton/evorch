@@ -1002,42 +1002,58 @@ impl Service {
         // Attachment locks precede the save lock; deletion never holds that lock.
         // An unarchive first retries any incomplete archive removal.
         let mut attachment_members = Vec::new();
-        let attachment_guard = if let (WorkspaceCommand::SetFamilyArchived(c), Some(runtime)) =
-            (command, self.runtime.as_ref())
-        {
-            let document = self.read().map_err(|e| {
-                if e.code == ErrorCode::Busy {
-                    WorkspaceRejection::Busy
-                } else {
-                    WorkspaceRejection::StorageFailed {
-                        reason: e.to_string(),
+        // Pinning an archived family restores it first, so it takes the same locks.
+        let archive_target = match command {
+            WorkspaceCommand::SetFamilyArchived(c) => Some((&c.thread, false)),
+            WorkspaceCommand::SetFamilyPinned(c) if c.pinned => Some((&c.thread, true)),
+            _ => None,
+        };
+        let attachment_guard =
+            if let (Some((thread, pin)), Some(runtime)) = (archive_target, self.runtime.as_ref()) {
+                let document = self.read().map_err(|e| {
+                    if e.code == ErrorCode::Busy {
+                        WorkspaceRejection::Busy
+                    } else {
+                        WorkspaceRejection::StorageFailed {
+                            reason: e.to_string(),
+                        }
                     }
-                }
-            })?;
-            let id = ThreadId::new(c.thread.as_str());
-            let key = document.sidebar.family_key(&id).map_err(thread_rejection)?;
-            attachment_members = document
-                .sidebar
-                .family_members(&key)
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>();
-            attachment_members.sort();
-            let root =
-                runtime
-                    .attachment_root()
-                    .map_err(|e| WorkspaceRejection::StorageFailed {
-                        reason: e.to_string(),
+                })?;
+                let id = ThreadId::new(thread.as_str());
+                if pin
+                    && !document
+                        .sidebar
+                        .resolve_states()
+                        .get(&id)
+                        .is_some_and(|state| state.archived)
+                {
+                    None
+                } else {
+                    let key = document.sidebar.family_key(&id).map_err(thread_rejection)?;
+                    attachment_members = document
+                        .sidebar
+                        .family_members(&key)
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>();
+                    attachment_members.sort();
+                    let root = runtime.attachment_root().map_err(|e| {
+                        WorkspaceRejection::StorageFailed {
+                            reason: e.to_string(),
+                        }
                     })?;
-            let guard =
-                runtime::attachments::AttachmentArchive::lock(root, attachment_members.clone())
+                    let guard = runtime::attachments::AttachmentArchive::lock(
+                        root,
+                        attachment_members.clone(),
+                    )
                     .map_err(|e| WorkspaceRejection::StorageFailed {
                         reason: format!("attachment archive is busy or unavailable; retry: {e}"),
                     })?;
-            Some(guard)
-        } else {
-            None
-        };
+                    Some(guard)
+                }
+            } else {
+                None
+            };
         let deleted = self.deleted()?;
         let lock = self.store.lock().map_err(store_rejection)?;
         let mut document = self.store.read(&lock).map_err(store_rejection)?;
@@ -1066,20 +1082,50 @@ impl Service {
                 });
             }
         }
-        if let WorkspaceCommand::SetFamilyArchived(c) = command
-            && !c.archived
-            && document
+        if let WorkspaceCommand::SetFamilyPinned(c) = command
+            && attachment_guard.is_some()
+        {
+            let id = Self::family_member(&document, &c.thread, &*deleted)?;
+            let key = Self::check_family(&document.sidebar, &id, &c.expected_family)?.key;
+            let mut members = document
+                .sidebar
+                .family_members(&key)
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>();
+            members.sort();
+            if members != attachment_members {
+                return Err(WorkspaceRejection::FamilyChanged {
+                    reason: "the attachment family changed; retry".into(),
+                });
+            }
+        }
+        let restores = match command {
+            WorkspaceCommand::SetFamilyArchived(c) => !c.archived,
+            WorkspaceCommand::SetFamilyPinned(c) => c.pinned,
+            _ => false,
+        } && archive_target.is_some_and(|(thread, _)| {
+            document
                 .sidebar
                 .resolve_states()
-                .get(&ThreadId::new(c.thread.as_str()))
+                .get(&ThreadId::new(thread.as_str()))
                 .is_some_and(|state| state.archived)
-            && let Some(guard) = &attachment_guard
-        {
+        });
+        if restores && let Some(guard) = &attachment_guard {
             guard
                 .remove()
                 .map_err(|e| WorkspaceRejection::StorageFailed {
                     reason: e.to_string(),
                 })?;
+        }
+        if let WorkspaceCommand::SetFamilyArchived(c) = command
+            && c.archived
+        {
+            Self::reject_open_lanes_of_pinned_family(
+                &document.sidebar,
+                &ThreadId::new(c.thread.as_str()),
+                snapshot.as_ref(),
+            )?;
         }
         let done = self.apply(command, &mut document, &*deleted)?;
         Self::settle_effective(&mut document.sidebar, snapshot.as_ref())
@@ -1094,6 +1140,18 @@ impl Service {
                 family: c.expected_family.clone(),
                 archived: c.archived,
                 revision: done.applied.revision,
+            });
+        } else if let WorkspaceCommand::SetFamilyPinned(c) = command
+            && restores
+            && let Some(state) = document
+                .sidebar
+                .resolve_states()
+                .get(&ThreadId::new(c.thread.as_str()))
+        {
+            *saved = Some(SavedArchive {
+                family: c.expected_family.clone(),
+                archived: false,
+                revision: Revision(state.archive_revision),
             });
         }
         self.project_saved(&lock, &mut document, snapshot);
@@ -1126,6 +1184,45 @@ impl Service {
             self.declare(&document);
         }
         Ok(done)
+    }
+
+    /// A pinned family's lane that no close has ended is never archived with the
+    /// family: archiving would reach it through the lead. A closed lane is archived
+    /// by its close; the family may be archived once none is open. `snapshot` is the
+    /// ledger read this command repaired the sidebar from; without a ledger the
+    /// sidebar's own record of an archiving close is all there is.
+    fn reject_open_lanes_of_pinned_family(
+        sidebar: &workspace_state::SidebarState,
+        id: &ThreadId,
+        snapshot: Option<&storage::sidebar_projection::SidebarProjectionSnapshot>,
+    ) -> Result<(), WorkspaceRejection> {
+        let Ok(key) = sidebar.family_key(id) else {
+            return Ok(());
+        };
+        if !sidebar.resolve_states().get(id).is_some_and(|s| s.pinned) {
+            return Ok(());
+        }
+        let members = sidebar.family_members(&key);
+        let open = sidebar
+            .threads
+            .iter()
+            .filter(|thread| members.contains(&thread.id))
+            .filter_map(|thread| thread.lane.as_ref().map(|lane| (thread, lane)))
+            .filter(|(_, lane)| lane.managing_lead().is_some())
+            .any(|(_, lane)| {
+                snapshot.map_or(lane.close_archive.is_none(), |snapshot| {
+                    !snapshot.fence.closes.iter().any(|close| {
+                        close.lane_id == lane.lane_id && close.current_close_id.is_some()
+                    })
+                })
+            });
+        if open {
+            return Err(WorkspaceRejection::Invalid {
+                reason: "the pinned family has a lane that is not closed; close the lane or unpin the family first"
+                    .into(),
+            });
+        }
+        Ok(())
     }
 
     fn validate_selection(
