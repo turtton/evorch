@@ -16,8 +16,8 @@
 //!   replaces the embedded window's own close-handling test: closing a window is only the
 //!   end of a client connection.
 //!
-//! Every wait is for an event of the core's bus or of the client's state; the timeouts only
-//! bound a failing test.
+//! Every wait is for an event of the core's bus or of the client's state. There is no
+//! per-wait deadline: a hang is ended by the runner's slow-timeout (.config/nextest.toml).
 use gui::core_client::{
     Shared,
     connection::{Action, serve},
@@ -48,8 +48,6 @@ use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
 use workbench_protocol::views::{MessageContent, MessageRole};
 
-const WAIT: Duration = Duration::from_secs(60);
-
 fn chat(submission: &str, text: &str) -> SendChat {
     SendChat {
         project: ProjectId::new("project").unwrap(),
@@ -65,38 +63,30 @@ fn chat(submission: &str, text: &str) -> SendChat {
 }
 
 async fn turn_completed(events: &mut event_bus::EventReceiver) {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            match events.recv().await.unwrap().kind {
-                EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => return,
-                EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                    to: event_bus::AgentRunPhase::Error,
-                    reason,
-                    ..
-                }) => panic!("run failed: {reason:?}"),
-                _ => (),
-            }
+    loop {
+        match events.recv().await.unwrap().kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => return,
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: event_bus::AgentRunPhase::Error,
+                reason,
+                ..
+            }) => panic!("run failed: {reason:?}"),
+            _ => (),
         }
-    })
-    .await
-    .expect("a turn completes");
+    }
 }
 
 async fn connected(shared: &Arc<Mutex<Shared>>) {
     let changed = shared.lock().unwrap().changed.clone();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let notification = changed.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
-            if shared.lock().unwrap().connected {
-                return;
-            }
-            notification.await;
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if shared.lock().unwrap().connected {
+            return;
         }
-    })
-    .await
-    .expect("the client connects to the core");
+        notification.await;
+    }
 }
 
 /// A core over a real runtime and the offline mock, listening on a Unix socket.
@@ -378,10 +368,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     // The window is closed. The core, its runtime and the conversation stay; a new window
     // connects and continues the same thread.
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    window.await.expect("the actor does not panic");
     let (actions, rx) = tokio::sync::mpsc::channel(64);
     let shared = Arc::new(Mutex::new(Shared::default()));
     let window = tokio::spawn(serve(
@@ -466,10 +453,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     }
 
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    window.await.expect("the actor does not panic");
     core.finish();
 }
 
@@ -1089,9 +1073,9 @@ async fn window(
 
 /// Waits for the client's state to satisfy `ready`; the wait is for its change notices.
 async fn until(shared: &Arc<Mutex<Shared>>, what: &str, ready: impl Fn(&Shared) -> bool) {
-    tokio::time::timeout(WAIT, await_state(shared, ready))
-        .await
-        .unwrap_or_else(|_| panic!("the client's state never showed {what}"));
+    // No deadline here; the last line printed names what a hung run was waiting for.
+    eprintln!("waiting for the client's state to show {what}");
+    await_state(shared, ready).await;
 }
 
 async fn await_state(shared: &Arc<Mutex<Shared>>, ready: impl Fn(&Shared) -> bool) {
@@ -1261,10 +1245,7 @@ async fn an_edited_queued_input_adds_only_its_new_text_to_the_model_prefix() {
         .await
         .unwrap();
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, first_window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    first_window.await.expect("the actor does not panic");
 
     // A window built afterwards knows nothing of the input but what the core tells it.
     let (actions, shared, window) = window(&core).await;
@@ -1341,10 +1322,7 @@ async fn an_edited_queued_input_adds_only_its_new_text_to_the_model_prefix() {
     assert!(texts(&requests[1]).contains("edited follow-up"));
 
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    window.await.expect("the actor does not panic");
     core.finish();
 }
 
@@ -1390,10 +1368,7 @@ async fn an_unknown_input_is_restorable_by_a_new_window_with_its_attachment_coun
     assert_eq!(accepted.disposition, CommandDisposition::Accepted);
     let run = accepted.run_id.unwrap();
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, first_window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    first_window.await.expect("the actor does not panic");
     core._bridge
         .handle()
         .mark_host_inputs_unknown(run.as_str(), "the core restarted")
@@ -1432,9 +1407,6 @@ async fn an_unknown_input_is_restorable_by_a_new_window_with_its_attachment_coun
 
     drop(release);
     actions.send(Action::Shutdown).await.unwrap();
-    tokio::time::timeout(WAIT, window)
-        .await
-        .expect("the actor ends when the window is closed")
-        .expect("the actor does not panic");
+    window.await.expect("the actor does not panic");
     core.finish();
 }

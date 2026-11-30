@@ -629,7 +629,7 @@ fn a_fresh_copy_of_the_sealed_product_keeps_its_closure_and_starts() {
     )]);
     env.write_product_config(&provider.base_url(), product_exec::launch::KEY_ENV);
     let mut product = ProductLaunch::new(&copy, &env).start().unwrap();
-    product.wait_ready().expect("the copy reports Ready");
+    product.wait_ready_event().expect("the copy reports Ready");
     let observed = product.observe();
     assert!(observed.exe_is_artifact, "{:?}", observed.exe);
     let described = copy.describe().expect("--describe-handoff of the copy");
@@ -647,7 +647,9 @@ fn product_starts_isolated_is_observed_serves_the_wire_and_is_taken_back() {
     )]);
     env.write_product_config(&provider.base_url(), product_exec::launch::KEY_ENV);
     let mut product = ProductLaunch::new(&artifact, &env).start().unwrap();
-    let ready = product.wait_ready().expect("the product reports Ready");
+    let ready = product
+        .wait_ready_event()
+        .expect("the product reports Ready");
     let observed = product.observe();
 
     // PID and image: the very binary of the manifest, by device and inode.
@@ -717,7 +719,7 @@ fn product_that_cannot_start_fails_with_its_exit_and_leaves_nothing() {
         .args(["--no-such-option"])
         .start()
         .unwrap();
-    match product.wait_ready() {
+    match product.wait_ready_event() {
         // The stderr in `Exited` is only what the reader had taken when the exit was
         // seen; the join below is what guarantees the reader has drained.
         Err(LaunchError::Wait(WaitError::Exited(status, _))) => {
@@ -905,7 +907,7 @@ fn renderer_scenario() {
         .renderer_helper(helper.clone())
         .start()
         .unwrap();
-    product.wait_ready().expect("ready");
+    product.wait_ready_event().expect("ready");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

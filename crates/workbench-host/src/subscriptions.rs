@@ -52,6 +52,14 @@ impl Queue {
             && (p.events.len() >= limits.queue_events
                 || p.bytes.saturating_add(bytes) > limits.queue_bytes)
         {
+            tracing::warn!(
+                subscription = %event.subscription_id,
+                queued_events = p.events.len(),
+                queued_bytes = p.bytes,
+                queue_events = limits.queue_events,
+                queue_bytes = limits.queue_bytes,
+                "subscription ended: the subscriber did not keep up (ResyncRequired: SlowSubscriber)"
+            );
             p.events.clear();
             p.bytes = 0;
             event.event = UiEvent::Projection(ProjectionEvent::ResyncRequired {
