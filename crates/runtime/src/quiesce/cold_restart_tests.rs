@@ -417,17 +417,16 @@ async fn cold_archive_retention_publishes_only_a_passive_endpoint() {
             to,
             ..
         }) = event.kind
+            && run_id == run.to_string()
         {
-            if run_id == run.to_string() {
-                assert!(!matches!(
-                    to,
-                    event_bus::AgentRunPhase::Done
-                        | event_bus::AgentRunPhase::Error
-                        | event_bus::AgentRunPhase::Stopped
-                ));
-                if to == event_bus::AgentRunPhase::Waiting {
-                    break;
-                }
+            assert!(!matches!(
+                to,
+                event_bus::AgentRunPhase::Done
+                    | event_bus::AgentRunPhase::Error
+                    | event_bus::AgentRunPhase::Stopped
+            ));
+            if to == event_bus::AgentRunPhase::Waiting {
+                break;
             }
         }
     }
