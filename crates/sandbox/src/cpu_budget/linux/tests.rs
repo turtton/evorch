@@ -284,6 +284,7 @@ fn initial_absence_disables_discovery_but_invalidation_keeps_recovery_retryable(
     ];
     for stderr in [
         "Failed to connect to system scope bus via local transport: No such file or directory",
+        "Failed to connect to system scope bus via local transport: Connection refused",
         "Call failed: Could not get owner of name 'org.freedesktop.systemd1': no such name",
     ] {
         let absent = || manager_failure(&lookup, stderr.as_bytes());
@@ -333,10 +334,11 @@ fn initial_absence_disables_discovery_but_invalidation_keeps_recovery_retryable(
         );
         let new = recovering
             .prepare_with(None, |_| {
-                Ok(Backend {
-                    manager: Arc::new(FakeManager::new(directory.path())),
-                    ..old.backend.clone()
-                })
+                Ok(Backend::new(
+                    Arc::new(FakeManager::new(directory.path())),
+                    old.backend.fs.clone(),
+                    old.backend.app.clone(),
+                ))
             })
             .unwrap()
             .unwrap();
@@ -346,32 +348,69 @@ fn initial_absence_disables_discovery_but_invalidation_keeps_recovery_retryable(
 }
 
 #[test]
-fn placement_does_not_wait_for_a_contended_capability_even_on_error() {
-    let directory = tempfile::tempdir().unwrap();
-    let fake = Arc::new(FakeManager::new(directory.path()));
-    let budget = budget(1, &fake, Arc::new(|_| None));
-    let placement = budget.prepare(None).unwrap().unwrap();
-    let held = lock_capability(&budget.capability);
-    let (done, completed) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let current = placement.current();
-        let stale = manager_failure(
-            &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
-            b"Call failed: The name :1.99 was not provided by any .service files",
+fn contended_placement_never_waits_and_next_preparation_applies_its_failure() {
+    let stale = "Call failed: The name :1.99 was not provided by any .service files";
+    let denied = "Call failed: Access denied";
+    for (diagnostics, disabled) in [
+        (&[stale][..], false),
+        (&[denied][..], true),
+        (&[denied, stale][..], true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeManager::new(directory.path()));
+        let budget = budget(1, &fake, Arc::new(|_| None));
+        let placement = budget.prepare(None).unwrap().unwrap();
+        let held = lock_capability(&budget.capability);
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let placement = &placement;
+            let worker = scope.spawn(move || {
+                let current = placement.current();
+                for stderr in diagnostics {
+                    let error = manager_failure(
+                        &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
+                        stderr.as_bytes(),
+                    );
+                    placement.finish(Err(error), Instant::now()).unwrap();
+                }
+                done.send(current).unwrap();
+            });
+            let outcome = completed.recv_timeout(PREPARE);
+            drop(held);
+            worker.join().unwrap();
+            assert!(!outcome.unwrap(), "admission must not wait for capability");
+        });
+        assert!(
+            !placement.current(),
+            "known invalid generation cannot place"
         );
-        let denied = manager_failure(
-            &["call", ":1.99", SERVICE, MANAGER, "StartTransientUnit"],
-            b"Call failed: Access denied",
-        );
-        let stale_open = placement.finish(Err(stale), Instant::now()).is_ok();
-        let denied_open = placement.finish(Err(denied), Instant::now()).is_ok();
-        done.send((current, stale_open, denied_open)).unwrap();
-    });
-    let outcome = completed.recv_timeout(PREPARE);
-    drop(held);
-    worker.join().unwrap();
-    assert_eq!(outcome.unwrap(), (false, true, true));
-    assert_eq!(fake.state.lock().unwrap().writes, 1);
+
+        let commands = fake.state.lock().unwrap().commands;
+        fs::remove_file(under(&fake.fs, &placement.parent.cg).join("cpu.max")).unwrap();
+        let next = budget
+            .prepare_with(None, |_| {
+                assert!(!disabled, "denial must not even attempt discovery");
+                Ok(Backend::new(
+                    Arc::new(FakeManager::new(directory.path())),
+                    placement.backend.fs.clone(),
+                    placement.backend.app.clone(),
+                ))
+            })
+            .unwrap();
+        assert_eq!(next.is_none(), disabled);
+        assert!(!placement.current());
+        assert_eq!(fake.state.lock().unwrap().commands, commands);
+        if disabled {
+            assert!(
+                budget
+                    .prepare_with(None, |_| panic!("must remain disabled"))
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(next.unwrap().current());
+        }
+    }
 }
 
 #[test]
@@ -399,10 +438,11 @@ fn stale_generations_rediscover_once_without_blocking_placement_or_reusing_the_o
             budget.prepare_with(None, |_deadline| {
                 finding_tx.send(()).unwrap();
                 release_rx.recv_timeout(PREPARE).unwrap();
-                Ok(Backend {
-                    manager: replacement.clone(),
-                    ..old_backend.clone()
-                })
+                Ok(Backend::new(
+                    replacement.clone(),
+                    old_backend.fs.clone(),
+                    old_backend.app.clone(),
+                ))
             })
         });
         finding_rx.recv_timeout(PREPARE).unwrap();
@@ -604,11 +644,11 @@ impl Manager for FakeManager {
 
 fn budget(n: u32, manager: &Arc<FakeManager>, resolve: Arc<ProjectLimit>) -> Budget {
     let budget = Budget::new(&"a".repeat(64), cores(n), resolve, SpawnLedger::new());
-    lock_capability(&budget.capability).backend = Some(Ok(Backend {
-        manager: manager.clone(),
-        fs: manager.fs.clone(),
-        app: "/app.slice".into(),
-    }));
+    lock_capability(&budget.capability).backend = Some(Ok(Backend::new(
+        manager.clone(),
+        manager.fs.clone(),
+        "/app.slice".into(),
+    )));
     budget
 }
 

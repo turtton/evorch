@@ -10,7 +10,10 @@ use std::{
     num::NonZeroU32,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,7 @@ const SERVICE: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNIT: &str = "org.freedesktop.systemd1.Unit";
 const SLICE: &str = "org.freedesktop.systemd1.Slice";
+const DISABLED: u8 = 1 << 7;
 
 pub(super) struct Budget {
     name: String,
@@ -53,6 +57,8 @@ struct Backend {
     manager: Arc<dyn Manager>,
     fs: PathBuf,
     app: PathBuf,
+    // Shared by clones of this discovery, not across rediscoveries.
+    failures: Arc<AtomicU8>,
 }
 
 trait Manager: fmt::Debug + Send + Sync {
@@ -126,7 +132,14 @@ impl Budget {
         state: &mut State,
         discover: impl FnOnce() -> io::Result<Backend>,
     ) -> io::Result<Option<Backend>> {
-        if let Some(cached) = lock_capability(&self.capability).backend.clone() {
+        let cached = {
+            let capability = lock_capability(&self.capability);
+            match capability.backend.clone() {
+                Some(Ok(backend)) => reconcile_placement(capability, backend, self.cores, None),
+                other => other,
+            }
+        };
+        if let Some(cached) = cached {
             return Ok(cached.ok());
         }
         // The prepare state serializes discovery; placement must not wait for it.
@@ -205,20 +218,12 @@ impl Budget {
             if unconfirmed(&error) {
                 return Err(error);
             }
-            if let Some(reason) = stale_manager(&error) {
-                invalidate(
+            if backend.record_failure(&error) {
+                reconcile_placement(
                     lock_capability(&self.capability),
-                    Some(&backend),
+                    backend,
                     self.cores,
-                    reason,
-                    &error,
-                );
-            } else if permanent(&error) {
-                disable(
-                    lock_capability(&self.capability),
-                    Some(&backend),
-                    self.cores,
-                    &error,
+                    Some(&error),
                 );
             } else if state.warned.insert(parent.name.clone()) {
                 tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota parent could not be verified");
@@ -235,23 +240,14 @@ impl Budget {
                 match backend.ensure_slice(&leaf, &mut state.verified, deadline) {
                     Ok(()) => Some(leaf),
                     Err(error) if unconfirmed(&error) => return Err(error),
-                    Err(error) if stale_manager(&error).is_some() => {
-                        invalidate(
-                            lock_capability(&self.capability),
-                            Some(&backend),
-                            self.cores,
-                            stale_manager(&error).unwrap(),
-                            &error,
-                        );
-                        return Ok(None);
-                    }
                     Err(error) => {
-                        if access_denied(&error) {
-                            disable(
+                        if stale_manager(&error).is_some() || access_denied(&error) {
+                            backend.record_failure(&error);
+                            reconcile_placement(
                                 lock_capability(&self.capability),
-                                Some(&backend),
+                                backend,
                                 self.cores,
-                                &error,
+                                Some(&error),
                             );
                             return Ok(None);
                         }
@@ -306,13 +302,13 @@ impl ManagerState {
         self.backend.as_ref().is_some_and(|current| {
             current
                 .as_ref()
-                .is_ok_and(|b| Arc::ptr_eq(&b.manager, &backend.manager))
+                .is_ok_and(|b| Arc::ptr_eq(&b.failures, &backend.failures))
         })
     }
 }
 
 fn is_current(capability: &Capability, backend: &Backend) -> bool {
-    lock_capability(capability).is_current(backend)
+    lock_capability(capability).is_current(backend) && backend.failures.load(Ordering::Acquire) == 0
 }
 
 fn disable(
@@ -345,9 +341,53 @@ fn invalidate(
     }
 }
 
+fn reconcile_placement(
+    capability: MutexGuard<'_, ManagerState>,
+    backend: Backend,
+    cores: NonZeroU32,
+    original: Option<&io::Error>,
+) -> Option<Result<Backend, ()>> {
+    if !capability.is_current(&backend) {
+        return capability.backend.clone();
+    }
+    let flags = backend.failures.load(Ordering::Acquire);
+    if flags & DISABLED != 0 {
+        let deferred = io::Error::other("previous scope registration was denied or unsupported");
+        disable(
+            capability,
+            Some(&backend),
+            cores,
+            original
+                .filter(|error| permanent(error))
+                .unwrap_or(&deferred),
+        );
+        Some(Err(()))
+    } else if let Some(reason) = StaleManager::ALL
+        .into_iter()
+        .find(|r| flags & r.flag() != 0)
+    {
+        let deferred = io::Error::other(format!(
+            "previous scope registration reported stale {reason:?}"
+        ));
+        invalidate(
+            capability,
+            Some(&backend),
+            cores,
+            reason,
+            original
+                .filter(|error| stale_manager(error) == Some(reason))
+                .unwrap_or(&deferred),
+        );
+        None
+    } else {
+        Some(Ok(backend))
+    }
+}
+
 impl Placement {
     fn current(&self) -> bool {
         try_lock_capability(&self.capability).is_some_and(|state| state.is_current(&self.backend))
+            && self.backend.failures.load(Ordering::Acquire) == 0
     }
 
     pub(crate) fn place(
@@ -371,20 +411,14 @@ impl Placement {
                 "sandbox shell CPU placement confirmed"
             ),
             Err(error) if unconfirmed(&error) => return manager_cleanup(Err(error), &self.ledger),
-            Err(error) if stale_manager(&error).is_some() => {
+            Err(error) if self.backend.record_failure(&error) => {
                 if let Some(state) = try_lock_capability(&self.capability) {
-                    invalidate(
+                    reconcile_placement(
                         state,
-                        Some(&self.backend),
+                        self.backend.clone(),
                         self.parent.cores,
-                        stale_manager(&error).unwrap(),
-                        &error,
+                        Some(&error),
                     );
-                }
-            }
-            Err(error) if permanent(&error) => {
-                if let Some(state) = try_lock_capability(&self.capability) {
-                    disable(state, Some(&self.backend), self.parent.cores, &error);
                 }
             }
             Err(error) => tracing::warn!(%error, cores = %self.parent.cores,
@@ -474,6 +508,27 @@ impl Slice {
 }
 
 impl Backend {
+    fn new(manager: Arc<dyn Manager>, fs: PathBuf, app: PathBuf) -> Self {
+        Self {
+            manager,
+            fs,
+            app,
+            failures: Arc::default(),
+        }
+    }
+
+    fn record_failure(&self, error: &io::Error) -> bool {
+        let flag = if permanent(error) {
+            DISABLED
+        } else if let Some(reason) = stale_manager(error) {
+            reason.flag()
+        } else {
+            return false;
+        };
+        self.failures.fetch_or(flag, Ordering::Release);
+        true
+    }
+
     fn discover(deadline: Instant) -> io::Result<Self> {
         let fs = cgroup_mount(&fs::read_to_string("/proc/self/mountinfo")?).map_err(unsupported)?;
         let manager = HostManager::discover(deadline)?;
@@ -528,7 +583,7 @@ impl Backend {
                 "CPU controller is not delegated to the user manager",
             ));
         }
-        Ok(Self { manager, fs, app })
+        Ok(Self::new(manager, fs, app))
     }
 
     fn ensure_slice(
@@ -796,12 +851,27 @@ fn unsupported(error: io::Error) -> io::Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 enum StaleManager {
     Owner,
     Object,
     Method,
     Interface,
     Connection,
+}
+
+impl StaleManager {
+    const ALL: [Self; 5] = [
+        Self::Owner,
+        Self::Object,
+        Self::Method,
+        Self::Interface,
+        Self::Connection,
+    ];
+
+    fn flag(self) -> u8 {
+        1 << self as u8
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -820,7 +890,10 @@ fn absent_initial_manager(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|e| e.downcast_ref::<StaleManagerError>());
     diagnostic.is_some_and(|diagnostic| match diagnostic.reason {
-        StaleManager::Connection => diagnostic.message.ends_with(": No such file or directory"),
+        StaleManager::Connection => {
+            diagnostic.message.ends_with(": No such file or directory")
+                || diagnostic.message.ends_with(": Connection refused")
+        }
         StaleManager::Owner => matches!(
             diagnostic.message.as_str(),
             "Could not get owner of name 'org.freedesktop.systemd1': no such name"
