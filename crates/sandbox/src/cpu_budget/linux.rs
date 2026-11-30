@@ -9,7 +9,7 @@ use std::{
     num::NonZeroU32,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -28,12 +28,14 @@ pub(super) struct Budget {
     cores: NonZeroU32,
     project_limit: Arc<ProjectLimit>,
     state: Mutex<State>,
+    capability: Capability,
 }
+
+type Capability = Arc<Mutex<Option<Result<Backend, ()>>>>;
 
 #[derive(Default)]
 struct State {
-    capability: Option<Result<Backend, ()>>,
-    projects: HashMap<PathBuf, NonZeroU32>,
+    projects: HashMap<PathBuf, Arc<OnceLock<NonZeroU32>>>,
     verified: HashMap<String, Stamp>,
     warned: HashSet<String>,
 }
@@ -46,13 +48,19 @@ struct Backend {
 }
 
 trait Manager: fmt::Debug + Send + Sync {
-    fn busctl(&self, args: &[&str], deadline: Instant) -> io::Result<String>;
+    fn busctl(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        reap_deadline: Instant,
+    ) -> io::Result<String>;
 }
 
 #[derive(Debug)]
 struct HostManager {
     busctl: PathBuf,
     address: String,
+    destination: String,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +77,7 @@ struct Stamp(u64, u64);
 #[derive(Clone, Debug)]
 pub(crate) struct Placement {
     backend: Backend,
+    capability: Capability,
     parent: Slice,
     project: Option<Slice>,
 }
@@ -82,75 +91,109 @@ impl Budget {
             cores,
             project_limit,
             state: Mutex::default(),
+            capability: Capability::default(),
         }
     }
 
-    pub(super) fn prepare(&self, root: Option<&Path>) -> io::Result<Option<Placement>> {
-        let deadline = Instant::now() + PREPARE;
-        let mut state = loop {
+    fn lock_state(&self, deadline: Instant) -> io::Result<MutexGuard<'_, State>> {
+        loop {
+            remaining(deadline)?;
             match self.state.try_lock() {
-                Ok(state) => break state,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    if let Err(error) = pause(deadline) {
-                        tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota preparation unavailable");
-                        return Ok(None);
+                Ok(state) => return Ok(state),
+                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => pause(deadline)?,
+            }
+        }
+    }
+
+    fn backend(&self, deadline: Instant) -> io::Result<Option<Backend>> {
+        let mut capability = self
+            .capability
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if capability.is_none() {
+            match Backend::discover(deadline) {
+                Ok(backend) => *capability = Some(Ok(backend)),
+                Err(error) if unconfirmed(&error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota unavailable");
+                    if permanent(&error) {
+                        *capability = Some(Err(()));
                     }
                 }
             }
+        }
+        Ok(capability.as_ref().and_then(|c| c.as_ref().ok()).cloned())
+    }
+
+    pub(super) fn prepare(&self, root: Option<&Path>) -> io::Result<Option<Placement>> {
+        match self.prepare_until(root, Instant::now() + PREPARE) {
+            Err(error) if error.kind() == ErrorKind::TimedOut => {
+                tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota preparation timed out");
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn prepare_until(
+        &self,
+        root: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<Option<Placement>> {
+        let mut state = self.lock_state(deadline)?;
+        let Some(backend) = self.backend(deadline)? else {
+            return Ok(None);
         };
-        let desired_project = root.map(|root| {
-            let cores = *state.projects.entry(root.to_owned()).or_insert_with(|| {
+        let (mut state, deadline, desired) = if let Some(root) = root {
+            let cell = state.projects.entry(root.to_owned()).or_default().clone();
+            drop(state);
+            // A slow filesystem must not block another project's manager work.
+            let resolving = Instant::now();
+            let cores = *cell.get_or_init(|| {
                 (self.project_limit)(root)
                     .unwrap_or(self.cores)
                     .min(self.cores)
             });
-            (root, cores)
-        });
-        if state.capability.is_none() {
-            state.capability = match Backend::discover(deadline) {
-                Ok(backend) => Some(Ok(backend)),
-                Err(error) if unconfirmed(&error) => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota unavailable");
-                    if error.kind() == ErrorKind::TimedOut {
-                        None
-                    } else {
-                        Some(Err(()))
-                    }
-                }
-            };
-        }
-        let Some(Ok(backend)) = state.capability.clone() else {
-            return Ok(None);
+            let deadline = deadline + resolving.elapsed();
+            (self.lock_state(deadline)?, deadline, Some((root, cores)))
+        } else {
+            (state, deadline, None)
         };
+        if disabled(&self.capability) {
+            return Ok(None);
+        }
         let parent = Slice::new(&self.name, &backend.app, self.cores);
         if let Err(error) = backend.ensure_slice(&parent, &mut state.verified, deadline) {
             if unconfirmed(&error) {
                 return Err(error);
             }
-            if state.warned.insert(parent.name.clone()) {
+            if permanent(&error) {
+                disable(&self.capability, self.cores, &error);
+            } else if state.warned.insert(parent.name.clone()) {
                 tracing::warn!(%error, cores = %self.cores, "sandbox shell CPU quota parent could not be verified");
             }
             return Ok(None);
         }
-        let project = if let Some((root, cores)) = desired_project {
-            if cores < self.cores {
-                let id = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
-                let leaf = Slice::new(&format!("{}-p{id}", self.name), &parent.cg, cores);
+        let project = if let Some((root, cores)) = desired.filter(|(_, cores)| *cores < self.cores)
+        {
+            let id = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+            let leaf = Slice::new(&format!("{}-p{id}", self.name), &parent.cg, cores);
+            if state.warned.contains(&leaf.name) {
+                None
+            } else {
                 match backend.ensure_slice(&leaf, &mut state.verified, deadline) {
                     Ok(()) => Some(leaf),
                     Err(error) if unconfirmed(&error) => return Err(error),
                     Err(error) => {
-                        if state.warned.insert(leaf.name) {
-                            tracing::warn!(%error, project = %root.display(), %cores,
-                                "sandbox project CPU quota unavailable; using common parent only");
+                        if permanent(&error) {
+                            state.warned.insert(leaf.name);
                         }
+                        tracing::warn!(%error, project = %root.display(), %cores,
+                            "sandbox project CPU quota unavailable; using common parent only");
                         None
                     }
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -160,9 +203,37 @@ impl Budget {
         }
         Ok(Some(Placement {
             backend,
+            capability: self.capability.clone(),
             parent,
             project,
         }))
+    }
+}
+
+fn permanent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    )
+}
+
+fn disabled(capability: &Capability) -> bool {
+    matches!(
+        *capability
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(Err(()))
+    )
+}
+
+fn disable(capability: &Capability, cores: NonZeroU32, error: &io::Error) {
+    let mut capability = capability
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !matches!(*capability, Some(Err(()))) {
+        *capability = Some(Err(()));
+        drop(capability);
+        tracing::warn!(%error, %cores, "sandbox shell CPU quota unavailable");
     }
 }
 
@@ -173,6 +244,9 @@ impl Placement {
         ready: Instant,
         h: Instant,
     ) -> io::Result<()> {
+        if disabled(&self.capability) {
+            return Ok(());
+        }
         let pid = helper.live_pid()?;
         let end = (ready + PLACEMENT).min(h - PLACEMENT);
         let result = self.attach(pid, end - REAP, end);
@@ -182,6 +256,7 @@ impl Placement {
                 "sandbox shell CPU placement confirmed"
             ),
             Err(error) if unconfirmed(&error) => return Err(error),
+            Err(error) if permanent(&error) => disable(&self.capability, self.parent.cores, &error),
             Err(error) => tracing::warn!(%error, cores = %self.parent.cores,
                 "sandbox shell CPU placement unconfirmed; continuing launch"),
         }
@@ -217,7 +292,7 @@ impl Placement {
                 &pid,
                 "0",
             ],
-            cli_deadline,
+            end,
         )?;
         loop {
             remaining(end)?;
@@ -265,21 +340,57 @@ impl Slice {
 
 impl Backend {
     fn discover(deadline: Instant) -> io::Result<Self> {
-        let fs = cgroup_mount(&fs::read_to_string("/proc/self/mountinfo")?)?;
-        let manager: Arc<dyn Manager> = Arc::new(HostManager::discover()?);
+        let fs = cgroup_mount(&fs::read_to_string("/proc/self/mountinfo")?).map_err(unsupported)?;
+        let manager = HostManager::discover(deadline)?;
+        let owner = manager.destination.clone();
+        Self::discover_at(
+            fs,
+            Path::new("/proc"),
+            std::process::id(),
+            Arc::new(manager),
+            &owner,
+            deadline,
+            |pid| pidfd_info(Path::new("/proc"), pid),
+        )
+    }
+
+    fn discover_at(
+        fs: PathBuf,
+        proc: &Path,
+        core: u32,
+        manager: Arc<dyn Manager>,
+        owner: &str,
+        deadline: Instant,
+        fdinfo: impl Fn(u32) -> io::Result<String>,
+    ) -> io::Result<Self> {
         let path = manager
-            .get(SERVICE, MANAGER, "ControlGroup", deadline - REAP)
+            .get(SERVICE, MANAGER, "ControlGroup", deadline)
             .map_err(|error| context(error, "cannot read user manager ControlGroup"))?;
         let cg = cgroup_path(bus_string(&path, "s")?)?;
+        let pid = manager.busctl(
+            &[
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                "s",
+                owner,
+            ],
+            deadline - REAP,
+            deadline,
+        )?;
+        verify_manager_pid(proc, core, &cg, &pid, fdinfo).map_err(unsupported)?;
         let app = cg.join("app.slice");
-        let source = unified(Path::new("/proc/self/cgroup"))?;
-        check_outer(&fs, &source, &app)?;
-        if !controllers(&under(&fs, &app))?
+        let source = unified(&proc.join("self/cgroup")).map_err(unsupported)?;
+        check_outer(&fs, &source, &app).map_err(unsupported)?;
+        if !controllers(&under(&fs, &cg))?
             .split_whitespace()
             .any(|c| c == "cpu")
         {
-            return Err(io::Error::other(
-                "CPU controller is not delegated to app.slice",
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "CPU controller is not delegated to the user manager",
             ));
         }
         Ok(Self { manager, fs, app })
@@ -300,7 +411,6 @@ impl Backend {
         verified.remove(&slice.name);
         let quota = (u64::from(slice.cores.get()) * 1_000_000).to_string();
         let period = PERIOD.to_string();
-        let cli_deadline = deadline - REAP;
         let properties = [
             "CPUQuotaPerSecUSec",
             "t",
@@ -309,10 +419,7 @@ impl Backend {
             "t",
             &period,
         ];
-        match self
-            .manager
-            .call("GetUnit", "s", &[&slice.name], cli_deadline)
-        {
+        match self.manager.call("GetUnit", "s", &[&slice.name], deadline) {
             Ok(reply) => {
                 let object = bus_string(&reply, "o")?;
                 if !object.starts_with("/org/freedesktop/systemd1/unit/")
@@ -322,13 +429,9 @@ impl Backend {
                 {
                     return Err(io::Error::other("invalid systemd unit object path"));
                 }
-                let transient = self.manager.get(object, UNIT, "Transient", cli_deadline)?;
-                let description = self
-                    .manager
-                    .get(object, UNIT, "Description", cli_deadline)?;
-                let group = self
-                    .manager
-                    .get(object, SLICE, "ControlGroup", cli_deadline)?;
+                let transient = self.manager.get(object, UNIT, "Transient", deadline)?;
+                let description = self.manager.get(object, UNIT, "Description", deadline)?;
+                let group = self.manager.get(object, SLICE, "ControlGroup", deadline)?;
                 if transient != "b true"
                     || bus_string(&description, "s")? != slice.description
                     || cgroup_path(bus_string(&group, "s")?)? != slice.cg
@@ -342,13 +445,10 @@ impl Backend {
                     let mut args = vec![slice.name.as_str(), "true", "2"];
                     args.extend(properties);
                     self.manager
-                        .call("SetUnitProperties", "sba(sv)", &args, cli_deadline)?;
+                        .call("SetUnitProperties", "sba(sv)", &args, deadline)?;
                 }
             }
-            Err(error) if unconfirmed(&error) || error.kind() == ErrorKind::TimedOut => {
-                return Err(error);
-            }
-            Err(_) => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 // Fail mode prevents an ambiguous lookup error from replacing a unit.
                 let mut args = vec![
                     slice.name.as_str(),
@@ -363,13 +463,10 @@ impl Backend {
                 ];
                 args.extend(properties);
                 args.push("0");
-                self.manager.call(
-                    "StartTransientUnit",
-                    "ssa(sv)a(sa(sv))",
-                    &args,
-                    cli_deadline,
-                )?;
+                self.manager
+                    .call("StartTransientUnit", "ssa(sv)a(sa(sv))", &args, deadline)?;
             }
+            Err(error) => return Err(error),
         }
         loop {
             remaining(deadline)?;
@@ -383,7 +480,7 @@ impl Backend {
 }
 
 impl HostManager {
-    fn discover() -> io::Result<Self> {
+    fn discover(deadline: Instant) -> io::Result<Self> {
         let busctl = [
             "/usr/bin/busctl",
             "/run/current-system/sw/bin/busctl",
@@ -392,7 +489,7 @@ impl HostManager {
         .into_iter()
         .map(Path::new)
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "host busctl not found"))?
+        .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "host busctl not found"))?
         .canonicalize()?;
         let address = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             Ok(address) if !address.is_empty() => address,
@@ -406,12 +503,49 @@ impl HostManager {
             }
             _ => return Err(io::Error::other("invalid explicit user bus address")),
         };
-        Ok(Self { busctl, address })
+        if !address.starts_with("unix:") || address.contains(';') {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "CPU placement requires a single local Unix user bus",
+            ));
+        }
+        let mut manager = Self {
+            busctl,
+            address,
+            destination: DEST.to_owned(),
+        };
+        let reply = manager.busctl(
+            &[
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                "s",
+                DEST,
+            ],
+            deadline - REAP,
+            deadline,
+        )?;
+        let owner = bus_string(&reply, "s")?;
+        if !owner.starts_with(':') || !owner[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "invalid user manager bus owner",
+            ));
+        }
+        manager.destination = owner.to_owned();
+        Ok(manager)
     }
 }
 
 impl Manager for HostManager {
-    fn busctl(&self, args: &[&str], deadline: Instant) -> io::Result<String> {
+    fn busctl(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        reap_deadline: Instant,
+    ) -> io::Result<String> {
         let bus_timeout = format!("--timeout={}us", remaining(deadline)?.as_micros().max(1));
         let mut command = OwnedCommand::new(&self.busctl);
         command
@@ -424,8 +558,18 @@ impl Manager for HostManager {
                 "--allow-interactive-authorization=no",
                 &bus_timeout,
             ])
-            .args(args);
-        String::from_utf8(command.bounded_output(deadline)?)
+            .args(args.iter().enumerate().map(|(i, arg)| {
+                if i == 1 && *arg == DEST {
+                    self.destination.as_str()
+                } else {
+                    *arg
+                }
+            }));
+        let output = command.bounded_output(deadline, reap_deadline)?;
+        if !output.status.success() {
+            return Err(manager_failure(args, &output.stderr));
+        }
+        String::from_utf8(output.stdout)
             .map(|s| s.trim().to_owned())
             .map_err(io::Error::other)
     }
@@ -441,7 +585,7 @@ impl dyn Manager {
     ) -> io::Result<String> {
         let mut args = vec!["call", DEST, SERVICE, MANAGER, method, signature];
         args.extend_from_slice(params);
-        self.busctl(&args, end)
+        self.busctl(&args, end - REAP, end)
             .map_err(|error| context(error, method))
     }
     fn get(
@@ -451,8 +595,117 @@ impl dyn Manager {
         property: &str,
         end: Instant,
     ) -> io::Result<String> {
-        self.busctl(&["get-property", DEST, object, interface, property], end)
+        self.busctl(
+            &["get-property", DEST, object, interface, property],
+            end - REAP,
+            end,
+        )
     }
+}
+
+fn verify_manager_pid(
+    proc: &Path,
+    core: u32,
+    manager_group: &Path,
+    reply: &str,
+    fdinfo: impl Fn(u32) -> io::Result<String>,
+) -> io::Result<()> {
+    let pid = reply
+        .strip_prefix("u ")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| io::Error::other("user manager PID unavailable"))?;
+    let dir = proc.join(pid.to_string());
+    let cmdline = fs::read(dir.join("cmdline"))?;
+    let mut args = cmdline.split(|b| *b == 0);
+    // Corroborate the relative PID with the manager's actual init.scope.
+    if unified(&dir.join("cgroup"))? != manager_group.join("init.scope")
+        || fs::read_to_string(dir.join("comm"))?.trim() != "systemd"
+        || !args
+            .next()
+            .is_some_and(|p| p.ends_with(b"/systemd") || p == b"systemd")
+        || !args.any(|a| a == b"--user")
+    {
+        return Err(io::Error::other(
+            "cannot identify the local user manager PID",
+        ));
+    }
+    // Unlike /proc/<pid>/ns/pid, pidfd fdinfo is available for a non-dumpable
+    // manager. One matching NSpid for both handles proves that the proc mount,
+    // caller and manager all number tasks in the same PID namespace.
+    if !pidfd_in_proc_namespace(&fdinfo(core)?, core)
+        || !pidfd_in_proc_namespace(&fdinfo(pid)?, pid)
+    {
+        return Err(io::Error::other(
+            "cannot confirm core and user manager PID namespaces match",
+        ));
+    }
+    Ok(())
+}
+
+fn pidfd_info(proc: &Path, pid: u32) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let fd = process_guard::pidfd_open(i32::try_from(pid).map_err(io::Error::other)?)?;
+    fs::read_to_string(proc.join("self/fdinfo").join(fd.as_raw_fd().to_string()))
+}
+
+fn pidfd_in_proc_namespace(info: &str, pid: u32) -> bool {
+    ["Pid:", "NSpid:"].into_iter().all(|key| {
+        info.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            == Some(pid)
+    })
+}
+
+fn unsupported(error: io::Error) -> io::Error {
+    io::Error::new(ErrorKind::Unsupported, error)
+}
+
+fn manager_failure(args: &[&str], stderr: &[u8]) -> io::Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    let message = stderr.strip_prefix("Call failed: ").unwrap_or(stderr);
+    let lookup = args.get(4) == Some(&"GetUnit");
+    let kind = if lookup
+        && args
+            .get(6)
+            .is_some_and(|unit| message == format!("Unit {unit} not loaded."))
+    {
+        ErrorKind::NotFound
+    } else if message.ends_with("timed out") || message == "Timeout was reached" {
+        ErrorKind::TimedOut
+    } else if matches!(
+        message,
+        "Access denied"
+            | "Permission denied"
+            | "Operation not permitted"
+            | "Interactive authentication required."
+    ) {
+        ErrorKind::PermissionDenied
+    } else if message.starts_with("Unknown method ")
+        || message.starts_with("Unknown interface ")
+        || message.starts_with("Unknown assignment ")
+        || message.starts_with("Unknown assignment:")
+        || (message.starts_with("Failed to connect to ")
+            && (message.ends_with(": No such file or directory")
+                || message.ends_with(": Connection refused")))
+        || message == "The name org.freedesktop.systemd1 was not provided by any .service files"
+        || (args.get(4) == Some(&"GetNameOwner")
+            && message == "Could not get owner of name 'org.freedesktop.systemd1': no such name")
+    {
+        ErrorKind::Unsupported
+    } else {
+        ErrorKind::Other
+    };
+    io::Error::new(
+        kind,
+        if message.is_empty() {
+            "user manager command failed".to_owned()
+        } else {
+            message.escape_debug().to_string()
+        },
+    )
 }
 
 fn unconfirmed(error: &io::Error) -> bool {

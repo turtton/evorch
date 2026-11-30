@@ -712,6 +712,17 @@ impl JobRegistry {
             })
             .await;
             if waited.is_ok() && jobs.iter().all(|job| !job.running()) {
+                if jobs.iter().any(|job| {
+                    !job.teardown_confirmed()
+                        && job
+                            .ledger
+                            .as_ref()
+                            .is_some_and(|ledger| ledger.child_stats().unconfirmed != 0)
+                }) {
+                    return Err(io_failed(
+                        "shell process teardown is unconfirmed; do not clean up the workspace",
+                    ));
+                }
                 return Ok(());
             }
             for job in &jobs {

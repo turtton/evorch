@@ -5,6 +5,62 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(target_os = "linux")]
+fn note_unconfirmed_prepare<T>(
+    result: std::io::Result<T>,
+    ledger: Option<&crate::SpawnLedger>,
+) -> std::io::Result<T> {
+    result.inspect_err(|error| {
+        if let Some(ledger) = ledger
+            && error
+                .get_ref()
+                .is_some_and(|source| source.is::<process_guard::LaunchCleanupUnconfirmed>())
+        {
+            ledger.record_unconfirmed_unmanaged_cleanup();
+        }
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn unconfirmed_preparation_blocks_reap_without_a_managed_child_or_admission() {
+    let ledger = crate::SpawnLedger::default();
+    ledger.close_fence();
+    assert!(
+        note_unconfirmed_prepare::<()>(Err(std::io::ErrorKind::TimedOut.into()), Some(&ledger))
+            .is_err()
+    );
+    assert!(ledger.reap_all_children().await.is_ok());
+    assert!(
+        note_unconfirmed_prepare::<()>(
+            Err(std::io::Error::other(
+                process_guard::LaunchCleanupUnconfirmed
+            )),
+            Some(&ledger)
+        )
+        .is_err()
+    );
+    assert!(ledger.reap_all_children().await.is_err());
+    assert_eq!(ledger.child_stats().registered, 0);
+    assert_eq!(ledger.child_stats().unconfirmed, 1);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn bounded_management_command_captures_failure_stderr_without_mixing_streams() {
+    use std::time::{Duration, Instant};
+    let shell = std::env::var_os("EVORCH_TEST_SHELL").unwrap_or_else(|| "/bin/sh".into());
+    let mut command = OwnedCommand::new(shell);
+    command.args(["-c", "printf out; printf 'Access denied' >&2; exit 1"]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let output = command
+        .bounded_output(deadline, deadline + Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"out");
+    assert_eq!(output.stderr, b"Access denied");
+}
+
 /// A non-PTY launch. Inherited closed stdio is normalized to /dev/null by
 /// helper startup; explicit pipes/null/files retain their usual semantics.
 ///
@@ -107,13 +163,16 @@ impl OwnedCommand {
     pub(super) fn prepare_shell_cpu(
         &mut self,
         placement: Option<crate::ShellCpuPlacement>,
+        ledger: Option<&crate::SpawnLedger>,
     ) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
-            self.cpu = placement.map(|p| p.prepare()).transpose()?.flatten();
+            self.cpu =
+                note_unconfirmed_prepare(placement.map(|p| p.prepare()).transpose(), ledger)?
+                    .flatten();
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = placement;
+        let _ = (placement, ledger);
         Ok(())
     }
     /// The error std reports at spawn for a NUL in any argument, name or path.
@@ -211,7 +270,11 @@ impl OwnedCommand {
     /// For trusted management commands only. A finite, unregistered launch
     /// cannot take a second admission while a shell already holds the fence.
     #[cfg(target_os = "linux")]
-    pub(crate) fn bounded_output(&self, deadline: std::time::Instant) -> std::io::Result<Vec<u8>> {
+    pub(crate) fn bounded_output(
+        &self,
+        deadline: std::time::Instant,
+        reap_deadline: std::time::Instant,
+    ) -> std::io::Result<std::process::Output> {
         use process_guard::{GuardRuntime, wire};
         use std::{
             io::{self, Read},
@@ -219,41 +282,55 @@ impl OwnedCommand {
             time::Instant,
         };
 
-        let runtime = GuardRuntime::for_library(self.runtime.as_ref())?;
-        let mut child = runtime.spawn_until(
-            &self.launch_spec()?,
-            [Stdio::null(), Stdio::piped(), Stdio::null()],
-            deadline,
-        )?;
-        let result = (|| {
-            let mut pipe = child
-                .take_stdout()
-                .ok_or_else(|| io::Error::other("missing management stdout"))?;
-            let fd = pipe.as_raw_fd();
+        fn nonblocking(fd: i32) -> io::Result<()> {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 return Err(io::Error::last_os_error());
             }
+            Ok(())
+        }
+        let runtime = GuardRuntime::for_library(self.runtime.as_ref())?;
+        let mut child = runtime.spawn_until(
+            &self.launch_spec()?,
+            [Stdio::null(), Stdio::piped(), Stdio::piped()],
+            deadline,
+            reap_deadline,
+        )?;
+        let result = (|| {
+            let mut stdout = child
+                .take_stdout()
+                .ok_or_else(|| io::Error::other("missing management stdout"))?;
+            let mut stderr = child
+                .take_stderr()
+                .ok_or_else(|| io::Error::other("missing management stderr"))?;
+            let fds = [stdout.as_raw_fd(), stderr.as_raw_fd()];
+            for fd in fds {
+                nonblocking(fd)?;
+            }
+            let pipes: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
             child.request_wait()?;
-            let mut data = Vec::new();
-            let mut eof = false;
-            let mut status = None;
+            let mut data = [Vec::new(), Vec::new()];
+            let mut eof = [false; 2];
             let monitor = child.monitor()?;
-            while !eof || status.is_none() {
+            loop {
                 if Instant::now() >= deadline {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                if !eof {
+                let mut read = false;
+                for i in 0..2 {
+                    if eof[i] {
+                        continue;
+                    }
                     let mut buf = [0; 1024];
-                    match pipe.read(&mut buf) {
-                        Ok(0) => eof = true,
+                    match pipes[i].read(&mut buf) {
+                        Ok(0) => eof[i] = true,
                         Ok(n) => {
-                            if data.len() + n > 8192 {
+                            if data[0].len() + data[1].len() + n > 8192 {
                                 return Err(io::Error::other("management output exceeds 8 KiB"));
                             }
-                            data.extend_from_slice(&buf[..n]);
-                            continue;
+                            data[i].extend_from_slice(&buf[..n]);
+                            read = true;
                         }
                         Err(e)
                             if matches!(
@@ -263,40 +340,43 @@ impl OwnedCommand {
                         Err(e) => return Err(e),
                     }
                 }
-                status = child.poll_status()?;
-                if eof && status.is_some() {
-                    break;
+                let status = child.poll_status()?;
+                if let Some(status) = status
+                    && eof == [true; 2]
+                {
+                    let [stdout, stderr] = data;
+                    return Ok(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
                 }
-                wire::poll(
-                    &mut [
-                        wire::fd(if eof { -1 } else { fd }, libc::POLLIN),
-                        wire::fd(
-                            if status.is_some() {
-                                -1
-                            } else {
-                                child.control().as_raw_fd()
-                            },
-                            libc::POLLIN,
-                        ),
-                        wire::fd(
-                            if status.is_some() {
-                                -1
-                            } else {
-                                monitor.as_raw_fd()
-                            },
-                            libc::POLLIN,
-                        ),
-                    ],
-                    Some(deadline),
-                )?;
+                if !read {
+                    wire::poll(
+                        &mut [
+                            wire::fd(if eof[0] { -1 } else { fds[0] }, libc::POLLIN),
+                            wire::fd(if eof[1] { -1 } else { fds[1] }, libc::POLLIN),
+                            wire::fd(
+                                if status.is_some() {
+                                    -1
+                                } else {
+                                    child.control().as_raw_fd()
+                                },
+                                libc::POLLIN,
+                            ),
+                            wire::fd(
+                                if status.is_some() {
+                                    -1
+                                } else {
+                                    monitor.as_raw_fd()
+                                },
+                                libc::POLLIN,
+                            ),
+                        ],
+                        Some(deadline),
+                    )?;
+                }
             }
-            let status = status.expect("management child completed");
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "management command exited: {status}"
-                )));
-            }
-            Ok(data)
         })();
         if result.is_err() {
             let _ = child.force_kill();
@@ -304,8 +384,6 @@ impl OwnedCommand {
                 return Err(io::Error::other(process_guard::LaunchCleanupUnconfirmed));
             }
         }
-        // GuardChild's synchronous Drop joins even if the protocol was lost.
-        drop(child);
         result
     }
     #[cfg(not(target_os = "linux"))]

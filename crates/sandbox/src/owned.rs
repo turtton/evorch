@@ -148,7 +148,7 @@ impl OwnedChild {
         cpu: Option<crate::ShellCpuPlacement>,
     ) -> io::Result<Self> {
         offload(move || {
-            command.prepare_shell_cpu(cpu)?;
+            command.prepare_shell_cpu(cpu, ledger.as_ref())?;
             let admission =
                 SpawnLedger::admit_optional(ledger.as_ref()).map_err(io::Error::from)?;
             Self::spawn_in(&admission, kind, label.as_deref(), &mut command)

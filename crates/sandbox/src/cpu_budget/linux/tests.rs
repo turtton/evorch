@@ -9,6 +9,187 @@ fn cores(count: u32) -> NonZeroU32 {
 }
 
 #[test]
+fn slow_project_resolution_neither_holds_the_shared_lock_nor_repeats_per_root() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager {
+        fs: dir.path().into(),
+        state: Mutex::default(),
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let budget = budget(
+        2,
+        &manager,
+        Arc::new(move |root| {
+            assert_eq!(root, Path::new("/slow"));
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Some(cores(1))
+        }),
+    );
+    std::thread::scope(|scope| {
+        let resolve = scope.spawn(|| budget.prepare(Some(Path::new("/slow"))));
+        entered_rx.recv().unwrap();
+        let free = budget.state.try_lock().is_ok();
+        let plain = free.then(|| budget.prepare(None));
+        release_tx.send(()).unwrap();
+        drop(release_tx);
+        assert!(free);
+        assert!(plain.unwrap().unwrap().is_some());
+        let placed = resolve.join().unwrap().unwrap().unwrap();
+        assert_eq!(placed.project.unwrap().cores, cores(1));
+        assert!(budget.prepare(Some(Path::new("/slow"))).unwrap().is_some());
+    });
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "only one project resolution"
+    );
+}
+
+#[test]
+fn matching_manager_namespace_and_delegation_allow_creating_a_missing_app_slice() {
+    use std::{os::unix::fs::symlink, sync::atomic::AtomicBool};
+    let dir = tempfile::tempdir().unwrap();
+    let proc = dir.path().join("proc-fixture");
+    let core = proc.join("10");
+    let systemd = proc.join("20");
+    let manager = Arc::new(FakeManager {
+        fs: dir.path().join("fs"),
+        state: Mutex::default(),
+    });
+    fs::create_dir_all(&core).unwrap();
+    fs::create_dir_all(&systemd).unwrap();
+    symlink("10", proc.join("self")).unwrap();
+    fs::write(systemd.join("comm"), "systemd\n").unwrap();
+    fs::write(systemd.join("cmdline"), b"systemd\0--user\0").unwrap();
+    fs::write(systemd.join("cgroup"), "0::/manager/init.scope\n").unwrap();
+    fs::write(core.join("cgroup"), "0::/manager\n").unwrap();
+    fs::create_dir_all(manager.fs.join("manager")).unwrap();
+    fs::write(manager.fs.join("manager/cgroup.controllers"), "cpu memory").unwrap();
+    let shared_namespace = AtomicBool::new(false);
+    let discover = || {
+        Backend::discover_at(
+            manager.fs.clone(),
+            &proc,
+            10,
+            manager.clone(),
+            ":1.42",
+            Instant::now() + PREPARE,
+            |pid| {
+                Ok(if pid == 20 && !shared_namespace.load(Ordering::Relaxed) {
+                    "Pid:\t20\nNSpid:\t20\t2\n".into()
+                } else {
+                    format!("Pid:\t{pid}\nNSpid:\t{pid}\n")
+                })
+            },
+        )
+    };
+    let denied = discover().unwrap_err();
+    assert!(permanent(&denied));
+    assert!(denied.to_string().contains("PID namespaces"));
+    shared_namespace.store(true, Ordering::Relaxed);
+    fs::write(systemd.join("cmdline"), b"systemd\0").unwrap();
+    assert!(
+        permanent(&discover().unwrap_err()),
+        "matching ns is not sufficient if PID identity is uncertain"
+    );
+    assert_eq!(manager.state.lock().unwrap().writes, 0);
+    fs::write(systemd.join("cmdline"), b"systemd\0--user\0").unwrap();
+    assert!(!manager.fs.join("manager/app.slice").exists());
+    let backend = discover().unwrap();
+    let slice = Slice::new("app-evorch-test", &backend.app, cores(1));
+    backend
+        .ensure_slice(&slice, &mut HashMap::new(), Instant::now() + PREPARE)
+        .unwrap();
+    assert!(slice.matches(&manager.fs));
+    fs::write(manager.fs.join("manager/cgroup.controllers"), "memory").unwrap();
+    assert!(permanent(&discover().unwrap_err()));
+}
+
+#[test]
+fn pidfd_namespace_coordinates_fail_closed_without_one_matching_pid() {
+    assert!(!pidfd_in_proc_namespace("Pid:\t-1\nNSpid:\t-1", 42));
+    assert!(!pidfd_in_proc_namespace("Pid:\t42\nNSpid:\t42\t1", 42));
+    assert!(!pidfd_in_proc_namespace("Pid:\t42", 42));
+    assert!(!pidfd_in_proc_namespace("Pid:\t123\nNSpid:\t123", 42));
+    assert!(pidfd_in_proc_namespace("Pid:\t42\nNSpid:\t42", 42));
+}
+
+#[test]
+fn permission_refusal_is_cached_but_timeout_and_missing_slice_are_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(FakeManager {
+        fs: dir.path().into(),
+        state: Mutex::default(),
+    });
+    let budget = budget(
+        1,
+        &manager,
+        Arc::new(|_| panic!("must skip resolver on known non-support")),
+    );
+    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::TimedOut);
+    assert!(budget.prepare(None).unwrap().is_none());
+    assert!(!disabled(&budget.capability));
+    let prepared = budget.prepare(None).unwrap().unwrap();
+    assert_eq!(manager.state.lock().unwrap().writes, 2);
+    let parent = prepared.parent;
+    manager.state.lock().unwrap().units.remove(&parent.name);
+    fs::remove_dir_all(under(&manager.fs, &parent.cg)).unwrap();
+    assert!(
+        budget.prepare(None).unwrap().is_some(),
+        "disappeared slice is recreated"
+    );
+    manager.state.lock().unwrap().units.remove(&parent.name);
+    fs::remove_dir_all(under(&manager.fs, &parent.cg)).unwrap();
+    manager.state.lock().unwrap().fail_next_write = Some(ErrorKind::PermissionDenied);
+    assert!(budget.prepare(None).unwrap().is_none());
+    assert!(disabled(&budget.capability));
+    assert!(
+        budget
+            .prepare(Some(Path::new("/unused")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(manager.state.lock().unwrap().writes, 4);
+}
+
+#[test]
+fn only_confirmed_manager_diagnostics_disable_future_write_attempts() {
+    let call = ["call", DEST, SERVICE, MANAGER, "StartTransientUnit"];
+    assert_eq!(
+        manager_failure(&call, b"Call failed: Access denied\n").kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        manager_failure(&call, b"Call failed: Connection timed out\n").kind(),
+        ErrorKind::TimedOut
+    );
+    assert!(!permanent(&manager_failure(
+        &call,
+        b"Call failed: Unit was collected\n"
+    )));
+    let lookup = [
+        "call",
+        DEST,
+        SERVICE,
+        MANAGER,
+        "GetUnit",
+        "s",
+        "fixture.slice",
+    ];
+    assert_eq!(
+        manager_failure(&lookup, b"Call failed: Unit fixture.slice not loaded.\n").kind(),
+        ErrorKind::NotFound
+    );
+    assert!(permanent(&manager_failure(
+        &call,
+        b"Call failed: Unknown method StartTransientUnit\n"
+    )));
+}
+
+#[test]
 fn external_cpu_and_memory_boundaries_exclude_the_common_ancestor() {
     let tree = tempfile::tempdir().unwrap();
     let app = tree.path().join("app.slice");
@@ -58,6 +239,8 @@ struct FakeState {
     creates: usize,
     updates: usize,
     deny_project: bool,
+    writes: usize,
+    fail_next_write: Option<ErrorKind>,
 }
 
 #[derive(Debug)]
@@ -66,7 +249,12 @@ struct FakeManager {
     state: Mutex<FakeState>,
 }
 impl Manager for FakeManager {
-    fn busctl(&self, args: &[&str], _deadline: Instant) -> io::Result<String> {
+    fn busctl(
+        &self,
+        args: &[&str],
+        _deadline: Instant,
+        _reap_deadline: Instant,
+    ) -> io::Result<String> {
         let mut state = self.state.lock().unwrap();
         let to_object = |unit: &str| {
             format!(
@@ -75,6 +263,10 @@ impl Manager for FakeManager {
             )
         };
         if args[0] == "get-property" {
+            if args[2] == SERVICE {
+                assert_eq!(args[4], "ControlGroup");
+                return Ok("s \"/manager\"".to_owned());
+            }
             let unit = state
                 .units
                 .iter()
@@ -88,6 +280,13 @@ impl Manager for FakeManager {
             });
         }
         let name = args[6];
+        if args[4] == "GetConnectionUnixProcessID" {
+            assert_eq!(
+                name, ":1.42",
+                "verify the same owner chosen for manager calls"
+            );
+            return Ok("u 20".to_owned());
+        }
         let set_quota = |path: &Path| {
             let key = args
                 .iter()
@@ -107,12 +306,20 @@ impl Manager for FakeManager {
                 }
             }
             "StartTransientUnit" => {
+                state.writes += 1;
+                if let Some(kind) = state.fail_next_write.take() {
+                    return Err(kind.into());
+                }
                 if name.contains("-p") && state.deny_project {
                     return Err(ErrorKind::PermissionDenied.into());
                 }
                 assert_eq!(args[7], "fail");
                 assert!(!state.units.contains_key(name), "foreign slice overwritten");
-                let mut path = PathBuf::from("/app.slice");
+                let mut path = if self.fs.join("manager").exists() {
+                    PathBuf::from("/manager/app.slice")
+                } else {
+                    PathBuf::from("/app.slice")
+                };
                 if let Some((parent, _)) = name.split_once("-p") {
                     path.push(format!("{parent}.slice"));
                 }
@@ -145,7 +352,7 @@ impl Manager for FakeManager {
 
 fn budget(n: u32, manager: &Arc<FakeManager>, resolve: Arc<ProjectLimit>) -> Budget {
     let budget = Budget::new(&"a".repeat(64), cores(n), resolve);
-    budget.state.lock().unwrap().capability = Some(Ok(Backend {
+    *budget.capability.lock().unwrap() = Some(Ok(Backend {
         manager: manager.clone(),
         fs: manager.fs.clone(),
         app: "/app.slice".into(),

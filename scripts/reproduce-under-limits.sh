@@ -84,10 +84,17 @@ signal_name() { kill -l "$1" 2>/dev/null || printf 'signal %s' "$1"; }
 scope_run() {
     local unit=${1:-} marker=${2:-} stress=${3:-} stress_secs=${4:-}
     local want_cpu=${5:-} want_mem=${6:-} ctl=${7:-}
-    local parent=${8:-} parent_stamp=${9:-} sep=${10:-}
+    local parent="" parent_stamp=""
     local cg d got rc=0 i
-    if [[ $# -lt 11 || $sep != -- ]]; then die "$EX_USAGE" "internal: bad scope-run arguments"; fi
-    shift 10
+    if [[ $# -lt 9 ]]; then die "$EX_USAGE" "internal: bad scope-run arguments"; fi
+    shift 7
+    if [[ $1 == --bound-slice ]]; then
+        [[ $# -ge 5 && $2 == /* && -n $3 ]] || die "$EX_USAGE" "internal: bad bound slice"
+        parent=$2 parent_stamp=$3
+        shift 3
+    fi
+    [[ $# -ge 2 && $1 == -- ]] || die "$EX_USAGE" "internal: bad scope-run arguments"
+    shift
     [[ $unit =~ ^evorch-repro-[0-9]+-[0-9a-f]{12}-[0-9]+$ ]] || die "$EX_USAGE" "internal: bad unit name"
     [[ $marker == /* ]] || die "$EX_USAGE" "internal: marker must be an absolute path"
     [[ $stress =~ ^[0-9]{1,3}$ ]] || die "$EX_USAGE" "internal: bad stressor count"
@@ -428,7 +435,11 @@ run_once() {
     marker="$scratch/started-$index"
     rm -f -- "$marker"
     inner=("$BASH" "$SCRIPT_PATH" --internal-scope-run "$unit" "$marker" "$stress" "$((timeout_secs + 30))" \
-        "$expected_cpu" "$mem_bytes" "$systemctl" "$slice_cg" "$slice_stamp" -- "$@")
+        "$expected_cpu" "$mem_bytes" "$systemctl")
+    if [[ -n $slice_cg ]]; then
+        inner+=(--bound-slice "$slice_cg" "$slice_stamp")
+    fi
+    inner+=(-- "$@")
     start=$(now_ms)
     deadline_ms=$((start + timeout_secs * 1000))
     "$systemd_run" "${scope_args[@]}" --unit="$unit" \

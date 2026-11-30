@@ -97,7 +97,7 @@ mod client {
     #[derive(Default)]
     struct Startup<'a> {
         control: Option<LaunchControl<'a>>,
-        deadline: Option<Instant>,
+        deadlines: Option<(Instant, Instant)>,
         before_commit: Option<&'a BeforeCommit<'a>>,
     }
 
@@ -149,19 +149,20 @@ mod client {
         pub fn spawn(&self, spec: &LaunchSpec, stdio: [Stdio; 3]) -> io::Result<GuardChild> {
             self.spawn_inner(spec, stdio, LaunchMode::Direct, Startup::default())
         }
-        /// Tighten startup and ExecOk deadlines for a bounded management child.
+        /// Tighten startup/ExecOk and the absolute reap deadline of a management child.
         pub fn spawn_until(
             &self,
             spec: &LaunchSpec,
             stdio: [Stdio; 3],
             deadline: Instant,
+            reap_deadline: Instant,
         ) -> io::Result<GuardChild> {
             self.spawn_inner(
                 spec,
                 stdio,
                 LaunchMode::Direct,
                 Startup {
-                    deadline: Some(deadline),
+                    deadlines: Some((deadline.min(reap_deadline), reap_deadline)),
                     ..Startup::default()
                 },
             )
@@ -241,8 +242,9 @@ mod client {
             let start = Instant::now();
             let default_deadline = start + Duration::from_secs(5);
             let deadline = startup
-                .deadline
-                .map_or(default_deadline, |d| d.min(default_deadline));
+                .deadlines
+                .map_or(default_deadline, |(d, _)| d.min(default_deadline));
+            let reap_deadline = startup.deadlines.map(|(_, end)| end);
             if start >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -306,6 +308,7 @@ mod client {
                 if kind == Kind::SpawnError {
                     return Err(io::Error::from_raw_os_error(wire::integer(&p)?));
                 }
+                let ready = Instant::now();
                 if kind != Kind::Ready || !p.is_empty() {
                     return Err(wire::invalid("guard Ready expected"));
                 }
@@ -315,7 +318,7 @@ mod client {
                         pidfd: pidfd.as_fd(),
                     };
                     ready_helper.live_pid()?;
-                    place(ready_helper, Instant::now(), deadline)?;
+                    place(ready_helper, ready, deadline)?;
                     ReadyHelper {
                         pid: helper.id(),
                         pidfd: pidfd.as_fd(),
@@ -341,17 +344,21 @@ mod client {
                     &mut stream,
                     &mut decoder,
                     pidfd.as_raw_fd(),
-                    startup.deadline.map(|_| deadline),
+                    reap_deadline.map(|_| deadline),
                     abort,
                 ) {
                     Err(error)
                         if (error.kind() == io::ErrorKind::Interrupted
                             && startup.control.is_some())
                             || (error.kind() == io::ErrorKind::TimedOut
-                                && startup.deadline.is_some()) =>
+                                && reap_deadline.is_some()) =>
                     {
-                        progress =
-                            abort_committed_launch(&mut stream, &mut decoder, pidfd.as_raw_fd())?;
+                        progress = abort_committed_launch(
+                            &mut stream,
+                            &mut decoder,
+                            pidfd.as_raw_fd(),
+                            reap_deadline,
+                        )?;
                         return Err(error);
                     }
                     other => other?,
@@ -386,12 +393,13 @@ mod client {
                     final_status: None,
                     wait_requested: false,
                     write_closed: false,
+                    reap_deadline,
                 }),
                 Err(e) => {
                     if matches!(progress, LaunchProgress::BeforeCommit) {
                         let _ = helper.kill();
                     }
-                    let joined = helper.wait();
+                    let joined = helper.wait_until(reap_deadline);
                     // A well-formed SpawnError by itself does not guarantee
                     // reap: the guard can send it before reaping a failed exec.
                     let confirmed = match progress {
@@ -401,7 +409,7 @@ mod client {
                         LaunchProgress::Reaped => joined.is_ok(),
                     };
                     if (startup.control.is_some()
-                        || startup.deadline.is_some()
+                        || reap_deadline.is_some()
                         || startup.before_commit.is_some())
                         && !confirmed
                     {
@@ -417,12 +425,13 @@ mod client {
         stream: &mut UnixStream,
         decoder: &mut Decoder,
         pidfd: i32,
+        deadline: Option<Instant>,
     ) -> io::Result<LaunchProgress> {
         // The guard treats a write half-close as force, including before
         // setsid/exec. Keep the read half open for its reap receipt.
         stream.shutdown(Shutdown::Write)?;
         loop {
-            let (kind, payload) = wire::receive(stream, decoder, pidfd, None)?;
+            let (kind, payload) = wire::receive(stream, decoder, pidfd, deadline)?;
             wire::integer(&payload)?;
             match kind {
                 Kind::FinalStatus => return Ok(LaunchProgress::Reaped),
@@ -543,6 +552,7 @@ mod client {
         final_status: Option<i32>,
         wait_requested: bool,
         write_closed: bool,
+        reap_deadline: Option<Instant>,
     }
     impl GuardChild {
         pub fn id(&self) -> u32 {
@@ -585,7 +595,7 @@ mod client {
                 &mut self.stream,
                 &mut self.decoder,
                 self.pidfd.as_raw_fd(),
-                None,
+                self.reap_deadline,
             )
             .map_err(|e| io::Error::new(e.kind(), format!("GuardLost: {e}")))?;
             self.record(k, p)
@@ -595,7 +605,7 @@ mod client {
                 Kind::RootExited => self.root = Some(wire::integer(&p)?),
                 Kind::FinalStatus => {
                     let s = wire::integer(&p)?;
-                    if !self.helper.wait()? {
+                    if !self.helper.wait_until(self.reap_deadline)? {
                         return Err(wire::invalid("GuardLost: abnormal helper status"));
                     }
                     self.root = Some(s);
@@ -713,7 +723,7 @@ mod client {
         fn drop(&mut self) {
             if self.final_status.is_none() {
                 let _ = self.stream.shutdown(Shutdown::Write);
-                let _ = self.helper.wait();
+                let _ = self.helper.wait_until(self.reap_deadline);
             }
         }
     }
@@ -723,6 +733,19 @@ mod client {
         use super::*;
         use std::io::Read;
         use std::process::{Child, Command};
+
+        #[test]
+        fn launch_abort_still_requests_retirement_but_does_not_wait_past_reap_deadline() {
+            let (mut caller, mut helper) = UnixStream::pair().unwrap();
+            caller.set_nonblocking(true).unwrap();
+            let pidfd = pidfd_open(std::process::id() as i32).unwrap();
+            let mut decoder = Decoder::default();
+            assert!(matches!(
+                abort_committed_launch(&mut caller, &mut decoder, pidfd.as_raw_fd(), Some(Instant::now())),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut
+            ));
+            assert_eq!(helper.read(&mut [0]).unwrap(), 0, "retirement half-close");
+        }
 
         // A connection from this process is never the helper unless the expected
         // pid is this process, so a live bystander stands in for the helper.
