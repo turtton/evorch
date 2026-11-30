@@ -1068,3 +1068,211 @@ async fn mcp_server_added_after_start_reaches_only_a_later_background_child() {
         server_added_after_children_started(subscription, true).await;
     }
 }
+
+/// The real `delegate` tool with `background: true`, which is the entry the model
+/// uses; the other background scenario creates its children through the runtime API.
+fn delegate_background_worker(prompt: &str) -> Step {
+    call_with(
+        "delegate",
+        json!({"target":{"role":"worker"},"prompt":prompt,"background":true,"interactive":true}),
+    )
+}
+
+/// Text of the first user message, which is a run's prompt and so names its run.
+fn first_user_message(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap_or_else(|| panic!("no user message in {request}"))
+        .to_string()
+}
+
+/// Waits until `parent` and the one run that is neither `parent` nor `known` have
+/// each completed a turn; the two requests that follow a background `delegate` call
+/// are issued concurrently, so neither run's turn is known to end first.
+async fn parent_and_new_child_turns_completed(
+    receiver: &mut event_bus::EventReceiver,
+    parent: RunId,
+    known: &str,
+) -> Vec<Event> {
+    let parent = parent.to_string();
+    let (mut parent_turn, mut child_turn) = (false, false);
+    let mut events = vec![];
+    while !(parent_turn && child_turn) {
+        let event = receiver.recv().await.unwrap();
+        match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { run_id, .. }) => {
+                if *run_id == parent {
+                    parent_turn = true;
+                } else if run_id != known {
+                    child_turn = true;
+                }
+            }
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                ..
+            }) => {
+                assert!(
+                    !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
+                    "unexpected terminal event {event:?}"
+                );
+                if *to == AgentRunPhase::Done && *run_id != parent && run_id != known {
+                    child_turn = true;
+                }
+            }
+            _ => {}
+        }
+        events.push(event);
+    }
+    events
+}
+
+async fn server_added_before_a_background_delegate_call(subscription: bool) {
+    let project = Project::without_server();
+    let provider = Provider::new(subscription).await;
+    let mut h = harness(&project, &delegating_configuration(&provider));
+    let parent_config = RunConfig {
+        interactive: true,
+        keep_alive: true,
+        ..Default::default()
+    };
+    // The parent and a first child, kept alive, start before any server exists.
+    provider.enqueue(vec![answer()]);
+    let parent = h
+        .runtime
+        .delegate_background(Role::Orchestrator, GOAL.into(), parent_config);
+    let mut events = turn_completed(&mut h.receiver, parent).await;
+    provider.enqueue(vec![answer()]);
+    let first = h
+        .runtime
+        .delegate_background_as_child(parent, Role::Worker, "first child", authority())
+        .unwrap();
+    events.extend(turn_completed(&mut h.receiver, first).await);
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
+
+    project.add_and_approve_server();
+    provider.enqueue(vec![answer()]);
+    h.runtime
+        .send_message(first, "Continue after the server was added".into())
+        .unwrap();
+    events.extend(turn_completed(&mut h.receiver, first).await);
+    assert_eq!(provider.requests().len(), 3);
+
+    // The parent delegates through the tool. Right after the call returns, the parent
+    // and the new child each issue one request from one shared script, so both are
+    // plain answers and the requests are told apart by their prompt, not by order.
+    provider.enqueue(vec![
+        delegate_background_worker("second child"),
+        answer(),
+        answer(),
+    ]);
+    h.runtime
+        .send_message(parent, "Delegate to a new child".into())
+        .unwrap();
+    let first_id = first.to_string();
+    events.extend(parent_and_new_child_turns_completed(&mut h.receiver, parent, &first_id).await);
+    provider.assert_drained();
+
+    let requests = provider.requests();
+    let parent_id = parent.to_string();
+    let (mut parent_requests, mut first_requests, mut second_requests) = (vec![], vec![], vec![]);
+    for request in &requests {
+        let prompt = first_user_message(request);
+        let group = if prompt.contains(GOAL) {
+            &mut parent_requests
+        } else if prompt.contains("first child") {
+            &mut first_requests
+        } else {
+            assert!(prompt.contains("second child"), "{prompt}");
+            &mut second_requests
+        };
+        group.push(request);
+    }
+    // The parent: its start, the delegating request and the one after the tool result.
+    // Each Worker: its start, and for the first one the turn after the addition.
+    assert_eq!(
+        (
+            parent_requests.len(),
+            first_requests.len(),
+            second_requests.len()
+        ),
+        (3, 2, 1)
+    );
+    let second = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                run_id: Some(run),
+                ..
+            }) if *run != parent_id && *run != first_id => Some(run.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(second.len(), 1, "{second:?}");
+
+    // The parent and the first Worker never offer the server; every request of each
+    // only appends to its run's previous one, with tools and settings unchanged.
+    for (run, run_requests) in [(&parent_id, &parent_requests), (&first_id, &first_requests)] {
+        for request in run_requests {
+            assert!(external_tools(&provider, request).is_empty());
+        }
+        for pair in run_requests.windows(2) {
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            assert_append_only(provider.protocol(), pair[0], pair[1]).unwrap();
+        }
+        assert_usage_reuse_of(&events, run, run_requests.len());
+    }
+    assert!(
+        parent_requests[1]["messages"]
+            .to_string()
+            .contains("Delegate to a new child")
+    );
+    assert!(
+        wire_tool_names(&provider, parent_requests[0]).contains(&provider.tool_name("delegate"))
+    );
+    // The tool call and its result, carrying the new run's id, were appended to the
+    // parent's history.
+    assert_eq!(
+        wire_called_names(&provider, parent_requests[2]),
+        [provider.tool_name("delegate")]
+    );
+    assert!(
+        parent_requests[2]["messages"]
+            .to_string()
+            .contains(&second[0])
+    );
+
+    // Only the Worker created by that call offers the three tools.
+    let prefixes = [provider.tool_name("mcp__"), provider.tool_name("mcp_h__")];
+    let mut offered = wire_tool_names(&provider, second_requests[0])
+        .into_iter()
+        .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        .collect::<Vec<_>>();
+    offered.sort();
+    let mut expected = [
+        provider.tool_name("mcp__fixture__zebra"),
+        provider.tool_name(READ),
+        provider.tool_name(&hashed_name()),
+    ]
+    .to_vec();
+    expected.sort();
+    assert_eq!(offered, expected);
+    assert_ne!(second_requests[0]["tools"], first_requests[0]["tools"]);
+    assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
+
+    stop(&mut h, second[0].parse().unwrap()).await;
+    stop(&mut h, first).await;
+    stop(&mut h, parent).await;
+}
+
+#[tokio::test]
+async fn mcp_server_added_after_start_reaches_only_a_child_of_a_background_delegate_call() {
+    for subscription in [false, true] {
+        server_added_before_a_background_delegate_call(subscription).await;
+    }
+}
