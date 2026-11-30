@@ -56,10 +56,32 @@ impl HandoffDescription {
         protocol: u32,
         tool_catalog: String,
     ) -> io::Result<Self> {
+        Self::for_running_with_verified_identity(
+            running_elf_identity()?,
+            handoff_format,
+            restart_format,
+            snapshot_format,
+            schema,
+            protocol,
+            tool_catalog,
+        )
+    }
+
+    /// When entry has already measured the running ELF, reuse its verified
+    /// whole-file identity (`sha256:<hex>`) instead of hashing it again.
+    pub fn for_running_with_verified_identity(
+        build_identity: String,
+        handoff_format: u32,
+        restart_format: u32,
+        snapshot_format: u32,
+        schema: SchemaRange,
+        protocol: u32,
+        tool_catalog: String,
+    ) -> io::Result<Self> {
         Ok(Self {
             version: 2,
             elf_path: std::env::current_exe()?,
-            build_identity: running_elf_identity()?,
+            build_identity,
             handoff_format,
             restart_format,
             snapshot_format,
