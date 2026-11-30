@@ -56,6 +56,10 @@ fn family_identity(family: &FamilyView) -> FamilyIdentity {
 /// How many detail queries may wait for an answer at once.
 const DETAILS_IN_FLIGHT: usize = 16;
 
+/// How many times a read the core refused as `Busy` (the shared sidebar is being saved)
+/// is asked again by itself before the refusal is shown.
+const MAX_BUSY_RETRIES: u8 = 5;
+
 /// What the user asked for on a thread, to be sent once its revision is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
@@ -259,6 +263,8 @@ pub struct WorkspaceFeature {
     /// out of date or NotFound before, takes its turn in the same round.
     detail_cursor: Option<String>,
     refetch_access: BTreeSet<String>,
+    /// How often each read was asked again after a `Busy` refusal, until it is answered.
+    busy_retries: BTreeMap<String, u8>,
     /// What the lanes feature can offer in a lane thread's menu; `None` while it cannot.
     lane_menu: Option<super::lanes::LaneMenu>,
     /// What the pull requests feature shows in the rows and menus; `None` while it cannot.
@@ -688,6 +694,11 @@ impl WorkspaceFeature {
         let Some(what) = self.inflight.remove(&tag) else {
             return;
         };
+        if matches!(reply, FeatureReply::Query(Ok(_)))
+            && let Some(key) = busy_retry_key(&what)
+        {
+            self.busy_retries.remove(&key);
+        }
         if matches!(what, Inflight::Detail(_))
             && self
                 .detail_generations
@@ -875,7 +886,45 @@ impl WorkspaceFeature {
         }
     }
 
+    /// A read the core refused as `Busy` is only asked again, a few times: the refusal
+    /// says the sidebar is being saved and to read it again, so it is not an error to show.
+    /// A command is never here: it is not sent again, and its refusal is shown.
+    fn retry_busy_read(&mut self, what: &Inflight, error: &FeatureError) -> bool {
+        use workbench_protocol::errors::{ErrorCode, RetryAdvice};
+        let Some(key) = busy_retry_key(what) else {
+            return false;
+        };
+        if error.code != Some(ErrorCode::Busy)
+            || error.outcome_unknown
+            || !matches!(error.retry, None | Some(RetryAdvice::SameRequest))
+        {
+            return false;
+        }
+        let retries = self.busy_retries.entry(key).or_insert(0);
+        if *retries >= MAX_BUSY_RETRIES {
+            return false;
+        }
+        *retries += 1;
+        match what {
+            Inflight::Families => {
+                self.family_pages.clear();
+                self.request_families(PageRequest::default());
+            }
+            Inflight::Projects => {
+                self.project_pages.clear();
+                self.request_projects(PageRequest::default());
+            }
+            Inflight::Access(project) => self.want_access(project),
+            Inflight::Detail(thread) => self.want_detail(thread),
+            _ => return false,
+        }
+        true
+    }
+
     fn failed(&mut self, what: &Inflight, error: &FeatureError) {
+        if self.retry_busy_read(what, error) {
+            return;
+        }
         if let Inflight::Detail(thread) = what
             && error.code == Some(workbench_protocol::errors::ErrorCode::NotFound)
         {
@@ -921,6 +970,17 @@ impl WorkspaceFeature {
     }
 }
 
+/// The reads of the sidebar's own document, which a `Busy` refusal may be retried for.
+fn busy_retry_key(what: &Inflight) -> Option<String> {
+    match what {
+        Inflight::Families => Some("families".into()),
+        Inflight::Projects => Some("projects".into()),
+        Inflight::Access(project) => Some(format!("access:{project}")),
+        Inflight::Detail(thread) => Some(format!("detail:{thread}")),
+        _ => None,
+    }
+}
+
 fn rejection_text(rejection: &WorkspaceRejection) -> String {
     match rejection {
         WorkspaceRejection::Conflict { .. } => {
@@ -962,6 +1022,7 @@ impl Feature for WorkspaceFeature {
         self.forget_skills();
         self.refetch_details.clear();
         self.refetch_access.clear();
+        self.busy_retries.clear();
         // Replies can queue reads between frames. Keep those not-yet-sent
         // requests with their tags, otherwise want_detail/want_access would
         // wait forever for a request discarded here. A command in this outbox
@@ -1175,6 +1236,162 @@ mod tests {
             [Outgoing::Command(tag, Command::Workspace(command))] => (*tag, command.clone()),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn busy() -> FeatureError {
+        FeatureError::new("the shared sidebar is being saved; read it again")
+            .with_code(workbench_protocol::errors::ErrorCode::Busy)
+            .with_retry(workbench_protocol::errors::RetryAdvice::SameRequest)
+    }
+
+    fn query_kinds(outbox: &[Outgoing]) -> Vec<(u64, &'static str)> {
+        outbox
+            .iter()
+            .map(|out| match out {
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetProjectAccess(_))) => {
+                    (*tag, "access")
+                }
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListFamilies(_))) => {
+                    (*tag, "families")
+                }
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::ListProjects(_))) => {
+                    (*tag, "projects")
+                }
+                Outgoing::Query(tag, Query::Workspace(WorkspaceQuery::GetThreadDetail(_))) => {
+                    (*tag, "detail")
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    // Given: a project whose settings were saved while the core still holds the sidebar
+    // When: the reads that follow the save (access, families, projects, a detail) are
+    //       refused as Busy and then answered
+    // Then: each is asked again, no error is shown, the confirmation stays and the saved
+    //       command is not sent again
+    #[test]
+    fn a_busy_read_after_saving_project_settings_is_read_again_without_an_error() {
+        let mut feature = WorkspaceFeature::default();
+        feature.want_detail("t1");
+        let first_detail = query_kinds(&feature.take_outbox())[0].0;
+        feature.on_reply(first_detail, detail_reply(detail("t1", 1, "t1")));
+        feature.ask_project(
+            "p",
+            ProjectIntent::AddDirectory {
+                path: "/data".into(),
+                trust: TrustLevel::Approved,
+            },
+        );
+        let outbox = feature.take_outbox();
+        feature.on_reply(query_kinds(&outbox)[0].0, access_reply(9));
+        let (tag, _) = only_command(feature.take_outbox());
+        feature.on_reply(tag, command_reply(applied(true)));
+        assert_eq!(
+            feature.confirmation(),
+            Some("the project settings were saved")
+        );
+
+        // The access read the save asks for, and the lists the change asks for.
+        feature.refresh_if_stale();
+        let first = feature.take_outbox();
+        let kinds: Vec<_> = query_kinds(&first).iter().map(|(_, kind)| *kind).collect();
+        assert_eq!(kinds, ["access", "families", "projects"]);
+        for (tag, _) in query_kinds(&first) {
+            feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+        }
+        assert!(feature.notice().is_none(), "{:?}", feature.notice());
+        assert_eq!(
+            feature.confirmation(),
+            Some("the project settings were saved")
+        );
+        let again = feature.take_outbox();
+        let kinds: Vec<_> = query_kinds(&again).iter().map(|(_, kind)| *kind).collect();
+        assert_eq!(kinds, ["access", "families", "projects"]);
+
+        // A detail the lists made out of date is read again as well.
+        feature.refetch_details.insert("t1".into());
+        feature.want_detail("t1");
+        let detail_tag = query_kinds(&feature.take_outbox())[0].0;
+        feature.on_reply(detail_tag, FeatureReply::Query(Err(busy())));
+        assert!(feature.notice().is_none());
+        let detail_again = feature.take_outbox();
+        assert_eq!(query_kinds(&detail_again)[0].1, "detail");
+
+        // Answered, the reads settle and nothing was sent but reads.
+        for (tag, kind) in query_kinds(&again) {
+            let reply = match kind {
+                "access" => access_reply(10),
+                "families" => families(vec![family("t1", 1, 1)]),
+                _ => {
+                    FeatureReply::Query(Ok(QueryReply::Workspace(WorkspaceReply::Projects(Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                        snapshot_revision: Revision(1),
+                    }))))
+                }
+            };
+            feature.on_reply(tag, reply);
+        }
+        feature.on_reply(
+            query_kinds(&detail_again)[0].0,
+            detail_reply(detail("t1", 2, "t1")),
+        );
+        assert!(feature.notice().is_none());
+        assert!(
+            feature
+                .take_outbox()
+                .iter()
+                .all(|out| matches!(out, Outgoing::Query(..))),
+            "no command is sent again"
+        );
+        assert_eq!(feature.model().access["p"].revision, Revision(10));
+    }
+
+    // Given: a read the core keeps refusing as Busy
+    // When: it is asked again as often as allowed and refused once more
+    // Then: the refusal is shown at last and nothing is asked again
+    #[test]
+    fn a_read_that_stays_busy_is_asked_again_a_few_times_and_then_shown() {
+        let mut feature = WorkspaceFeature::default();
+        feature.want_access("p");
+        let mut tag = query_kinds(&feature.take_outbox())[0].0;
+        for _ in 0..MAX_BUSY_RETRIES {
+            feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+            assert!(feature.notice().is_none());
+            let outbox = feature.take_outbox();
+            assert_eq!(query_kinds(&outbox).len(), 1);
+            tag = query_kinds(&outbox)[0].0;
+        }
+        feature.on_reply(tag, FeatureReply::Query(Err(busy())));
+        assert_eq!(
+            feature.notice(),
+            Some("the shared sidebar is being saved; read it again")
+        );
+        assert!(feature.take_outbox().is_empty());
+    }
+
+    // Given: a project command the core refused as Busy
+    // When: the refusal arrives
+    // Then: it is shown and the command is not sent again
+    #[test]
+    fn a_busy_command_is_shown_and_never_sent_again() {
+        let mut feature = WorkspaceFeature::default();
+        feature.ask_project("p", ProjectIntent::Rename("renamed".into()));
+        let tag = query_kinds(&feature.take_outbox())[0].0;
+        feature.on_reply(tag, access_reply(9));
+        let (tag, _) = only_command(feature.take_outbox());
+        feature.on_reply(tag, FeatureReply::Command(Err(busy())));
+        assert_eq!(
+            feature.notice(),
+            Some("the shared sidebar is being saved; read it again")
+        );
+        assert!(
+            feature
+                .take_outbox()
+                .iter()
+                .all(|out| matches!(out, Outgoing::Query(..)))
+        );
     }
 
     #[test]
