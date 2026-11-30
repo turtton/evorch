@@ -1069,7 +1069,9 @@ jobs:
       - name: Run agent browser test
         env:
           CARGO_TARGET_DIR: target/ci-shared
-        run: scripts/guard-cargo.sh run -p browser --test agent_chromium --test agent_observation --run-ignored only --success-output immediate --no-tests fail
+        # Each test can start a separate Chromium. Competing cold starts can
+        # miss the product's 20s endpoint deadline on a slow runner (#940).
+        run: scripts/guard-cargo.sh run -p browser --test agent_chromium --test agent_observation --run-ignored only --test-threads 1 --success-output immediate --no-tests fail
       - name: Run the host observation source lifecycle against Chromium
         env:
           CARGO_TARGET_DIR: target/ci-shared
