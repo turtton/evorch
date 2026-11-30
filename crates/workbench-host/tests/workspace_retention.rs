@@ -77,6 +77,7 @@ fn statuses_follow_the_family_state_of_the_sidebar_without_any_client() {
         .sidebar
         .set_family_archived(&ThreadId::new("old"), true, long_ago)
         .unwrap();
+    // Pinning an archived thread restores it, so a pin never sits on an archive.
     f.document
         .sidebar
         .set_family_archived(&ThreadId::new("pinned"), true, long_ago)
@@ -96,11 +97,49 @@ fn statuses_follow_the_family_state_of_the_sidebar_without_any_client() {
         "an archived thread older than the period is on its way out: {:?}",
         of("old")
     );
-    assert_eq!(
-        of("pinned"),
-        &RetentionState::Blocked {
-            block: RetentionBlock::Pinned
-        }
+    assert_eq!(of("pinned"), &RetentionState::NotArchived);
+}
+
+#[test]
+fn an_archived_lane_of_a_pinned_lead_is_not_held_back_by_the_leads_pin() {
+    use workspace_state::{LaneCloseArchive, LaneLink, LanePolicy};
+    let mut f = fixture(7, &["lead", "lane"]);
+    f.document
+        .sidebar
+        .set_family_pinned(&ThreadId::new("lead"), true)
+        .unwrap();
+    f.document
+        .sidebar
+        .apply_lane_link(
+            &ThreadId::new("lane"),
+            LaneLink {
+                lane_id: "lane-1".into(),
+                origin_thread_id: ThreadId::new("lead"),
+                lead_thread_id: Some(ThreadId::new("lead")),
+                policy: LanePolicy::Attached,
+                management_revision: 1,
+                detached_since_management_revision: None,
+                close_archive: Some(LaneCloseArchive {
+                    close_id: "close-1".into(),
+                    at_ns: 1_000_000_000,
+                }),
+            },
+        )
+        .unwrap();
+    f.document.sidebar.settle_effective_archive(&|_| 0).unwrap();
+
+    let states = states(&f, 20_000);
+    let of = |id: &str| &states.iter().find(|(thread, _)| thread == id).unwrap().1;
+    assert_eq!(of("lead"), &RetentionState::NotArchived);
+    assert!(
+        !matches!(
+            of("lane"),
+            RetentionState::Blocked {
+                block: RetentionBlock::Pinned
+            } | RetentionState::NotArchived
+        ),
+        "the lane is archived and its own state decides: {:?}",
+        of("lane")
     );
 }
 

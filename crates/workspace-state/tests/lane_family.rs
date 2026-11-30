@@ -101,7 +101,8 @@ fn close_overlay_composes_with_manual_archive_and_persists_its_independent_revis
         let effective = sidebar.resolve_effective_states();
         for name in ["lane", "child", "grandchild"] {
             let state = &effective[&id(name)];
-            assert!(state.archived && state.pinned);
+            // The lead's family pin is not projected onto an archived thread.
+            assert!(state.archived && !state.pinned);
             assert_eq!(state.archived_at, Some(if manual_first { 7 } else { 11 }));
         }
         assert_eq!(effective[&id("lead")], family[&id("lead")]);
@@ -157,14 +158,19 @@ fn a_managed_lane_joins_the_family_of_its_lead_and_follows_its_pin_and_archive()
         .apply_lane_link(&id("lane"), link(Some("lead"), LanePolicy::Attached, 1))
         .unwrap();
 
-    // When: the lead's family is pinned and archived
+    // When: the lead's family is pinned
     sidebar.set_family_pinned(&id("lead"), true).unwrap();
+
+    // Then: the lane belongs to that family and reads its pin
+    assert_eq!(sidebar.family_key(&id("lane")).unwrap(), id("lead"));
+    assert!(lane_of(&sidebar, "lane").pinned && !lane_of(&sidebar, "lane").archived);
+
+    // When: the family is archived, which drops the pin
     sidebar.set_family_archived(&id("lead"), true, 100).unwrap();
 
-    // Then: the lane belongs to that family and reads its state
-    assert_eq!(sidebar.family_key(&id("lane")).unwrap(), id("lead"));
+    // Then: the lane reads the archive and no pin
     let lane = lane_of(&sidebar, "lane");
-    assert!(lane.pinned && lane.archived);
+    assert!(lane.archived && !lane.pinned);
     assert!(!lane_of(&sidebar, "other").archived);
 }
 
@@ -347,7 +353,7 @@ fn each_detach_resets_state_but_a_repeated_link_keeps_edits_in_the_same_epoch() 
     let reloaded =
         workspace_state::sidebar_from_json(&workspace_state::sidebar_to_json(&current).unwrap())
             .unwrap();
-    assert!(lane_of(&reloaded, "lane").pinned);
+    assert!(!lane_of(&reloaded, "lane").pinned);
     assert!(lane_of(&reloaded, "lane").archived);
     assert_eq!(lane_of(&reloaded, "lane").archived_at, Some(300));
     current
@@ -430,4 +436,56 @@ fn drops_are_typed_and_rejected_for_each_invalid_destination_and_family_state() 
         assert_eq!(changed.validate_lane_drop(&intent), Err(expected));
         assert!(!expected.to_string().is_empty());
     }
+}
+
+#[test]
+fn a_closed_lane_does_not_carry_its_leads_pin_and_gets_it_back_when_reopened() {
+    // Given: a pinned lead with an attached lane, and a close that archives the lane
+    let dir = tempfile::tempdir().unwrap();
+    let mut sidebar = sidebar(&dir);
+    let managed = link(Some("lead"), LanePolicy::Attached, 1);
+    sidebar
+        .apply_lane_link(&id("lane"), managed.clone())
+        .unwrap();
+    sidebar.set_family_pinned(&id("lead"), true).unwrap();
+    let closed = LaneLink {
+        close_archive: Some(workspace_state::LaneCloseArchive {
+            close_id: "close".into(),
+            at_ns: 11_000_000_456,
+        }),
+        ..managed.clone()
+    };
+    sidebar.apply_lane_link(&id("lane"), closed).unwrap();
+
+    // When: the close is settled
+    sidebar.settle_effective_archive(&|_| 0).unwrap();
+
+    // Then: the lane is archived and not pinned; the lead's family keeps its pin
+    let family = sidebar.resolve_states();
+    let effective = sidebar.resolve_effective_states();
+    assert!(family[&id("lane")].pinned && !family[&id("lane")].archived);
+    assert!(effective[&id("lane")].archived && !effective[&id("lane")].pinned);
+    assert!(lane_of(&sidebar, "lane").archived && !lane_of(&sidebar, "lane").pinned);
+    assert!(lane_of(&sidebar, "lead").pinned && !lane_of(&sidebar, "lead").archived);
+    // And: the projected pin series moved past the family's, so the drop is not ignored
+    let dropped = effective[&id("lane")].pin_revision;
+    assert!(dropped > family[&id("lane")].pin_revision);
+    assert_eq!(
+        effective[&id("lead")].pin_revision,
+        family[&id("lead")].pin_revision
+    );
+    // And: reading that projection back raises nothing
+    let projected =
+        |thread: &ThreadId| (0, sidebar.resolve_effective_states()[thread].pin_revision);
+    assert_eq!(sidebar.clone().raise_family_revisions(&projected, false), 0);
+
+    // When: the lane is reopened (the close is no longer current)
+    sidebar.apply_lane_link(&id("lane"), managed).unwrap();
+    sidebar.settle_effective_archive(&|_| 0).unwrap();
+
+    // Then: the pin comes back on a newer series than the one that dropped it
+    let reopened = sidebar.resolve_effective_states();
+    assert!(!reopened[&id("lane")].archived && reopened[&id("lane")].pinned);
+    assert!(reopened[&id("lane")].pin_revision > dropped);
+    assert!(lane_of(&sidebar, "lane").pinned && !lane_of(&sidebar, "lane").archived);
 }

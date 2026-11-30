@@ -410,6 +410,18 @@ fn set_pinned(root: &test_socket_dir::SplitDir, core: &BootstrappedHost, pinned:
         CommandResult::Workspace(WorkspaceResult::Applied(_))
     ));
 }
+/// `(archived, pinned)` of thread `t`'s family as resolved from the persisted sidebar.
+fn family_state(root: &test_socket_dir::SplitDir) -> (bool, bool) {
+    let sidebar = SidebarStore::new(root.path().join("sidebar.json"))
+        .read_unlocked()
+        .unwrap()
+        .sidebar;
+    let state = sidebar
+        .resolve_states()
+        .remove(&workspace_state::ThreadId::new("t"))
+        .expect("thread t resolves");
+    (state.archived, state.pinned)
+}
 fn assert_unchanged_over_ticks(core: &BootstrappedHost, ticks: usize, why: &str) {
     for _ in 0..ticks {
         let r = core.tick_retention_for_test(NOW).unwrap();
@@ -490,12 +502,19 @@ async fn tool_body_retention_archived_inline_bodies_preserve_provider_history_an
     core.flush_retention_events_for_test().unwrap();
     let provider_before = provider_rows(&path);
     let payload_before = tool_payload_bytes(&path);
-    // Archived and idle, but pinned: protected.
+    // Archive and pin are mutually exclusive: pinning an archived family restores it,
+    // so the pinned thread is live (not archived) and its bodies are protected.
+    assert_eq!(family_state(&root), (true, false), "archived, not pinned");
     set_pinned(&root, &core, true);
-    assert_unchanged_over_ticks(&core, 6, "archived, pinned");
+    assert_eq!(family_state(&root), (false, true), "pin unarchives");
+    assert_unchanged_over_ticks(&core, 6, "pinned, unarchived");
     assert_eq!(short_card(&core), (output.clone(), input.clone()));
     assert_eq!(tool_payload_bytes(&path), payload_before);
+    // Archiving drops the pin; the idle archived thread is then reachable.
     set_pinned(&root, &core, false);
+    assert_unchanged_over_ticks(&core, 6, "unpinned, unarchived");
+    set_archived(&root, &core, true);
+    assert_eq!(family_state(&root), (true, false), "archived again");
     let mut changed = 0;
     for _ in 0..16 {
         let r = core.tick_retention_for_test(NOW).unwrap();

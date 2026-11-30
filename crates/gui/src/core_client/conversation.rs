@@ -754,6 +754,7 @@ fn thread_transcript(
             }
         });
     }
+    transcript::explain::begin(ui.ctx());
     transcript::render_transcript(
         ui,
         &mut pane.requested_bodies,
@@ -788,6 +789,9 @@ fn thread_transcript(
         effects,
         io.held_transcript.is_some(),
     );
+    if let Some(selection) = transcript::explain::finish(ui, thread, io.connected) {
+        composer::explain(pane, thread, &selection, effects);
+    }
 }
 
 /// The open questions the person answers here. A lane's question routed to its lead is the

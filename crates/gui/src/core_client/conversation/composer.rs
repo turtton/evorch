@@ -579,6 +579,62 @@ fn attachments(
     });
 }
 
+/// Starts a side question: its card is registered first, so that the read of its answer
+/// follows the command. A refusal leaves `draft`, when there is one, as it was.
+fn start_btw(
+    pane: &mut ConversationPane,
+    thread: &ThreadId,
+    question: String,
+    draft: Option<(String, u64)>,
+    effects: &mut Vec<Effect>,
+) {
+    let operation_id = OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap();
+    effects.push(Effect::AskBtw {
+        thread: thread.clone(),
+        operation: operation_id.clone(),
+        question: question.clone(),
+    });
+    effects.push(Effect::send(Action::Command {
+        command: Command::Execution(ExecutionCommand::AskBtw(AskBtw {
+            operation_id,
+            thread: thread.clone(),
+            question,
+        })),
+        draft,
+    }));
+    pane.notices.remove(thread.as_str());
+}
+
+/// "Explain this" pressed on `selection`, a part of an assistant reply: a side question
+/// asking for what it rests on, with no draft in it, so that what is typed in the composer
+/// and the files attached to it stay as they are. A selection the core would refuse is not
+/// cut to fit; the person is asked to select again.
+pub(in crate::core_client) fn explain(
+    pane: &mut ConversationPane,
+    thread: &ThreadId,
+    selection: &str,
+    effects: &mut Vec<Effect>,
+) {
+    if pane.btw_asking {
+        pane.notice(thread, BTW_BUSY.into());
+        return;
+    }
+    let question = crate::core_client::transcript::explain::request(selection);
+    let ask = AskBtw {
+        operation_id: OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        thread: thread.clone(),
+        question,
+    };
+    if let Err(error) = ask.validate() {
+        pane.notice(
+            thread,
+            format!("That selection cannot be explained ({error}). Select a shorter or plainer part and try again."),
+        );
+        return;
+    }
+    start_btw(pane, thread, ask.question, None, effects);
+}
+
 /// Carries out a slash command, or sends the draft as a message (or, with Team
 /// objective on, as a team's objective).
 fn submit(
@@ -636,21 +692,8 @@ fn submit(
         // The draft goes when the core accepts, and a refusal keeps it; the card is
         // registered first so that its read follows the command.
         Outcome::Btw(question) => {
-            let operation_id = OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap();
-            effects.push(Effect::AskBtw {
-                thread: thread.clone(),
-                operation: operation_id.clone(),
-                question: question.clone(),
-            });
-            effects.push(Effect::send(Action::Command {
-                command: Command::Execution(ExecutionCommand::AskBtw(AskBtw {
-                    operation_id,
-                    thread: thread.clone(),
-                    question,
-                })),
-                draft: Some((thread.to_string(), draft.revision)),
-            }));
-            pane.notices.remove(thread.as_str());
+            let draft = Some((thread.to_string(), draft.revision));
+            start_btw(pane, thread, question, draft, effects);
             return;
         }
         // A Worker in a thread of its own: the screen stays on this one, and the files
@@ -897,5 +940,45 @@ mod tests {
         pane.capture_input(&mut raw, Some(&project), Some(&thread));
         assert!(raw.dropped_files.is_empty());
         assert_eq!(intakes(&pane), [r#"t: ["/tmp/a.png"]"#]);
+    }
+
+    // Given: a selection the core would refuse (too long, or with a control character)
+    // When: it is explained
+    // Then: nothing is sent or cut to fit, and the person is asked to select again
+    #[test]
+    fn a_selection_the_core_would_refuse_is_not_cut_but_asked_again() {
+        let (_, thread) = ids();
+        for selection in [
+            "あ".repeat(workbench_protocol::limits::MAX_TEXT_BYTES / 3 + 1),
+            "bell\u{7}".to_owned(),
+        ] {
+            let mut pane = ConversationPane::default();
+            let mut effects = Vec::new();
+            explain(&mut pane, &thread, &selection, &mut effects);
+            assert!(effects.is_empty(), "sent {} effects", effects.len());
+            let notices = &pane.notices[thread.as_str()];
+            assert_eq!(notices.len(), 1);
+            assert!(
+                notices[0].contains("Select a shorter or plainer part"),
+                "{}",
+                notices[0]
+            );
+        }
+    }
+
+    // Given: a side question still being answered
+    // When: a selection is explained
+    // Then: nothing is sent and the person is told why
+    #[test]
+    fn a_selection_is_not_explained_while_a_side_question_is_being_answered() {
+        let (_, thread) = ids();
+        let mut pane = ConversationPane {
+            btw_asking: true,
+            ..ConversationPane::default()
+        };
+        let mut effects = Vec::new();
+        explain(&mut pane, &thread, "a part", &mut effects);
+        assert!(effects.is_empty());
+        assert_eq!(pane.notices[thread.as_str()], [BTW_BUSY]);
     }
 }

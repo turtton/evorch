@@ -68,7 +68,7 @@ someone able to rewrite the state DB.
 | Evidence | Source of truth | Validation point and owner |
 |---|---|---|
 | Seal, revision and DB identity | Same DB's relational header and immutable capture: metadata, expected members, manifests, edges, inventory and tools rows | PR3a `verify_seal` recomputes the digest in the writer transaction. `examine` excludes identified candidates with missing or malformed values or mismatches, without mutating them. An unreadable candidate ID, SQLite execution failure or unclassified error aborts the scan. |
-| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b supplies proof of the live instance lock and current eligibility before product adoption. |
+| Seal consumption | Verified candidate ID, revision and digest, plus current DB/config and boot identity | PR3a writer checks uniqueness before the adoption CAS; multiple genuine candidates are quarantined together. PR3b ③a binds the actual Linux cold instance lock/build/epoch and current writer startup leases, then consumes and reads back this same seal. Only tests call this API until ③b. |
 | Pre-dispatch interruption | Lifecycle receipt for the original call and a complete message wave, not the tool's output text alone | PR3a runtime validator checks the receipt and matching result. PR3b (1/3) issues the receipt for a typed shutdown at a pre-dispatch approval gate. The clean coordinator will also fence dispatch and settle other not-yet-dispatched calls. |
 | Joined interruption or interrupted retry | Separate dispatch/join record for call/run, incarnation, attempt, wave, task and typed outcome; original `ToolUse` and normalized `ToolResult` from the message wave | PR3a runtime reconstructs the expected evidence from the join and compares the whole record. The join's call digest covers the full `ToolUse` block from the messages before executor argument rewriting, not the executor's internal arguments. The wave must contain one use and result per call. |
 | Dispatch/join provenance | Trusted gate's typed outcome and the original task, joined with its real normalized result | PR3b (1/3) records the call digest at dispatch and binds it to that task's join. It checks the registry epoch, run, execution owner and original call ID in process and binds the current incarnation and provider wave. It does not infer provenance from tool text, a name fallback, or an approval registration. |
@@ -134,6 +134,56 @@ exercise the production registry with a fixed provider model, and refuse a
 component whose actual request omitted plan tools. PR3b (3/3) must measure
 whether a catalog mismatch affects ordinary chats and verify that they resume
 without loosening the comparison.
+
+### PR3b ③a: Transaction-scoped cold authority (not product startup)
+
+`ColdBootProof` retains the actual cold instance lifetime lock and records the
+running ELF identity, never a stored build string or a serialized boot-mode
+flag. It is issued once per instance, and an inherited planned instance cannot
+issue it. `ColdRestartBoot` combines
+that proof with the current writer's startup leases and binds it to one runtime.
+Seal consumption rechecks current durable state, performs the existing writer
+CAS, and reads back the same ID/revision/digest and actual adoption epoch/build.
+An uncertain ACK retains those same capabilities, pinned to the attempted
+seal. A fresh boot cannot recover the ACK merely by matching epoch/build.
+
+The resulting authority covers only pending manifests in that transaction.
+Claim preparation/reconstruction, FULL activation, restored follow-ups, tools
+evidence and archived-Waiting retention use this scoped gate. Activation and
+claim reconstruction repeat current capability/catalog checks. Before a claim,
+FULL activation or passive retention, the writer also checks the live intents,
+snapshot headers and inputs of every pending component in the same transaction.
+This is a defensive recheck: storage v89 invalidates an adopted cold TX and
+quarantines its remaining pending components in the **same write** as a
+persistent change to its predecessor evidence. A later release cannot erase
+the verdict. Already activated or passively retained components have consumed
+that evidence; permission and tool mismatches still affect only one component.
+
+| Writer entrance | Table and observed transition (migration `v89.sql`) | Exception or earlier fence |
+|---|---|---|
+| Save/Retire/Stop unregistered, Recovery Stop, snapshot-bundled intent, startup intent cleanup | `resume_intents`: insertion, deletion or revision advance (payload/incarnation writes automatically advance it) | Exact Prepared reservation; successful activation marks the component consumed before writing its successor intent. |
+| Online retention confirmation; offline retention finalization | Shared `write_tombstones` → `run_tombstones`: insertion | Both admission checks hold uncompleted restart evidence before the shared write. The trigger still fences a tombstone at that write boundary. |
+| Recovery claim release | `recovery_claims`: Prepared → Released with a changed or absent reserved intent | A healthy release is allowed; a preceding Stop has already invalidated the TX, and no later disposition clears that verdict. |
+| Manifest replacement, legacy discard, retention graph erasure | `recovery_manifests`: superseded or deleted | FULL activation and passive retention mark their component consumed before superseding; non-cold transactions keep their prior triggers. |
+| Snapshot save, restore-state CAS/invalidation, maintenance/reclaim | `run_contexts`: header inserted/deleted or header revision changed | Only unconsumed predecessor evidence is fenced. |
+| Receipt settlement (transition, reconcile or mark unknown), retention reclaim | `host_input_receipts`: captured `Accepted` follow-up leaves Accepted or is deleted | New and unrelated receipt IDs do not change the cut. |
+
+The writer permits executable recovery of an archived-at-capture Waiting root
+only with a newer, currently unarchived thread in the same authority scope.
+Passive archive publication follows durable CAS/readback, with no executable
+claim or provider request. The existing graph-owned lane exclusion scan remains
+in place.
+Cold never sets `has_planned_restart_handoff()`; physical handoff, planned boot
+progress and learning restoration keep their planned-only gates.
+
+The proof/lease types and readback are memory-only additions. Storage schema
+v89 adds the triggers without changing stored restart/snapshot payloads or the
+protocol. Planned exec's peer must support the running storage schema.
+Product blanket cold quarantine and
+signal handling remain unchanged, and only tests obtain cold adoption authority.
+Product startup ordering, notifications, ordinary-chat tools alignment, signal/
+internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to
+PR3b ③b.
 
 ---
 

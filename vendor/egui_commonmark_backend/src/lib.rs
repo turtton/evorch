@@ -26,6 +26,8 @@ pub use {
 // The only struct that is allowed to use directly. (If one does not need egui_commonmark)
 pub use misc::CommonMarkCache;
 
+pub mod text_observer;
+
 #[cfg(feature = "better_syntax_highlighting")]
 pub use syntect;
 
