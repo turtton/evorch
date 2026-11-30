@@ -183,9 +183,27 @@ fn observe_snapshot(
 
 const CHILD_CALL: &str = "delegate-child";
 #[path = "public_restart_lane_shell.rs"]
-mod shell;
+pub(super) mod shell;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exit {
+    Planned,
+    Cold,
+    ColdInterrupt,
+    ColdDeadline,
+}
 
 pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
+    drive_exit(artifact, with_shell, Exit::Planned);
+}
+
+pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
+    assert!(exit != Exit::Planned);
+    drive_exit(artifact, true, exit);
+}
+
+fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
+    let cold = exit != Exit::Planned;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -311,19 +329,23 @@ pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
         let cli = connect(&ready.socket, "lane-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
-        let binding = plan_restart(
-            &admin.targets().await.unwrap(),
-            &TargetSelector::Current,
-            AdminId::new("lane-restart").unwrap(),
-        )
-        .unwrap();
-        admin
-            .send(request_restart(
-                binding,
-                confirm(false, true, false).unwrap(),
-            ))
-            .await
-            .expect("public restart accepts the unopened lane and its child");
+        if cold {
+            assert!(product.process.signal(rustix::process::Signal::TERM));
+        } else {
+            let binding = plan_restart(
+                &admin.targets().await.unwrap(),
+                &TargetSelector::Current,
+                AdminId::new("lane-restart").unwrap(),
+            )
+            .unwrap();
+            admin
+                .send(request_restart(
+                    binding,
+                    confirm(false, true, false).unwrap(),
+                ))
+                .await
+                .expect("public restart accepts the unopened lane and its child");
+        }
         // The sealed child process exposes no restart phase event/watch. Await
         // existing public status replies until the runtime gate has closed;
         // yielding lets the coordinator advance without elapsed-time assertions.
@@ -334,21 +356,25 @@ pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
                 RestartPhase::Requested | RestartPhase::PreparingDrains => {
                     tokio::task::yield_now().await;
                 }
-                RestartPhase::WaitingSafePoint => break status,
+                RestartPhase::Running if cold => tokio::task::yield_now().await,
+                RestartPhase::ShuttingDown if cold => break status,
+                RestartPhase::WaitingSafePoint if !cold => break status,
                 _ => panic!("restart left preparation unexpectedly: {status:?}"),
             }
         };
-        for run in [&root, &child]
-            .into_iter()
-            .chain((!with_shell).then(|| lane.root_run.as_ref().unwrap()))
-        {
-            assert!(
-                status.status.blockers.iter().any(|b| &b.run == run),
-                "missing held run {run}: {status:?}"
-            );
+        if !cold {
+            for run in [&root, &child]
+                .into_iter()
+                .chain((!with_shell).then(|| lane.root_run.as_ref().unwrap()))
+            {
+                assert!(
+                    status.status.blockers.iter().any(|b| &b.run == run),
+                    "missing held run {run}: {status:?}"
+                );
+            }
         }
         assert_eq!(cli.server_hello().instance_epoch, old_epoch);
-        if with_shell {
+        if with_shell && !cold {
             let jobs = admin.shell_blockers().await.unwrap();
             assert_eq!(
                 jobs.blockers.len(),
@@ -358,19 +384,76 @@ pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
             assert_eq!(jobs.blockers[0].run, child);
             assert!(!jobs.blockers[0].teardown_confirmed);
         }
-        gate.release();
-        if with_shell {
-            shell::release(&env);
+        if exit == Exit::ColdInterrupt {
+            // The ShuttingDown reply fences the first receipt, so this is
+            // another real receipt while both the shell and stream are held.
+            assert!(product.process.signal(rustix::process::Signal::INT));
+        } else if exit != Exit::ColdDeadline {
+            gate.release();
+            if with_shell {
+                shell::release(&env);
+            }
         }
         (root, lane, child, old_epoch, (desktop, cli, events))
     });
-    let successor = product
-        .wait_ready_event()
-        .unwrap_or_else(|e| panic!("successor Ready: {e:?}\n{}", product.process.stderr()));
-    drop(connections);
-    assert_eq!(product.pid(), pid);
+    let (product, successor) = if cold {
+        super::public_clean_stop::observe_exit(product);
+        drop(connections);
+        if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
+            let log = super::public_clean_stop::core_log(&env, pid);
+            let trigger = if exit == Exit::ColdInterrupt {
+                "signal"
+            } else {
+                "deadline"
+            };
+            assert!(log.contains(&format!("trigger=\"{trigger}\"")), "{log}");
+        }
+        let (product, ready) = super::public_clean_stop::boot(artifact, &env);
+        assert_ne!(product.pid(), pid);
+        if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
+            let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
+                .unwrap();
+            let excluded = db.restart_excluded_run_ids().unwrap();
+            let lane_root = lane_record.root_run.as_ref().unwrap();
+            for run in [&root, lane_root, &child] {
+                assert!(
+                    excluded.contains(run.as_str()),
+                    "{run}: {excluded:?}\n{}",
+                    super::public_clean_stop::core_log(&env, pid)
+                );
+                let row = db.resume_intent(run.as_str()).unwrap().unwrap();
+                let intent: runtime::quiesce::ResumeIntent =
+                    serde_json::from_str(&row.payload).unwrap();
+                assert!(intent.active);
+                assert_eq!(intent.stop_reason, None);
+            }
+            assert_eq!(lead.chat_requests().len(), 2);
+            assert_eq!(lane.chat_requests().len(), 1);
+            assert_eq!(worker.chat_requests().len(), 2);
+            assert_eq!(
+                std::fs::read_to_string(env.project_dir().join("effects")).unwrap(),
+                "effect\n"
+            );
+            gate.release();
+            assert!(product.process.signal(rustix::process::Signal::TERM));
+            let successor_pid = product.pid();
+            super::public_clean_stop::observe_exit(product);
+            let log = super::public_clean_stop::core_log(&env, successor_pid);
+            assert!(log.contains("cold startup needs attention"), "{log}");
+            return;
+        }
+        (product, ready)
+    } else {
+        let successor = product
+            .wait_ready_event()
+            .unwrap_or_else(|e| panic!("successor Ready: {e:?}\n{}", product.process.stderr()));
+        drop(connections);
+        assert_eq!(product.pid(), pid);
+        (product, successor)
+    };
+    let pid_after = product.pid();
     assert!(observe::same_file(
-        std::path::Path::new(&format!("/proc/{pid}/exe")),
+        std::path::Path::new(&format!("/proc/{pid_after}/exe")),
         &artifact.path,
     ));
     rt.block_on(async {
@@ -385,7 +468,11 @@ pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
         };
         let socket = successor.socket;
         let desktop = connect(&socket, "lane-successor", LocalSurface::Desktop).await;
-        assert!(desktop.server_hello().instance_epoch > old_epoch);
+        if cold {
+            assert_ne!(desktop.server_hello().instance_epoch, old_epoch);
+        } else {
+            assert!(desktop.server_hello().instance_epoch > old_epoch);
+        }
         let lane_run = lane_record.root_run.as_ref().unwrap();
         // The child completion has reached the original lane and caused its
         // ordinary next turn. The successor is connected before it may report.

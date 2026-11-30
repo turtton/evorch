@@ -15,6 +15,8 @@
 mod product_exec;
 #[path = "../shared-test-support/public_clean_stop.rs"]
 mod public_clean_stop;
+#[path = "../shared-test-support/public_cold_approval.rs"]
+mod public_cold_approval;
 #[path = "../shared-test-support/public_restart_archive.rs"]
 mod public_restart_archive;
 #[path = "../shared-test-support/public_restart_lanes.rs"]
@@ -80,6 +82,42 @@ fn an_empty_core_exits_and_reopens_the_same_config_in_a_new_process() {
 }
 
 #[test]
+fn sigterm_cold_resumes_the_lane_and_its_child_after_the_original_shell_finishes() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+#[test]
+fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::ColdInterrupt,
+    );
+}
+
+#[test]
+fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
+    // The shipped process uses its real 45-second grace; only its exit is
+    // awaited. The fixture never releases the shell or sends a second signal.
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::ColdDeadline,
+    );
+}
+
+#[test]
+fn user_stop_is_durable_and_the_run_does_not_resume_on_cold_boot() {
+    public_clean_stop::explicit_stop_survives_cold(&ProductArtifact::require());
+}
+
+#[test]
+fn cold_boot_requires_a_new_approval_and_rejects_the_previous_token() {
+    public_cold_approval::drive(&ProductArtifact::require());
+}
+
+#[test]
 #[ignore = "measurement only: serial empty-core cold cycles"]
 fn measure_empty_core_cold_cycles() {
     public_clean_stop::measure_empty_cycles(&ProductArtifact::require_for_measurement());
@@ -106,15 +144,15 @@ fn archived_waiting_survives_two_public_restarts_without_repeating_provider_inpu
 }
 
 #[test]
-fn archived_waiting_stop_retires_without_wake_and_shutdown_does_not_hang() {
+fn archived_waiting_explicit_stop_retires_without_wake_but_clean_stop_carries_it() {
     let artifact = ProductArtifact::require();
     use public_restart_archive::RetainedStop;
     public_restart_archive::stop_retained(&artifact, RetainedStop::Explicit);
-    public_restart_archive::stop_retained(&artifact, RetainedStop::Shutdown);
+    public_restart_archive::stop_retained(&artifact, RetainedStop::ColdCarry);
 }
 
 #[test]
-fn failed_retained_retirement_exits_and_cold_boot_does_not_wake() {
+fn failed_retained_retirement_is_rejected_and_cold_boot_does_not_wake() {
     let artifact = ProductArtifact::require();
     public_restart_archive::stop_retained(
         &artifact,

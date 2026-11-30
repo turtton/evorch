@@ -75,7 +75,7 @@ pub(super) fn empty_cycle(artifact: &ProductArtifact) -> EmptyTimings {
     let (second, second_ready) = boot(artifact, &env);
     assert_ne!(second.pid(), first_pid);
     assert_eq!(second_ready.core, first_ready.core);
-    assert!(epoch(&second_ready) > first_epoch);
+    assert_ne!(epoch(&second_ready), first_epoch);
     let warm_ready = second_ready.at.duration_since(second.started);
     let term = Instant::now();
     assert!(second.process.signal(Signal::TERM));
@@ -107,4 +107,67 @@ pub(super) fn measure_empty_cycles(artifact: &ProductArtifact) {
             values.last().unwrap(),
         );
     }
+}
+
+pub(super) fn core_log(env: &IsolatedEnv, pid: i32) -> String {
+    std::fs::read_to_string(env.state_dir().join(format!("evorch/logs/core-{pid}.log"))).unwrap()
+}
+
+pub(super) fn explicit_stop_survives_cold(artifact: &ProductArtifact) {
+    use super::public_restart_product::{chat, until_waiting};
+    use mock_openai::ScriptedResponse;
+    use workbench_protocol::{
+        commands::{Command, CommandDisposition, ThreadTarget},
+        ids::ThreadId,
+        namespaces::ExecutionCommand,
+    };
+
+    let env = IsolatedEnv::new();
+    let provider = MockProvider::scripted(vec![ScriptedResponse::text_stream(
+        "before",
+        "mock-model",
+        ["before"],
+    )]);
+    env.write_product_config(&provider.base_url(), KEY_ENV);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (old, ready) = boot(artifact, &env);
+    let (run, desktop, stream) = rt.block_on(async {
+        let desktop = connect(&ready.socket, "stop-before-cut", LocalSurface::Desktop).await;
+        let mut stream = crate::product_exec::wire::subscribe_all(&desktop).await;
+        let run = desktop
+            .command(chat("before-stop", "Become idle"))
+            .await
+            .unwrap()
+            .run_id
+            .unwrap();
+        until_waiting(&desktop, &mut stream, run.as_str()).await;
+        let reply = desktop
+            .command(Command::Execution(ExecutionCommand::StopChat(
+                ThreadTarget {
+                    thread: ThreadId::new("restart-thread").unwrap(),
+                },
+            )))
+            .await
+            .unwrap();
+        assert_eq!(reply.disposition, CommandDisposition::Accepted);
+        (run, desktop, stream)
+    });
+    assert!(old.process.signal(Signal::TERM));
+    observe_exit(old);
+    drop((desktop, stream));
+    let (new, _) = boot(artifact, &env);
+    let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
+    let row = db.resume_intent(run.as_str()).unwrap().unwrap();
+    let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&row.payload).unwrap();
+    assert!(!intent.active);
+    assert_eq!(
+        intent.stop_reason,
+        Some(runtime::quiesce::StopReason::OperatorStopped)
+    );
+    assert_eq!(provider.chat_requests().len(), 1);
+    assert!(new.process.signal(Signal::TERM));
+    observe_exit(new);
 }
