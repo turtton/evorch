@@ -63,7 +63,7 @@ t3code（pingdotgg/t3code、commit b883fc0 調査）を基準レイアウトと�
 ## v0.2 GUI workbench 3領域再構成の実装確定（issue #65、PR #66、2026-09-05）
 
 - workspace schema v2 + `migrate.rs` による v1 自動移行。PanelKind に Sidebar / Agents / AgentTranscript（target=run_id 必須）/ Diff / Goal / Merge を追加し、load は fail-closed（不正 panel 参照・duplicate・invalid trust path を拒否）
-- project/thread/trust モデルは workspace-ui 所有（config 不変）。allowed-directory は mutation/load で同一 validator を通し、runtime 所有 worktree（`<root>/.agents/evorch/worktrees/`）は membership 自動許可（runtime 所有 worktree と `Membership::RuntimeWorktree` は [ADR 0031](../../decisions/0031-remove-isolated-workspaces.md) で削除）、任意外部 path は明示 trust なしに許可しない。trust 済みの許可ディレクトリを runtime へ渡し、エージェントに届ける方法は [ADR 0032](../../decisions/0032-project-allowed-directories.md) で定める
+- project/thread/trust モデルは workspace-ui 所有（config 不変）。allowed-directory は mutation/load で同一 validator を通し、runtime 所有 worktree（`<root>/.evorch/worktrees/`）は membership 自動許可（runtime 所有 worktree と `Membership::RuntimeWorktree` は [ADR 0031](../../decisions/0031-remove-isolated-workspaces.md) で削除）、任意外部 path は明示 trust なしに許可しない。trust 済みの許可ディレクトリを runtime へ渡し、エージェントに届ける方法は [ADR 0032](../../decisions/0032-project-allowed-directories.md) で定める
 - TranscriptRegistry が run-addressed event（tool は run_id、approval は call_id index、AgentMessage は sender/recipient）を決定配送。MessageDelta は run_id を持たないため thread + 単一 Running run のみ mirror（follow-up 候補: event-bus の MessageDelta/ReasoningDelta へ run_id 付与）
 - Telemetry は ProviderEvent の run_id Some のみ集約、UsageEvent は推測せず無視
 - Diff は working tree / main 固定 branch のみ（turn 別・split・whitespace・file tree・base 任意選択は v0.3 scope 据置）、256KiB cap、空/Error は明示状態

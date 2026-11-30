@@ -101,7 +101,7 @@ oh-my-pi（can1357/oh-my-pi）の参照は commit 51f0380 の調査に基づく�
 > 2026-10-14: この節の isolated mode、`MergeMode`、worktree manager、worktree 用の mount policy は [ADR 0031](../../decisions/0031-remove-isolated-workspaces.md) ③ で削除した。すべての run はプロジェクトルートで動く。`SandboxFactory` と mount の構造体（`WorkspaceMounts` に改名）は run ごとの sandbox の組み立てに残る。以下は当時の記録として残す。
 
 - `RunConfig.workspace_mode` は typed enum（`Shared` 既定で既存呼出し互換 / `Isolated`）。`MergeMode::Branch` 既定（branch が deliverable）で serde 未知値は fail-closed。
-- isolated run は runtime 所有の worktree manager（`crates/runtime/src/workspace.rs`）が `<repo>/.agents/evorch/worktrees/<run-id>` に worktree + branch `evorch/task/<run-id>` を作成。branch・worktree path の pre-existing 衝突は fail-closed で拒否、作成途中失敗は自前作成物のみ stages rollback し、user の既存 branch / worktree は決して触らない。
+- isolated run は runtime 所有の worktree manager（`crates/runtime/src/workspace.rs`）が `<repo>/.evorch/worktrees/<run-id>` に worktree + branch `evorch/task/<run-id>` を作成。branch・worktree path の pre-existing 衝突は fail-closed で拒否、作成途中失敗は自前作成物のみ stages rollback し、user の既存 branch / worktree は決して触らない。
 - mount policy は最小権限: worktree root が新 workspace_root、git common dir は ro overlay、`worktrees/<name>` / `objects` / `refs/heads` / `logs` のみ rw。`packed-refs` は rewrite を要するため意図的に writable にしない。承認拒否 / capability deny の tool call は process を起動せず、writable `.git` が権限昇格経路にならないことを test で固定。
 - runtime wiring は fail-closed `SandboxFactory` seam + run ごとの executor 差替で実装し、`run_agent` tail で worktree を決定的に cleanup。branch は merge deliverable として cleanup 後も保持する。`AgentInspection.workspace` で branch / path を観測可能。
 - panic 時の cleanup 抜け（Drop-guard 化）と refs/heads rw 範囲の絞込みは将来検討事項。
