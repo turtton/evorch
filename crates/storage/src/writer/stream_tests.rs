@@ -97,3 +97,43 @@ fn stream_append_keeps_event_size_limit_but_only_warns_on_volume_limits() {
         }
     }
 }
+
+#[test]
+fn a_stream_append_wakes_the_commit_observers_once_it_is_committed_and_a_refusal_does_not() {
+    // Given: an observer of event commits, as the host projection installs, and a limit
+    // that refuses every event.
+    let wakes = |hard_limits: HardLimits| {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Storage::open(StorageConfig {
+            db_path: dir.path().join("events.db"),
+            hard_limits,
+            ..Default::default()
+        })
+        .unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observer: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let count = count.clone();
+            std::sync::Arc::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        writer.handle().observe_event_commits(&observer);
+        let event = Event::new(MessageEvent::MessageDelta {
+            run_id: Some("run-1".into()),
+            delta: "answer".into(),
+        });
+        // When: the event stream appends one event.
+        let _ = writer.handle().append_stream_event("gui", &event);
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    // Then: the commit is announced, so the projection reads the row now rather than at
+    // some later wake; a refused event is not.
+    assert_eq!(wakes(HardLimits::default()), 1);
+    assert_eq!(
+        wakes(HardLimits {
+            max_event_bytes: 0,
+            ..Default::default()
+        }),
+        0
+    );
+}
