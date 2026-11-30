@@ -87,6 +87,15 @@ or whether deletion is enabled:
   thread, whatever the reason they were evicted for. Unarchive the thread
   instead; only `evicted(archived)` runs return to `pending` then.
 
+## Host thread search paging
+
+The host's thread search keeps no state between pages: a cursor carries only a
+position, so each page is computed from the threads as they are then. If a thread's
+title changes while the pages are being followed, the same thread can appear twice
+(for example listed as a title match, then again as a body match after it was
+renamed), and a thread can also be missed. This is accepted (#1032); repeat the
+search without a cursor for a consistent result.
+
 ## CLI
 
 ```sh
