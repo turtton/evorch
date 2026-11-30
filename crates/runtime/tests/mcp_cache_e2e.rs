@@ -595,10 +595,10 @@ fn delegating_configuration(provider: &Provider) -> config::Config {
     config
 }
 
-fn delegate_worker(prompt: &str) -> Step {
+fn delegate_worker(prompt: &str, interactive: bool) -> Step {
     call_with(
         "delegate",
-        json!({"target":{"role":"worker"},"prompt":prompt}),
+        json!({"target":{"role":"worker"},"prompt":prompt,"interactive":interactive}),
     )
 }
 
@@ -619,58 +619,101 @@ fn request_runs(events: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// Waits for `run` to idle after it made `requests` model requests. A parent blocked
-/// in a synchronous `delegate` is also `Waiting`, so the request count tells apart
-/// that phase from the end of its own turn.
-async fn idle_after_requests(
-    receiver: &mut event_bus::EventReceiver,
-    run: RunId,
-    requests: usize,
-) -> Vec<Event> {
+/// Waits for `run` to finish one turn. A parent blocked in a synchronous `delegate`
+/// is `Waiting` too, but only an idle interactive run completes a turn.
+async fn turn_completed(receiver: &mut event_bus::EventReceiver, run: RunId) -> Vec<Event> {
     let mut events = vec![];
-    let mut seen = 0;
     loop {
         let event = receiver.recv().await.unwrap();
-        let idle = match &event.kind {
-            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-                run_id: Some(id),
-                ..
-            }) if id == &run.to_string() => {
-                seen += 1;
-                false
+        let done = match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { run_id, .. }) => {
+                run_id == &run.to_string()
             }
             EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
                 run_id,
                 to,
                 ..
             }) if run_id == &run.to_string() => {
+                // A delegated, interactive child that is not kept alive finishes after
+                // its next turn instead of idling, which also ends that turn.
                 assert!(
-                    !matches!(
-                        to,
-                        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
-                    ),
+                    !matches!(to, AgentRunPhase::Error | AgentRunPhase::Stopped),
                     "unexpected terminal event {event:?}"
                 );
-                *to == AgentRunPhase::Waiting && seen >= requests
+                *to == AgentRunPhase::Done
             }
             _ => false,
         };
         events.push(event);
-        if idle {
+        if done {
             return events;
         }
     }
 }
 
-/// Drives one parent through a first child before the server exists and a second
-/// child after it was added and approved. Returns the parent, the provider request
-/// indexes of the parent, the first child and the second child, and all events.
+/// Provider request indexes of each run, in the order the runs first appear.
+fn requests_by_run(events: &[Event]) -> Vec<(String, Vec<usize>)> {
+    let mut runs: Vec<(String, Vec<usize>)> = vec![];
+    for (index, run) in request_runs(events).into_iter().enumerate() {
+        match runs.iter_mut().find(|(id, _)| *id == run) {
+            Some((_, indexes)) => indexes.push(index),
+            None => runs.push((run, vec![index])),
+        }
+    }
+    runs
+}
+
+/// Names of the tools offered on the wire, from the provider's name field.
+fn wire_tool_names(provider: &Provider, request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| match provider {
+            Provider::Api(_) => &tool["function"]["name"],
+            Provider::Claude(_) => &tool["name"],
+        })
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Names of the tools the model called in `request`'s history, from the name field.
+fn wire_called_names(provider: &Provider, request: &Value) -> Vec<String> {
+    let mut names = vec![];
+    for message in request["messages"].as_array().unwrap() {
+        match provider {
+            Provider::Api(_) => {
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    names.push(call["function"]["name"].as_str().unwrap().to_owned());
+                }
+            }
+            Provider::Claude(_) => {
+                for block in message["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_use" {
+                        names.push(block["name"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+struct Delegations {
+    parent: RunId,
+    first: String,
+    events: Vec<Event>,
+}
+
+/// Drives a parent and an interactive first child with no server configured or
+/// approved, then adds and approves it, lets the first child take another turn and
+/// delegates a second child, which calls the new tool.
 async fn delegate_before_and_after_server_is_added(
     project: &Project,
     provider: &Provider,
     h: &mut Harness,
     background: bool,
-) -> (RunId, Vec<usize>, Vec<usize>, Vec<usize>, Vec<Event>) {
+) -> Delegations {
     let parent_config = RunConfig {
         interactive: true,
         keep_alive: true,
@@ -678,36 +721,48 @@ async fn delegate_before_and_after_server_is_added(
     };
     let mut events;
     let parent;
+    let first: RunId;
     if background {
         provider.enqueue(vec![answer()]);
         parent = h
             .runtime
             .delegate_background(Role::Orchestrator, GOAL.into(), parent_config);
-        events = through(&mut h.receiver, parent, AgentRunPhase::Waiting).await;
-        // A `Fresh` child of the idle parent. Its completion wakes the parent for one
-        // turn; the parent sends no request before the child finishes, so the
-        // script order [child, parent] is deterministic.
-        provider.enqueue(vec![answer(), answer()]);
-        let child = h
+        events = turn_completed(&mut h.receiver, parent).await;
+        // A `Fresh` child of the idle parent, kept alive to take a later message.
+        provider.enqueue(vec![answer()]);
+        first = h
             .runtime
-            .delegate_background_as_child(parent, Role::Worker, "first child", RunConfig::default())
+            .delegate_background_as_child(parent, Role::Worker, "first child", authority())
             .unwrap();
-        assert_eq!(h.runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
-        events.extend(idle_after_requests(&mut h.receiver, parent, 1).await);
+        events.extend(turn_completed(&mut h.receiver, first).await);
     } else {
         // An `Awaited` child through the real `delegate` tool of the parent.
-        provider.enqueue(vec![delegate_worker("first child"), answer(), answer()]);
+        provider.enqueue(vec![
+            delegate_worker("first child", true),
+            answer(),
+            answer(),
+        ]);
         parent = h
             .runtime
             .delegate_background(Role::Orchestrator, GOAL.into(), parent_config);
-        events = idle_after_requests(&mut h.receiver, parent, 2).await;
+        events = turn_completed(&mut h.receiver, parent).await;
+        let runs = requests_by_run(&events);
+        first = runs[1].0.parse().unwrap();
     }
-    assert_eq!(provider.requests().len(), 3);
-    // No server existed, so nothing was discovered for the parent or its first child.
+    let before = if background { 2 } else { 3 };
+    assert_eq!(provider.requests().len(), before);
+    // No server was configured or approved, so nothing was discovered so far.
     assert_eq!(project.peer.connections.load(Ordering::SeqCst), 0);
 
-    project.write_config("");
-    project.approve();
+    project.add_and_approve_server();
+    // The first child keeps its frozen catalog when it takes another turn.
+    provider.enqueue(vec![answer()]);
+    h.runtime
+        .send_message(first, "Continue after the server was added".into())
+        .unwrap();
+    events.extend(turn_completed(&mut h.receiver, first).await);
+    assert_eq!(provider.requests().len(), before + 1);
+
     if background {
         provider.enqueue(vec![call(READ), answer(), answer()]);
         let child = h
@@ -720,11 +775,10 @@ async fn delegate_before_and_after_server_is_added(
             )
             .unwrap();
         assert_eq!(h.runtime.wait(child).await.unwrap(), AgentRunPhase::Done);
-        events.extend(idle_after_requests(&mut h.receiver, parent, 1).await);
-        (parent, vec![0, 2, 5], vec![1], vec![3, 4], events)
+        events.extend(turn_completed(&mut h.receiver, parent).await);
     } else {
         provider.enqueue(vec![
-            delegate_worker("second child"),
+            delegate_worker("second child", false),
             call(READ),
             answer(),
             answer(),
@@ -732,68 +786,103 @@ async fn delegate_before_and_after_server_is_added(
         h.runtime
             .send_message(parent, "Delegate to a new child".into())
             .unwrap();
-        events.extend(idle_after_requests(&mut h.receiver, parent, 2).await);
-        (parent, vec![0, 2, 3, 6], vec![1], vec![4, 5], events)
+        events.extend(turn_completed(&mut h.receiver, parent).await);
+    }
+    Delegations {
+        parent,
+        first: first.to_string(),
+        events,
+    }
+}
+
+fn assert_usage_reuse_of(events: &[Event], run: &str, expected: usize) {
+    let usage = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == run => Some((*input_tokens, *cache_read_tokens)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage.len(), expected);
+    for pair in usage.windows(2) {
+        assert!(
+            pair[1].1 >= pair[0].0,
+            "the run's prior input must stay cached: {pair:?}"
+        );
     }
 }
 
 async fn server_added_after_children_started(subscription: bool, background: bool) {
-    let project = Project::new();
-    // No server exists while the parent and its first child start.
-    std::fs::write(
-        project.root().join(".agents/evorch/mcp.toml"),
-        "version=1\n",
-    )
-    .unwrap();
+    // Neither `mcp.toml` nor an approval record exists until the server is added.
+    let project = Project::without_server();
     let provider = Provider::new(subscription).await;
     let mut h = harness(&project, &delegating_configuration(&provider));
-    let (parent, parent_at, first_at, second_at, events) =
-        delegate_before_and_after_server_is_added(&project, &provider, &mut h, background).await;
+    let Delegations {
+        parent,
+        first,
+        events,
+    } = delegate_before_and_after_server_is_added(&project, &provider, &mut h, background).await;
     let requests = provider.requests();
-    assert_eq!(
-        requests.len(),
-        parent_at.len() + first_at.len() + second_at.len()
-    );
-
-    // Each request belongs to the run the script assumed, not to another run.
-    let runs = request_runs(&events);
-    assert_eq!(runs.len(), requests.len());
     let parent_id = parent.to_string();
-    for &at in &parent_at {
-        assert_eq!(runs[at], parent_id, "request {at}");
-    }
-    let (first, second) = (&runs[first_at[0]], &runs[second_at[0]]);
-    assert_ne!(first, &parent_id);
-    assert_ne!(second, &parent_id);
-    assert_ne!(first, second);
-    assert!(second_at.iter().all(|&at| &runs[at] == second));
+    let runs = requests_by_run(&events);
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    let at = |id: &str| &runs.iter().find(|(run, _)| run == id).unwrap().1;
+    let second = &runs
+        .iter()
+        .find(|(id, _)| *id != parent_id && *id != first)
+        .unwrap()
+        .0;
+    let (parent_at, first_at, second_at) = (at(&parent_id), at(&first), at(second));
+    // The parent answers once more after each delegated Worker that ended, which
+    // differs by path; the Workers each take exactly two requests.
+    assert_eq!(parent_at.len(), if background { 2 } else { 4 });
+    assert_eq!((first_at.len(), second_at.len()), (2, 2));
+    assert_eq!(requests.len(), parent_at.len() + 4);
 
-    // The parent never sees the server, and each of its requests, whichever side of
-    // the addition, only appends to the previous one with unchanged tools and settings.
-    for &at in &parent_at {
-        assert!(external_tools(&provider, &requests[at]).is_empty());
-    }
-    for pair in parent_at.windows(2) {
-        let (previous, current) = (&requests[pair[0]], &requests[pair[1]]);
-        assert_eq!(previous["tools"], current["tools"]);
-        assert_append_only(provider.protocol(), previous, current).unwrap();
+    // Neither the parent nor the first Worker, which kept running across the
+    // addition, ever offers the server; each request only appends to its run's last.
+    for (run, indexes) in [(&parent_id, parent_at), (&first, first_at)] {
+        for &index in indexes {
+            assert!(external_tools(&provider, &requests[index]).is_empty());
+        }
+        for pair in indexes.windows(2) {
+            let (previous, current) = (&requests[pair[0]], &requests[pair[1]]);
+            assert_eq!(previous["tools"], current["tools"]);
+            assert_append_only(provider.protocol(), previous, current).unwrap();
+        }
+        assert_usage_reuse_of(&events, run, indexes.len());
     }
     assert!(
-        requests[*parent_at.last().unwrap()]["tools"]
+        requests[first_at[1]]["messages"]
             .to_string()
-            .contains("delegate"),
-        "the parent keeps the delegate tool"
+            .contains("Continue after the server was added")
+    );
+    assert!(
+        wire_tool_names(&provider, &requests[parent_at[0]])
+            .contains(&provider.tool_name("delegate"))
     );
 
-    // The child delegated before the addition has none; only the later child has them.
-    assert!(external_tools(&provider, &requests[first_at[0]]).is_empty());
-    let catalog = external_tools(&provider, &requests[second_at[0]]);
-    assert_eq!(catalog.len(), 3);
-    assert!(
-        requests[second_at[0]]["tools"]
-            .to_string()
-            .contains(&provider.tool_name(READ))
-    );
+    // Only the Worker delegated after the addition has the three tools, and its
+    // model called exactly the read tool, by the name the provider carries.
+    let prefixes = [provider.tool_name("mcp__"), provider.tool_name("mcp_h__")];
+    let mut offered = wire_tool_names(&provider, &requests[second_at[0]])
+        .into_iter()
+        .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        .collect::<Vec<_>>();
+    offered.sort();
+    let mut expected = [
+        provider.tool_name("mcp__fixture__zebra"),
+        provider.tool_name(READ),
+        provider.tool_name(&hashed_name()),
+    ]
+    .to_vec();
+    expected.sort();
+    assert_eq!(offered, expected);
     assert_ne!(
         requests[second_at[0]]["tools"],
         requests[first_at[0]]["tools"]
@@ -808,37 +897,23 @@ async fn server_added_after_children_started(subscription: bool, background: boo
         &requests[second_at[1]],
     )
     .unwrap();
+    assert_eq!(
+        wire_called_names(&provider, &requests[second_at[1]]),
+        [provider.tool_name(READ)]
+    );
     assert!(
         requests[second_at[1]]["messages"]
             .to_string()
-            .contains("remote-ok-read"),
-        "the new child called the added server"
+            .contains("remote-ok-read")
     );
     assert_eq!(*project.peer.calls.lock().unwrap(), ["read"]);
     assert_eq!(project.peer.connections.load(Ordering::SeqCst), 1);
     assert_eq!(project.peer.lists.load(Ordering::SeqCst), 1);
 
-    // The parent's own input-derived cache reuse is unaffected by the new child.
-    let usage = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
-                run_id: Some(run),
-                input_tokens,
-                cache_read_tokens,
-                ..
-            }) if run == &parent_id => Some((*input_tokens, *cache_read_tokens)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(usage.len(), parent_at.len());
-    for pair in usage.windows(2) {
-        assert!(
-            pair[1].1 >= pair[0].0,
-            "the parent's prior input must stay cached: {pair:?}"
-        );
-    }
     provider.assert_drained();
+    if background {
+        stop(&mut h, first.parse().unwrap()).await;
+    }
     stop(&mut h, parent).await;
 }
 
