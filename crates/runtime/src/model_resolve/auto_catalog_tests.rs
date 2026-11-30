@@ -157,70 +157,87 @@ async fn manual_and_preset_still_take_priority_over_auto_catalog() {
 }
 
 #[tokio::test]
-async fn anthropic_output_only_lookup_disambiguates_without_changing_other_metadata() {
+async fn anthropic_profiles_resolve_bare_names_through_the_anthropic_catalog_provider() {
+    // Given: a model that the Anthropic provider and a reseller both list with
+    // different limits, so neither a unique nor an agreeing match exists.
     let id = "claude-opus-4-6";
     let catalog = limits_catalog(serde_json::json!({
         "anthropic": {"models": {id: {"id": id,
             "limit": {"context": 200_000, "output": 128_000},
-            "modalities": {"input": ["text", "image"], "output": ["text"]},
-            "cost": {"input": 5, "output": 25}}}},
+            "modalities": {"input": ["text", "image"], "output": ["text"]}}}},
         "reseller": {"models": {id: {"id": id,
             "limit": {"context": 100_000, "output": 8_000},
-            "modalities": {"input": ["text"], "output": ["text"]},
-            "cost": {"input": 1, "output": 2}}}}
+            "modalities": {"input": ["text"], "output": ["text"]}}}}
     }))
     .await;
+    let limits = |entry: &ModelEntryConfig, provider_type| {
+        let metadata = resolve_model_metadata(
+            entry,
+            &presets(),
+            Some(&catalog),
+            Some("claude-work"),
+            provider_type,
+        );
+        (
+            metadata.context_window,
+            metadata.max_output_tokens,
+            metadata.origin,
+        )
+    };
     for provider_type in [
         config::ProviderTypeConfig::Anthropic,
         config::ProviderTypeConfig::AnthropicSubscription,
     ] {
         let mut entry = ModelEntryConfig::enabled(id);
+
+        // When/Then: the bare name resolves as `anthropic/<name>` for API and
+        // subscription profiles alike.
+        assert_eq!(
+            limits(&entry, Some(provider_type)),
+            (Some(200_000), Some(128_000), MetadataOrigin::Catalog)
+        );
         assert_eq!(
             resolve_model_output_limit(
                 &entry,
                 &presets(),
                 Some(&catalog),
-                Some("custom"),
+                Some("claude-work"),
                 provider_type
             ),
             Some(128_000)
         );
-        // Context, prices, image capabilities and grouping still use the original
-        // ambiguous lookup, not the output-only Anthropic provider hint.
-        assert!(
-            resolve_catalog_match(&entry, &catalog, Some("custom"), Some(provider_type)).is_none()
-        );
-        let metadata = resolve_model_metadata(
-            &entry,
-            &presets(),
-            Some(&catalog),
-            Some("custom"),
-            Some(provider_type),
-        );
-        assert_eq!(metadata.context_window, None);
-        assert_eq!(metadata.max_output_tokens, None);
         let profiles = BTreeMap::from([(
-            "custom".into(),
+            "claude-work".into(),
             config::ProviderProfileConfig {
                 provider_type,
                 models: vec![entry.clone()],
                 ..Default::default()
             },
         )]);
-        assert!(image_input_models(&profiles, &catalog).is_empty());
-        // Explicit references continue to outrank canonical-provider inference.
+        assert_eq!(
+            image_input_models(&profiles, &catalog),
+            BTreeMap::from([("claude-work/claude-opus-4-6".into(), true)])
+        );
+
+        // A name that already carries the prefix resolves the same way.
+        let prefixed = ModelEntryConfig::enabled(format!("anthropic/{id}"));
+        assert_eq!(
+            limits(&prefixed, Some(provider_type)),
+            (Some(200_000), Some(128_000), MetadataOrigin::Catalog)
+        );
+
+        // Explicit references still outrank the provider type's slug.
         entry.metadata_ref = Some(format!("reseller/{id}"));
         assert_eq!(
-            resolve_model_output_limit(
-                &entry,
-                &presets(),
-                Some(&catalog),
-                Some("custom"),
-                provider_type
-            ),
-            Some(8_000)
+            limits(&entry, Some(provider_type)),
+            (Some(100_000), Some(8_000), MetadataOrigin::Catalog)
         );
     }
+    // Other provider types keep the ambiguous lookup.
+    assert_eq!(
+        limits(&ModelEntryConfig::enabled(id), None),
+        (None, None, MetadataOrigin::Default)
+    );
 }
 
 #[tokio::test]
