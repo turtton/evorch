@@ -117,6 +117,23 @@ impl CleanStopIngress for StopHandle {
 }
 
 impl PublicStop {
+    pub fn begin(
+        self,
+        start: impl FnOnce() -> Result<CleanStop, String>,
+    ) -> Option<(Self, CleanStop)> {
+        if !self.connection.matches(self.connection.epoch()) {
+            self.reject(StopRejection::Disconnected);
+        } else if self.intent.observation.is_some() {
+            self.reject(StopRejection::ObservationChanged);
+        } else {
+            match start() {
+                Ok(operation) => return Some((self, operation)),
+                Err(_) => self.reject(StopRejection::Busy),
+            }
+        }
+        None
+    }
+
     pub fn reject(self, reason: StopRejection) {
         (self.delivery)(rejected(reason), None);
     }

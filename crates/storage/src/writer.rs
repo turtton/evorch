@@ -153,6 +153,8 @@ enum Command {
         Option<crate::recovery::restart::clean_stop::SealCommit>,
         ReplyTx,
     ),
+    #[cfg(feature = "test-support")]
+    ObserveCleanStop(crate::test_support::CleanStopWriterObserver, ReplyTx),
     Recovery(crate::recovery::Write, ReplyTx<crate::recovery::Written>),
     AppendIndexedNote(String, String, ReplyTx<crate::thread_index::NoteReceipt>),
     SaveSnapshotBundle(Box<crate::thread_index::SnapshotWrite>, SnapshotReplyTx),
@@ -411,6 +413,16 @@ pub struct StorageHandle(
 );
 
 impl StorageHandle {
+    /// Observe commands on this writer, in receive order. The callback can hold
+    /// an Accept ACK after its commit, independently of the async audit task.
+    #[cfg(feature = "test-support")]
+    pub fn observe_clean_stop_for_test(
+        &self,
+        observer: crate::test_support::CleanStopWriterObserver,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::ObserveCleanStop(observer, reply))
+    }
+
     pub(crate) fn thread_ledger_clock(
         &self,
     ) -> &Arc<crate::thread_ledger_fence::ThreadLedgerClock> {

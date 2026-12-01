@@ -16,6 +16,14 @@ use storage::recovery::restart::{RestartDisposition, RestartPurpose};
 use workbench_protocol::handshake::LocalSurface;
 
 pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
+    drive_with_origin(artifact, changed_catalog, false);
+}
+
+pub(super) fn drive_from_planned_successor(artifact: &ProductArtifact) {
+    drive_with_origin(artifact, false, true);
+}
+
+fn drive_with_origin(artifact: &ProductArtifact, changed_catalog: bool, planned_successor: bool) {
     let env = IsolatedEnv::new();
     let model = "mock-model";
     let call = "plan-before-cut";
@@ -56,7 +64,43 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
     let (mut old, socket) = if changed_catalog {
         predecessor::start(&env)
     } else {
-        let (product, ready) = boot(artifact, &env);
+        let (mut product, mut ready) = boot(artifact, &env);
+        if planned_successor {
+            use workbench_client::restart::{
+                confirmation::confirm,
+                intent::{TargetSelector, plan_restart, request_restart},
+                session::RestartAdmin,
+            };
+            use workbench_protocol::namespaces::lifecycle::AdminId;
+            let old_epoch = rt.block_on(async {
+                let client = connect(&ready.socket, "planned-before-cold", LocalSurface::Cli).await;
+                let admin = RestartAdmin::new(&client);
+                let binding = plan_restart(
+                    &admin.targets().await.unwrap(),
+                    &TargetSelector::Current,
+                    AdminId::new("prepare-public-cold-fixture").unwrap(),
+                    false,
+                )
+                .unwrap();
+                admin
+                    .send(request_restart(
+                        binding,
+                        confirm(false, true, false).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                client.server_hello().instance_epoch
+            });
+            ready = product
+                .wait_ready_event()
+                .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
+            let successor = rt.block_on(connect(
+                &ready.socket,
+                "planned-successor-before-cold",
+                LocalSurface::Cli,
+            ));
+            assert_ne!(successor.server_hello().instance_epoch, old_epoch);
+        }
         (product.process, ready.socket)
     };
     let old_pid = old.pid();
@@ -97,6 +141,7 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
     if let Some(seal) = &public_seal {
         seal.check_before_boot(&db());
     }
+    let existing_claims = planned_successor.then(|| db().recovery_claims().unwrap());
     let cut = old_build.as_ref().map(|build| {
         let db = db();
         let mut transactions = db.restart_transactions().unwrap();
@@ -125,6 +170,29 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
             let tx = db().restart_transaction(seal.id.as_str()).unwrap().unwrap();
             assert_eq!(tx.components.len(), 1);
             assert_eq!(tx.components[0].disposition, RestartDisposition::Activated);
+            assert_eq!(tx.expected.len(), 1, "{tx:?}");
+            assert_eq!(tx.expected[0].run_id, run.as_str());
+            if let Some(existing) = &existing_claims {
+                let claims = db().recovery_claims().unwrap();
+                let new: Vec<_> = claims
+                    .iter()
+                    .filter(|claim| !existing.iter().any(|old| old.claim_id == claim.claim_id))
+                    .collect();
+                let [claim] = new.as_slice() else {
+                    panic!("only one claim may activate after the cold boot: {new:?}");
+                };
+                assert_eq!(
+                    claim.state,
+                    storage::recovery::RecoveryClaimState::Activated
+                );
+                assert_eq!(claim.manifest_id, tx.components[0].manifest_id);
+                assert_eq!(
+                    tx.components[0].claim_id.as_deref(),
+                    Some(claim.claim_id.as_str())
+                );
+                assert_eq!(claim.members.len(), 1);
+                assert_eq!(claim.members[0].run_id, run.as_str());
+            }
         }
         if let Some(id) = &cut {
             let tx = db().restart_transaction(id).unwrap().unwrap();

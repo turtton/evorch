@@ -683,13 +683,26 @@ pub async fn serve(
             if !reconnect_requested {
                 s.launch.failed();
             }
-            if !orderly
+            if intentional_stop {
+                s.status =
+                    "Automatic core connection is paused. Use Reconnect to connect or start again."
+                        .into();
+                s.status_detail = None;
+            } else if !orderly
                 && !planned
                 && let Some(error) = &closed
             {
                 s.status_detail.get_or_insert_with(|| error.to_string());
             }
         });
+        if intentional_stop {
+            if !reconnect_requested && !wait_after_own_stop(&mut actions, &shared, &ctx).await {
+                return;
+            }
+            start = true;
+            auto.allow_start();
+            continue;
+        }
         // Work queued for the lost session must not leak into the next one.
         // In particular, never replay a queued command, or duplicate a first
         // history page that the new projection will ask for itself.
@@ -1453,6 +1466,23 @@ async fn pause_for_reconnect(
                 Some(Action::Reconnect) => return Paused::Reconnect,
                 Some(action) => refuse_while_disconnected(shared, ctx, action),
             },
+        }
+    }
+}
+
+/// An intentional stop has no reconnect pace: leave its result on screen
+/// until the user explicitly reconnects or closes the window.
+async fn wait_after_own_stop(
+    actions: &mut mpsc::Receiver<Action>,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+) -> bool {
+    loop {
+        match actions.recv().await {
+            None | Some(Action::Shutdown) => return false,
+            Some(Action::Reconnect) => return true,
+            Some(Action::CleanStop { .. }) => {}
+            Some(action) => refuse_while_disconnected(shared, ctx, action),
         }
     }
 }

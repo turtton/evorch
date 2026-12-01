@@ -152,6 +152,19 @@ impl LifecycleDriver {
         self.stop.clone()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn decide_next_public_stop_for_test(
+        &mut self,
+        start: impl FnOnce() -> Result<CleanStop, String>,
+    ) -> Option<CleanStop> {
+        let Some(stop::Request::Public(request)) = self.stop_requests.recv().await else {
+            panic!("expected a queued public clean stop");
+        };
+        let (request, operation) = request.begin(start)?;
+        request.accept(&operation, true);
+        Some(operation)
+    }
+
     /// Product entry exclusively borrows the stack-owned host. Only this loop
     /// can dispatch prepared commands; no storage/probe work is awaited here.
     pub async fn run_owned_with_web(
@@ -331,7 +344,6 @@ impl LifecycleDriver {
                 request = stop_request => {
                     #[cfg(target_os = "linux")]
                     if let Some(request) = request {
-                        use workbench_protocol::namespaces::lifecycle::restart::StopRejection;
                         match request {
                             stop::Request::Internal(reply) => {
                                 let accepted = host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0);
@@ -339,18 +351,9 @@ impl LifecycleDriver {
                                 let _ = reply.send(accepted);
                             }
                             stop::Request::Public(request) => {
-                                if !request.connection.matches(request.connection.epoch()) {
-                                    request.reject(StopRejection::Disconnected);
-                                } else if request.intent.observation.is_some() {
-                                    request.reject(StopRejection::ObservationChanged);
-                                } else {
-                                    match host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0) {
-                                        Ok(operation) => {
-                                            public_acceptance = Some(request);
-                                            clean_stop = Some(operation);
-                                        }
-                                        Err(_) => request.reject(StopRejection::Busy),
-                                    }
+                                if let Some((request, operation)) = request.begin(|| host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0)) {
+                                    public_acceptance = Some(request);
+                                    clean_stop = Some(operation);
                                 }
                             }
                         }

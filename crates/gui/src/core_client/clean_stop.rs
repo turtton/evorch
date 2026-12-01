@@ -346,11 +346,174 @@ pub(super) enum Change {
     None,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../evorch/tests/restart_admin/fake_core.rs"]
+mod actor_core;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
     use workbench_protocol::{namespaces::lifecycle::restart::StopRejection, wire::Revision};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn actor_preserves_its_seal_and_only_a_manual_reconnect_can_start() {
+        use super::super::{Shared, connection::serve};
+        use core_launcher::{CoreBinary, Launcher};
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+        use workbench_client::ClientConfig;
+        use workbench_protocol::{
+            commands::Command,
+            envelope::RequestBody,
+            handshake::{BuildInfo, Capability, LocalSurface},
+            ids::ClientId,
+            namespaces::lifecycle::{
+                LifecycleCommand,
+                restart::{RestartCommand, RestartRequest, StopNotice},
+            },
+        };
+        async fn until(shared: &Arc<Mutex<Shared>>, ready: impl Fn(&Shared) -> bool) {
+            let changed = shared.lock().unwrap().changed.clone();
+            loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ready(&shared.lock().unwrap()) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+        let dir = test_socket_dir::SplitDir::new();
+        let identity = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let socket = dir.sockets().join("own-stop");
+        let marker = dir.path().join("started");
+        let binary = dir.path().join("core");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\nprintf x >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut capabilities = Capability::IMPLEMENTED.to_vec();
+        if !capabilities.contains(&Capability::SafeRestart) {
+            capabilities.push(Capability::SafeRestart);
+        }
+        let core = actor_core::FakeCore::start_as(&socket, 7, capabilities, identity.identity());
+        let mut config = ClientConfig::new(
+            ClientId::new("own-stop-gui").unwrap(),
+            BuildInfo {
+                name: "own-stop".into(),
+                version: "0".into(),
+                revision: None,
+            },
+        );
+        config.local_surface = Some(LocalSurface::Desktop);
+        let launcher = Launcher::with_socket(
+            identity,
+            CoreBinary::explicit(&binary).unwrap(),
+            config,
+            socket.clone(),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (actions, rx) = tokio::sync::mpsc::channel(8);
+        let actor = serve(launcher, rx, shared.clone(), egui::Context::default());
+        tokio::pin!(actor);
+        tokio::select! {
+            () = until(&shared, |s| s.connected) => {},
+            () = &mut actor => panic!("actor returned before ready"),
+        }
+        let projection = {
+            let mut s = shared.lock().unwrap();
+            s.clean_stop.open();
+            s.clean_stop.phase = Phase::Queued;
+            s.projection
+        };
+        actions
+            .send(Action::CleanStop {
+                projection,
+                observation: None,
+            })
+            .await
+            .unwrap();
+        let request = |s: &actor_core::State| {
+            s.seen.iter().find_map(|seen| match &seen.body {
+                RequestBody::Command(Command::Lifecycle(LifecycleCommand::Restart(
+                    RestartCommand::Request(RestartRequest::CleanStop(request)),
+                ))) => Some((seen.conn, request.clone())),
+                _ => None,
+            })
+        };
+        tokio::select! {
+            () = core.wait_for(|s| request(s).is_some()) => {},
+            () = &mut actor => panic!("actor returned before sending stop"),
+        }
+        let (conn, request) = request(&core.state()).unwrap();
+        let seal = StopTerminal::Sealed {
+            seal_id: AdminId::new("actor-seal").unwrap(),
+            seal_revision: Revision(8),
+        };
+        core.push_stop(
+            conn,
+            StopNotice {
+                core_epoch: request.expected_core_epoch,
+                operation_id: request.operation_id.clone(),
+                fact: StopFact::OwnerAccepted { observation: None },
+            },
+        );
+        core.push_stop(
+            conn,
+            StopNotice {
+                core_epoch: request.expected_core_epoch,
+                operation_id: request.operation_id,
+                fact: StopFact::Terminal {
+                    outcome: seal.clone(),
+                },
+            },
+        );
+        core.stop_after_flush();
+        tokio::select! {
+            () = until(&shared, |s| !s.connected && s.status.contains("connection is paused")) => {},
+            () = &mut actor => panic!("actor returned after stop"),
+        }
+        let probe = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        probe.set_nonblocking(true).unwrap();
+        tokio::time::pause();
+        // Drive the actor at the old reconnect position before and after the
+        // maximum backoff. A connect attempt would already be in the backlog.
+        for elapsed in [Duration::ZERO, Duration::from_secs(30)] {
+            tokio::time::advance(elapsed).await;
+            std::future::poll_fn(|cx| {
+                assert!(actor.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(
+            matches!(probe.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert!(!marker.exists());
+        assert!(
+            matches!(&shared.lock().unwrap().clean_stop.phase, Phase::Finished(actual) if actual == &seal)
+        );
+        tokio::time::resume();
+        drop(probe);
+        std::fs::remove_file(&socket).unwrap();
+        actions.send(Action::Reconnect).await.unwrap();
+        tokio::select! {
+            () = until(&shared, |s| s.status_detail.as_deref().is_some_and(|e| e.contains("core exited"))) => {},
+            () = &mut actor => panic!("actor returned before manual start"),
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), b"x");
+        actions.send(Action::Shutdown).await.unwrap();
+        actor.await;
+    }
 
     #[tokio::test]
     async fn actor_honors_a_definite_refusal_even_when_the_socket_closes_immediately() {

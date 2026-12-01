@@ -136,6 +136,11 @@ fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_tur
 }
 
 #[test]
+fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph() {
+    public_cold_cache::drive_from_planned_successor(&ProductArtifact::require());
+}
+
+#[test]
 fn cold_adoption_after_build_update_has_one_tools_only_wire_boundary() {
     public_cold_cache::drive(&ProductArtifact::require(), true);
 }

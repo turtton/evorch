@@ -24,7 +24,7 @@ pub(crate) fn assert_workers_joined(core: &RestartCoordinator) {
     );
 }
 
-fn transaction(host: &BootstrappedHost) -> RestartTransaction {
+pub(super) fn transaction(host: &BootstrappedHost) -> RestartTransaction {
     let mut metadata = metadata();
     metadata.old_builtin_tool_names = host.runtime.restart_builtin_tool_names();
     host.composition

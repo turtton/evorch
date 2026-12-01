@@ -7,6 +7,18 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanStopWriterStep {
+    AuditAccept(String),
+    BeforeAcceptAck(String),
+    OtherAudit,
+    Barrier,
+    Seal,
+    Other,
+}
+
+pub type CleanStopWriterObserver = Arc<dyn Fn(CleanStopWriterStep) + Send + Sync>;
+
 /// Inspect just this SQLite connection, including a snapshot pinned by an
 /// unfinished statement in autocommit mode.
 pub fn has_active_transaction(db: &crate::Database) -> Result<bool, crate::StorageError> {
