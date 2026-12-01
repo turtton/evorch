@@ -72,36 +72,89 @@ jq -e '[.callers[] | [.role,.file]] | sort == [["core","evorch-core"],["gui","ev
 "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/compiler.json"
 "$repo/scripts/guard-artifact.sh" verify "$manifest"
 jq -e '[.callers[] | [.role,.file]] | sort == [["core","evorch-core"],["gui","evorch-gui"]]' "$manifest" >/dev/null
-# The core and the GUI ship different guard helpers (other build, same compat identity): binding
-# the GUI after the core into one directory keeps the core, because the helper is identified by its
-# compat ID, not its file hash. An earlier manifest of an incompatible helper is never overwritten
-# when that would drop a bound caller.
-alt="$work/alt"; mkdir "$alt"
-cp "$helper" "$alt/evorch-process-guard"; chmod u+w "$alt/evorch-process-guard"; printf x >>"$alt/evorch-process-guard"; chmod 0555 "$alt/evorch-process-guard"
-jq --arg sha "$(sha256sum "$alt/evorch-process-guard" | cut -d' ' -f1)" --argjson size "$(wc -c <"$alt/evorch-process-guard" | tr -d ' ')" '.helper.sha256=$sha | .helper.size_bytes=$size' "$bundle" >"$alt/guard-bundle.json"
-chmod 0444 "$alt/guard-bundle.json"
-"$repo/scripts/guard-artifact.sh" verify "$alt/guard-bundle.json"
-[[ "$(jq -r .helper.sha256 "$alt/guard-bundle.json")" != "$(jq -r .helper.sha256 "$bundle")" ]] || fail 'second helper must differ'
-two="$work/fixture/target/two"; mkdir -p "$two"
-cp "$helper" "$two/evorch-core"; cp "$helper" "$two/evorch-gui"
-jq -cn --arg app "$two/evorch-core" '{reason:"compiler-artifact",target:{name:"evorch-core",kind:["bin"]},profile:{test:false},executable:$app}' >"$work/two-core.json"
-jq -cn --arg app "$two/evorch-gui" '{reason:"compiler-artifact",target:{name:"evorch-gui",kind:["bin"]},profile:{test:false},executable:$app}' >"$work/two-gui.json"
-"$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/two-core.json"
-"$repo/scripts/guard-artifact.sh" bind-callers --bundle "$alt/guard-bundle.json" --build-metadata "$work/two-gui.json"
-"$repo/scripts/guard-artifact.sh" verify "$two/guard-bundle.json"
-jq -e --arg sha "$(jq -r .helper.sha256 "$alt/guard-bundle.json")" '([.callers[] | [.role,.file]] | sort) == [["core","evorch-core"],["gui","evorch-gui"]] and .helper.sha256 == $sha' "$two/guard-bundle.json" >/dev/null
-# Incompatible earlier manifest: refused when a bound caller would be lost, untouched.
-jq '.guard_compat_id = ("f" * 64)' "$two/guard-bundle.json" >"$work/incompatible.json"
-chmod 0444 "$work/incompatible.json"; mv -f "$work/incompatible.json" "$two/guard-bundle.json"
-before=$(sha256sum "$two/guard-bundle.json")
-must_reject "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/two-gui.json"
-grep -q 'incompatible guard helper' "$work/rejected.log" || fail 'incompatible rebind must say why'
-[[ "$before" == "$(sha256sum "$two/guard-bundle.json")" ]] || fail 'incompatible manifest was overwritten'
-# Binding every caller again replaces it: nothing is lost.
-cat "$work/two-core.json" "$work/two-gui.json" >"$work/two-both.json"
-"$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/two-both.json"
-"$repo/scripts/guard-artifact.sh" verify "$two/guard-bundle.json"
-jq -e '[.callers[] | [.role,.file]] | sort == [["core","evorch-core"],["gui","evorch-gui"]]' "$two/guard-bundle.json" >/dev/null
+# bind-callers rules (the table is in scripts/guard-artifact.sh): every combination of an earlier
+# manifest (compatible helper of another build / incompatible), its recorded caller (valid /
+# rebuilt / missing) and whether this bind names that caller again, for each input bundle.
+bind_rules() {
+  local input=$1 tag=$2 src alt="$work/alt-$2" before
+  src="$(dirname "$input")/$(jq -r .helper.file "$input")"
+  # The helper of another build: same compat identity, other file; a plain test-helper bundle
+  # without callers, whatever kind of bundle `input` is.
+  mkdir "$alt"
+  cp "$src" "$alt/evorch-process-guard"; chmod u+w "$alt/evorch-process-guard"
+  printf x >>"$alt/evorch-process-guard"; chmod 0555 "$alt/evorch-process-guard"
+  jq --arg sha "$(sha256sum "$alt/evorch-process-guard" | cut -d' ' -f1)" --argjson size "$(wc -c <"$alt/evorch-process-guard" | tr -d ' ')" \
+    '.purpose = "test-helper" | .callers = [] | .helper.file = "evorch-process-guard" | .helper.sha256 = $sha | .helper.size_bytes = $size
+     | .helper.build_args = (if .helper.profile == "release" then ["build","--locked","--release","-p","process-guard","--bin","evorch-process-guard"] else ["build","--locked","-p","process-guard","--bin","evorch-process-guard"] end)' "$input" >"$alt/guard-bundle.json"
+  chmod 0444 "$alt/guard-bundle.json"
+  "$repo/scripts/guard-artifact.sh" verify "$alt/guard-bundle.json"
+  [[ "$(jq -r .helper.sha256 "$alt/guard-bundle.json")" != "$(jq -r .helper.sha256 "$input")" ]] || fail 'second helper must differ'
+  local d meta_core meta_gui meta_both
+  meta_core="$work/$tag-core.json"; meta_gui="$work/$tag-gui.json"; meta_both="$work/$tag-both.json"
+  # <dir>: the directory of the case; the core was bound with the input helper first.
+  fresh_case() {
+    d="$work/fixture/target/$tag-$1"; mkdir -p "$d"
+    cp "$src" "$d/evorch-core"; cp "$src" "$d/evorch-gui"
+    jq -cn --arg app "$d/evorch-core" '{reason:"compiler-artifact",target:{name:"evorch-core",kind:["bin"]},profile:{test:false},executable:$app}' >"$meta_core"
+    jq -cn --arg app "$d/evorch-gui" '{reason:"compiler-artifact",target:{name:"evorch-gui",kind:["bin"]},profile:{test:false},executable:$app}' >"$meta_gui"
+    cat "$meta_core" "$meta_gui" >"$meta_both"
+    "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$input" --build-metadata "$meta_core"
+  }
+  roles() { jq -c '[.callers[].role] | sort' "$d/guard-bundle.json"; }
+  incompatible() {
+    jq '.guard_compat_id = ("f" * 64)' "$d/guard-bundle.json" >"$work/incompatible.json"
+    chmod 0444 "$work/incompatible.json"; mv -f "$work/incompatible.json" "$d/guard-bundle.json"
+  }
+  rebuilt() { chmod u+w "$d/evorch-core"; printf x >>"$d/evorch-core"; }
+  refused() { # <metadata> <bundle>
+    before=$(sha256sum "$d/guard-bundle.json")
+    must_reject "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$2" --build-metadata "$1"
+    grep -q 'incompatible guard helper' "$work/rejected.log" || fail "refusal must say why ($tag $d)"
+    [[ "$before" == "$(sha256sum "$d/guard-bundle.json")" ]] || fail "refused bind changed the manifest ($tag $d)"
+  }
+  # compatible | valid | not named again: kept, under the new helper.
+  fresh_case compat-keep
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$alt/guard-bundle.json" --build-metadata "$meta_gui"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["core","gui"]' ]] || fail "compatible valid caller was dropped ($tag)"
+  [[ "$(jq -r .helper.sha256 "$d/guard-bundle.json")" == "$(jq -r .helper.sha256 "$alt/guard-bundle.json")" ]] || fail 'helper not switched'
+  # compatible | valid | named again: replaced by the new record.
+  fresh_case compat-again
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$alt/guard-bundle.json" --build-metadata "$meta_both"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["core","gui"]' ]] || fail "compatible rebind lost a caller ($tag)"
+  # compatible | rebuilt: dropped.
+  fresh_case compat-rebuilt; rebuilt
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$alt/guard-bundle.json" --build-metadata "$meta_gui"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["gui"]' ]] || fail "rebuilt caller was kept ($tag)"
+  # compatible | missing: dropped.
+  fresh_case compat-missing; rm -f "$d/evorch-core"
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$alt/guard-bundle.json" --build-metadata "$meta_gui"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["gui"]' ]] || fail "missing caller was kept ($tag)"
+  # incompatible | valid | not named again, and named again (the unchanged ELF): refused, untouched.
+  fresh_case incompat-valid; incompatible
+  refused "$meta_gui" "$input"
+  refused "$meta_both" "$input"
+  refused "$meta_core" "$input"
+  # incompatible | rebuilt: dropped, replaced (the rebuilt ELF named again is the normal flow).
+  fresh_case incompat-rebuilt; incompatible; rebuilt
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$input" --build-metadata "$meta_both"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["core","gui"]' ]] || fail "rebuilt callers not rebound over an incompatible manifest ($tag)"
+  # incompatible | missing: dropped, replaced.
+  fresh_case incompat-missing; incompatible; rm -f "$d/evorch-core"
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$input" --build-metadata "$meta_gui"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["gui"]' ]] || fail "missing caller was kept over an incompatible manifest ($tag)"
+  # unreadable earlier manifest: nothing recorded, replaced.
+  fresh_case unreadable; printf 'not json' >"$d/guard-bundle.json.new"; chmod 0444 "$d/guard-bundle.json.new"; mv -f "$d/guard-bundle.json.new" "$d/guard-bundle.json"
+  "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$input" --build-metadata "$meta_gui"
+  "$repo/scripts/guard-artifact.sh" verify "$d/guard-bundle.json"
+  [[ "$(roles)" == '["gui"]' ]] || fail "unreadable manifest was not replaced ($tag)"
+}
+bind_rules "$bundle" test-helper
 # CI binds against the sealed product's distribution bundle, whose recipe names
 # the application packages. The development bundle is a different purpose with
 # the process-guard-only recipe, so binding must rewrite the recipe too.
@@ -115,6 +168,7 @@ jq --arg sha "$(sha256sum "$app" | cut -d' ' -f1)" --argjson size "$(wc -c <"$ap
   | .callers = [{role:"core",file:"evorch-core",size_bytes:$size,sha256:$sha}]' "$bundle" >"$dist/guard-bundle.json"
 chmod 0444 "$dist/guard-bundle.json"
 "$repo/scripts/guard-artifact.sh" verify "$dist/guard-bundle.json"
+bind_rules "$dist/guard-bundle.json" dist-core
 "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$dist/guard-bundle.json" --build-metadata "$work/compiler.json"
 "$repo/scripts/guard-artifact.sh" verify "$manifest"
 jq -e '.purpose=="development" and .helper.build_args==["build","--locked","--release","-p","process-guard","--bin","evorch-process-guard"]' "$manifest" >/dev/null

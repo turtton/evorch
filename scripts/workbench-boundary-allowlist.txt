@@ -7,6 +7,11 @@
 # dev-only test-socket-dir), and the local tools and the JS worker the CLI used to link are the
 # packages evorch-offline and evorch-js-worker, which neither crate may depend on in any kind.
 #
+# The one exception, for the gui crate only (never evorch): the GUI owns its local preview helper,
+# so it may depend directly on renderer-ipc, and on process-guard as a normal dependency declared
+# for cfg(target_os = "linux"). It is built into scripts/check-workbench-boundaries.sh, not listed
+# here, and this list stays empty.
+#
 # The check fails when ANY line below is not a comment, so a dependency cannot be put back by
 # listing it here: remove the dependency instead (reach the core through workbench-client).
 # Every direct dependency of the gui and evorch crates on another workspace crate (normal, dev

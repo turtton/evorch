@@ -84,11 +84,21 @@ prepare() {
 }
 bind() {
   # The callers to record in DEST: the ones bound now, plus those an earlier bind left beside it
-  # (e.g. the GUI after the core, whose guard helper is another build) that still match their
-  # recorded hash and size. They stay only when the earlier manifest names a compatible helper
-  # (same ABI, compat ID and target); the helper is pinned by compat ID, not by file hash. Callers
-  # that were rebuilt or are named again are dropped. Callers that would be lost under an
-  # incompatible manifest are refused instead, and the manifest is left untouched.
+  # (e.g. the GUI after the core, whose guard helper is another build). The earlier manifest is
+  # compatible when its helper has the same ABI, compat ID and target (the helper is identified by
+  # that, not by its file hash). A recorded caller is valid while its file still has the recorded
+  # hash and size. For each recorded caller:
+  #
+  #   earlier manifest | recorded caller            | named again now | result
+  #   -----------------+----------------------------+-----------------+--------------------------
+  #   compatible       | valid                      | no              | kept
+  #   compatible       | valid                      | yes             | the new record replaces it
+  #   compatible       | missing or rebuilt         | either          | dropped (stale)
+  #   incompatible     | valid                      | either          | bind refused, manifest kept
+  #   incompatible     | missing or rebuilt         | either          | dropped, manifest replaced
+  #
+  # An incompatible or unreadable manifest counts as incompatible. A valid caller is an ELF built
+  # against the earlier helper, so it cannot be bound to another one unchanged.
   keep_bound_callers() {
     local dest=$1 bundle=$2 fresh=$3 old='[]' lost='' file bytes csha role manifest="$1/guard-bundle.json" compatible=0
     if [[ -f "$manifest" && ! -L "$manifest" ]]; then
@@ -96,12 +106,12 @@ bind() {
       while IFS=$'\t' read -r role file bytes csha; do
         [[ "$file" != */* && -n "$file" && -f "$dest/$file" && ! -L "$dest/$file" ]] || continue
         [[ "$(hash "$dest/$file")" == "$csha" && "$(size "$dest/$file")" == "$bytes" ]] || continue
-        jq -e --arg role "$role" --arg file "$file" 'any(.role == $role and .file == $file)' <<<"$fresh" >/dev/null && continue
+        if [[ $compatible == 0 ]]; then lost="$lost $role:$file"; continue; fi
+        if jq -e --arg role "$role" --arg file "$file" 'any(.role == $role and .file == $file)' <<<"$fresh" >/dev/null; then continue; fi
         old=$(jq -c --arg role "$role" --arg file "$file" --argjson size "$bytes" --arg sha "$csha" '. + [{role:$role,file:$file,size_bytes:$size,sha256:$sha}]' <<<"$old")
-        lost="$lost $role:$file"
       done < <(jq -r '.callers[]? | [.role,.file,.size_bytes,.sha256] | @tsv' "$manifest" 2>/dev/null || true)
     fi
-    if [[ $compatible == 0 && -n "$lost" ]]; then
+    if [[ -n "$lost" ]]; then
       die "$manifest binds callers ($lost ) to an incompatible guard helper and is left unchanged: rebuild them and bind them together with the new helper"
     fi
     jq -cn --argjson fresh "$fresh" --argjson old "$old" '$fresh + $old'
