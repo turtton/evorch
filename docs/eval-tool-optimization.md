@@ -34,7 +34,7 @@
 
 1. `[providers.<profile>]` に provider と model ID を登録する。設定の書き方は [providers.md](providers.md) を見る。
 2. 価格と context 上限が解決できることを確認する。価格はまず models.dev から解決される。解決できなければ、設定のモデルエントリに価格を手で書く（ADR 0036 §8）。価格が不明なモデルの費用は、report に `unknown` と出る（0 円にはならない）。
-3. 評価に使う model ID を、routing 上の正確な ID に決める。現行の `main` では `+fast` が別の ID として扱われるが、**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** 以降は `+fast` 接尾辞が廃止され、`speed` / `daybreak` は routing 候補側の属性になる。PR2 導入後は provider が受け取る実際の slug のみを指定し、残った `+fast` は literal な別モデル ID として扱われる。`model_tool_descriptions` は、ここで決めた ID と完全に一致するときだけ選ばれる（base ID への暗黙の fallback は無い）。また PR2 導入後、`ultrafast` の評価予算上限では `fast_price` を代用せず、ultrafast の料金が未確定（`unknown`）として扱われる。
+3. 評価に使う model ID は、routing 候補に指定した実際の slug にする。速度の `speed` と Codex の `daybreak` は routing 候補の属性であり、model ID の suffix ではない。残った `+fast` は literal な別モデル ID として扱われる。`model_tool_descriptions` は、ここで決めた ID と完全に一致するときだけ選ばれる（base ID への暗黙の fallback は無い）。`ultrafast` の評価予算上限では `fast_price` を代用せず、ultrafast の料金が未確定（`unknown`）として扱われる。
 
 ## 2. 失敗例から sample を作る
 
@@ -137,7 +137,7 @@ grep = "評価する説明文"
 ```
 
 - 最初のキーは `[providers.<profile>]` の profile 名、2 番目は実際のモデル ID（provider が受け取る正確な slug。`tools` の下には置かない）。
-- 現行の `main` では `[model_tool_descriptions.my-provider."exact-model-id+fast"]` のように `+fast` を別キーとして書けるが、**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** 以降は `+fast` 接尾辞が廃止され、`speed` / `daybreak` は routing 候補（`[[routing.routes.<名前>]]`、評価時は `common.toml` 等）の属性になる。`model_tool_descriptions` は引き続き実 slug 単位で適用され、同じモデルの属性違いで別キーには分けない（残った `+fast` は literal な別モデル ID として扱われる。移行手順は [config-reference.md](../intents/evorch/operations/config-reference.md#fast-からの手動移行手順) を参照）。
+- `model_tool_descriptions` は provider が受け取る実 slug 単位で適用し、同じモデルの属性違いで別キーには分けない。`speed` / `daybreak` は routing 候補（`[[routing.routes.<名前>]]`、評価時は `common.toml` 等）の属性である。残った `+fast` は literal な別モデル ID として扱われる（移行手順は [config-reference.md](../intents/evorch/operations/config-reference.md#fast-からの手動移行手順) を参照）。
 - profile が未登録、または ID が profile のモデルでなければ、設定の読み込みで拒否される。
 - 対象は、build が所有する固定の builtin tool（`read`、`edit`、`write`、`apply_patch`、`grep`、`shell`、`git_diff`、`web_fetch`、`web_search`、`delegate`、runtime の meta 操作など）の、トップレベルの説明文だけである。`apply_patch` はモデルがその edit interface を選んだ場合に限る。引数 schema 内の説明、tool 名、順序、権限、公開範囲は変わらない。
 - 1 説明は非空で 8 KiB 以下（UTF-8）、1 モデルあたり 64 tool 以下。秘密情報は拒否される。

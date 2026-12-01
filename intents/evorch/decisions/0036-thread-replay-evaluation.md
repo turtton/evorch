@@ -347,7 +347,7 @@ mock-openai と scripted model を使って、次を決定的にテストする�
   - **candidate** は `eval`、`tools`、`comment_checker` を変更できない。common では `model_tool_descriptions` を設定できない。
   - simulator、judge、budget は両群で共通で、common と candidate では変えられない。
 - candidate が変えられるものに `model_tool_descriptions` を加える。
-  - キーは provider profile と、routing 上の正確な model ID（現行 `main` では `+fast` は別の ID 扱い。**PR2 `feat/codex-model-attributes` / #1227 で導入予定**の変更後は `+fast` 接尾辞が廃止されて実 slug がキーとなり、`speed` / `daybreak` は routing 候補側の属性になるため属性別のキー分けはせず、残った `+fast` は literal な別モデル ID として扱う）。`tools` の下には置かない。
+  - キーは provider profile と、routing 上の正確な model ID（provider が受け取る実 slug）。`speed` / `daybreak` は routing 候補側の属性であり、属性別のキー分けはしない。残った `+fast` は literal な別モデル ID として扱う。`tools` の下には置かない。
   - 対象は、build が所有する固定の builtin tool のトップレベルの説明だけである。tool 名、引数 schema、順序、権限、公開範囲、実装は変えない。
   - `run_js` の生成説明、動的な team tool、MCP tool、外部 host tool への指定は拒否する。
   - 1 説明は非空で 8 KiB 以下（UTF-8）、1 モデル 64 tool 以下、run が保存する snapshot は 128 KiB 以下。超過と秘密情報は拒否する。

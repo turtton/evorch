@@ -285,10 +285,9 @@ Normal `openai` and `openai-codex` requests explicitly include
 items are distinct from displayable reasoning summaries. Responses endpoints must
 be HTTP(S) URLs without URL credentials, query parameters, or fragments; these
 components cannot provide a non-secret replay identity. Items may only be replayed
-to the same profile, endpoint, route model (on `main` including the `+fast`
-suffix; in PR2 `feat/codex-model-attributes` / #1227, the real slug), wire
-model, speed, effective service tier, and (planned in PR2) Daybreak access
-program (`access_program`, omitted when `off`). Returning to an earlier model
+to the same profile, endpoint, route model slug, wire model, speed, effective
+service tier, and Daybreak access program (`access_program`, omitted when
+`off`). Returning to an earlier model
 or forking a run must not reactivate older items.
 
 The Codex official-compaction request keeps the ordinary `include`
@@ -328,19 +327,10 @@ Failures are classified for routing as follows:
 | --- | --- | --- | --- |
 | HTTP 402 | quota | whole profile | `Retry-After`, else `quota_secs` |
 | Kimi subscription HTTP 403 whose body reports a usage limit | quota | whole profile | `Retry-After`, else `quota_secs` |
-| Codex non-`off` Daybreak HTTP 403 / stream 400 with exact code `access_program_not_enabled` *(planned in PR2 `feat/codex-model-attributes`, #1227; shape is source-derived and unverified)* | auth | that `(profile, model, speed, daybreak)` member only | lifetime of the run's health (not persisted) |
+| Codex non-`off` Daybreak HTTP 403 / stream 400 with exact code `access_program_not_enabled` *(shape is source-derived and unverified)* | auth | that `(profile, model, speed, daybreak)` member only | lifetime of the run's health (not persisted) |
 | Other HTTP 401 / 403 | auth | whole profile | until settings are reloaded |
 | HTTP 429 / rate-limit response | rate limited | that `(profile, model)` across all attributes | `Retry-After`, else `rate_limit_secs` |
 | HTTP 5xx, timeout, other | — | none | — |
-
-> **Pending in PR2 (`feat/codex-model-attributes`, #1227):** On current `main`,
-> every non-Kimi HTTP 403 cools down the whole profile. Once PR2 merges, a Codex
-> candidate with `daybreak` set to `"blue"` or `"red"` whose failure matches the
-> exact `access_program_not_enabled` code stops only that `MemberKey` for the
-> run's health lifetime, allowing fallback to another attribute combination on
-> the same profile and slug (such as `standard`/`off`). HTTP 429 continues to
-> cool down `(profile, model)` across `speed` and `daybreak` attributes. See
-> [Codex compatibility](codex-compatibility.md#the-403-access_program_not_enabled-denial).
 
 Cooldown health is kept per run ID, so a failure skips the affected candidate
 only within that run. Cooldowns are not carried to other runs, including new
@@ -362,8 +352,7 @@ rate_limit_secs = 30   # default: 30 seconds
 
 A route under `[routing.routes]` is a pool of paths to the same model: each
 candidate names a profile and, optionally, the model ID that profile uses for
-it. **Planned in PR2 (`feat/codex-model-attributes`, #1227):** candidates also
-carry `speed` (`"standard"` | `"fast"` | `"ultrafast"`, default `"standard"`) and
+it. Candidates also carry `speed` (`"standard"` | `"fast"` | `"ultrafast"`, default `"standard"`) and
 `daybreak` (`"off"` | `"blue"` | `"red"`, default `"off"`), identifying members
 by `(profile, slug, speed, daybreak)`. `ultrafast` and non-`off` `daybreak`
 are Codex-only (`openai-codex-responses`); `fast` is valid on
@@ -523,11 +512,9 @@ request resolves its output limit from explicit role/category
 `generation.max_tokens`, the selected
 model's preset `max_output_tokens`, then models.dev. Positive metadata values
 are used; unknown limits retain the provider's default. The selected profile
-and model are resolved again on fallback. On current `main`, a `+fast` variant
-uses its exact configured preset when present and its base model for catalog
-lookup; **planned in PR2 (`feat/codex-model-attributes`, #1227)**, `+fast` is
-retired in favor of candidate `speed = "fast"` so lookups always use the real
-model slug.
+and model are resolved again on fallback. Speed is a route attribute rather
+than a model-ID suffix, so presets and catalog lookups use the selected model
+slug.
 Codex and Cursor do not automatically receive this limit because their wire
 formats do not support that generation field.
 `openai` profiles (OpenAI Responses) send this limit as `max_output_tokens`.
@@ -540,13 +527,11 @@ endpoints and Kimi retain `max_tokens`.
 
 Saving a provider in the GUI adds its models to the pools that serve the same
 model. A model's identity is its models.dev `canonical_model_id` together with
-its tier: on current `main`, `+fast`, or a `fast`, `highspeed`, `flex`, `eco`
-or `free` segment of the provider's model ID; **planned in PR2
-(`feat/codex-model-attributes`, #1227)**, `+fast` is no longer treated as a tier
-suffix (any remaining `+fast` ID resolves as `Standard`), only provider ID
-segments (`fast`, `highspeed`, `flex`, `eco`, `free`) define tiers, and
-auto-grouping never guesses non-default candidate attributes or merges
-attribute-differentiated rows. Pools never mix tiers or kinds (`chat` or `image_generation`). The catalog entry is found
+its tier. The `+fast` suffix is not a tier indicator; any remaining `+fast`
+model ID resolves as `Standard`. Provider ID segments (`fast`, `highspeed`,
+`flex`, `eco`, `free`) define tiers, and auto-grouping never guesses non-default
+candidate attributes or merges attribute-differentiated rows. Pools never mix
+tiers or kinds (`chat` or `image_generation`). The catalog entry is found
 through the model's `metadata_ref`, then the provider type's models.dev
 providers, then the profile name, then a unique match across the catalog.
 Models whose metadata is `manual` or `provider-default` are never grouped.
@@ -576,11 +561,11 @@ The addition is written once and is not recomputed on load. When models.dev
 later lists an `auto` candidate under another identity than its pool, the GUI
 warns once per session and leaves the configuration unchanged.
 
-### Migrating from `+fast` (planned in PR2)
+### Migrating from the legacy `+fast` suffix
 
-Once PR2 (`feat/codex-model-attributes`, #1227) merges to `main`, the `+fast`
-model ID suffix is retired and **no automatic rewriting or compatibility parser
-is performed**. Update your configuration manually:
+The `+fast` model ID suffix is no longer a speed indicator and **no automatic
+rewriting or compatibility parser is performed**. Update configurations that
+used it manually:
 
 1. **Consolidate `providers.*.models` and `default_model` onto real slugs**:
    replace `<slug>+fast` entries with the real model slug that the provider

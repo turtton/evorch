@@ -62,7 +62,7 @@ models = [
 ]
 ```
 
-解決順は model entry > profile > 既定判定。現行の `main` では `+fast` 付きの ID は完全一致するエントリがなければ `+fast` を除いた ID のエントリを使うが、**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** 以降は `+fast` の特別扱いが廃止されて model entry の `id` との完全一致のみで照合される（`speed` / `daybreak` 属性は `edit_tool` に影響せず、残った `+fast` は literal な別モデル ID として扱われる）。既定判定は、provider type が `openai` または `openai-codex` で、モデル ID が `gpt-<N>`（`gpt-` 直後の数字列で N≥5。例: `gpt-5`・`gpt-5.1-codex`・`gpt-6-astra`）のときだけ `apply-patch`、それ以外（`gpt-4.1`・`o3`・`gpt-oss-120b`、openai-compatible など他の type）は `edit`。モデル ID の `gpt-` 判定は大文字小文字を区別しない（runtime の model family 判定と同じく `GPT-5` も対象）。model entry の `id` との照合は完全一致。
+解決順は model entry > profile > 既定判定。モデル ID は model entry の `id` と完全一致で照合され、`+fast` は特別扱いしない（残った `+fast` は literal な別モデル ID として扱う）。`speed` / `daybreak` 属性は `edit_tool` に影響しない。既定判定は、provider type が `openai` または `openai-codex` で、モデル ID が `gpt-<N>`（`gpt-` 直後の数字列で N≥5。例: `gpt-5`・`gpt-5.1-codex`・`gpt-6-astra`）のときだけ `apply-patch`、それ以外（`gpt-4.1`・`o3`・`gpt-oss-120b`、openai-compatible など他の type）は `edit`。モデル ID の `gpt-` 判定は大文字小文字を区別しない（runtime の model family 判定と同じく `GPT-5` も対象）。model entry の `id` との照合は完全一致。
 
 GUI からの profile 保存・改名では、手書きの profile 直下の `edit_tool` は引き継がれる。モデルに見せるツール、履歴の再生、承認ポリシー、境界とチームの扱いは `docs/apply-patch.md` を参照。
 
@@ -105,11 +105,9 @@ claude-main = [
 
 | キー | 型 | 説明 |
 |---|---|---|
-| `routes.<name>` | `RouteCandidateConfig[]` | `profile`（必須）+ `model`（任意）の候補順リスト。**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** では `speed` と `daybreak` を追加 |
+| `routes.<name>` | `RouteCandidateConfig[]` | `profile`（必須）+ `model`（任意）の候補順リスト。`speed` と `daybreak` を属性として指定できる |
 
-### 候補属性（`speed` / `daybreak`：PR2 `feat/codex-model-attributes` で導入予定）
-
-> **未 merge 注記:** 以下の `speed` / `daybreak` フィールドおよび `+fast` 廃止は PR2（`feat/codex-model-attributes`、#1227）が `main` に merge された後に有効になります。merge 前の `main` では `speed` / `daybreak` は未知フィールドとして拒否され、従来の `+fast` 接尾辞が使われます。
+### 候補属性（`speed` / `daybreak`）
 
 ```toml
 [routing.routes]
@@ -132,7 +130,7 @@ sol = [
 
 ### `+fast` からの手動移行手順
 
-PR2（`feat/codex-model-attributes` / #1227）導入後は `+fast` 接尾辞が廃止されます。**設定の自動書き換えや互換パーサは行われないため**、利用者が以下の手順を手動で実施してください。
+`+fast` 接尾辞は速度指定として使われなくなりました。**設定の自動書き換えや互換パーサは行われないため**、旧設定を利用している場合は以下の手順を手動で実施してください。
 
 1. **`providers.*.models` と `default_model` を実際の slug にまとめる**
    `providers.<profile>.models` や `default_model` にある `<slug>+fast` 表記を、プロバイダが受け取る実際のモデル slug（例: `"gpt-6-sol"`）に統合する。重複した `<slug>` と `<slug>+fast` は 1 つの `<slug>` エントリにまとめる。

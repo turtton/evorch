@@ -29,7 +29,7 @@ route から route を参照する案も検討したが、依存関係が任意�
 
 ### 2 層に固定する
 
-- **Tier 1: 経路プール（`routing.routes`）**。同じモデルへの経路だけを並べる。候補は `profile` と `model` だけを持ち、`reasoning_effort` は持たない。速度・料金の区分（`+fast`、プロバイダ独自の `-flex` / `-fast` など）は経路の属性としてプール側に残す。コスト管理のため、ロール側では切り替えない。（※ **PR2 `feat/codex-model-attributes` / #1227 で導入予定**の変更により、`+fast` 接尾辞は廃止され、候補は `speed` / `daybreak` 属性を持ち `(profile, 解決後の model ID, speed, daybreak)` の 4 要素で識別されるようになる。詳細は末尾の追補を参照。）
+- **Tier 1: 経路プール（`routing.routes`）**。同じモデルへの経路だけを並べる。候補は `profile` と `model` に加えて `speed` / `daybreak` の属性を持ち、`reasoning_effort` は持たない。速度・料金の区分（候補の `speed`、プロバイダ独自の `-flex` / `-fast` など）は経路の属性としてプール側に残す。コスト管理のため、ロール側では切り替えない。候補は `(profile, 解決後の model ID, speed, daybreak)` の 4 要素で識別される。詳細は末尾の追補を参照。
 - **Tier 2: ロールのチェーン（`agents.*.models`）**。Tier 1 の名前を優先順に並べ、要素ごとに `reasoning_effort` を指定する。チェーンは Tier 1 だけを参照でき、チェーンがチェーンを参照することはできない。深さは常に 2 で、循環は起きない。
 - 名前付きのチェーンは作らない。チェーンの名前はロール（とカテゴリ）そのものである。ロールのセットを切り替えたい場合は既存の `role_profiles` を使う。
 
@@ -125,9 +125,7 @@ Run の開始時に、実際の invocation で解決したメンバーから fam
 
 E1 の往復、通常の compaction、Responses scope の変更、tools-only 境界は System の選び直しを許さない。ツール説明、ツールの順序、開始時系統に依存するツール追記と compaction 方針文、affinity key はこの追補によって変えない。
 
-## 追補: 候補属性（`speed` / `daybreak`）と 4 要素のメンバー識別（PR2 `feat/codex-model-attributes` / #1227 で導入予定）
-
-> **未 merge 注記:** 以下は PR2（`feat/codex-model-attributes`、#1227）で導入予定の契約である。PR2 が `main` に merge されるまで、`main` 上の実行系は従来の `profile` / `model`（`+fast` 接尾辞を含む）で動作する。
+## 追補: 候補属性（`speed` / `daybreak`）と 4 要素のメンバー識別
 
 - **候補の属性と `+fast` 廃止**: Tier 1（`routing.routes`）の各候補に閉じた列挙値 `speed = "standard" | "fast" | "ultrafast"`（省略時 `standard`）と `daybreak = "off" | "blue" | "red"`（省略時 `off`）を追加する。`model+fast` 接尾辞は廃止し、`model` にはプロバイダが受け取る実 slug を指定する（残った `+fast` は速度指定ではなく literal の slug として扱う）。`ultrafast` と非 `off` の `daybreak` は Codex（`openai-codex-responses`）専用、`fast` は `service_tier` を送れるプロトコル（`openai-responses` / `openai-completions` / `openai-codex-responses`）専用、画像生成候補には非既定値を指定できない。
 - **4 要素の `MemberKey`**: メンバー識別 `MemberKey` を `(profile, 解決後の model ID, speed, daybreak)` に拡張する。同一 profile・同一 slug でも属性が異なれば別のフォールバック候補および pin 対象となる（`reasoning_effort`、preset、候補番号、`auto` は含めない）。`model_grouping` の自動グルーピングは非既定値を推測せず、手動で属性を分けた行を統合しない。
@@ -138,4 +136,4 @@ E1 の往復、通常の compaction、Responses scope の変更、tools-only 境
 - **403 と 429 の health 範囲**:
   - Codex の非 `off` 候補が HTTP 403（`/detail/code`・`/error/code`・`x-error-json` の `error.code`）または SSE 失敗由来の HTTP 400 で正確に `access_program_not_enabled` を返した場合のみ、一般 `Auth`（profile 全体停止）から分離し、その `MemberKey` だけを当該 run の health 寿命まで停止する（永続化しない）。なお 403 / ストリーム拒否の形状は `rust-v0.171.0` のソース・テスト由来であり、実サブスクリプション backend では未観測である（`docs/codex-compatibility.md`）。一般の 403 や `off` 候補の 403 は従来どおり profile 全体を停止する。
   - `RateLimited`（429）は従来どおり `(profile, 実 slug)` 単位で冷却し、同じ profile・slug であれば `speed` / `daybreak` 属性をまたいで共有する。
-- **`+fast` からの移行（手動）**: 自動の書き換えや互換パーサは行わない。PR2 導入後、利用者は手動で ①`providers.*.models` / `default_model` を実 slug に集約、②必要な route 候補に `speed = "fast"` を追加、③名前付き `role_profiles` やモデル別設定（`model_tool_descriptions` / `edit_tool` / `context_window` / 料金 / `preset`）の差を確認、④保存済みの選択や pin を選び直す。残った `+fast` は literal の slug として扱われる。
+- **`+fast` からの移行（手動）**: 自動の書き換えや互換パーサは行わない。利用者は手動で ①`providers.*.models` / `default_model` を実 slug に集約、②必要な route 候補に `speed = "fast"` を追加、③名前付き `role_profiles` やモデル別設定（`model_tool_descriptions` / `edit_tool` / `context_window` / 料金 / `preset`）の差を確認、④保存済みの選択や pin を選び直す。残った `+fast` は literal の slug として扱われる。
