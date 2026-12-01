@@ -947,22 +947,18 @@ pub async fn serve(
             // A core that still answers lost only the connection: reconnecting
             // starts nothing and spends no crash budget, so it is not held to
             // the allowance meant for a core that keeps dying, only paced.
-            let probed = match await_probe(
-                launcher.connect_existing(LIVE_CORE_PROBE),
-                &mut actions,
-                &shared,
-                &ctx,
-            )
-            .await
-            {
-                Probed::Done(probed) => probed,
-                Probed::Reconnect => {
-                    start = true;
-                    auto.allow_start();
-                    continue;
-                }
-                Probed::Stop => return,
-            };
+            let probed =
+                match probe_live_core(&launcher, (&auto, &episode), &mut actions, &shared, &ctx)
+                    .await
+                {
+                    Probed::Done(probed) => probed,
+                    Probed::Reconnect => {
+                        start = true;
+                        auto.allow_start();
+                        continue;
+                    }
+                    Probed::Stop => return,
+                };
             match probed {
                 Ok(Some(core)) => {
                     let delay = live_backoff.next_delay(session);
@@ -1753,6 +1749,63 @@ async fn await_probe<T>(
                 Some(Action::Reconnect) => return Probed::Reconnect,
                 Some(action) => refuse_while_disconnected(shared, ctx, action),
             },
+        }
+    }
+}
+
+/// Ask whether a core still answers after the connection to it was lost. A core that
+/// answered Ready but whose endpoint record does not hold its epoch yet (the core rewrites
+/// the record a moment after its projection invalidates) is alive: it is asked again after
+/// the usual pace, connect-only, and neither takes an automatic attempt of the allowance
+/// nor is attached to on the strength of the mismatch. Only when nothing answers, or the
+/// probe fails, is the outcome the caller's to treat as a possibly dead core.
+async fn probe_live_core(
+    launcher: &core_launcher::Launcher,
+    (auto, episode): (&AutoReconnect, &Episode),
+    actions: &mut mpsc::Receiver<Action>,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+) -> Probed<Result<Option<core_launcher::ConnectedCore>, core_launcher::LaunchError>> {
+    use core_launcher::Probe;
+    let mut pace = LiveCoreBackoff::default();
+    loop {
+        let probed = match await_probe(
+            launcher.probe_existing(LIVE_CORE_PROBE),
+            actions,
+            shared,
+            ctx,
+        )
+        .await
+        {
+            Probed::Done(probed) => probed,
+            Probed::Reconnect => return Probed::Reconnect,
+            Probed::Stop => return Probed::Stop,
+        };
+        let (recorded, hello) = match probed {
+            Ok(Probe::EpochMismatch { recorded, hello }) => (recorded, hello),
+            Ok(Probe::Connected(core)) => return Probed::Done(Ok(Some(core))),
+            Ok(Probe::NoCore) => return Probed::Done(Ok(None)),
+            Err(error) => return Probed::Done(Err(error)),
+        };
+        let delay = pace.next_delay(std::time::Duration::ZERO);
+        update(shared, ctx, |s| {
+            s.status = auto_reconnect::awaiting_endpoint_record(delay);
+        });
+        tracing::info!(
+            stage = "live-core",
+            event = "endpoint-record-behind",
+            recorded_epoch = recorded,
+            hello_epoch = hello,
+            probe = pace.attempts(),
+            crash_budget_attempts_in_window = auto.used(std::time::Instant::now()),
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            since_loss_ms = ?episode.since_loss_ms(std::time::Instant::now()),
+            "the core is running but its endpoint record has not caught up with its epoch; asking again, connect-only"
+        );
+        match pause_for_reconnect(delay, actions, shared, ctx).await {
+            Paused::Elapsed => (),
+            Paused::Reconnect => return Probed::Reconnect,
+            Paused::Stop => return Probed::Stop,
         }
     }
 }
