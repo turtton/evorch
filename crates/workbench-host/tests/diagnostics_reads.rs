@@ -824,3 +824,45 @@ fn a_thread_reports_the_lanes_it_opened_even_after_they_are_detached() {
     assert_eq!(lanes.lanes, 1);
     assert_eq!(lanes.total.totals.recorded_cost_micro_usd, 500_000);
 }
+
+// Given: thread `t` opened a lane that spent $0.50, and a person then closes it (the close
+//        that schedules its archive)
+// When: the usage of `t` is read before and after the close
+// Then: the closed lane's cost stays in what `t` opened
+#[test]
+fn a_closed_lane_keeps_its_cost_in_the_thread_that_opened_it() {
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    let w = seeded_world(now_ns());
+    open_lane(&w, "t", "lane-c", "lane-c-root");
+    let lanes_of = |id: &str| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap().lanes;
+    let before = lanes_of("before");
+    assert_eq!(before.lanes, 1);
+    assert_eq!(before.total.totals.recorded_cost_micro_usd, 500_000);
+
+    let writer = w.store.handle();
+    let context = writer.lane_close_context("lane-of-lane-c".into()).unwrap();
+    writer
+        .close_lane(CloseLane {
+            closer: LaneCloser::Human {
+                surface: "gui".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::HumanClosed,
+            lane_id: context.lane_id,
+            ready_seq: None,
+            expected_management_revision: context.management_revision,
+            expected_request_revision: context.request_revision,
+            note: "done".into(),
+            verification_id: None,
+            at_ns: 3,
+        })
+        .unwrap();
+    assert!(
+        writer
+            .current_lane_close("lane-of-lane-c".into())
+            .unwrap()
+            .is_some(),
+        "the lane is closed"
+    );
+    assert_eq!(lanes_of("after"), before);
+}
