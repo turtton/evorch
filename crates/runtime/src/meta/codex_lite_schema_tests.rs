@@ -130,15 +130,29 @@ fn every_runtime_owned_tool_is_free_of_codex_lite_unsupported_keywords() {
     assert!(found.is_empty(), "unsupported keywords sent: {found:?}");
 }
 
-// Given: the `wait` tool, whose exclusivity of run_id / run_ids is a `oneOf` of `not` branches
-// When: the Lite wire copy drops them
-// Then: the canonical schema keeps the constraint; argument normalization merges valid target sets first
+// Given: the `wait` tool, whose run_id / run_ids are a union rather than exclusive alternatives
+// When: the canonical schema and its Lite wire copy are compared
+// Then: the canonical schema carries no `oneOf` / `not` branches that the Lite sanitizer would
+// have to drop, so the union contract reaches the model unchanged; only `uniqueItems` on
+// run_ids (dropped on the wire, deduplicated by normalization) differs
 #[test]
-fn the_canonical_wait_schema_keeps_its_exclusivity_constraint() {
+fn the_canonical_wait_schema_has_no_exclusivity_branches_to_strip() {
     let spec = MetaOp::from_name("wait").unwrap().spec();
+    assert!(spec.input_schema.get("oneOf").is_none());
     let mut found = Vec::new();
     violations(&spec.input_schema, "wait", &mut found);
-    assert!(!found.is_empty(), "the canonical schema is not weakened");
+    assert_eq!(found, ["wait.properties.run_ids.uniqueItems"]);
+    let wire = lite_wire(vec![spec.clone()]);
+    let sent = &wire["input"][0]["tools"][0]["tools"][0]["parameters"];
+    assert!(sent.get("oneOf").is_none());
+    assert_eq!(
+        sent["properties"]["run_id"]["description"],
+        spec.input_schema["properties"]["run_id"]["description"]
+    );
+    assert_eq!(
+        sent["properties"]["run_ids"]["description"],
+        spec.input_schema["properties"]["run_ids"]["description"]
+    );
 }
 
 // Given: a schema with `not` inside tuple-form `items` and `dependencies`, and a property named `not`

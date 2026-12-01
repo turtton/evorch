@@ -18,7 +18,9 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
                 .clone();
             // The categories were reorganized after this capture; their transition is the
             // `category_schema` scenario's, so this one keeps the schema of the build under test.
-            if tool.name == "delegate" {
+            // The same holds for `wait`: its run_id / run_ids union schema is the
+            // `wait_liveness` scenario's.
+            if matches!(tool.name.as_str(), "delegate" | "wait") {
                 old.input_schema.clone_from(&tool.input_schema);
             }
             old

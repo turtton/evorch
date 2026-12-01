@@ -34,10 +34,12 @@ pub(super) fn assert_transition(
     assert_ne!(old_wait.description, new_wait.description);
     let mut expected = old_wait.clone();
     expected.description = new_wait.description.clone();
-    expected.input_schema["oneOf"][2]["not"]["anyOf"]
-        .as_array_mut()
-        .unwrap()
-        .pop();
+    let schema = expected.input_schema.as_object_mut().unwrap();
+    schema.remove("oneOf").expect("predecessor exclusivity");
+    for property in ["run_id", "run_ids"] {
+        expected.input_schema["properties"][property]["description"] =
+            new_wait.input_schema["properties"][property]["description"].clone();
+    }
     assert_eq!(expected, *new_wait);
     assert_eq!(
         old.iter().filter(|t| t.name != "wait").collect::<Vec<_>>(),
