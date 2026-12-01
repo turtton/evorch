@@ -47,8 +47,8 @@ fn denied() -> WorkbenchError {
         "renderer access is not permitted",
     )
 }
-fn busy() -> WorkbenchError {
-    error(ErrorCode::Busy, "renderer private resource budget is full")
+fn busy(message: &'static str) -> WorkbenchError {
+    error(ErrorCode::Busy, message)
 }
 /// All image transfer places are in use; the same request can be sent again.
 fn busy_retry() -> WorkbenchError {
@@ -112,6 +112,7 @@ struct Operation {
     artifact: Option<ArtifactRef>,
     expires: Instant,
     bytes: usize,
+    result_acknowledged: bool,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 /// The bytes of a Capture and the share of the Capture budget they occupy. The
@@ -185,6 +186,76 @@ struct State {
     captures: HashMap<String, Capture>,
     subscriptions: HashMap<String, Subscription>,
     images: HashMap<String, ImageTransfer>,
+}
+
+impl State {
+    fn check_operation_slot(&self) -> Result<(), WorkbenchError> {
+        let (count, bytes) = self
+            .operations
+            .values()
+            .filter(|op| !op.result_acknowledged)
+            .fold((0, 0), |(count, bytes), op| (count + 1, bytes + op.bytes));
+        Self::check_operation_usage(
+            count,
+            bytes,
+            MAX_RENDERER_OPERATIONS - 1,
+            MAX_RESULT_BYTES - 1,
+        )
+    }
+
+    fn check_operation_usage(
+        count: usize,
+        bytes: usize,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<(), WorkbenchError> {
+        if count > max_count {
+            return Err(busy("renderer operation count limit reached"));
+        }
+        if bytes > max_bytes {
+            return Err(busy("renderer operation result byte limit reached"));
+        }
+        Ok(())
+    }
+
+    /// Reuse the oldest acknowledged results, but keep them for repeat
+    /// queries while there is room. Running operations and unacknowledged
+    /// outcomes stay until expiration.
+    fn make_operation_room(
+        &mut self,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<(), WorkbenchError> {
+        let mut bytes = self.operations.values().map(|op| op.bytes).sum::<usize>();
+        if self.operations.len() <= max_count && bytes <= max_bytes {
+            return Ok(());
+        }
+        let (mut acknowledged, mut unacknowledged_bytes) = (Vec::new(), 0);
+        for (id, op) in &self.operations {
+            if op.result_acknowledged {
+                acknowledged.push((op.expires, id.clone(), op.bytes));
+            } else {
+                unacknowledged_bytes += op.bytes;
+            }
+        }
+        Self::check_operation_usage(
+            self.operations.len() - acknowledged.len(),
+            unacknowledged_bytes,
+            max_count,
+            max_bytes,
+        )?;
+        acknowledged.sort_unstable();
+        for (_, id, size) in acknowledged {
+            if self.operations.len() > max_count || (bytes > max_bytes && size > 0) {
+                self.operations.remove(&id);
+                bytes -= size;
+            }
+            if self.operations.len() <= max_count && bytes <= max_bytes {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 pub(crate) struct RendererService {
     epoch: u64,
@@ -448,11 +519,7 @@ impl RendererService {
         tab: Option<Tab>,
     ) -> Result<RendererId, WorkbenchError> {
         let client = local(p)?.clone();
-        if state.operations.len() >= MAX_RENDERER_OPERATIONS
-            || state.operations.values().map(|op| op.bytes).sum::<usize>() >= MAX_RESULT_BYTES
-        {
-            return Err(busy());
-        }
+        state.make_operation_room(MAX_RENDERER_OPERATIONS - 1, MAX_RESULT_BYTES - 1)?;
         let operation_id = id();
         let (cancel, _) = tokio::sync::watch::channel(false);
         let artifact = tab.and_then(|physical| {
@@ -476,6 +543,7 @@ impl RendererService {
                 artifact,
                 expires: Instant::now() + RESULT_TTL,
                 bytes: 0,
+                result_acknowledged: false,
                 cancel,
             },
         );
@@ -490,19 +558,24 @@ impl RendererService {
             self.clear_previews(RendererFailure::Restart);
         }
         let mut state = self.state.lock().unwrap();
-        let bytes = outcome
-            .as_ref()
-            .ok()
-            .and_then(|output| serde_json::to_vec(output).ok())
-            .map_or(0, |bytes| bytes.len());
-        let cdp_large = matches!(&outcome, Ok(RendererOutput::Cdp { result }) if serde_json::to_vec(result).map_or(true, |bytes| bytes.len() > MAX_CDP_RESULT_BYTES));
-        let too_large = cdp_large
-            || bytes > MAX_CDP_RESULT_BYTES + 4096
-            || bytes + state.operations.values().map(|op| op.bytes).sum::<usize>()
-                > MAX_RESULT_BYTES;
-        if let Some(operation) = state.operations.get_mut(operation_id.as_str())
-            && matches!(operation.public.state, RendererOperationState::Running)
+        if state
+            .operations
+            .get(operation_id.as_str())
+            .is_some_and(|op| matches!(op.public.state, RendererOperationState::Running))
         {
+            let bytes = outcome
+                .as_ref()
+                .ok()
+                .and_then(|output| serde_json::to_vec(output).ok())
+                .map_or(0, |bytes| bytes.len());
+            let cdp_large = matches!(&outcome, Ok(RendererOutput::Cdp { result }) if serde_json::to_vec(result).map_or(true, |bytes| bytes.len() > MAX_CDP_RESULT_BYTES));
+            let too_large = cdp_large
+                || bytes > MAX_CDP_RESULT_BYTES + 4096
+                || state
+                    .make_operation_room(MAX_RENDERER_OPERATIONS, MAX_RESULT_BYTES - bytes)
+                    .is_err();
+            // The running operation is never a candidate for eviction.
+            let operation = state.operations.get_mut(operation_id.as_str()).unwrap();
             operation.public.state = match outcome {
                 Ok(_) if too_large => RendererOperationState::Failed {
                     reason: RendererFailure::ResultTooLarge,
@@ -529,7 +602,8 @@ impl RendererService {
         Ok(match query {
             BrowserQuery::ListAgentRuns { .. }
             | BrowserQuery::GetAgentObservation { .. }
-            | BrowserQuery::GetAgentSubscription { .. } => return Err(denied()),
+            | BrowserQuery::GetAgentSubscription { .. }
+            | BrowserQuery::GetRendererOperation { .. } => return Err(denied()),
             BrowserQuery::GetRendererStatus {} => {
                 let status = self.owner.status();
                 BrowserReply::Status(RendererStatus {
@@ -569,41 +643,80 @@ impl RendererService {
             BrowserQuery::GetRendererTab { tab } => {
                 BrowserReply::Tab(Box::new(self.tab(&state, tab, p, false)?.public.clone()))
             }
-            BrowserQuery::GetRendererOperation { operation_id } => {
-                let operation = state
-                    .operations
-                    .get(operation_id.as_str())
-                    .ok_or_else(denied)?;
-                let owner = if let Some(session) = &operation.session {
-                    state
-                        .sessions
-                        .get(session)
-                        .is_some_and(|session| self.session(&state, &session.reference, p).is_ok())
-                } else {
-                    Some(&operation.client) == p.client_id.as_ref()
-                        && operation.surface == p.surface
-                };
-                if !owner
-                    && !(Some(&operation.client) == p.client_id.as_ref()
-                        && operation.surface == p.surface
-                        && matches!(
-                            operation.public.state,
-                            RendererOperationState::Cancelled { .. }
-                        ))
-                {
-                    return Err(denied());
-                }
-                BrowserReply::Operation(operation.public.clone())
-            }
         })
     }
-    pub(crate) fn operation_artifact(&self, operation_id: &RendererId) -> Option<ArtifactRef> {
-        self.state
-            .lock()
+    pub(crate) fn query_operation(
+        &self,
+        operation_id: &RendererId,
+        p: &Provenance,
+        authorize_artifact: impl FnOnce(&ArtifactRef) -> Result<(), WorkbenchError>,
+    ) -> Result<RendererOperation, WorkbenchError> {
+        local(p)?;
+        self.prune();
+        let (result, artifact) = {
+            let state = self.state.lock().unwrap();
+            let operation = self.authorized_operation(&state, operation_id, p)?;
+            // Take the artifact with the result: eviction may remove the entry
+            // while ingress verifies the artifact outside this lock.
+            (operation.public.clone(), operation.artifact.clone())
+        };
+        if let Some(artifact) = &artifact {
+            authorize_artifact(artifact)?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn acknowledge_operation(
+        &self,
+        operation_id: &RendererId,
+        p: &Provenance,
+    ) -> Result<(), WorkbenchError> {
+        local(p)?;
+        let mut state = self.state.lock().unwrap();
+        let operation = self.authorized_operation(&state, operation_id, p)?;
+        if operation.expires <= Instant::now()
+            || matches!(operation.public.state, RendererOperationState::Running)
+        {
+            return Err(denied());
+        }
+        state
+            .operations
+            .get_mut(operation_id.as_str())
             .unwrap()
+            .result_acknowledged = true;
+        Ok(())
+    }
+
+    fn authorized_operation<'a>(
+        &self,
+        state: &'a State,
+        operation_id: &RendererId,
+        p: &Provenance,
+    ) -> Result<&'a Operation, WorkbenchError> {
+        let operation = state
             .operations
             .get(operation_id.as_str())
-            .and_then(|operation| operation.artifact.clone())
+            .ok_or_else(denied)?;
+        let same_client =
+            Some(&operation.client) == p.client_id.as_ref() && operation.surface == p.surface;
+        let owner = if let Some(session) = &operation.session {
+            state
+                .sessions
+                .get(session)
+                .is_some_and(|session| self.session(state, &session.reference, p).is_ok())
+        } else {
+            same_client
+        };
+        if !owner
+            && !(same_client
+                && matches!(
+                    operation.public.state,
+                    RendererOperationState::Cancelled { .. }
+                ))
+        {
+            return Err(denied());
+        }
+        Ok(operation)
     }
     pub(crate) fn command_artifact(
         &self,

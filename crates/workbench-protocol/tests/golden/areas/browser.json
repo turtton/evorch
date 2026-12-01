@@ -1,4 +1,13 @@
 {
+  "command/browser/acknowledge_renderer_operation": {
+    "payload": {
+      "payload": {
+        "operation_id": "1234567890abcdef1234567890abcdef"
+      },
+      "type": "acknowledge_renderer_operation"
+    },
+    "type": "browser"
+  },
   "command/browser/bind_agent_data": {
     "payload": {
       "payload": {

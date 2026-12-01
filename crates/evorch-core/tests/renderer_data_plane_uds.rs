@@ -10,10 +10,14 @@ use std::sync::Arc;
 use evorch_core::{backend::HostBackend, unix};
 use runtime::artifacts::{CaptureRequest, store_with_refs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use workbench_client::renderer::DataClientError;
+use workbench_client::{
+    FrameSource, Transport, TransportError, UnixSink, UnixSource, UnixTransport,
+    renderer::DataClientError,
+};
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::{
     commands::Command,
+    envelope::{ReplyEnvelope, ReplyPayload, ReplyResult, ServerFrame},
     errors::{ErrorCode, RetryAdvice},
     ids::{ProjectId, ThreadId},
     namespaces::{
@@ -21,6 +25,7 @@ use workbench_protocol::{
         browser::data::{self, BlobSource, MediaType},
         browser::*,
     },
+    queries::QueryReply,
 };
 use workspace_state::{
     ProjectId as StateProject, SidebarDocument, SidebarStore, ThreadId as StateThread, ThreadRecord,
@@ -97,6 +102,135 @@ async fn resize(a: &mut Peer, tab: &RendererTab, width: u32, height: u32) {
         .await
         .unwrap();
     a.output(&op).await;
+}
+
+/// Each input takes the same command and operation-result path as the GUI.
+async fn mouse_input(a: &mut Peer, tab: &RendererTab, i: usize, params: serde_json::Value) {
+    let kind = params["type"].as_str().unwrap().to_owned();
+    let op = a
+        .browser(BrowserCommand::RendererCdp {
+            tab: tab.reference.clone(),
+            method: "Input.dispatchMouseEvent".into(),
+            params,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("round {i}, {kind}: {error:?}"));
+    assert!(matches!(a.output(&op).await, RendererOutput::Cdp { .. }));
+}
+
+fn wheel() -> serde_json::Value {
+    serde_json::json!({
+        "type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 32,
+        "modifiers": 0,
+    })
+}
+
+async fn scroll_repeatedly(a: &mut Peer, tab: &RendererTab) {
+    // Exceed the table with wheel events alone. Only one operation is outstanding
+    // at a time: mouse_input waits for its terminal result before scrolling again.
+    for i in 0..=MAX_RENDERER_OPERATIONS {
+        mouse_input(a, tab, i + 1, wheel()).await;
+    }
+}
+
+async fn scroll_and_click(a: &mut Peer, tab: &RendererTab) {
+    // More operations than the whole table can hold. Only one input is
+    // outstanding at a time; Peer waits for the terminal result on events.
+    for i in 0..MAX_RENDERER_OPERATIONS.div_ceil(3) {
+        for params in [
+            wheel(),
+            serde_json::json!({
+                "type": "mousePressed", "x": 1, "y": 1, "button": "left",
+                "buttons": 1, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
+            }),
+            serde_json::json!({
+                "type": "mouseReleased", "x": 1, "y": 1, "button": "left",
+                "buttons": 0, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
+            }),
+        ] {
+            mouse_input(a, tab, i + 1, params).await;
+        }
+    }
+}
+
+type DropReply = Arc<std::sync::Mutex<Option<(RendererId, tokio::sync::oneshot::Sender<()>)>>>;
+struct DropOperationReply(UnixTransport, DropReply);
+struct DropOperationSource(UnixSource, DropReply);
+
+impl Transport for DropOperationReply {
+    type Sink = UnixSink;
+    type Source = DropOperationSource;
+
+    fn split(self) -> (Self::Sink, Self::Source) {
+        let (sink, source) = self.0.split();
+        (sink, DropOperationSource(source, self.1))
+    }
+}
+
+impl FrameSource for DropOperationSource {
+    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        while let Some(frame) = self.0.recv_frame().await? {
+            let mut drop_reply = self.1.lock().unwrap();
+            if let Some((target, _)) = &*drop_reply
+                && let Ok(ServerFrame::Reply(ReplyEnvelope {
+                    result:
+                        ReplyResult::Success(ReplyPayload::Query(QueryReply::Browser(
+                            BrowserReply::Operation(operation),
+                        ))),
+                    ..
+                })) = serde_json::from_slice::<ServerFrame>(&frame)
+                && &operation.operation_id == target
+                && !matches!(operation.state, RendererOperationState::Running)
+            {
+                drop_reply.take().unwrap().1.send(()).unwrap();
+            } else {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+
+    fn set_max_frame_bytes(&mut self, max_frame_bytes: u32) {
+        self.0.set_max_frame_bytes(max_frame_bytes);
+    }
+}
+
+async fn lost_operation_reply_survives_other_clients(
+    a: &mut Peer,
+    tab: &RendererTab,
+    drop_reply: &DropReply,
+    b: &mut Peer,
+    page: &ArtifactRef,
+) {
+    let session = b.session().await;
+    let other_tab = b.open(page, &session).await;
+    let id = a
+        .browser(BrowserCommand::TakeRendererNotices {
+            tab: tab.reference.clone(),
+        })
+        .await
+        .unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    *drop_reply.lock().unwrap() = Some((id.clone(), sent));
+    tokio::select! {
+        result = a.output(&id) => panic!("the terminal reply should have been dropped: {result:?}"),
+        dropped = received => dropped.expect("the core produced the terminal reply"),
+    }
+
+    // A's query was cancelled without seeing the result, and B needs more
+    // than a full table of operation slots before A retries the query.
+    scroll_and_click(b, &other_tab).await;
+    assert!(matches!(
+        a.operation(&id).await,
+        RendererOperationState::Completed {
+            output: RendererOutput::Notices { .. }
+        }
+    ));
+    let close = b
+        .browser(BrowserCommand::CloseRendererSession { session })
+        .await
+        .unwrap();
+    b.output(&close).await;
 }
 
 async fn subscribe_to(a: &Peer, tab: &RendererTab) -> Result<RendererId, ErrorCode> {
@@ -237,7 +371,11 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
             }])
             .unwrap();
     }
-    std::fs::write(project_root.join("page.html"), "<p>one</p>").unwrap();
+    std::fs::write(
+        project_root.join("page.html"),
+        r#"<main style="height:4000px"><p>one</p></main>"#,
+    )
+    .unwrap();
     std::fs::write(project_root.join("tiny.png"), TINY_PNG).unwrap();
     let mut large = TINY_PNG.to_vec();
     large.resize(6 * 1024 * 1024, 0);
@@ -289,8 +427,13 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         }
     });
 
-    let mut a = Peer::connect(&socket, "client-a").await;
-    let b = Peer::connect(&socket, "client-b").await;
+    let drop_reply = DropReply::default();
+    let transport = DropOperationReply(
+        UnixTransport::connect(&socket).await.unwrap(),
+        drop_reply.clone(),
+    );
+    let mut a = Peer::with_transport(&socket, "client-a", transport).await;
+    let mut b = Peer::connect(&socket, "client-b").await;
     let session_a = a.session().await;
     let tab = a.open(&page, &session_a).await;
     cancelled_data::verify(
@@ -354,12 +497,14 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         .bind_frames(&a.client, subscription.clone(), token.clone())
         .await
         .unwrap();
-    a.browser(BrowserCommand::SetRendererStreaming {
-        tab: tab.reference.clone(),
-        enabled: true,
-    })
-    .await
-    .unwrap();
+    let start = a
+        .browser(BrowserCommand::SetRendererStreaming {
+            tab: tab.reference.clone(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a.output(&start).await, RendererOutput::Done);
     let first = frames.next_frame().await.unwrap().expect("a frame");
     assert_eq!((first.start.width, first.start.height), (4, 2));
     assert_eq!(first.start.stride, 16);
@@ -391,6 +536,9 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
     let second = frames.next_frame().await.unwrap().expect("a newer frame");
     assert!(second.start.sequence > first.start.sequence);
     assert_ne!(second.bgra, first.bgra);
+
+    scroll_repeatedly(&mut a, &tab).await;
+    lost_operation_reply_survives_other_clients(&mut a, &tab, &drop_reply, &mut b, &page).await;
 
     // Capture: the PNG travels on a data connection of the same client.
     let capture_op = a

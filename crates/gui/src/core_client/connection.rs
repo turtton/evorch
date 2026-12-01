@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
 use workbench_protocol::namespaces::{
     ApprovalsQuery, ApprovalsReply, ProjectionQuery, ProjectionReply, artifacts::ArtifactsCommand,
+    browser::BrowserCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
@@ -1075,6 +1076,13 @@ async fn send_feature(
         request,
     } = action;
     match request {
+        FeatureRequest::Command(
+            command @ Command::Browser(BrowserCommand::AcknowledgeRendererOperation { .. }),
+        ) => {
+            // If the core never receives the acknowledgement, the result
+            // keeps its TTL. There is no user action to reconcile.
+            let _ = client.command(command).await;
+        }
         FeatureRequest::Command(command) => {
             send_command(
                 client,

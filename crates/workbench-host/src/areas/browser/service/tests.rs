@@ -1,9 +1,20 @@
 use super::*;
 use crate::{
-    areas::browser::renderer::OwnerConfig, bootstrap::restart::CommandAccess,
+    CommandHost,
+    areas::{
+        Areas,
+        browser::{BrowserArea, renderer::OwnerConfig},
+    },
+    bootstrap::restart::CommandAccess,
+    commands::CommandService,
     projection::Projection,
+    receipts::Receipts,
 };
-use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::{
+    commands::{Command, CommandReply},
+    ids::{ProjectId, RequestId, SessionId, ThreadId},
+    queries::CommandReceiptState,
+};
 
 struct NoModel;
 #[async_trait::async_trait]
@@ -24,6 +35,7 @@ impl runtime::AgentModel for NoModel {
 struct Fixture {
     _directory: tempfile::TempDir,
     _projection: Arc<Projection>,
+    runtime: runtime::AgentRuntime,
     ledger: sandbox::SpawnLedger,
     service: Arc<RendererService>,
 }
@@ -48,7 +60,7 @@ impl Fixture {
             Arc::new(tools::ToolExecutor::new(bus)),
             Arc::new(NoModel),
         );
-        let projection = Projection::new(runtime, &handle, Default::default());
+        let projection = Projection::new(runtime.clone(), &handle, Default::default());
         let service = Arc::new(RendererService {
             epoch: projection.instance_epoch().get(),
             owner,
@@ -66,6 +78,7 @@ impl Fixture {
         Self {
             _directory: directory,
             _projection: projection,
+            runtime,
             ledger,
             service,
         }
@@ -81,11 +94,18 @@ impl Fixture {
             self.service.gate.enter(CommandAccess::NewWork).unwrap(),
         )
     }
+    fn operation(
+        &self,
+        id: &RendererId,
+        p: &Provenance,
+    ) -> Result<RendererOperation, WorkbenchError> {
+        self.service.query_operation(id, p, |_| Ok(()))
+    }
     fn session(&self, p: &Provenance) -> (RendererSessionRef, RendererId) {
         let op = self
             .command(p, BrowserCommand::CreateRendererSession {})
             .unwrap();
-        let BrowserReply::Operation(RendererOperation {
+        let RendererOperation {
             state:
                 RendererOperationState::Completed {
                     output:
@@ -95,10 +115,7 @@ impl Fixture {
                         },
                 },
             ..
-        }) = self
-            .service
-            .query(&BrowserQuery::GetRendererOperation { operation_id: op }, p)
-            .unwrap()
+        } = self.operation(&op, p).unwrap()
         else {
             panic!("create session did not complete")
         };
@@ -178,16 +195,13 @@ async fn opaque_session_and_operation_ids_never_replace_transport_authorization(
             result: result.clone(),
         }),
     );
-    let query = BrowserQuery::GetRendererOperation {
-        operation_id: operation,
-    };
-    let BrowserReply::Operation(RendererOperation {
+    let RendererOperation {
         state:
             RendererOperationState::Completed {
                 output: RendererOutput::Cdp { result: actual },
             },
         ..
-    }) = f.service.query(&query, &owner).unwrap()
+    } = f.operation(&operation, &owner).unwrap()
     else {
         panic!("private result missing")
     };
@@ -198,7 +212,7 @@ async fn opaque_session_and_operation_ids_never_replace_transport_authorization(
         provenance("owner", Surface::Web),
     ] {
         assert_eq!(
-            f.service.query(&query, &p).unwrap_err().code,
+            f.operation(&operation, &p).unwrap_err().code,
             ErrorCode::PermissionDenied
         );
         assert!(
@@ -225,18 +239,14 @@ async fn opaque_session_and_operation_ids_never_replace_transport_authorization(
         session.id.as_str(),
         RendererFailure::Closed,
     );
-    let BrowserReply::Operation(RendererOperation { state, .. }) =
-        f.service.query(&query, &owner).unwrap()
-    else {
-        panic!("terminal summary missing")
-    };
+    let state = f.operation(&operation, &owner).unwrap().state;
     assert_eq!(
         state,
         RendererOperationState::Cancelled {
             reason: RendererFailure::Closed
         }
     );
-    assert!(f.service.query(&query, &other).is_err());
+    assert!(f.operation(&operation, &other).is_err());
     f.finish().await;
 }
 
@@ -301,19 +311,13 @@ async fn disconnect_revokes_frame_leases_and_resume_rotates_token_without_transf
             },
         )
         .unwrap();
-    let BrowserReply::Operation(RendererOperation {
+    let RendererOperation {
         state:
             RendererOperationState::Completed {
                 output: RendererOutput::Session { resume_token, .. },
             },
         ..
-    }) = f
-        .service
-        .query(
-            &BrowserQuery::GetRendererOperation { operation_id: op },
-            &owner,
-        )
-        .unwrap()
+    } = f.operation(&op, &owner).unwrap()
     else {
         panic!("resume did not complete")
     };
@@ -452,18 +456,7 @@ async fn private_operation_count_bytes_and_ttl_are_bounded_and_late_completion_s
             result: serde_json::json!({"oversized": "x".repeat(MAX_CDP_RESULT_BYTES)}),
         }),
     );
-    let BrowserReply::Operation(RendererOperation { state, .. }) = f
-        .service
-        .query(
-            &BrowserQuery::GetRendererOperation {
-                operation_id: op.clone(),
-            },
-            &p,
-        )
-        .unwrap()
-    else {
-        panic!("no bounded result")
-    };
+    let state = f.operation(op, &p).unwrap().state;
     assert_eq!(
         state,
         RendererOperationState::Failed {
@@ -563,13 +556,10 @@ fn insert_tab(
     reference
 }
 fn output(f: &Fixture, p: &Provenance, operation_id: RendererId) -> RendererOutput {
-    let BrowserReply::Operation(RendererOperation {
+    let RendererOperation {
         state: RendererOperationState::Completed { output },
         ..
-    }) = f
-        .service
-        .query(&BrowserQuery::GetRendererOperation { operation_id }, p)
-        .unwrap()
+    } = f.operation(&operation_id, p).unwrap()
     else {
         panic!("the operation did not complete")
     };
@@ -761,6 +751,237 @@ async fn the_installed_helper_status_gives_way_to_the_actors_own_stop() {
                 id: renderer_ipc::TabId(1),
             })
             .is_none()
+    );
+    f.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_slots_reuse_only_authorized_terminal_acknowledgements() {
+    let f = Fixture::new();
+    let owner = provenance("owner", Surface::Desktop);
+    let reserve = || {
+        f.service
+            .reserve(&mut f.service.state.lock().unwrap(), &owner, None, None)
+    };
+    let held = (0..MAX_RENDERER_OPERATIONS)
+        .map(|_| reserve().unwrap())
+        .collect::<Vec<_>>();
+    let id = &held[0];
+    let artifact = ArtifactRef {
+        project: ProjectId::new("project").unwrap(),
+        thread: ThreadId::new("thread").unwrap(),
+        artifact_id: format!("artifact-{}", "a".repeat(32)),
+        digest: "a".repeat(64),
+    };
+    f.service
+        .state
+        .lock()
+        .unwrap()
+        .operations
+        .get_mut(id.as_str())
+        .unwrap()
+        .artifact = Some(artifact.clone());
+
+    assert_eq!(
+        f.operation(id, &owner).unwrap().state,
+        RendererOperationState::Running
+    );
+    assert_eq!(
+        f.service
+            .acknowledge_operation(id, &owner)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    f.service.complete(id, Ok(RendererOutput::Done));
+    let other = provenance("other", Surface::Desktop);
+    assert_eq!(
+        f.service
+            .acknowledge_operation(id, &other)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        f.service
+            .query_operation(id, &owner, |actual| {
+                assert_eq!(actual, &artifact);
+                Err(denied())
+            })
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let refusal = reserve().unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::Busy);
+    assert_eq!(refusal.message, "renderer operation count limit reached");
+
+    let completed = RendererOperationState::Completed {
+        output: RendererOutput::Done,
+    };
+    assert_eq!(f.operation(id, &owner).unwrap().state, completed);
+    assert_eq!(
+        reserve().unwrap_err().code,
+        ErrorCode::Busy,
+        "a query alone must not free a slot"
+    );
+    f.service.acknowledge_operation(id, &owner).unwrap();
+    assert_eq!(
+        f.operation(id, &owner).unwrap().state,
+        completed,
+        "repeat reads work while cached"
+    );
+    reserve().unwrap();
+    assert_eq!(
+        f.operation(id, &owner).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        f.operation(&held[1], &owner).unwrap().state,
+        RendererOperationState::Running
+    );
+    f.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_acknowledgements_do_not_displace_other_command_receipts() {
+    let f = Fixture::new();
+    let mut host = CommandHost::new(CommandService::new(
+        f.runtime.clone(),
+        tokio::runtime::Handle::current(),
+    ))
+    .with_areas(Areas {
+        browser: BrowserArea {
+            renderer: Some(f.service.owner.clone()),
+            service: Some(f.service.clone()),
+            ..BrowserArea::default()
+        },
+        ..Areas::default()
+    })
+    .with_receipts(Receipts::with_capacity(1));
+    let mut dispatch = |session: &SessionId, request: &RequestId, command, provenance| {
+        let (reply, deferred) =
+            host.handle_request_preparing_archive(session, request, command, provenance);
+        assert!(deferred.is_none());
+        reply
+    };
+    let owner = provenance("owner", Surface::Desktop);
+    let acker = provenance("acker", Surface::Desktop);
+    let owner_session = SessionId::new("owner-session").unwrap();
+    let ack_session = SessionId::new("ack-session").unwrap();
+    let kept_request = RequestId::new("kept").unwrap();
+    let kept = dispatch(
+        &owner_session,
+        &kept_request,
+        Command::Browser(BrowserCommand::CreateRendererSession {}),
+        owner.clone(),
+    )
+    .unwrap();
+    let op = f
+        .command(&acker, BrowserCommand::CreateRendererSession {})
+        .unwrap();
+    assert!(matches!(
+        f.operation(&op, &acker).unwrap().state,
+        RendererOperationState::Completed { .. }
+    ));
+    let ack = Command::Browser(BrowserCommand::AcknowledgeRendererOperation {
+        operation_id: op.clone(),
+    });
+    let acknowledgements = ["ack-0", "ack-1", "ack-2"].map(|id| RequestId::new(id).unwrap());
+    for request in &acknowledgements {
+        assert_eq!(
+            dispatch(&ack_session, request, ack.clone(), acker.clone()).unwrap(),
+            CommandReply::accepted()
+        );
+    }
+    assert!(
+        f.service.state.lock().unwrap().operations[op.as_str()].result_acknowledged,
+        "the owner ACK still applies"
+    );
+    let denied_request = RequestId::new("denied-ack").unwrap();
+    let denied = dispatch(&owner_session, &denied_request, ack, owner).unwrap_err();
+    assert_eq!(denied.code, ErrorCode::PermissionDenied);
+    assert_eq!(denied.correlation_id.as_ref(), Some(&denied_request));
+    assert_eq!(
+        host.command_receipt(&owner_session, &kept_request)
+            .unwrap()
+            .state,
+        CommandReceiptState::Applied { reply: kept }
+    );
+    for request in acknowledgements {
+        assert_eq!(
+            host.command_receipt(&ack_session, &request).unwrap().state,
+            CommandReceiptState::Unknown
+        );
+    }
+    assert_eq!(
+        host.command_receipt(&owner_session, &denied_request)
+            .unwrap()
+            .state,
+        CommandReceiptState::Unknown
+    );
+    drop(host);
+    f.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_bytes_reuse_acknowledged_results_without_discarding_other_results() {
+    let f = Fixture::new();
+    let p = provenance("owner", Surface::Desktop);
+    let reserve = || {
+        f.service
+            .reserve(&mut f.service.state.lock().unwrap(), &p, None, None)
+    };
+    let fail = reserve().unwrap();
+    let succeed = reserve().unwrap();
+    let cdp = |n| RendererOutput::Cdp {
+        result: serde_json::json!("x".repeat(n)),
+    };
+    let overhead = serde_json::to_vec(&cdp(0)).unwrap().len();
+    let payload = MAX_CDP_RESULT_BYTES - 2;
+    let size = overhead + payload;
+    let mut held = Vec::new();
+    let mut remaining = MAX_RESULT_BYTES;
+    while remaining >= size {
+        let op = reserve().unwrap();
+        f.service.complete(&op, Ok(cdp(payload)));
+        held.push(op);
+        remaining -= size;
+    }
+    assert!(remaining > overhead);
+    let tail = reserve().unwrap();
+    f.service.complete(&tail, Ok(cdp(remaining - overhead)));
+    let refusal = reserve().unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::Busy);
+    assert_eq!(
+        refusal.message,
+        "renderer operation result byte limit reached"
+    );
+    f.service.complete(&fail, Ok(cdp(payload)));
+    assert_eq!(
+        f.operation(&fail, &p).unwrap().state,
+        RendererOperationState::Failed {
+            reason: RendererFailure::ResultTooLarge
+        }
+    );
+
+    let completed = RendererOperationState::Completed {
+        output: cdp(payload),
+    };
+    assert_eq!(f.operation(&held[0], &p).unwrap().state, completed);
+    f.service.acknowledge_operation(&held[0], &p).unwrap();
+    f.service.complete(&succeed, Ok(cdp(payload)));
+    assert_eq!(f.operation(&succeed, &p).unwrap().state, completed);
+    assert_eq!(
+        f.operation(&held[0], &p).unwrap_err().code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(f.operation(&held[1], &p).unwrap().state, completed);
+    assert_eq!(
+        f.operation(&tail, &p).unwrap().state,
+        RendererOperationState::Completed {
+            output: cdp(remaining - overhead)
+        }
     );
     f.finish().await;
 }

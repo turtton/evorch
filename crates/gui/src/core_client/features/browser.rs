@@ -105,6 +105,7 @@ const MAX_STREAM_ATTEMPTS: u8 = 3;
 /// Data tags are the feature's own numbers, apart from request tags.
 const DATA_TAG_BASE: u64 = 1 << 32;
 const PROBE_TAG_BASE: u64 = 1 << 40;
+const ACK_TAG: u64 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Purpose {
@@ -787,6 +788,18 @@ impl BrowserFeature {
             operation,
             result,
         } = f;
+        // Only a matching terminal reply can finish with an output or a
+        // renderer failure. A timeout, rejection or stale reply must not ACK.
+        if let Some(operation_id) = &operation
+            && matches!(&result, Ok(_) | Err(Failure::Renderer(_)))
+        {
+            ctx.command(
+                ACK_TAG,
+                Command::Browser(BrowserCommand::AcknowledgeRendererOperation {
+                    operation_id: operation_id.clone(),
+                }),
+            );
+        }
         if let Some(pid) = purpose.preview()
             && let Some(idx) = self.index(pid)
             && self.previews[idx].lane == Some(op)

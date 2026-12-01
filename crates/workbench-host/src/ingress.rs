@@ -30,7 +30,7 @@ use workbench_protocol::commands::{
 use workbench_protocol::envelope::Provenance;
 use workbench_protocol::errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError};
 use workbench_protocol::ids::{ProjectId, RequestId, SessionId, SubmissionId};
-use workbench_protocol::namespaces::QuestionsCommand;
+use workbench_protocol::namespaces::{QuestionsCommand, browser::BrowserCommand};
 use workbench_protocol::queries::{CommandReceipt, Query, QueryReply};
 
 use crate::commands::{
@@ -616,6 +616,7 @@ impl CommandHost {
 
     /// Like [`Self::handle_command`], and remember the outcome under `session` and
     /// `request` so `GetCommandReceipt` can answer for a client that lost the reply.
+    /// Renderer result acknowledgements are best effort and receive only a direct reply.
     pub fn handle_request(
         &mut self,
         session: &SessionId,
@@ -652,6 +653,10 @@ impl CommandHost {
         provenance: Provenance,
         mut deferred: Option<&mut Option<DeferredCommand>>,
     ) -> Result<CommandReply, WorkbenchError> {
+        let acknowledgement = matches!(
+            &command,
+            Command::Browser(BrowserCommand::AcknowledgeRendererOperation { .. })
+        );
         let subject = match &command {
             Command::Questions(QuestionsCommand::AnswerUserQuestion(q)) => self
                 .service
@@ -678,6 +683,11 @@ impl CommandHost {
             .map_err(|error| error.for_request(request.clone()));
         if let Some(job) = deferred.and_then(Option::as_mut) {
             job.request = Some((session.clone(), request.clone(), provenance));
+            return result;
+        }
+        // Clients do not recover best-effort ACKs by receipt. Recording one for every
+        // renderer result would evict recoverable command outcomes across sessions.
+        if acknowledgement {
             return result;
         }
         let recorded = self

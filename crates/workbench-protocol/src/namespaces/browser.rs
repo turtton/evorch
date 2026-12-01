@@ -30,6 +30,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "subscribe_renderer_frames",
     "unsubscribe_renderer_frames",
     "bind_renderer_data",
+    "acknowledge_renderer_operation",
     "subscribe_agent_frames",
     "unsubscribe_agent_frames",
     "bind_agent_data",
@@ -185,6 +186,11 @@ pub enum BrowserCommand {
     UnsubscribeRendererFrames {
         subscription: RendererId,
     },
+    /// Confirms receipt of the terminal result. Its cache entry may then be
+    /// reclaimed under pressure. A query alone is not an acknowledgement.
+    AcknowledgeRendererOperation {
+        operation_id: RendererId,
+    },
     /// Binds a data connection (opened with a data hello) to a frame
     /// subscription or a Capture result. Only this control connection can
     /// grant the binding: it is where the caller's provenance is known.
@@ -278,6 +284,8 @@ pub enum BrowserQuery {
     GetRendererTab {
         tab: RendererTabRef,
     },
+    /// A terminal outcome is retained until expiry unless the client first
+    /// acknowledges receipt and its space is needed for another operation.
     GetRendererOperation {
         operation_id: RendererId,
     },
