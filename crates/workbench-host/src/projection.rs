@@ -39,6 +39,13 @@ struct Replay {
     cursor: EventCursor,
     event: UiEvent,
     bytes: usize,
+    /// Thread/project scopes that stopped seeing the event's subject when it
+    /// was published (a question rerouted away from them). A cursor older than
+    /// this entry cannot resume in such a scope: replay would never carry the
+    /// loss, so the client would keep a DTO the scope no longer shows. The
+    /// list lives and is evicted with its entry, so it is bounded by the replay
+    /// limits and is empty for every other event.
+    lost: Vec<SubscriptionScope>,
 }
 /// Frozen cuts survive connection closure, but not epoch invalidation.
 const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -46,6 +53,9 @@ const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOTS: usize = 4;
 struct Frozen {
     id: SnapshotId,
+    /// What the cut was taken for. A scope that loses sight of a question
+    /// revokes only its own cuts; every other cut is read to the end.
+    scope: SubscriptionScope,
     items: Vec<SnapshotItem>,
     revision: Revision,
     high_water: EventCursor,
@@ -94,8 +104,25 @@ impl State {
         }
     }
     fn publish(&mut self, event: UiEvent, limits: SubscriptionLimits) {
+        self.publish_losing(event, Vec::new(), limits);
+    }
+    /// Publishes `event`, which took the subject away from the scopes in
+    /// `lost`. Their subscribers and cuts must already be revoked (see
+    /// [`Self::revoke_scopes`]); the entry only keeps older cursors from
+    /// resuming in them.
+    fn publish_losing(
+        &mut self,
+        event: UiEvent,
+        lost: Vec<SubscriptionScope>,
+        limits: SubscriptionLimits,
+    ) {
         let cursor = self.next_cursor();
-        let bytes = serde_json::to_vec(&event).expect("event").len() + 256;
+        let bytes = serde_json::to_vec(&event).expect("event").len()
+            + 256
+            + lost
+                .iter()
+                .map(|scope| serde_json::to_vec(scope).expect("scope").len())
+                .sum::<usize>();
         self.subscribers.retain(|s| s.queue.strong_count() > 0);
         for s in &self.subscribers {
             if matches_scope(&self.models, &s.scope, &event)
@@ -117,10 +144,52 @@ impl State {
             cursor,
             event,
             bytes,
+            lost,
         });
         while self.replay.len() > limits.replay_events || self.replay_bytes > limits.replay_bytes {
             if let Some(old) = self.replay.pop_front() {
                 self.replay_bytes -= old.bytes;
+            }
+        }
+    }
+    /// Ends what the thread/project scopes in `lost` hold of a subject they
+    /// can no longer see, without touching any other scope or the epoch:
+    /// their frozen cuts are dropped (a page read says the snapshot expired)
+    /// and their subscribers end with `ResyncRequired(CursorTooOld)`, which
+    /// discards the queue not yet sent. The terminal cursor keeps the epoch
+    /// and advances the sequence, so a client cannot drop it as a duplicate.
+    /// Offline cursors are handled by the `lost` list of the replay entry.
+    fn revoke_scopes(&mut self, lost: &[SubscriptionScope], limits: SubscriptionLimits) {
+        if lost.is_empty() {
+            return;
+        }
+        self.snapshots.retain(|cut| !lost.contains(&cut.scope));
+        let (revoked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.subscribers)
+            .into_iter()
+            .partition(|s| lost.contains(&s.scope));
+        self.subscribers = kept;
+        if revoked.is_empty() {
+            return;
+        }
+        let cursor = self.next_cursor();
+        tracing::info!(
+            epoch = self.epoch,
+            subscribers = revoked.len(),
+            "question left a scope: ending its subscriptions (ResyncRequired: CursorTooOld)"
+        );
+        for s in revoked {
+            if let Some(queue) = s.queue.upgrade() {
+                queue.push(
+                    EventEnvelope {
+                        subscription_id: s.id,
+                        cursor,
+                        caused_by_request_id: None,
+                        event: UiEvent::Projection(ProjectionEvent::ResyncRequired {
+                            reason: ResyncReason::CursorTooOld,
+                        }),
+                    },
+                    limits,
+                );
             }
         }
     }
@@ -727,6 +796,9 @@ impl Projection {
             thread.summary.revision = queries::revision(&thread.summary);
         }
         let mut changes = Vec::new();
+        // Per question whose target moved: the thread/project scopes that no
+        // longer see it. Computed against the models being replaced.
+        let mut losses: Vec<(String, Vec<SubscriptionScope>)> = Vec::new();
         for (id, value) in &next.threads {
             if state.models.threads.get(id) != Some(value) {
                 changes.push(UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
@@ -743,6 +815,14 @@ impl Projection {
         }
         for (id, value) in &next.questions {
             if state.models.questions.get(id) != Some(value) {
+                if let Some(old) = state.models.questions.get(id)
+                    && old.target != value.target
+                {
+                    let lost = question_scopes_lost(&state.models, old, &next, value);
+                    if !lost.is_empty() {
+                        losses.push((id.clone(), lost));
+                    }
+                }
                 changes.push(UiEvent::Questions(QuestionsEvent::QuestionChanged {
                     question: value.clone(),
                 }));
@@ -787,17 +867,16 @@ impl Projection {
             .runs
             .keys()
             .any(|id| !next.runs.contains_key(id))
-            // A changed target (for example Lead -> User after a lane policy
-            // change) invalidates everything, like a vanished ID. That is an
-            // intended simplification (#1026): it is rare, the resync is
-            // cheaper since #1043, and #1005 handles the lost history on the
-            // GUI side. If it becomes noticeable, reconsider a resync scoped
-            // to the question's subject.
-            || state.models.questions.iter().any(|(id, old)| {
-                next.questions
-                    .get(id)
-                    .is_none_or(|new| new.target != old.target)
-            })
+            // A vanished question is a true removal. A changed target (for
+            // example Lead -> User after a lane policy change) is not: the
+            // question and its new value still exist, so it is published as an
+            // ordinary QuestionChanged and only the thread/project scopes that
+            // stop seeing it are revoked (`revoke_scopes`; #1026).
+            || state
+                .models
+                .questions
+                .keys()
+                .any(|id| !next.questions.contains_key(id))
             || state
                 .models
                 .approvals
@@ -811,11 +890,34 @@ impl Projection {
         state.models = next;
         state.models_ready = true;
         *self.status.lock().unwrap() = state.models.status();
+        // Refresh, visibility, revocation and publication are one boundary: the
+        // state lock is held throughout. A true removal supersedes the scoped
+        // revocation, as it ends every subscription and cut anyway.
+        let mut revoked = Vec::new();
         if removed {
             state.invalidate(self.limits);
+        } else {
+            for (_, lost) in &losses {
+                for scope in lost {
+                    if !revoked.contains(scope) {
+                        revoked.push(scope.clone());
+                    }
+                }
+            }
+            state.revoke_scopes(&revoked, self.limits);
         }
         for event in changes {
-            state.publish(event, self.limits);
+            let lost = match &event {
+                UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) if !removed => {
+                    losses
+                        .iter()
+                        .find(|(id, _)| id == question.id.as_str())
+                        .map(|(_, lost)| lost.clone())
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            state.publish_losing(event, lost, self.limits);
         }
         Ok(())
     }
@@ -1149,6 +1251,12 @@ impl Projection {
                     .map_or(after.sequence == cursor.sequence, |first| {
                         after.sequence.get().saturating_add(1) >= first.cursor.sequence.get()
                     })
+                // A reroute that took a question away from this scope after
+                // `after` is not in this scope's replay, so resuming would keep
+                // the stale DTO: take a snapshot instead.
+                && !state.replay.iter().any(|entry| {
+                    entry.cursor.sequence > after.sequence && entry.lost.contains(&request.scope)
+                })
         });
         let (snapshot_id, initial_page) = if replayable {
             (None, None)
@@ -1205,6 +1313,7 @@ impl Projection {
                 .page(id.as_str(), &items, &PageRequest::default(), revision)?;
             state.snapshots.push_back(Frozen {
                 id: id.clone(),
+                scope: request.scope.clone(),
                 items,
                 revision,
                 high_water: cursor,
@@ -1580,6 +1689,50 @@ fn matches_scope(models: &Models, scope: &SubscriptionScope, event: &UiEvent) ->
                 .is_some_and(|t| &t.summary.project == project)
         }),
     }
+}
+/// The thread and project scopes that see `old` but not `new`, its value after
+/// a reroute. A scope sees a question exactly when `matches_scope` routes
+/// `QuestionChanged` to it: the requester's thread, a Lead target's thread, and
+/// the project of either, so the difference of the two audiences is what
+/// changes, not the kind of target. `All` always sees it and `Management`
+/// never does, so neither can lose it.
+fn question_scopes_lost(
+    old_models: &Models,
+    old: &QuestionView,
+    new_models: &Models,
+    new: &QuestionView,
+) -> Vec<SubscriptionScope> {
+    let old_event = UiEvent::Questions(QuestionsEvent::QuestionChanged {
+        question: old.clone(),
+    });
+    let new_event = UiEvent::Questions(QuestionsEvent::QuestionChanged {
+        question: new.clone(),
+    });
+    let mut candidates = Vec::new();
+    let lead = match &old.target {
+        QuestionTarget::Lead { lead_thread, .. } => Some(lead_thread),
+        QuestionTarget::User => None,
+    };
+    for thread in std::iter::once(&old.requester.thread).chain(lead) {
+        candidates.push(SubscriptionScope::Thread {
+            thread: thread.clone(),
+        });
+        if let Some(known) = old_models.threads.get(thread.as_str()) {
+            candidates.push(SubscriptionScope::Project {
+                project: known.summary.project.clone(),
+            });
+        }
+    }
+    let mut lost = Vec::new();
+    for scope in candidates {
+        if !lost.contains(&scope)
+            && matches_scope(old_models, &scope, &old_event)
+            && !matches_scope(new_models, &scope, &new_event)
+        {
+            lost.push(scope);
+        }
+    }
+    lost
 }
 fn snapshot_items(models: &Models, scope: &SubscriptionScope) -> Vec<SnapshotItem> {
     let mut items = vec![SnapshotItem::CoreStatus(models.status())];

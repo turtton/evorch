@@ -2801,3 +2801,156 @@ fn a_plan_change_reaches_the_thread_list_with_the_counts_and_clear_removes_them(
         None
     );
 }
+
+fn management(after: Option<EventCursor>) -> Subscribe {
+    Subscribe {
+        scope: SubscriptionScope::Management,
+        after,
+    }
+}
+#[tokio::test]
+async fn a_scoped_revocation_ends_only_its_scope_and_keeps_older_cursors_from_resuming_there() {
+    let limits = SubscriptionLimits {
+        replay_events: 3,
+        ..Default::default()
+    };
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    p.state.lock().unwrap().publish(event(0), limits);
+    let mut everyone = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let mut scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let everyone_cut = everyone.started.snapshot_id.clone().unwrap();
+    let scoped_cut = scoped.started.snapshot_id.clone().unwrap();
+    let before = scoped.started.high_water;
+    {
+        let mut s = p.state.lock().unwrap();
+        s.revoke_scopes(&[SubscriptionScope::Management], limits);
+        s.publish_losing(event(1), vec![SubscriptionScope::Management], limits);
+    }
+    let epoch = p.instance_epoch();
+
+    let terminal = scoped.recv().await.unwrap();
+    assert_eq!(
+        terminal.event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::CursorTooOld
+        })
+    );
+    assert_eq!(terminal.cursor.core_epoch, before.core_epoch);
+    assert!(terminal.cursor.sequence > before.sequence);
+    assert!(scoped.recv().await.is_none());
+    assert_eq!(everyone.recv().await.unwrap().event, event(1));
+    assert_eq!(p.instance_epoch(), epoch, "no epoch change");
+
+    let page = PageRequest::default();
+    assert_eq!(
+        p.snapshot_page(&scoped_cut, &page).unwrap_err().code,
+        ErrorCode::ResyncRequired
+    );
+    p.snapshot_page(&everyone_cut, &page).unwrap();
+
+    // A cursor from before the loss, or the terminal's own, would resume
+    // without ever learning of it; only the scope that lost sight is refused.
+    for after in [before, terminal.cursor] {
+        let mut resumed = p.subscribe_with_snapshot(&management(Some(after))).unwrap();
+        assert!(resumed.started.snapshot_id.is_some());
+        assert_eq!(
+            resumed.recv().await.unwrap().event,
+            UiEvent::Projection(ProjectionEvent::ResyncRequired {
+                reason: ResyncReason::CursorTooOld
+            })
+        );
+    }
+    let mut resumed = p.subscribe_with_snapshot(&all(Some(before))).unwrap();
+    assert!(resumed.started.snapshot_id.is_none());
+    assert_eq!(resumed.recv().await.unwrap().event, event(1));
+
+    // A cursor at the entry itself is past the loss.
+    let at_entry = EventCursor {
+        sequence: Sequence(terminal.cursor.sequence.get() + 1),
+        ..terminal.cursor
+    };
+    let resumed = p
+        .subscribe_with_snapshot(&management(Some(at_entry)))
+        .unwrap();
+    assert!(resumed.started.snapshot_id.is_none());
+}
+#[tokio::test]
+async fn the_loss_a_replay_entry_carries_leaves_with_the_entry() {
+    let limits = SubscriptionLimits {
+        replay_events: 2,
+        ..Default::default()
+    };
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    let before = p
+        .subscribe_with_snapshot(&management(None))
+        .unwrap()
+        .started
+        .high_water;
+    {
+        let mut s = p.state.lock().unwrap();
+        s.publish_losing(event(1), vec![SubscriptionScope::Management], limits);
+        s.publish(event(2), limits);
+        s.publish(event(3), limits);
+        assert_eq!(s.replay.len(), 2);
+        assert!(s.replay.iter().all(|entry| entry.lost.is_empty()));
+        assert_eq!(
+            s.replay_bytes,
+            s.replay.iter().map(|entry| entry.bytes).sum::<usize>()
+        );
+    }
+    // The entry is gone, and so is any way to resume across it.
+    let mut resumed = p
+        .subscribe_with_snapshot(&management(Some(before)))
+        .unwrap();
+    assert!(resumed.started.snapshot_id.is_some());
+    assert_eq!(
+        resumed.recv().await.unwrap().event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::CursorTooOld
+        })
+    );
+}
+#[tokio::test]
+async fn a_scoped_terminal_leaves_a_sequence_gap_that_costs_other_scopes_a_snapshot_not_events() {
+    let limits = SubscriptionLimits {
+        replay_events: 2,
+        ..Default::default()
+    };
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    p.state.lock().unwrap().publish(event(0), limits);
+    let _scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let before = p
+        .subscribe_with_snapshot(&all(None))
+        .unwrap()
+        .started
+        .high_water;
+    {
+        // The terminal takes the sequence after `before` and is no replay
+        // entry; the entry that follows it evicts event(0) and becomes the head.
+        let mut s = p.state.lock().unwrap();
+        s.revoke_scopes(&[SubscriptionScope::Management], limits);
+        s.publish_losing(event(1), vec![SubscriptionScope::Management], limits);
+        s.publish(event(2), limits);
+        assert_eq!(s.replay.len(), 2);
+        assert_eq!(s.replay[0].cursor.sequence.get(), before.sequence.get() + 2);
+    }
+    // Not the scope that lost the question, but the continuity check cannot
+    // tell the gap from lost events: a new snapshot, never a silent skip.
+    let mut resumed = p.subscribe_with_snapshot(&all(Some(before))).unwrap();
+    assert!(resumed.started.snapshot_id.is_some());
+    assert_eq!(
+        resumed.recv().await.unwrap().event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::CursorTooOld
+        })
+    );
+    // From the cursor of the gap itself, the events follow.
+    let gap = EventCursor {
+        sequence: Sequence(before.sequence.get() + 1),
+        ..before
+    };
+    let mut resumed = p.subscribe_with_snapshot(&all(Some(gap))).unwrap();
+    assert!(resumed.started.snapshot_id.is_none());
+    assert_eq!(resumed.recv().await.unwrap().event, event(1));
+    assert_eq!(resumed.recv().await.unwrap().event, event(2));
+}

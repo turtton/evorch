@@ -202,11 +202,21 @@ fn seed_thread(
     run: &str,
     title: &str,
 ) {
+    seed_thread_in(store, &common::project(), root, thread, run, title);
+}
+fn seed_thread_in(
+    store: &storage::Storage,
+    project: &ProjectId,
+    root: &std::path::Path,
+    thread: &str,
+    run: &str,
+    title: &str,
+) {
     store
         .handle()
         .upsert_threads_host(&[storage::threads::ThreadUpsert {
             thread_id: thread.into(),
-            project_id: Some(common::project().to_string()),
+            project_id: Some(project.to_string()),
             project_root: Some(root.to_string_lossy().into_owned()),
             title: Some(title.into()),
             root_run_id: Some(run.into()),
@@ -3205,5 +3215,518 @@ fn long_question_titles_and_creation_order_reach_the_client_whole() {
             assert_eq!(view.title, title, "{id}");
             view.validate().unwrap();
         }
+    }
+}
+
+// A lane question moves between the user and leads while subscribers watch it
+// from every kind of scope. Only the scopes that stop seeing it may lose their
+// stream, cut or resumable cursor; the epoch stays.
+const REQUESTER: &str = "lane-thread";
+
+struct Reroute {
+    f: Fixture,
+    _other: tempfile::TempDir,
+}
+
+impl Reroute {
+    /// `lane-thread` and `lead-p1` are in project-1, `lead-p2` and `bystander`
+    /// in project-2. The lane question starts out routed to `from`.
+    fn new(from: Option<&str>) -> Self {
+        use storage::{lane_delivery::*, lanes::*};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (runtime, store) = common::runtime_with_store_and_bus_capacity(dir.path(), 64);
+        let host = common::host_with_two_projects(&rt, runtime.clone(), dir.path(), other.path());
+        let f = Fixture {
+            rt,
+            dir,
+            store,
+            runtime,
+            host,
+        };
+        for (thread, project, root) in [
+            ("lead-p1", common::project(), f.dir.path()),
+            (REQUESTER, common::project(), f.dir.path()),
+            ("lead-p2", common::other_project(), other.path()),
+            ("bystander", common::other_project(), other.path()),
+        ] {
+            seed_thread_in(
+                &f.store,
+                &project,
+                root,
+                thread,
+                &format!("{thread}-root"),
+                thread,
+            );
+        }
+        f.store
+            .handle()
+            .create_lane(NewLane {
+                lane_id: "lane".into(),
+                thread_id: REQUESTER.into(),
+                origin_thread_id: "lead-p1".into(),
+                origin_run_id: "lead-p1-root".into(),
+                creation_key: "key".into(),
+                brief: LaneBrief {
+                    verification_requirements: Default::default(),
+                    objective: "test".into(),
+                    inputs: vec![],
+                    deliverables: vec![],
+                    acceptance_criteria: vec!["routing is visible".into()],
+                    constraints: vec![],
+                    workspace: Default::default(),
+                    report_policy: LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: Some(common::project().to_string()),
+                project_root: Some(f.dir.path().to_string_lossy().into_owned()),
+                title: None,
+                at_ns: 1,
+            })
+            .unwrap();
+        f.store
+            .handle()
+            .create_lane_question(
+                "lane".into(),
+                UserQuestion {
+                    id: "q-lane".into(),
+                    run_id: "lane-thread-root".into(),
+                    root_run_id: "lane-thread-root".into(),
+                    root_name: "lane".into(),
+                    recipient_run_ids: vec![],
+                    title: "decide?".into(),
+                    options: vec![],
+                    blocking: true,
+                    answer: None,
+                    answer_origin: None,
+                    responder: None,
+                    routing_revision: 0,
+                    management_revision: None,
+                    cancelled: false,
+                },
+                QuestionRequester {
+                    run_id: "lane-thread-root".into(),
+                    root_run_id: "lane-thread-root".into(),
+                    thread_id: REQUESTER.into(),
+                },
+                LaneDeliveryBinding::Bound,
+                2,
+            )
+            .unwrap();
+        let this = Self { f, _other: other };
+        this.write_route(from);
+        this.f.host.projection().refresh().unwrap();
+        this
+    }
+    /// Rewrites the question's canonical route without refreshing.
+    fn write_route(&self, to: Option<&str>) {
+        let db = rusqlite::Connection::open(self.f.dir.path().join("host.db")).unwrap();
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM lane_question_routes WHERE question_id='q-lane'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut route: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        route["responder"] = match to {
+            Some(thread) => serde_json::json!({"kind": "lead", "thread_id": thread}),
+            None => serde_json::json!({"kind": "user"}),
+        };
+        db.execute(
+            "UPDATE lane_question_routes SET payload=?1, responder_thread_id=?2 WHERE question_id='q-lane'",
+            rusqlite::params![route.to_string(), to],
+        )
+        .unwrap();
+    }
+    fn reroute(&self, to: Option<&str>) {
+        self.write_route(to);
+        self.f.host.projection().refresh().unwrap();
+    }
+    fn subscribe(
+        &self,
+        scope: &SubscriptionScope,
+        after: Option<EventCursor>,
+    ) -> workbench_host::subscriptions::Subscription {
+        self.f
+            .host
+            .projection()
+            .subscribe_with_snapshot(&Subscribe {
+                scope: scope.clone(),
+                after,
+            })
+            .unwrap()
+    }
+    /// Everything a subscription holds now; the subscription is then ended.
+    fn drain(&self, mut sub: workbench_host::subscriptions::Subscription) -> Drained {
+        let drained = self.take(&mut sub);
+        self.f
+            .host
+            .projection()
+            .unsubscribe(&sub.started.subscription_id);
+        drained
+    }
+    /// Everything a subscription holds now, leaving it subscribed.
+    fn take(&self, sub: &mut workbench_host::subscriptions::Subscription) -> Drained {
+        // Publication is synchronous, so what a subscription has is already
+        // queued: poll until nothing is ready instead of waiting for an end.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut events = Vec::new();
+        while let std::task::Poll::Ready(Some(event)) = std::pin::pin!(sub.recv()).poll(&mut cx) {
+            events.push(event);
+        }
+        Drained {
+            snapshot: sub.started.snapshot_id.is_some(),
+            snapshot_questions: sub
+                .started
+                .initial_page
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    SnapshotItem::Question(q) => Some(lead_of(q)),
+                    _ => None,
+                })
+                .collect(),
+            questions: events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
+                        Some(lead_of(question))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            terminal: events.iter().find_map(|e| match &e.event {
+                UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                    Some((*reason, e.cursor))
+                }
+                _ => None,
+            }),
+        }
+    }
+}
+
+struct Drained {
+    snapshot: bool,
+    /// The lead of each question in the snapshot's first page; `None` is the user.
+    snapshot_questions: Vec<Option<String>>,
+    questions: Vec<Option<String>>,
+    terminal: Option<(ResyncReason, EventCursor)>,
+}
+
+fn lead_of(question: &QuestionView) -> Option<String> {
+    match &question.target {
+        QuestionTarget::Lead { lead_thread, .. } => Some(lead_thread.as_str().to_owned()),
+        QuestionTarget::User => None,
+    }
+}
+
+fn reroute_scopes() -> Vec<SubscriptionScope> {
+    let thread = |t: &str| SubscriptionScope::Thread {
+        thread: ThreadId::new(t).unwrap(),
+    };
+    vec![
+        SubscriptionScope::All,
+        SubscriptionScope::Management,
+        thread(REQUESTER),
+        thread("lead-p1"),
+        thread("lead-p2"),
+        thread("bystander"),
+        SubscriptionScope::Project {
+            project: common::project(),
+        },
+        SubscriptionScope::Project {
+            project: common::other_project(),
+        },
+    ]
+}
+
+/// Whether `scope` sees the question while it is routed to `lead`: written out
+/// per scope rather than derived from the host's own routing.
+fn sees(scope: &SubscriptionScope, lead: Option<&str>) -> bool {
+    match scope {
+        SubscriptionScope::All => true,
+        SubscriptionScope::Management => false,
+        SubscriptionScope::Thread { thread } => {
+            thread.as_str() == REQUESTER || Some(thread.as_str()) == lead
+        }
+        SubscriptionScope::Project { project } => {
+            project.as_str() == "project-1"
+                || (project.as_str() == "project-2" && lead == Some("lead-p2"))
+        }
+    }
+}
+
+/// The projection keeps four frozen cuts, so a case watches four scopes at once.
+fn reroute_case(from: Option<&str>, to: Option<&str>, scopes: Vec<SubscriptionScope>) {
+    let r = Reroute::new(from);
+    let p = r.f.host.projection().clone();
+    let epoch = p.instance_epoch();
+    struct Watcher {
+        scope: SubscriptionScope,
+        live: workbench_host::subscriptions::Subscription,
+        before: EventCursor,
+        cut: SnapshotId,
+        first_page: Page<SnapshotItem>,
+    }
+    let watchers: Vec<Watcher> = scopes
+        .into_iter()
+        .map(|scope| {
+            let live = r.subscribe(&scope, None);
+            let cut = live.started.snapshot_id.clone().unwrap();
+            let first_page = p
+                .snapshot_page(
+                    &cut,
+                    &PageRequest {
+                        cursor: None,
+                        limit: 1,
+                    },
+                )
+                .unwrap();
+            let seen: Vec<_> = live
+                .started
+                .initial_page
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    SnapshotItem::Question(q) => Some(lead_of(q)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                seen,
+                if sees(&scope, from) {
+                    vec![from.map(str::to_owned)]
+                } else {
+                    vec![]
+                },
+                "{scope:?}: the baseline snapshot"
+            );
+            Watcher {
+                before: live.started.high_water,
+                scope,
+                live,
+                cut,
+                first_page,
+            }
+        })
+        .collect();
+
+    r.reroute(to);
+    // Continuing the paged cut taken before the change, before any new cut
+    // is taken and evicts it.
+    let watchers: Vec<_> = watchers
+        .into_iter()
+        .map(|w| {
+            let rest = p.snapshot_page(
+                &w.cut,
+                &PageRequest {
+                    cursor: w.first_page.next_cursor.clone(),
+                    limit: 200,
+                },
+            );
+            (w, rest)
+        })
+        .collect();
+
+    assert_eq!(p.instance_epoch(), epoch, "{from:?} -> {to:?}: epoch");
+    for (w, rest) in watchers {
+        let name = format!("{from:?} -> {to:?} in {:?}", w.scope);
+        let lost = sees(&w.scope, from) && !sees(&w.scope, to);
+        let arrives = sees(&w.scope, to);
+        let expected_questions = if arrives {
+            vec![to.map(str::to_owned)]
+        } else {
+            vec![]
+        };
+
+        // Live delivery.
+        let live = r.drain(w.live);
+        assert_eq!(live.questions, expected_questions, "{name}: live");
+        match (lost, live.terminal) {
+            (true, Some((reason, cursor))) => {
+                assert_eq!(reason, ResyncReason::CursorTooOld, "{name}");
+                assert_eq!(cursor.core_epoch, w.before.core_epoch, "{name}");
+                assert!(cursor.sequence > w.before.sequence, "{name}");
+                // The terminal's own cursor must not resume the old state.
+                let again = r.drain(r.subscribe(&w.scope, Some(cursor)));
+                assert!(again.snapshot, "{name}: resume from the terminal");
+                assert_eq!(
+                    again.terminal.map(|(reason, _)| reason),
+                    Some(ResyncReason::CursorTooOld),
+                    "{name}"
+                );
+                assert!(again.questions.is_empty(), "{name}");
+                assert!(again.snapshot_questions.is_empty(), "{name}");
+            }
+            (false, None) => {}
+            (lost, terminal) => panic!("{name}: lost={lost} but terminal={terminal:?}"),
+        }
+
+        if lost {
+            assert_eq!(
+                rest.unwrap_err().code,
+                ErrorCode::ResyncRequired,
+                "{name}: page continuation"
+            );
+        } else {
+            let first = if w.first_page.next_cursor.is_some() {
+                w.first_page.items.as_slice()
+            } else {
+                &[]
+            };
+            let cut: Vec<_> = first
+                .iter()
+                .chain(&rest.unwrap().items)
+                .filter_map(|item| match item {
+                    SnapshotItem::Question(q) => Some(lead_of(q)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                cut,
+                if sees(&w.scope, from) {
+                    vec![from.map(str::to_owned)]
+                } else {
+                    vec![]
+                },
+                "{name}: the cut stays the cut"
+            );
+        }
+
+        // Resuming from before the change.
+        let replay = r.drain(r.subscribe(&w.scope, Some(w.before)));
+        if lost {
+            assert!(replay.snapshot, "{name}: replay falls back");
+            assert_eq!(
+                replay.terminal.map(|(reason, _)| reason),
+                Some(ResyncReason::CursorTooOld),
+                "{name}"
+            );
+            assert!(replay.questions.is_empty(), "{name}: no stale DTO");
+        } else {
+            assert!(!replay.snapshot, "{name}: replay resumes");
+            assert_eq!(replay.terminal, None, "{name}");
+            assert_eq!(replay.questions, expected_questions, "{name}: replay");
+        }
+
+        // A snapshot taken afterwards.
+        let fresh = r.drain(r.subscribe(&w.scope, None));
+        assert_eq!(
+            fresh.snapshot_questions, expected_questions,
+            "{name}: new snapshot"
+        );
+    }
+}
+
+#[test]
+fn rerouting_a_question_ends_only_the_scopes_that_stop_seeing_it() {
+    for (from, to) in [
+        (Some("lead-p2"), None),
+        (Some("lead-p1"), None),
+        (None, Some("lead-p2")),
+        (None, Some("lead-p1")),
+        (Some("lead-p1"), Some("lead-p2")),
+        (Some("lead-p2"), Some("lead-p1")),
+    ] {
+        for scopes in reroute_scopes().chunks(4) {
+            reroute_case(from, to, scopes.to_vec());
+        }
+    }
+}
+
+/// What a client that resubscribes after every terminal pays for a run of
+/// reroutes, each its own refresh. The numbers are the effect table of the PR.
+#[derive(Default, Debug)]
+struct Followed {
+    resubscribes: usize,
+    snapshots: usize,
+    questions: usize,
+}
+
+#[test]
+fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_once() {
+    let route = [
+        Some("lead-p2"),
+        None,
+        Some("lead-p1"),
+        Some("lead-p2"),
+        None,
+    ];
+    let r = Reroute::new(None);
+    let p = r.f.host.projection().clone();
+    let epoch = p.instance_epoch();
+    let scopes = [SubscriptionScope::All, reroute_scopes()[4].clone()];
+    let mut subs: Vec<_> = scopes.iter().map(|s| r.subscribe(s, None)).collect();
+    let mut followed: Vec<Followed> = scopes.iter().map(|_| Followed::default()).collect();
+    let mut epoch_changes = 0;
+    for to in route {
+        r.reroute(to);
+        epoch_changes = p.instance_epoch().get() - epoch.get();
+        for ((scope, sub), tally) in scopes.iter().zip(&mut subs).zip(&mut followed) {
+            let seen = r.take(sub);
+            tally.questions += seen.questions.len();
+            if seen.terminal.is_some() {
+                tally.resubscribes += 1;
+                *sub = r.subscribe(scope, None);
+                tally.snapshots += usize::from(sub.started.snapshot_id.is_some());
+            }
+        }
+    }
+    let [all, lead] = &followed[..] else { panic!() };
+    eprintln!(
+        "reroutes={} full_invalidations={epoch_changes} all={all:?} lead-p2={lead:?}",
+        route.len()
+    );
+    assert_eq!(epoch_changes, 0);
+    assert_eq!(p.instance_epoch(), epoch);
+    assert_eq!(
+        (all.resubscribes, all.snapshots, all.questions),
+        (0, 0, route.len()),
+        "one QuestionChanged per reroute for the same question, and no resubscription"
+    );
+    // lead-p2 is the target twice and loses the question twice. Each loss ends
+    // its stream once and costs one resubscription with one snapshot; the
+    // arrival queued before a loss is dropped with the rest of the queue.
+    assert_eq!((lead.resubscribes, lead.snapshots), (2, 2));
+}
+
+#[test]
+fn a_true_removal_still_ends_every_subscription_even_with_a_reroute_in_the_same_refresh() {
+    for with_reroute in [false, true] {
+        let r = Reroute::new(Some("lead-p1"));
+        let p = r.f.host.projection().clone();
+        let epoch = p.instance_epoch();
+        let watchers: Vec<_> = reroute_scopes()
+            .into_iter()
+            .map(|scope| (scope.clone(), r.subscribe(&scope, None)))
+            .collect();
+        let before = watchers[0].1.started.high_water;
+        let db = rusqlite::Connection::open(r.f.dir.path().join("host.db")).unwrap();
+        db.execute("INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES ('bystander','family',1)", []).unwrap();
+        db.execute("INSERT INTO run_tombstones(run_id,thread_id,family_key) VALUES ('bystander-root','bystander','family')", []).unwrap();
+        if with_reroute {
+            r.write_route(None);
+        }
+        p.refresh().unwrap();
+        assert_eq!(
+            p.instance_epoch().get(),
+            epoch.get() + 1,
+            "reroute={with_reroute}"
+        );
+        for (scope, sub) in watchers {
+            let drained = r.drain(sub);
+            assert_eq!(
+                drained.terminal.map(|(reason, _)| reason),
+                Some(ResyncReason::EpochChanged),
+                "{scope:?} reroute={with_reroute}"
+            );
+        }
+        let resumed = r.drain(r.subscribe(&SubscriptionScope::All, Some(before)));
+        assert_eq!(
+            resumed.terminal.map(|(reason, _)| reason),
+            Some(ResyncReason::EpochChanged)
+        );
     }
 }

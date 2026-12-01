@@ -36,9 +36,25 @@ Each preview shows the most recent part of the response, up to the inline
 message limit.
 Other read models are compared with their last published DTOs. Host bus **and**
 approval notification lag invalidate the epoch and terminate all old streams;
-there is no silent lag recovery. Deletion or question routing scope removal also
-invalidates old snapshots/replay/queued DTOs. Query reads refresh the models first, so a
+there is no silent lag recovery. Deletion (a thread, run, question, approval or
+receipt that vanishes, or a thread that moves project) also invalidates old
+snapshots/replay/queued DTOs. Query reads refresh the models first, so a
 persisted tombstone is honored even before its bus notification is processed.
+
+A question whose target changes (Lead -> User, User -> Lead, Lead A -> B) still
+exists, so it does not change the epoch: the new value goes out as an ordinary
+`QuestionChanged` to every scope that sees it (`All`, the requester's thread,
+the new lead's thread, and the projects of those threads). Only the thread and
+project scopes that saw the old value and no longer see the new one lose it,
+decided by the difference of the two audiences, not by the kind of target. In
+the same locked boundary as the refresh and the publish, those scopes (and only
+they) have their subscriptions ended with `ResyncRequired(CursorTooOld)` (the
+cursor keeps the epoch and advances the sequence), their frozen cuts expired,
+and the replay entry of the change records them so that a cursor from before it,
+the terminal's included, falls back to a snapshot instead of resuming. The record
+is evicted with its entry. Every other cut is read to the end and catches up with
+the events after its high-water. A true removal in the same refresh takes
+precedence and invalidates everything.
 
 Default bounds: replay 4096 events / 8 MiB, each subscriber 256 / 1 MiB, at most
 1024 registered subscribers. A reserved terminal slot replaces an overflowing

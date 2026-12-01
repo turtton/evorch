@@ -20,7 +20,12 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::seeded(|_| ()).await
+    }
+    /// `seed` fills the store, with the host not yet open on it.
+    async fn seeded(seed: impl FnOnce(&Path)) -> Self {
         let dir = test_socket_dir::SplitDir::new();
+        seed(dir.path());
         let host = BootstrappedHost::open(BootstrapOptions {
             config_dir: dir.path().into(),
             project_root: dir.path().into(),
@@ -481,6 +486,7 @@ async fn a_disconnected_client_does_not_detach_an_inflight_job() {
 
 #[cfg(target_os = "linux")]
 mod drain;
+mod question_reroute;
 
 #[tokio::test]
 async fn ping_does_not_overtake_an_earlier_job_on_the_same_connection() {
