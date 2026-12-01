@@ -127,7 +127,11 @@ const LEFT: [FeatureId; 3] = [FeatureId::Lanes, FeatureId::Memory, FeatureId::Im
 const CENTRE: [FeatureId; 1] = [FeatureId::Browser];
 const RIGHT_BOTTOM: [FeatureId; 2] = [FeatureId::Artifacts, FeatureId::PullRequests];
 
-const SIDEBAR_FRACTION: f32 = 0.30;
+const SIDEBAR_FRACTION: f32 = crate::dock::MIN_SIDEBAR_FRACTION;
+/// The conversation's share of the width right of the projects. The rest, about a quarter
+/// of the window, holds the right-hand columns: wide enough at the default 1280 pt window
+/// for the Agents, Jobs, Note and Teams tabs side by side without the tab bar scrolling.
+const CONVERSATION_FRACTION: f32 = 0.67;
 /// The conversation's share of the centre column above the Terminal, as in the
 /// embedded workbench.
 const TERMINAL_FRACTION: f32 = 0.7;
@@ -170,7 +174,7 @@ pub fn default_dock() -> DockState<CoreTab> {
     let surface = dock.main_surface_mut();
     let [middle, left] = surface.split_left(NodeIndex::root(), SIDEBAR_FRACTION, projects);
     surface.split_below(left, 0.65, bottom_left);
-    let [conversation, right] = surface.split_right(middle, 0.7, right_top);
+    let [conversation, right] = surface.split_right(middle, CONVERSATION_FRACTION, right_top);
     surface.split_below(right, 0.5, right_bottom);
     let [_, terminal] = surface.split_below(conversation, TERMINAL_FRACTION, terminal);
     // Folded to its tab bar until opened, as in the embedded workbench: no shell starts
