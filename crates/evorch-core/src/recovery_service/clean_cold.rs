@@ -156,6 +156,7 @@ pub(super) fn announce_needs_attention(
     runtime: &runtime::AgentRuntime,
     report: &RecoveryStartupReport,
 ) {
+    use event_bus::event::diagnostic_codes;
     use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event};
     use runtime::quiesce::RecoveryReason;
     let quarantined = report
@@ -181,7 +182,7 @@ pub(super) fn announce_needs_attention(
     runtime.event_bus().emit(Event::new(DiagnosticEvent {
         source: "restart".into(),
         severity: DiagnosticSeverity::Warning,
-        code: "restart.cold_needs_attention".into(),
+        code: diagnostic_codes::RESTART_COLD_NEEDS_ATTENTION.into(),
         detail,
         run_id: None,
         thread_id: None,
