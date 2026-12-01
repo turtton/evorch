@@ -163,6 +163,15 @@ fn blockers_of(runtime: &runtime::AgentRuntime) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The restart ID the durable audit row of an operation is bound to.
+fn bound(f: &Fixture, operation: &str) -> Option<String> {
+    storage::Database::open(&f.host.composition.storage)
+        .unwrap()
+        .admin_audit_record(operation)
+        .unwrap()
+        .and_then(|row| row.restart_id)
+}
+
 /// The durable audit row of an operation: its state and outcome.
 fn audit(
     f: &Fixture,
@@ -359,5 +368,65 @@ async fn a_join_inspected_before_the_cancellation_is_refused_at_commit() {
         event_bus::AgentRunPhase::Done
     );
     drop(hold);
+    f.shutdown().await;
+}
+
+/// #886 R2, the positive control of the refusals above: while runtime itself
+/// cancels the attempt and this coordinator owns no cancellation, a join under
+/// the same conditions is inspected, committed and bound as on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_while_runtime_itself_cancels_is_committed_and_bound() {
+    let mut f = Fixture::new().await;
+    let finished = f.host.runtime.delegate_background(
+        runtime::Role::Worker,
+        "finish before the restart".into(),
+        Default::default(),
+    );
+    assert_eq!(
+        f.host.runtime.wait(finished).await.unwrap(),
+        event_bus::AgentRunPhase::Done
+    );
+    // A public owner reaches finalization; this fixture's finalizer captures
+    // nothing, so the attempt stays sealed and cancellable.
+    result(&f, f.request("owner").await).await.unwrap();
+    f.finalizer.reached.notified().await;
+    let attempt = f.core.snapshot().id.unwrap();
+    let public = f.core.snapshot().to_dto().restart_id.unwrap();
+    // Runtime cancels it itself; its finish waits at the held gate.
+    let (entered, held) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let gate = {
+        let runtime = f.host.runtime.clone();
+        std::thread::spawn(move || {
+            runtime.with_manual_launch_gate_for_test(|| {
+                entered.send(()).unwrap();
+                // Returns at once after the sender was dropped.
+                let _ = opened.recv();
+            })
+        })
+    };
+    tokio::task::spawn_blocking(move || held.recv().unwrap())
+        .await
+        .unwrap();
+    let canceller = {
+        let runtime = f.host.runtime.clone();
+        caller(move || runtime.cancel(finished))
+    };
+    core_phase(&f, CorePhase::Cancelling).await;
+    assert_eq!(f.core.snapshot().id, Some(attempt));
+    // A new operation under the same conditions joins the same attempt.
+    let joiner = f.submit(command(f.request("joiner").await)).unwrap();
+    joiner.await.unwrap().unwrap();
+    f.event(3, "joiner").await;
+    assert_eq!(bound(&f, "joiner"), Some(public.as_str().to_owned()));
+    assert_eq!(f.core.snapshot().phase, CorePhase::Cancelling);
+    drop(open);
+    tokio::task::spawn_blocking(move || {
+        gate.join().unwrap();
+        let _ = canceller.join().unwrap();
+    })
+    .await
+    .unwrap();
+    core_phase(&f, CorePhase::Running).await;
     f.shutdown().await;
 }

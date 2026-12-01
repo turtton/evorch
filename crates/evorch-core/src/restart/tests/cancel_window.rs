@@ -501,7 +501,8 @@ fn owner_moved_the_generation(runtime: &AgentRuntime, attempt: &RestartAttempt) 
 #[cfg(target_os = "linux")]
 async fn clean_stop_waits_for_the_owner(at: OwnerAt) {
     use crate::restart::clean_stop::{CleanStopOrigin, CleanStopProgress};
-    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let model = Arc::new(Model::default());
+    let (_dir, mut host) = boot_composition(model.clone(), true).await;
     let core = RestartCoordinator::new(&host);
     let held = host.runtime.producer_gate().try_enter().unwrap();
     let (id, queued) = request_with_queued_run(&core).await;
@@ -584,18 +585,24 @@ async fn clean_stop_waits_for_the_owner(at: OwnerAt) {
         matches!(finished, CleanStopProgress::Sealed { .. }),
         "{finished:?}"
     );
-    // The queued launch the owner persisted was launched and the clean stop
-    // captured it as resumable. A retired launch ends its intent as terminal
-    // and fails the run.
+    // The queued launch the owner persisted was not retired. Either it ran
+    // to a normal end before the clean stop took over (the queued run is the
+    // only one calling the model here), or the clean stop captured it as a
+    // resumable run. A retired launch ends its intent as terminal and fails
+    // the run; an unexecuted one neither ran nor was captured.
+    let phase = host.runtime.inspect_agent(queued).unwrap().phase;
+    let calls = model.0.load(std::sync::atomic::Ordering::SeqCst);
     let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
     let row = db.resume_intent(&queued.to_string()).unwrap().unwrap();
     let payload: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
-    assert_eq!(payload["active"], true, "{payload}");
-    assert!(payload["stop_reason"].is_null(), "{payload}");
-    assert!(!payload["checkpoint"].is_null(), "{payload}");
-    assert_ne!(
-        host.runtime.inspect_agent(queued).unwrap().phase,
-        event_bus::AgentRunPhase::Error
+    let ran = phase == event_bus::AgentRunPhase::Done && calls > 0;
+    let captured = phase != event_bus::AgentRunPhase::Error
+        && payload["active"] == true
+        && payload["stop_reason"].is_null()
+        && !payload["checkpoint"].is_null();
+    assert!(
+        ran || captured,
+        "the queued launch neither ran nor was captured: {phase:?}, {calls} model calls, {payload}"
     );
 }
 
@@ -720,18 +727,46 @@ async fn an_unowned_cancelling_attempt_keeps_the_paths_of_main() {
     // Runtime answers it as stale once its own cancellation finished; the
     // mark is gone afterwards and the attempt reopens as on main.
     let (next, gate, open, canceller) = unowned_cancelling(&core, &runtime, finished).await;
-    let (owning, owned) = mpsc::channel();
-    *core.0.hooks.owned.lock().unwrap() = Some(Box::new(move || owning.send(()).unwrap()));
+    // The owner stops after placing its mark and before calling runtime, until
+    // released: the mark is certainly in place while Stop is asked.
+    let (arrived, owning) = mpsc::channel();
+    let (proceed, waits) = mpsc::channel::<()>();
+    *core.0.hooks.owned.lock().unwrap() = Some(Box::new(move || {
+        arrived.send(()).unwrap();
+        // Returns at once after the release was dropped.
+        let _ = waits.recv();
+    }));
     let controller = core.clone();
     tokio::task::spawn_blocking(move || {
         let owner = controller.clone();
         let cancel = caller(move || owner.cancel(next));
-        owned.recv().unwrap();
-        // While it waits, the explicit Cancel is an owner like any other.
+        owning.recv().unwrap();
+        // While it owns the cancellation, the explicit Cancel is an owner like
+        // any other: Stop answers Busy and is never delivered. A delivered Stop
+        // would wait for the runtime cancellation this test still holds, so
+        // its return and its delivery share one channel.
+        let (event, events) = mpsc::channel();
+        *controller.0.hooks.delivers.lock().unwrap() = Some(event.clone());
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = {
+            let (stopper, returned) = (controller.clone(), returned.clone());
+            caller(move || {
+                let result = stopper.stop(target, StopScope::SelfOnly);
+                returned.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = event.send(());
+                result
+            })
+        };
+        events.recv().unwrap();
+        assert!(
+            returned.load(std::sync::atomic::Ordering::SeqCst),
+            "Stop was delivered while the explicit Cancel owned the cancellation"
+        );
         assert!(matches!(
-            controller.stop(target, StopScope::SelfOnly),
+            stop.join().unwrap(),
             Err(RuntimeError::RestartBusy)
         ));
+        drop(proceed);
         drop(open);
         gate.join().unwrap();
         assert!(cancel.join().unwrap().is_err());
@@ -745,5 +780,51 @@ async fn an_unowned_cancelling_attempt_keeps_the_paths_of_main() {
         core.stop(target, StopScope::SelfOnly),
         Err(RuntimeError::RestartBusy)
     ));
+    host.shutdown().await.unwrap();
+}
+
+/// #886 R2: an owner whose runtime call failed while runtime itself still
+/// cancels the attempt clears its mark, keeps the attempt and its phase, and
+/// notifies waiters, before the runtime cancellation ends.
+#[tokio::test]
+async fn an_err_while_runtime_still_cancels_clears_the_mark_and_notifies() {
+    let (_dir, mut host) = boot_with_model(Arc::new(Model::default())).await;
+    let core = RestartCoordinator::new(&host);
+    let finished = finished_run(&host.runtime).await;
+    let runtime = host.runtime.clone();
+    let (id, gate, open, canceller) = unowned_cancelling(&core, &runtime, finished).await;
+    // Own the cancellation as an explicit Cancel would, then report the
+    // owner's runtime result directly at the boundary that reflects it.
+    let attempt = {
+        let mut state = core.0.state.lock().unwrap();
+        let attempt = state.attempt.clone().unwrap();
+        core.begin_owned_cancel(&mut state, id, Vec::new());
+        attempt
+    };
+    // No await from here to the checks: on this current-thread runtime the
+    // preparation worker, the only other publisher, cannot republish.
+    let changed = core.subscribe();
+    let settled = core.settle_owned_cancel(id, &attempt, &Err(RuntimeError::RestartBusy));
+    assert_eq!(settled, Some(RestartPhase::Cancelling));
+    assert!(changed.has_changed().unwrap(), "settling did not notify");
+    {
+        let state = core.0.state.lock().unwrap();
+        assert_eq!(state.id, Some(id));
+        assert_eq!(state.phase, RestartPhase::Cancelling);
+        assert!(state.owned_cancel.is_none());
+    }
+    // Runtime's own cancellation is still held at the manual-launch gate.
+    assert_eq!(
+        runtime.restart_attempt_state(&attempt),
+        runtime::quiesce::RestartAttemptState::Cancelling
+    );
+    drop(open);
+    tokio::task::spawn_blocking(move || {
+        gate.join().unwrap();
+        let _ = canceller.join().unwrap();
+    })
+    .await
+    .unwrap();
+    phase(&core, RestartPhase::Running).await;
     host.shutdown().await.unwrap();
 }
