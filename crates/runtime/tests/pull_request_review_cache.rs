@@ -105,10 +105,20 @@ async fn a_facts_update_changes_only_the_facts_in_the_next_review() {
         Some("Title for b"),
         "the title moved with the facts"
     );
+    assert!(
+        world
+            .stored_body()
+            .is_some_and(|body| body.contains(BODY_MARKER)),
+        "the description is stored, so its absence below is not for want of one"
+    );
     for (instruction, payload) in &reviews {
         assert!(
             !instruction.contains(TITLE_PREFIX) && !payload.to_string().contains(TITLE_PREFIX),
             "a title is for the display only"
+        );
+        assert!(
+            !instruction.contains(BODY_MARKER) && !payload.to_string().contains(BODY_MARKER),
+            "a description is for the display only"
         );
     }
     assert!(reviews[0].0.contains("harness_facts"));
@@ -207,6 +217,12 @@ async fn a_title_edit_changes_neither_the_review_input_nor_the_agents_requests()
         world.stored_title().as_deref(),
         Some("Renamed after review")
     );
+    assert!(
+        world
+            .stored_body()
+            .is_some_and(|body| body.contains("Renamed after review")),
+        "the description moved with the title and is stored"
+    );
     let reviews = reviews(&model, "Review a shell sandbox permission request.").await;
     assert_eq!(reviews.len(), 2);
     let normalized = |mut payload: Value| {
@@ -224,6 +240,10 @@ async fn a_title_edit_changes_neither_the_review_input_nor_the_agents_requests()
     for (instruction, payload) in &reviews {
         let text = format!("{instruction}{payload}");
         assert!(!text.contains(TITLE_PREFIX) && !text.contains("Renamed"));
+        assert!(
+            !text.contains(BODY_MARKER),
+            "a description reached a review"
+        );
     }
     let observed = model.observed().await;
     let offered = model.observed_tools().await;
@@ -245,6 +265,7 @@ async fn a_title_edit_changes_neither_the_review_input_nor_the_agents_requests()
     };
     assert_eq!(sent(&agent[..2]), sent(&agent[2..]));
     assert!(!sent(&agent).contains("Renamed") && !sent(&agent).contains(TITLE_PREFIX));
+    assert!(!sent(&agent).contains(BODY_MARKER));
 }
 
 // Given: a linked thread whose stored facts are old / When: a web_fetch call is reviewed /

@@ -58,6 +58,7 @@ fn read_of(thread: &ThreadId, linked: bool) -> ThreadPullRequest {
                 review_decision: ReviewDecision::None,
             }),
             title: Some("Honour next on login".into()),
+            body: Some("## Summary\n\nHonour the redirect target.\n\n- one\n- two".into()),
             fetched_at: Some(UnixMillis(u64::try_from(now).unwrap())),
             last_failure: None,
             consecutive_failures: 0,
@@ -201,8 +202,8 @@ impl Screen {
 // Given: thr-1, selected, links o/r#7 whose test check failed
 // When: the conversation is drawn, its bar expanded, and Refresh pressed
 // Then: the bar above the composer names the pull request, its state and CI, expands
-//       into the facts locally (nothing is sent), and Refresh asks the core to fetch
-//       thr-1's pull request
+//       into its tabs locally (nothing is sent: the Overview first, the facts on Details,
+//       the checks on Checks), and Refresh asks the core to fetch thr-1's pull request
 #[test]
 fn a_linked_threads_conversation_draws_its_bar_and_refreshes_it_through_the_core() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
@@ -215,7 +216,13 @@ fn a_linked_threads_conversation_draws_its_bar_and_refreshes_it_through_the_core
     screen.harness.get_by_label("Expand pull request").click();
     assert!(screen.settle_pull_requests().is_empty());
     screen.harness.get_by_label("Collapse pull request");
+    screen.harness.get_by_label("Honour the redirect target.");
+    assert!(screen.harness.query_by_label("main ← fix/login").is_none());
+    screen.harness.get_by_label("Details").click();
+    assert!(screen.settle_pull_requests().is_empty());
     screen.harness.get_by_label("main ← fix/login");
+    screen.harness.get_by_label("Checks").click();
+    assert!(screen.settle_pull_requests().is_empty());
     screen.harness.get_by_label_contains("test · failure");
     screen.capture_with_the_pointer_away("bar");
     screen.harness.get_by_label("Refresh").click();
@@ -239,10 +246,15 @@ fn collapsing_the_bar_gives_back_the_height_its_details_took() {
     let collapsed = top(&screen, "Expand pull request");
     screen.harness.get_by_label("Expand pull request").click();
     screen.settle_pull_requests();
-    assert!(top(&screen, "main ← fix/login") < collapsed - 20.0);
+    assert!(top(&screen, "Honour the redirect target.") < collapsed - 20.0);
     screen.harness.get_by_label("Collapse pull request").click();
     screen.settle_pull_requests();
-    assert!(screen.harness.query_by_label("main ← fix/login").is_none());
+    assert!(
+        screen
+            .harness
+            .query_by_label("Honour the redirect target.")
+            .is_none()
+    );
     let restored = top(&screen, "Expand pull request");
     assert!(
         (restored - collapsed).abs() <= 1.5,
@@ -398,18 +410,28 @@ fn the_pull_requests_tab_shows_the_facts_in_english() {
         CoreTab::Feature(FeatureId::PullRequests),
     );
     screen.settle_pull_requests();
-    for label in [
-        "State",
-        "main ← fix/login",
-        "Review",
-        "test · failure",
-        "1 passed",
-        "Honour next on login",
-    ] {
+    let shown = |screen: &Screen, label: &str| {
         assert!(
             screen.harness.query_all_by_label_contains(label).count() > 0,
             "{label}"
         );
+    };
+    for label in [
+        "Review: ",
+        "Honour next on login",
+        "Honour the redirect target.",
+    ] {
+        shown(&screen, label);
+    }
+    screen.harness.get_by_label("Details").click();
+    screen.settle_pull_requests();
+    for label in ["State", "main ← fix/login"] {
+        shown(&screen, label);
+    }
+    screen.harness.get_by_label("Checks").click();
+    screen.settle_pull_requests();
+    for label in ["test · failure", "1 passed"] {
+        shown(&screen, label);
     }
     screen.capture_with_the_pointer_away("tab");
 

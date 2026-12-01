@@ -169,6 +169,9 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
             [&lane.lane_id],
         )
         .unwrap();
+        // The database is rewound to v89, before the column v91 adds.
+        tx.execute_batch("ALTER TABLE pull_request_snapshots DROP COLUMN display_body")
+            .unwrap();
         tx.pragma_update(None, "user_version", 89).unwrap();
         tx.commit().unwrap();
     }

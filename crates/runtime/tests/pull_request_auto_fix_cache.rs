@@ -70,6 +70,7 @@ impl PullRequestLogSource for GatedLogs {
 const MODEL: &str = "mock-model";
 const THREAD: &str = "pr-auto-cache";
 const MARKER: &str = "[harness-notice kind=pr_checks_failed";
+const BODY_MARKER: &str = "BODY-display-only-7c1e";
 fn key() -> PullRequestKey {
     PullRequestKey::github("owner/repo", 42).unwrap()
 }
@@ -371,6 +372,7 @@ threshold=0.95
             url: "https://github.com/owner/repo/pull/42".into(),
             display: PullRequestDisplay {
                 title: DisplayTitle::from_untrusted("display only"),
+                body: DisplayBody::from_untrusted(BODY_MARKER),
             },
             facts: PullRequestFacts {
                 state: PullRequestState::Open,
@@ -483,6 +485,12 @@ threshold=0.95
     }
     fn verify(&self) {
         let requests = self.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.to_string().contains(BODY_MARKER)),
+            "a description is for the display only"
+        );
         for pair in requests.windows(2) {
             assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
             let old = pair[0]["messages"].as_array().unwrap();

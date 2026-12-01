@@ -35,6 +35,20 @@ pub fn is_clickable_link(destination: &str) -> bool {
     is_web_url(destination) || is_local_link(destination)
 }
 
+/// Drops every `OpenUrl` command emitted since output command `from` that is not a web
+/// address. For widgets that draw third-party text and never open a local file.
+pub fn retain_web_only(ctx: &egui::Context, from: usize) {
+    ctx.output_mut(|output| {
+        let mut index = 0;
+        output.commands.retain(|command| {
+            let eligible = index >= from;
+            index += 1;
+            !(eligible
+                && matches!(command, egui::OutputCommand::OpenUrl(open) if !is_web_url(&open.url)))
+        });
+    });
+}
+
 /// Asks the desktop to open `open`, unless it is not a web address. Returns whether
 /// the request was made.
 pub fn open_web_url(ctx: &egui::Context, open: egui::OpenUrl) -> bool {

@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use storage::pull_requests::{
-    CheckConclusion, CheckKind, CheckStatus, FetchErrorKind, PULL_REQUEST_CHECKS_MAX,
-    PULL_REQUEST_TITLE_MAX_CHARS, PullRequestKey, PullRequestState, ReviewDecision,
+    CheckConclusion, CheckKind, CheckStatus, DisplayBody, FetchErrorKind,
+    PULL_REQUEST_BODY_MAX_BYTES, PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_TITLE_MAX_CHARS,
+    PullRequestKey, PullRequestState, ReviewDecision,
 };
 
 use super::*;
@@ -42,6 +43,7 @@ fn pr() -> Value {
     json!({
         "number": 481,
         "title": "feat(gui): show the title",
+        "body": "## Summary\r\n\r\n- one\r\n\r\n### Notes\r\nlast",
         "url": "https://github.com/turtton/evorch/pull/481",
         "state": "OPEN",
         "baseRefName": "main",
@@ -89,7 +91,7 @@ fn the_command_is_a_fixed_argument_vector_that_names_github_com() {
             "--repo",
             "github.com/turtton/evorch",
             "--json",
-            "number,title,url,state,baseRefName,headRefName,headRefOid,headRepository,\
+            "number,title,body,url,state,baseRefName,headRefName,headRefOid,headRepository,\
              headRepositoryOwner,reviewDecision,statusCheckRollup",
         ]
     );
@@ -122,11 +124,10 @@ fn only_structured_fields_are_requested() {
     let fields: Vec<&str> = spec.args[json_index + 1].split(',').collect();
 
     assert_eq!(fields, GH_JSON_FIELDS);
-    // The title is the one text field asked for, for display only; every other text field
-    // (and the author, labels, ...) stays out.
-    assert!(fields.contains(&"title"));
+    // The title and the description body are the text fields asked for, for display only;
+    // every other text field (and the author, labels, ...) stays out.
+    assert!(fields.contains(&"title") && fields.contains(&"body"));
     for forbidden in [
-        "body",
         "comments",
         "reviews",
         "latestReviews",
@@ -288,6 +289,85 @@ async fn a_missing_or_unusable_title_does_not_fail_the_fetch() {
     for value in unusable {
         let fetched = fetch_json(&value).await.unwrap();
         assert_eq!(fetched.display.title, None, "{value}");
+        assert_eq!(fetched.facts, expected, "{value}");
+    }
+}
+
+// Given: gh's answer with a Markdown description / When: fetched / Then: it is kept for display,
+// apart from the facts, with its paragraphs and sections (nothing summarized or selected)
+#[tokio::test]
+async fn the_body_is_kept_for_display_with_its_lines_apart_from_the_facts() {
+    let fetched = fetch_json(&pr()).await.unwrap();
+
+    assert_eq!(
+        fetched.display.body.as_ref().map(DisplayBody::as_str),
+        Some("## Summary\n\n- one\n\n### Notes\nlast")
+    );
+}
+
+// Given: descriptions that carry a credential, control characters or are huge / When: fetched /
+// Then: redacted, free of control characters and bounded, before they are kept
+#[tokio::test]
+async fn a_body_is_redacted_cleaned_and_bounded_before_it_is_kept() {
+    let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+    let body_of = |value: Value| async move {
+        fetch_json(&value)
+            .await
+            .unwrap()
+            .display
+            .body
+            .map(|body| body.as_str().to_owned())
+    };
+
+    let mut value = pr();
+    value["body"] = json!(format!("line one\r\nkey {token}\r\n\r\nline three"));
+    let secret = body_of(value).await.unwrap();
+    assert!(!secret.contains("A1b2C3d4E5"), "{secret}");
+    assert!(secret.starts_with("line one\nkey "), "{secret}");
+    assert!(secret.ends_with("\n\nline three"), "{secret}");
+
+    let mut value = pr();
+    value["body"] = json!(format!(
+        "{} {token} tail",
+        "n".repeat(PULL_REQUEST_BODY_MAX_BYTES - 8)
+    ));
+    let straddling = body_of(value).await.unwrap();
+    assert!(!straddling.contains("A1b2C3d4E5"), "{straddling}");
+
+    let mut value = pr();
+    value["body"] = json!("a\u{0}b\u{7}c\u{202e}d\n\ne");
+    assert_eq!(body_of(value).await.as_deref(), Some("abcd\n\ne"));
+
+    let mut value = pr();
+    value["body"] = json!("x".repeat(100_000));
+    let long = body_of(value).await.unwrap();
+    assert_eq!(long.len(), PULL_REQUEST_BODY_MAX_BYTES);
+}
+
+// Given: an answer whose body is missing, null, empty, blank or not a string / When: fetched /
+// Then: the fetch still succeeds with the same facts and no body
+#[tokio::test]
+async fn a_missing_or_unusable_body_does_not_fail_the_fetch() {
+    let expected = fetch_json(&pr()).await.unwrap().facts;
+
+    let mut missing = pr();
+    missing.as_object_mut().unwrap().remove("body");
+    let mut unusable = vec![missing];
+    for body in [
+        Value::Null,
+        json!(""),
+        json!("  \r\n\t \u{200b}"),
+        json!(12),
+        json!({"nested": ["x"]}),
+    ] {
+        let mut value = pr();
+        value["body"] = body;
+        unusable.push(value);
+    }
+
+    for value in unusable {
+        let fetched = fetch_json(&value).await.unwrap();
+        assert_eq!(fetched.display.body, None, "{value}");
         assert_eq!(fetched.facts, expected, "{value}");
     }
 }

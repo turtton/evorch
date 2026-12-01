@@ -241,7 +241,7 @@ impl StorageHandle {
         self.pull_request_job(move |conn| repo::snapshots::begin_fetch(conn, &key))
     }
 
-    /// Commits a successful fetch without anything for a display (the stored title is
+    /// Commits a successful fetch without anything for a display (the stored title and body are
     /// cleared when the facts are adopted). See [`Self::commit_pull_request_fetch_with_display`].
     ///
     /// # Errors
@@ -264,7 +264,7 @@ impl StorageHandle {
 
     /// Commits a successful fetch. The facts and the display data are stored together, only
     /// when `seq` is newer than the stored success (so an older fetch never overwrites a newer
-    /// title); the attempt metadata only when it is newer than the last attempt. Replaying a
+    /// title or body); the attempt metadata only when it is newer than the last attempt. Replaying a
     /// result stores nothing twice.
     ///
     /// # Errors

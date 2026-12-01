@@ -257,6 +257,7 @@
         },
         "local_head": "0123456789abcdef",
         "snapshot": {
+          "body": "## Summary\n\n- Adds the thing",
           "consecutive_failures": 1,
           "facts": {
             "base_branch": "main",
