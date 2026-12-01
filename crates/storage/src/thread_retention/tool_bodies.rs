@@ -2,6 +2,7 @@
 use super::{BindingInput, NANOS_PER_DAY};
 use crate::{Database, StorageError};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
 
 pub const MAX_RUNS: usize = 1_024;
 pub const REFERENCE_WINDOW: usize = 2_000;
@@ -45,6 +46,16 @@ pub struct Candidate {
     pub event_id: i64,
     pub run_id: String,
     pub thread_id: String,
+}
+/// One idle-source selector call: the first returnable reference (if any) and what the
+/// call itself skipped. `wrapped` is only set when the table end was reached, so
+/// "inspected a full window, nothing returnable" and "wrapped" stay distinguishable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CandidateSearch {
+    pub candidate: Option<Candidate>,
+    /// Target references of `excluded` threads passed over inside this call.
+    pub skipped_refs: usize,
+    pub wrapped: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalThread {
@@ -115,13 +126,19 @@ pub(crate) fn canonical(
 }
 
 impl Database {
-    /// Raw reference rows are bounded before header/type/membership probes. Cursor is
-    /// volatile and advances through non-target and malformed rows too.
+    /// Raw reference rows are bounded (at most `EVENT_ROWS`) before header/type/membership
+    /// probes. Cursor is volatile and advances through non-target and malformed rows
+    /// too. A target reference whose canonical thread is in `excluded` (a thread the
+    /// caller just saw protected) is passed over inside the same call, so the window
+    /// still ends after `EVENT_ROWS` raw rows and `(event_id, blob_id)` order is kept.
+    /// `excluded` only delays candidates; it never authorizes a rewrite.
     pub fn tool_body_candidate(
         &self,
         cursor: &mut Cursor,
         now_ns: i64,
-    ) -> Result<Option<Candidate>, StorageError> {
+        excluded: &BTreeSet<String>,
+    ) -> Result<CandidateSearch, StorageError> {
+        let mut search = CandidateSearch::default();
         if cursor.event_id == 0 && cursor.blob_id == 0 {
             let max: i64 = self.conn.query_row(
                 "SELECT coalesce(max(event_id),0) FROM content_blob_refs_event",
@@ -131,13 +148,14 @@ impl Database {
             cursor.event_id = (now_ns.unsigned_abs() % (max.max(1) as u64)) as i64;
             cursor.blob_id = -1;
         }
-        let refs: Vec<(i64,i64)> = self.conn.prepare_cached("SELECT event_id, blob_id FROM content_blob_refs_event WHERE (event_id,blob_id) > (?1,?2) ORDER BY event_id,blob_id LIMIT ?3")?.query_map(params![cursor.event_id,cursor.blob_id,REFERENCE_WINDOW],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
+        let refs: Vec<(i64,i64)> = self.conn.prepare_cached("SELECT event_id, blob_id FROM content_blob_refs_event WHERE (event_id,blob_id) > (?1,?2) ORDER BY event_id,blob_id LIMIT ?3")?.query_map(params![cursor.event_id,cursor.blob_id,EVENT_ROWS],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
         if refs.is_empty() {
             cursor.event_id = -1;
             cursor.blob_id = -1;
-            return Ok(None);
+            search.wrapped = true;
+            return Ok(search);
         }
-        for (event_id, blob_id) in refs.into_iter().take(EVENT_ROWS) {
+        for (event_id, blob_id) in refs {
             *cursor = Cursor { event_id, blob_id };
             let run: Option<String> = self.conn.query_row("SELECT run_id FROM events WHERE id=?1 AND body_format=1 AND kind='Tool' AND subkind IN ('ToolStarted','ToolCompleted') AND run_id IS NOT NULL", [event_id], |r|r.get(0)).optional()?;
             let Some(run_id) = run else {
@@ -160,14 +178,19 @@ impl Database {
                 )
                 .optional()?;
             if let Some(thread_id) = thread_id {
-                return Ok(Some(Candidate {
+                if excluded.contains(&thread_id) {
+                    search.skipped_refs += 1;
+                    continue;
+                }
+                search.candidate = Some(Candidate {
                     event_id,
                     run_id,
                     thread_id,
-                }));
+                });
+                return Ok(search);
             }
         }
-        Ok(None)
+        Ok(search)
     }
     /// After a one-time startup seek, walk (thread_id, run_id) in index order.
     /// `None` means only "nothing this call": the cursor has advanced or wrapped.

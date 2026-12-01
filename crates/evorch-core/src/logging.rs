@@ -24,6 +24,9 @@ use tracing_subscriber::{
 
 const LOG_NAME: &str = "core";
 pub(crate) const RESTART_DIAGNOSTIC_TARGET: &str = "evorch_core::restart_diagnostic";
+/// One line per tool body retention tick (fixed codes, counts and a parsed run ID).
+/// Only this target is saved: the broader `thread_retention` ones carry free text.
+const TOOL_BODY_RETENTION_TARGET: &str = "thread_retention::tool_bodies";
 
 static LOGGER: OnceLock<Logger<RotatingLog>> = OnceLock::new();
 
@@ -39,6 +42,7 @@ pub fn saved_targets() -> Targets {
         .with_target("runtime::archive_cache", Level::INFO)
         .with_target("sandbox::cpu_budget", Level::DEBUG)
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
+        .with_target(TOOL_BODY_RETENTION_TARGET, Level::INFO)
 }
 
 /// A layer that writes the saved targets, in plain text, to `writer`.
