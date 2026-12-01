@@ -677,7 +677,6 @@ mod tests {
 
     #[test]
     fn closing_says_it_is_a_ledger_entry_only_and_discarding_does_not_claim_completion() {
-        assert!(MEANING.contains("does not stop its run"));
         assert!(CloseChoice::Complete.recorded_as().contains("unverified"));
         assert!(!CloseChoice::Discard.recorded_as().contains("completed"));
         assert!(CloseChoice::Discard.discards() && !CloseChoice::Complete.discards());

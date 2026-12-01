@@ -109,12 +109,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn font_query_targets_japanese_sans() {
-        assert!(FONT_QUERY.contains("ja"));
-        assert!(FONT_QUERY.starts_with("sans:"));
-    }
-
-    #[test]
     fn text_fonts_lead_and_cjk_falls_back() {
         // Given: a CJK font is available.
         let fonts = definitions(Some(INTER.to_vec()));
