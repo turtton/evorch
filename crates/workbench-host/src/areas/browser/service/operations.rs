@@ -97,7 +97,7 @@ impl RendererService {
                 .unwrap()
                 .operations
                 .remove(operation_id.as_str());
-            return Err(busy());
+            return Err(busy("renderer operation task could not be started"));
         }
         self.publish(BrowserEvent::OperationChanged {
             id: operation_id.clone(),
@@ -129,7 +129,7 @@ impl RendererService {
                 })
                 .count();
             if pending + self.owner.status().tabs >= MAX_RENDERER_TABS {
-                return Err(busy());
+                return Err(busy("renderer tab limit reached"));
             }
             let operation_id =
                 self.reserve(&mut state, p, Some(session.id.as_str().to_owned()), None)?;
@@ -161,15 +161,12 @@ impl RendererService {
         let client = local(p)?.clone();
         self.prune();
         let mut state = self.state.lock().unwrap();
-        if state.operations.len() >= MAX_RENDERER_OPERATIONS
-            || state.operations.values().map(|op| op.bytes).sum::<usize>() >= MAX_RESULT_BYTES
-        {
-            return Err(busy());
-        }
+        // Some commands mutate private state before recording a result.
+        state.check_operation_slot()?;
         let (session_scope, tab_scope, output, job) = match &command {
             BrowserCommand::CreateRendererSession {} => {
                 if state.sessions.len() >= MAX_SESSIONS {
-                    return Err(busy());
+                    return Err(busy("renderer session limit reached"));
                 }
                 let reference = RendererSessionRef {
                     core_epoch: self.epoch,
@@ -310,7 +307,7 @@ impl RendererService {
                         ..
                     } => {
                         if tab.observers.len() >= 16 && !tab.observers.contains_key(client) {
-                            return Err(busy());
+                            return Err(busy("renderer tab observer limit reached"));
                         }
                         let entry = state.tabs.get_mut(reference.id.as_str()).unwrap();
                         if *metadata || *frames {
@@ -341,7 +338,11 @@ impl RendererService {
                         {
                             return Err(four_k_busy());
                         }
-                        let slot = self.owner.data_plane().frame_slot().ok_or_else(busy)?;
+                        let slot = self
+                            .owner
+                            .data_plane()
+                            .frame_slot()
+                            .ok_or_else(|| busy("renderer frame subscription limit reached"))?;
                         let subscription = id();
                         let token = id();
                         state.subscriptions.insert(

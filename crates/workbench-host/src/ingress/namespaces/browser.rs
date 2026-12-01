@@ -102,13 +102,11 @@ impl CommandHost {
                 }
                 reply
             }
-            BrowserQuery::GetRendererOperation { operation_id } => {
-                let reply = service.query(query, provenance)?;
-                if let Some(artifact) = service.operation_artifact(operation_id) {
-                    self.renderer_artifact_record(&artifact)?;
-                }
-                reply
-            }
+            BrowserQuery::GetRendererOperation { operation_id } => BrowserReply::Operation(
+                service.query_operation(operation_id, provenance, |artifact| {
+                    self.renderer_artifact_record(artifact).map(|_| ())
+                })?,
+            ),
             _ => service.query(query, provenance)?,
         };
         Ok(QueryReply::Browser(reply))

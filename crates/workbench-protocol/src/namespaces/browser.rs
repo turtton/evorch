@@ -278,6 +278,8 @@ pub enum BrowserQuery {
     GetRendererTab {
         tab: RendererTabRef,
     },
+    /// A terminal outcome is retained only until expiry or, after it has
+    /// been read, until its space is needed for another operation.
     GetRendererOperation {
         operation_id: RendererId,
     },

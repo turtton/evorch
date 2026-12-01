@@ -99,6 +99,39 @@ async fn resize(a: &mut Peer, tab: &RendererTab, width: u32, height: u32) {
     a.output(&op).await;
 }
 
+/// Each input takes the same command and operation-result path as the GUI.
+async fn scroll_and_click(a: &mut Peer, tab: &RendererTab) {
+    // More operations than the whole table can hold. Only one input is
+    // outstanding at a time; Peer waits for the terminal result on events.
+    for i in 0..MAX_RENDERER_OPERATIONS.div_ceil(3) {
+        for params in [
+            serde_json::json!({
+                "type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 32,
+                "modifiers": 0,
+            }),
+            serde_json::json!({
+                "type": "mousePressed", "x": 1, "y": 1, "button": "left",
+                "buttons": 1, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
+            }),
+            serde_json::json!({
+                "type": "mouseReleased", "x": 1, "y": 1, "button": "left",
+                "buttons": 0, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
+            }),
+        ] {
+            let kind = params["type"].as_str().unwrap().to_owned();
+            let op = a
+                .browser(BrowserCommand::RendererCdp {
+                    tab: tab.reference.clone(),
+                    method: "Input.dispatchMouseEvent".into(),
+                    params,
+                })
+                .await
+                .unwrap_or_else(|error| panic!("round {i}, {kind}: {error:?}"));
+            assert!(matches!(a.output(&op).await, RendererOutput::Cdp { .. }));
+        }
+    }
+}
+
 async fn subscribe_to(a: &Peer, tab: &RendererTab) -> Result<RendererId, ErrorCode> {
     a.browser(BrowserCommand::SubscribeRendererFrames {
         tab: tab.reference.clone(),
@@ -354,12 +387,14 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         .bind_frames(&a.client, subscription.clone(), token.clone())
         .await
         .unwrap();
-    a.browser(BrowserCommand::SetRendererStreaming {
-        tab: tab.reference.clone(),
-        enabled: true,
-    })
-    .await
-    .unwrap();
+    let start = a
+        .browser(BrowserCommand::SetRendererStreaming {
+            tab: tab.reference.clone(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a.output(&start).await, RendererOutput::Done);
     let first = frames.next_frame().await.unwrap().expect("a frame");
     assert_eq!((first.start.width, first.start.height), (4, 2));
     assert_eq!(first.start.stride, 16);
@@ -391,6 +426,8 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
     let second = frames.next_frame().await.unwrap().expect("a newer frame");
     assert!(second.start.sequence > first.start.sequence);
     assert_ne!(second.bgra, first.bgra);
+
+    scroll_and_click(&mut a, &tab).await;
 
     // Capture: the PNG travels on a data connection of the same client.
     let capture_op = a

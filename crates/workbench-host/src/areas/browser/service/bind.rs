@@ -116,7 +116,7 @@ impl RendererService {
                 };
                 let (lease_out, revocation) = plane
                     .blob_lease(start, Box::new(reader), self.epoch)
-                    .ok_or_else(busy)?;
+                    .ok_or_else(|| busy("renderer capture transfer limit reached"))?;
                 if !plane.bind(channel, lease_out) {
                     return Err(denied());
                 }
