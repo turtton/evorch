@@ -62,7 +62,7 @@ models = [
 ]
 ```
 
-解決順は model entry > profile > 既定判定。`+fast` 付きの ID は、完全一致するエントリがなければ `+fast` を除いた ID のエントリを使う。既定判定は、provider type が `openai` または `openai-codex` で、モデル ID が `gpt-<N>`（`gpt-` 直後の数字列で N≥5。例: `gpt-5`・`gpt-5.1-codex`・`gpt-6-astra`）のときだけ `apply-patch`、それ以外（`gpt-4.1`・`o3`・`gpt-oss-120b`、openai-compatible など他の type）は `edit`。モデル ID の `gpt-` 判定は大文字小文字を区別しない（runtime の model family 判定と同じく `GPT-5` も対象）。model entry の `id` との照合は従来どおり完全一致。
+解決順は model entry > profile > 既定判定。現行の `main` では `+fast` 付きの ID は完全一致するエントリがなければ `+fast` を除いた ID のエントリを使うが、**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** 以降は `+fast` の特別扱いが廃止されて model entry の `id` との完全一致のみで照合される（`speed` / `daybreak` 属性は `edit_tool` に影響せず、残った `+fast` は literal な別モデル ID として扱われる）。既定判定は、provider type が `openai` または `openai-codex` で、モデル ID が `gpt-<N>`（`gpt-` 直後の数字列で N≥5。例: `gpt-5`・`gpt-5.1-codex`・`gpt-6-astra`）のときだけ `apply-patch`、それ以外（`gpt-4.1`・`o3`・`gpt-oss-120b`、openai-compatible など他の type）は `edit`。モデル ID の `gpt-` 判定は大文字小文字を区別しない（runtime の model family 判定と同じく `GPT-5` も対象）。model entry の `id` との照合は完全一致。
 
 GUI からの profile 保存・改名では、手書きの profile 直下の `edit_tool` は引き継がれる。モデルに見せるツール、履歴の再生、承認ポリシー、境界とチームの扱いは `docs/apply-patch.md` を参照。
 
@@ -105,7 +105,45 @@ claude-main = [
 
 | キー | 型 | 説明 |
 |---|---|---|
-| `routes.<name>` | `RouteCandidateConfig[]` | `profile`（必須）+ `model`（任意）の候補順リスト |
+| `routes.<name>` | `RouteCandidateConfig[]` | `profile`（必須）+ `model`（任意）の候補順リスト。**PR2（`feat/codex-model-attributes` / #1227 で導入予定）** では `speed` と `daybreak` を追加 |
+
+### 候補属性（`speed` / `daybreak`：PR2 `feat/codex-model-attributes` で導入予定）
+
+> **未 merge 注記:** 以下の `speed` / `daybreak` フィールドおよび `+fast` 廃止は PR2（`feat/codex-model-attributes`、#1227）が `main` に merge された後に有効になります。merge 前の `main` では `speed` / `daybreak` は未知フィールドとして拒否され、従来の `+fast` 接尾辞が使われます。
+
+```toml
+[routing.routes]
+sol = [
+  { profile = "codex-personal", model = "gpt-6-sol" },
+  { profile = "codex-personal", model = "gpt-6-sol", speed = "fast" },
+  { profile = "codex-personal", model = "gpt-6-sol", daybreak = "blue" },
+]
+```
+
+| キー | 型 | 既定値 | 説明 |
+|---|---|---|---|
+| `speed` | enum (`"standard"` \| `"fast"` \| `"ultrafast"`) | `"standard"` | 処理速度。`standard` は `service_tier` を送らない。`fast` は `service_tier = "priority"`（`openai-responses` / `openai-completions` / `openai-codex-responses` で使用可）。`ultrafast` は `service_tier = "ultrafast"`（Codex `openai-codex-responses` 専用） |
+| `daybreak` | enum (`"off"` \| `"blue"` \| `"red"`) | `"off"` | Codex の Daybreak（`openai-codex-responses` 専用）。`off` は `access_programs` キーごと送らない。`blue` は `{"cyber": "daybreak_blue"}`、`red` は `{"cyber": "daybreak_red"}` を送る |
+
+- メンバー識別（`MemberKey`）は `(profile, 解決後の model ID, speed, daybreak)` の 4 要素になり、同一 profile・同一 slug でも属性が異なれば別のフォールバック候補および pin 対象になる（`role_profiles.<名前>.routing.routes` でも同じ）。
+- `image_generation` モデルに非既定の `speed` / `daybreak` を指定した場合や、非対応プロトコルへ指定した場合は読み込み・保存時にエラーになる。
+- Codex のカタログで非対応と確定した候補には推論 HTTP を送らず次候補へ進む。不明な場合は指定どおり送る（upstream Codex との意図的な違い）。
+- 403 `access_program_not_enabled`（`rust-v0.171.0` ソース由来・未観測）時は該当 `MemberKey` だけを停止し、429 は `(profile, 実 slug)` 単位で属性をまたいで共有する。
+
+### `+fast` からの手動移行手順
+
+PR2（`feat/codex-model-attributes` / #1227）導入後は `+fast` 接尾辞が廃止されます。**設定の自動書き換えや互換パーサは行われないため**、利用者が以下の手順を手動で実施してください。
+
+1. **`providers.*.models` と `default_model` を実際の slug にまとめる**
+   `providers.<profile>.models` や `default_model` にある `<slug>+fast` 表記を、プロバイダが受け取る実際のモデル slug（例: `"gpt-6-sol"`）に統合する。重複した `<slug>` と `<slug>+fast` は 1 つの `<slug>` エントリにまとめる。
+2. **必要な route 候補に `speed = "fast"` を加える**
+   `[routing.routes.<名前>]` で従来 `<slug>+fast` を指していた候補を `model = "<slug>"` に変更し、`speed = "fast"` を付ける（プロバイダ固有の `-fast` / `-flex` や任意の route 名を一括置換しない）。
+3. **名前付きの `role_profiles` とモデルごとの設定差を確認する**
+   `role_profiles.<名前>.routing.routes` に残っている `+fast` 参照も同様に更新する。あわせて `model_tool_descriptions`、`edit_tool`、`context_window`、料金設定（`input_price` / `fast_price` など）、`preset` で `<slug>+fast` と `<slug>` に別設定を書いていた箇所を確認・統合する。
+4. **保存済みの選択や pin を選び直す**
+   スレッドに保存済みのチャット選択や route pin が `<slug>+fast` を指している場合は、新しい実 slug / 属性の候補を手動で選び直す。
+5. **残った `+fast` は literal の slug として扱われる**
+   移行後に設定ファイルへ残った `<slug>+fast` は、fast 速度の指定としては解釈されず、文字どおりの名前（literal の slug、既定の `speed = "standard"`）として通常の検証・送信が行われる。
 
 ## panel（`PanelConfig`）
 
