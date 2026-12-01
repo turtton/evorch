@@ -436,6 +436,35 @@ pub fn readable_selection(ui: &mut Ui) {
     ui.visuals_mut().selection.stroke.color = color;
 }
 
+/// A switch: `on` is flipped by a click. Its accessible name is `label`.
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
+    if ui.is_rect_visible(rect) {
+        let p = palette();
+        let track = match (*on, enabled) {
+            (true, true) => p.ACCENT,
+            (true, false) => p.ACCENT.gamma_multiply(0.5),
+            (false, _) => p.INPUT,
+        };
+        let knob = if *on { p.ACCENT_FG } else { p.TEXT_MUTED };
+        ui.painter().rect_filled(rect, 9.0, track);
+        let x = if *on {
+            rect.right() - 9.0
+        } else {
+            rect.left() + 9.0
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{metric_parts, selected_text_color};
@@ -572,33 +601,4 @@ mod tests {
         harness.run_steps(5);
         harness.get_by_label(raw);
     }
-}
-
-/// A switch: `on` is flipped by a click. Its accessible name is `label`.
-pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let enabled = ui.is_enabled();
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
-    if ui.is_rect_visible(rect) {
-        let p = palette();
-        let track = match (*on, enabled) {
-            (true, true) => p.ACCENT,
-            (true, false) => p.ACCENT.gamma_multiply(0.5),
-            (false, _) => p.INPUT,
-        };
-        let knob = if *on { p.ACCENT_FG } else { p.TEXT_MUTED };
-        ui.painter().rect_filled(rect, 9.0, track);
-        let x = if *on {
-            rect.right() - 9.0
-        } else {
-            rect.left() + 9.0
-        };
-        ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
