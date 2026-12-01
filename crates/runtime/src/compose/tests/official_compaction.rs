@@ -55,7 +55,13 @@ impl ProviderClient for OfficialClient {
 
 #[tokio::test]
 async fn compaction_preserves_routing_generation_tools_and_observation() {
-    let (mut model, requests) = routed_model(Ok(response()), "gpt-4o+fast", None);
+    let (mut model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-4o",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     model.providers.get_mut("local").unwrap().client = Arc::new(OfficialClient {
         requests: requests.clone(),
         fail: false,
@@ -104,7 +110,7 @@ async fn compaction_preserves_routing_generation_tools_and_observation() {
 async fn compaction_respects_explicit_preference_and_propagates_failure_without_retry() {
     let (mut model, ordinary) = routed_model(Ok(response()), "default", None);
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let mut preferred = profile("preferred+fast", &["preferred+fast"]);
+    let mut preferred = profile("preferred", &["preferred"]);
     preferred.name = "preferred".into();
     model.providers.insert(
         "preferred".into(),
@@ -124,7 +130,7 @@ async fn compaction_respects_explicit_preference_and_propagates_failure_without_
             model: None,
             reasoning_effort: None,
             daybreak: Default::default(),
-            speed: Default::default(),
+            speed: config::ModelSpeed::Fast,
         }),
         ..Default::default()
     };
@@ -138,6 +144,11 @@ async fn compaction_respects_explicit_preference_and_propagates_failure_without_
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].model, "preferred");
+    assert_eq!(
+        recorded[0].service_tier,
+        Some(providers::ServiceTier::Priority),
+        "the explicit selection carries its own speed"
+    );
     assert_eq!(recorded[0].temperature, None);
 }
 

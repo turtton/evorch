@@ -1,9 +1,15 @@
 use super::*;
 
 #[tokio::test]
-async fn fast_model_routes_base_id_and_preserves_tools() {
-    // Given: builtinで能力が既知のbaseと、それを使うfastプロファイル。
-    let (model, requests) = routed_model(Ok(response()), "gpt-4o+fast", None);
+async fn fast_candidate_sends_the_model_id_unchanged_and_preserves_tools() {
+    // Given: builtinで能力が既知のモデルと、同じモデルを速度 fast で使う候補。
+    let (model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-4o",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     let tools = vec![ToolSpec {
         description_overridden: false,
         name: "read_file".into(),
@@ -41,9 +47,10 @@ async fn fast_model_routes_base_id_and_preserves_tools() {
 }
 
 #[tokio::test]
-async fn fast_explicit_preference_strips_marker() {
-    // Given: 明示的なfast選択 / When: complete / Then: wire用モデルにmarkerを残さない。
-    let (model, requests) = routed_model(Ok(response()), "gpt-x+fast", None);
+async fn explicit_fast_preference_sends_priority_for_the_same_model_id() {
+    // Given: 速度 standard の候補と、速度 fast の明示選択 / When: complete
+    // Then: モデル ID はそのまま、tier だけ priority になる。
+    let (model, requests) = routed_model(Ok(response()), "gpt-x", None);
     model
         .complete(
             &AgentInvocationContext {
@@ -59,7 +66,7 @@ async fn fast_explicit_preference_strips_marker() {
                     model: None,
                     reasoning_effort: None,
                     daybreak: Default::default(),
-                    speed: Default::default(),
+                    speed: config::ModelSpeed::Fast,
                 }),
                 purpose: Default::default(),
             },

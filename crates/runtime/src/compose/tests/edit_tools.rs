@@ -470,16 +470,19 @@ async fn compatible_model_entry_can_select_apply_patch() {
 }
 
 #[tokio::test]
-async fn fast_model_entry_override_is_shared_by_requests_preview_and_frozen_benchmarks() {
-    let (mut model, requests) = routed_model(Ok(response()), "gpt-5.5+fast", None);
+async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_preview_and_frozen_benchmarks() {
+    let (mut model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-5.5",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     openai(&mut model);
     let selection = &mut model.providers.get_mut("local").unwrap().profile.edit_tool;
     selection
         .models
-        .insert("gpt-5.5".into(), EditToolConfig::ApplyPatch);
-    selection
-        .models
-        .insert("gpt-5.5+fast".into(), EditToolConfig::Edit);
+        .insert("gpt-5.5".into(), EditToolConfig::Edit);
     call(&model, "fast").await.unwrap();
     assert_eq!(
         names(&requests.lock().unwrap()[0].tools),
@@ -522,15 +525,21 @@ async fn fast_model_entry_override_is_shared_by_requests_preview_and_frozen_benc
 }
 
 #[tokio::test]
-async fn fast_model_entry_override_is_used_for_official_compaction() {
-    let (mut model, requests) = routed_model(Ok(response()), "gpt-5.5+fast", None);
+async fn fast_candidate_uses_its_slugs_edit_tool_for_official_compaction() {
+    let (mut model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-5.5",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     openai(&mut model);
     let provider = model.providers.get_mut("local").unwrap();
     provider
         .profile
         .edit_tool
         .models
-        .insert("gpt-5.5+fast".into(), EditToolConfig::Edit);
+        .insert("gpt-5.5".into(), EditToolConfig::Edit);
     provider.client = Arc::new(super::official_compaction::OfficialClient {
         requests: requests.clone(),
         fail: false,

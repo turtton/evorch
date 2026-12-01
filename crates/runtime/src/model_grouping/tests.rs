@@ -151,9 +151,9 @@ async fn image_pools_never_plan_unsupported_providers_even_as_conflicts() {
 }
 
 #[test]
-fn tier_comes_from_the_speed_marker_or_a_provider_suffix_segment() {
+fn tier_comes_from_a_provider_suffix_segment_never_from_a_plus_marker() {
     for (id, tier) in [
-        ("gpt-6+fast", Tier::Fast),
+        ("gpt-6+fast", Tier::Standard),
         ("kimi-k3-fast", Tier::Fast),
         ("kimi-k3:fast", Tier::Fast),
         ("moonshotai/Kimi-K3-Fast", Tier::Fast),

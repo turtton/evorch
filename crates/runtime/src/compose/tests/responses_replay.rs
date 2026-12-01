@@ -76,7 +76,7 @@ impl ProviderClient for ReplayClient {
     }
 }
 fn fixture() -> (RoutedModel, Arc<ReplayClient>) {
-    let (mut model, requests) = routed_model(Ok(response()), "model-a", Some("model-a+fast"));
+    let (mut model, requests) = routed_model(Ok(response()), "model-a", None);
     let client = Arc::new(ReplayClient {
         account: Mutex::new("account-a".into()),
         endpoint: Mutex::new("https://example.test/v1".into()),
@@ -87,6 +87,9 @@ fn fixture() -> (RoutedModel, Arc<ReplayClient>) {
     (model, client)
 }
 fn invocation(model: &str) -> AgentInvocationContext {
+    invocation_at(model, config::ModelSpeed::Standard)
+}
+fn invocation_at(model: &str, speed: config::ModelSpeed) -> AgentInvocationContext {
     AgentInvocationContext {
         attempts: None,
         run_id: "replay-run".into(),
@@ -95,7 +98,7 @@ fn invocation(model: &str) -> AgentInvocationContext {
             model: Some(model.into()),
             reasoning_effort: None,
             daybreak: Default::default(),
-            speed: Default::default(),
+            speed,
         }),
         ..Default::default()
     }
@@ -143,7 +146,7 @@ async fn b3_a_b_a_official_compaction_keeps_only_new_r2_and_real_compactor_scope
         .await
         .unwrap();
     assert_eq!(ids(&client.requests.lock().unwrap()[0]), ["R2"]);
-    let fast_invocation = invocation("model-a+fast");
+    let fast_invocation = invocation_at("model-a", config::ModelSpeed::Fast);
     model
         .compact_context(&fast_invocation, Role::Worker, &compacted, &[], &[])
         .await
@@ -154,7 +157,8 @@ async fn b3_a_b_a_official_compaction_keeps_only_new_r2_and_real_compactor_scope
         "different speed compactor must not replay R2"
     );
     let metadata = recorded[1].responses_replay.as_ref().unwrap();
-    assert_eq!(metadata.route_model, "model-a+fast");
+    assert_eq!(metadata.route_model, "model-a");
+    assert_eq!(metadata.speed, providers::ResponsesSpeed::Fast);
     assert_eq!(
         metadata.expected_scope.as_ref().unwrap().wire_model,
         "model-a"
@@ -233,7 +237,7 @@ async fn b3_account_endpoint_and_send_time_changes_request_typed_preparation() {
 #[tokio::test]
 async fn b3_benchmark_tier_override_is_part_of_resolved_and_sent_scope() {
     let (model, client) = fixture();
-    let invocation = invocation("model-a+fast");
+    let invocation = invocation_at("model-a", config::ModelSpeed::Fast);
     let settings = crate::benchmark::BenchmarkModelSettings {
         protocol: ApiProtocol::OpenAiCompletions,
         preference: invocation.model_preference.clone().unwrap(),
@@ -300,7 +304,7 @@ async fn assert_routed_snapshot_behavior(reject_plaintext: bool) {
     use mock_openai::{ReasoningItem, ResponseGate, ScriptedResponse, StreamingMockOpenAi};
     use providers::provider::openai::{OpenAiClient, OpenAiConfig};
 
-    for selected in ["model-a", "model-a+fast"] {
+    for speed in [config::ModelSpeed::Standard, config::ModelSpeed::Fast] {
         let (gate, arrivals) = ResponseGate::new();
         let secret = ["sk-", &"A".repeat(40)].concat();
         let mut item = ReasoningItem::new(0, "R1", "cipher-routed-snapshot");
@@ -313,7 +317,7 @@ async fn assert_routed_snapshot_behavior(reject_plaintext: bool) {
                 .with_reasoning(item.clone())
                 .with_gate(gate.clone()),
         ]);
-        let (mut model, _) = routed_model(Ok(response()), "model-a", Some(selected));
+        let (mut model, _) = routed_model_with_speed(Ok(response()), "model-a", None, None, speed);
         let provider = model.providers.get_mut("local").unwrap();
         provider.profile.provider_type = ProviderType::OpenAi;
         provider.profile.api_protocol = ApiProtocol::OpenAiResponses;
@@ -367,7 +371,14 @@ async fn assert_routed_snapshot_behavior(reject_plaintext: bool) {
         let prepared: crate::restore::RunRestoreDescriptor =
             serde_json::from_str(&prepared_record.config_json).unwrap();
         let prepared_scope = prepared.responses_replay.as_ref().unwrap().scope().unwrap();
-        assert_eq!(prepared_scope.route_model, selected);
+        assert_eq!(prepared_scope.route_model, "model-a");
+        assert_eq!(
+            prepared_scope.speed,
+            match speed {
+                config::ModelSpeed::Fast => providers::ResponsesSpeed::Fast,
+                _ => providers::ResponsesSpeed::Standard,
+            }
+        );
         assert_eq!(prepared_scope.wire_model, "model-a");
         let saved = runtime
             .shared
