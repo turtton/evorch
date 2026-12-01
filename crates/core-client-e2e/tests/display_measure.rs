@@ -250,6 +250,8 @@ struct Upload {
     stamp: Option<u32>,
     size: [usize; 2],
     micros: u64,
+    /// The colour (RGB) of the picture's centre pixel.
+    centre: [u8; 3],
 }
 struct Paint {
     window: usize,
@@ -309,7 +311,8 @@ impl TestRenderer for Measured {
                     // The page's pictures; the font atlas and widgets are smaller.
                     if w >= 256 && h >= 144 {
                         let at = |i: usize| color.pixels[i].r();
-                        pictures.push((stamp(at, w, h), [w, h]));
+                        let c = color.pixels[(h / 2) * w + w / 2];
+                        pictures.push((stamp(at, w, h), [w, h], [c.r(), c.g(), c.b()]));
                     }
                 }
                 self.renderer.update_texture(
@@ -337,7 +340,7 @@ impl TestRenderer for Measured {
         let mut log = self.log.lock().unwrap();
         let bytes = self.live.values().filter(|b| **b >= 256 * 144 * 4).sum();
         log.texture_bytes.insert(self.window, bytes);
-        for (stamp, size) in pictures {
+        for (stamp, size, centre) in pictures {
             self.last_stamp = stamp;
             log.push_upload(Upload {
                 window: self.window,
@@ -345,6 +348,7 @@ impl TestRenderer for Measured {
                 stamp,
                 size,
                 micros,
+                centre,
             });
         }
     }
@@ -440,32 +444,15 @@ impl Rig {
         size: egui::Vec2,
         tick: Duration,
     ) -> Self {
-        support::use_real_helper();
         let titles: Vec<String> = (0..tabs).map(|n| format!("p{n}.html")).collect();
         let pages: Vec<(&str, Vec<u8>, &str)> = titles
             .iter()
             .enumerate()
             .map(|(n, t)| (t.as_str(), html(n), "text/html"))
             .collect();
-        let env = support::start(&pages).await;
-        let log = Arc::new(Mutex::new(Log::default()));
-        let watcher = data_peer::Peer::connect(&env.socket, "watcher").await;
-        let mut rig = Self {
-            env,
-            wins: Vec::new(),
-            log,
-            gpu: gpu.clone(),
-            tick,
-            next: Instant::now(),
-            watcher,
-        };
+        let mut rig = Self::bare(gpu.clone(), &pages, tick).await;
         for index in 0..windows {
-            let window = open_window(&rig.env, size, Some(Measured::new(index, &gpu, &rig.log)));
-            // The device's own limit, as the real window's painter reports it.
-            let mut window = window;
-            window.harness.input_mut().max_texture_side =
-                Some(gpu.state.device.limits().max_texture_dimension_2d as usize);
-            rig.wins.push(window);
+            rig.add_window(size);
             // One preview at a time, the next once the one before shows frames: opening
             // them all at once is refused as Busy by the core's private resource budget.
             for n in 0..tabs {
@@ -481,6 +468,37 @@ impl Rig {
             rig.until(|r| r.uploads_of(index) > 0).await;
         }
         rig
+    }
+
+    /// A core holding `pages`, with no window yet.
+    async fn bare(gpu: Arc<Gpu>, pages: &[(&str, Vec<u8>, &str)], tick: Duration) -> Self {
+        support::use_real_helper();
+        let env = support::start(pages).await;
+        let log = Arc::new(Mutex::new(Log::default()));
+        let watcher = data_peer::Peer::connect(&env.socket, "watcher").await;
+        Self {
+            env,
+            wins: Vec::new(),
+            log,
+            gpu,
+            tick,
+            next: Instant::now(),
+            watcher,
+        }
+    }
+
+    /// One more window of `size`, with no preview open.
+    fn add_window(&mut self, size: egui::Vec2) {
+        let index = self.wins.len();
+        let mut window = open_window(
+            &self.env,
+            size,
+            Some(Measured::new(index, &self.gpu, &self.log)),
+        );
+        // The device's own limit, as the real window's painter reports it.
+        window.harness.input_mut().max_texture_side =
+            Some(self.gpu.state.device.limits().max_texture_dimension_2d as usize);
+        self.wins.push(window);
     }
 
     /// One frame of every window; a window that uploaded a picture also paints.
@@ -1042,6 +1060,155 @@ fn lifecycle_resize_hide_close_open_again() {
                 rig.run(Duration::from_secs(25)).await;
             }
             emit(&json!({ "scenario": "lifecycle", "rounds": rounds, "end": sample(&rig) }));
+        });
+}
+
+// ---- open and scroll a small artifact (baseline before the GUI-owned preview) -------------
+
+/// A small static page (well under 32 KiB): a fixed layer covering the viewport is green, and
+/// turns blue on a scroll down and green on a scroll up. Nothing animates, so a picture whose
+/// centre has the expected colour shows the page itself (not a loading or white first frame)
+/// or the result of the scroll.
+const SCROLL_PAGE: &str = r##"<!doctype html><html><body style="margin:0;height:20000px;background:#fff">
+<div id="m" style="position:fixed;inset:0;background:rgb(0,160,80)"></div>
+<script>
+const m = document.getElementById('m');
+let last = window.scrollY;
+window.addEventListener('scroll', () => {
+  const y = window.scrollY;
+  m.style.background = y > last ? 'rgb(0,80,200)' : 'rgb(0,160,80)';
+  last = y;
+}, { passive: true });
+</script></body></html>"##;
+const GREEN: [u8; 3] = [0, 160, 80];
+const BLUE: [u8; 3] = [0, 80, 200];
+
+fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 8)
+}
+
+/// Time (ms) from `action` until an uploaded picture's centre has the colour `want`.
+async fn until_colour(rig: &mut Rig, action: impl FnOnce(&mut Rig), want: [u8; 3]) -> f64 {
+    let seen = rig.log.lock().unwrap().uploads_len();
+    let started = Instant::now();
+    action(rig);
+    rig.until(|r| {
+        r.log
+            .lock()
+            .unwrap()
+            .uploads_since(seen)
+            .iter()
+            .any(|u| near(u.centre, want))
+    })
+    .await;
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// The current (core-owned) preview path, for docs/renderer-measurement.md §11: Open of a
+/// small HTML artifact until its own content is uploaded, and wheel steps until the page's
+/// reaction is uploaded. The first Open in the process also starts the helper (cold); the
+/// Opens after a close reuse it (warm). A rough, few-sample baseline, not a gate.
+#[test]
+#[ignore = "measurement; needs real CEF and a GPU adapter"]
+fn open_and_scroll_small_artifact() {
+    let gpu = gpu();
+    let count = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let opens = count("EVORCH_MEASURE_OPENS", 3);
+    let scrolls = count("EVORCH_MEASURE_SCROLLS", 10);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let page = SCROLL_PAGE.as_bytes().to_vec();
+            let page_bytes = page.len();
+            let mut rig = Rig::bare(
+                gpu,
+                &[("scroll.html", page, "text/html")],
+                Duration::from_millis(16),
+            )
+            .await;
+            rig.add_window(egui::vec2(W720, 1500.0));
+            rig.run(Duration::from_secs(2)).await;
+            let artifact = rig.env.artifacts[0].0.clone();
+            let mut open_ms = Vec::new();
+            let mut scroll_ms = Vec::new();
+            let mut first_upload_ms = Vec::new();
+            for round in 0..opens {
+                if round > 0 {
+                    rig.click(0, &format!("Close {}", artifact.artifact_id));
+                    rig.until(|r| {
+                        r.wins[0]
+                            .harness
+                            .query_by_label_contains("No preview is open")
+                            .is_some()
+                    })
+                    .await;
+                    // A pause like the lifecycle test's, so the core's operation budget
+                    // does not refuse the next Open.
+                    rig.run(Duration::from_secs(25)).await;
+                }
+                let seen = rig.log.lock().unwrap().uploads_len();
+                let t0 = now_ticks();
+                let target = artifact.clone();
+                let opened = until_colour(
+                    &mut rig,
+                    |r| r.wins[0].shared.lock().unwrap().features.open_preview(target),
+                    GREEN,
+                )
+                .await;
+                open_ms.push(opened);
+                // The first picture of any content (a white first frame included).
+                if let Some(first) = rig.log.lock().unwrap().uploads_since(seen).first() {
+                    first_upload_ms.push(f64::from(first.done.wrapping_sub(t0)) / 10.0);
+                }
+                rig.run(Duration::from_millis(500)).await;
+                // The page area starts under the preview's tool row.
+                let capture = rig.wins[0].harness.get_by_label("Capture").rect();
+                let at = egui::pos2(capture.left() + 300.0, capture.bottom() + 300.0);
+                rig.wins[0].harness.hover_at(at);
+                rig.run(Duration::from_millis(200)).await;
+                for n in 0..scrolls {
+                    let down = n % 2 == 0;
+                    let ms = until_colour(
+                        &mut rig,
+                        |r| {
+                            r.wins[0].harness.event(egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, if down { -400.0 } else { 400.0 }),
+                                phase: egui::TouchPhase::Move,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        },
+                        if down { BLUE } else { GREEN },
+                    )
+                    .await;
+                    scroll_ms.push(json!({ "round": round, "down": down, "ms": ms }));
+                    rig.run(Duration::from_millis(300)).await;
+                }
+            }
+            let cold = open_ms.first().copied();
+            let warm: Vec<f64> = open_ms.iter().skip(1).copied().collect();
+            let scroll_values: Vec<f64> =
+                scroll_ms.iter().filter_map(|s| s["ms"].as_f64()).collect();
+            emit(&json!({
+                "scenario": "open-and-scroll-small-artifact",
+                "adapter": { "name": rig.gpu.info.name, "type": format!("{:?}", rig.gpu.info.device_type), "backend": format!("{:?}", rig.gpu.info.backend) },
+                "page_bytes": page_bytes,
+                "window_points": [W720, 1500.0],
+                "open_to_content_upload_ms": open_ms,
+                "open_to_content_upload_cold_ms": cold,
+                "open_to_content_upload_warm_ms": quantiles(warm),
+                "open_to_first_upload_ms": first_upload_ms,
+                "wheel_to_reaction_upload_ms": quantiles(scroll_values),
+                "wheel_samples": scroll_ms,
+                "end": sample(&rig),
+            }));
         });
 }
 
