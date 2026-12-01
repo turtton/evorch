@@ -323,18 +323,41 @@ fn click_page(window: &mut Window) {
     }
 }
 
+/// What the page says when its image and background are in and every isolation probe was refused
+/// (see `support::interactive_page`): the offline renderer's own isolation, as the product's
+/// window (the helper it binds with `bind_installed("gui")`) runs it.
+const PAGE_READY: &[&str] = &[
+    "img=ok",
+    "css=ok",
+    "fetchlo=blocked",
+    "fetchnet=blocked",
+    "fetchfile=blocked",
+    "xhr=blocked",
+    "ws=blocked",
+    "popup=blocked",
+    "clip=blocked",
+    "netimg=blocked",
+    "fileimg=blocked",
+    "nav=tried",
+    "rtc=removed",
+    "origin=https://artifact.evorch.invalid",
+];
+
 /// What a user does with an open preview: the page runs (its image, its CSS background, its
 /// script, with the network refused), a click, a paste (which is not forwarded), a key and a text
 /// reach it, a resize reaches it, and Notices, Capture and Inspect are answered.
 async fn drive(window: &mut Window) {
     say("drive: the page runs");
     inspect_until(window, |w| {
-        ["img=ok", "css=ok", "net=blocked", "rtc=removed"]
-            .iter()
-            .all(|report| shows(w, report))
+        // A probe that got through is reported at once, not waited out.
+        assert!(!shows(w, "LEAK"), "the page got through an isolation probe");
+        PAGE_READY.iter().all(|report| shows(w, report))
     })
     .await;
-    assert!(!shows(window, "LEAK"), "the page reached the network");
+    assert!(
+        !shows(window, "LEAK"),
+        "the page got through an isolation probe"
+    );
     let width = reported_width(window).expect("the page reports its width");
 
     say("drive: click, paste, key, text");
@@ -366,6 +389,15 @@ async fn drive(window: &mut Window) {
     click_exact(window, "Notices");
     window.until(|w| w.results_taken() > before).await;
     assert!(shows(window, "Page notices"));
+    // The renderer refused the page's navigation to the loopback listener, and said so.
+    assert!(
+        shows(window, "Blocked: navigation http://127.0.0.1:"),
+        "the refused navigation is not among the notices"
+    );
+    assert!(
+        !shows(window, "LEAK"),
+        "the page got through an isolation probe"
+    );
 
     say("drive: capture");
     click_exact(window, "Capture");
@@ -377,6 +409,20 @@ async fn close_the_preview(window: &mut Window, title: &str) {
     window
         .until(|w| w.pictures_shown() == 0 && shows(w, "No preview is open"))
         .await;
+}
+
+/// The text of the first node whose label contains `part`.
+fn label_containing(window: &Window, part: &str) -> String {
+    let node = window
+        .harness
+        .get_all_by_label_contains(part)
+        .next()
+        .unwrap_or_else(|| panic!("{part:?} is not on the page"));
+    let node = node.accesskit_node();
+    node.label()
+        .or_else(|| node.value())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Ends when the process that started this one closes its stdin.
@@ -427,32 +473,64 @@ async fn a_window_process() {
             close_the_preview(&mut window, "artifact-").await;
             say("artifacts done");
         }
-        // A preview that runs until the process is told to end, and says how many frames of it
-        // were shown.
+        // A preview that runs until its stdin closes, and does what the test tells it on stdin:
+        // `resize W` resizes the window and says (`resized`) when the page has reported another
+        // width and the helper has delivered a frame after it.
         "hold" => {
             open_from_the_card(&mut window).await;
             picture_on_screen(&mut window).await;
-            say("opened");
-            let mut last = 0;
-            tokio::select! {
-                () = until_stdin_closes() => {}
-                () = window.until(|w| {
-                    let shown = w.frames_shown();
-                    if shown != last {
-                        last = shown;
-                        say(format!("frames {shown}"));
+            inspect_until(&mut window, |w| reported_width(w).is_some()).await;
+            say(format!(
+                "opened {}",
+                reported_width(&window).expect("the page reports its width")
+            ));
+            let (commands, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    if commands.send(line).is_err() {
+                        break;
                     }
-                    false
-                }) => {}
+                }
+            });
+            loop {
+                let line = tokio::select! {
+                    line = lines.recv() => line,
+                    () = window.until(|_| false) => None,
+                };
+                let Some(line) = line else { break };
+                let width: f32 = line
+                    .strip_prefix("resize ")
+                    .and_then(|width| width.parse().ok())
+                    .unwrap_or_else(|| panic!("unknown command {line:?}"));
+                let before = reported_width(&window).expect("the page reports its width");
+                let frames = window.frames_shown();
+                window.harness.set_size(egui::vec2(width, 1500.0));
+                window.harness.run_steps(4);
+                inspect_until(&mut window, |w| {
+                    reported_width(w).is_some_and(|reported| reported != before)
+                })
+                .await;
+                window.until(|w| w.frames_shown() > frames).await;
+                say(format!(
+                    "resized {}",
+                    reported_width(&window).expect("the page reports its width")
+                ));
             }
         }
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
             open_from_the_card(&mut window).await;
             window.until(|w| shows(w, "Showing the HTML source")).await;
-            assert!(shows(&window, "Offline preview unavailable"));
-            assert!(shows(&window, "Showing the first 256 KiB"));
             assert_eq!(window.pictures_shown(), 0);
+            let reason = label_containing(&window, "Offline preview unavailable");
+            say(format!("reason {reason}"));
+            say(format!(
+                "cut {}",
+                shows(&window, "Showing the first 256 KiB")
+            ));
+            // The head of the page's source is on screen, and what follows its first 256 KiB is not.
+            say(format!("mark {}", shows(&window, support::SOURCE_MARK)));
+            say(format!("tail {}", shows(&window, "id=\"go\"")));
             say("fallback");
             until_stdin_closes().await;
         }
@@ -543,12 +621,39 @@ impl GuiProcess {
     }
 
     async fn until_line(&mut self, expected: &str) {
+        self.lines_until(expected).await;
+    }
+
+    /// The lines up to the one that is `expected` (which is the last of them).
+    async fn lines_until(&mut self, expected: &str) -> Vec<String> {
+        let mut lines = Vec::new();
         loop {
             let line = self.line().await;
+            lines.push(line.clone());
             if line == expected {
-                return;
+                return lines;
             }
         }
+    }
+
+    /// What follows `prefix` in the next line that starts with it.
+    async fn line_after(&mut self, prefix: &str) -> String {
+        loop {
+            if let Some(rest) = self.line().await.strip_prefix(prefix) {
+                return rest.to_owned();
+            }
+        }
+    }
+
+    /// Tells the window a command (a line on its stdin).
+    fn tell(&mut self, command: &str) {
+        use std::io::Write as _;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("the window still reads its stdin");
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
     }
 
     /// Tells the window to end (it ends when its stdin closes) and waits for its exit.
@@ -590,17 +695,46 @@ fn descendants(pid: i32) -> Vec<i32> {
     found
 }
 
-fn pidfd(pid: i32) -> OwnedFd {
+/// A handle on the process, or none when it has already ended.
+fn pidfd(pid: i32) -> Option<OwnedFd> {
     // SAFETY: pidfd_open returns a new descriptor that nothing else owns.
     unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
-        assert!(
-            fd >= 0,
-            "pidfd_open({pid}): {}",
-            std::io::Error::last_os_error()
-        );
-        OwnedFd::from_raw_fd(fd)
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ESRCH),
+                "pidfd_open({pid}): {error}"
+            );
+            return None;
+        }
+        Some(OwnedFd::from_raw_fd(fd))
     }
+}
+
+/// Handles on the processes of a window's tree. A process of the engine may end by itself
+/// between the listing and the handle (it is then not one to wait for); the renderer the window
+/// started is the one that must be there.
+fn observe(tree: Vec<i32>) -> Vec<OwnedFd> {
+    let mut handles = Vec::new();
+    let mut renderer = false;
+    for pid in tree {
+        let is_renderer = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains("evorch-renderer"));
+        match pidfd(pid) {
+            Some(fd) => {
+                renderer |= is_renderer;
+                handles.push(fd);
+            }
+            None => assert!(!is_renderer, "the window's renderer ended by itself"),
+        }
+    }
+    assert!(
+        renderer,
+        "the window's renderer is among the processes observed"
+    );
+    handles
 }
 
 /// Whether the process has ended, without waiting.
@@ -652,16 +786,98 @@ fn loopback_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) 
     (port, hits)
 }
 
+// Given: what the tap recognizes as a request for the core's renderer
+// Then: it is every request type of the core's renderer and of the old desktop preview
+//       (`open_preview`), as the real protocol types serialize them, and nothing the window
+//       legitimately asks (reading an artifact, listing them)
+#[test]
+fn the_tap_recognizes_every_request_for_the_cores_renderer_and_the_old_preview() {
+    use workbench_protocol::{
+        commands::Command,
+        namespaces::{
+            artifacts::{ArtifactRef, ArtifactsCommand},
+            browser::{BrowserCommand, RendererId, RendererSessionRef, RendererViewport},
+        },
+    };
+    let id = || RendererId::new("a".repeat(32)).unwrap();
+    let artifact = ArtifactRef {
+        project: ProjectId::new(support::PROJECT).unwrap(),
+        thread: ThreadId::new(support::THREAD).unwrap(),
+        artifact_id: format!("artifact-{:032x}", 1),
+        digest: "a".repeat(64),
+    };
+    let session = RendererSessionRef {
+        core_epoch: 1,
+        id: id(),
+    };
+    let named = |value: serde_json::Value| support::core_renderer_requests_in(&value);
+    assert_eq!(
+        named(
+            serde_json::to_value(Command::Artifacts(ArtifactsCommand::OpenPreview {
+                artifact: artifact.clone(),
+                session: session.clone(),
+                viewport: RendererViewport {
+                    width: 10,
+                    height: 10
+                },
+            }))
+            .unwrap()
+        ),
+        ["open_preview"]
+    );
+    assert_eq!(
+        named(
+            serde_json::to_value(Command::Artifacts(ArtifactsCommand::BindArtifactContent {
+                channel_id: id(),
+                artifact: artifact.clone(),
+            }))
+            .unwrap()
+        ),
+        ["bind_artifact_content"]
+    );
+    assert_eq!(
+        named(
+            serde_json::to_value(Command::Browser(BrowserCommand::CreateRendererSession {}))
+                .unwrap()
+        ),
+        ["create_renderer_session"]
+    );
+    assert_eq!(
+        named(
+            serde_json::to_value(Command::Browser(BrowserCommand::CloseRendererSession {
+                session
+            }))
+            .unwrap()
+        ),
+        ["close_renderer_session"]
+    );
+    assert_eq!(
+        named(serde_json::to_value(Query::Browser(BrowserQuery::GetRendererStatus {})).unwrap()),
+        ["get_renderer_status"]
+    );
+    assert_eq!(
+        named(
+            serde_json::to_value(Query::Artifacts(
+                workbench_protocol::namespaces::artifacts::ArtifactsQuery::Get { artifact }
+            ))
+            .unwrap()
+        ),
+        Vec::<String>::new()
+    );
+}
+
 // Given: a conversation that presented a page larger than the source view shows, with a control
 //        after its first 256 KiB, an image and a CSS background that the capture inlined, and
-//        scripts that try the network
+//        the isolation probes of the offline renderer (the network, a file, the clipboard, a
+//        popup, WebRTC, a navigation)
 // When: a window process started as the product starts it (its helper bound with
 //       `bind_installed("gui")`) opens it from the conversation's card and, after closing it,
 //       from the Artifacts view, and with each does what a user does (the page runs, a click,
 //       a paste, a key, a resize, Notices, Capture, Inspect, close)
-// Then: it all works, the page reached neither the loopback nor an external peer, and the
-//       window's connection to the core sent no renderer request at all and opened no data
-//       connection: the core's renderer never started
+// Then: it all works, every probe was refused (the page, the Notices and the loopback listener
+//       agree), and every connection of the window to the core, read to its end, sent no
+//       request of the core's renderer or of the old preview and opened no data connection: the
+//       core's renderer never started
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
 async fn both_open_entries_run_the_page_in_the_windows_own_helper_without_the_core_renderer() {
@@ -687,6 +903,7 @@ async fn both_open_entries_run_the_page_in_the_windows_own_helper_without_the_co
     window.until_line("artifacts done").await;
     window.until_line("done").await;
     window.finish().await;
+    tap.settled().await;
 
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     {
@@ -698,29 +915,38 @@ async fn both_open_entries_run_the_page_in_the_windows_own_helper_without_the_co
         assert_eq!(wire.renderer_calls(), Vec::<String>::new());
         assert_eq!(wire.other_connections, 0, "no data connection was opened");
     }
-    // The recording can tell: the same kind of request from another client is on it.
-    let control = data_peer::Peer::connect(&tap.socket, "control").await;
-    core_renderer(&control).await;
-    assert!(
-        !tap.wire.lock().unwrap().renderer_calls().is_empty(),
-        "the tap does not record renderer requests"
-    );
     let status = core_renderer(&watcher).await;
     assert_eq!(status.phase, RendererPhase::Stopped, "{status:?}");
     assert_eq!(status.tabs_used, 0);
     assert_eq!(env.run_tabs(), 0);
+
+    // The recording can tell: a client that opens a preview in the core's renderer through the
+    // same tap (the old way, `open_preview`) is on it.
+    let mut control = data_peer::Peer::connect(&tap.socket, "control").await;
+    let session = control.session().await;
+    control.open(&env.artifacts[0].0, &session).await;
+    drop(control);
+    tap.settled().await;
+    let calls = tap.wire.lock().unwrap().renderer_calls();
+    assert!(
+        calls.iter().any(|call| call == "create_renderer_session")
+            && calls.iter().any(|call| call == "open_preview"),
+        "the tap missed the requests of the core's renderer: {calls:?}"
+    );
 }
 
 // Given: windows whose renderer cannot be had: no guard bundle beside the executable, a caller
 //        that was altered after it was bound, and a helper that is not where it is said to be
 // When: each opens the page from the card
-// Then: the pane says why, shows the page's source, cut at 256 KiB, runs nothing (no process
-//       below the window: no helper, no external viewer) and asks the core's renderer for nothing
+// Then: the pane says why (each its own reason), shows the head of the page's source and says
+//       it was cut at 256 KiB (what lies after is not shown), runs nothing (no process below
+//       the window: no helper, no external viewer; the page reaches nothing) and asks the core's
+//       renderer for nothing
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
 async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_starts_nothing() {
     support::use_real_helper();
-    let (port, _hits) = loopback_listener();
+    let (port, hits) = loopback_listener();
     let page = support::interactive_page(port);
     let env = support::start_with(
         &[("page.html", page.into_bytes(), "text/html")],
@@ -743,6 +969,7 @@ async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_start
             .unwrap();
     }
     let no_helper = support::gui_copy(dir.path(), "no-helper", true);
+    let mut reasons = Vec::new();
     for (name, copy, more) in [
         ("unbound", &unbound, vec![]),
         ("altered", &altered, vec![]),
@@ -760,7 +987,25 @@ async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_start
             &dir.path().join(format!("cfg-{name}")),
             &more,
         );
-        window.until_line("fallback").await;
+        let said = window.lines_until("fallback").await;
+        let said = |key: &str| {
+            said.iter()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{name}: the window said no {key:?}: {said:?}"))
+                .to_owned()
+        };
+        assert_eq!(said("cut "), "true", "{name}: the cut is not said");
+        assert_eq!(
+            said("mark "),
+            "true",
+            "{name}: the head of the source is not shown"
+        );
+        assert_eq!(
+            said("tail "),
+            "false",
+            "{name}: what lies after 256 KiB is shown"
+        );
+        reasons.push((name, said("reason ")));
         assert_eq!(
             window.descendants(),
             Vec::<i32>::new(),
@@ -768,26 +1013,57 @@ async fn a_window_without_its_renderer_shows_the_reason_and_the_source_and_start
         );
         window.finish().await;
     }
+    tap.settled().await;
+    // Each says why its own way.
+    for ((name, reason), part) in reasons.iter().zip(FALLBACK_REASONS) {
+        assert!(
+            reason.starts_with("Offline preview unavailable: ") && reason.contains(part),
+            "{name}: {reason:?} does not say {part:?}"
+        );
+    }
+    assert!(
+        reasons[0].1 != reasons[1].1
+            && reasons[1].1 != reasons[2].1
+            && reasons[0].1 != reasons[2].1,
+        "the reasons are alike: {reasons:?}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(
         tap.wire.lock().unwrap().renderer_calls(),
         Vec::<String>::new()
     );
+    assert_eq!(tap.wire.lock().unwrap().other_connections, 0);
     let status = core_renderer(&watcher).await;
     assert_eq!(status.phase, RendererPhase::Stopped, "{status:?}");
     assert_eq!(env.run_tabs(), 0);
 }
 
+/// What each reason of the fallback says, in the order of the windows above.
+const FALLBACK_REASONS: [&str; 3] = [
+    "the guard bundle of this program could not be used: No such file or directory",
+    "the guard bundle of this program could not be used: running caller ELF is not bound to guard bundle",
+    "the renderer /nonexistent/evorch-renderer could not be started: No such file or directory",
+];
+
 // Given: two windows (processes) with a running preview each, and an agent's page in the core's
 //        renderer
-// When: one window is killed
-// Then: its helper and the processes below it end, the agent's page still answers, and the
-//       other window's preview goes on showing new frames
+// When: one window is killed, and after everything below it has ended the test tells the other
+//       window to resize
+// Then: the killed window's helper and the processes below it have ended, the agent's page still
+//       answers, and the other window's page reports the new size and the helper delivers a
+//       frame after the resize (a frame that did not exist when the window was killed)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
 async fn a_killed_window_takes_only_its_own_helper_with_it() {
     support::use_real_helper();
-    let page = support::STAMP_PAGE.as_bytes().to_vec();
-    let env = support::start_with(&[("page.html", page.clone(), "text/html")], true, &[]).await;
+    let (port, _hits) = loopback_listener();
+    let page = support::interactive_page(port).into_bytes();
+    let env = support::start_with(
+        &[("page.html", page.clone(), "text/html")],
+        true,
+        &[(support::ASSET, support::asset_png())],
+    )
+    .await;
     let agent = env
         .pages
         .open_artifact(support::RUN, page, &env.artifacts[0].1)
@@ -801,13 +1077,10 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
     let mut target = GuiProcess::start(&env, &tap, &copy, "hold", &dir.path().join("cfg-a"), &[]);
     let mut bystander =
         GuiProcess::start(&env, &tap, &copy, "hold", &dir.path().join("cfg-b"), &[]);
-    target.until_line("opened").await;
-    bystander.until_line("opened").await;
-    let target_tree = target.descendants();
-    let bystander_tree = bystander.descendants();
-    assert!(!target_tree.is_empty() && !bystander_tree.is_empty());
-    let target_fds: Vec<OwnedFd> = target_tree.into_iter().map(pidfd).collect();
-    let bystander_fds: Vec<OwnedFd> = bystander_tree.into_iter().map(pidfd).collect();
+    target.line_after("opened ").await;
+    let width: u32 = bystander.line_after("opened ").await.parse().unwrap();
+    let target_fds = observe(target.descendants());
+    let bystander_fds = observe(bystander.descendants());
 
     target.child.kill().unwrap();
     target.child.wait().unwrap();
@@ -822,22 +1095,16 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
         .expect("the agent's page outlives a window");
     assert_eq!(env.run_tabs(), 1);
 
-    // The other window's preview still advances: frames shown after the kill and after
-    // everything below the killed window ended.
-    let mut seen = 0;
-    while let Ok(line) = bystander.lines.try_recv() {
-        seen = frames_of(&line).unwrap_or(seen);
-    }
-    loop {
-        if let Some(frames) = frames_of(&bystander.line().await)
-            && frames > seen
-        {
-            break;
-        }
-    }
+    // Only now is the other window told to change: its page can report the new size, and its
+    // helper deliver a frame after it, only if both are alive and working.
+    bystander.tell("resize 900");
+    let resized: u32 = bystander.line_after("resized ").await.parse().unwrap();
+    assert_ne!(resized, width);
+    assert!(bystander_fds.iter().all(|fd| !has_exited(fd)));
+    agent
+        .agent()
+        .snapshot()
+        .await
+        .expect("the agent's page still answers");
     bystander.finish().await;
-}
-
-fn frames_of(line: &str) -> Option<u64> {
-    line.strip_prefix("frames ")?.parse().ok()
 }

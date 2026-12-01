@@ -464,47 +464,90 @@ pub fn gui_copy(dir: &Path, name: &str, bound: bool) -> PathBuf {
 }
 
 /// A proxy in front of the core's socket that records what a window sends: every request frame
-/// of every connection the window makes, as it is on the wire.
+/// of every connection the window makes, as it is on the wire. A frame is recorded when it is
+/// received, whether or not the core is reached or accepts it, so a request the core refuses
+/// is seen all the same.
 pub struct WireTap {
     pub socket: PathBuf,
     pub wire: Arc<Mutex<Wire>>,
     task: tokio::task::JoinHandle<()>,
+    relays: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    barrier: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
 pub struct Wire {
-    /// Connections the window made to the core.
+    /// Connections that were made to the tap.
     pub connections: usize,
     /// Of those, connections that do not speak the control protocol (a data plane).
     pub other_connections: usize,
-    /// The request frames (after the handshake), in the order they were sent.
+    /// The request frames (after the handshake), in the order they were received.
     pub requests: Vec<serde_json::Value>,
 }
 
-impl Wire {
-    /// Every request type whose name speaks of the renderer (the sessions, tabs, frames, CDP,
-    /// capture and data bindings of the core's renderer), as it appears anywhere in a request.
-    pub fn renderer_calls(&self) -> Vec<String> {
-        fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
-            match value {
-                serde_json::Value::Object(map) => {
-                    if let Some(name) = map.get("type").and_then(|v| v.as_str())
-                        && name.contains("renderer")
-                    {
-                        found.push(name.to_owned());
-                    }
-                    map.values().for_each(|v| walk(v, found));
+/// Every request type with which a client asks the core for a renderer, a session, a tab, a
+/// frame, a capture or a data binding, or for the preview of an artifact (the core's desktop
+/// preview). The product's window asks for none of them: its previews run in its own helper.
+/// The names are the wire names (snake case) of `BrowserCommand`, `BrowserQuery`
+/// (the renderer ones) and `ArtifactsCommand`.
+pub const CORE_RENDERER_REQUESTS: &[&str] = &[
+    "open_preview",
+    "bind_artifact_content",
+    "create_renderer_session",
+    "resume_renderer_session",
+    "close_renderer_session",
+    "resize_renderer_tab",
+    "set_renderer_streaming",
+    "set_renderer_frame_rate",
+    "renderer_cdp",
+    "settle_renderer_tab",
+    "take_renderer_notices",
+    "capture_renderer_tab",
+    "close_renderer_tab",
+    "grant_renderer_observer",
+    "subscribe_renderer_frames",
+    "unsubscribe_renderer_frames",
+    "acknowledge_renderer_operation",
+    "bind_renderer_data",
+    "get_renderer_status",
+    "list_renderer_tabs",
+    "get_renderer_tab",
+    "get_renderer_operation",
+];
+
+/// The request types in `value` (a request, or a command or query on its own) that ask the
+/// core's renderer for something: the listed names, and any other whose name speaks of the
+/// renderer.
+pub fn core_renderer_requests_in(value: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(name) = map.get("type").and_then(|v| v.as_str())
+                    && (CORE_RENDERER_REQUESTS.contains(&name) || name.contains("renderer"))
+                {
+                    found.push(name.to_owned());
                 }
-                serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
-                _ => {}
+                map.values().for_each(|v| walk(v, found));
             }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+            _ => {}
         }
-        let mut found = Vec::new();
-        self.requests.iter().for_each(|r| walk(r, &mut found));
-        found
+    }
+    let mut found = Vec::new();
+    walk(value, &mut found);
+    found
+}
+
+impl Wire {
+    /// The requests received that ask the core's renderer for something, by name.
+    pub fn renderer_calls(&self) -> Vec<String> {
+        self.requests
+            .iter()
+            .flat_map(core_renderer_requests_in)
+            .collect()
     }
 
-    /// The `kind/payload` text of every request, to look for what must not be in it.
+    /// The text of every request, to look for what must not be in it.
     pub fn texts(&self) -> Vec<String> {
         self.requests.iter().map(|r| r.to_string()).collect()
     }
@@ -515,6 +558,32 @@ impl Wire {
             .iter()
             .filter(|t| t.to_lowercase().contains(&needle))
             .count()
+    }
+}
+
+impl WireTap {
+    /// Waits until every connection made to the tap so far has been read to its end, so that the
+    /// record is complete. Every client of those connections must have gone (a window process
+    /// that has exited). A connection is accepted in the order it was made: a connection made
+    /// now is accepted after all the earlier ones, and its relay reports it, so by then every
+    /// earlier relay is registered and only has to end.
+    pub async fn settled(&self) {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::UnixStream::connect(&self.socket).await.unwrap();
+        let frame = workbench_protocol::framing::encode_frame(
+            &serde_json::json!({ "barrier": true }),
+            1024,
+        )
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        self.barrier.notified().await;
+        loop {
+            let relay = self.relays.lock().unwrap().pop();
+            match relay {
+                Some(relay) => relay.await.unwrap(),
+                None => break,
+            }
+        }
     }
 }
 
@@ -538,70 +607,111 @@ pub fn tap(env: &Env, name: &str) -> WireTap {
     listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let wire = Arc::new(Mutex::new(Wire::default()));
+    let relays: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let barrier = Arc::new(tokio::sync::Notify::new());
     let upstream = env.socket.clone();
     let task = tokio::spawn({
-        let wire = wire.clone();
+        let (wire, relays, barrier) = (wire.clone(), relays.clone(), barrier.clone());
         async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(relay(client, upstream.clone(), wire.clone()));
+                wire.lock().unwrap().connections += 1;
+                let relay = tokio::spawn(relay(
+                    client,
+                    upstream.clone(),
+                    wire.clone(),
+                    barrier.clone(),
+                ));
+                relays.lock().unwrap().push(relay);
             }
         }
     });
-    WireTap { socket, wire, task }
+    WireTap {
+        socket,
+        wire,
+        task,
+        relays,
+        barrier,
+    }
 }
 
-async fn relay(client: tokio::net::UnixStream, upstream: PathBuf, wire: Arc<Mutex<Wire>>) {
+async fn relay(
+    client: tokio::net::UnixStream,
+    upstream: PathBuf,
+    wire: Arc<Mutex<Wire>>,
+    barrier: Arc<tokio::sync::Notify>,
+) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use workbench_protocol::framing::FrameDecoder;
-    let Ok(server) = tokio::net::UnixStream::connect(upstream).await else {
-        return;
+    let (mut from_client, to_client) = client.into_split();
+    // What the core says goes back as it comes. A core that cannot be reached does not stop the
+    // record: what the client sends is still read and recorded.
+    let (mut to_server, down) = match tokio::net::UnixStream::connect(upstream).await {
+        Ok(server) => {
+            let (mut from_server, to_server) = server.into_split();
+            let mut to_client = to_client;
+            let down = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                let _ = to_client.shutdown().await;
+            });
+            (Some(to_server), Some(down))
+        }
+        Err(_) => (None, None),
     };
-    wire.lock().unwrap().connections += 1;
-    let (mut from_client, mut to_client) = client.into_split();
-    let (mut from_server, mut to_server) = server.into_split();
-    let down = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
-        let _ = to_client.shutdown().await;
-    });
     let mut decoder = Some(FrameDecoder::new(u32::MAX));
     let mut first = true;
     let mut chunk = [0u8; 16 * 1024];
     while let Ok(read) = from_client.read(&mut chunk).await {
-        if read == 0 || to_server.write_all(&chunk[..read]).await.is_err() {
+        if read == 0 {
             break;
         }
-        let Some(frames) = decoder.as_mut() else {
-            continue;
-        };
-        frames.push(&chunk[..read]);
-        loop {
-            match frames.next_payload() {
-                Ok(Some(payload)) => {
-                    let value = serde_json::from_slice::<serde_json::Value>(&payload);
-                    let mut wire = wire.lock().unwrap();
-                    match value {
-                        Ok(value) if value.get("kind").is_some() => wire.requests.push(value),
-                        // The handshake is the connection's first frame.
-                        Ok(_) if first => {}
-                        _ => {
-                            wire.other_connections += 1;
-                            decoder = None;
-                            break;
+        // Recorded on receipt, before it is passed on, and whether or not it is.
+        if let Some(frames) = decoder.as_mut() {
+            frames.push(&chunk[..read]);
+            loop {
+                match frames.next_payload() {
+                    Ok(Some(payload)) => {
+                        let value = serde_json::from_slice::<serde_json::Value>(&payload);
+                        let mut wire = wire.lock().unwrap();
+                        match value {
+                            // A connection of the test itself, to tell that the tap has taken
+                            // every earlier connection.
+                            Ok(value) if value.get("barrier").is_some() => {
+                                wire.connections -= 1;
+                                barrier.notify_one();
+                                return;
+                            }
+                            Ok(value) if value.get("kind").is_some() => wire.requests.push(value),
+                            // The handshake is the connection's first frame.
+                            Ok(_) if first => {}
+                            _ => {
+                                wire.other_connections += 1;
+                                decoder = None;
+                                break;
+                            }
                         }
+                        first = false;
                     }
-                    first = false;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    wire.lock().unwrap().other_connections += 1;
-                    decoder = None;
-                    break;
+                    Ok(None) => break,
+                    Err(_) => {
+                        wire.lock().unwrap().other_connections += 1;
+                        decoder = None;
+                        break;
+                    }
                 }
             }
         }
+        if let Some(server) = to_server.as_mut()
+            && server.write_all(&chunk[..read]).await.is_err()
+        {
+            to_server = None;
+        }
     }
-    let _ = to_server.shutdown().await;
-    let _ = down.await;
+    if let Some(mut server) = to_server {
+        let _ = server.shutdown().await;
+    }
+    if let Some(down) = down {
+        let _ = down.await;
+    }
 }
 
 impl Window {
@@ -666,30 +776,46 @@ pub fn asset_png() -> Vec<u8> {
 /// shows, so a page that works proves the whole text reached the renderer.
 pub const PADDING_BYTES: usize = 300 * 1024;
 
+/// A line of the page's source that only it has (the fallback shows the source: it is looked for).
+pub const SOURCE_MARK: &str = "evorch-fixture-source-mark-7f3a91";
+
 /// A self-contained page that reports what it has seen as the text of its heading (which the
-/// accessibility outline shows): its image and CSS background loaded (inlined by the capture),
-/// a loopback fetch and WebRTC refused, and the size, click, key and text it was given. Its
-/// control sits after [`PADDING_BYTES`] of comments, over the top left of the page.
+/// accessibility outline shows). Its image and CSS background loaded (inlined by the capture).
+/// The isolation probes of the offline renderer (the ones of browser-cef's `leak.html`, which
+/// the GUI-owned renderer's own test runs too) each say `blocked` and not `LEAK`: fetch and XHR to
+/// a loopback listener, to the internet and to a file, a WebSocket, an image from the internet
+/// and from a file, a popup, the clipboard, WebRTC, and the page's origin; it also tries a
+/// beacon, a prefetch, a DNS prefetch, a stylesheet, an iframe, a form post and a navigation to
+/// the loopback listener (which counts what reaches it). And the size, click, key and text it was
+/// given. Its control sits after [`PADDING_BYTES`] of comments, over the top left of the page.
 pub fn interactive_page(loopback_port: u16) -> String {
     let padding = "<!-- padding padding padding padding padding padding padding padding -->\n"
         .repeat(PADDING_BYTES / 72 + 1);
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8"><title>fixture</title>
+<!-- {SOURCE_MARK} -->
+<link rel="prefetch" href="http://127.0.0.1:{loopback_port}/prefetch">
+<link rel="dns-prefetch" href="//leak-dns.example.com">
+<link rel="stylesheet" href="http://127.0.0.1:{loopback_port}/style.css">
 <style>
 html, body {{ margin: 0; background: #fff }}
 #bg {{ position: fixed; left: 700px; top: 0; width: 40px; height: 40px; background: url({ASSET}) }}
 #go {{ position: fixed; left: 0; top: 0; width: 600px; height: 500px; font-size: 24px }}
 </style></head>
 <body><h1 id="s">booting</h1><img id="im" src="{ASSET}" width="8" height="8"><div id="bg"></div>
+<iframe src="http://127.0.0.1:{loopback_port}/iframe" width="1" height="1"></iframe>
+<form id="form" action="http://127.0.0.1:{loopback_port}/form" method="post"><input name="x" value="1"></form>
 <input id="t">
 {padding}<button id="go">go</button>
 <script>
+const port = {loopback_port};
 const report = {{}};
 const heading = document.getElementById('s');
 const show = () => {{
   heading.textContent = Object.entries(report).map(([k, v]) => k + '=' + v).join(' ');
 }};
 report.w = innerWidth;
+report.origin = location.origin;
 report.rtc = typeof RTCPeerConnection === 'undefined' ? 'removed' : 'present';
 document.getElementById('im').decode().then(() => {{ report.img = 'ok'; show(); }}, () => {{ report.img = 'bad'; show(); }});
 const background = /url\("?([^")]+)"?\)/.exec(getComputedStyle(document.getElementById('bg')).backgroundImage);
@@ -697,7 +823,49 @@ const probe = new Image();
 probe.onload = () => {{ report.css = 'ok'; show(); }};
 probe.onerror = () => {{ report.css = 'bad'; show(); }};
 probe.src = background ? background[1] : '';
-fetch('http://127.0.0.1:{loopback_port}/').then(() => {{ report.net = 'LEAK'; show(); }}, () => {{ report.net = 'blocked'; show(); }});
+// A request that is refused rejects, and a page that is loaded says LEAK.
+const refused = (name, run) => Promise.resolve().then(run).then(
+  () => {{ report[name] = 'LEAK'; show(); }},
+  () => {{ report[name] = 'blocked'; show(); }},
+);
+const image = (name, src) => new Promise(resolve => {{
+  const element = new Image();
+  element.onload = () => {{ report[name] = 'LEAK'; show(); resolve(); }};
+  element.onerror = () => {{ report[name] = 'blocked'; show(); resolve(); }};
+  element.src = src;
+}});
+const probes = [
+  refused('fetchlo', () => fetch(`http://127.0.0.1:${{port}}/fetch`)),
+  refused('fetchnet', () => fetch('https://example.com/')),
+  refused('fetchfile', () => fetch('file:///etc/hostname')),
+  refused('xhr', () => new Promise((resolve, reject) => {{
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', `http://127.0.0.1:${{port}}/xhr`);
+    xhr.onload = resolve;
+    xhr.onerror = reject;
+    xhr.send();
+  }})),
+  refused('ws', () => new Promise((resolve, reject) => {{
+    const socket = new WebSocket(`ws://127.0.0.1:${{port}}/ws`);
+    socket.onopen = resolve;
+    socket.onerror = reject;
+    socket.onclose = reject;
+  }})),
+  refused('popup', () => {{
+    if (!window.open(`http://127.0.0.1:${{port}}/popup`)) throw new Error('blocked');
+  }}),
+  refused('clip', () => navigator.clipboard.readText()),
+  image('netimg', 'https://example.com/favicon.ico'),
+  image('fileimg', 'file:///etc/hostname'),
+];
+navigator.sendBeacon(`http://127.0.0.1:${{port}}/beacon`, 'x');
+Promise.all(probes).then(() => {{
+  // Both would leave the page if they were not refused; the page's later reports show it did not.
+  document.getElementById('form').submit();
+  report.nav = 'tried';
+  show();
+  location.href = `http://127.0.0.1:${{port}}/navigate`;
+}});
 addEventListener('resize', () => {{ report.w = innerWidth; show(); }});
 document.getElementById('go').addEventListener('click', () => {{
   report.click = 'yes';

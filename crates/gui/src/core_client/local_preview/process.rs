@@ -87,7 +87,10 @@ impl Launcher {
                     return Err(Error::CleanupUnconfirmed(error.to_string().into()));
                 }
                 profile.safe_to_remove = true;
-                return Err(Error::start(error));
+                return Err(Error::start(format!(
+                    "the renderer {} could not be started: {error}",
+                    executable.display()
+                )));
             }
         };
         Generation {
@@ -117,7 +120,10 @@ impl Launcher {
                 static RUNTIME: OnceLock<Result<GuardRuntime, Arc<str>>> = OnceLock::new();
                 let runtime = RUNTIME
                     .get_or_init(|| {
-                        GuardRuntime::bind_installed("gui").map_err(|e| e.to_string().into())
+                        GuardRuntime::bind_installed("gui").map_err(|e| {
+                            format!("the guard bundle of this program could not be used: {e}")
+                                .into()
+                        })
                     })
                     .clone()
                     .map_err(Error::Start)?;

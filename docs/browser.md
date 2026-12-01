@@ -471,14 +471,22 @@ renderer:
   `bind_installed("gui")` runs as in the product) opens a page larger than 256 KiB, with its control after
   the first 256 KiB, an image and a CSS background, from the conversation's card and then from the Artifacts
   view. With each it runs the page, clicks, types (a paste is not forwarded), resizes, asks for Notices,
-  Capture and Inspect, and closes. A proxy in front of the core's socket records the window's requests: none
-  is a renderer request, and the window opens no data connection. The page reaches neither a loopback
-  listener nor WebRTC.
+  Capture and Inspect, and closes. The page runs the probes of `leak.html` (fetch and XHR to a loopback
+  listener, the internet and a file, WebSocket, images from the internet and a file, a popup, the clipboard,
+  WebRTC, a beacon, a prefetch, an iframe, a form post, a navigation); each is refused, the Notices say
+  so, and the listener is never reached. A proxy in front of the core's socket records, on receipt, every
+  request of the window's connections (read to their end): none is a request of the core's renderer or the
+  old `open_preview` (an explicit list of the wire names), and the window opens no data connection. A
+  client that makes those requests through the same proxy is seen on it. The non-ignored test
+  `the_tap_recognizes_every_request_for_the_cores_renderer_and_the_old_preview` serializes the real
+  protocol types to check the names.
 - `a_window_without_its_renderer_shows_the_reason_and_the_source_and_starts_nothing`: with no bundle beside
-  the executable, a caller altered after binding, or no helper where it is said to be, the pane says why and
-  shows the first 256 KiB of the source; no process runs below the window and the core's renderer is not asked.
-- `a_killed_window_takes_only_its_own_helper_with_it`: one of two windows is killed; its helper tree ends,
-  an agent's page in the core's renderer still answers, and the other window shows new frames.
+  the executable, a caller altered after binding, or no helper where it is said to be, the pane gives each
+  its own reason, shows the head of the page's source (a line of the fixture) and says it was cut at
+  256 KiB; no process runs below the window, the page reaches nothing and the core's renderer is not asked.
+- `a_killed_window_takes_only_its_own_helper_with_it`: one of two windows is killed. After its helper tree
+  has ended, the test tells the other window to resize: its page reports the new size and its helper
+  delivers a frame after it. The agent's page in the core's renderer answers throughout.
 
 The first test also asserts that none of it reached the core's renderer (it stays
 stopped and holds no tab). The window starts its own helper under the guard bundle
