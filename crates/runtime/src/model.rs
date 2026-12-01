@@ -68,6 +68,7 @@ pub struct AgentInvocationContext {
     /// モデル呼び出しを行う run の ID ([`crate::RunId`] の表示形式)。
     pub run_id: String,
     pub model_preference: Option<ModelPreference>,
+    pub review_basis: Option<crate::ReviewBasis>,
     pub category: Option<String>,
     /// 呼び出しの目的。provider 観測イベントへ写し、usage 集計で付随コストを区別する。
     pub purpose: event_bus::RequestPurpose,
@@ -416,7 +417,25 @@ pub trait AgentModel: Send + Sync {
         vec![self.selected_model(role, category)]
     }
 
+    /// Resolve final-review candidates in this project's effective configuration.
+    fn review_models(
+        &self,
+        _category: Option<&str>,
+    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+        Err(RuntimeError::Model {
+            reason: "review_models is not configured for this project".into(),
+        })
+    }
+
     /// Identity the run's next request goes to, following its chain pin when it has one.
+    fn selected_model_for_invocation(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> String {
+        self.selected_model_for_run(&invocation.run_id, role, invocation.category.as_deref())
+    }
+
     fn selected_model_for_run(&self, _run_id: &str, role: Role, category: Option<&str>) -> String {
         self.selected_model(role, category)
     }
@@ -677,6 +696,7 @@ mod tests {
         ];
 
         let invocation = AgentInvocationContext {
+            review_basis: None,
             btw: None,
             attempts: None,
             turn: None,

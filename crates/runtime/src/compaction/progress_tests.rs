@@ -155,6 +155,7 @@ async fn observing_progress_does_not_change_summary_requests_or_results() {
     }
     let capture = Arc::new(Capture::default());
     let summarizer = super::super::summary::ModelSummarizer {
+        review_basis: None,
         turn: None,
         model: capture.clone(),
         role: Role::Worker,

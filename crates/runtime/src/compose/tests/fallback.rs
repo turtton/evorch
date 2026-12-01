@@ -299,7 +299,14 @@ async fn fallback_repins_affinity_and_preserves_request_when_primary_fails() {
     assert_eq!(complete(&model, "session").await, Ok(response()));
     // Then
     let (_, choice) = model
-        .resolve_binding("session", Role::Worker, None, false)
+        .resolve_binding(
+            &AgentInvocationContext {
+                run_id: "session".into(),
+                ..Default::default()
+            },
+            Role::Worker,
+            false,
+        )
         .unwrap();
     assert_eq!(
         choice.chain.member(choice.position).target.profile,
@@ -326,6 +333,7 @@ async fn fallback_emits_from_to_on_streaming_and_nonstreaming_paths() {
         let mut rx = bus.subscribe();
         model.event_bus = Some(bus.clone());
         let invocation = AgentInvocationContext {
+            review_basis: None,
             btw: None,
             attempts: None,
             turn: Some(providers::RequestTurnContext {
@@ -445,6 +453,7 @@ async fn explicit_preference_never_falls_back_on_timeout() {
     // Given
     let (model, requests) = fixture(vec![Some(ProviderError::Timeout), None]);
     let invocation = AgentInvocationContext {
+        review_basis: None,
         btw: None,
         attempts: None,
         turn: None,
@@ -474,6 +483,7 @@ async fn explicit_preference_never_falls_back_on_http_400() {
         None,
     ]);
     let invocation = AgentInvocationContext {
+        review_basis: None,
         btw: None,
         attempts: None,
         turn: None,

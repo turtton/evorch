@@ -39,6 +39,7 @@ pub(crate) fn persist_escalation_seed(
         return Ok(0);
     };
     let descriptor = RunRestoreDescriptor {
+        review_basis: None,
         recovery_waits: Vec::new(),
         recovery_boundary: None,
         tool_descriptions: None,

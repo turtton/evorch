@@ -298,7 +298,8 @@ fn conversation_only_config(fixture: &Fixture, base_url: String) -> Config {
         config::CategoryBindingConfig {
             models: vec![config::ChainEntryConfig::route("chat")],
             ..Default::default()
-        },
+        }
+        .into(),
     );
     config
 }

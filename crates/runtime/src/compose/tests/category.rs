@@ -48,7 +48,8 @@ async fn delegated_worker_uses_category_model_when_quick_is_bound() {
         config::CategoryBindingConfig {
             models: vec![config::ChainEntryConfig::route("worker-quick-lm")],
             ..Default::default()
-        },
+        }
+        .into(),
     );
     let profiles = model
         .providers

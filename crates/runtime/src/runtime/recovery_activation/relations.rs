@@ -408,7 +408,7 @@ impl PreparedRelations {
         let (_, message_count_rx) = watch::channel(0);
         let (inbox_tx, _) = mpsc::channel(INBOX_CAPACITY);
         let (compact_tx, _) = watch::channel(0);
-        let config = if source.record.recipe.policy.core_owned()
+        let mut config = if source.record.recipe.policy.core_owned()
             && matches!(
                 source.record.recipe.policy,
                 crate::quiesce::ResumePolicy::CoreOwnedArchivedWaiting { .. },
@@ -424,6 +424,12 @@ impl PreparedRelations {
         } else {
             RunConfig::default()
         };
+        // The endpoint is observational only, but a recovered completed Worker still
+        // needs its original category when its parent starts a final review.
+        if role == Role::Worker {
+            config.category.clone_from(&descriptor.category);
+        }
+        config.review_basis.clone_from(&descriptor.review_basis);
         let (model_preference_tx, _) = watch::channel(config.model_preference.clone());
         let messages: Vec<providers::Message> =
             serde_json::from_str(&record.messages_json).map_err(error)?;

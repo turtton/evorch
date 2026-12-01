@@ -95,6 +95,7 @@ impl UserSimulator {
             },
         ];
         let invocation = AgentInvocationContext {
+            review_basis: None,
             btw: None,
             attempts: None,
             run_id: self.run_id.clone(),

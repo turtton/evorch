@@ -11,6 +11,7 @@ async fn switchable_model_delegates_to_replaced_model() {
     let result = model
         .complete(
             &AgentInvocationContext {
+                review_basis: None,
                 btw: None,
                 attempts: None,
                 turn: None,
@@ -39,6 +40,7 @@ async fn unconfigured_model_reports_settings_guidance() {
     let result = model
         .complete(
             &AgentInvocationContext {
+                review_basis: None,
                 btw: None,
                 attempts: None,
                 turn: None,

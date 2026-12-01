@@ -38,10 +38,12 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
                         max_tokens: Some(4096),
                         ..GenerationOverridesConfig::default()
                     },
-                },
+                }
+                .into(),
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..AgentsConfig::default()
     };

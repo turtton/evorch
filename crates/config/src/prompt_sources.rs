@@ -144,6 +144,7 @@ fn resolve_appendices(
         .worker
         .categories
         .values()
+        .map(|category| &category.binding)
         .chain(agents.reviewer.categories.values())
         .chain(agents.roles.advisor.categories.values())
     {

@@ -465,20 +465,18 @@ impl RoutedModel {
     /// ロールのバインディングからチェーンを展開し、セッションのピン (なければ先頭) を解決する。
     fn resolve_binding(
         &self,
-        session_id: &str,
+        invocation: &AgentInvocationContext,
         role: Role,
-        category: Option<&str>,
         requires_tools: bool,
     ) -> Result<(config::types::agents::ResolvedAgentBinding, ChainChoice), RuntimeError> {
-        let router = self.existing_run_router(session_id, requires_tools);
+        let router = self.existing_run_router(&invocation.run_id, requires_tools);
         self.resolve_binding_in(
             &mut self
                 .affinity
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            session_id,
+            invocation,
             role,
-            category,
             &router,
         )
     }
@@ -487,15 +485,13 @@ impl RoutedModel {
     fn resolve_binding_in(
         &self,
         affinity: &mut SessionAffinity,
-        session_id: &str,
+        invocation: &AgentInvocationContext,
         role: Role,
-        category: Option<&str>,
         router: &routing::Router,
     ) -> Result<(config::types::agents::ResolvedAgentBinding, ChainChoice), RuntimeError> {
-        let binding = self
-            .agents
-            .binding_for(role_key(role), category)
-            .map_err(model_error)?;
+        let category = invocation.category.as_deref();
+        let binding =
+            self.binding_for_invocation(role, category, invocation.review_basis.as_ref())?;
         let resolution_error =
             |error| route_resolution_error(error, role, category, &binding.models);
         let chain = router
@@ -503,9 +499,28 @@ impl RoutedModel {
             .map_err(resolution_error)?;
         self.ensure_chat_chain(&chain)?;
         let position = router
-            .resolve_chain(affinity, session_id, &chain)
+            .resolve_chain(affinity, &invocation.run_id, &chain)
             .map_err(resolution_error)?;
         Ok((binding, ChainChoice { chain, position }))
+    }
+
+    fn binding_for_invocation(
+        &self,
+        role: Role,
+        category: Option<&str>,
+        review_basis: Option<&crate::ReviewBasis>,
+    ) -> Result<config::ResolvedAgentBinding, RuntimeError> {
+        let mut binding = self
+            .agents
+            .binding_for(role_key(role), category)
+            .map_err(model_error)?;
+        if let Some(basis) = review_basis {
+            if role != Role::Reviewer || category.is_some() || basis.models.is_empty() {
+                return Err(model_error("invalid saved final-review binding"));
+            }
+            binding.models.clone_from(&basis.models);
+        }
+        Ok(binding)
     }
 
     /// The kind of `model` on `profile`: its registration, else the ID (ADR 0038).
@@ -550,10 +565,8 @@ impl RoutedModel {
         let category = invocation.category.as_deref();
         let compactor = &self.agents.roles.compactor;
         let (key, models, generation) = if compactor.models.is_empty() {
-            let binding = self
-                .agents
-                .binding_for(role_key(role), category)
-                .map_err(model_error)?;
+            let binding =
+                self.binding_for_invocation(role, category, invocation.review_basis.as_ref())?;
             (
                 chain_key(role, category),
                 binding.models,
@@ -673,6 +686,11 @@ impl RoutedModel {
         role: Role,
         router: &routing::Router,
     ) -> Result<ResolvedInvocation, RuntimeError> {
+        if invocation.review_basis.is_some() && invocation.model_preference.is_some() {
+            return Err(model_error(
+                "model preference cannot override a final-review chain",
+            ));
+        }
         Ok(match &invocation.model_preference {
             Some(preference) => {
                 // Explicit user selection is authoritative: never apply ADR 0004 fallback.
@@ -735,9 +753,8 @@ impl RoutedModel {
                         .affinity
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    &invocation.run_id,
+                    invocation,
                     role,
-                    invocation.category.as_deref(),
                     router,
                 )?;
                 let member = choice.chain.member(choice.position);
@@ -1699,19 +1716,56 @@ impl AgentModel for RoutedModel {
         }
     }
 
+    fn review_models(
+        &self,
+        category: Option<&str>,
+    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+        let (models, address) = self.agents.worker.review_chain(category);
+        if models.is_empty() {
+            return Err(model_error(format!(
+                "no final-review candidates; configure agents.{address}"
+            )));
+        }
+        self.agents
+            .review_chain_overlap(category)
+            .map_err(model_error)?;
+        let chain = self
+            .tool_router
+            .chain(&address, models)
+            .map_err(model_error)?;
+        self.ensure_chat_chain(&chain)?;
+        Ok(models.to_vec())
+    }
+
     fn selected_model_for_run(&self, run_id: &str, role: Role, category: Option<&str>) -> String {
-        let router = self.existing_run_router(run_id, false);
+        self.selected_model_for_invocation(
+            &AgentInvocationContext {
+                run_id: run_id.to_owned(),
+                category: category.map(str::to_owned),
+                ..Default::default()
+            },
+            role,
+        )
+    }
+
+    fn selected_model_for_invocation(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> String {
+        let router = self.existing_run_router(&invocation.run_id, false);
         let mut scratch = self
             .affinity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        match self.resolve_binding_in(&mut scratch, run_id, role, category, &router) {
+        match self.resolve_binding_in(&mut scratch, invocation, role, &router) {
             Ok((_, choice)) => {
                 let route = &choice.chain.member(choice.position).target;
                 format!("{}/{}", route.profile, route.model_id)
             }
-            Err(_) => self.selected_model(role, category),
+            Err(_) if invocation.review_basis.is_some() => "unresolved:final-review".into(),
+            Err(_) => self.selected_model(role, invocation.category.as_deref()),
         }
     }
 

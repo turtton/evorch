@@ -603,7 +603,8 @@ async fn a_quick_title_request_leaves_the_conversation_prefix_and_affinity_intac
             config::types::agents::CategoryBindingConfig {
                 models: vec![config::types::agents::ChainEntryConfig::route("quick")],
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let root = project.root().canonicalize().unwrap();
         let user = root.join("user");

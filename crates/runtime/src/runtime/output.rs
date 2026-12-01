@@ -316,7 +316,82 @@ fn attachment_kind(entry: &super::RunEntry, status: OutputStatus) -> Option<Outp
     }
 }
 
+fn direct_output_source(
+    runs: &std::collections::HashMap<RunId, super::RunEntry>,
+    caller: RunId,
+    target: RunId,
+    pending: impl FnOnce() -> bool,
+) -> bool {
+    caller != target
+        && runs.contains_key(&caller)
+        && runs
+            .get(&target)
+            .map_or_else(pending, |e| e.parent == Some(caller))
+}
+
 impl AgentRuntime {
+    /// Use the attachment relation and readiness boundary, without borrowing the output body beyond the lock.
+    pub(crate) fn final_review_basis(
+        &self,
+        caller: RunId,
+        worker: RunId,
+        caller_config: &crate::RunConfig,
+    ) -> Result<crate::ReviewBasis, String> {
+        let category = {
+            let admissions = self
+                .shared
+                .admissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let runs = lock_runs(&self.shared.runs);
+            if !direct_output_source(&runs, caller, worker, || {
+                admissions.get(&worker).is_some_and(|pending| {
+                    let a = pending.snapshot();
+                    a.parent == Some(caller) && a.result.is_none()
+                })
+            }) {
+                return Err(
+                    "review_source_denied: review_of requires a registered direct Worker child"
+                        .into(),
+                );
+            }
+            let Some(entry) = runs.get(&worker) else {
+                return Err("review_source_not_ready: Worker admission is pending".into());
+            };
+            let category = entry.config.category.as_deref();
+            if entry.role != agents::Role::Worker
+                || entry.config.purpose != crate::RunPurpose::General
+                || entry.config.conversation
+                || category.is_some_and(|c| !config::agent_categories::is_public_worker_category(c))
+            {
+                return Err(
+                    "review_source_not_worker: review_of requires an implementation Worker".into(),
+                );
+            }
+            with_output(entry, |_, status, output| {
+                if matches!(
+                    status,
+                    OutputStatus::Stopped | OutputStatus::Cancelled | OutputStatus::Failed
+                ) {
+                    return Err("review_source_unsuccessful: Worker did not complete successfully");
+                }
+                if attachment_kind(entry, status).is_none() {
+                    return Err("review_source_not_ready: Worker has no current completed turn");
+                }
+                if output.is_none_or(|body| body.trim().is_empty()) {
+                    return Err("review_source_output_missing: Worker has no nonblank output");
+                }
+                Ok(entry.config.category.clone())
+            })?
+        };
+        let models = self
+            .shared
+            .model_for(caller_config)
+            .review_models(category.as_deref())
+            .map_err(|e| e.to_string())?;
+        Ok(crate::ReviewBasis { worker, models })
+    }
+
     /// No storage/continuation enrichment, restoration, wake, ACK or progress.
     pub(crate) fn output_attachment_snapshots(
         &self,
@@ -333,17 +408,12 @@ impl AgentRuntime {
         // Check every relation before inspecting phase or content; denied sources
         // (including nonexistent, self, parent and non-live children) look alike.
         for (index, source) in sources.iter().enumerate() {
-            let direct = caller != source.run
-                && runs.contains_key(&caller)
-                && runs.get(&source.run).map_or_else(
-                    || {
-                        admissions.get(&source.run).is_some_and(|a| {
-                            let snapshot = a.snapshot();
-                            snapshot.parent == Some(caller) && snapshot.result.is_none()
-                        })
-                    },
-                    |e| e.parent == Some(caller),
-                );
+            let direct = direct_output_source(&runs, caller, source.run, || {
+                admissions.get(&source.run).is_some_and(|a| {
+                    let snapshot = a.snapshot();
+                    snapshot.parent == Some(caller) && snapshot.result.is_none()
+                })
+            });
             if !direct {
                 return Err(output_attachments::source_error(
                     "attachment_source_denied",

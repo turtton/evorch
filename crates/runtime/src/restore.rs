@@ -239,6 +239,8 @@ pub struct RunRestoreDescriptor {
     pub interactive: bool,
     pub keep_alive: bool,
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_basis: Option<crate::ReviewBasis>,
     pub load_skills: Vec<String>,
     pub model_preference: Option<ModelPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -710,6 +712,7 @@ fn write_snapshot_with_context(
         interactive: config.interactive,
         keep_alive: config.keep_alive,
         category: config.category.clone(),
+        review_basis: config.review_basis.clone(),
         load_skills: config.load_skills.clone(),
         model_preference: state.channels.model_preference_rx.borrow().clone(),
         input_selection_transition: state.input_selection_transition.clone(),

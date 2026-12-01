@@ -1205,3 +1205,60 @@ async fn a_tiny_temperature_round_trips_through_save_view_and_resend() {
     let again = f.binding_view(None).unwrap();
     assert_eq!(role(&again, "explorer").binding, shown);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_save_and_rename_worker_review_models_without_allowing_overlap() {
+    let mut f = Fixture::new(TWO_ROUTES);
+    f.refresh("refresh-review-chains").await;
+    let mut worker = role(&f.binding_view(None).unwrap(), "worker").clone();
+    worker.binding.review_models = chain(&["spare"]).models;
+    worker
+        .categories
+        .iter_mut()
+        .find(|c| c.category == "wide")
+        .unwrap()
+        .binding
+        .review_models = chain(&["slow"]).models;
+    let (state, message) = f
+        .save_role(
+            "save-review",
+            "worker",
+            worker.binding.clone(),
+            worker.categories.clone(),
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(role(&view, "worker"), &worker);
+
+    let before = f.state();
+    let (state, message) = f
+        .delete_route("delete-used-review", "default", "spare")
+        .await;
+    assert_eq!(state, invalid(), "{message}");
+    assert!(message.contains("review_models"), "{message}");
+    assert_eq!(f.state(), before);
+    worker.binding.review_models = chain(&["slow"]).models;
+    let (state, message) = f
+        .save_role("save-overlap", "worker", worker.binding, worker.categories)
+        .await;
+    assert_eq!(state, invalid(), "{message}");
+    assert!(message.contains("review_models"), "{message}");
+    assert_eq!(f.state(), before);
+
+    let (state, message) = f
+        .save_route(
+            "rename-review",
+            "default",
+            Some("spare"),
+            "opposing",
+            vec![candidate("local", None)],
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(None).unwrap();
+    assert_eq!(
+        role(&view, "worker").binding.review_models,
+        chain(&["opposing"]).models
+    );
+}

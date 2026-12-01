@@ -114,12 +114,13 @@ fn roundtrip_preserves_both_sections_and_unrelated_comments() {
             models: binding.models.clone(),
             preset: Some("category-preset".into()),
             generation: binding.generation.clone(),
-        },
+        }
+        .into(),
     );
     agents
         .worker
         .categories
-        .insert("wide".into(), CategoryBindingConfig::default());
+        .insert("wide".into(), Default::default());
 
     for category in ["plan-review", "tool-execution", "lesson_review"] {
         agents.reviewer.categories.insert(
@@ -198,7 +199,7 @@ fn invalid_agents_leave_both_sections_and_file_bytes_unchanged() {
     agents
         .worker
         .categories
-        .insert("unknown".into(), CategoryBindingConfig::default());
+        .insert("unknown".into(), Default::default());
 
     // When: routing 単独なら保存可能だが、agents の検証に失敗する。
     let error = save_routing_and_agents(&path, &routing, &agents).expect_err("invalid category");
@@ -227,4 +228,69 @@ fn combined_save_creates_new_config_file() {
     assert_eq!(loaded.version, config::CURRENT_VERSION);
     assert_eq!(loaded.routing, routing);
     assert_eq!(loaded.agents, agents);
+}
+
+#[test]
+fn final_review_chains_roundtrip_and_survive_route_rename_in_a_role_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".agents/evorch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{UNRELATED_PREFIX}\n{}",
+            r#"
+[[routing.routes.opposing]]
+profile = "local"
+[agents.worker]
+review_models = [{route = "opposing", reasoning_effort = "high"}]
+[agents.worker.categories.wide]
+review_models = [{route = "opposing"}]
+[[role_profiles.named.routing.routes.opposing]]
+profile = "local"
+[role_profiles.named.agents.worker.categories.quick]
+review_models = [{route = "opposing", reasoning_effort = "low"}]
+"#
+        ),
+    )
+    .unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(dir),
+        read_env: false,
+        ..Default::default()
+    };
+    let config = Config::load_strict(&options).unwrap();
+    let mut agents = config.agents.clone();
+    let mut routing = config.routing.clone();
+    let mut profile = config.role_profiles["named"].clone();
+    let renames = [("opposing".into(), "alternate".into())].into();
+    rename_route_refs(&mut agents, &renames);
+    rename_route_refs(&mut profile.agents, &renames);
+    let candidates = routing.routes.remove("opposing").unwrap();
+    routing.routes.insert("alternate".into(), candidates);
+    let candidates = profile.routing.routes.remove("opposing").unwrap();
+    profile
+        .routing
+        .routes
+        .insert("alternate".into(), candidates);
+    save_routing_and_agents(&path, &routing, &agents).unwrap();
+    config::save_role_profile(&path, "named", &profile).unwrap();
+    let loaded = Config::load_strict(&options).unwrap();
+    assert_eq!(
+        loaded.agents.worker.review_chain(None).0,
+        [config::ChainEntryConfig::with_effort("alternate", "high")]
+    );
+    assert_eq!(
+        loaded.agents.worker.review_chain(Some("wide")).0,
+        [config::ChainEntryConfig::route("alternate")]
+    );
+    assert_eq!(
+        loaded.role_profiles["named"]
+            .agents
+            .worker
+            .review_chain(Some("quick"))
+            .0,
+        [config::ChainEntryConfig::with_effort("alternate", "low")]
+    );
 }

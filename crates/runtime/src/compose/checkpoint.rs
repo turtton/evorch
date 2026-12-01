@@ -44,10 +44,8 @@ impl RoutedModel {
             .into_iter()
             .find(|role| role_key(*role) == name)
             .ok_or_else(incompatible)?;
-            let binding = self
-                .agents
-                .binding_for(role_key(pin_role), category)
-                .map_err(model_error)?;
+            let binding =
+                self.binding_for_invocation(pin_role, category, invocation.review_basis.as_ref())?;
             let chain = self
                 .router_for(false)
                 .chain(key.clone(), &binding.models)
@@ -89,9 +87,8 @@ impl RoutedModel {
         } else {
             let (binding, choice) = self.resolve_binding_in(
                 &mut scratch,
-                &invocation.run_id,
+                invocation,
                 role,
-                invocation.category.as_deref(),
                 &self.existing_run_router(&invocation.run_id, !input.request.tools.is_empty()),
             )?;
             let member = choice.chain.member(choice.position);

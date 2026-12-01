@@ -320,6 +320,22 @@ impl AgentModel for SwitchableModel {
         self.current().chain_models(role, category)
     }
 
+    fn review_models(
+        &self,
+        category: Option<&str>,
+    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+        self.current().review_models(category)
+    }
+
+    fn selected_model_for_invocation(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> String {
+        self.current()
+            .selected_model_for_invocation(invocation, role)
+    }
+
     fn selected_model_for_run(&self, run_id: &str, role: Role, category: Option<&str>) -> String {
         self.current()
             .selected_model_for_run(run_id, role, category)

@@ -44,9 +44,23 @@ impl AgentRuntime {
         );
         let model = runs.get(&run_id).map_or_else(
             || {
-                self.shared
-                    .model
-                    .selected_model(role, config.category.as_deref())
+                if let Some(basis) = &config.review_basis {
+                    self.shared
+                        .model_for(&config)
+                        .selected_model_for_invocation(
+                            &crate::AgentInvocationContext {
+                                run_id: run_id.to_string(),
+                                category: config.category.clone(),
+                                review_basis: Some(basis.clone()),
+                                ..Default::default()
+                            },
+                            role,
+                        )
+                } else {
+                    self.shared
+                        .model
+                        .selected_model(role, config.category.as_deref())
+                }
             },
             |entry| entry.model.clone(),
         );

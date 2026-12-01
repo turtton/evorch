@@ -21,10 +21,6 @@ pub(super) fn assert_transition(
     old: &[ToolSpec],
     new: &[ToolSpec],
 ) {
-    let before = &requests[boundary - 1];
-    let after = &requests[boundary];
-    assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
-    assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert_eq!(old, old_tools(new));
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
@@ -46,6 +42,20 @@ pub(super) fn assert_transition(
             assert_eq!(a.input_schema, b.input_schema);
         }
     }
+    assert_tools_only(wire, requests, boundary, old, new);
+}
+
+pub(super) fn assert_tools_only(
+    wire: Wire,
+    requests: &[Value],
+    boundary: usize,
+    old: &[ToolSpec],
+    new: &[ToolSpec],
+) {
+    let before = &requests[boundary - 1];
+    let after = &requests[boundary];
+    assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
+    assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     let history = if matches!(wire, Wire::ChatCompletions) {
         "messages"
     } else {
@@ -112,6 +122,10 @@ async fn planned_output_attachment_schema_boundary_and_unchanged_build_reuse() {
 
 #[tokio::test]
 async fn non_handoff_output_attachment_catalog_restart_keeps_history_and_reuses_prefix() {
+    non_handoff_schema_case(false).await;
+}
+
+pub(super) async fn non_handoff_schema_case(review_of: bool) {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
             wire,
@@ -136,7 +150,8 @@ async fn non_handoff_output_attachment_catalog_restart_keeps_history_and_reuses_
         };
         let db = storage::Storage::open(config.clone()).unwrap();
         let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-            output_attachments: true,
+            output_attachments: !review_of,
+            review_of,
             ..Default::default()
         });
         let (old, _model, mut receiver) = process_with_catalog(
@@ -163,7 +178,17 @@ async fn non_handoff_output_attachment_catalog_restart_keeps_history_and_reuses_
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
+        let before = if review_of {
+            super::review_of_schema::old_tools
+        } else {
+            old_tools
+        };
+        let verify = if review_of {
+            super::review_of_schema::assert_transition
+        } else {
+            assert_transition
+        };
+        let old_catalog = before(&predecessor.successor_tools.lock().unwrap());
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(
@@ -189,7 +214,7 @@ async fn non_handoff_output_attachment_catalog_restart_keeps_history_and_reuses_
             .map(|r| r.body)
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
-        assert_transition(
+        verify(
             wire,
             &requests,
             3,
