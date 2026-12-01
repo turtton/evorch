@@ -360,7 +360,7 @@ fn delegate_target_schema() -> Value {
             .collect();
         let guidance = match *role {
             "explorer" => "Read-only local code investigation.".to_owned(),
-            "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, or routine work), as the category descriptions say.".to_owned(),
+            "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, or routine work), as the category descriptions say; omit it to implement a settled non-routine fix or an approved plan.".to_owned(),
             "reviewer" => "Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints.".to_owned(),
             "web_researcher" => "Collect external source evidence.".to_owned(),
             "planner" => format!("Create a plan through read-only investigation and return it in the final response body. Cannot create/edit files, run shell commands or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
