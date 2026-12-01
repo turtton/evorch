@@ -397,8 +397,37 @@ impl AuthFeature {
         (summary.tone.color(), summary.text, summary.tone == Tone::Ok)
     }
 
-    /// Changes when the credential behind `profile` was replaced or removed here, so a read
-    /// made with the earlier one is not taken for the new one's.
+    /// A status that differs from the one held for a profile means its credential changed,
+    /// maybe by another client: reads made with the earlier one are not the new one's. The
+    /// status carries no account, so a new expiry (a sign-in elsewhere, or a renewal) counts as
+    /// a change too. A slot the core had not read yet (`Unknown`) proves no change: the core
+    /// reads the store itself for each request.
+    fn note_credential_changes(&mut self, status: &AuthStatus) {
+        let Some(before) = &self.status else { return };
+        let held = |slots: &[CredentialSlot], profile: &str| {
+            slots
+                .iter()
+                .find(|slot| slot.profile == profile)
+                .map(|slot| (slot.storage.clone(), slot.state))
+        };
+        let changed: BTreeSet<String> = status
+            .slots
+            .iter()
+            .chain(&before.slots)
+            .map(|slot| slot.profile.clone())
+            .filter(|profile| {
+                let was = held(&before.slots, profile);
+                !matches!(was, Some((_, CredentialState::Unknown)))
+                    && held(&status.slots, profile) != was
+            })
+            .collect();
+        for profile in changed {
+            *self.sign_ins.entry(profile).or_default() += 1;
+        }
+    }
+
+    /// Changes when the credential behind `profile` was replaced or removed, here or (as a new
+    /// status tells) elsewhere, so a read made with the earlier one is not taken for the new one's.
     pub(super) fn sign_in_epoch(&self, profile: &str) -> u64 {
         self.sign_ins.get(profile).copied().unwrap_or(0)
     }
@@ -974,6 +1003,7 @@ impl AuthFeature {
                 let current = after_refresh && generation == self.generation;
                 match result {
                     Ok(QueryReply::Auth(AuthReply::Status(status))) => {
+                        self.note_credential_changes(&status);
                         self.status = Some(status);
                         if current {
                             self.trusted = true;

@@ -191,7 +191,6 @@ fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<
         .iter()
         .filter_map(|id| {
             let info = catalog.iter().find(|info| info.slug.trim() == id)?;
-            let capabilities = &info.capabilities;
             let tier = |tier| state_of(info.service_tier_support(tier));
             let program = |program| state_of(info.daybreak_support(program));
             Some(ModelCapabilities {
@@ -200,14 +199,14 @@ fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<
                     .display_name
                     .as_deref()
                     .and_then(|name| bounded(name, MAX_NAME_BYTES)),
-                reasoning_efforts: capabilities
-                    .supported_reasoning_levels
+                reasoning_efforts: info
+                    .display_reasoning_levels
                     .iter()
                     .filter_map(|effort| bounded(effort, MAX_EFFORT_BYTES))
                     .take(MAX_EFFORTS)
                     .collect(),
-                default_reasoning_effort: capabilities
-                    .default_reasoning_level
+                default_reasoning_effort: info
+                    .display_default_reasoning_level
                     .as_deref()
                     .and_then(|effort| bounded(effort, MAX_EFFORT_BYTES)),
                 fast: tier(providers::SERVICE_TIER_PRIORITY),
@@ -379,6 +378,89 @@ mod tests {
                 daybreak_red: CapabilityState::Supported,
             }),
             "counted over the whole catalog, hidden and cut models included"
+        );
+    }
+
+    async fn read_catalog(
+        models: serde_json::Value,
+        bearer: &str,
+    ) -> Vec<providers::CodexModelInfo> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "models": models })),
+            )
+            .mount(&server)
+            .await;
+        providers::list_codex_models_with_cache(
+            &providers::CodexCatalogCache::new(),
+            &server.uri(),
+            &providers::ProviderAuth::new(bearer),
+            "account",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_model_hidden_from_the_list_but_inside_the_bound_still_counts_for_the_account() {
+        let catalog = read_catalog(
+            serde_json::json!([
+                {"slug": "shown", "available_access_programs": {"cyber": ["daybreak_blue"]}},
+                {"slug": "hidden", "visibility": "hide",
+                 "available_access_programs": {"cyber": ["daybreak_red"]}},
+            ]),
+            "token",
+        )
+        .await;
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "codex".into(),
+            FetchedModels {
+                ids: vec!["shown".into()],
+                catalog: Some(catalog),
+            },
+        );
+        assert!(!found.truncated);
+        assert_eq!(found.details.len(), 1);
+        assert_eq!(
+            found.account,
+            Some(AccountCapabilities {
+                daybreak_blue: CapabilityState::Supported,
+                daybreak_red: CapabilityState::Supported,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_echoed_credential_does_not_reach_the_candidates() {
+        // Built at run time from parts: a value shaped like a real key never sits in the source.
+        let bearer = ["synthetic", "bearer", "5b80d4"].join("-");
+        let catalog = read_catalog(
+            serde_json::json!([{
+                "slug": "echo", "display_name": format!("Echo {bearer}"),
+                "default_reasoning_level": bearer,
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": bearer}],
+            }]),
+            &bearer,
+        )
+        .await;
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "codex".into(),
+            FetchedModels {
+                ids: vec!["echo".into()],
+                catalog: Some(catalog),
+            },
+        );
+        let detail = &found.details[0];
+        assert_eq!(detail.display_name, None);
+        assert_eq!(detail.default_reasoning_effort, None);
+        assert_eq!(detail.reasoning_efforts, ["low"]);
+        assert!(
+            !serde_json::to_string(&found).unwrap().contains(&bearer),
+            "no field of the candidates holds the credential"
         );
     }
 

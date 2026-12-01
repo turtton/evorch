@@ -335,3 +335,79 @@ async fn concurrent_reads_through_one_cache_make_one_catalog_request() {
         "in-flight reads join"
     );
 }
+
+#[tokio::test]
+async fn blank_advertisements_are_unreadable_not_a_refusal() {
+    let models = fetch(json!([
+        {"slug": "blank-tier", "service_tiers": [{"id": ""}]},
+        {"slug": "spaced-tier", "service_tiers": [{"id": "  "}, {"id": "priority"}]},
+        {"slug": "unknown-tier", "service_tiers": [{"id": "future"}]},
+        {"slug": "blank-cyber", "available_access_programs": {"cyber": [" "]}},
+        {"slug": "empty-string-cyber", "available_access_programs": {"cyber": ["", "daybreak_blue"]}},
+        {"slug": "unknown-cyber", "available_access_programs": {"cyber": ["future"]}},
+    ]))
+    .await;
+    let view: Vec<_> = models.iter().map(|m| (speed(m), programs(m))).collect();
+    assert_eq!(
+        view,
+        [
+            ((Unknown, Unknown), (Unknown, Unknown)),
+            ((Supported, Unknown), (Unknown, Unknown)),
+            ((Unsupported, Unsupported), (Unknown, Unknown)),
+            ((Unknown, Unknown), (Unknown, Unknown)),
+            ((Unknown, Unknown), (Supported, Unknown)),
+            ((Unknown, Unknown), (Unsupported, Unsupported)),
+        ],
+        "a blank entry proves nothing; a real empty list and a real unknown id still do"
+    );
+    assert_eq!(
+        account_daybreak_support(&models[3..4], DaybreakProgram::Blue),
+        Unknown,
+        "a blank list is no ground for \"not offered\" on the account"
+    );
+}
+
+#[tokio::test]
+async fn text_for_a_screen_never_holds_the_credential_the_catalog_was_read_with() {
+    // Built at run time from parts: a value shaped like a real key never sits in the source.
+    let bearer = ["synthetic", "bearer", "3f9c1e"].join("-");
+    let account = ["synthetic", "account", "71d2"].join("-");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "models": [
+            {"slug": "echo", "display_name": format!("Echo {bearer}"),
+             "default_reasoning_level": bearer,
+             "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": account}, bearer, "high"
+             ]},
+            {"slug": "plain", "display_name": "Plain", "default_reasoning_level": "low"},
+        ]})))
+        .mount(&server)
+        .await;
+    let models = list_codex_models_with_cache(
+        &providers::CodexCatalogCache::new(),
+        &server.uri(),
+        &ProviderAuth::new(bearer.clone()),
+        &account,
+    )
+    .await
+    .expect("catalog");
+    let echo = &models[0];
+    assert_eq!(echo.display_name, None);
+    assert_eq!(echo.display_default_reasoning_level, None);
+    assert_eq!(echo.display_reasoning_levels, ["low", "high"]);
+    assert_eq!(
+        echo.capabilities.supported_reasoning_levels,
+        ["low", account.as_str(), bearer.as_str(), "high"],
+        "what a request is shaped by is not rewritten"
+    );
+    assert_eq!(
+        echo.capabilities.default_reasoning_level.as_deref(),
+        Some(bearer.as_str())
+    );
+    assert_eq!(models[1].display_name.as_deref(), Some("Plain"));
+    assert_eq!(
+        models[1].display_default_reasoning_level.as_deref(),
+        Some("low")
+    );
+}

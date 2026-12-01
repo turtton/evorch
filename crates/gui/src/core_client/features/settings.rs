@@ -351,7 +351,7 @@ impl SettingsFeature {
         self.selected = None;
         self.login_after_save = None;
         self.fetch = None;
-        self.account = None;
+        self.account_closed();
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;

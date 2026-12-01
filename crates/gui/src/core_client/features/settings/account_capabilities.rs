@@ -6,7 +6,8 @@
 //!
 //! One read per saved connection and sign-in: drawing the card never asks again, a failure is
 //! asked again only by Retry or after the connection or the sign-in changed, and the answer to
-//! an earlier connection is dropped on arrival. Nothing here changes what a run sends.
+//! an earlier connection or sign-in (made here or by another client) is dropped on arrival.
+//! Nothing here changes what a run sends.
 use super::provider_policy::FetchTarget;
 use super::*;
 use crate::theme::text::{medium, muted};
@@ -23,7 +24,9 @@ pub(super) enum ProbePhase {
 
 pub(super) struct AccountProbe {
     target: FetchTarget,
-    /// Changes when a sign-in, key or deletion of the credential of the provider ended.
+    profile: String,
+    /// Changes when the credential of the provider changed: a sign-in, key or deletion that
+    /// ended here, or a new credential status from the core (another client's sign-in).
     sign_in: u64,
     operation: OperationId,
     phase: ProbePhase,
@@ -74,6 +77,7 @@ impl SettingsFeature {
         let operation_id = new_operation();
         self.account = Some(AccountProbe {
             target: FetchTarget::of(view),
+            profile: view.name.clone(),
             sign_in,
             operation: operation_id.clone(),
             phase: ProbePhase::Running,
@@ -88,8 +92,23 @@ impl SettingsFeature {
         );
     }
 
+    /// The account's probe when `id` is its read and the credential has not changed since.
+    /// A read that outlived a sign-in (here or in another client) is consumed by
+    /// `account_stale` instead, and the next request starts a new one.
     fn account_of(&mut self, id: &OperationId) -> Option<&mut AccountProbe> {
-        self.account.as_mut().filter(|probe| &probe.operation == id)
+        let epoch = self
+            .account
+            .as_ref()
+            .map(|probe| self.auth.sign_in_epoch(&probe.profile));
+        self.account
+            .as_mut()
+            .filter(|probe| &probe.operation == id && Some(probe.sign_in) == epoch)
+    }
+
+    fn account_stale(&self, id: &OperationId) -> bool {
+        self.account.as_ref().is_some_and(|probe| {
+            &probe.operation == id && probe.sign_in != self.auth.sign_in_epoch(&probe.profile)
+        })
     }
 
     /// The operation `id` ended. Returns whether it was the account's read.
@@ -100,7 +119,7 @@ impl SettingsFeature {
         message: Option<&str>,
     ) -> bool {
         if self.account_of(id).is_none() {
-            return false;
+            return self.account_stale(id);
         }
         let phase = match state {
             OperationState::Pending => return true,
@@ -133,7 +152,7 @@ impl SettingsFeature {
         found: &Result<ProviderModelCandidates, String>,
     ) -> bool {
         let Some(probe) = self.account_of(id) else {
-            return false;
+            return self.account_stale(id);
         };
         probe.phase = match found {
             Ok(found) => ProbePhase::Ready(found.account),
@@ -145,10 +164,22 @@ impl SettingsFeature {
     /// The operation `id` has no result to read (lost, or never reached the core).
     pub(super) fn account_lost(&mut self, id: &OperationId, reason: &str) -> bool {
         let Some(probe) = self.account_of(id) else {
-            return false;
+            return self.account_stale(id);
         };
         probe.phase = ProbePhase::Failed(reason.to_owned());
         true
+    }
+
+    /// The settings closed. A failed read outlives them: the same connection and sign-in
+    /// ask again only by Retry, not by opening the settings again.
+    pub(super) fn account_closed(&mut self) {
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|probe| !matches!(probe.phase, ProbePhase::Failed(_)))
+        {
+            self.account = None;
+        }
     }
 
     /// A reconnect: what was running will not be answered.
@@ -206,7 +237,7 @@ impl SettingsFeature {
                         ui.label(format!("Daybreak Red: {}", state_label(red)));
                         ui.add(
                             egui::Label::new(muted(
-                                "From the account's model list. Each model can differ; Routing shows what a model offers.",
+                                "From the account's model list. Each model can differ.",
                             ))
                             .wrap(),
                         );

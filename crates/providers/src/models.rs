@@ -166,6 +166,12 @@ pub struct CodexModelInfo {
     pub service_tiers: AdvertisedValues,
     /// The programs of `available_access_programs.cyber` for the calling account.
     pub cyber_programs: AdvertisedValues,
+    /// The efforts to show a person: `capabilities.supported_reasoning_levels` without any
+    /// entry that holds the credential this catalog was read with (a server that echoes the
+    /// bearer back must not carry it into a screen). Requests keep using `capabilities`.
+    pub display_reasoning_levels: Vec<String>,
+    /// The default effort to show, under the same rule as `display_reasoning_levels`.
+    pub display_default_reasoning_level: Option<String>,
 }
 
 /// Wire value of the Codex fast tier (`service_tier`).
@@ -196,7 +202,8 @@ pub enum AdvertisedValues {
 }
 
 impl AdvertisedValues {
-    /// `entry_id` reads one entry; `None` marks an entry that is not an advertisement.
+    /// `entry_id` reads one entry; `None` marks an entry that is not an advertisement. An
+    /// empty or blank id is no advertisement either, so it cannot make a list conclusive.
     fn read(
         list: Option<&serde_json::Value>,
         entry_id: impl Fn(&serde_json::Value) -> Option<String>,
@@ -204,7 +211,11 @@ impl AdvertisedValues {
         let Some(serde_json::Value::Array(entries)) = list else {
             return Self::Unreadable;
         };
-        let values: Vec<String> = entries.iter().filter_map(&entry_id).collect();
+        let values: Vec<String> = entries
+            .iter()
+            .filter_map(&entry_id)
+            .filter(|value| !value.trim().is_empty())
+            .collect();
         if values.len() == entries.len() {
             Self::Complete(values)
         } else {
@@ -352,10 +363,23 @@ async fn fetch_codex_models(
         )
         .bearer_auth(&auth.api_key);
     let models: CodexModelList = fetch_list(request).await?;
-    Ok(models.models.into_iter().map(codex_model_info).collect())
+    // Text that reaches a screen must not hold what this request authenticated with.
+    let secrets = [auth.api_key.as_str(), account_id];
+    Ok(models
+        .models
+        .into_iter()
+        .map(|model| codex_model_info(model, &secrets))
+        .collect())
 }
 
-fn codex_model_info(model: CodexModel) -> CodexModelInfo {
+/// `text` for a screen, unless it holds one of the non-empty `secrets`.
+fn display_safe(text: &str, secrets: &[&str]) -> bool {
+    !secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret))
+}
+
+fn codex_model_info(model: CodexModel, secrets: &[&str]) -> CodexModelInfo {
     let service_tiers = AdvertisedValues::read(model.service_tiers.as_ref(), |tier| {
         tier.get("id")
             .and_then(serde_json::Value::as_str)
@@ -374,6 +398,19 @@ fn codex_model_info(model: CodexModel) -> CodexModelInfo {
             .additional_speed_tiers
             .iter()
             .any(|tier| tier.as_str() == Some("fast"));
+    let display_reasoning_levels = model
+        .supported_reasoning_levels
+        .iter()
+        .map(|entry| match entry {
+            ReasoningLevelEntry::Preset { effort } | ReasoningLevelEntry::Name(effort) => effort,
+        })
+        .filter(|effort| display_safe(effort, secrets))
+        .cloned()
+        .collect();
+    let display_default_reasoning_level = model
+        .default_reasoning_level
+        .clone()
+        .filter(|level| !level.is_empty() && display_safe(level, secrets));
     let capabilities = CodexModelCapabilities {
         use_responses_lite: model.use_responses_lite,
         default_reasoning_level: model
@@ -404,9 +441,11 @@ fn codex_model_info(model: CodexModel) -> CodexModelInfo {
         display_name: model
             .display_name
             .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty()),
+            .filter(|name| !name.is_empty() && display_safe(name, secrets)),
         service_tiers,
         cyber_programs,
+        display_reasoning_levels,
+        display_default_reasoning_level,
     }
 }
 
