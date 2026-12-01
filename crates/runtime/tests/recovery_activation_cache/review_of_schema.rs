@@ -29,7 +29,7 @@ pub(super) fn assert_transition(
     let delegate = new.iter().find(|tool| tool.name == "delegate").unwrap();
     let old_delegate = old.iter().find(|tool| tool.name == "delegate").unwrap();
     assert_ne!(old_delegate.description, delegate.description);
-    let mut expected = delegate.input_schema.clone();
+    let mut expected = plan_link_tools::without_plan_link(&delegate.input_schema);
     assert!(
         expected["properties"]
             .as_object_mut()

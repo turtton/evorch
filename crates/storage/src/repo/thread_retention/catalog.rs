@@ -339,6 +339,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         "found through the plan of the deleted thread, in bounded batches",
     ),
     (
+        "conversation_plan_links",
+        ReclaimThread,
+        "found through the plan of the deleted thread, in bounded batches",
+    ),
+    (
         "pull_request_snapshots",
         Keep,
         "shared by pull request, not by thread: the facts of a key no thread references are \

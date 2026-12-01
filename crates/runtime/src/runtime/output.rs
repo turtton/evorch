@@ -302,6 +302,19 @@ fn with_output<T>(
     }
 }
 
+/// The state of a delegated child's plan leaf, from what its parent can observe of the run:
+/// the same phase and status the parent reads through `run_output`.
+pub(crate) fn plan_status(entry: &super::RunEntry) -> event_bus::PlanTaskStatus {
+    use event_bus::PlanTaskStatus;
+    with_output(entry, |phase, status, _| match status {
+        OutputStatus::StillRunning if phase == AgentRunPhase::Pending => PlanTaskStatus::Pending,
+        OutputStatus::StillRunning | OutputStatus::Waiting => PlanTaskStatus::InProgress,
+        OutputStatus::TurnCompleted | OutputStatus::Completed => PlanTaskStatus::Completed,
+        OutputStatus::Cancelled | OutputStatus::Stopped => PlanTaskStatus::Interrupted,
+        OutputStatus::Failed => PlanTaskStatus::Blocked,
+    })
+}
+
 fn attachment_kind(entry: &super::RunEntry, status: OutputStatus) -> Option<OutputKind> {
     match status {
         OutputStatus::Completed => Some(OutputKind::Completed),

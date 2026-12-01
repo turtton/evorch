@@ -189,13 +189,13 @@ fn the_runtimes_reconciliation_interrupts_only_leaves_in_progress() {
             add_with("c", by_ref("b"), 1, PlanTaskStatus::InProgress),
         ],
     );
-    let operations = plan.interrupt_operations();
+    let operations = plan.interrupt_operations(&Default::default());
     assert_eq!(operations.len(), 2);
     let (next, applied) = plan.apply(&operations, true).unwrap();
     assert_eq!(applied.changes.len(), 2);
     assert_eq!(next.nodes[&id(1)].status, Some(PlanTaskStatus::Interrupted));
     assert_eq!(next.nodes[&id(3)].status, Some(PlanTaskStatus::Interrupted));
-    assert!(next.interrupt_operations().is_empty());
+    assert!(next.interrupt_operations(&Default::default()).is_empty());
 }
 
 #[test]
@@ -774,12 +774,12 @@ fn a_reconciliation_may_name_every_task_while_a_model_batch_stops_at_its_own_lim
         plan = run(&plan, &operations);
     }
     assert_eq!(plan.nodes.len(), PLAN_MAX_NODES);
-    let operations = plan.interrupt_operations();
+    let operations = plan.interrupt_operations(&Default::default());
     assert_eq!(operations.len(), PLAN_MAX_RECONCILE_OPERATIONS);
     // The runtime applies them all at once.
     let (next, applied) = plan.apply(&operations, true).unwrap();
     assert_eq!(applied.changes.len(), PLAN_MAX_NODES);
-    assert!(next.interrupt_operations().is_empty());
+    assert!(next.interrupt_operations(&Default::default()).is_empty());
     // A model batch of the same operations is over its limit; so is one more than the plan
     // can hold for the runtime.
     assert!(matches!(

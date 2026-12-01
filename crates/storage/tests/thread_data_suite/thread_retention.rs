@@ -330,7 +330,10 @@ impl Fixture {
              SELECT 'plan-{thread}', 'plan-{thread}:' || x, x, NULL, x, 1, 't', '', '', '', 1, 'pending', 0, '{{}}' FROM n;
              WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < {rows}) \
              INSERT INTO conversation_plan_history(plan_id, revision, event_id) \
-             SELECT 'plan-{thread}', x, x FROM n;"
+             SELECT 'plan-{thread}', x, x FROM n;
+             INSERT INTO conversation_plan_links(source_kind, source_id, plan_id, task_id, owner_thread_id, \
+                created_ns) \
+             VALUES ('delegate', 'run-{thread}', 'plan-{thread}', 'plan-{thread}:1', '{thread}', 1);"
         ));
         let kind = EventKind::ConversationPlan(event_bus::ConversationPlanEvent::Changed {
             thread_id: thread.into(),
@@ -631,6 +634,7 @@ fn family_residue(f: &Fixture) -> Vec<(String, i64)> {
         ("conversation_plans", "SELECT COUNT(*) FROM conversation_plans WHERE thread_id IN ('P','C','E')".to_owned()),
         ("conversation_plan_nodes", "SELECT COUNT(*) FROM conversation_plan_nodes WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
         ("conversation_plan_history", "SELECT COUNT(*) FROM conversation_plan_history WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
+        ("conversation_plan_links", "SELECT COUNT(*) FROM conversation_plan_links WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
         ("conversation plan events", "SELECT COUNT(*) FROM events WHERE kind = 'ConversationPlan' AND json_extract(payload, '$.payload.payload.thread_id') IN ('P','C','E')".to_owned()),
         ("pull request events", "SELECT COUNT(*) FROM events WHERE kind = 'PullRequest' AND json_extract(payload, '$.payload.payload.thread_id') IN ('P','C','E')".to_owned()),
     ] {
@@ -658,6 +662,7 @@ fn survivor_rows(f: &Fixture) -> Vec<i64> {
         f.count("SELECT COUNT(*) FROM conversation_plans WHERE thread_id = 'X'"),
         f.count("SELECT COUNT(*) FROM conversation_plan_nodes WHERE plan_id = 'plan-X'"),
         f.count("SELECT COUNT(*) FROM conversation_plan_history WHERE plan_id = 'plan-X'"),
+        f.count("SELECT COUNT(*) FROM conversation_plan_links WHERE plan_id = 'plan-X'"),
         f.count("SELECT COUNT(*) FROM events WHERE kind = 'ConversationPlan' AND json_extract(payload, '$.payload.payload.thread_id') = 'X'"),
         f.count("SELECT COUNT(*) FROM tasks WHERE id = 'task-x'"),
         f.count("SELECT COUNT(*) FROM task_queue_ledger WHERE json_extract(payload, '$.id') = 'task-x'"),

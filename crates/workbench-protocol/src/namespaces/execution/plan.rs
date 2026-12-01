@@ -46,6 +46,9 @@ pub enum PlanChangeCause {
     ModelUpdate,
     /// The runtime reconciled tasks left `in_progress` by a run that ended.
     RuntimeInterrupt,
+    /// The runtime set the state of a leaf from the source it keeps the leaf in step with (a
+    /// delegated run or a managed lane), or added that leaf when it linked the source.
+    RuntimeLink,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

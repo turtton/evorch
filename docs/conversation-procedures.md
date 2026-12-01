@@ -83,7 +83,8 @@ work was in progress when the root's work period ended before completion was
 recorded, not task failure or a stopped child lane. Reconciliation
 (`reconcile_root_plan` / `reconcile_finished_turn`) transitions all current
 `in_progress` leaves to `interrupted` (exempt from the 32-operation model batch
-cap) and leaves other statuses intact.
+cap), except the leaves the runtime keeps in step with a live source (see
+"Leaves that follow a delegated run"), and leaves other statuses intact.
 
 Reconciliation runs at a completed turn with no unanswered blocking question
 (including restoration of a saved completed turn), and on natural termination,
@@ -94,9 +95,57 @@ handoff). If reconciliation fails, the plan is left unchanged and a
 `CONVERSATION_PLAN_RECONCILE_FAILED` warning diagnostic is emitted without
 altering how the run ends.
 
-Each thread's current trusted root owns and reconciles only its own plan. Lane
-activity does not propagate, automatically transfer, or synchronize plans
-between threads.
+Each thread's current trusted root owns and reconciles only its own plan. Plans,
+their trees, notes and progress are never copied between threads, and a child's
+or a lane's plan is not merged into its parent's. The one thing that crosses a
+thread is the observable state of a source the parent keeps a leaf for, below.
+
+## Leaves that follow a delegated run
+
+`delegate` takes an optional top-level `plan_task_id`. Named, it must be an open
+leaf of the caller's own plan that no run already follows; omitted, the runtime
+adds a top-level leaf (titled with the caller's `name`, at most 256 bytes, never
+with the prompt or the child's output). A named ID that is not a task of the
+caller's plan, has subtasks, is completed, or is taken is refused before any
+child starts, with a message that names no plan text. An omitted ID never stops
+a delegation: when the leaf cannot be added (the plan is full, or storage cannot
+be reached) the child still starts and a `CONVERSATION_PLAN_LINK_FAILED` warning
+says it is untracked. Only a conversation's root has a plan to follow; any other
+caller delegates as before and is refused a named leaf.
+
+The link (`conversation_plan_links`) holds identities only: no plan text, brief
+or report. The child never receives the leaf ID, the plan or the fact of the
+link in its prompt, its config or its result, and nothing a child writes selects
+a leaf or a state. The runtime sets the leaf's state from what the parent can
+observe of the child (the phase and status `run_output` shows), in one
+revision per change (cause `runtime_link`), once a change is committed and
+before any notification:
+
+| Parent observes | Leaf |
+| --- | --- |
+| admission pending | `pending` |
+| child running, or waiting on a tool or input | `in_progress` |
+| child completed, or an interactive child finished a turn (`turn_completed`) | `completed` |
+| child failed, or its admission was refused | `blocked` |
+| child stopped, cancelled, or its admission cancelled | `interrupted` |
+
+`completed` means the delegated work turn returned, not that a Reviewer accepted
+it or a pull request succeeded; a message that restarts an interactive child
+moves the leaf back to `in_progress`. The error text of a failed child is never
+copied, so `blocked` here is "needs the parent's attention", not a diagnosis.
+On the plan row the `blocked` count therefore includes failed delegations, and
+it counts leaves needing attention rather than failures alone. Notifying the
+parent, ACKs, spawn credit, goals, wakes and finish decisions are not affected.
+
+The model keeps the plan: titles, notes, weights and moves never change the
+link, and setting the status to the value it already has keeps it. Changing a
+leaf's status to a different value with `plan_update`, turning it into a parent,
+removing it or clearing the plan ends the tracking in the same transaction; an
+ended link is kept so a late notice or a retried delegation cannot bring it
+back. A plan that moves to another thread (a handoff) takes no link along. A
+notice that sets the state a leaf already has adds no revision and no event.
+If the process restarts while a child was running and the child is not
+restored, the leaf is interrupted at the end of the root's next turn.
 
 ## History tools do not replay plan input or output
 

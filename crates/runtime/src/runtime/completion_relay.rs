@@ -99,14 +99,27 @@ impl AgentRuntime {
             None,
         );
     }
+    #[cfg(test)]
     pub(crate) fn delegate_awaited_child(
         &self,
         parent: RunId,
         task: (Role, String, RunConfig),
     ) -> Result<(RunId, ForegroundCompletion), RuntimeError> {
+        self.delegate_awaited_child_with(parent, task, |_| Ok(()))
+    }
+
+    /// Starts a foreground child, calling `before` with the reserved run ID before the child
+    /// is started. An error from `before` ends the call with nothing registered.
+    pub(crate) fn delegate_awaited_child_with(
+        &self,
+        parent: RunId,
+        task: (Role, String, RunConfig),
+        before: impl FnOnce(RunId) -> Result<(), RuntimeError>,
+    ) -> Result<(RunId, ForegroundCompletion), RuntimeError> {
         let (role, prompt, config) = task;
         crate::policy::authorize_child_role(Some(parent), role)?;
         let run_id = self.reserve_child_run_id(parent)?;
+        before(run_id)?;
         let active = Arc::new(AtomicBool::new(true));
         let child = self.spawn_run_with_handoff(
             run_id,

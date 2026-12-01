@@ -182,7 +182,7 @@ fn table() -> BTreeMap<&'static str, Guard> {
         (
             "runtime.rs::delegate_background_as_child",
             Guarded {
-                via: &["reserve_child_run_id"],
+                via: &["delegate_background_as_child_with", "reserve_child_run_id"],
             },
         ),
         ("runtime.rs::reserve_child_run_id", Guarded { via: &[] }),

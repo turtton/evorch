@@ -3,7 +3,8 @@
 use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::conversation_plan::{
-    PlanApplied, PlanHistoryPage, PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
+    PlanApplied, PlanHistoryPage, PlanLinkBind, PlanLinkKind, PlanLinkProjection, PlanLinkView,
+    PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
 };
 use crate::repo::conversation_plan::{self as repo, WriteRequest};
 
@@ -44,6 +45,61 @@ impl StorageHandle {
             source_run_id: source_run_id.map(str::to_owned),
         };
         self.request(|reply| Command::ConversationPlan(request, reply))
+    }
+
+    /// Links a source to a leaf of the plan of `bind.thread_id`: takes the named leaf or adds
+    /// a top-level one, sets its first state and records the link, in one transaction and one
+    /// revision (cause `runtime_link`; none when the leaf already had the state). A source
+    /// already linked by the same owner returns [`PlanLinkOutcome::AlreadyBound`] and one
+    /// whose link ended returns [`PlanLinkOutcome::Released`]; neither changes anything. The
+    /// result's `link` names the outcome.
+    ///
+    /// # Errors
+    /// `ConversationPlan(UnknownTask | ForeignTask | LinkTargetNotLeaf | LinkTargetCompleted |
+    /// LinkTargetTaken | TooManyNodes ..)` for a leaf or a plan that cannot take the link,
+    /// `SecretDetected`, `Tombstoned` or a closed writer.
+    pub fn bind_conversation_plan_link(
+        &self,
+        bind: PlanLinkBind,
+    ) -> Result<PlanApplied, StorageError> {
+        self.request(|reply| Command::ConversationPlan(WriteRequest::LinkBind(bind), reply))
+    }
+
+    /// Sets the state of the leaf linked to a source (cause `runtime_link`). A notice that
+    /// holds the state the leaf has, is older than one applied, or names a link that ended or
+    /// does not exist changes nothing: no revision and no event. The result's `link` names
+    /// which.
+    ///
+    /// # Errors
+    /// `SecretDetected`, `LimitExceeded` (event size) or a closed writer.
+    pub fn project_conversation_plan_link(
+        &self,
+        notice: PlanLinkProjection,
+    ) -> Result<PlanApplied, StorageError> {
+        self.request(|reply| Command::ConversationPlan(WriteRequest::LinkProject(notice), reply))
+    }
+
+    /// Every link, ended ones included, of the plan owned by `thread_id`.
+    ///
+    /// # Errors
+    /// A closed writer.
+    pub fn conversation_plan_links(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<PlanLinkView>, StorageError> {
+        let thread = thread_id.to_owned();
+        self.lane_job(false, move |conn| repo::links_of_thread(conn, &thread))
+    }
+
+    /// The links of `kind` that are active, whichever thread owns them.
+    ///
+    /// # Errors
+    /// A closed writer.
+    pub fn active_conversation_plan_links(
+        &self,
+        kind: PlanLinkKind,
+    ) -> Result<Vec<PlanLinkView>, StorageError> {
+        self.lane_job(false, move |conn| repo::active_links_of_kind(conn, kind))
     }
 
     /// Moves a plan, with its identity, revision and history, to another thread that has

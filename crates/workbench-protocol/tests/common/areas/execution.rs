@@ -116,7 +116,7 @@ pub fn samples() -> AreaSamples {
                 json!({"type":"execution","payload":{"type":"conversation_plan_task","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","node":{"task_id":"task-1","parent_id":null,"position":0,"depth":1,"title":"test","description":"detail","result":"","blocker":"","weight":1,"status":"pending","child_ids":[],"progress_ppm":plan_progress()["weighted_ppm"]}})}}),
             ),
             de::<QueryReply>(
-                json!({"type":"execution","payload":{"type":"conversation_plan_history","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"1","entries":[{"event_id":"7","revision":"1","updated_at_unix_ms":1_700_000_000_123i64,"change":{"cause":"model_update","source_run_id":"run-1","changes":[{"change":"cleared","removed":0}],"progress":plan_progress()}}],"next_after_revision":null})}}),
+                json!({"type":"execution","payload":{"type":"conversation_plan_history","payload":json!({"thread":"thread-1","plan_id":"plan-1","revision":"2","entries":[{"event_id":"7","revision":"1","updated_at_unix_ms":1_700_000_000_123i64,"change":{"cause":"model_update","source_run_id":"run-1","changes":[{"change":"cleared","removed":0}],"progress":plan_progress()}},{"event_id":"8","revision":"2","updated_at_unix_ms":1_700_000_000_456i64,"change":{"cause":"runtime_link","source_run_id":"run-2","changes":[{"change":"cleared","removed":0}],"progress":plan_progress()}}],"next_after_revision":null})}}),
             ),
             de::<QueryReply>(
                 json!({"type": "execution", "payload": {"type": "run_details", "payload": page(vec![run_detail()])}}),

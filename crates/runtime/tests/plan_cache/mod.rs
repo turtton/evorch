@@ -609,3 +609,93 @@ async fn fork_and_rewind_seeds_append_one_unplanned_notice_without_editing_sourc
     h.runtime.wait(source).await.unwrap();
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
+
+/// A delegated child moves the parent's leaf between two of the parent's requests. Nothing
+/// of that reaches the parent's prompt: the result of the read it already sent is unchanged,
+/// the request after the delegation carries no plan state, and only the next explicit
+/// `plan_read` shows the new version, on a wire that stays append-only.
+#[tokio::test]
+async fn a_child_moving_the_leaf_changes_only_the_next_explicit_read_and_keeps_the_prefix() {
+    let mut h = harness(
+        vec![
+            read("before"),
+            call(
+                "delegate",
+                "delegate",
+                json!({"target":{"role":"worker"},"prompt":"Do the delegated work"}),
+            ),
+            text_response("child output"),
+            read("after"),
+            text_response("all done"),
+        ],
+        1_000_000,
+    );
+    let (_config, _db) = store(&mut h);
+    let run = h
+        .runtime
+        .delegate_chat(
+            "delegating-plan",
+            Role::Orchestrator,
+            "Coordinate the work".into(),
+            RunConfig {
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let events = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
+    let requests = chat_requests(&h);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(h.mock.remaining_scripts(), 0);
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) => Some((id.clone(), *input_tokens, *cache_read_tokens)),
+            EventKind::Diagnostic(d) if d.code == "CacheRegression" => panic!("{d:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), 5);
+    let root: Vec<usize> = (0..5).filter(|n| usage[*n].0 == run.to_string()).collect();
+    assert_eq!(root, [0, 1, 3, 4], "the child's request is the third");
+
+    let plan = h
+        .runtime
+        .conversation_plan_summary("delegating-plan")
+        .unwrap();
+    // The bind and the completion, and the running state when the follower saw it in time.
+    assert!(plan.revision >= 2, "{}", plan.revision);
+    let plan_id = plan.plan_id.unwrap();
+    for pair in root.windows(2) {
+        let (before, next) = (pair[0], pair[1]);
+        assert_eq!(requests[next]["tools"], requests[0]["tools"]);
+        assert_append_only(h.wire.protocol(), &requests[before], &requests[next]).unwrap();
+        assert!(usage[next].2 >= usage[before].1, "the prefix is reused");
+    }
+
+    let sent = tool_result_text(&requests[1], "before");
+    assert_eq!(result(&requests[1], "before")["revision"], 0);
+    for index in [3, 4] {
+        assert_eq!(
+            tool_result_text(&requests[index], "before"),
+            sent,
+            "a result already sent is never rewritten"
+        );
+    }
+    assert!(
+        !requests[3].to_string().contains(&plan_id),
+        "the request after the delegation carries no plan state"
+    );
+    for request in &requests {
+        assert!(notices(request).is_empty());
+    }
+    let after = result(&requests[4], "after");
+    assert_eq!(after["revision"], plan.revision);
+    assert_eq!(after["plan_id"], plan_id.as_str());
+    assert_eq!(after["nodes"][0]["status"], "completed");
+}

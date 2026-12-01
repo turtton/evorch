@@ -139,6 +139,7 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // conversation_plan: fenced ownership or failed optional reconciliation is
         // diagnostic only; it does not establish a model/harness improvement.
         CONVERSATION_PLAN_RECONCILE_FAILED => Ignored,
+        CONVERSATION_PLAN_LINK_FAILED => Ignored,
         // Explicit Continue refusal includes valid cancellation/fencing; not
         // evidence that the model or harness needs an improvement candidate.
         CHAT_RESUME_FAILED => Ignored,
