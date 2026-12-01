@@ -53,7 +53,7 @@ async fn read_projects_at_the_line_limit() {
     );
     let resumed = execute(json!({"path": path, "offset": detail["next_offset"], "byte_offset": detail["next_byte_offset"]})).await;
     assert!(
-        resumed.content.starts_with(right) && resumed.content.ends_with("normal continuation\n"),
+        !resumed.content.contains(right) && resumed.content.ends_with("normal continuation\n"),
         "raw cursor did not resume at the original position"
     );
 }

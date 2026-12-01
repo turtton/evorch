@@ -423,7 +423,7 @@ fn tail(path: &Path) -> String {
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);
-    crate::safe::trimmed_tail(&text, TAIL_CHARS)
+    crate::safe::trimmed_tail_with_origin(&text, TAIL_CHARS, length <= TAIL_BYTES)
 }
 
 fn inspector(shared: &Shared, root: &Path) -> EvaluationInspector {

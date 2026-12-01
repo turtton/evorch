@@ -6,7 +6,8 @@
 //! and files the text is read from are never changed.
 
 use secret_guard::{
-    SecretRedactor, json_redacted, project_window, quote_redacted, redact_text_to_fixed_point,
+    SecretRedactor, json_redacted, project_window_with_origin, quote_redacted,
+    redact_text_to_fixed_point,
 };
 use serde_json::Value;
 use tools::ToolResult;
@@ -18,7 +19,7 @@ pub(crate) fn text(text: &str) -> String {
 }
 
 /// Protect the old trimmed tail without changing how the caller decoded it.
-pub(crate) fn trimmed_tail(text: &str, chars: usize) -> String {
+pub(crate) fn trimmed_tail_with_origin(text: &str, chars: usize, starts_at_origin: bool) -> String {
     fn tail_start(text: &str, chars: usize) -> usize {
         text.char_indices()
             .rev()
@@ -33,11 +34,12 @@ pub(crate) fn trimmed_tail(text: &str, chars: usize) -> String {
     let trim_start = text.len() - leading_trimmed.len();
     let end = trim_start + trimmed.len();
     let start = trim_start + tail_start(trimmed, chars);
-    let safe = project_window(
+    let safe = project_window_with_origin(
         &SecretRedactor::from_env(),
         &text[..start],
         &text[start..end],
         &text[end..],
+        starts_at_origin,
     )
     .text;
     match tail_start(&safe, chars) {

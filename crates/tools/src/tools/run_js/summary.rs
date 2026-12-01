@@ -156,6 +156,7 @@ run them there, with the output going to a file if run_js should read it afterwa
     )
 }
 
+#[cfg(test)]
 pub(super) fn finish(
     state: Run,
     ending: Ending,
@@ -173,13 +174,45 @@ pub(super) fn finish(
     )
 }
 
+#[cfg(test)]
 fn finish_with_redactor(
+    state: Run,
+    ending: Ending,
+    stderr: &str,
+    timeout_ms: u64,
+    limits: &config::RunJsConfig,
+    redactor: SecretRedactor,
+) -> ToolResult {
+    finish_parts(state, ending, stderr, timeout_ms, limits, redactor, false)
+}
+
+pub(super) fn finish_projected_stderr(
+    mut state: Run,
+    ending: Ending,
+    stderr: FixedPointText,
+    timeout_ms: u64,
+    limits: &config::RunJsConfig,
+) -> ToolResult {
+    state.worker_error_redactions.include(&stderr);
+    finish_parts(
+        state,
+        ending,
+        &stderr.text,
+        timeout_ms,
+        limits,
+        SecretRedactor::from_env(),
+        true,
+    )
+}
+
+fn finish_parts(
     mut state: Run,
     ending: Ending,
     stderr: &str,
     timeout_ms: u64,
     limits: &config::RunJsConfig,
     redactor: SecretRedactor,
+    stderr_is_projected: bool,
 ) -> ToolResult {
     state.calls.sort_by_key(|call| call.seq);
     state.failures.sort_by_key(|failure| failure.seq);
@@ -313,7 +346,16 @@ fn finish_with_redactor(
         Ending::Failed(reason) => {
             let leading_trimmed = stderr.trim_start();
             let trimmed = leading_trimmed.trim_end();
-            let stderr = if trimmed.is_empty() {
+            // Production has already selected the old trim window before
+            // projecting its physical left boundary. Do not trim it a second
+            // time: removing a fragment can expose ordinary interior spaces.
+            let stderr = if stderr_is_projected {
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (worker stderr: {stderr})")
+                }
+            } else if trimmed.is_empty() {
                 String::new()
             } else if trimmed.len() != stderr.len() {
                 let start = stderr.len() - leading_trimmed.len();

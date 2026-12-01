@@ -236,11 +236,199 @@ async fn redacted_read_is_replayed_exactly_and_run_continues() {
     }
 }
 
+#[tokio::test]
+async fn read_continuation_preserves_redaction_and_cache_prefix() {
+    const CHILD: &str = "EVORCH_TEST_RUNTIME_WINDOW_CHILD";
+    const CALL: &str = "read-continuation";
+    let (first, last) = ("orchard station", "rain gauge");
+    let value = [first, "\n", last].concat();
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tool_result_redaction::read_continuation_preserves_redaction_and_cache_prefix",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENAI_API_KEY", &value)
+            .status()
+            .unwrap();
+        assert!(status.success(), "configured subprocess failed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordinary.txt");
+    let ordinary = "ordinary continuation";
+    std::fs::write(
+        &path,
+        ["before\n", &value, "\n", ordinary, "\n", &value, "\n"].concat(),
+    )
+    .unwrap();
+    let gate = Arc::new(NextTool::default());
+    let read = |call: &str, offset: u64, limit: u64| {
+        ScriptedResponse::tool_call(
+            call,
+            MODEL,
+            0,
+            call,
+            "read",
+            [json!({"path":path,"offset":offset,"limit":limit}).to_string()],
+        )
+    };
+    let mut harness = harness_with_tools(
+        vec![
+            read("read-first", 1, 2),
+            read(CALL, 3, 300),
+            ScriptedResponse::tool_call("check", MODEL, 0, "check-call", "grep", ["{}"]),
+            text_response("Done checking."),
+        ],
+        1_000_000,
+        Arc::new(tools::Read),
+        vec![gate.clone()],
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("read-continuation.db"),
+        ..Default::default()
+    };
+    let bus = harness.runtime.event_bus();
+    let mut writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+        bus,
+        storage::Storage::open(config.clone()).unwrap(),
+        |handle| recorder::storage_bridge::StorageBridge::new(handle, "read-continuation"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, writer.handle()).unwrap());
+    let run = harness
+        .runtime
+        .delegate_chat(
+            "read-continuation",
+            Role::Worker,
+            "Read two pages, then check.".into(),
+            RunConfig {
+                project_root: Some(dir.path().to_owned()),
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+    let run_id = run.to_string();
+    let mut events = Vec::new();
+    loop {
+        tokio::select! {
+            () = gate.entered.notified() => break,
+            event = harness.receiver.recv() => {
+                let event = event.unwrap();
+                assert!(!matches!(
+                    &event.kind,
+                    EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id: id, to, .. })
+                        if id == &run_id && matches!(to, AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped)
+                ), "run ended before continuation was replayable");
+                events.push(event);
+            }
+        }
+    }
+    let db = storage::Database::open(&config).unwrap();
+    let intent = db
+        .resume_intent(&run_id)
+        .unwrap()
+        .expect("saved active intent");
+    let intent: Value = serde_json::from_str(&intent.payload).unwrap();
+    assert!(intent["active"] == true, "expected an active replay intent");
+    let replay_parts = canonical_tool_parts(
+        intent
+            .pointer("/provider_input/request/messages")
+            .unwrap()
+            .as_array()
+            .unwrap(),
+        CALL,
+    );
+    gate.release.notify_one();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Done).await);
+    assert!(
+        harness.runtime.wait(run).await == Ok(AgentRunPhase::Done),
+        "run did not finish"
+    );
+
+    let requests = chat_requests(&harness);
+    assert!(requests.len() == 4, "unexpected request count");
+    let second = requests[1]["messages"].as_array().unwrap();
+    let first_page = second
+        .iter()
+        .find(|message| message["tool_call_id"] == "read-first")
+        .expect("first read result")["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        first_page[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"offset\":3"),
+        "first page did not issue the replayed cursor"
+    );
+    let third = requests[2]["messages"].as_array().unwrap();
+    let wire_parts = third
+        .iter()
+        .find(|message| message["tool_call_id"] == CALL)
+        .expect("continuation wire result")["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        wire_parts.len() == 2 && replay_parts.len() == 2,
+        "expected exactly one notice"
+    );
+    let body = wire_parts[0]["text"].as_str().unwrap();
+    assert!(!body.contains(last), "wire continuation contains fragment");
+    assert!(
+        body.contains(ordinary) && body.contains("[REDACTED:"),
+        "wire continuation lost body or marker"
+    );
+    assert!(
+        wire_parts[1]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("redacted")),
+        "missing wire redaction notice"
+    );
+    assert!(
+        wire_parts
+            .iter()
+            .zip(replay_parts)
+            .all(|(wire, replay)| wire["text"] == replay["text"]),
+        "saved replay does not match wire"
+    );
+
+    writer.flush().expect("flush subscribed storage bridge");
+    let stored = db.events_all_ordered().unwrap();
+    let saved = stored
+        .iter()
+        .find_map(|row| tool_output(&row.event, &run_id, "read", CALL, false))
+        .expect("stored continuation ToolCompleted");
+    assert!(
+        !saved.contains(last) && saved.contains(ordinary) && saved == body,
+        "stored continuation differs"
+    );
+    let fourth = requests[3]["messages"].as_array().unwrap();
+    assert!(
+        fourth.len() > third.len() && fourth.starts_with(third),
+        "wire prefix changed"
+    );
+    assert!(
+        assert_append_only(CacheProtocol::OpenAi, &requests[2], &requests[3]).is_ok(),
+        "wire contract changed"
+    );
+    verify_trace(&harness, run, &events, 0);
+}
+
 fn canonical_read_parts(messages: &[Value]) -> &[Value] {
+    canonical_tool_parts(messages, "read-call")
+}
+
+fn canonical_tool_parts<'a>(messages: &'a [Value], call: &str) -> &'a [Value] {
     messages
         .iter()
         .flat_map(|message| message["content"].as_array().into_iter().flatten())
-        .find(|block| block["tool_call_id"] == "read-call")
+        .find(|block| block["tool_call_id"] == call)
         .unwrap()["content"]
         .as_array()
         .unwrap()

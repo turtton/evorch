@@ -56,6 +56,44 @@ pub enum PostEditOutcome {
         reason: UnavailableReason,
         detail: String,
     },
+    /// Detection facts from a physical capture boundary; used only when this
+    /// diagnostic is adopted. Pass and discarded diagnostics never carry them.
+    Protected {
+        outcome: Box<PostEditOutcome>,
+        replacements: usize,
+        omitted: bool,
+    },
+}
+
+fn diagnostic_outcome(
+    outcome: PostEditOutcome,
+    replacements: usize,
+    omitted: bool,
+) -> PostEditOutcome {
+    if replacements == 0 && !omitted {
+        outcome
+    } else {
+        PostEditOutcome::Protected {
+            outcome: Box::new(outcome),
+            replacements,
+            omitted,
+        }
+    }
+}
+
+fn diagnostic_facts(mut outcome: PostEditOutcome) -> (PostEditOutcome, usize, bool) {
+    let (mut replacements, mut omitted) = (0, false);
+    while let PostEditOutcome::Protected {
+        outcome: inner,
+        replacements: count,
+        omitted: was_omitted,
+    } = outcome
+    {
+        outcome = *inner;
+        replacements += count;
+        omitted |= was_omitted;
+    }
+    (outcome, replacements, omitted)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -323,8 +361,17 @@ impl Drop for SupervisorFinished {
     }
 }
 
-async fn capture_stderr(mut reader: impl AsyncRead + Unpin) -> io::Result<String> {
+struct CapturedDiagnostic {
+    message: String,
+    replacements: usize,
+    omitted: bool,
+}
+
+async fn capture_stderr(mut reader: impl AsyncRead + Unpin) -> io::Result<CapturedDiagnostic> {
+    let redactor = secret_guard::SecretRedactor::from_env();
+    let limit = redactor.max_credential_len().saturating_add(4);
     let mut retained = Vec::new();
+    let mut overlap = Vec::new();
     let mut truncated = false;
     let mut buffer = [0; 8192];
     loop {
@@ -334,13 +381,27 @@ async fn capture_stderr(mut reader: impl AsyncRead + Unpin) -> io::Result<String
         }
         let keep = n.min(MAX_STDERR_BYTES - retained.len());
         retained.extend_from_slice(&buffer[..keep]);
+        let context = (n - keep).min(limit - overlap.len());
+        overlap.extend_from_slice(&buffer[keep..keep + context]);
         truncated |= keep < n;
     }
-    let mut message = String::from_utf8_lossy(&retained).trim().to_owned();
+    let raw = String::from_utf8_lossy(&retained);
+    let leading = raw.trim_start();
+    let display = leading.trim_end();
+    let start = raw.len() - leading.len();
+    let end = start + display.len();
+    let right = [&raw[end..], &String::from_utf8_lossy(&overlap)].concat();
+    let safe = secret_guard::project_window(&redactor, &raw[..start], display, &right);
+    let mut message = safe.text;
+    message.truncate(message.floor_char_boundary(MAX_STDERR_BYTES.max(raw.len())));
     if truncated {
         message.push_str("\n[comment-checker stderr truncated after 65536 bytes]");
     }
-    Ok(message)
+    Ok(CapturedDiagnostic {
+        message,
+        replacements: safe.replacements,
+        omitted: safe.omitted,
+    })
 }
 
 async fn supervise(
@@ -406,9 +467,13 @@ async fn supervise(
                 Ok(Err(error)) => unavailable(UnavailableReason::Io, error),
                 Ok(Ok((status, stderr))) => match status.code() {
                     Some(0) => PostEditOutcome::Pass,
-                    Some(2) => PostEditOutcome::Warning { message: stderr },
-                    code => unavailable(UnavailableReason::UnexpectedExitCode(code.unwrap_or(-1)),
-                        format!("checker exited with {status}: {stderr}")),
+                    Some(2) => diagnostic_outcome(
+                        PostEditOutcome::Warning { message: stderr.message },
+                        stderr.replacements, stderr.omitted),
+                    code => diagnostic_outcome(
+                        unavailable(UnavailableReason::UnexpectedExitCode(code.unwrap_or(-1)),
+                            format!("checker exited with {status}: {}", stderr.message)),
+                        stderr.replacements, stderr.omitted),
                 },
             },
         }
@@ -520,6 +585,171 @@ pub(crate) fn apply_unavailable(
     tracing::warn!(?reason, %detail, "comment-checker unavailable");
     result.detail.get_or_insert_with(|| serde_json::json!({}))["comment_checker"] =
         serde_json::json!({"outcome": "unavailable", "reason": reason, "detail": detail});
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn physical_window_checker_artifact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (first, last) = ("orchard-", "anemometer");
+    let value = [first, last].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "physical_window_checker_artifact",
+        &value,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let checker_path = dir.path().join("checker");
+    let diagnostic = dir.path().join("diagnostic");
+    let filler = "x".repeat(MAX_STDERR_BYTES - first.len() - 1);
+    std::fs::write(&diagnostic, [&filler, " ", &value].concat()).unwrap();
+    std::fs::write(
+        &checker_path,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 2\n",
+            diagnostic.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checker_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = CommentCheckerConfig {
+        enabled: true,
+        binary: checker_path.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    let checker =
+        CommentChecker::resolve(Arc::new(sandbox::DirectSandbox::new_unchecked()), &config)
+            .expect("checker configured");
+    let input = PostEditInput {
+        tool_name: "write",
+        file_path: dir.path().join("edited"),
+        content: Some("edited".to_owned()),
+        old_string: None,
+        new_string: None,
+        edits: None,
+    };
+    let mut result = ToolResult::success("edited");
+    apply_post_edit(&checker, &input, &mut result).await;
+    let detail = &result.detail.as_ref().unwrap()["comment_checker"];
+    let path = detail["output_artifact"]["path"]
+        .as_str()
+        .expect("diagnostic artifact");
+    let saved = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        !saved.contains(first),
+        "quoted diagnostic contains fragment"
+    );
+    assert!(
+        !result.content.contains(first),
+        "diagnostic preview contains fragment"
+    );
+    assert!(
+        !detail["message"].as_str().unwrap().contains(first),
+        "detail contains fragment"
+    );
+    assert!(
+        result.has_agent_redactions(),
+        "diagnostic did not note projection"
+    );
+    assert!(
+        saved.contains("stderr truncated after 65536 bytes"),
+        "missing physical cap notice"
+    );
+
+    let mut many = ToolResult::success("edited");
+    apply_post_edit_many(
+        &checker,
+        &[input.clone(), input.clone()],
+        &mut many,
+        WarningPlacement::DetailOnly,
+    )
+    .await;
+    let detail = &many.detail.as_ref().unwrap()["comment_checker"];
+    let path = detail["output_artifact"]["path"]
+        .as_str()
+        .expect("combined diagnostic artifact");
+    let saved = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        !saved.contains(first),
+        "combined diagnostic contains fragment"
+    );
+    assert!(
+        many.content == "edited" && many.has_agent_redactions(),
+        "artifact-only fact was not adopted"
+    );
+
+    std::fs::write(
+        &checker_path,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 0\n",
+            diagnostic.display()
+        ),
+    )
+    .unwrap();
+    let mut passed = ToolResult::success("edited");
+    apply_post_edit(&checker, &input, &mut passed).await;
+    assert!(
+        passed.content == "edited" && passed.detail.is_none(),
+        "pass diagnostic was adopted"
+    );
+    assert!(!passed.has_agent_redactions(), "pass diagnostic notified");
+
+    std::fs::write(
+        &checker_path,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
+            diagnostic.display()
+        ),
+    )
+    .unwrap();
+    let mut unexpected = ToolResult::success("edited");
+    apply_post_edit(&checker, &input, &mut unexpected).await;
+    assert!(
+        unexpected.has_agent_redactions(),
+        "unexpected exit lost adopted diagnostic fact"
+    );
+    assert!(
+        !unexpected
+            .detail
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains(first),
+        "unexpected exit contains fragment"
+    );
+    let mut suppressed = ToolResult::success("edited");
+    apply_post_edit(&checker, &input, &mut suppressed).await;
+    assert!(
+        suppressed.detail.is_none() && !suppressed.has_agent_redactions(),
+        "unadopted diagnostic notified"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn physical_window_checker_keeps_old_non_secret_decoder_trim_and_notice() {
+    for length in [MAX_STDERR_BYTES - 1, MAX_STDERR_BYTES, MAX_STDERR_BYTES + 1] {
+        let mut input = vec![b'x'; length];
+        input[0] = b' ';
+        input[length - 2] = 0xff;
+        input[length - 1] = b' ';
+        let raw = String::from_utf8_lossy(&input[..length.min(MAX_STDERR_BYTES)]);
+        let mut expected = raw.trim().to_owned();
+        if length > MAX_STDERR_BYTES {
+            expected.push_str("\n[comment-checker stderr truncated after 65536 bytes]");
+        }
+        let captured = capture_stderr(input.as_slice()).await.unwrap();
+        assert!(captured.message == expected, "ordinary diagnostic changed");
+        assert!(
+            captured.replacements == 0 && !captured.omitted,
+            "ordinary diagnostic gained a replacement"
+        );
+    }
 }
 
 /// Where a checker warning is shown.
@@ -678,11 +908,14 @@ pub(crate) async fn apply_post_edit(
     input: &PostEditInput,
     result: &mut ToolResult,
 ) {
-    match hook.check(input).await {
+    let (outcome, captured, omitted) = diagnostic_facts(hook.check(input).await);
+    match outcome {
         PostEditOutcome::Pass => {}
         PostEditOutcome::Warning { message } => {
             let (text, redactions) = safe_warning(&message);
+            let redactions = redactions + captured;
             result.note_agent_redactions(redactions > 0);
+            result.note_agent_omission(omitted);
             let sections = [WarningSection {
                 path: None,
                 text: &text,
@@ -703,8 +936,14 @@ pub(crate) async fn apply_post_edit(
             result.detail.get_or_insert_with(|| serde_json::json!({}))["comment_checker"] = detail;
         }
         PostEditOutcome::Unavailable { reason, detail } => {
-            apply_unavailable(hook, reason, detail, result)
+            if hook.take_unavailable_notification() {
+                tracing::warn!(?reason, %detail, "comment-checker unavailable");
+                result.note_agent_redactions(captured > 0);
+                result.note_agent_omission(omitted);
+                result.detail.get_or_insert_with(|| serde_json::json!({}))["comment_checker"] = serde_json::json!({"outcome": "unavailable", "reason": reason, "detail": detail});
+            }
         }
+        PostEditOutcome::Protected { .. } => unreachable!("diagnostic facts already removed"),
     }
 }
 
@@ -736,18 +975,22 @@ pub(crate) async fn apply_post_edit_many(
             )
         };
         let path = input.file_path.to_string_lossy();
+        let (outcome, captured, omitted) = diagnostic_facts(outcome);
         match outcome {
             PostEditOutcome::Pass => {
                 files.push(serde_json::json!({"path": path, "outcome": "pass"}));
             }
             PostEditOutcome::Warning { message } => {
                 let (text, count) = safe_warning(&message);
-                redactions += count;
+                redactions += count + captured;
+                result.note_agent_omission(omitted);
                 warnings.push((files.len(), input.file_path.as_path(), text));
                 files.push(serde_json::json!({"path": path, "outcome": "warning"}));
             }
             PostEditOutcome::Unavailable { reason, detail } => {
                 if std::mem::take(&mut first_unavailable) && hook.take_unavailable_notification() {
+                    result.note_agent_redactions(captured > 0);
+                    result.note_agent_omission(omitted);
                     tracing::warn!(?reason, %detail, "comment-checker unavailable");
                     notice = Some((reason.clone(), detail));
                 }
@@ -755,6 +998,7 @@ pub(crate) async fn apply_post_edit_many(
                     serde_json::json!({"path": path, "outcome": "unavailable", "reason": reason}),
                 );
             }
+            PostEditOutcome::Protected { .. } => unreachable!("diagnostic facts already removed"),
         }
     }
     if warnings.is_empty() && notice.is_none() {
