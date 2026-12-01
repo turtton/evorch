@@ -556,13 +556,22 @@ fn discrete_slider(
     focused: bool,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        ui.allocate_ui_with_layout(
             egui::vec2(OPTION_LABEL_WIDTH, ui.spacing().interact_size.y),
-            egui::Label::new(format!("{value}:")).truncate(),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(OPTION_LABEL_WIDTH);
+                ui.add(egui::Label::new(format!("{value}:")).truncate());
+            },
         );
+        // The theme draws the rail in the color of this surface: give it the border color, and
+        // fill up to the handle with the accent, so the steps can be seen.
+        ui.visuals_mut().widgets.inactive.bg_fill = palette().BORDER;
+        ui.spacing_mut().slider_width = SLIDER_WIDTH;
         let response = ui.add(
             egui::Slider::new(position, 0..=count.saturating_sub(1))
                 .show_value(false)
+                .trailing_fill(true)
                 .step_by(1.0),
         );
         let enabled = response.enabled();
@@ -609,6 +618,8 @@ fn diagnostic(ui: &mut egui::Ui, value: &str, offer: Option<Option<Offer>>) {
 
 /// Width of the `<value>:` text before a slider, so the sliders line up.
 const OPTION_LABEL_WIDTH: f32 = 120.0;
+/// Long enough that each step of three is a clear stop.
+const SLIDER_WIDTH: f32 = 160.0;
 /// Modal content width limit; the modal is narrower on small windows.
 const PICKER_MAX_WIDTH: f32 = 560.0;
 /// Visible height of the model list before it scrolls.
@@ -661,6 +672,258 @@ mod tests {
                     "name {name_rect:?} overlaps detail {detail_rect:?} in {width}"
                 );
             }
+        }
+    }
+
+    mod options {
+        use super::*;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use std::collections::BTreeMap;
+        use workbench_protocol::model_attributes::{AttributeReach, ModelSpeed};
+        use workbench_protocol::namespaces::settings::{
+            CapabilityState::{self, Supported, Unsupported},
+            ModelCapabilities, ProviderKind,
+        };
+
+        struct Picker {
+            profiles: Vec<ProfileSummary>,
+            current: Option<ModelPreference>,
+            state: ModelPickerState,
+            chosen: Vec<Option<ModelPreference>>,
+        }
+
+        fn caps(id: &str, [fast, ultrafast, blue, red]: [CapabilityState; 4]) -> ModelCapabilities {
+            ModelCapabilities {
+                id: id.into(),
+                display_name: Some(format!("Model {id}")),
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                fast,
+                ultrafast,
+                daybreak_blue: blue,
+                daybreak_red: red,
+            }
+        }
+
+        /// A Codex profile whose list says `two` offers fast and Blue (and has two efforts),
+        /// `three` everything (and no effort); and a profile that sends neither.
+        fn profiles() -> Vec<ProfileSummary> {
+            vec![
+                ProfileSummary {
+                    name: "codex".into(),
+                    provider_type: ProviderKind::OpenaiCodex,
+                    models: vec!["two".into(), "three".into()],
+                    default_model: Some("two".into()),
+                    effort_levels: [
+                        ("two".to_owned(), vec!["low".to_owned(), "high".to_owned()]),
+                        ("three".to_owned(), vec![]),
+                    ]
+                    .into(),
+                    attributes: AttributeReach {
+                        fast: true,
+                        catalog: true,
+                    },
+                    details: [
+                        caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                        caps("three", [Supported, Supported, Supported, Supported]),
+                    ]
+                    .into_iter()
+                    .map(|caps| (caps.id.clone(), caps))
+                    .collect(),
+                },
+                ProfileSummary {
+                    name: "plain".into(),
+                    provider_type: ProviderKind::Anthropic,
+                    models: vec!["solo".into()],
+                    default_model: Some("solo".into()),
+                    effort_levels: [("solo".to_owned(), vec!["low".to_owned(), "high".to_owned()])]
+                        .into(),
+                    attributes: AttributeReach::default(),
+                    details: BTreeMap::new(),
+                },
+            ]
+        }
+
+        fn screen() -> egui_kittest::Harness<'static, Picker> {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(900.0, 700.0))
+                .build_ui_state(
+                    |ui, picker: &mut Picker| {
+                        crate::theme::install(ui.ctx());
+                        let profiles = picker.profiles.clone();
+                        let chosen = model_picker_with(
+                            ui,
+                            ModelPickerContext {
+                                profiles: &profiles,
+                                preference: picker.current.as_ref(),
+                                default_model: None,
+                                enabled: true,
+                            },
+                            &mut picker.state,
+                            ButtonStyle::default(),
+                        );
+                        if let Some(chosen) = chosen {
+                            picker.current.clone_from(&chosen);
+                            picker.chosen.push(chosen);
+                        }
+                    },
+                    Picker {
+                        profiles: profiles(),
+                        current: None,
+                        state: ModelPickerState::default(),
+                        chosen: vec![],
+                    },
+                );
+            harness.run_steps(2);
+            harness
+        }
+
+        /// Opens the picker and picks the `n`th model row (0 is Automatic) with the keyboard.
+        fn pick(harness: &mut egui_kittest::Harness<'static, Picker>, n: usize) {
+            let button = harness
+                .query_by_label("Select model")
+                .map(|_| "Select model".to_owned())
+                .unwrap_or_else(|| {
+                    let current = harness.state().current.clone().expect("a model");
+                    selection_label(&current, &harness.state().profiles)
+                });
+            harness.get_by_label(&button).click();
+            harness.run_steps(3);
+            for _ in 0..n {
+                harness.key_press(Key::ArrowDown);
+                harness.run_steps(1);
+            }
+            harness.key_press(Key::Enter);
+            harness.run_steps(3);
+        }
+
+        /// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+        fn capture(harness: &mut egui_kittest::Harness<'static, Picker>, name: &str) {
+            if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+                let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+                harness.render().unwrap().save(path).unwrap();
+            }
+        }
+
+        fn switch_on(harness: &egui_kittest::Harness<'static, Picker>, label: &str) -> bool {
+            harness
+                .get_by_role_and_label(Role::CheckBox, label)
+                .accesskit_node()
+                .toggled()
+                == Some(egui::accesskit::Toggled::True)
+        }
+
+        // Given: a model with two speeds, two Daybreak programs and two efforts
+        // When: it is picked, Fast and Blue are switched on and Apply is pressed
+        // Then: the options are an effort slider (with Default) and two switches; nothing is
+        //       chosen until Apply, which chooses all of them at once
+        #[test]
+        fn two_choices_are_switches_and_apply_takes_them_together() {
+            let mut harness = screen();
+            pick(&mut harness, 1);
+            harness.get_by_label(OPTIONS_HEADING);
+            harness.get_by_role_and_label(Role::Slider, EFFORT_HEADING);
+            harness.get_by_label("Default:");
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Slider, SPEED_LABEL)
+                    .is_none()
+            );
+            assert!(!switch_on(&harness, "Fast"));
+            harness
+                .get_by_role_and_label(Role::CheckBox, "Fast")
+                .click();
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::CheckBox, "Daybreak Blue")
+                .click();
+            harness.run_steps(2);
+            assert!(switch_on(&harness, "Fast") && switch_on(&harness, "Daybreak Blue"));
+            assert!(harness.state().chosen.is_empty(), "nothing before Apply");
+            capture(&mut harness, "model_picker_two_choices");
+            harness.get_by_label(APPLY_LABEL).click();
+            harness.run_steps(3);
+            let chosen = harness.state().chosen.clone();
+            let [Some(chosen)] = chosen.as_slice() else {
+                panic!("one explicit choice: {chosen:?}")
+            };
+            assert_eq!(
+                (
+                    chosen.model.as_deref(),
+                    chosen.speed,
+                    chosen.daybreak,
+                    chosen.reasoning_effort.as_deref()
+                ),
+                (Some("two"), ModelSpeed::Fast, DaybreakAccess::Blue, None)
+            );
+            // The button names the display name and the options; the hover the profile and ID.
+            harness.get_by_label("Model two · Fast · Daybreak Blue");
+        }
+
+        // Given: a model with three speeds and three Daybreak programs
+        // When: it is picked and the speed moved to its end with the keyboard, then Esc pressed
+        // Then: each is a slider named by the value chosen; Esc goes back to the list and
+        //       chooses nothing, and picking it again starts from what was chosen before
+        #[test]
+        fn three_choices_are_sliders_and_esc_chooses_nothing() {
+            let mut harness = screen();
+            pick(&mut harness, 2);
+            harness.get_by_role_and_label(Role::Slider, SPEED_LABEL);
+            harness.get_by_role_and_label(Role::Slider, DAYBREAK_LABEL);
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Slider, EFFORT_HEADING)
+                    .is_none()
+            );
+            harness.get_by_label("Standard:");
+            harness.key_press(Key::ArrowRight);
+            harness.run_steps(1);
+            harness.key_press(Key::ArrowRight);
+            harness.run_steps(2);
+            harness.get_by_label("Ultrafast:");
+            capture(&mut harness, "model_picker_three_choices");
+            harness.key_press(Key::Escape);
+            harness.run_steps(3);
+            harness.get_by_label(SEARCH_LABEL);
+            assert!(harness.state().chosen.is_empty());
+            harness.key_press(Key::Escape);
+            harness.run_steps(3);
+            assert!(harness.state().chosen.is_empty());
+            assert!(!harness.state().state.open);
+
+            pick(&mut harness, 2);
+            harness.get_by_label("Standard:");
+            harness.key_press(Key::Enter);
+            harness.run_steps(3);
+            assert_eq!(harness.state().chosen.len(), 1);
+            assert_eq!(
+                harness.state().chosen[0]
+                    .as_ref()
+                    .map(|chosen| chosen.speed),
+                Some(ModelSpeed::Standard)
+            );
+        }
+
+        // Given: a profile that sends neither speeds nor Daybreak
+        // When: its model is picked
+        // Then: only the effort is offered
+        #[test]
+        fn axes_without_a_choice_are_hidden() {
+            let mut harness = screen();
+            pick(&mut harness, 3);
+            harness.get_by_role_and_label(Role::Slider, EFFORT_HEADING);
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::CheckBox, "Fast")
+                    .is_none()
+            );
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Slider, SPEED_LABEL)
+                    .is_none()
+            );
+            assert!(harness.query_by_label_contains("Daybreak").is_none());
         }
     }
 }

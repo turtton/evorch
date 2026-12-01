@@ -13,7 +13,9 @@ use crate::theme::{
     icons,
     text::{medium, muted},
     tokens::*,
-    widgets::{ghost_icon_button, icon_button, primary_icon_button, reason_label, surface_frame},
+    widgets::{
+        ghost_icon_button, icon_button, labeled, primary_icon_button, reason_label, surface_frame,
+    },
 };
 use egui::{Margin, vec2};
 
@@ -683,18 +685,11 @@ fn candidates(
                         {
                             removal = Some(index);
                         }
-                        if icon_button(
-                            ui,
-                            icons::COPY,
-                            &format!("Duplicate candidate {}", index + 1),
-                        )
-                        .clicked()
-                        {
-                            duplicate = Some(index);
-                        }
                     });
                     ui.end_row();
-                    attribute_row(ui, &name, candidate, &options[index]);
+                    if attribute_row(ui, &name, index, candidate, &options[index]) {
+                        duplicate = Some(index);
+                    }
                 }
             });
         if let Some((from, to)) = movement {
@@ -725,26 +720,27 @@ fn candidates(
     }
 }
 
-/// The row under a candidate: its speed and Daybreak as segments (under the provider and the
-/// model column), and why a saved value is kept although it cannot be chosen anew. A value the
-/// row's own model does not offer is drawn but cannot be pressed.
+/// The row under a candidate, in the candidate's columns: its speed under the provider, its
+/// Daybreak under the model, a mark for a saved value that cannot be chosen anew, and the
+/// button that repeats the candidate with other values. A value the row's own model does not
+/// offer is drawn but cannot be pressed. Returns whether the candidate is to be repeated.
 fn attribute_row(
     ui: &mut egui::Ui,
     name: &str,
+    index: usize,
     candidate: &mut RouteCandidate,
     options: &AttributeOptions,
-) {
+) -> bool {
     ui.label("");
     if options.is_fixed() && candidate.speed.is_default() && candidate.daybreak.is_default() {
-        ui.label(muted("No speed or Daybreak options for this model"));
-        for _ in 0..3 {
-            ui.label("");
-        }
+        ui.label("");
+        ui.label(muted(NO_ATTRIBUTES));
+        ui.label("");
+        ui.label("");
         ui.end_row();
-        return;
+        return false;
     }
     ui.horizontal(|ui| {
-        ui.label(muted("Speed"));
         segments(
             ui,
             &format!("{name} speed"),
@@ -774,26 +770,44 @@ fn attribute_row(
                 options.daybreak.offer(candidate.daybreak),
             ),
         ] {
-            match offer {
-                Some(Offer::Offered) => {}
-                Some(Offer::Unconfirmed) => {
-                    warning_chip(ui, format!("{value} unconfirmed"))
-                        .on_hover_text(Offer::Unconfirmed.reason().unwrap_or_default());
-                }
-                Some(Offer::NotOffered) => {
-                    error_chip(ui, format!("{value} not offered"))
-                        .on_hover_text(Offer::NotOffered.reason().unwrap_or_default());
-                }
-                None => {
-                    error_chip(ui, format!("{value} cannot be sent"))
-                        .on_hover_text("This provider's connection cannot send it");
-                }
-            }
+            let (color, words, why) = match offer {
+                Some(Offer::Offered) => continue,
+                Some(Offer::Unconfirmed) => (
+                    palette().WARNING_FG,
+                    "unconfirmed",
+                    Offer::Unconfirmed.reason().unwrap_or_default(),
+                ),
+                Some(Offer::NotOffered) => (
+                    palette().ERROR_FG,
+                    "not offered",
+                    Offer::NotOffered.reason().unwrap_or_default(),
+                ),
+                None => (
+                    palette().ERROR_FG,
+                    "cannot be sent",
+                    "This provider's connection cannot send it",
+                ),
+            };
+            let mark = ui.label(egui::RichText::new(icons::WARNING).color(color));
+            labeled(
+                mark,
+                &format!("{value} {words}: {why}. Kept until you change it."),
+            );
         }
     });
-    ui.label("");
+    let repeat = icon_button(
+        ui,
+        icons::COPY,
+        &format!("Duplicate candidate {}", index + 1),
+    )
+    .on_hover_text("Add this model again with other speed or Daybreak (a fallback)")
+    .clicked();
     ui.end_row();
+    repeat
 }
+
+/// What the row under a candidate says when its profile sends neither speeds nor Daybreak.
+const NO_ATTRIBUTES: &str = "No speed or Daybreak options";
 
 /// One segment per value. The selected value is always pressable (it is what is saved); any
 /// other is pressable only when the model offers it.
@@ -835,4 +849,217 @@ pub(super) fn delete_prompt_of(model: &RoutingSettingsModel, key: &str) -> Strin
         .find(|info| info.key == key)
         .expect("the route is listed");
     delete_prompt(&info)
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+    use crate::model::view_fixture::{candidate, provider, role, route, view};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use workbench_protocol::model_attributes::{AttributeReach, DaybreakAccess, ModelSpeed};
+    use workbench_protocol::namespaces::settings::{
+        CapabilityState::{self, Supported, Unsupported},
+        ModelCapabilities, ModelKind, ProviderKind, RouteCandidateView,
+    };
+
+    struct Routing {
+        model: RoutingSettingsModel,
+        ui: RoutingUi,
+        details: ModelDetails,
+    }
+
+    fn caps(id: &str, [fast, ultrafast, blue, red]: [CapabilityState; 4]) -> ModelCapabilities {
+        ModelCapabilities {
+            id: id.into(),
+            display_name: None,
+            reasoning_efforts: vec![],
+            default_reasoning_effort: None,
+            fast,
+            ultrafast,
+            daybreak_blue: blue,
+            daybreak_red: red,
+        }
+    }
+
+    /// The route `sol` over a Codex profile whose two models the list says different things of:
+    /// `two` offers fast and Blue only, `unread` is not in the list.
+    fn screen(candidates: Vec<RouteCandidateView>, listed: bool) -> Harness<'static, Routing> {
+        let mut codex = provider(
+            "codex",
+            ProviderKind::OpenaiCodex,
+            "two",
+            &[("two", ModelKind::Chat), ("unread", ModelKind::Chat)],
+            false,
+        );
+        codex.attributes = AttributeReach {
+            fast: true,
+            catalog: true,
+        };
+        let mut model = RoutingSettingsModel::seed_from_view(&view(
+            vec![codex],
+            vec![route("sol", candidates)],
+            vec![role("worker", &["sol"])],
+        ));
+        model.selected = Some("sol".into());
+        let details = if listed {
+            [(
+                "codex".to_owned(),
+                vec![caps(
+                    "two",
+                    [Supported, Unsupported, Supported, Unsupported],
+                )],
+            )]
+            .into()
+        } else {
+            ModelDetails::new()
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1100.0, 700.0))
+            .build_ui_state(
+                |ui, state: &mut Routing| {
+                    let _ = routing_body(
+                        ui,
+                        &mut state.model,
+                        &mut state.ui,
+                        600.0,
+                        &state.details,
+                        true,
+                    );
+                },
+                Routing {
+                    model,
+                    ui: RoutingUi::default(),
+                    details,
+                },
+            );
+        harness.run_steps(3);
+        harness
+    }
+
+    fn segment(
+        harness: &Harness<'static, Routing>,
+        row: usize,
+        axis: &str,
+        value: &str,
+    ) -> (bool, bool) {
+        let label = format!("sol candidate {row} {axis} {value}");
+        let node = harness.get_by_label(&label);
+        let node = node.accesskit_node();
+        (
+            node.toggled() == Some(egui::accesskit::Toggled::True),
+            node.is_disabled(),
+        )
+    }
+
+    /// Saves what is drawn when `EVORCH_GUI_CAPTURE_DIR` names a directory (for review).
+    fn capture(harness: &mut Harness<'static, Routing>, name: &str) {
+        if let Ok(dir) = std::env::var("EVORCH_GUI_CAPTURE_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            harness.render().unwrap().save(path).unwrap();
+        }
+    }
+
+    fn with_model(model: &str, speed: ModelSpeed, daybreak: DaybreakAccess) -> RouteCandidateView {
+        RouteCandidateView {
+            speed,
+            daybreak,
+            ..candidate("codex", Some(model), ModelKind::Chat)
+        }
+    }
+
+    // Given: a Codex model the list says offers fast and Blue only
+    // Then: its row offers Standard/Fast and Off/Blue; Ultrafast and Red are drawn but cannot be
+    //       pressed, and pressing them changes nothing
+    #[test]
+    fn values_the_model_does_not_offer_cannot_be_chosen() {
+        let mut harness = screen(
+            vec![with_model("two", ModelSpeed::Standard, DaybreakAccess::Off)],
+            true,
+        );
+        capture(&mut harness, "routing_attribute_row");
+        assert_eq!(segment(&harness, 1, "speed", "Fast"), (false, false));
+        assert_eq!(segment(&harness, 1, "speed", "Ultrafast"), (false, true));
+        assert_eq!(segment(&harness, 1, "Daybreak", "Blue"), (false, false));
+        assert_eq!(segment(&harness, 1, "Daybreak", "Red"), (false, true));
+        harness
+            .get_by_label("sol candidate 1 speed Ultrafast")
+            .click();
+        harness
+            .get_by_label("sol candidate 1 Daybreak Blue")
+            .click();
+        harness.run_steps(2);
+        let saved = &harness.state().model.routes["sol"][0];
+        assert_eq!(
+            (saved.speed, saved.daybreak),
+            (ModelSpeed::Standard, DaybreakAccess::Blue)
+        );
+    }
+
+    // Given: saved rows whose values the list cannot confirm (it was not read, or does not
+    //        name the model)
+    // Then: the saved values stay selected and are named as unconfirmed; the others are not
+    //       offered until the list confirms them; nothing changes the draft
+    #[test]
+    fn a_saved_value_the_list_cannot_confirm_is_kept() {
+        for listed in [false, true] {
+            let harness = screen(
+                vec![with_model("unread", ModelSpeed::Fast, DaybreakAccess::Red)],
+                listed,
+            );
+            assert_eq!(segment(&harness, 1, "speed", "Fast"), (true, false));
+            assert_eq!(segment(&harness, 1, "speed", "Ultrafast"), (false, true));
+            assert_eq!(segment(&harness, 1, "Daybreak", "Red"), (true, false));
+            assert_eq!(segment(&harness, 1, "Daybreak", "Blue"), (false, true));
+            harness.get_by_label_contains("Fast unconfirmed");
+            harness.get_by_label_contains("Red unconfirmed");
+            assert!(!harness.state().model.route_is_dirty("sol"));
+        }
+    }
+
+    // Given: a route of a profile that sends neither speeds nor Daybreak
+    // Then: the row says so and offers nothing
+    #[test]
+    fn a_profile_without_attributes_says_so() {
+        let local = provider(
+            "local",
+            ProviderKind::OpenaiCompatible,
+            "m",
+            &[("m", ModelKind::Chat)],
+            false,
+        );
+        let mut model = RoutingSettingsModel::seed_from_view(&view(
+            vec![local],
+            vec![route(
+                "sol",
+                vec![candidate("local", None, ModelKind::Chat)],
+            )],
+            vec![role("worker", &["sol"])],
+        ));
+        model.selected = Some("sol".into());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1100.0, 700.0))
+            .build_ui_state(
+                |ui, model: &mut RoutingSettingsModel| {
+                    let _ = routing_body(
+                        ui,
+                        model,
+                        &mut RoutingUi::default(),
+                        600.0,
+                        &ModelDetails::new(),
+                        true,
+                    );
+                },
+                model,
+            );
+        harness.run_steps(3);
+        harness.get_by_label(NO_ATTRIBUTES);
+        assert!(
+            harness
+                .query_by_label("sol candidate 1 speed Fast")
+                .is_none()
+        );
+    }
 }

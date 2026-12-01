@@ -325,6 +325,8 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
             models: profile.models.clone(),
             default_model: profile.default_model.clone(),
             effort_levels: profile.effort_levels.clone(),
+            attributes: profile.attributes,
+            details: Default::default(),
         })
         .collect();
     for (_, view_kind, alias, default, label) in gateways {
