@@ -213,14 +213,18 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
 
 /// The facts of [`summary`] a client lays out at a glance: what it costs, which
 /// samples replay, and what the candidate changes. Amounts are the summary's
-/// own text, so an incomplete cost reads the same in both.
+/// own text, so an incomplete cost reads the same in both. A changed role's
+/// models are in the order it tries them, from `sides`, so the first is the
+/// model it runs on.
 fn overview(
     plan: &[Planned],
     swapped: &[SwappedRole],
+    sides: (&Config, &Config),
     changes: &Changes,
     agents: &[roles::ModelRef],
     common: bool,
 ) -> Value {
+    let (baseline, candidate) = sides;
     json!({
         "estimated_total": usd(&total(plan)),
         "replays": plan.iter().map(Planned::replays).sum::<u32>(),
@@ -235,8 +239,8 @@ fn overview(
         })).collect::<Vec<_>>(),
         "changed_roles": swapped.iter().map(|role| json!({
             "role": role.role,
-            "baseline": super::models(&role.baseline),
-            "candidate": super::models(&role.candidate),
+            "baseline": super::models(&roles::role_models_in_order(baseline, &role.role)),
+            "candidate": super::models(&roles::role_models_in_order(candidate, &role.role)),
         })).collect::<Vec<_>>(),
         "changed_tool_descriptions": changes.tool_descriptions.iter().map(|change| json!({
             "tool": change.tool,
@@ -565,7 +569,14 @@ impl Tool for StartEvaluation {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let agents = models_under_evaluation(&sides);
-        let overview = overview(&plan, &swapped, &changes, &agents, args.common.is_some());
+        let overview = overview(
+            &plan,
+            &swapped,
+            (baseline, candidate_config),
+            &changes,
+            &agents,
+            args.common.is_some(),
+        );
         // The simulator, the judge and the budget come from the user's own
         // configuration, as the runner and the report resolve them, never from
         // the common overlay or a project.

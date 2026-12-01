@@ -343,6 +343,39 @@ async fn a_declined_evaluation_starts_nothing() {
 }
 
 #[tokio::test]
+async fn the_overview_lists_a_changed_role_s_models_in_the_order_it_tries_them() {
+    // Given: a pinned sample and a candidate whose worker route falls back from
+    // one model to an earlier-sorting one.
+    let fixture = Fixture::new();
+    fixture.with_routes();
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+    let candidate = "[routing.routes]\nworker = [{ profile = \"main\", model = \"zz-test\" }, { profile = \"main\", model = \"aa-test\" }]\n";
+
+    // When: the user is asked to approve the evaluation.
+    let approval = fixture.answer_approval(false);
+    fixture
+        .call_in_run(
+            "eval_start",
+            json!({"thread_id": "thread-1", "candidate": candidate}),
+        )
+        .await;
+    let shown = approval.await.unwrap();
+
+    // Then: the overview's worker change leads with the model the worker runs
+    // on, while the summary keeps its sorted list.
+    let worker = &shown["overview"]["changed_roles"][0];
+    assert_eq!(worker["role"], "worker");
+    assert_eq!(worker["baseline"], json!(["main/gpt-test"]));
+    assert_eq!(worker["candidate"], json!(["main/zz-test", "main/aa-test"]));
+    let summary = shown["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("main/aa-test, main/zz-test"),
+        "sorted in {summary}"
+    );
+}
+
+#[tokio::test]
 async fn a_common_overlay_reaches_both_sides_and_is_shown_before_approval() {
     // Given: a pinned sample, a common overlay that fixes the worker's effort and a candidate.
     let fixture = Fixture::new();

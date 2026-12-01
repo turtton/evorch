@@ -145,15 +145,22 @@ fn side(list: &[String]) -> String {
     }
 }
 
-/// A role's change in one line. Both sides keep their first model; when the
-/// first models are the same, the difference is in the rest, so all are named.
-fn role_line(role: &ChangedRole) -> String {
-    let (baseline, candidate) = if role.baseline.first() == role.candidate.first() {
-        (models(&role.baseline), models(&role.candidate))
-    } else {
-        (side(&role.baseline), side(&role.candidate))
-    };
-    format!("{}: {baseline} → {candidate}", role.role)
+/// A role's change in one line, the longest first. Both sides keep their first
+/// model, with how many follow and then without; when the first models are the
+/// same, the difference is in the rest, so all are named.
+fn role_lines(role: &ChangedRole) -> Vec<String> {
+    let line =
+        |baseline: String, candidate: String| format!("{}: {baseline} → {candidate}", role.role);
+    if role.baseline.first() == role.candidate.first() {
+        return vec![line(models(&role.baseline), models(&role.candidate))];
+    }
+    let first = |list: &[String]| list.first().cloned().unwrap_or_else(|| "-".into());
+    let mut lines = vec![
+        line(side(&role.baseline), side(&role.candidate)),
+        line(first(&role.baseline), first(&role.candidate)),
+    ];
+    lines.dedup();
+    lines
 }
 
 fn wrapped(ui: &mut Ui, text: RichText) {
@@ -172,6 +179,24 @@ fn plain(text: &str) -> RichText {
     RichText::new(text).color(palette().TEXT)
 }
 
+/// The first of `lines` that fits the row uncut, else the last, which
+/// [`one_line`] cuts.
+fn fitting<'a>(ui: &Ui, lines: &'a [String]) -> &'a str {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let room = ui.available_width();
+    lines
+        .iter()
+        .find(|line| {
+            ui.painter()
+                .layout_no_wrap((*line).clone(), font.clone(), palette().TEXT)
+                .size()
+                .x
+                <= room
+        })
+        .or(lines.last())
+        .map_or("", String::as_str)
+}
+
 fn purpose(sample: &Sample) -> &str {
     match sample.purpose.as_str() {
         "target" => "Target",
@@ -180,21 +205,31 @@ fn purpose(sample: &Sample) -> &str {
     }
 }
 
-/// Each change in short and in full: a role's models before and after, or a tool
-/// whose description changes for a model.
-fn change_lines(overview: &Overview) -> Vec<(String, String)> {
-    let roles = overview.changed_roles.iter().map(|role| {
-        let full = format!(
+/// A change of the candidate: the ways to say it in one line, the longest first,
+/// and in full.
+struct Change {
+    lines: Vec<String>,
+    full: String,
+}
+
+/// Each change: a role's models before and after, or a tool whose description
+/// changes for a model.
+fn change_lines(overview: &Overview) -> Vec<Change> {
+    let roles = overview.changed_roles.iter().map(|role| Change {
+        lines: role_lines(role),
+        full: format!(
             "{}: {} → {}",
             role.role,
             models(&role.baseline),
             models(&role.candidate)
-        );
-        (role_line(role), full)
+        ),
     });
     let tools = overview.changed_tool_descriptions.iter().map(|change| {
         let line = format!("{} tool description for {}", change.tool, change.model);
-        (line.clone(), line)
+        Change {
+            lines: vec![line.clone()],
+            full: line,
+        }
     });
     roles.chain(tools).collect()
 }
@@ -293,15 +328,16 @@ fn changes(ui: &mut Ui, overview: &Overview) {
     if lines.is_empty() {
         wrapped(ui, muted("No role moves to another model, route or preset"));
     }
-    for (line, full) in lines.iter().take(CHANGES_SHOWN) {
-        one_line(ui, plain(line), full);
+    for change in lines.iter().take(CHANGES_SHOWN) {
+        let line = fitting(ui, &change.lines);
+        one_line(ui, plain(line), &change.full);
     }
     if lines.len() > CHANGES_SHOWN {
         egui::CollapsingHeader::new(format!("+{} more", lines.len() - CHANGES_SHOWN))
             .id_salt("more-changes")
             .show(ui, |ui| {
-                for (_, full) in &lines[CHANGES_SHOWN..] {
-                    wrapped(ui, RichText::new(full));
+                for change in &lines[CHANGES_SHOWN..] {
+                    wrapped(ui, RichText::new(&change.full));
                 }
             });
     }
@@ -419,24 +455,24 @@ mod tests {
     }
 
     // Given: role changes with one model a side, with fallbacks, and with fallbacks only
-    // When: shortened to one line
-    // Then: each side keeps its first model with the count of the rest, and when the first
-    //       models are the same, every model is named so the difference shows
+    // When: said in one line
+    // Then: each side keeps its first model, with the count of the rest and then without;
+    //       when the first models are the same, every model is named so the difference shows
     #[test]
     fn a_role_change_keeps_both_sides_in_one_line() {
-        for (change, line) in [
-            (role(&["a/x"], &["b/y"]), "worker: a/x → b/y"),
+        for (change, lines) in [
+            (role(&["a/x"], &["b/y"]), vec!["worker: a/x → b/y"]),
             (
                 role(&["a/x", "c/z"], &["b/y", "c/z", "d/w"]),
-                "worker: a/x (+1) → b/y (+2)",
+                vec!["worker: a/x (+1) → b/y (+2)", "worker: a/x → b/y"],
             ),
             (
                 role(&["a/x", "c/z"], &["a/x", "d/w"]),
-                "worker: a/x, c/z → a/x, d/w",
+                vec!["worker: a/x, c/z → a/x, d/w"],
             ),
-            (role(&[], &["b/y"]), "worker: - → b/y"),
+            (role(&[], &["b/y"]), vec!["worker: - → b/y"]),
         ] {
-            assert_eq!(role_line(&change), line);
+            assert_eq!(role_lines(&change), lines);
         }
     }
 }

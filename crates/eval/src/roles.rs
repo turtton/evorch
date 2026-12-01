@@ -66,6 +66,9 @@ pub fn swapped_roles(baseline: &Config, candidate: &Config) -> Vec<SwappedRole> 
 
 struct RoleChains {
     binding: serde_json::Value,
+    /// `routes` as the chains order them: the base chain first, then the
+    /// categories, each route where it first appears.
+    ordered: Vec<String>,
     routes: Vec<String>,
     presets: Vec<String>,
 }
@@ -128,12 +131,19 @@ fn chains(config: &Config, address: &str) -> RoleChains {
         routes.extend(category.models.iter().map(|entry| entry.route.clone()));
         presets.extend(category.preset.iter().cloned());
     }
+    let mut ordered = Vec::new();
+    for route in &routes {
+        if !ordered.contains(route) {
+            ordered.push(route.clone());
+        }
+    }
     routes.sort();
     routes.dedup();
     presets.sort();
     presets.dedup();
     RoleChains {
         binding,
+        ordered,
         routes,
         presets,
     }
@@ -206,8 +216,27 @@ fn fingerprint(config: &Config, address: &str) -> serde_json::Value {
 
 /// Every model the role's chains name, through their routes and profiles.
 pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
-    let mut models: Vec<ModelRef> = chains(config, address)
-        .routes
+    let mut models = resolve(config, &chains(config, address).routes);
+    models.sort_by(|left, right| (&left.profile, &left.model).cmp(&(&right.profile, &right.model)));
+    models.dedup();
+    models
+}
+
+/// The models of [`role_models`] in the order the role tries them: its base
+/// chain's first model, the one it runs on, leads, and each model stays where
+/// it first appears.
+pub fn role_models_in_order(config: &Config, address: &str) -> Vec<ModelRef> {
+    let mut models = Vec::new();
+    for model in resolve(config, &chains(config, address).ordered) {
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    models
+}
+
+fn resolve(config: &Config, routes: &[String]) -> Vec<ModelRef> {
+    routes
         .iter()
         .filter_map(|route| config.routing.routes.get(route))
         .flatten()
@@ -223,10 +252,7 @@ pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
                     .unwrap_or_default(),
             }
         })
-        .collect();
-    models.sort_by(|left, right| (&left.profile, &left.model).cmp(&(&right.profile, &right.model)));
-    models.dedup();
-    models
+        .collect()
 }
 
 /// models.dev's family when the catalog knows the model, otherwise the
@@ -317,6 +343,45 @@ mod tests {
             "claude-sonnet-9"
         );
         assert!(swapped_roles(&baseline, &baseline).is_empty());
+    }
+
+    #[test]
+    fn models_in_order_lead_with_the_model_the_role_runs_on() {
+        // Given: a worker whose chain tries route "zeta" and then "fast", where
+        // "zeta" falls back from one model to an earlier-sorting one and names
+        // "fast"'s model again.
+        let mut config = config("claude-haiku-9");
+        config.routing.routes.insert(
+            "zeta".into(),
+            ["opus-9", "claude-haiku-9"]
+                .into_iter()
+                .map(|model| RouteCandidateConfig {
+                    profile: "claude".into(),
+                    model: Some(model.into()),
+                    auto: false,
+                })
+                .collect(),
+        );
+        config.agents.worker.base.models = vec![
+            ChainEntryConfig::route("zeta"),
+            ChainEntryConfig::route("fast"),
+        ];
+
+        // When: the worker's models are listed in order and as a set.
+        let model = |refs: Vec<ModelRef>| -> Vec<String> {
+            refs.into_iter().map(|model| model.model).collect()
+        };
+
+        // Then: in order, the chain's first model leads and a repeat stays where
+        // it first appears; the set is sorted as before.
+        assert_eq!(
+            model(role_models_in_order(&config, "worker")),
+            ["opus-9", "claude-haiku-9"]
+        );
+        assert_eq!(
+            model(role_models(&config, "worker")),
+            ["claude-haiku-9", "opus-9"]
+        );
     }
 
     #[test]

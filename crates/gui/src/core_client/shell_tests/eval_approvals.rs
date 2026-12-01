@@ -330,8 +330,9 @@ fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
 // Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval whose
 //        candidate changes three roles that each fall back to a second model
 // When: its whole input has been read
-// Then: the cost, the target sample, each role's line with both first models and Approve are
-//       in sight together
+// Then: the cost, the target sample, each role's line and Approve are in sight together, and
+//       each line is drawn uncut with both first models, its fallback counts dropped first
+//       where the row is too narrow for them
 #[test]
 fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
     let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
@@ -351,16 +352,58 @@ fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
                 "Estimated cost",
                 "$2.8400",
                 "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
-                "worker: codex/gpt-5.2 (+1) → codex/gpt-5.3-codex (+1)",
-                "roles.reviewer: claude/claude-sonnet-5-5 (+1) → codex/gpt-5.3-codex (+1)",
-                "roles.planner: codex/gpt-5.2 (+1) → claude/claude-opus-5 (+1)",
                 "Approve",
             ],
         );
+        for (role, baseline, candidate) in [
+            ("worker", "codex/gpt-5.2", "codex/gpt-5.3-codex"),
+            (
+                "roles.reviewer",
+                "claude/claude-sonnet-5-5",
+                "codex/gpt-5.3-codex",
+            ),
+            ("roles.planner", "codex/gpt-5.2", "claude/claude-opus-5"),
+        ] {
+            let line = drawn_uncut(
+                &screen,
+                &[
+                    format!("{role}: {baseline} (+1) → {candidate} (+1)"),
+                    format!("{role}: {baseline} → {candidate}"),
+                ],
+            );
+            assert_in_sight(&screen, &[&line]);
+        }
         if size.0 < 1440.0 {
             screen.capture("eval-start-approval-fallbacks");
         }
     }
+}
+
+/// The one of `lines` the screen draws, after checking it is drawn whole: its
+/// width is the text's own, not cut to the row with "…". A label's accessible
+/// name is the whole text even when it is cut, so the name alone proves nothing.
+fn drawn_uncut(screen: &Screen, lines: &[String]) -> String {
+    let drawn: Vec<&String> = lines
+        .iter()
+        .filter(|line| screen.harness.query_by_label(line).is_some())
+        .collect();
+    let [line] = drawn.as_slice() else {
+        panic!("one of {lines:?} drawn, found {drawn:?}");
+    };
+    let ctx = &screen.harness.ctx;
+    let font = egui::TextStyle::Body.resolve(&ctx.global_style());
+    let natural = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap((*line).clone(), font, egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    });
+    let width = screen.harness.get_by_label(line).rect().width();
+    assert!(
+        width + 0.5 >= natural,
+        "{line:?} is drawn {width} pt wide, cut from {natural} pt"
+    );
+    (*line).clone()
 }
 
 // Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval past
@@ -409,7 +452,7 @@ fn an_overview_past_every_limit_keeps_one_line_rows_and_the_cost_beside_approve(
         .map(|role| {
             let first = |side: &str| role[side][0].as_str().unwrap().to_owned();
             format!(
-                "{}: {} (+2) → {} (+2)",
+                "{}: {} → {}",
                 role["role"].as_str().unwrap(),
                 first("baseline"),
                 first("candidate")
