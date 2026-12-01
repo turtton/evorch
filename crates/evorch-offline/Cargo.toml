@@ -32,6 +32,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 libc = "0.2"
+tracing = { workspace = true }
 test-socket-dir = { path = "../test-socket-dir" }
 test-support = { path = "../test-support" }
 workspace-state = { path = "../workspace-state" }
