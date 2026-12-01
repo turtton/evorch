@@ -1455,8 +1455,8 @@ async fn a_description_only_candidate_runs_and_each_replay_records_its_initial_c
 }
 
 #[tokio::test]
-async fn an_evaluation_approved_on_other_inputs_runs_nothing() {
-    // Given: an approval digest of inputs that no longer match.
+async fn an_evaluation_pinned_to_other_inputs_runs_nothing() {
+    // Given: a pinned digest of inputs that no longer match.
     let fixture = Fixture::new().await;
     let mut args = fixture.args(Some(WORKER_TEMPERATURE));
     args.approved_digest = Some("0".repeat(64));
@@ -1469,7 +1469,7 @@ async fn an_evaluation_approved_on_other_inputs_runs_nothing() {
 
     // Then: it is refused, and nothing was written.
     assert!(
-        matches!(&error, EvalError::Usage(text) if text.contains("after the evaluation was approved")),
+        matches!(&error, EvalError::Usage(text) if text.contains("changed after eval_start pinned them")),
         "{error}"
     );
     assert!(!fixture.user.path().join("out").exists());

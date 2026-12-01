@@ -116,7 +116,7 @@ policy and input checks:
 | `yolo` | No reviewer or user prompt | No reviewer or user prompt |
 
 The mode does not override safeguards or independent consent: a tool policy's
-`Ask`, MCP server approval, eval start/apply, and answers to `ask_user` still
+`Ask`, MCP server approval, eval apply, and answers to `ask_user` still
 use their own rules. Thread replay keeps escalation `Off`; only the replay
 runner can route `web_fetch` to automatic URL review. The browser is disabled
 in replay.

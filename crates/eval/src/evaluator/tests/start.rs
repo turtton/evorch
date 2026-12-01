@@ -81,14 +81,19 @@ cp "{bin}/{manifest}" "{bin}/{report}" "$out/"
     cli
 }
 
-async fn approvals_requested(events: &mut EventReceiver) -> usize {
-    let mut requested = 0;
-    while let Ok(event) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
-        if let EventKind::Tool(ToolEvent::ApprovalRequested { .. }) = event.unwrap().kind {
-            requested += 1;
-        }
-    }
-    requested
+/// The approvals requested so far, read from what the bus already holds: a call has
+/// returned, so any it made are there.
+fn approvals_requested(events: &mut EventReceiver) -> usize {
+    events
+        .drain_pending_snapshot()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+            )
+        })
+        .count()
 }
 
 async fn finished_diagnostic(events: &mut EventReceiver) -> DiagnosticEvent {
@@ -176,7 +181,7 @@ async fn unpinned_threads_and_unusable_overlays_are_refused_without_asking() {
         unchanged.content
     );
     assert!(regression.is_error && regression.content.contains("thread-2"));
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
     assert!(!fixture.user.path().join("eval").exists());
 }
 
@@ -279,12 +284,25 @@ async fn an_evaluation_starts_without_approval_and_reports_its_cost_and_limits()
     // Then: nothing was put to the user, and the result carries what the Evaluator tells
     // the user: the estimate, the budget's conversion to money, what is billed outside it
     // and when the evaluation stops.
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
     assert_eq!(value["estimate"]["total"]["usd"], 8.0);
     assert_eq!(value["estimate"]["threads"][0]["replays"], 4);
     assert_eq!(value["swapped_roles"][0]["role"], "worker");
-    let limits = value["cost_and_limits"].as_str().unwrap();
+    let limits = value["user_cost_summary"].as_str().unwrap();
+    // The model sees the last 16 KiB of a long result, so this text is the last key.
+    let at = |key: &str| result.content.find(&format!("\"{key}\":")).unwrap();
+    for earlier in [
+        "changes",
+        "estimate",
+        "evaluations",
+        "group",
+        "note",
+        "swapped_roles",
+    ] {
+        assert!(at("user_cost_summary") > at(earlier), "{earlier}");
+    }
     for expected in [
+        "Estimated total: $8.0000",
         "Runs: 4 replays (1 threads × baseline and candidate × repeat)",
         "2 judged pairs",
         "Models the agents run on: main/gpt-test",
@@ -352,7 +370,7 @@ async fn a_common_overlay_may_set_only_models_and_roles() {
             result.content
         );
     }
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
 }
 
 #[tokio::test]
@@ -387,7 +405,7 @@ async fn invalid_description_candidates_and_a_candidate_with_no_effect_are_refus
         "{}",
         restated.content
     );
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
     assert!(!fixture.user.path().join("eval").exists());
 }
 
@@ -814,7 +832,7 @@ async fn started_cost_and_digest(fixture: &Fixture, common: Option<&str>) -> (St
         .position(|arg| arg == "--approved-digest")
         .unwrap();
     (
-        value["cost_and_limits"].as_str().unwrap().to_owned(),
+        value["user_cost_summary"].as_str().unwrap().to_owned(),
         run[at + 1].clone(),
     )
 }

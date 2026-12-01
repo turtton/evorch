@@ -83,6 +83,14 @@ pub(super) fn estimate_value(plan: &[Planned]) -> Value {
     })
 }
 
+fn usd(cost: &Cost) -> String {
+    let mut text = report::usd(cost);
+    if !cost.is_complete() {
+        text.push_str(&format!(": {}", report::incomplete_reason(cost)));
+    }
+    text
+}
+
 fn models(refs: &[roles::ModelRef]) -> String {
     let models = super::models(refs);
     if models.is_empty() {
@@ -340,7 +348,7 @@ impl Tool for StartEvaluation {
     }
 
     fn description(&self) -> &'static str {
-        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries a cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions, which you tell the user in the conversation. Each sample replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
+        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries user_cost_summary (the cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions), which you tell the user in the conversation. Each sample replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
     }
 
     fn schema(&self) -> Value {
@@ -472,6 +480,10 @@ impl Tool for StartEvaluation {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let estimate = estimate_value(&plan);
+        let cost_summary = format!(
+            "Estimated total: {}\nThis is {ESTIMATE_NOTE}.\n\nCost and limits:\n{bounds}",
+            usd(&total(&plan))
+        );
         let launches = plan
             .into_iter()
             .zip(digests)
@@ -529,8 +541,11 @@ impl Tool for StartEvaluation {
             })).collect::<Vec<_>>(),
             "changes": changes,
             "estimate": estimate,
-            "cost_and_limits": bounds,
             "note": "The evaluations run in the background and a notice arrives here when every one has ended; until then eval_report with this group shows their progress.",
+            // The result is shown to the model as its last 16 KiB and keys serialize in
+            // order, so the text to tell the user is the last key: a long list of
+            // evaluations or changes cannot push it out of the preview.
+            "user_cost_summary": cost_summary,
         })))
     }
 }

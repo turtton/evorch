@@ -10,6 +10,7 @@ mod category_schema;
 mod child_completion;
 #[cfg(target_os = "linux")]
 mod cold_chat;
+mod evaluator_start_description;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_schema;

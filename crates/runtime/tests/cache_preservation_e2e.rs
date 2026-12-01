@@ -644,6 +644,7 @@ fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
         Role::Worker,
         Role::Reviewer,
         Role::Planner,
+        Role::Evaluator,
     ] {
         prompts = prompts.role_baseline(role, baseline);
     }

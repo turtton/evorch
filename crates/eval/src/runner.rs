@@ -47,7 +47,7 @@ pub struct EvalArgs {
     /// An overlay both the baseline and the candidate run under, such as the
     /// models under evaluation. See [`COMMON_ALLOWED_KEYS`].
     pub common: Option<PathBuf>,
-    /// The [`pins::Inputs::digest`] the evaluation was approved on. When set,
+    /// The [`pins::Inputs::digest`] the evaluation was pinned to at its start. When set,
     /// the evaluation runs only while the inputs still hash to it.
     pub approved_digest: Option<String>,
     pub repeat: Option<u32>,
@@ -270,8 +270,8 @@ pub async fn run_with_cleanup(
         && *approved != inputs.digest()
     {
         return Err(EvalError::Usage(
-            "the sample, overlays, configuration or prompt presets changed after the evaluation \
-             was approved; nothing was run. Start it again to approve the current ones"
+            "the sample, overlays, configuration or prompt presets changed after eval_start \
+             pinned them; nothing was run. Run eval_start again to pin the current ones"
                 .into(),
         ));
     }
