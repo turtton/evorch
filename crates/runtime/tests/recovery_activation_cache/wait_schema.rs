@@ -23,6 +23,7 @@ pub(super) struct PredecessorCatalog {
     pub lane_send: bool,
     pub categories: bool,
     pub wait_liveness: bool,
+    pub wait_union: bool,
     pub child_completion: bool,
     pub apply_patch_description: bool,
     pub apply_patch_description_override: bool,
@@ -58,6 +59,9 @@ impl PredecessorCatalog {
         }
         if self.child_completion {
             return super::child_completion::old_tools(successor);
+        }
+        if self.wait_union {
+            return super::wait_union::old_tools(successor);
         }
         if self.wait_liveness {
             return super::wait_liveness::old_tools(successor);

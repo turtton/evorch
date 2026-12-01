@@ -95,5 +95,5 @@ async fn planned_child_completion_description_change_is_tools_only_and_unchanged
 
 #[tokio::test]
 async fn non_handoff_child_completion_descriptions_preserve_history_and_reuse_prefix() {
-    wait_liveness::non_handoff_catalog(true).await;
+    wait_liveness::non_handoff_catalog(wait_liveness::Predecessor::ChildCompletion, false).await;
 }

@@ -45,15 +45,41 @@ pub(super) fn assert_transition(
         old.iter().filter(|t| t.name != "wait").collect::<Vec<_>>(),
         new.iter().filter(|t| t.name != "wait").collect::<Vec<_>>()
     );
+    assert_tools_only_boundary(wire, false, requests, boundary);
+}
+
+/// The tool definitions a request carries: top-level `tools`, or for Responses Lite the
+/// `additional_tools` item that leads `input`.
+pub(super) fn sent_tools(request: &Value, lite: bool) -> &Value {
+    if lite {
+        assert_eq!(request["input"][0]["type"], "additional_tools");
+        assert!(request.get("tools").is_none());
+        &request["input"][0]["tools"][0]["tools"]
+    } else {
+        &request["tools"]
+    }
+}
+
+/// Everything but the tool definitions is the same across the boundary: sent history,
+/// ToolResults, system/settings and cache affinity; and each side reuses its own prefix.
+pub(super) fn assert_tools_only_boundary(
+    wire: Wire,
+    lite: bool,
+    requests: &[Value],
+    boundary: usize,
+) {
+    let before = &requests[boundary - 1];
     let history = if matches!(wire, Wire::ChatCompletions) {
         "messages"
     } else {
         "input"
     };
-    let prefix = before[history].as_array().unwrap();
+    // Lite leads `input` with the tool definitions; they are not conversation history.
+    let skip = usize::from(lite);
+    let prefix = &before[history].as_array().unwrap()[skip..];
     for request in &requests[boundary..] {
         assert_eq!(
-            &request[history].as_array().unwrap()[..prefix.len()],
+            &request[history].as_array().unwrap()[skip..skip + prefix.len()],
             prefix
         );
         let stable = |v: &Value| {
@@ -63,6 +89,22 @@ pub(super) fn assert_transition(
             v
         };
         assert_eq!(stable(before), stable(request), "system/settings/affinity");
+        if lite {
+            // The item id is derived from the definitions, so it moves with them.
+            let shell = |request: &Value| {
+                let mut item = request["input"][0].as_object().unwrap().clone();
+                item.remove("tools");
+                assert!(
+                    item.remove("id")
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .starts_with("at_")
+                );
+                item
+            };
+            assert_eq!(shell(before), shell(request), "additional_tools wrapper");
+        }
     }
     for pair in requests[..boundary].windows(2) {
         assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
@@ -70,7 +112,8 @@ pub(super) fn assert_transition(
     for pair in requests[boundary..].windows(2) {
         assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
         assert_eq!(
-            pair[0]["tools"], pair[1]["tools"],
+            sent_tools(&pair[0], lite),
+            sent_tools(&pair[1], lite),
             "one tools-only boundary"
         );
     }
@@ -101,15 +144,33 @@ async fn planned_wait_liveness_schema_boundary_and_unchanged_build_reuse() {
     }
 }
 
-#[tokio::test]
-async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_prefix() {
-    non_handoff_catalog(false).await;
+/// The wait-related predecessor a restart test starts from.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Predecessor {
+    Liveness,
+    ChildCompletion,
+    /// The `wait` definition immediately before run_id / run_ids became a union.
+    Union,
 }
 
-pub(super) async fn non_handoff_catalog(child_completion: bool) {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        let mut h = harness_with_wire(
+#[tokio::test]
+async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_prefix() {
+    non_handoff_catalog(Predecessor::Liveness, false).await;
+}
+
+/// `lite` runs the Codex wire as Responses Lite, whose tool definitions are the leading
+/// `additional_tools` item of `input` rather than a top-level `tools`.
+pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: bool) {
+    let wires: &[Wire] = if lite {
+        &[Wire::Codex]
+    } else {
+        &[Wire::ChatCompletions, Wire::Responses, Wire::Codex]
+    };
+    for &wire in wires {
+        let mut h = harness_with_catalog(
             wire,
+            MODEL,
+            lite.then(lite_capabilities),
             vec![
                 legacy_call(),
                 read_response(0),
@@ -131,8 +192,9 @@ pub(super) async fn non_handoff_catalog(child_completion: bool) {
         };
         let db = storage::Storage::open(config.clone()).unwrap();
         let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-            wait_liveness: !child_completion,
-            child_completion,
+            wait_liveness: predecessor_kind == Predecessor::Liveness,
+            child_completion: predecessor_kind == Predecessor::ChildCompletion,
+            wait_union: predecessor_kind == Predecessor::Union,
             ..Default::default()
         });
         let (old, _model, mut receiver) = process_with_catalog(
@@ -159,10 +221,10 @@ pub(super) async fn non_handoff_catalog(child_completion: bool) {
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let old_tools = if child_completion {
-            super::child_completion::old_tools
-        } else {
-            old_tools
+        let old_tools = match predecessor_kind {
+            Predecessor::Liveness => old_tools,
+            Predecessor::ChildCompletion => super::child_completion::old_tools,
+            Predecessor::Union => super::wait_union::old_tools,
         };
         let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
         let (new, _model, mut receiver) =
@@ -190,18 +252,27 @@ pub(super) async fn non_handoff_catalog(child_completion: bool) {
             .map(|r| r.body)
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
-        let assert_transition = if child_completion {
-            super::child_completion::assert_transition
-        } else {
-            assert_transition
-        };
-        assert_transition(
-            wire,
-            &requests,
-            3,
-            &old_catalog,
-            &predecessor.successor_tools.lock().unwrap(),
-        );
+        let new_catalog = predecessor.successor_tools.lock().unwrap().clone();
+        match predecessor_kind {
+            Predecessor::Liveness => {
+                assert_transition(wire, &requests, 3, &old_catalog, &new_catalog);
+            }
+            Predecessor::ChildCompletion => super::child_completion::assert_transition(
+                wire,
+                &requests,
+                3,
+                &old_catalog,
+                &new_catalog,
+            ),
+            Predecessor::Union => super::wait_union::assert_transition(
+                wire,
+                lite,
+                &requests,
+                3,
+                &old_catalog,
+                &new_catalog,
+            ),
+        }
         let usage = completed_requests(&events, run);
         assert_eq!(usage.len(), requests.len());
         assert!(usage[3].1 < usage[2].0, "changed tools really are cold");
