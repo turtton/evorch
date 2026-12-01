@@ -42,6 +42,7 @@ impl BootstrappedHost {
             Some(startup.artifacts),
         );
         reclaim.send_slot = send_slot.clone();
+        reclaim.producer_gate = Some(self.retention_producer.clone());
         #[cfg(any(test, feature = "test-support"))]
         {
             reclaim.manual = self.manual_retention_fixture;
@@ -80,13 +81,10 @@ impl BootstrappedHost {
             Arc::downgrade(&self.host),
             archive,
             self.writer_leases.clone(),
+            self.retention_producer.clone(),
             #[cfg(any(test, feature = "test-support"))]
             self.manual_retention_fixture,
         )?);
-        reclaim.producer_gate = self
-            .auto_archive
-            .as_ref()
-            .map(|owner| owner.producer_gate());
         self.reclaim = Some(runtime::thread_retention::ReclaimExecutor::spawn(reclaim)?);
         Ok(())
     }

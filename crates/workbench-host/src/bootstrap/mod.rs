@@ -161,6 +161,8 @@ pub struct BootstrappedHost {
     planned_exit: Option<Arc<tokio::sync::Mutex<planned_exit::PlannedExit>>>,
     reclaim: Option<runtime::thread_retention::ReclaimExecutor>,
     auto_archive: Option<crate::thread_retention::AutoArchiveOwner>,
+    // The lifecycle snapshots this gate even when worker startup is deferred.
+    retention_producer: runtime::producer::ProducerGate,
     #[cfg(any(test, feature = "test-support"))]
     manual_retention_fixture: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -902,6 +904,7 @@ impl BootstrappedHost {
             planned_exit: None,
             reclaim: None,
             auto_archive: None,
+            retention_producer: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             manual_retention_fixture,
             #[cfg(any(test, feature = "test-support"))]
@@ -1147,9 +1150,7 @@ impl BootstrappedHost {
         if let Some(pr) = self.runtime.pull_requests() {
             gates.push(pr.producer_gate());
         }
-        if let Some(archive) = &self.auto_archive {
-            gates.push(archive.producer_gate());
-        }
+        gates.push(self.retention_producer.clone());
         gates
     }
 
