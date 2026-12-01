@@ -115,6 +115,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("SAVED_TOOL_DESCRIPTION_TARGET_REMOVED", Ignored),
         ("conversation_plan_reconcile_failed", Ignored),
         ("chat_resume_failed", Ignored),
+        ("restart.cold_needs_attention", Ignored),
         ("escalation_review", Ignored),
         ("escalation_review_manifest", Ignored),
         ("tool_call_access", Ignored),

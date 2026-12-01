@@ -1542,9 +1542,11 @@ impl RecipeSource for AfterVerification {
 }
 
 #[tokio::test]
-async fn admitted_auto_archive_tick_of_idle_waiting_cancels_restart_after_drain() {
+async fn deferred_retention_drains_admitted_archive_and_refuses_new_reclaim_before_planned_seal() {
     use crate::restart::{PreparationFailure, PreparationStage};
     let mut f = Fixture::new().await;
+    // Match cold product composition: lifecycle exists before workers start.
+    let core = RestartCoordinator::new(&f.boot);
     let root = f.registered_chat().await;
     f.boot.flush_retention_events_for_test().unwrap();
     assert!(!f.boot.runtime.retention_run_protected(root));
@@ -1559,7 +1561,6 @@ async fn admitted_auto_archive_tick_of_idle_waiting_cancels_restart_after_drain(
         })
         .unwrap();
     let producer = f.boot.restart_producers().last().unwrap().clone();
-    let core = RestartCoordinator::new(&f.boot);
     let (verified, verification) = tokio::sync::oneshot::channel();
     let (resume_begin, begin_resumed) = tokio::sync::oneshot::channel();
     let operation = AdminId::new("auto-archive-during-begin").unwrap();
@@ -1588,6 +1589,11 @@ async fn admitted_auto_archive_tick_of_idle_waiting_cancels_restart_after_drain(
         changes.changed().await.unwrap();
     }
     assert_eq!(producer.active(), 1);
+    // This is reclaim's first cycle. A paused producer must return before
+    // acquiring its (otherwise unowned) executor lease or writing anything.
+    let refused = f.boot.tick_reclaim_for_test().unwrap();
+    assert_eq!(refused.cycles, 1);
+    assert!(!refused.holds_lease, "{refused:?}");
     let mut sealed = Box::pin(core.wait_sealed(attempt));
     std::future::poll_fn(|cx| {
         use std::future::Future;

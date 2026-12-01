@@ -75,6 +75,15 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         if let Some(path) = line.strip_prefix("SCRATCH ") {
             scratch = Some(std::path::PathBuf::from(path.trim_end()));
         }
+        if line == "INTERNAL_STOP_ACCEPTED\n" {
+            let pid = rustix::process::Pid::from_raw(child.0.id() as i32).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        }
+        if line == "CLEAN_STOP_FINISHED\n" {
+            let status = child.0.wait()?;
+            assert!(status.success(), "{status}");
+            return Ok(());
+        }
         if line.starts_with("ADOPTED ") {
             adopted = true;
         }

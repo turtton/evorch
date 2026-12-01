@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read as IoRead};
 
-use secret_guard::{SecretRedactor, json_redacted, project_window};
+use secret_guard::{SecretRedactor, json_redacted};
 
 use crate::error::ToolError;
 use crate::executor::ToolExecutionContext;
@@ -178,13 +178,16 @@ fn read_range(
     file_metadata(path)?;
     let file = std::fs::File::open(path).map_err(|error| io_error(path, error))?;
     let mut reader = BufReader::new(file);
+    let redactor = SecretRedactor::from_env();
+    let mut left =
+        crate::output_context::Context::new(redactor.max_credential_len().saturating_add(4));
     // read_until / lines は巨大な 1 行を丸ごと確保するため使わない。
     for _ in 1..offset {
-        if !skip_line(&mut reader).map_err(|error| io_error(path, error))? {
+        if !skip_line(&mut reader, &mut left).map_err(|error| io_error(path, error))? {
             break;
         }
     }
-    skip_line_bytes(&mut reader, byte_offset).map_err(|error| io_error(path, error))?;
+    skip_line_bytes(&mut reader, byte_offset, &mut left).map_err(|error| io_error(path, error))?;
 
     // UTF-8 の最大 4 バイト文字と、続きの存在判定に必要な先読みだけを確保する。
     let mut bytes = Vec::with_capacity(MAX_READ_BYTES + 4);
@@ -224,21 +227,30 @@ fn read_range(
     let mut content = String::from_utf8(selected.to_vec())
         .map_err(|error| io_error(path, std::io::Error::new(ErrorKind::InvalidData, error)))?;
     let mut notes = ProducerRedactions::default();
-    if truncated {
-        let redactor = SecretRedactor::from_env();
+    if !content.is_empty() && (truncated || !left.bytes.is_empty()) {
         let lookahead = &bytes[end..];
         let right = std::str::from_utf8(lookahead).unwrap_or_else(|error| {
             // Ignore everything after the first invalid or incomplete character.
             // The bytes selected for display were already validated separately.
             std::str::from_utf8(&lookahead[..error.valid_up_to()]).expect("valid UTF-8 prefix")
         });
-        content = notes.text(project_window(&redactor, "", &content, right));
+        // Decode skipped bytes separately, leaving the display's strict decoder
+        // and raw cursor unchanged.
+        let left_text = String::from_utf8_lossy(&left.bytes);
+        content = notes.text(secret_guard::project_window_with_origin(
+            &redactor,
+            &left_text,
+            &content,
+            right,
+            !left.dropped,
+        ));
         let display_line_end = content
             .match_indices('\n')
             .nth((limit - 1) as usize)
             .map_or(content.len(), |(index, _)| index + 1);
         content.truncate(content.floor_char_boundary(display_line_end.min(MAX_READ_BYTES)));
-
+    }
+    if truncated {
         let next = serde_json::json!({"path": path, "offset": next_offset, "byte_offset": next_byte_offset, "limit": limit});
         let next = notes.text(json_redacted(&redactor, &next));
         content.push_str(&format!("\n\n[Output truncated (range limit: {limit} lines / {MAX_READ_BYTES} bytes). Continue with read({next}).]"));
@@ -257,7 +269,10 @@ fn read_range(
 }
 
 /// 改行までを定数メモリで捨てる。EOF なら false。
-fn skip_line(reader: &mut impl BufRead) -> std::io::Result<bool> {
+fn skip_line(
+    reader: &mut impl BufRead,
+    left: &mut crate::output_context::Context,
+) -> std::io::Result<bool> {
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
@@ -265,6 +280,7 @@ fn skip_line(reader: &mut impl BufRead) -> std::io::Result<bool> {
         }
         let newline = buffer.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map(|index| index + 1).unwrap_or(buffer.len());
+        left.push(&buffer[..consumed]);
         reader.consume(consumed);
         if newline.is_some() {
             return Ok(true);
@@ -272,7 +288,11 @@ fn skip_line(reader: &mut impl BufRead) -> std::io::Result<bool> {
     }
 }
 
-fn skip_line_bytes(reader: &mut impl BufRead, mut remaining: u64) -> std::io::Result<()> {
+fn skip_line_bytes(
+    reader: &mut impl BufRead,
+    mut remaining: u64,
+    left: &mut crate::output_context::Context,
+) -> std::io::Result<()> {
     while remaining > 0 {
         let buffer = reader.fill_buf()?;
         let consumed = remaining.min(buffer.len() as u64) as usize;
@@ -282,6 +302,7 @@ fn skip_line_bytes(reader: &mut impl BufRead, mut remaining: u64) -> std::io::Re
                 "byte_offset extends beyond the selected line",
             ));
         }
+        left.push(&buffer[..consumed]);
         reader.consume(consumed);
         remaining -= consumed as u64;
     }
@@ -292,4 +313,115 @@ fn io_error(path: &str, error: std::io::Error) -> ToolError {
     ToolError::Io {
         detail: format!("{path} の読み取りに失敗しました: {error}"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn physical_window_read_continuation() {
+    let (first, last) = ("orchard station", "rain gauge");
+    let value = [first, "\n", last].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "physical_window_read_continuation",
+        &value,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordinary.txt");
+    std::fs::write(&path, ["before\n", &value, " safe continuation\n"].concat()).unwrap();
+    let path = path.to_str().unwrap();
+    let first = read_range(path, 1, 2, 0).expect("read first window");
+    let cursor = first.detail.expect("cursor detail");
+    let offset = cursor["next_offset"].as_u64().unwrap();
+    let byte_offset = cursor["next_byte_offset"].as_u64().unwrap();
+    let second = read_range(path, offset, 1, byte_offset).expect("read continuation");
+    assert!(
+        !second.content.contains(last),
+        "continuation contains fragment"
+    );
+    assert!(
+        second.content == " safe continuation\n",
+        "ordinary suffix changed"
+    );
+    assert!(
+        second.has_agent_redactions(),
+        "continuation did not note projection"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn physical_window_read_middle_line_and_raw_cursors() {
+    let value = [
+        "orchard station",
+        "\n",
+        "middle reading",
+        "\n",
+        "rain gauge",
+    ]
+    .concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "physical_window_read_middle_line_and_raw_cursors",
+        &value,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordinary.txt");
+    std::fs::write(&path, [&value, "\nordinary next\n"].concat()).unwrap();
+    let path = path.to_str().unwrap();
+    let middle = read_range(path, 2, 1, 0).unwrap();
+    assert!(
+        middle.content.starts_with("\n\n[Output truncated"),
+        "middle line was not wholly removed"
+    );
+    assert!(
+        middle.has_agent_redactions(),
+        "empty projection lost its change fact"
+    );
+    let cursor = middle.detail.unwrap();
+    assert!(
+        cursor["bytes_returned"].as_u64() == Some("middle reading\n".len() as u64),
+        "raw count changed"
+    );
+    assert!(
+        cursor["next_offset"].as_u64() == Some(3),
+        "raw cursor changed"
+    );
+    let next = read_range(path, 3, 300, 0).unwrap();
+    assert!(
+        next.content == "\nordinary next\n",
+        "normal continuation lost"
+    );
+    assert!(
+        next.has_agent_redactions(),
+        "left fragment removal was not noted"
+    );
+    assert!(
+        read_range(path, 2, 1, 1000).is_err(),
+        "invalid byte offset became valid"
+    );
+
+    std::fs::write(
+        path,
+        [b"invalid\xff\n".as_slice(), b"ordinary next\n"].concat(),
+    )
+    .unwrap();
+    let next = read_range(path, 2, 300, 0).unwrap();
+    assert!(
+        next.content == "ordinary next\n",
+        "invalid skipped bytes changed successful read"
+    );
+    assert!(
+        !next.has_agent_redactions(),
+        "invalid skipped bytes gained a replacement"
+    );
+    std::fs::write(path, "\\".repeat(20_000)).unwrap();
+    let beyond_eof = read_range(path, 2, 300, 0).unwrap();
+    assert!(
+        beyond_eof.content.is_empty() && !beyond_eof.has_agent_redactions(),
+        "empty display gained an omission from discarded context"
+    );
 }

@@ -506,7 +506,7 @@ struct OwnerState {
 
 struct Extractor {
     jobs: Sender<work::Work>,
-    _handle: JoinHandle<()>,
+    handle: JoinHandle<()>,
 }
 
 /// Background owner state kept by the writer thread.
@@ -796,10 +796,7 @@ fn spawn_extractor(db_path: &Path, sender: SyncSender<super::Command>) -> Option
         })
         .map_err(|error| tracing::warn!(error = %error, "thread index extractor spawn failed"))
         .ok()?;
-    Some(Extractor {
-        jobs,
-        _handle: handle,
-    })
+    Some(Extractor { jobs, handle })
 }
 
 /// Runs at most one index step when one is due.
@@ -1119,11 +1116,19 @@ fn stop_owner(job: &mut IndexJob, conn: &Connection) -> Result<(), StorageError>
 }
 
 /// Releases the lease on writer shutdown so the next owner need not wait.
-pub(super) fn shutdown(job: &mut IndexJob, conn: &Connection) {
+pub(super) fn release_owner_on_shutdown(job: &mut IndexJob, conn: &Connection) {
     if let Err(error) = stop_owner(job, conn) {
         tracing::warn!(error = %error, "thread index lease release failed");
     }
-    // Closing the jobs channel ends the worker after its outstanding result.
-    // Dropping its join handle never waits on a full completion queue.
-    job.extractor = None;
+}
+
+/// Ends the extractor and closes its reader. Call only after dropping the
+/// writer's command receiver, so the extractor cannot block sending its result.
+pub(super) fn join_extractor(job: &mut IndexJob) {
+    if let Some(Extractor { jobs, handle }) = job.extractor.take() {
+        drop(jobs);
+        if handle.join().is_err() {
+            tracing::warn!("thread index extractor panicked during shutdown");
+        }
+    }
 }

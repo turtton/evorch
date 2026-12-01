@@ -355,8 +355,10 @@ pub(super) fn consume(
     incarnation: &str,
 ) -> Result<(), StorageError> {
     phase(tx.phase, RestartPhase::Adopted)?;
-    if tx.ready_at_ms.is_none() {
-        return Err(invalid("tool boundary before Ready"));
+    if !eligible(conn, tx, run, incarnation)? {
+        return Err(invalid(
+            "tool boundary member is not pending in this transaction",
+        ));
     }
     if conn.execute("UPDATE restart_run_tools SET consumed=1 WHERE restart_id=?1 AND run_id=?2 AND incarnation=?3 AND consumed=0 AND json_extract(evidence_json,'$.boundary')=1",params![tx.metadata.restart_id,run,incarnation])?!=1 {return Err(invalid("tool boundary unavailable or already consumed"));}
     Ok(())

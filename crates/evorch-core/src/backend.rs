@@ -118,6 +118,16 @@ impl HostBackend {
         self.closing.store(true, Ordering::SeqCst);
         self.endpoint.stop();
     }
+    #[cfg(target_os = "linux")]
+    pub fn with_cold_startup_fence(self) -> Self {
+        self.closing.store(true, Ordering::SeqCst);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn finish_cold_startup(&self) {
+        self.closing.store(false, Ordering::SeqCst);
+    }
     /// Publishes the current epoch and keeps the record on the latest epoch
     /// until [`Self::close`].
     pub fn publish_endpoint(&self, instance: Arc<core_instance::Instance>) -> std::io::Result<()> {

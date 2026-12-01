@@ -266,7 +266,7 @@ pub fn drive(artifact: &ProductArtifact) {
 
 pub enum RetainedStop {
     Explicit,
-    Shutdown,
+    ColdCarry,
     FailedRetirement,
 }
 
@@ -304,27 +304,6 @@ pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
         .unwrap_or_else(|err| panic!("{err:?}: {}", product.process.stderr()));
     drop(clients);
     verify_retained(&env, 1, &product.process.stderr());
-    if matches!(kind, RetainedStop::Explicit) {
-        rt.block_on(async {
-            let client = common::connect(
-                &after.socket,
-                "archive-explicit-stop",
-                LocalSurface::Desktop,
-            )
-            .await;
-            client
-                .command(Command::Execution(ExecutionCommand::StopChat(
-                    ThreadTarget {
-                        thread: ThreadId::new("restart-thread").unwrap(),
-                    },
-                )))
-                .await
-                .unwrap();
-            assert_retired(&env, run.as_str());
-            archive(&client, false).await;
-            assert_retired(&env, run.as_str());
-        });
-    }
     let before_failure = if matches!(kind, RetainedStop::FailedRetirement) {
         let before = read_db(&env).resume_intent(run.as_str()).unwrap().unwrap();
         rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
@@ -339,39 +318,83 @@ pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
     } else {
         None
     };
-    let (report, _) = product.stop_on_exit_event();
-    if let Some(before) = before_failure {
-        assert!(
-            !report.success(),
-            "failed retirement is not a successful stop"
-        );
-        assert!(
-            report.stderr.contains("fixture refused durable retirement"),
-            "{}",
-            report.stderr
-        );
-        assert_eq!(
-            read_db(&env).resume_intent(run.as_str()).unwrap(),
-            Some(before)
-        );
+    if !matches!(kind, RetainedStop::ColdCarry) {
+        rt.block_on(async {
+            use workbench_client::ClientError;
+            use workbench_protocol::{commands::CommandDisposition, errors::ErrorCode};
+            let client = common::connect(
+                &after.socket,
+                "archive-explicit-stop",
+                LocalSurface::Desktop,
+            )
+            .await;
+            let reply = client
+                .command(Command::Execution(ExecutionCommand::StopChat(
+                    ThreadTarget {
+                        thread: ThreadId::new("restart-thread").unwrap(),
+                    },
+                )))
+                .await;
+            if let Some(before) = &before_failure {
+                assert!(
+                    matches!(
+                        &reply,
+                        Err(ClientError::Server(error)) if error.code == ErrorCode::Internal
+                    ),
+                    "{reply:?}"
+                );
+                assert_eq!(
+                    read_db(&env).resume_intent(run.as_str()).unwrap().as_ref(),
+                    Some(before)
+                );
+            } else {
+                assert_eq!(reply.unwrap().disposition, CommandDisposition::Accepted);
+                assert_retired(&env, run.as_str());
+                archive(&client, false).await;
+                assert_retired(&env, run.as_str());
+            }
+        });
+    }
+    if before_failure.is_some() {
         rusqlite::Connection::open(env.config_dir().join("evorch-events.db"))
             .unwrap()
             .execute_batch("DROP TRIGGER refuse_retirement")
             .unwrap();
+    }
+    let (report, _) = product.stop_on_exit_event();
+    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+    if matches!(kind, RetainedStop::Explicit) {
+        assert_retired(&env, run.as_str());
+    } else {
+        let row = read_db(&env).resume_intent(run.as_str()).unwrap().unwrap();
+        let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&row.payload).unwrap();
+        assert!(intent.active && intent.stop_reason.is_none());
         let mut cold = ProductLaunch::new(artifact, &env).start().unwrap();
         cold.wait_ready_event().unwrap();
+        let tx = read_db(&env).restart_transactions().unwrap();
+        use storage::recovery::restart::{RestartDisposition, RestartPurpose};
+        let clean = tx
+            .iter()
+            .find(|tx| matches!(tx.metadata.purpose, RestartPurpose::CleanStop));
+        if matches!(kind, RetainedStop::ColdCarry) {
+            assert!(
+                clean.is_some_and(|tx| tx
+                    .components
+                    .iter()
+                    .any(|component| component.disposition == RestartDisposition::ArchivedWaiting)),
+                "{tx:?}"
+            );
+        } else {
+            assert!(clean.is_none(), "{tx:?}");
+        }
         let (report, _) = cold.stop_on_exit_event();
         assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
-        assert_eq!(
-            provider.chat_requests().len(),
-            1,
-            "cold boot must not wake the retained intent"
-        );
-        return;
     }
-    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
-    assert_retired(&env, run.as_str());
-    assert_eq!(provider.chat_requests().len(), 1, "no wake after Stop");
+    assert_eq!(
+        provider.chat_requests().len(),
+        1,
+        "no wake from Stop or passive recovery"
+    );
 }
 
 fn assert_retired(env: &IsolatedEnv, run: &str) {

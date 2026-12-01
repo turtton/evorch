@@ -279,10 +279,10 @@ impl AutoArchiveOwner {
         host: Weak<Mutex<CommandHost>>,
         mut coordinator: AutoArchiveCoordinator,
         leases: Arc<storage::WriterLeases>,
+        producer: runtime::producer::ProducerGate,
         #[cfg(any(test, feature = "test-support"))] manual_fixture: bool,
     ) -> std::io::Result<Self> {
         let (stop, receive) = mpsc::channel();
-        let producer = runtime::producer::ProducerGate::default();
         let admission = producer.clone();
         let worker = std::thread::Builder::new()
             .name("auto-archive".into())
@@ -352,9 +352,6 @@ impl AutoArchiveOwner {
             .send(OwnerCommand::Tick(now_ns, reply))
             .map_err(|_| "archive worker stopped")?;
         Ok(receive)
-    }
-    pub fn producer_gate(&self) -> runtime::producer::ProducerGate {
-        self.producer.clone()
     }
     pub fn request_stop(&self) {
         self.producer.close();

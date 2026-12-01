@@ -185,6 +185,30 @@ Product startup ordering, notifications, ordinary-chat tools alignment, signal/
 internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to
 PR3b ③b.
 
+### PR3b ③b: Linux product stop and cold startup
+
+The first operator signal or an internal stop request hands off to the same
+clean-stop owner. A later signal received by that owner ends the natural
+wait, including the first actual signal after an internal stop. Replaying
+the internal request cannot do so. The connection drain and final reap
+complete even if no seal can be confirmed. The legacy shutdown path must
+not synthesize Stops after the clean owner has taken the exit resources.
+
+Cold startup retains the real instance proof and writer startup leases
+through the adoption decision. It checks the live thread/authority map
+before looking at the effective tools for a saved request. The map selects
+the comparison context; it does not license execution. Claim and FULL
+activation use the actual binding. Only the adopted transaction is allowed
+to recover; ambiguous, damaged and otherwise unconfirmed captures do not run
+automatically. The existing restart diagnostic reports quarantined graphs
+and runs without committed evidence. Planned exec is still a separate path,
+and cold boot never sets its handoff flag.
+
+The tool wave recorded before shutdown is not rewritten when it resumes.
+For a same-build cold restart of an ordinary chat, plan tools are compared
+in the same context as the predecessor's actual provider request; cache
+affinity, sent prefix and tool results survive the first and next follow-up.
+
 ---
 
 # D-3a2 B1/B2a: distribution and additive ownership API

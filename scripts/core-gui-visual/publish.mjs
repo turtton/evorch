@@ -147,7 +147,7 @@ export async function execute({ api, repo, branch = DEFAULT_BRANCH, pr, mode, lo
   // The directory is replaced before the comment is: a comment never points at images that are not there.
   const stored = await store(hasShown ? files : null);
   const body = renderResult({ report, meta, pr: { ...pr, baseRef: live.baseRef }, runUrl, urlFor });
-  return { outcome: hasShown ? 'published' : 'no-difference', stored, comment: await upsert(body, { create: true }) };
+  return { outcome: hasShown ? 'published' : 'no-difference', stored, comment: await upsert(body, { create: hasShown }) };
 }
 
 function parseArgs(argv) {

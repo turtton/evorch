@@ -982,6 +982,79 @@ fn vacuum_that_changes_nothing_never_touches_the_database_or_its_sidecars() {
 }
 
 #[test]
+fn writer_close_truncates_wal_with_idle_inspector_and_vacuum_preview_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.db");
+    let storage = Storage::open(StorageConfig {
+        db_path: path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let reader = Database::open_for_inspection(&path).unwrap();
+    storage
+        .handle()
+        .append_event(None, &event(Some("Title"), "completed", None))
+        .unwrap();
+    assert!(crate::db::file_sizes(&path).unwrap().wal > 0);
+
+    storage.close();
+    assert_eq!(crate::db::file_sizes(&path).unwrap().wal, 0);
+    let count: i64 = reader
+        .conn
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(reader);
+    assert!(
+        vacuum_database(&path, &VacuumOptions::default())
+            .unwrap()
+            .preview
+    );
+}
+
+#[test]
+fn writer_close_leaves_pinned_wal_intact_and_next_close_allows_vacuum_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.db");
+    let config = StorageConfig {
+        db_path: path.clone(),
+        checkpoint_interval: std::time::Duration::from_secs(3_600),
+        ..Default::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    storage
+        .handle()
+        .append_event(None, &event(Some("Title"), "completed", None))
+        .unwrap();
+    let reader = Database::open_for_inspection(&path).unwrap();
+    let snapshot = reader.conn.unchecked_transaction().unwrap();
+    let count = || {
+        snapshot
+            .query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 1); // The transaction reads the committed frame from WAL.
+
+    storage.close();
+    assert!(crate::db::file_sizes(&path).unwrap().wal > 0);
+    assert_eq!(count(), 1);
+    snapshot.rollback().unwrap();
+    drop(reader);
+    let error = vacuum_database(&path, &VacuumOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("nonempty WAL"), "{error}");
+
+    Storage::open(config).unwrap().close();
+    assert_eq!(crate::db::file_sizes(&path).unwrap().wal, 0);
+    assert!(
+        vacuum_database(&path, &VacuumOptions::default())
+            .unwrap()
+            .preview
+    );
+}
+
+#[test]
 fn vacuum_refuses_a_nonempty_wal_without_touching_anything() {
     for (none, apply, keep_shm) in [
         (false, false, true),

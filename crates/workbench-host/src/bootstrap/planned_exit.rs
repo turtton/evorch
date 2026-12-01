@@ -118,6 +118,7 @@ impl BootstrappedHost {
         }
         self.graph_collector.invalidate();
         let resources = self.take_exit_resources()?;
+        self.clean_exit_owned = true;
         let history = self.history_owner.take();
         if let Some(history) = &history {
             history.request_stop();

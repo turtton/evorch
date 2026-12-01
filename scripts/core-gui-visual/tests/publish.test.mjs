@@ -166,10 +166,19 @@ test('no difference updates the comment and removes the images', async () => {
   const api = setup();
   api.setPull(6, { headSha: 'f'.repeat(40) });
   await run(api, 'publish', artifact([{ id: 'a', status: 'changed', text: 'x' }]));
-  await run(api, 'publish', artifact([{ id: 'a', status: 'unchanged', text: 'x' }]), {});
+  const result = await run(api, 'publish', artifact([{ id: 'a', status: 'unchanged', text: 'x' }]), {});
+  assert.equal(result.comment.action, 'updated', 'the existing comment is changed to avoid stale diff images');
   assert.match(api.comments[0].body, /^画面差分なし$/m);
   assert.equal(await api.getRefOid(BRANCH), null, 'the last directory is gone with the ref');
   assert.doesNotMatch(api.comments[0].body, /<img/);
+});
+
+test('no difference without an existing comment does not create one', async () => {
+  const api = setup();
+  const result = await run(api, 'publish', artifact([{ id: 'a', status: 'unchanged', text: 'x' }]));
+  assert.equal(result.outcome, 'no-difference');
+  assert.equal(result.comment, null);
+  assert.equal(api.comments.length, 0);
 });
 
 // Given: no baseline / Then: all screens new, said so, not "no difference"

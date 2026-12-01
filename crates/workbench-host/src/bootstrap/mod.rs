@@ -146,6 +146,7 @@ pub struct BootstrappedHost {
     pub services: services::BackgroundServices,
     pub mcp: runtime::mcp::McpHostServices,
     pub recovery_diagnostics: Option<Arc<dyn core_startup::CoreStartupDiagnostics>>,
+    clean_exit_owned: bool,
     deferred: Option<DeferredStartup>,
     planned_sandbox: Option<Arc<sandbox::bwrap::PlannedBwrap>>,
     area_tasks: AreaTasks,
@@ -160,6 +161,8 @@ pub struct BootstrappedHost {
     planned_exit: Option<Arc<tokio::sync::Mutex<planned_exit::PlannedExit>>>,
     reclaim: Option<runtime::thread_retention::ReclaimExecutor>,
     auto_archive: Option<crate::thread_retention::AutoArchiveOwner>,
+    // The lifecycle snapshots this gate even when worker startup is deferred.
+    retention_producer: runtime::producer::ProducerGate,
     #[cfg(any(test, feature = "test-support"))]
     manual_retention_fixture: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -282,6 +285,28 @@ impl BootstrappedHost {
             Some(recovery),
             None,
             Some(identity),
+            false,
+        )
+        .await
+    }
+
+    /// Product cold entry builds the host first, but starts recovery and
+    /// producers only after it has obtained the listeners and instance lock.
+    #[cfg(target_os = "linux")]
+    pub async fn open_cold_product(
+        options: BootstrapOptions,
+        identity: &str,
+    ) -> Result<Self, BootstrapError> {
+        Self::open_staged(
+            options,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(identity),
+            true,
         )
         .await
     }
@@ -303,14 +328,28 @@ impl BootstrappedHost {
         observe: Option<RuntimeObserver>,
         recovery: Option<&dyn core_startup::CoreStartupHook>,
     ) -> Result<Self, BootstrapError> {
-        Self::open_staged(options, seams, mcp, adapters, observe, recovery, None, None).await
+        Self::open_staged(
+            options, seams, mcp, adapters, observe, recovery, None, None, false,
+        )
+        .await
     }
 
     pub async fn open_adopted_for_core(
         claimed: planned::AdoptedBootstrap,
     ) -> Result<Self, BootstrapError> {
         let options = claimed.storage.options.clone();
-        Self::open_staged(options, None, None, None, None, None, Some(claimed), None).await
+        Self::open_staged(
+            options,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(claimed),
+            None,
+            false,
+        )
+        .await
     }
 
     pub async fn open_adopted_for_core_with_identity(
@@ -327,6 +366,7 @@ impl BootstrappedHost {
             None,
             Some(claimed),
             Some(identity),
+            false,
         )
         .await
     }
@@ -341,6 +381,7 @@ impl BootstrappedHost {
         recovery: Option<&dyn core_startup::CoreStartupHook>,
         claimed: Option<planned::AdoptedBootstrap>,
         cpu_identity: Option<&str>,
+        defer_cold: bool,
     ) -> Result<Self, BootstrapError> {
         #[cfg(any(test, feature = "test-support"))]
         let manual_retention_fixture = seams.is_some();
@@ -446,7 +487,7 @@ impl BootstrappedHost {
         // This reload must stay AFTER acquire_leases (including any exclusive
         // maintenance/downgrade), regardless of which PR adds that phase first.
         let tombstones = storage::Database::open(&storage_config)?.tombstones()?;
-        let startup = (recovery.is_some() || planned)
+        let startup = (recovery.is_some() || planned || defer_cold)
             .then_some(())
             .map(|_| {
                 leases.recovery_startup_complete(&storage_config.db_path, &options.ownership_root)
@@ -620,7 +661,7 @@ impl BootstrappedHost {
         )?);
         let (project_models, reload_projects) =
             project_models::resolver(&options, credentials.clone(), bus.clone());
-        let initial_runtime = if planned || recovery.is_some() {
+        let initial_runtime = if planned || recovery.is_some() || defer_cold {
             use std::os::unix::ffi::OsStrExt;
             let canonical = std::fs::canonicalize(&options.config_dir)?;
             let identity = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
@@ -855,6 +896,7 @@ impl BootstrappedHost {
             spawn_ledger,
             mcp,
             recovery_diagnostics: None,
+            clean_exit_owned: false,
             usage_pricing: pricing,
             #[cfg(any(test, feature = "test-support"))]
             composition,
@@ -862,6 +904,7 @@ impl BootstrappedHost {
             planned_exit: None,
             reclaim: None,
             auto_archive: None,
+            retention_producer: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             manual_retention_fixture,
             #[cfg(any(test, feature = "test-support"))]
@@ -905,7 +948,7 @@ impl BootstrappedHost {
             observe,
             artifacts,
         });
-        if planned {
+        if planned || defer_cold {
             bootstrap
                 .host
                 .lock()
@@ -918,6 +961,26 @@ impl BootstrappedHost {
         }
 
         Ok(bootstrap)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn activate_cold_product(
+        &mut self,
+        recovery: &dyn core_startup::CoreStartupHook,
+    ) -> Result<(), BootstrapError> {
+        if !self.deferred.as_ref().is_some_and(|deferred| {
+            deferred.mode == core_startup::CoreBootMode::Cold && deferred.startup.is_some()
+        }) {
+            return Err("cold recovery requires a pending product bootstrap".into());
+        }
+        self.start_deferred(Some(recovery)).await?;
+        self.host
+            .lock()
+            .unwrap()
+            .service()
+            .restart_gate()
+            .transition(0, restart::HostRestartPhase::Open);
+        Ok(())
     }
 
     /// Probe is owned by the same ledger as the successor runtime. No producers
@@ -1087,9 +1150,7 @@ impl BootstrappedHost {
         if let Some(pr) = self.runtime.pull_requests() {
             gates.push(pr.producer_gate());
         }
-        if let Some(archive) = &self.auto_archive {
-            gates.push(archive.producer_gate());
-        }
+        gates.push(self.retention_producer.clone());
         gates
     }
 
@@ -1115,6 +1176,11 @@ impl BootstrappedHost {
 
     /// Operator-stop drain; not a planned safe-point restart.
     pub async fn shutdown(&mut self) -> Result<(), BootstrapError> {
+        if self.clean_exit_owned {
+            // The clean finalizer owns even the unsealed exit. The legacy
+            // blanket Stop would overwrite the captured intent.
+            return Ok(());
+        }
         // Publish unavailability before stopping successor/owner validity.
         self.graph_collector.invalidate();
         if let Some(mut history) = self.history_owner.take() {

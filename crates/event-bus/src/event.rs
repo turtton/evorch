@@ -501,6 +501,9 @@ pub mod diagnostic_codes {
     /// Plan interruption reconciliation could not be confirmed; the run outcome is unchanged.
     pub const CONVERSATION_PLAN_RECONCILE_FAILED: &str = "conversation_plan_reconcile_failed";
 
+    /// Cold startup left one or more graphs or runs for operator review.
+    pub const RESTART_COLD_NEEDS_ATTENTION: &str = "restart.cold_needs_attention";
+
     /// A committed lane stall observation changed; re-query the ledger.
     pub const LANE_STALL_CHANGED: &str = "lane_stall_changed";
     /// A nudge input receipt committed; re-query the lane state.
@@ -567,6 +570,7 @@ pub mod diagnostic_codes {
         NESTED_ORCHESTRATOR_REJECTED,
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED,
         CONVERSATION_PLAN_RECONCILE_FAILED,
+        RESTART_COLD_NEEDS_ATTENTION,
     ];
 }
 

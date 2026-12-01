@@ -320,7 +320,15 @@ impl RunJs {
         if matches!(ending, serve::Ending::Failed(_)) {
             connection.settle_stderr().await;
         }
-        let stderr = connection.stderr_tail();
+        let stderr = if matches!(ending, serve::Ending::Failed(_)) {
+            connection.stderr_display()
+        } else {
+            secret_guard::FixedPointText {
+                text: String::new(),
+                replacements: 0,
+                omitted: false,
+            }
+        };
         // Kill and reap the worker before reporting anything.
         drop(connection);
         // Redacting decoded results can traverse a full 32 MiB IPC frame,
@@ -328,11 +336,11 @@ impl RunJs {
         // poll other runs during large formatting jobs.
         const INLINE_FINISH_BYTES: usize = 1024 * 1024;
         if state.output.len().saturating_add(state.done_line_bytes) <= INLINE_FINISH_BYTES {
-            summary::finish(state, ending, &stderr, timeout_ms, settings)
+            summary::finish_projected_stderr(state, ending, stderr, timeout_ms, settings)
         } else {
             let settings = settings.clone();
             tokio::task::spawn_blocking(move || {
-                summary::finish(state, ending, &stderr, timeout_ms, &settings)
+                summary::finish_projected_stderr(state, ending, stderr, timeout_ms, &settings)
             })
             .await
             .unwrap_or_else(|_| ToolResult::error("Could not format the run_js result"))

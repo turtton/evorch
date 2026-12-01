@@ -3,7 +3,7 @@ use super::{OperatorSignals, control::ControlDrainHandle};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Allowlisted startup options, never copied from raw argv or management DTOs.
@@ -41,6 +41,7 @@ pub struct ProductExitContext {
     signals: OperatorSignals,
     control: ControlDrainHandle,
     options: ProductOptions,
+    description: OnceLock<core_launcher::handoff::HandoffDescription>,
 }
 impl ProductExitContext {
     pub fn new(
@@ -56,6 +57,7 @@ impl ProductExitContext {
             signals,
             control,
             options,
+            description: OnceLock::new(),
         }
     }
     pub fn instance(&self) -> &Arc<core_instance::Instance> {
@@ -72,6 +74,50 @@ impl ProductExitContext {
     }
     pub fn options(&self) -> &ProductOptions {
         &self.options
+    }
+
+    pub(crate) fn description(
+        &self,
+    ) -> Result<
+        &core_launcher::handoff::HandoffDescription,
+        workbench_host::bootstrap::BootstrapError,
+    > {
+        if let Some(description) = self.description.get() {
+            return Ok(description);
+        }
+        let description = crate::handoff_description::describe()?;
+        Ok(self.description.get_or_init(|| description))
+    }
+
+    pub(super) fn clean_metadata(
+        &self,
+        host: &workbench_host::bootstrap::BootstrappedHost,
+    ) -> Result<storage::recovery::restart::RestartMetadata, String> {
+        use storage::recovery::restart::{RestartMetadata, RestartPurpose};
+        let description = self.description().map_err(|error| error.to_string())?;
+        let epoch = host
+            .host
+            .lock()
+            .unwrap()
+            .projection()
+            .instance_epoch()
+            .get();
+        Ok(RestartMetadata {
+            restart_id: format!("clean-stop-{}", uuid::Uuid::new_v4()),
+            capture_id: uuid::Uuid::new_v4().to_string(),
+            config_identity: self.instance.identity.clone(),
+            old_epoch: epoch,
+            old_build: description.build_identity.clone(),
+            purpose: RestartPurpose::CleanStop,
+            handoff_version: description.handoff_format,
+            snapshot_version: description.snapshot_format,
+            storage_version: description.schema.maximum,
+            old_builtin_tool_names: host.runtime.restart_builtin_tool_names(),
+            old_compiled_catalog_fingerprint: None,
+            new_compiled_catalog_fingerprint: None,
+            old_effective_tools_fingerprint: None,
+            new_effective_tools_fingerprint: None,
+        })
     }
 }
 

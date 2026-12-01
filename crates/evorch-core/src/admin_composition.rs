@@ -21,6 +21,16 @@ impl crate::restart::RestartCoordinator {
         signals: u64,
         metadata: storage::recovery::restart::RestartMetadata,
     ) -> Result<crate::restart::clean_stop::CleanStop, String> {
+        self.request_product_stop(host, origin, signals, Ok(metadata))
+    }
+
+    pub(crate) fn request_product_stop(
+        &self,
+        host: &mut BootstrappedHost,
+        origin: crate::restart::clean_stop::CleanStopOrigin,
+        signals: u64,
+        metadata: Result<storage::recovery::restart::RestartMetadata, String>,
+    ) -> Result<crate::restart::clean_stop::CleanStop, String> {
         let source = restart::recipes::HostRecipeSource::new(host);
         self.request_clean_stop_with_recipes(
             host,

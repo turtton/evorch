@@ -649,6 +649,64 @@ async fn a_key_is_saved_deleted_and_never_run_twice_for_one_operation_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn codex_is_not_signed_in_when_its_stored_id_token_cannot_be_read() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let mut f = Fixture::new();
+    f.rewrite(|config| {
+        config.to_owned()
+            + "\n[providers.codex]\n\
+               type = 'openai-codex'\n\
+               credential = { type = 'keyring', service = 'evorch', account = 'codex-acct' }\n\
+               models = ['gpt-5']\n\
+               default_model = 'gpt-5'\n"
+    });
+    let bundle = |id_token: &str| {
+        serde_json::json!({
+            "access_token": "test-access-token",
+            "refresh_token": "test-refresh-token",
+            "id_token": id_token,
+        })
+        .to_string()
+    };
+    let expires_at = 4_000_000_000_u64;
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "exp": expires_at,
+            "https://api.openai.com/auth": { "chatgpt_account_id": "test-account" },
+        })
+        .to_string(),
+    );
+    for (id, stored, expected) in [
+        (
+            "valid",
+            bundle(&format!("header.{payload}.signature")),
+            CredentialState::Present {
+                expires_at_unix: Some(expires_at),
+            },
+        ),
+        ("malformed", bundle("not-a-jwt"), CredentialState::Missing),
+        (
+            "missing",
+            r#"{"access_token":"test-access-token","refresh_token":"test-refresh-token"}"#.into(),
+            CredentialState::Missing,
+        ),
+    ] {
+        f.store.set("codex-acct", &Secret::from(stored)).unwrap();
+        f.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+            operation_id: op(id),
+        }))
+        .unwrap();
+        assert_eq!(f.settled(id).await.operation.state, OperationState::Ready);
+        let AuthReply::Status(status) = f.query(AuthQuery::GetCredentialStatus {}) else {
+            panic!("expected credential status");
+        };
+        let slot = status.slots.iter().find(|s| s.profile == "codex").unwrap();
+        assert_eq!(slot.state, expected, "{id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_secret_leaves_the_credential_store() {
     let mut f = Fixture::new();
     let session = SessionId::new("session").unwrap();

@@ -13,20 +13,24 @@ fn callback() -> CallbackServer {
     CallbackServer::bind_addr(SocketAddr::from(([127, 0, 0, 1], 0))).expect("callback")
 }
 
-fn get(uri: &str, query: &str) -> String {
-    let url = reqwest::Url::parse(uri).expect("URL");
+fn callback_request(
+    server: &CallbackServer,
+    method: &str,
+    target: &str,
+) -> (Result<String, BrowserAuthError>, String) {
+    let url = reqwest::Url::parse(&server.redirect_uri()).expect("URL");
     let mut stream = TcpStream::connect(("127.0.0.1", url.port().expect("port"))).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("timeout");
+    // Queue the entire request before polling the listener so its protocol
+    // deadline does not have to account for scheduling another test thread.
     write!(
         stream,
-        "GET /auth/callback?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )
     .expect("request");
+    let result = server.wait_for_code("expected", Duration::from_secs(60));
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("response");
-    response
+    (result, response)
 }
 
 #[test]
@@ -62,30 +66,37 @@ fn authorize_url_contains_pkce_state_scope_and_simplified_flow() {
 
 #[test]
 fn callback_server_accepts_matching_state_and_returns_code() {
-    // Given
-    let server = callback();
-    let uri = server.redirect_uri();
-    let browser = std::thread::spawn(move || get(&uri, "state=expected&code=a%2Bb"));
-    // When
-    let code = server
-        .wait_for_code("expected", Duration::from_secs(2))
-        .expect("code");
-    // Then
-    assert_eq!(code, "a+b");
-    assert!(browser.join().expect("browser").starts_with("HTTP/1.1 200"));
+    let (result, response) = callback_request(
+        &callback(),
+        "GET",
+        "/auth/callback?state=expected&code=a%2Bb",
+    );
+    assert_eq!(result.expect("code"), "a+b");
+    assert!(response.starts_with("HTTP/1.1 200"));
 }
 
 #[test]
-fn callback_server_rejects_state_mismatch_with_400() {
-    // Given
+fn callback_server_rejects_nonmatching_or_ambiguous_requests_with_400() {
     let server = callback();
-    let uri = server.redirect_uri();
-    let browser = std::thread::spawn(move || get(&uri, "state=wrong&code=stolen"));
-    // When
-    let result = server.wait_for_code("expected", Duration::from_secs(2));
-    // Then
-    assert!(matches!(result, Err(BrowserAuthError::Rejected)));
-    assert!(browser.join().expect("browser").starts_with("HTTP/1.1 400"));
+    for (method, target) in [
+        ("GET", "/auth/callback?state=wrong&code=fixture"),
+        ("GET", "/other?state=expected&code=fixture"),
+        ("POST", "/auth/callback?state=expected&code=fixture"),
+        (
+            "GET",
+            "/auth/callback?state=expected&state=expected&code=fixture",
+        ),
+    ] {
+        let (result, response) = callback_request(&server, method, target);
+        assert!(
+            matches!(result, Err(BrowserAuthError::Rejected)),
+            "{method} {target}: {result:?}"
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "{method} {target}: {response}"
+        );
+    }
 }
 
 #[test]

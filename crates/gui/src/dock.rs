@@ -4,10 +4,10 @@ pub mod subagent_layout;
 
 use egui_dock::{DockState, Node, NodeIndex, NodePath, SurfaceIndex};
 
-/// サイドバーを左側に持つ水平 split の fraction 下限。
+/// サイドバーを左側に持つ水平 split の fraction 下限で、既定レイアウトのサイドバー幅でもある。
 /// 従来のスレッド行（pin/タイトル/状態/Pause）が狭いウィンドウでクリップされ、
-/// ボタンが操作不能になるのを防ぐ（800px で約 235px、1280px で約 380px）。
-pub const MIN_SIDEBAR_FRACTION: f32 = 0.30;
+/// ボタンが操作不能になるのを防ぐ（800px で約 190px、1280px で約 300px）。
+pub const MIN_SIDEBAR_FRACTION: f32 = 0.24;
 
 /// Raises to [`MIN_SIDEBAR_FRACTION`] the fraction of each horizontal split of the main
 /// surface whose left subtree holds a tab `is_sidebar` accepts.

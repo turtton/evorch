@@ -118,6 +118,34 @@ async fn clean_stop_retires_parked_chat_without_terminal_intent() {
 }
 
 #[tokio::test]
+async fn clean_stop_fences_the_deferred_retention_gate_before_capture() {
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    host.enable_retention_producers_for_test().unwrap();
+    let retention = host.restart_producers().pop().unwrap();
+    // Hold the same permit that archive and reclaim need for a tick.
+    let tick = retention.try_enter().unwrap();
+    let meta = metadata(&host);
+    let op = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Signal, 2, meta)
+        .unwrap();
+    assert!(retention.try_enter().is_none());
+    let mut phase = op.subscribe();
+    assert_eq!(
+        *phase
+            .wait_for(|p| *p != CleanStopProgress::NaturalWait)
+            .await
+            .unwrap(),
+        CleanStopProgress::Interrupted,
+    );
+    drop(tick);
+    assert!(matches!(
+        op.finished().await,
+        CleanStopProgress::Sealed { .. }
+    ));
+}
+
+#[tokio::test]
 async fn unprovable_tools_wait_joins_without_observation_or_tool_results() {
     use providers::{ContentBlock, FinishReason};
 
@@ -291,7 +319,7 @@ async fn archived_waiting_seals_with_completed_child_as_nonexecuting_member() {
             &mut host,
             CleanStopOrigin::Internal,
             0,
-            meta.clone(),
+            Ok(meta.clone()),
             Box::pin(async { Ok(recipes) }),
         )
         .unwrap();

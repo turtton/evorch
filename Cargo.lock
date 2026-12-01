@@ -2563,6 +2563,7 @@ dependencies = [
  "test-support",
  "tokio",
  "tools",
+ "tracing",
  "tracing-subscriber",
  "workspace-state",
 ]

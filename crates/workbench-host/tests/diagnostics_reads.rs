@@ -236,6 +236,67 @@ fn a_run_context_is_an_overview_and_one_summary_line_per_message() {
 }
 
 #[test]
+fn context_lines_show_thinking_text_but_not_opaque_provider_state() {
+    let w = diagnostics_world();
+    let run = runtime::RunId::new(42).to_string();
+    let mut record = run_row(&run, None, "fixture-thread");
+    record.config_json = serde_json::json!({
+        "role": "Worker",
+        "interactive": false,
+        "keep_alive": false,
+        "load_skills": [],
+        "restorable": false,
+    })
+    .to_string();
+    record.messages_json = serde_json::to_string(&[
+        providers::Message {
+            role: providers::Role::Assistant,
+            content: vec![providers::ContentBlock::Anthropic {
+                block: serde_json::json!({
+                    "type": "thinking",
+                    "thinking": "displayable reasoning",
+                    "signature": "opaque-signature-fixture",
+                }),
+                prefix_hash: None,
+            }],
+        },
+        providers::Message {
+            role: providers::Role::Assistant,
+            content: vec![providers::ContentBlock::Anthropic {
+                block: serde_json::json!({
+                    "type": "redacted_thinking",
+                    "data": "opaque-redacted-data-fixture",
+                }),
+                prefix_hash: None,
+            }],
+        },
+    ])
+    .unwrap();
+    w.store.handle().upsert_run_context(&record).unwrap();
+
+    let data = w
+        .read(|| {
+            context(
+                &w,
+                "opaque-context",
+                &run,
+                PageRequest {
+                    cursor: None,
+                    limit: 2,
+                },
+            )
+        })
+        .data
+        .unwrap();
+    let lines = data.messages.items;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].summary, "displayable reasoning");
+    let wire = serde_json::to_string(&lines).unwrap();
+    assert!(!wire.contains("opaque-signature-fixture"), "{wire}");
+    assert!(!wire.contains("opaque-redacted-data-fixture"), "{wire}");
+}
+
+#[test]
 fn an_unknown_run_fails_as_not_found_and_a_bad_id_is_refused() {
     let w = diagnostics_world();
     let unknown = w.read(|| context(&w, "unknown", "run-9999", PageRequest::default()));

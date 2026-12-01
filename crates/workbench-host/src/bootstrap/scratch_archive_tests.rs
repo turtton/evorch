@@ -245,8 +245,8 @@ async fn test_seams_defer_retention_until_explicit_enable() {
 async fn the_auto_archive_owner_and_its_future_deadlines_do_not_keep_the_core_busy() {
     let mut w = world(&["future-deadline"]).await;
     w.boot.enable_retention_producers_for_test().unwrap();
-    let archive = w.boot.auto_archive.as_ref().unwrap();
-    assert!(archive.producer_gate().is_open());
+    assert!(w.boot.auto_archive.is_some());
+    assert!(w.boot.retention_producer.is_open());
     assert!(!w.boot.busy());
     w.boot.shutdown().await.unwrap();
 }

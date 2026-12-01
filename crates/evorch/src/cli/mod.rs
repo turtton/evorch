@@ -19,7 +19,8 @@ pub mod run;
 /// The command a command line asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// `evorch [run options]`: one agent run.
+    /// The `run` subcommand is required: `evorch run --project ...` starts one run;
+    /// without `run`, `run::parse` prints usage.
     Run,
     /// `evorch eval run/report`: jobs of the core.
     Eval,
