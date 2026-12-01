@@ -109,7 +109,7 @@ define_categories! {
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "bounded, well-specified mechanical work such as a typo, localized fix, or routine commit of reviewed changes with an exact staging scope; give explicit checks and forbidden actions.",
+            guidance: "bounded, well-specified work with nothing to investigate, such as a typo, a routine localized fix with settled behavior, repeated test runs or measurements under a fixed procedure, or routine commit of reviewed changes with an exact staging scope; give explicit checks and forbidden actions.",
         },
         overlay_preset: "category-quick",
         overlay_body: include_str!("../assets/presets/category-quick.md"),
@@ -119,7 +119,7 @@ define_categories! {
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "wide exploration where breadth is the challenge: find candidates, usages, entry points and affected surfaces across the codebase, make dependent edits, or verify broadly; use focused when one invariant, failure, race or cause hypothesis is the core.",
+            guidance: "wide exploration where breadth is the challenge: find candidates, usages, entry points and affected surfaces across the codebase, make dependent edits, or verify broadly; use focused when one unsettled invariant, failure, race or cause hypothesis is the core.",
         },
         overlay_preset: "category-wide",
         overlay_body: include_str!("../assets/presets/category-wide.md"),
@@ -129,7 +129,7 @@ define_categories! {
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "focused exploration that digs into one invariant, failure, race, or cause hypothesis (concurrency, state shared across processes, hard debugging, competing designs), even with few files; use wide when breadth of candidates or affected surfaces is the main challenge.",
+            guidance: "focused exploration that digs into one invariant, failure, race, or cause hypothesis that is not yet settled (concurrency, state shared across processes, hard debugging, competing designs), not for carrying out a settled fix or an approved plan or decision; use wide when breadth of candidates or affected surfaces is the main challenge.",
         },
         overlay_preset: "category-focused",
         overlay_body: include_str!("../assets/presets/category-focused.md"),
