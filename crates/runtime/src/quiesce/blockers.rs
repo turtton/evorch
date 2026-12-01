@@ -149,7 +149,7 @@ impl crate::AgentRuntime {
         if !inner.requested {
             return Vec::new();
         }
-        let mut blockers: Vec<_> = inner
+        let blockers: Vec<_> = inner
             .intents
             .values()
             .filter_map(|intent| {
@@ -205,23 +205,34 @@ impl crate::AgentRuntime {
             }))
             .collect();
         drop(inner);
-        // A job can outlive the tool request that returned its handle while
-        // the run is in a provider stream. Observe it before the next safe
-        // point, without ACKing a result or binding it to interrupt authority.
-        for blocker in &mut blockers {
-            if blocker.kind != RestartBlockerKind::AwaitingSafePoint {
-                continue;
-            }
-            if let Some(job) = self.running_restart_shell_job(blocker.run) {
+        blockers
+            .into_iter()
+            .flat_map(|mut blocker| {
+                // A yielded shell can hold up the same run as a later tool.
+                // Keep both causes, with the actionable shell first; a plain
+                // safe-point wait has no extra cause to retain.
+                let concurrent_tool = blocker.kind == RestartBlockerKind::UnfinishedToolBatch
+                    && blocker
+                        .uninterruptible_tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.tool_name != "shell");
+                if !(concurrent_tool || blocker.kind == RestartBlockerKind::AwaitingSafePoint) {
+                    return [Some(blocker), None];
+                }
+                let Some(job) = self.running_restart_shell_job(blocker.run) else {
+                    return [Some(blocker), None];
+                };
+                let concurrent = concurrent_tool.then(|| blocker.clone());
                 blocker.kind = RestartBlockerKind::ShellRunning;
                 blocker.uninterruptible_tool = Some(UninterruptibleTool::new(
                     job.call_id.as_deref(),
                     "shell",
                     Some(job.identity.id()),
                 ));
-            }
-        }
-        blockers
+                [Some(blocker), concurrent]
+            })
+            .flatten()
+            .collect()
     }
 }
 
