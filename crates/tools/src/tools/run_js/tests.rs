@@ -515,6 +515,59 @@ async fn a_worker_that_is_gone_after_the_time_limit_is_reported_as_a_timeout() {
 }
 
 #[tokio::test]
+async fn physical_window_worker_failure() {
+    let (first, last) = ("orchard-", "water level");
+    let value = [first, last].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "physical_window_worker_failure",
+        &value,
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("diagnostic");
+    let rest = [
+        " ordinary stderr",
+        &" ".repeat(4096 - last.len() - " ordinary stderr".len()),
+    ]
+    .concat();
+    std::fs::write(&input, [&"x".repeat(8192), " ", &value, &rest].concat()).unwrap();
+    let script = format!("cat '{}' >&2\nexit 1", input.display());
+    let result = run(&script, ScriptHost::new(Behavior::Exclusive), "x", 60_000).await;
+    assert!(result.is_error, "worker failure was not reported");
+    assert!(
+        !result.content.contains(last),
+        "worker failure contains fragment"
+    );
+    assert!(
+        result.content.contains("ordinary stderr"),
+        "ordinary suffix lost"
+    );
+    assert!(
+        result.content.contains("(worker stderr:  ordinary stderr)"),
+        "projection exposed interior spaces that were trimmed again"
+    );
+    assert!(
+        result.has_agent_redactions(),
+        "worker failure did not note projection"
+    );
+    let detail = &result.detail.unwrap()["run_js"];
+    assert!(detail["layout"]["bytes"].as_u64() == Some(result.content.len() as u64));
+    let script = format!(
+        "cat '{}' >&2\nprintf '%s\\n' '{{\"type\":\"done\",\"value\":null}}'",
+        input.display(),
+    );
+    let success = run(&script, ScriptHost::new(Behavior::Exclusive), "x", 60_000).await;
+    assert!(!success.is_error, "successful worker did not complete");
+    assert!(
+        !success.content.contains("worker stderr"),
+        "success adopted stderr"
+    );
+    assert!(!success.has_agent_redactions(), "unadopted stderr notified");
+}
+
+#[tokio::test]
 async fn a_shell_command_running_when_the_program_ends_is_named_as_cut_off() {
     // The program starts a long command and finishes without waiting for it.
     let script = format!(

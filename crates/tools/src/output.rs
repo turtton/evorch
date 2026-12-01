@@ -28,6 +28,10 @@ const MARKER: &str = "\n[Output artifact: ";
 const RESULT_BYTES: usize = PREVIEW_BYTES + 2048;
 const RESULT_LINES: usize = PREVIEW_LINES + 8;
 
+#[cfg(test)]
+#[path = "output_physical_tests.rs"]
+mod physical_tests;
+
 pub(crate) fn artifact_path(result: &ToolResult) -> Option<&str> {
     result
         .detail
@@ -38,18 +42,35 @@ pub(crate) fn artifact_path(result: &ToolResult) -> Option<&str> {
 }
 
 /// Keeps an initial bounded artifact and a bounded tail while draining all bytes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Capture {
     pub(crate) bytes: u64,
     prefix: Vec<u8>,
     tail: Vec<u8>,
+    overlap: Vec<u8>,
+    context_limit: usize,
+}
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            prefix: Vec::new(),
+            tail: Vec::new(),
+            overlap: Vec::new(),
+            context_limit: SecretRedactor::from_env()
+                .max_credential_len()
+                .saturating_add(4),
+        }
+    }
 }
 impl Capture {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.bytes = self.bytes.saturating_add(bytes.len() as u64);
         let available = CAPTURE_BYTES.saturating_sub(self.prefix.len());
-        self.prefix
-            .extend_from_slice(&bytes[..bytes.len().min(available)]);
+        let keep = bytes.len().min(available);
+        self.prefix.extend_from_slice(&bytes[..keep]);
+        let context = (bytes.len() - keep).min(self.context_limit - self.overlap.len());
+        self.overlap.extend_from_slice(&bytes[keep..keep + context]);
         if bytes.len() >= PREVIEW_BYTES {
             self.tail.clear();
             self.tail
@@ -69,6 +90,7 @@ impl Capture {
         }
         let before = self.bytes;
         self.push(&other.prefix);
+        self.push(&other.overlap);
         self.bytes = before.saturating_add(other.bytes);
         if other.bytes > other.prefix.len() as u64 {
             self.tail.clone_from(&other.tail);
@@ -87,7 +109,21 @@ impl Capture {
         let truncated = self.bytes > self.prefix.len() as u64;
         let large = truncated || text.len() > PREVIEW_BYTES || text.lines().count() > PREVIEW_LINES;
         let redactor = SecretRedactor::from_env();
-        let safe = redactor.redact(&text);
+        let projected = truncated.then(|| {
+            secret_guard::project_window(
+                &redactor,
+                "",
+                &text,
+                &String::from_utf8_lossy(&self.overlap),
+            )
+        });
+        let safe = match &projected {
+            Some(safe) => secret_guard::RedactedText {
+                text: safe.text.clone(),
+                count: safe.replacements,
+            },
+            None => redactor.redact(&text),
+        };
         if !large {
             let mut result = ToolResult::success(safe.text);
             result.note_agent_redactions(safe.count > 0);
@@ -97,7 +133,11 @@ impl Capture {
             source.and_then(|source| source.redacted_structured_text(&redactor, false));
         let (input, earlier, omitted) = match &structured {
             Some((text, count, omitted)) => (text.as_str(), *count, *omitted),
-            None => (safe.text.as_str(), safe.count, false),
+            None => (
+                safe.text.as_str(),
+                safe.count,
+                projected.as_ref().is_some_and(|p| p.omitted),
+            ),
         };
         let end = input.floor_char_boundary(input.len().min(CAPTURE_BYTES));
         let checked = crate::result::redact_agent_text(&redactor, &input[..end]);
@@ -148,6 +188,45 @@ impl Capture {
         });
         (live, agent)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn physical_window_capture_artifact() {
+    let (first, last) = ("orchard-", "thermometer");
+    let value = [first, last].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "physical_window_capture_artifact",
+        &value,
+    ) {
+        return;
+    }
+    let padding = "x".repeat(CAPTURE_BYTES - first.len() - 1);
+    let mut capture = Capture::default();
+    capture.push(padding.as_bytes());
+    capture.push(b" ");
+    capture.push(first.as_bytes());
+    capture.push(last.as_bytes());
+    let started = Instant::now();
+    let result = capture.finish();
+    eprintln!("capture finish: {} ms", started.elapsed().as_millis());
+    let path = artifact_path(&result).expect("capture artifact");
+    let saved = std::fs::read(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        !saved.ends_with(first.as_bytes()),
+        "artifact ends with fragment"
+    );
+    assert!(!result.content.contains(first), "preview contains fragment");
+    assert!(
+        result.has_agent_redactions(),
+        "capture did not note projection"
+    );
+    let detail = &result.detail.unwrap()["output_artifact"];
+    assert!(detail["original_bytes"].as_u64() == Some((CAPTURE_BYTES + last.len()) as u64));
+    assert!(detail["saved_bytes"].as_u64() == Some(saved.len() as u64));
+    assert!(detail["complete"].as_bool() == Some(false));
 }
 
 #[cfg(test)]

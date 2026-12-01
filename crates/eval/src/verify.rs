@@ -156,29 +156,65 @@ async fn cancelled(cancel: Option<&CancelSignal>) {
 }
 
 /// The last `TAIL_BYTES` of a stream, marking that earlier output was dropped.
-#[derive(Default)]
 struct Tail {
     bytes: VecDeque<u8>,
     dropped: bool,
+    redactor: secret_guard::SecretRedactor,
+    limit: usize,
+}
+
+impl Default for Tail {
+    fn default() -> Self {
+        let redactor = secret_guard::SecretRedactor::from_env();
+        let limit = TAIL_BYTES
+            .saturating_add(redactor.max_credential_len())
+            .saturating_add(4);
+        Self {
+            bytes: VecDeque::new(),
+            dropped: false,
+            redactor,
+            limit,
+        }
+    }
 }
 
 impl Tail {
     fn push(&mut self, chunk: &[u8]) {
-        self.bytes.extend(chunk);
-        let excess = self.bytes.len().saturating_sub(TAIL_BYTES);
-        if excess > 0 {
+        let excess = self
+            .bytes
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(self.limit);
+        self.dropped |= excess > 0;
+        if chunk.len() >= self.limit {
+            self.bytes.clear();
+            self.bytes.extend(&chunk[chunk.len() - self.limit..]);
+        } else {
             self.bytes.drain(..excess);
-            self.dropped = true;
+            self.bytes.extend(chunk);
         }
     }
 
     fn text(&self) -> String {
         let bytes: Vec<u8> = self.bytes.iter().copied().collect();
-        let text = String::from_utf8_lossy(&bytes);
-        if self.dropped {
+        let start = bytes.len().saturating_sub(TAIL_BYTES);
+        let text = String::from_utf8_lossy(&bytes[start..]);
+        let left = String::from_utf8_lossy(&bytes[..start]);
+        let safe = secret_guard::project_window_with_origin(
+            &self.redactor,
+            &left,
+            &text,
+            "",
+            !self.dropped,
+        );
+        let start_safe = safe
+            .text
+            .ceil_char_boundary(safe.text.len().saturating_sub(TAIL_BYTES.max(text.len())));
+        let text = &safe.text[start_safe..];
+        if self.dropped || start > 0 {
             format!("[earlier output omitted]\n{text}")
         } else {
-            text.into_owned()
+            text.to_owned()
         }
     }
 }
@@ -214,6 +250,103 @@ mod tests {
             None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn physical_window_verification_tails() {
+        let (first, last) = ("orchard-", "barometer");
+        let value = [first, last].concat();
+        const CHILD: &str = "EVORCH_TEST_VERIFY_WINDOW_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::physical_window_verification_tails"),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OPENAI_API_KEY", &value)
+                .status()
+                .unwrap();
+            assert!(status.success(), "configured subprocess failed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = " ordinary output\n";
+        let rest = "y".repeat(TAIL_BYTES - last.len() - ordinary.len());
+        let split_value = [&"x".repeat(TAIL_BYTES), " ", &value, ordinary, &rest].concat();
+        std::fs::write(dir.path().join("both"), split_value).unwrap();
+        let verification = run(
+            &DirectSandbox::new_unchecked(),
+            "cat both; cat both >&2",
+            dir.path(),
+            vec![],
+            DEFAULT_TIMEOUT,
+            None,
+        )
+        .await;
+        assert!(
+            verification.passed && !verification.timed_out,
+            "verification did not pass"
+        );
+        for text in [&verification.stdout_tail, &verification.stderr_tail] {
+            assert!(!text.contains(last), "verification tail contains fragment");
+            assert!(
+                text.starts_with("[earlier output omitted]\n"),
+                "missing cap notice"
+            );
+            assert!(text.contains(ordinary), "ordinary suffix lost");
+        }
+        std::fs::write(dir.path().join("out"), first).unwrap();
+        std::fs::write(dir.path().join("err"), last).unwrap();
+        let split_streams = run(
+            &DirectSandbox::new_unchecked(),
+            "cat out; cat err >&2",
+            dir.path(),
+            vec![],
+            DEFAULT_TIMEOUT,
+            None,
+        )
+        .await;
+        assert!(
+            split_streams.passed
+                && split_streams.stdout_tail == first
+                && split_streams.stderr_tail == last,
+            "independent stdout and stderr were joined for detection"
+        );
+    }
+
+    #[test]
+    fn physical_window_tail_preserves_lossy_decoder_and_memory_bound() {
+        for length in [TAIL_BYTES - 1, TAIL_BYTES, TAIL_BYTES + 1, TAIL_BYTES * 5] {
+            let mut bytes = vec![b'x'; length];
+            bytes[length - 2] = 0xff;
+            for chunk_size in [1, 8192, bytes.len()] {
+                let mut tail = Tail::default();
+                for chunk in bytes.chunks(chunk_size) {
+                    tail.push(chunk);
+                    assert!(
+                        tail.bytes.len() <= tail.limit,
+                        "verification context exceeded bound"
+                    );
+                    assert!(
+                        tail.bytes.capacity() <= tail.limit.next_power_of_two(),
+                        "verification allocation grew with the input chunk"
+                    );
+                }
+                let raw = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(TAIL_BYTES)..]);
+                let expected = if length > TAIL_BYTES {
+                    format!("[earlier output omitted]\n{raw}")
+                } else {
+                    raw.into_owned()
+                };
+                assert!(
+                    tail.text() == expected,
+                    "non-secret verification tail changed"
+                );
+            }
+        }
     }
 
     #[tokio::test]

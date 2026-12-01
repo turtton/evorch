@@ -17,7 +17,10 @@ pub mod mcp;
 pub mod network_guard;
 pub mod origin;
 pub mod output;
+mod output_context;
 mod path_args;
+#[cfg(test)]
+mod physical_window_tests;
 pub mod post_edit;
 pub mod result;
 pub mod sanitize;

@@ -378,7 +378,7 @@ impl Dir {
     }
 
     /// Up to `max_bytes` from the end of a text file, from a character boundary.
-    pub(super) fn read_text_tail(&self, name: &str, max_bytes: u64) -> Artifact<String> {
+    pub(super) fn read_text_tail(&self, name: &str, max_bytes: u64) -> Artifact<(String, bool)> {
         let path = self.join(name);
         self.open_regular(name).and_then(|(mut file, length)| {
             let start = length.saturating_sub(max_bytes);
@@ -396,7 +396,7 @@ impl Dir {
             } else {
                 &text
             };
-            Artifact::Present(text.to_owned())
+            Artifact::Present((text.to_owned(), start == 0))
         })
     }
 

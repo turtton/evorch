@@ -65,6 +65,19 @@ pub fn project_window(
     display: &str,
     right: &str,
 ) -> FixedPointText {
+    project_window_with_origin(redactor, left, display, right, true)
+}
+
+/// As [`project_window`], but a physical left cut may have lost the parity of
+/// an initial backslash run. Conservatively omit that ambiguous window.
+pub fn project_window_with_origin(
+    redactor: &SecretRedactor,
+    left: &str,
+    display: &str,
+    right: &str,
+    starts_at_origin: bool,
+) -> FixedPointText {
+    let original_left = left;
     let Some((left, right)) = bounded_context(left, right, redactor.max_credential_len()) else {
         return FixedPointText {
             text: omission_text(redactor),
@@ -72,6 +85,18 @@ pub fn project_window(
             omitted: true,
         };
     };
+    let unknown_initial_run = !starts_at_origin
+        && original_left[..original_left.len() - left.len()]
+            .bytes()
+            .all(|byte| byte == b'\\')
+        && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\')));
+    if unknown_initial_run {
+        return FixedPointText {
+            text: omission_text(redactor),
+            replacements: 0,
+            omitted: true,
+        };
+    }
     if left.is_empty() && right.is_empty() {
         return redact_text_to_fixed_point(redactor, display);
     }

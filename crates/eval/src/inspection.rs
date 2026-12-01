@@ -940,7 +940,9 @@ fn stderr_tail(group_dir: &Dir, recorded: &Path, problems: &mut Vec<ArtifactProb
         return String::new();
     };
     match group_dir.read_text_tail(name, STDERR_BYTES) {
-        Artifact::Present(text) => crate::safe::trimmed_tail(&text, STDERR_CHARS),
+        Artifact::Present((text, starts_at_origin)) => {
+            crate::safe::trimmed_tail_with_origin(&text, STDERR_CHARS, starts_at_origin)
+        }
         Artifact::Missing => String::new(),
         Artifact::Problem(problem) => {
             problems.push(problem);

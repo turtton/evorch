@@ -288,7 +288,7 @@ impl std::fmt::Debug for WorkerLauncher {
 pub struct WorkerConnection {
     reader: Option<BufReader<ChildStdout>>,
     writer: Option<ChildStdin>,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_tail: Arc<Mutex<crate::output_context::Context>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     session: Option<OwnedSession>,
     _keep_alive: Vec<Box<dyn std::any::Any + Send + Sync>>,
@@ -319,7 +319,38 @@ impl WorkerConnection {
             .stderr_tail
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        String::from_utf8_lossy(&tail).into_owned()
+        let start = tail.bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+        String::from_utf8_lossy(&tail.bytes[start..]).into_owned()
+    }
+
+    /// The old independently decoded display, with detection-only left context.
+    pub(crate) fn stderr_display(&self) -> secret_guard::FixedPointText {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = tail.bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+        let raw = String::from_utf8_lossy(&tail.bytes[start..]);
+        let left = String::from_utf8_lossy(&tail.bytes[..start]);
+        let leading = raw.trim_start();
+        let display = leading.trim_end();
+        if display.is_empty() {
+            return secret_guard::FixedPointText {
+                text: String::new(),
+                replacements: 0,
+                omitted: false,
+            };
+        }
+        let trim_start = raw.len() - leading.len();
+        let trim_end = trim_start + display.len();
+        let left = [left.as_ref(), &raw[..trim_start]].concat();
+        secret_guard::project_window_with_origin(
+            &secret_guard::SecretRedactor::from_env(),
+            &left,
+            display,
+            &raw[trim_end..],
+            !tail.dropped,
+        )
     }
 }
 
@@ -348,7 +379,10 @@ impl Spawned {
         let writer = ChildStdin::from_std(self.stdin).map_err(describe)?;
         let reader = BufReader::new(ChildStdout::from_std(self.stdout).map_err(describe)?);
         let mut stderr = ChildStderr::from_std(self.stderr).map_err(describe)?;
-        let stderr_tail = Arc::<Mutex<Vec<u8>>>::default();
+        let limit = STDERR_TAIL_BYTES
+            .saturating_add(secret_guard::SecretRedactor::from_env().max_credential_len())
+            .saturating_add(4);
+        let stderr_tail = Arc::new(Mutex::new(crate::output_context::Context::new(limit)));
         let tail = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
@@ -360,9 +394,7 @@ impl Spawned {
                 let mut tail = tail
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tail.extend_from_slice(&buffer[..read]);
-                let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
-                tail.drain(..excess);
+                tail.push(&buffer[..read]);
             }
         });
         Ok(WorkerConnection {
