@@ -126,6 +126,36 @@ async fn non_handoff_output_attachment_catalog_restart_keeps_history_and_reuses_
 }
 
 pub(super) async fn non_handoff_schema_case(review_of: bool) {
+    if review_of {
+        non_handoff_schema_case_with(
+            || wait_schema::PredecessorCatalog {
+                review_of: true,
+                ..Default::default()
+            },
+            super::review_of_schema::old_tools,
+            super::review_of_schema::assert_transition,
+        )
+        .await;
+    } else {
+        non_handoff_schema_case_with(
+            || wait_schema::PredecessorCatalog {
+                output_attachments: true,
+                ..Default::default()
+            },
+            old_tools,
+            assert_transition,
+        )
+        .await;
+    }
+}
+
+/// A non-handoff restart onto a build whose delegate schema changed: one tools-only boundary,
+/// and the next request reuses the new prefix.
+pub(super) async fn non_handoff_schema_case_with(
+    predecessor_catalog: fn() -> wait_schema::PredecessorCatalog,
+    before: fn(&[ToolSpec]) -> Vec<ToolSpec>,
+    verify: fn(Wire, &[Value], usize, &[ToolSpec], &[ToolSpec]),
+) {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
             wire,
@@ -149,11 +179,7 @@ pub(super) async fn non_handoff_schema_case(review_of: bool) {
             ..Default::default()
         };
         let db = storage::Storage::open(config.clone()).unwrap();
-        let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-            output_attachments: !review_of,
-            review_of,
-            ..Default::default()
-        });
+        let predecessor = Arc::new(predecessor_catalog());
         let (old, _model, mut receiver) = process_with_catalog(
             &h,
             &current,
@@ -178,16 +204,6 @@ pub(super) async fn non_handoff_schema_case(review_of: bool) {
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let before = if review_of {
-            super::review_of_schema::old_tools
-        } else {
-            old_tools
-        };
-        let verify = if review_of {
-            super::review_of_schema::assert_transition
-        } else {
-            assert_transition
-        };
         let old_catalog = before(&predecessor.successor_tools.lock().unwrap());
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));

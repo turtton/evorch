@@ -169,7 +169,7 @@ define_categories! {
         role: "reviewer",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "review a plan before implementation, including design boundaries, performance premises and acceptance criteria; for an approved plan returns the agreed design constraints.",
+            guidance: "review a plan before implementation, including design boundaries, performance premises and acceptance criteria; returns approve, conditional approval or send back, with the final design constraints unless sent back.",
         },
         overlay_preset: "category-plan-review",
         overlay_body: include_str!("../assets/presets/category-plan-review.md"),
@@ -179,7 +179,7 @@ define_categories! {
         role: "advisor",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "clarify tensions between requirements, ways to scope the work, missing acceptance criteria, or several ways to extend the request; an extension is not a requirement until the user adopts it, and what the user wants is for the user to say.",
+            guidance: "clarify tensions between requirements, ways to scope the work, how an acceptance criterion should be read, missing acceptance criteria, or several ways to extend the request; an extension is not a requirement until the user adopts it, and what the user wants is for the user to say.",
         },
         overlay_preset: "category-requirements",
         overlay_body: include_str!("../assets/presets/category-requirements.md"),
@@ -189,7 +189,7 @@ define_categories! {
         role: "advisor",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "lower cost, latency or complexity while keeping the constraints, tell cause hypotheses apart by the next check to run, or compare technical reasons a fix does not converge; the working role runs the checks, not the Advisor.",
+            guidance: "lower cost, latency or complexity while keeping the constraints, tell cause hypotheses apart by the next check to run, or compare technical reasons a fix does not converge or a review finding and the fix disagree; the working role runs the checks, not the Advisor.",
         },
         overlay_preset: "category-optimization",
         overlay_body: include_str!("../assets/presets/category-optimization.md"),

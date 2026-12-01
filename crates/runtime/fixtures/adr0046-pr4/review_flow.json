@@ -1,0 +1,108 @@
+[
+  {
+    "id": "plan-approve",
+    "stage": "plan",
+    "reviewer_verdict": "**Approve**\nReviewed run_id run-plan-1, output_ref out-v1-sha256:0000000000000000000000000000000000000000000000000000000000000001.\n\nFinal constraint list:\n- C1 | scope: delegate | constraint: the reviewer branch does not repeat the verdicts | basis: plan section 2 | verify: schema test",
+    "reviewer_constraints": ["C1"],
+    "passed_to_worker": ["C1"],
+    "passed_to_final_reviewer": ["C1"],
+    "new_reviewer_started": false,
+    "parent_action": "attach_plan_and_reviewer_list_to_worker",
+    "prompt_rules": ["引き渡し（承認と、条件反映後の条件付き承認で共通）", "Worker と実装後の最終 Reviewer の両方に添付する"]
+  },
+  {
+    "id": "plan-conditional-all-reflected",
+    "stage": "plan",
+    "reviewer_verdict": "**Conditional approval**\nConditions:\n- K1 | change: add entry X to the verification column | where to check: section 4, row X\n- K2 | change: name test Y | where to check: section 5\n\nFinal constraint list (applies once K1 and K2 are reflected):\n- C1 | scope: entry X | constraint: covered by test Y | basis: plan section 4 | verify: test Y",
+    "conditions": ["K1", "K2"],
+    "reflected": ["K1", "K2"],
+    "unreflected": [],
+    "out_of_condition_changes": false,
+    "reviewer_constraints": ["C1"],
+    "passed_to_worker": ["C1"],
+    "passed_to_final_reviewer": ["C1"],
+    "new_reviewer_started": false,
+    "parent_action": "attach_revised_plan_and_reviewer_list_to_worker",
+    "prompt_rules": ["条件付きでは、反映を確認した新版の output_ref を使う", "全条件の反映を事実として照合できたときだけ引き渡す", "この照合に新しい Reviewer は起動しない", "追加・緩和・言い換え"]
+  },
+  {
+    "id": "plan-conditional-unreflected",
+    "stage": "plan",
+    "reviewer_verdict": "**Conditional approval**\nConditions:\n- K1 | change: add entry X | where to check: section 4\n- K2 | change: name test Y | where to check: section 5\n\nFinal constraint list (applies once K1 and K2 are reflected):\n- C1 | scope: entry X | constraint: covered by test Y | basis: plan section 4 | verify: test Y",
+    "conditions": ["K1", "K2"],
+    "reflected": ["K1"],
+    "unreflected": ["K2"],
+    "out_of_condition_changes": false,
+    "reviewer_constraints": ["C1"],
+    "passed_to_worker": [],
+    "passed_to_final_reviewer": [],
+    "new_reviewer_started": false,
+    "parent_action": "withhold_from_worker",
+    "prompt_rules": ["未反映なら Worker に渡さない"]
+  },
+  {
+    "id": "plan-conditional-needs-new-decision",
+    "stage": "plan",
+    "reviewer_verdict": "**Conditional approval**\nConditions:\n- K1 | change: add entry X | where to check: section 4\n\nFinal constraint list (applies once K1 is reflected):\n- C1 | scope: entry X | constraint: covered | basis: plan section 4 | verify: test",
+    "conditions": ["K1"],
+    "reflected": ["K1"],
+    "unreflected": [],
+    "out_of_condition_changes": true,
+    "reviewer_constraints": ["C1"],
+    "passed_to_worker": [],
+    "passed_to_final_reviewer": [],
+    "new_reviewer_started": true,
+    "parent_action": "independent_rereview_with_new_reviewer",
+    "prompt_rules": ["条件外の変更・曖昧さ・条件同士の矛盾が出たら、改訂版を新しい Reviewer に添付して独立に再審査させる"]
+  },
+  {
+    "id": "plan-send-back",
+    "stage": "plan",
+    "reviewer_verdict": "**Send back**\nReasons: the boundary of the affected entries is a design choice that is still open.\nTo decide: which entries are in scope.",
+    "reviewer_constraints": [],
+    "passed_to_worker": [],
+    "passed_to_final_reviewer": [],
+    "new_reviewer_started": false,
+    "parent_action": "replan_then_independent_review",
+    "prompt_rules": ["差し戻し: Planner に再計画させ、改訂版を新しい Reviewer に添付する", "承認または条件の充足まで実装に着手しない"]
+  },
+  {
+    "id": "final-r1-pass",
+    "stage": "final",
+    "events": [
+      { "event": "verdict", "stage": "plan", "reviewer": "run-plan-review-1", "round": 1, "result": "conditional" },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 1, "delivery": 1, "result": "pass" }
+    ],
+    "outs": 0,
+    "parent_action": "finish",
+    "prompt_rules": ["計画審査の判定は数えず"]
+  },
+  {
+    "id": "final-r2-fail-consult",
+    "stage": "final",
+    "events": [
+      { "event": "verdict", "stage": "plan", "reviewer": "run-plan-review-1", "round": 1, "result": "send_back" },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 1, "delivery": 1, "result": "fail", "musts": 3 },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 1, "delivery": 2, "result": "fail", "musts": 3 },
+      { "event": "ci_pending_notice" },
+      { "event": "model_failure", "reviewer": "run-review-x" },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 2, "delivery": 1, "result": "fail", "musts": 1 }
+    ],
+    "outs": 2,
+    "parent_action": "consult_advisor_before_fix",
+    "prompt_rules": ["不合格の判定は must の数によらず 1 アウト", "最終レビューの R2 不合格後（同じ must か別の must かを問わず、次の修正を発注する前）", "Advisor に相談したら、その結果を踏まえて最終修正へ進むか範囲・要件をユーザーに戻すかを決める", "同じ判定の再配送を二重に数えない"]
+  },
+  {
+    "id": "final-r3-fail-stop",
+    "stage": "final",
+    "events": [
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 1, "delivery": 1, "result": "fail", "musts": 1 },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 2, "delivery": 1, "result": "fail", "musts": 1 },
+      { "event": "advisor_consultation", "advisor": "run-advisor-1" },
+      { "event": "verdict", "stage": "final", "reviewer": "run-review-1", "round": 3, "delivery": 1, "result": "fail", "musts": 2 }
+    ],
+    "outs": 3,
+    "parent_action": "stop_unaccepted_report_to_user",
+    "prompt_rules": ["3 回目も不合格なら未受入で止め", "次のラウンドを自動で始めない"]
+  }
+]
