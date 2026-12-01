@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -13,19 +14,49 @@ use product::Child;
 #[path = "runner_cleanup.rs"]
 mod runner_cleanup;
 
-/// The composition worker creates fixture data directly under the host's scratch
-/// parent. Its ownership root is unique to this test run, so remove that exact
-/// fixed parent after the worker (and any successor) has exited.
-struct ScratchParentCleanup(PathBuf);
+/// Avoid recursively deleting shared fixed roots after a digest collision or marker change.
+struct ScratchParentCleanup {
+    parent: Option<PathBuf>,
+    owner_uid: u32,
+}
 
 impl ScratchParentCleanup {
     fn for_ownership_root(root: &Path) -> std::io::Result<Self> {
+        let owner_uid = std::fs::symlink_metadata(root)?.uid();
         let scratch = runtime::scratch::ThreadScratch::for_ownership_root(root)?;
-        Ok(Self(scratch.parent().to_path_buf()))
+        Ok(Self::register(scratch.parent(), owner_uid))
+    }
+
+    fn register(parent: &Path, owner_uid: u32) -> Self {
+        let parent = match std::fs::symlink_metadata(parent) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(parent.to_path_buf())
+            }
+            _ => None,
+        };
+        Self { parent, owner_uid }
     }
 
     fn clean(&self) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(&self.0) {
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        let metadata = match std::fs::symlink_metadata(parent) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_dir() || metadata.uid() != self.owner_uid {
+            return Ok(());
+        }
+        for marker in [".owner", ".evorch-scratch.json"] {
+            match std::fs::symlink_metadata(parent.join(marker)) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match std::fs::remove_dir_all(parent) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -35,10 +66,10 @@ impl ScratchParentCleanup {
 
 impl Drop for ScratchParentCleanup {
     fn drop(&mut self) {
-        if let Err(error) = self.clean() {
+        if let (Some(parent), Err(error)) = (&self.parent, self.clean()) {
             eprintln!(
                 "failed to clean composition scratch parent {}: {error}",
-                self.0.display()
+                parent.display()
             );
         }
     }

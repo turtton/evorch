@@ -1,18 +1,49 @@
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
-/// Bootstrap uses a fixed scratch parent derived from the test's temporary
-/// ownership root. Tests that write fixture files directly must remove that
-/// parent once the host has shut down.
-struct ScratchParentCleanup(std::path::PathBuf);
+/// Avoid recursively deleting shared fixed roots after a digest collision or marker change.
+struct ScratchParentCleanup {
+    parent: Option<std::path::PathBuf>,
+    owner_uid: u32,
+}
 
 impl ScratchParentCleanup {
     fn for_ownership_root(root: &std::path::Path) -> Self {
+        let owner_uid = std::fs::symlink_metadata(root).unwrap().uid();
         let scratch = runtime::scratch::ThreadScratch::for_ownership_root(root).unwrap();
-        Self(scratch.parent().to_path_buf())
+        Self::register(scratch.parent(), owner_uid)
+    }
+
+    fn register(parent: &std::path::Path, owner_uid: u32) -> Self {
+        let parent = match std::fs::symlink_metadata(parent) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(parent.to_path_buf())
+            }
+            _ => None,
+        };
+        Self { parent, owner_uid }
     }
 
     fn clean(&self) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(&self.0) {
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        let metadata = match std::fs::symlink_metadata(parent) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_dir() || metadata.uid() != self.owner_uid {
+            return Ok(());
+        }
+        for marker in [".owner", ".evorch-scratch.json"] {
+            match std::fs::symlink_metadata(parent.join(marker)) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match std::fs::remove_dir_all(parent) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -22,13 +53,28 @@ impl ScratchParentCleanup {
 
 impl Drop for ScratchParentCleanup {
     fn drop(&mut self) {
-        if let Err(error) = self.clean() {
+        if let (Some(parent), Err(error)) = (&self.parent, self.clean()) {
             eprintln!(
                 "failed to clean bootstrap test scratch parent {}: {error}",
-                self.0.display()
+                parent.display()
             );
         }
     }
+}
+
+#[test]
+fn scratch_parent_cleanup_leaves_a_preexisting_directory_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("scratch-parent");
+    std::fs::create_dir(&parent).unwrap();
+    let sentinel = parent.join("keep");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let owner_uid = std::fs::symlink_metadata(root.path()).unwrap().uid();
+
+    let cleanup = ScratchParentCleanup::register(&parent, owner_uid);
+    cleanup.clean().unwrap();
+
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
 }
 
 #[test]
