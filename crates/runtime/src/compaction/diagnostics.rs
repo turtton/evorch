@@ -105,22 +105,32 @@ fn block_tokens(block: &ContentBlock) -> u64 {
 pub(crate) struct BoundaryCompactions {
     /// Estimated tokens before and after each commit at this boundary.
     committed: Vec<(u64, u64)>,
-    /// Why the latest attempt did not run or commit.
+    /// Why the latest attempt at this boundary did not run or commit; kept apart from the
+    /// commits so that either order of attempts is reported.
     not_run: Option<String>,
 }
 
 impl BoundaryCompactions {
     pub(crate) fn observe(&mut self, result: &Result<CompactionOutcome, CompactionError>) {
         match result {
-            Ok(outcome) => {
-                self.committed.push((
-                    outcome.estimated_tokens_before,
-                    outcome.estimated_tokens_after,
-                ));
-                self.not_run = None;
-            }
-            Err(error) => self.not_run = Some(error.to_string()),
+            Ok(outcome) => self.committed.push((
+                outcome.estimated_tokens_before,
+                outcome.estimated_tokens_after,
+            )),
+            Err(error) => self.not_run = Some(safe_description(error)),
         }
+    }
+}
+
+/// Variants that carry free text (provider or I/O errors) are named, not quoted: the
+/// stop reason and its stored diagnostic must never echo content.
+fn safe_description(error: &CompactionError) -> String {
+    match error {
+        CompactionError::SummarizeFailed(_) => {
+            "compaction summary failed (see the CompactionFailed diagnostic)".to_owned()
+        }
+        CompactionError::PrepareFailed(_) => "cannot prepare durable context boundary".to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -312,5 +322,62 @@ mod tests {
 
         assert!(reason.contains("compaction did not run: not attempted at this boundary"));
         assert!(!reason.contains("committed"));
+    }
+
+    // Given: an attempt that did not run, then one that commits, and still no fit
+    // When: the stop is described / Then: both the refusal and the commit are written
+    #[test]
+    fn exhaustion_keeps_an_earlier_refusal_after_a_later_commit() {
+        let mut boundary = BoundaryCompactions::default();
+        boundary.observe(&Err(CompactionError::Cooldown));
+        boundary.observe(&Ok(CompactionOutcome {
+            estimated_tokens_before: 300,
+            estimated_tokens_after: 250,
+            compacted_range: (2, 5),
+            checkpoint_id: "ckpt".into(),
+            summary: "summary text".into(),
+            still_above_threshold: true,
+        }));
+
+        let reason = exhausted_reason(
+            250,
+            200,
+            EstimateBasis::SerializedBytes,
+            &boundary,
+            &ContextBreakdown::default(),
+        );
+
+        assert!(
+            reason.contains("still too large: 300 -> 250 tokens"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("compaction did not run or commit: compaction cooldown is active"),
+            "{reason}"
+        );
+    }
+
+    // Given: refusals that carry provider or I/O text / When: the stop is described
+    // Then: the text is not echoed
+    #[test]
+    fn exhaustion_never_echoes_free_text_of_a_failure() {
+        for error in [
+            CompactionError::SummarizeFailed("provider said SECRET-BODY".into()),
+            CompactionError::PrepareFailed("disk path SECRET-BODY".into()),
+        ] {
+            let mut boundary = BoundaryCompactions::default();
+            boundary.observe(&Err(error));
+
+            let reason = exhausted_reason(
+                250,
+                200,
+                EstimateBasis::SerializedBytes,
+                &boundary,
+                &ContextBreakdown::default(),
+            );
+
+            assert!(reason.contains("did not run or commit: "), "{reason}");
+            assert!(!reason.contains("SECRET-BODY"), "{reason}");
+        }
     }
 }

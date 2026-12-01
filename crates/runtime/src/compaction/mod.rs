@@ -131,9 +131,9 @@ pub(crate) async fn compact_now(
             if error == CompactionError::NothingToCompact {
                 // Automatic compaction is retried at every boundary while the context
                 // stays above the threshold; report it once until a compaction commits.
-                let repeated = reason == CompactionReason::Automatic
-                    && state.compaction.nothing_to_compact_reported;
-                if !repeated {
+                if reason != CompactionReason::Automatic {
+                    diagnostics::emit_nothing_to_compact(state, reason);
+                } else if !state.compaction.nothing_to_compact_reported {
                     state.compaction.nothing_to_compact_reported = true;
                     diagnostics::emit_nothing_to_compact(state, reason);
                 }
@@ -929,7 +929,6 @@ fn committed_context(state: &mut LoopState, events: Vec<Event>) -> Vec<String> {
     }
     state.last_usage = None;
     state.compaction.last_usage_estimated_tokens = None;
-    state.compaction.nothing_to_compact_reported = false;
     let mut published = Vec::new();
     for event in events {
         let operation = match &event.kind {

@@ -3000,7 +3000,7 @@ async fn compaction_restarts_cache_keeping(
     catalog_capabilities: Option<Value>,
     reason: CompactionReason,
     keep_recent_tokens: u64,
-) -> (Harness, Vec<Event>) {
+) -> (Harness, Vec<Event>, RunId) {
     let review_storage = support::ReviewStorage::new();
     let automatic = reason == CompactionReason::Automatic;
     let old_reply =
@@ -3052,7 +3052,7 @@ async fn compaction_restarts_cache_keeping(
         EventKind::Compaction(CompactionEvent::Compacted {reason: actual, ..}) if *actual == reason)));
     verify_trace(&harness, run, &events, 1);
     model_tool_descriptions_cache::assert_overrides(&harness);
-    (harness, events)
+    (harness, events, run)
 }
 
 // Given: an automatic compaction whose keep target is smaller than the oversized last answer,
@@ -3061,27 +3061,44 @@ async fn compaction_restarts_cache_keeping(
 // follow-up stays outside the compacted range, and the next turns reuse the new wire prefix
 #[tokio::test]
 async fn automatic_fallback_compaction_replaces_history_once_then_warms_a_new_prefix() {
-    let (_harness, events) = compaction_restarts_cache_keeping(
-        Wire::ChatCompletions,
-        None,
-        CompactionReason::Automatic,
-        100,
-    )
-    .await;
+    for wire in [Wire::ChatCompletions, Wire::Responses] {
+        let (harness, events, run) =
+            compaction_restarts_cache_keeping(wire, None, CompactionReason::Automatic, 100).await;
 
-    let ranges: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::Compaction(CompactionEvent::Compacted {
-                compacted_range_start,
-                compacted_range_end,
-                ..
-            }) => Some((*compacted_range_start, *compacted_range_end)),
-            _ => None,
-        })
-        .collect();
-    // system, goal | read call, read result, oversized answer | follow-up
-    assert_eq!(ranges, vec![(2, 5)]);
+        let ranges: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Compaction(CompactionEvent::Compacted {
+                    compacted_range_start,
+                    compacted_range_end,
+                    ..
+                }) => Some((*compacted_range_start, *compacted_range_end)),
+                _ => None,
+            })
+            .collect();
+        // system, goal | read call, read result, oversized answer | follow-up
+        assert_eq!(ranges, vec![(2, 5)]);
+        if matches!(wire, Wire::Responses) {
+            // The Responses wire carries the run-derived affinity key: it is the same
+            // non-empty key before the compaction, on the replacement request and after it.
+            let requests: Vec<_> = harness
+                .mock
+                .recorded_requests()
+                .into_iter()
+                .filter(|request| request.path == wire.path())
+                .map(|request| request.body)
+                .filter(|body| !is_compaction_trigger_request(body))
+                .collect();
+            assert!(requests.len() >= 5, "{}", requests.len());
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(
+                    request["prompt_cache_key"],
+                    run.to_string(),
+                    "request {index}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
