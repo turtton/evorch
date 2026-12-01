@@ -48,8 +48,8 @@ arena と `evorch benchmark` はこの仕組みで置き換え、削除する。
   - **サンプルの保存**: thread を評価のサンプルとして固定する。
     固定したサンプルには、問題の記述（例:「reviewer が明らかな見落としを通した」）と、焦点を当てる role を付ける。
   - **評価の起動**: 対象のサンプル、candidate の overlay、回帰確認に使うサンプル、繰り返し回数を受け取る。
-    - 起動のたびに費用の見込みを示し、ユーザーの承認を得る。
-      見込みは、元 thread の費用（§9 の価格表で付け直した値）に実行回数を掛けて出す。
+    - 起動に承認は要らない。費用の見込みは Evaluator が会話でユーザーに伝える。
+      見込みは、元 thread の費用（§9 の価格表で付け直した値）に実行回数を掛けて出し、起動の結果に付く。
     - 評価は `evorch eval run` を別プロセスとして起動し、裏で走らせる。完了は通知で Evaluator に届く。
     - 実装（§11 の 5）では次のようにした。
       - CLI は GUI の実行ファイルと同じディレクトリの `evorch` を使い、なければ PATH から探す。どちらにもなければ、起動前に失敗として返す。
@@ -59,13 +59,13 @@ arena と `evorch benchmark` はこの仕組みで置き換え、削除する。
         通知先は、起動した run から親へ遡り、次に同じ会話の新しい run の中で、最初に見つかった生きている対話 run とする。通知はユーザー権限のない内部メッセージとして届き、待機中の run を起こす。どの run にも届かなくても、GUI の診断として表示する。
   - **report の参照**: 採点結果、費用、過程の分析を返す。
   - **構成の反映**: 採用すると決めた overlay を、設定の差分として示す。
-    ユーザーの承認を得てから、既存の設定保存処理で設定ファイルに書き込む。
+    設定への反映にはユーザーの承認が必要で、得てから、既存の設定保存処理で設定ファイルに書き込む。
     - 書き込めるのは、設定保存処理が扱う `agents` / `routing` と、既存の `role_profiles.<name>` の同じ節に限る。書き込んだあと、GUI は設定保存の後と同じように model を組み直す。
 - 相談の典型的な流れは次のとおり。
   1. ユーザーが、気になった thread の振る舞いを相談する。
   2. Evaluator が thread を特定して調査し、原因の仮説と、差し替える role の候補を示す。
   3. thread をサンプルとして固定し、candidate の overlay を作る。
-  4. 費用の見込みを示して承認を得たら、評価を起動する。
+  4. 評価を起動し（承認は要らない）、費用の見込みを会話で伝える。
   5. report を要約し、採用するかを相談する。採用するなら構成を反映する。
 
 ### 2. thread 開始時点の状態を記録する
@@ -244,7 +244,7 @@ subscription の provider は価格が付かないか、plan の 0 円になる�
 - 出力ディレクトリには、各実行の storage DB、diff、会話、指標、採点結果を残す。
   `evorch inspect` を出力側の DB に向けて使えるようにする。
 - GUI では、評価の進行と report を表示する。表示の詳細は後続で決める。
-  - 初版では新しいパネルを作らない。起動と反映の承認は既存の承認カード、完了は会話への通知と診断で示す。進行と report は Evaluator が `eval_report` で読む。
+  - 初版では新しいパネルを作らない。反映の承認は既存の承認カード、完了は会話への通知と診断で示す。進行と report は Evaluator が `eval_report` で読む。
 
 ### 11. 置き換えと削除
 
@@ -284,7 +284,7 @@ mock-openai と scripted model を使って、次を決定的にテストする�
 - 提示順を入れ替えた採点の集約
 - 価格表による費用の付け直しと「費用不完全」の判定、実行をまたいだ cache 共有の遮断
 - report の生成
-- Evaluator の tool（調査・サンプルの保存・起動前の承認・完了通知・構成の反映前の承認）
+- Evaluator の tool（調査・サンプルの保存・完了通知・構成の反映前の承認）
 
 実際の provider での評価は、利用者の手元で行う。
 
@@ -360,8 +360,8 @@ mock-openai と scripted model を使って、次を決定的にテストする�
   - 固定 builtin でない tool の説明
   - ある role のモデル設定と説明を同時に変える candidate
   - どの role にも届かない説明、wire に届かない説明
-- manifest の `pins` に、sample、common、candidate、設定、prompt preset の hash、承認 digest、build、設定上のモデルを固定する。run ごとに、実際に使ったモデルと、run が固定した説明の snapshot を `observed` に記録する。
-  - `eval_start` は thread ごとの digest を承認の前後で照合し、承認待ちの間に sample、overlay、設定、preset が変わっていたら再確認を求める。runner も `--approved-digest` と不一致なら実行せず、各 replay の前にも照合する。
+- manifest の `pins` に、sample、common、candidate、設定、prompt preset の hash、起動時の digest、build、設定上のモデルを固定する。run ごとに、実際に使ったモデルと、run が固定した説明の snapshot を `observed` に記録する。
+  - `eval_start` は起動時に thread ごとの digest を固定して runner へ渡す。runner は `--approved-digest` と不一致なら実行せず、各 replay の前にも照合する。
 
 ### 3. 判定は機械判定を主とし、LLM judge は補助とする
 
@@ -392,12 +392,12 @@ mock-openai と scripted model を使って、次を決定的にテストする�
 ### 5. 費用と停止策の限界
 
 - 評価の費用は、既存の価格表（§8）と実測の usage から出す。usage や価格が欠けたら 0 円ではなく「不明」とする。
-- `eval_start` は、承認の前に次を示す。replay と judge の組の数、agent のモデル、budget、budget の token 上限を既知の最高単価で換算した額（replay ごと、全体）、simulator と judge の別枠、停止条件。
+- `eval_start` は、起動の結果に次を付け、Evaluator が会話でユーザーに伝える（起動に承認は要らない）。replay と judge の組の数、agent のモデル、budget、budget の token 上限を既知の最高単価で換算した額（replay ごと、全体）、simulator と judge の別枠、停止条件。
   - **この換算額は、厳密なドル上限ではない。** budget は request が完了してから判定するため、進行中の request と並行する子 run は超過し得る。単価は最も高い値であり、典型的な request の支払いではない。simulator と judge は、この額に含めない。価格が不明なら換算も不明とする。
   - 新しいドル予算管理の仕組みは作らない。厳密なドル上限が必要なら、provider 側の強制上限を確認できるまで実行しない。
 - 停止策は、既存の `eval.budget`（1 replay の delegation 木全体の token、tool 呼び出し、user turn、経過時間）だけである。超えた replay は未完了として記録し、停止を要求した後は次の replay を始めない。`evals/run-js` の watchdog や `--cost-limit` は、thread replay には無い。
 - 実測の参考値（固定課題のハーネス `evals/run-js`、thread replay の予測値ではない）: r4 は 72 run で $28.407（1 run あたり約 $0.39）。暴走した 1 run は 487 request、約 $12.6 を使った。
-- 有料の実行は、対象、件数、budget、換算額を示した利用者の承認のたびに行う。この ADR と計画の承認は、有料 pilot の承認を含まない。
+- `eval_start` の起動に承認は要らず、対象、件数、budget、換算額は Evaluator が会話で伝える。`evorch eval run` を CLI から直接使う有料の実行は、これらを示した利用者の承認のたびに行う。この ADR と計画の承認は、有料 pilot の承認を含まない。
 
 ### 6. 「適用済み」の条件と既知の制限
 

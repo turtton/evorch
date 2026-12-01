@@ -7,12 +7,11 @@ use tools::{Permissions, Tool, ToolError, ToolExecutionContext, ToolResult};
 
 use super::groups::{self, Launch, Purpose};
 use super::{Shared, parse, thread_cost};
-use crate::changes::{self, Changes};
+use crate::changes;
 use crate::cost::{Cost, PriceTable};
-use crate::metrics;
 use crate::pins::{self, Overlay};
 use crate::report;
-use crate::roles::{self, SwappedRole};
+use crate::roles;
 use crate::runner;
 use crate::source::{ChatThread, OriginalThread};
 use config::{Config, EvalBudgetConfig};
@@ -45,8 +44,6 @@ pub(super) struct Planned {
     pub(super) project_root: PathBuf,
     /// Keeps `project_root` on disk while the plan is in use.
     pub(super) _probe: Option<std::sync::Arc<pins::Probe>>,
-    /// The sample's content hash when it was planned.
-    pub(super) sample_hash: String,
 }
 
 impl Planned {
@@ -84,14 +81,6 @@ pub(super) fn estimate_value(plan: &[Planned]) -> Value {
         "total": report::cost_value(&total(plan)),
         "note": ESTIMATE_NOTE,
     })
-}
-
-fn usd(cost: &Cost) -> String {
-    let mut text = report::usd(cost);
-    if !cost.is_complete() {
-        text.push_str(&format!(": {}", report::incomplete_reason(cost)));
-    }
-    text
 }
 
 fn models(refs: &[roles::ModelRef]) -> String {
@@ -152,7 +141,7 @@ fn dollars(amount: f64) -> String {
     format!("${amount:.2}")
 }
 
-/// How much an approval commits to: the number of replays, the models, what
+/// How much an evaluation commits to, which the Evaluator tells the user: the number of replays, the models, what
 /// the budget converts to in money, what is billed outside it, and when the
 /// evaluation stops. The conversion is the budget's token limit at the dearest
 /// price, not a limit on spending, and the text says so.
@@ -211,122 +200,12 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
     text
 }
 
-/// The facts of [`summary`] a client lays out at a glance: what it costs, which
-/// samples replay, and what the candidate changes. Amounts are the summary's
-/// own text, so an incomplete cost reads the same in both. A changed role's
-/// models are in the order it tries them, from `sides`, so the first is the
-/// model it runs on.
-fn overview(
-    plan: &[Planned],
-    swapped: &[SwappedRole],
-    sides: (&Config, &Config),
-    changes: &Changes,
-    agents: &[roles::ModelRef],
-    common: bool,
-) -> Value {
-    let (baseline, candidate) = sides;
-    json!({
-        "estimated_total": usd(&total(plan)),
-        "replays": plan.iter().map(Planned::replays).sum::<u32>(),
-        "samples": plan.iter().map(|planned| json!({
-            "thread_id": planned.thread_id,
-            "purpose": planned.purpose,
-            "problem": metrics::clip(&planned.problem, 200),
-            "repeat": planned.repeat,
-            "replays": planned.replays(),
-            "original_cost": usd(&planned.cost),
-            "estimated_cost": usd(&planned.estimate()),
-        })).collect::<Vec<_>>(),
-        "changed_roles": swapped.iter().map(|role| json!({
-            "role": role.role,
-            "baseline": super::models(&roles::role_models_in_order(baseline, &role.role)),
-            "candidate": super::models(&roles::role_models_in_order(candidate, &role.role)),
-        })).collect::<Vec<_>>(),
-        "changed_tool_descriptions": changes.tool_descriptions.iter().map(|change| json!({
-            "tool": change.tool,
-            "model": format!("{}/{}", change.profile, change.route_model_id),
-        })).collect::<Vec<_>>(),
-        "affected_roles": changes.affected_roles,
-        "models": super::models(agents),
-        "common_overlay": common,
-    })
-}
-
-fn summary(
-    plan: &[Planned],
-    swapped: &[SwappedRole],
-    changes: &Changes,
-    common: Option<&str>,
-    bounds: &str,
-    digests: &[String],
-    overlay: &str,
-) -> String {
-    let mut text = String::from("Start an evaluation of a candidate configuration (ADR 0036).\n\n");
-    for (planned, digest) in plan.iter().zip(digests) {
-        let sample = match planned.purpose {
-            Purpose::Target => "Target sample",
-            Purpose::Regression => "Regression sample",
-        };
-        text.push_str(&format!(
-            "{sample} {}: {}\n  {} × baseline and candidate = {} replays; original {} → estimated {}\n  pinned: sample {}, inputs {}\n",
-            planned.thread_id,
-            metrics::clip(&planned.problem, 200),
-            planned.repeat,
-            planned.replays(),
-            usd(&planned.cost),
-            usd(&planned.estimate()),
-            &planned.sample_hash[..planned.sample_hash.len().min(12)],
-            &digest[..digest.len().min(12)],
-        ));
-    }
-    text.push_str(&format!(
-        "\nEstimated total: {}\nThis is {ESTIMATE_NOTE}.\n\nCost and limits:\n{bounds}\n",
-        usd(&total(plan))
-    ));
-    if swapped.is_empty() {
-        text.push_str("Roles the candidate moves to other models, routes or presets: none\n");
-    } else {
-        text.push_str("Roles the candidate changes:\n");
-    }
-    for role in swapped {
-        text.push_str(&format!(
-            "  {}: {} → {}\n",
-            role.role,
-            models(&role.baseline),
-            models(&role.candidate)
-        ));
-    }
-    if !changes.tool_descriptions.is_empty() {
-        text.push_str("Tool descriptions the candidate changes:\n");
-        for change in &changes.tool_descriptions {
-            text.push_str(&format!(
-                "  {} for {}/{}\n",
-                change.tool, change.profile, change.route_model_id
-            ));
-        }
-    }
-    text.push_str(&format!(
-        "Roles the changes can reach: {}\n",
-        changes.affected_roles.join(", ")
-    ));
-    if let Some(common) = common {
-        text.push_str(&format!(
-            "\nCommon overlay (both baseline and candidate):\n{}\n",
-            common.trim_end()
-        ));
-    }
-    text.push_str(&format!(
-        "\nCandidate overlay:\n{}\n\nEach thread runs as a background `evorch eval run`, which stops if the GUI exits.",
-        overlay.trim_end()
-    ));
-    text
-}
-
 pub(super) struct StartEvaluation(pub(super) Arc<Shared>);
 
 impl StartEvaluation {
-    /// What each planned thread's evaluation would be approved on, hashed from
-    /// the sample, overlays, configuration and presets as they are now.
+    /// What each planned thread's evaluation is pinned to, hashed from the
+    /// sample, overlays, configuration and presets as they are now. The runner
+    /// refuses to run on inputs that no longer hash to it.
     async fn digests(
         &self,
         plan: &[Planned],
@@ -415,7 +294,6 @@ impl StartEvaluation {
                             .ok_or_else(|| format!("thread {thread_id} has no recorded start state"))?;
                         let chat = ChatThread::load(database, &thread_id, &start.root_run_id).ok();
                         let cost = thread_cost(database, chat.as_ref(), &start.root_run_id, &prices)?;
-                        let sample_hash = sample.content_hash();
                         let probe = std::sync::Arc::new(pins::Probe::prepare(&thread)?);
                         Ok(Planned {
                             thread_id,
@@ -425,7 +303,6 @@ impl StartEvaluation {
                             cost,
                             project_root: probe.project_dir.clone(),
                             _probe: Some(probe),
-                            sample_hash,
                         })
                     })
                     .collect()
@@ -463,7 +340,7 @@ impl Tool for StartEvaluation {
     }
 
     fn description(&self) -> &'static str {
-        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. The user is shown the samples, replay counts, models, overlays, a cost estimate with the budget's conversion to money and what is billed outside it, and the stop conditions, and must approve; the call waits for that answer, and the evaluation runs only on the inputs that were shown. Each sample then replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
+        "Start an evaluation of a candidate overlay on a pinned sample, optionally with other samples as regression checks. It needs no user approval: it starts at once, and its result carries a cost estimate, the budget's conversion to money, what is billed outside it and the stop conditions, which you tell the user in the conversation. Each sample replays in the background, and a notice arrives when all have ended. Defaults: repeat eval.repeat_target for the sample, eval.repeat_regression for regression samples."
     }
 
     fn schema(&self) -> Value {
@@ -569,14 +446,6 @@ impl Tool for StartEvaluation {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let agents = models_under_evaluation(&sides);
-        let overview = overview(
-            &plan,
-            &swapped,
-            (baseline, candidate_config),
-            &changes,
-            &agents,
-            args.common.is_some(),
-        );
         // The simulator, the judge and the budget come from the user's own
         // configuration, as the runner and the report resolve them, never from
         // the common overlay or a project.
@@ -603,44 +472,6 @@ impl Tool for StartEvaluation {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let estimate = estimate_value(&plan);
-        let request = summary(
-            &plan,
-            &swapped,
-            &changes,
-            args.common.as_deref(),
-            &bounds,
-            &digests,
-            &args.candidate,
-        );
-        match super::ask(
-            &self.0,
-            ctx,
-            super::ProtectedOperation::Start,
-            request,
-            Some(overview),
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(super::ApprovalFailure::Declined(declined)) => {
-                return Ok(ToolResult::error(format!(
-                    "{declined}; nothing was started"
-                )));
-            }
-            Err(super::ApprovalFailure::Shutdown(error)) => return Err(error),
-        }
-        // What was approved is what runs: the sample, overlays, configuration
-        // and presets must still hash to what the user saw.
-        match self.digests(&plan, common.as_ref(), &candidate).await {
-            Ok(now) if now == digests => {}
-            Ok(_) | Err(_) => {
-                return Ok(ToolResult::error(
-                    "the sample, overlays, configuration or prompt presets changed while the \
-                     approval was pending; nothing was started. Call eval_start again to \
-                     approve the current ones",
-                ));
-            }
-        }
         let launches = plan
             .into_iter()
             .zip(digests)
@@ -698,6 +529,7 @@ impl Tool for StartEvaluation {
             })).collect::<Vec<_>>(),
             "changes": changes,
             "estimate": estimate,
+            "cost_and_limits": bounds,
             "note": "The evaluations run in the background and a notice arrives here when every one has ended; until then eval_report with this group shows their progress.",
         })))
     }

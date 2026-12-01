@@ -1,7 +1,7 @@
 //! The Evaluator role's tools (ADR 0036 §1): list and inspect recorded threads
 //! in the user's database, pin them as evaluation samples, start evaluations in
 //! the background, read their reports and apply an adopted overlay to the
-//! user's configuration. Starting and applying wait for the user's approval.
+//! user's configuration. Applying waits for the user's approval; starting does not.
 //! Every result is bounded so it fits in a model's context.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -179,36 +179,23 @@ pub fn tools_with_service(
     (tools, monitor, lifecycle)
 }
 
-enum ProtectedOperation {
-    Start,
-    ApplyConfig,
-}
-
 enum ApprovalFailure {
     Declined(String),
     Shutdown(ToolError),
 }
 
 /// Show `summary` to the user as an approval request and wait for the answer.
-/// Only the user resolves it, so the model cannot start or write anything alone.
-/// `overview`, when given, carries the same facts as fields a client can lay
-/// out at a glance; the summary stays the complete text.
+/// Only the user resolves it, so the model cannot write the configuration alone.
+/// Starting an evaluation needs no approval; only `eval_apply_config` asks.
 async fn ask(
     shared: &Shared,
     ctx: &ToolExecutionContext,
-    operation: ProtectedOperation,
     summary: String,
-    overview: Option<Value>,
 ) -> Result<(), ApprovalFailure> {
-    let (tool, kind) = match operation {
-        ProtectedOperation::Start => ("eval_start", ApprovalWaitKind::EvalStart),
-        ProtectedOperation::ApplyConfig => ("eval_apply_config", ApprovalWaitKind::EvalApplyConfig),
-    };
+    let tool = "eval_apply_config";
+    let kind = ApprovalWaitKind::EvalApplyConfig;
     let call_id = ctx.call_id.as_deref().unwrap_or(tool);
-    let mut input = json!({"kind": tool, "summary": summary});
-    if let Some(overview) = overview {
-        input["overview"] = overview;
-    }
+    let input = json!({"kind": tool, "summary": summary});
     match ApprovalGate::new(Arc::clone(&shared.context.bus), APPROVAL_TIMEOUT)
         .request_for(sandbox::approval::ApprovalRequest {
             kind,

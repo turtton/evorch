@@ -29,7 +29,7 @@ DirectSandbox is only T.
 | L09 | libraries | P* | run_js preparation → library detection (bwrap --list) | SandboxSession; yes |
 | L10 | bwrap_probe | P | core startup → bwrap feature probe | Other; yes |
 | L11 | quota_t | T | real CodexQuotaClient app-server RPC | Other; yes |
-| L12 | eval | P* | delegate → Evaluator → eval_save_sample → approved eval_start → groups::launch; external CLI is a fixture | Eval; yes |
+| L12 | eval | P* | delegate → Evaluator → eval_save_sample → eval_start (no approval) → groups::launch; external CLI is a fixture | Eval; yes |
 | L12 | eval_cli | P* | same entrance; the CLI is the **real** `evorch eval run` (only the provider is the offline mock) | Eval; yes (CLI); replay tools: guard-owned, no ledger |
 | L13 | renderer_t | T | real RendererOwner.open; external executable fixture | Renderer; yes |
 | L14 | chromium_t | T | real AgentBrowser.page; external executable fixture | Other; **no** |
