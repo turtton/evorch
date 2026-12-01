@@ -247,7 +247,11 @@ impl AgentRuntime {
                     let registered = runs
                         .get(&run)
                         .is_some_and(|entry| Arc::ptr_eq(&entry.execution, &execution));
+                    // Stop records its reason under the same A/R fence. Do
+                    // not rewrite it when drain is only joining that admission.
+                    let stopped = *execution.cancel_tx.borrow() == RunInterrupt::Stop;
                     if !registered
+                        && !stopped
                         && let Some(admission) = admissions.get_mut(&run)
                         && Arc::ptr_eq(&admission.execution, &execution)
                     {
@@ -256,12 +260,11 @@ impl AgentRuntime {
                             run,
                             &execution.publication().incarnation(),
                             crate::quiesce::StopReason::Cancelled,
-                            runs.get(&run)
-                                .is_some_and(|entry| Arc::ptr_eq(&entry.execution, &execution)),
+                            false,
                         );
                         // Registration is fenced by A/R: set the signal before a
                         // completing provider can choose its durable stop reason.
-                        execution.cancel_tx.send_replace(RunInterrupt::Cancel);
+                        execution.signal_lane_drain_cancel();
                         execution.approvals.close();
                         if queued {
                             admission.finish_queued(run);
@@ -271,7 +274,7 @@ impl AgentRuntime {
                 };
                 // Registered roots belong to the host's ordinary Stop/drain.
                 if unregistered {
-                    self.cancel_execution(&execution);
+                    execution.cancel_on_lane_drain();
                 }
             }
             while let Some(result) = tasks.join_next().await {
