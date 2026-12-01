@@ -193,6 +193,8 @@ pub enum RuntimeError {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RunRestoreFailure {
+    #[error("{}", storage::resume_intent::REPLAY_SECRET_REASON)]
+    ReplaySecretDetected,
     #[error("lane delivery wake was fenced: {0:?}")]
     LaneDeliveryFenced(storage::lane_delivery::LaneDeliveryNack),
     #[error("run storage が設定されていません")]

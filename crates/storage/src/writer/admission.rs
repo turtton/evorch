@@ -64,6 +64,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::AppendIndexedNote(..)
         | Command::SaveSnapshotBundle(..)
         | Command::SaveResumeIntent(..)
+        | Command::SaveLiveResumeIntent(..)
         | Command::RetireResumeIntent(..)
         | Command::StopUnregisteredResumeIntent(..)
         | Command::SaveSnapshotBundleWithResumeIntent(..)

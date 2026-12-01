@@ -69,7 +69,7 @@ impl LoopState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = activity;
         if let Some(runtime) = self.runtime() {
-            let _ = runtime.shared.quiesce.update(
+            let saved = runtime.shared.quiesce.update(
                 self.task.run_id,
                 &self.task.publication.incarnation(),
                 runtime.shared.run_store.get(),
@@ -77,6 +77,12 @@ impl LoopState {
                     intent.wait = crate::quiesce::ResumeWait::Activity { activity };
                 },
             );
+            if saved.is_err() {
+                // This loop must not dispatch after an unacknowledged update;
+                // a different run's sticky storage-health failure is unrelated.
+                self.intent_activity_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 

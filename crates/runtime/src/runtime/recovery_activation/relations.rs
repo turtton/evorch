@@ -389,21 +389,26 @@ impl PreparedRelations {
         source: &RecoverySource,
         archive: Option<storage::recovery::restart::ArchivedWaitingReceipt>,
     ) -> Result<(RunId, RunEntry), RuntimeError> {
-        let record = source
-            .bundle
-            .as_ref()
-            .map(|b| &b.record)
-            .ok_or_else(|| error("missing terminal snapshot"))?;
-        let phase = match record.terminal_phase.as_str() {
-            "Done" => AgentRunPhase::Done,
-            "Error" => AgentRunPhase::Error,
-            "Stopped" => AgentRunPhase::Stopped,
-            "Checkpoint" if archive.is_some() => AgentRunPhase::Waiting,
-            _ => return Err(error("nonterminal observation-only member")),
+        let record = source.bundle.as_ref().map(|b| &b.record);
+        let phase = if source.intent.terminal_replay_revoked() {
+            AgentRunPhase::Error
+        } else {
+            match record
+                .ok_or_else(|| error("missing terminal snapshot"))?
+                .terminal_phase
+                .as_str()
+            {
+                "Done" => AgentRunPhase::Done,
+                "Error" => AgentRunPhase::Error,
+                "Stopped" => AgentRunPhase::Stopped,
+                "Checkpoint" if archive.is_some() => AgentRunPhase::Waiting,
+                _ => return Err(error("nonterminal observation-only member")),
+            }
         };
         let role = Role::from_name(&source.record.role).map_err(error)?;
-        let descriptor: RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json).map_err(error)?;
+        let descriptor: Option<RunRestoreDescriptor> = record
+            .map(|record| serde_json::from_str(&record.config_json).map_err(error))
+            .transpose()?;
         let (phase_tx, phase_rx) = watch::channel(phase);
         let (_, message_count_rx) = watch::channel(0);
         let (inbox_tx, _) = mpsc::channel(INBOX_CAPACITY);
@@ -415,18 +420,20 @@ impl PreparedRelations {
             ) {
             RunConfig {
                 conversation: source.record.parent.is_none(),
-                project_root: descriptor.project_root.clone(),
-                model_preference: descriptor.model_preference.clone(),
-                interactive: descriptor.interactive,
-                keep_alive: descriptor.keep_alive,
+                project_root: descriptor.as_ref().and_then(|d| d.project_root.clone()),
+                model_preference: descriptor.as_ref().and_then(|d| d.model_preference.clone()),
+                interactive: descriptor.as_ref().is_some_and(|d| d.interactive),
+                keep_alive: descriptor.as_ref().is_some_and(|d| d.keep_alive),
                 ..RunConfig::default()
             }
         } else {
             RunConfig::default()
         };
         let (model_preference_tx, _) = watch::channel(config.model_preference.clone());
-        let messages: Vec<providers::Message> =
-            serde_json::from_str(&record.messages_json).map_err(error)?;
+        let messages: Vec<providers::Message> = record
+            .map(|record| serde_json::from_str(&record.messages_json).map_err(error))
+            .transpose()?
+            .unwrap_or_default();
         let result = messages
             .iter()
             .rev()
@@ -443,10 +450,15 @@ impl PreparedRelations {
             });
         let (_, result_rx) = watch::channel(result);
         let mut entry = RunEntry {
-            terminal_reason: None,
+            terminal_reason: source
+                .intent
+                .terminal_replay_revoked()
+                .then(|| storage::resume_intent::REPLAY_SECRET_REASON.into()),
             idle_turn: None,
             role,
-            name: descriptor.name.unwrap_or_else(|| role.name().into()),
+            name: descriptor
+                .and_then(|d| d.name)
+                .unwrap_or_else(|| role.name().into()),
             model: source
                 .intent
                 .provider_input
@@ -456,7 +468,9 @@ impl PreparedRelations {
             config,
             parent: source.record.parent,
             escalated_from: None,
-            completion_relay: if archive.is_some() {
+            completion_relay: if source.intent.terminal_replay_revoked() {
+                CompletionRelay::Automatic
+            } else if archive.is_some() {
                 CompletionRelay::Suppressed
             } else {
                 CompletionRelay::RecoveredTerminal
@@ -468,7 +482,7 @@ impl PreparedRelations {
             inbox_tx,
             user_inbox: Arc::new(UserInbox::default()),
             pending_reference: Arc::new(Mutex::new(None)),
-            execution: if archive.is_some() {
+            execution: if archive.is_some() || source.intent.terminal_replay_revoked() {
                 ExecutionControl::with_incarnation(
                     false,
                     source.intent.incarnation.parse().map_err(error)?,

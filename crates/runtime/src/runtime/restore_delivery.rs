@@ -102,20 +102,27 @@ impl AgentRuntime {
                     // operator's stop holds the parent is not woken for it.
                     let from_child =
                         runs.get(&sender).and_then(|sender| sender.parent) == Some(recipient);
-                    match self.continuation_refusal(recipient, Some(entry)) {
-                        Some(RunRestoreFailure::StoppedByOperator) if from_child => {
-                            drop(runs);
-                            return self.hold_queued_for_parent(sender, recipient, queued);
-                        }
-                        Some(reason) => return Err(fail(reason)),
-                        None => {}
-                    }
                     (Some(Arc::clone(&entry.mailbox)), from_child)
                 } else {
                     (None, false)
                 }
             };
             let (previous, from_child) = previous;
+            if previous.is_some() {
+                // Authorization above is established before a first-detection
+                // revocation; the replay gate takes precedence over Stop's
+                // ordinary held-report/renewal exceptions.
+                self.ensure_replay_allowed(recipient)?;
+                let refusal = self
+                    .continuation_refusal(recipient, lock_runs(&self.shared.runs).get(&recipient));
+                match refusal {
+                    Some(RunRestoreFailure::StoppedByOperator) if from_child => {
+                        return self.hold_queued_for_parent(sender, recipient, queued);
+                    }
+                    Some(reason) => return Err(fail(reason)),
+                    None => {}
+                }
+            }
             let store = match self.shared.run_store.get() {
                 Some(store) => store,
                 None if from_child => {
@@ -158,6 +165,7 @@ impl AgentRuntime {
                     (recipient, parent),
                     &queued.message,
                 )?;
+                self.ensure_replay_allowed(recipient)?;
             }
             // Optional ancestry is read before runs is held; bind it to the exact parent ID.
             let durable_parent = parent

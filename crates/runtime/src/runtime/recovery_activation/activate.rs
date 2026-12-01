@@ -131,6 +131,9 @@ impl AgentRuntime {
             .iter()
             .map(|(id, _)| *id)
             .collect::<BTreeSet<_>>();
+        if resume.is_empty() {
+            return Err(error(storage::resume_intent::REPLAY_SECRET_REASON));
+        }
         if authority.members.keys().copied().collect::<BTreeSet<_>>() != resume {
             return Err(error("current authority membership mismatch"));
         }
@@ -487,6 +490,8 @@ impl AgentRuntime {
         for reservation in &mut paused._reservations {
             reservation.commit();
         }
+        drop(indexes);
+        self.publish_replay_rejections(&paused.sources);
         #[cfg(test)]
         self.execution_hook(
             cancellation::HookPoint::RecoveryPublished,

@@ -135,6 +135,7 @@ impl AgentRuntime {
                 }),
                 inputs: Vec::new(),
                 active: true,
+                replay_secret_detected: false,
                 resume_requested: false,
                 stop_reason: None,
                 checkpoint: None,

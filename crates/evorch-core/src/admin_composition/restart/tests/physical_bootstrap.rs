@@ -103,6 +103,7 @@ fn seed(root: &Path, identity: &ConfigIdentity) {
         }),
         inputs: vec![],
         active: true,
+        replay_secret_detected: false,
         resume_requested: false,
         stop_reason: None,
         checkpoint: None,

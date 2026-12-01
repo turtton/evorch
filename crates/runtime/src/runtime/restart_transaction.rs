@@ -201,6 +201,11 @@ impl AgentRuntime {
             };
             let root = super::recovery_graph::root_of(intent.run_id, &intents)
                 .map_err(|_| refused("invalid recovery parent graph"))?;
+            if intent.replay_secret_detected {
+                // Still counted by quiesce, shell accounting and dispatch drain.
+                // Its loop finalizes only after reaching a genuine safe point.
+                continue;
+            }
             let recipe = recipes
                 .get(&root)
                 .ok_or_else(|| refused("missing root recipe"))?;

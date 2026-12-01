@@ -8,6 +8,10 @@
 /// (`{0}`, `{1}`… refer to the captures). Longer, more specific templates come
 /// first; a capture is itself translated, so nested reasons stay readable.
 const RULES: &[(&str, &str)] = &[
+    (
+        "送信済みの履歴に secret があるため再開できません。必要なら新しい thread でやり直してください。",
+        "This run cannot resume because its sent history contains a secret. Start a new thread if needed.",
+    ),
     // RuntimeError
     (
         "実行 {} の復元に失敗しました: {}",

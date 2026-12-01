@@ -8,6 +8,17 @@ pub(crate) type CleanSealTestReplies = (
 );
 
 impl StorageHandle {
+    /// The caller holds the run's restore/Stop gate and has no live execution.
+    /// False leaves claim-owned or pending-publication evidence untouched.
+    pub fn revoke_unowned_resume_replay(
+        &self,
+        request: crate::resume_intent::ReplayRevocation,
+    ) -> Result<bool, StorageError> {
+        match self.recovery_write(Write::RevokeReplay(Box::new(request)))? {
+            Written::ReplayRevoked(result) => Ok(result),
+            _ => unreachable!("replay revocation reply"),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn enqueue_clean_seal_test(
         &self,

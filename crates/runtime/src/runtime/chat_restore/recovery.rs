@@ -10,6 +10,108 @@ pub(super) struct RecoveryContinue {
 }
 
 impl AgentRuntime {
+    pub(in crate::runtime) fn ensure_replay_allowed(&self, run: RunId) -> Result<(), RuntimeError> {
+        let Some(store) = self.shared.run_store.get() else {
+            return Ok(());
+        };
+        let fail = |reason| RuntimeError::RunRestoreFailed {
+            run_id: run.to_string(),
+            reason,
+        };
+        let (row, revision) = store
+            .with_database(|db| {
+                Ok((
+                    db.resume_intent(&run.to_string())?,
+                    db.resume_intent_revision(&run.to_string())?,
+                ))
+            })
+            .map_err(|_| {
+                fail(RunRestoreFailure::CorruptContext(
+                    "cannot inspect resume intent".into(),
+                ))
+            })?;
+        if let Some(row) = row
+            && !storage::resume_intent::validate_replay(&row).map_err(|_| {
+                fail(RunRestoreFailure::CorruptContext(
+                    "invalid resume intent".into(),
+                ))
+            })?
+        {
+            let value: serde_json::Value = serde_json::from_str(&row.payload).map_err(|_| {
+                fail(RunRestoreFailure::CorruptContext(
+                    "invalid resume intent".into(),
+                ))
+            })?;
+            if !storage::resume_intent::replay_secret_detected(&value).map_err(|_| {
+                fail(RunRestoreFailure::CorruptContext(
+                    "invalid resume intent".into(),
+                ))
+            })? {
+                let retained = lock_runs(&self.shared.runs)
+                    .get(&run)
+                    .and_then(|entry| entry.archived_waiting.clone());
+                let wake = if let Some(receipt) = retained {
+                    let current = store
+                        .with_database(|db| {
+                            db.waiting_thread_identity(&receipt.thread.thread_id, &run.to_string())
+                        })
+                        .map_err(crate::quiesce::runtime::error)?;
+                    match (current, store.handle.observe_thread_ledger()) {
+                        (Some((unarchived, false)), Some(ledger)) => Some(ArchivedWaitingWake {
+                            receipt,
+                            unarchived,
+                            ledger,
+                        }),
+                        _ => return Err(fail(RunRestoreFailure::ReplaySecretDetected)),
+                    }
+                } else {
+                    None
+                };
+                let revoked = store
+                    .handle
+                    .revoke_unowned_resume_replay(storage::resume_intent::ReplayRevocation {
+                        expected: row,
+                        expected_revision: revision.ok_or(RuntimeError::RestartBusy)?,
+                        wake,
+                    })
+                    .map_err(crate::quiesce::runtime::error)?;
+                if revoked {
+                    let current = store
+                        .with_database(|db| db.resume_intent(&run.to_string()))
+                        .map_err(crate::quiesce::runtime::error)?
+                        .ok_or(RuntimeError::RestartBusy)?;
+                    let intent =
+                        ResumeIntent::decode(current).map_err(crate::quiesce::runtime::error)?;
+                    self.shared.quiesce.adopt_unstarted([intent]);
+                    let passive = {
+                        let mut runs = lock_runs(&self.shared.runs);
+                        runs.get_mut(&run).and_then(|entry| {
+                            entry.archived_waiting.take().map(|_| {
+                                entry.completion_relay = CompletionRelay::Automatic;
+                                Arc::clone(&entry.execution)
+                            })
+                        })
+                    };
+                    if let Some(execution) = passive {
+                        self.publish_terminal_relay(
+                            run,
+                            event_bus::LifecycleEvent::AgentRunStateChanged {
+                                run_id: run.to_string(),
+                                from: AgentRunPhase::Waiting,
+                                to: AgentRunPhase::Error,
+                                reason: Some(storage::resume_intent::REPLAY_SECRET_REASON.into()),
+                                waiting: None,
+                            },
+                            Some(&execution),
+                        );
+                    }
+                }
+            }
+            return Err(fail(RunRestoreFailure::ReplaySecretDetected));
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) fn retire_archived_waiting(
         &self,
         run: RunId,
@@ -265,6 +367,7 @@ impl AgentRuntime {
         explicit: bool,
         input: Option<crate::quiesce::DurableInput>,
     ) -> Result<Option<RecoveryContinue>, RuntimeError> {
+        self.ensure_replay_allowed(run)?;
         let fail = |reason: &str| crate::quiesce::runtime::error(reason);
         let evidence = store
             .with_database(|db| {

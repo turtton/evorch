@@ -491,7 +491,9 @@ impl AgentRuntime {
                             incarnation: r.old_incarnation.clone(),
                             intent_revision: r.intent_revision,
                             snapshot: snapshot_receipt(&intent),
-                            resume: intent.active && intent.stop_reason.is_none(),
+                            resume: intent.active
+                                && intent.stop_reason.is_none()
+                                && !intent.replay_secret_detected,
                             record_json: serde_json::to_string(r).map_err(graph_error)?,
                         })
                     })

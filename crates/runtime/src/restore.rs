@@ -422,6 +422,14 @@ pub(crate) fn persist_prepared_context(
 pub(crate) fn persist_tool_intent(
     state: &LoopState,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    if state
+        .intent_activity_failed
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(SnapshotError::ResumeIntent(
+            "durable intent persistence failed".into(),
+        ));
+    }
     let end = safe_context_end(&state.context.messages);
     if end == 0 || end == state.context.messages.len() {
         return Ok(crate::checkpoint::SnapshotReference::none(

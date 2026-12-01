@@ -3,7 +3,7 @@
 use crate::{RunId, RunStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
-use storage::resume_intent::ResumeIntentWriteOutcome;
+use storage::{StorageError, resume_intent::ResumeIntentWriteOutcome};
 use tokio::sync::watch;
 
 mod blockers;
@@ -268,6 +268,11 @@ impl Default for Coordinator {
     }
 }
 impl Coordinator {
+    pub(crate) fn replay_revoked(&self, run: RunId, incarnation: &str) -> bool {
+        self.lock().intents.get(&run).is_some_and(|intent| {
+            intent.incarnation == incarnation && intent.replay_secret_detected
+        })
+    }
     pub(crate) fn storage_step(&self, step: StorageStep) -> Result<(), String> {
         #[cfg(test)]
         {
@@ -416,15 +421,28 @@ impl Coordinator {
             // Using the DB generation as the CAS expectation assumes all replacements go through
             // this coordinator. Outside writers would need replaced-generation fencing (#1090).
             let read = store
-                .with_database(|db| db.resume_intent(&intent.run_id.to_string()))
+                .with_database(|db| {
+                    let row = db.resume_intent(&intent.run_id.to_string())?;
+                    let allowed = row
+                        .as_ref()
+                        .map(storage::resume_intent::validate_replay)
+                        .transpose()?
+                        .unwrap_or(true);
+                    Ok((row, allowed))
+                })
                 .map_err(AdmissionError::Storage)
-                .and_then(|row| {
+                .and_then(|(row, allowed)| {
+                    if !allowed {
+                        return Ok((None, false));
+                    }
                     row.map(ResumeIntent::decode)
                         .transpose()
                         .map_err(AdmissionError::Invalid)
+                        .map(|row| (row, allowed))
                 });
             match read {
-                Ok(previous) => previous,
+                Ok((_, false)) => return Err(storage::resume_intent::REPLAY_SECRET_REASON.into()),
+                Ok((previous, true)) => previous,
                 Err(reason) => {
                     inner.set_storage_failure(&reason);
                     self.changed();
@@ -436,6 +454,11 @@ impl Coordinator {
         };
         let persisted =
             !inner.intents.contains_key(&intent.run_id) || inner.persisted.contains(&intent.run_id);
+        if let Some(old) = &previous
+            && !old.validate_replay()?
+        {
+            return Err(storage::resume_intent::REPLAY_SECRET_REASON.into());
+        }
         let expected = previous
             .as_ref()
             .filter(|_| persisted)
@@ -586,6 +609,9 @@ impl Coordinator {
         };
         let mut intent = old.clone();
         change(&mut intent);
+        if old.replay_secret_detected {
+            intent.revoke_replay();
+        }
         if old.active {
             intent.release_inactive_payloads(compactions);
         }
@@ -596,7 +622,29 @@ impl Coordinator {
             .persisted
             .contains(&run)
             .then(|| incarnation.to_string());
-        if let Err(error) = self.save(store, &intent, expected, None) {
+        let saved = if let (Some(store), Some(_)) = (store, &expected) {
+            (|| -> Result<(), AdmissionError> {
+                self.storage_step(StorageStep::Save)
+                    .map_err(StorageError::Io)?;
+                let result = store.handle.save_live_resume_intent(
+                    storage::resume_intent::ResumeIntentRecord {
+                        run_id: run.to_string(),
+                        incarnation: incarnation.into(),
+                        payload: serde_json::to_string(&intent).map_err(|_| {
+                            StorageError::Serialization("invalid resume intent".into())
+                        })?,
+                    },
+                    None,
+                )?;
+                if result.replay_secret_detected {
+                    intent.revoke_replay();
+                }
+                Ok(())
+            })()
+        } else {
+            self.save(store, &intent, expected, None).map(|_| ())
+        };
+        if let Err(error) = saved {
             inner.set_storage_failure(&error);
             self.changed();
             return Err(error.to_string());
@@ -710,6 +758,9 @@ impl Coordinator {
             return Ok(ResumeIntentWriteOutcome::Saved);
         };
         let mut intent = old.clone();
+        if old.replay_secret_detected {
+            intent.revoke_replay();
+        }
         if completed {
             intent.active = false;
             if reason == StopReason::Cancelled {
@@ -754,12 +805,13 @@ impl Coordinator {
                     payload: serde_json::to_string(&intent)
                         .map_err(|error| storage::StorageError::Serialization(error.to_string()))?,
                 };
-                if completed {
-                    store.handle.retire_resume_intent(record)
-                } else {
-                    store.handle.stop_unregistered_resume_intent(record)
+                let result = store
+                    .handle
+                    .save_live_resume_intent(record, Some(completed))?;
+                if result.replay_secret_detected {
+                    intent.revoke_replay();
                 }
-                .map_err(AdmissionError::Storage)
+                Ok(result.outcome)
             } else {
                 // With no run store this is local-only. A newly attached store
                 // still uses the strict initial-insert CAS until first persisted.

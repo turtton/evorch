@@ -155,8 +155,56 @@ pub(super) fn stop_quarantined(
         .iter()
         .map(|r| r.run_id.as_str())
         .collect::<BTreeSet<_>>();
-    if ids.is_empty()
-        || ids != claimed
+    let manifest =
+        load(conn, &claim.manifest_id).map_err(|_| invalid("corrupt recovery manifest"))?;
+    let mut covered = ids.clone();
+    for member in claim
+        .members
+        .iter()
+        .filter(|m| !ids.contains(m.run_id.as_str()))
+    {
+        let observed = intent(conn, &member.run_id)?;
+        let original = manifest
+            .members
+            .iter()
+            .find(|m| m.run_id == member.run_id)
+            .ok_or_else(|| invalid("quarantine revocation member missing"))?;
+        let row = observed
+            .intent
+            .as_ref()
+            .ok_or_else(|| invalid("quarantine revocation missing"))?;
+        let revision = observed
+            .revision
+            .ok_or_else(|| invalid("quarantine revocation revision missing"))?;
+        let payload = exact_json(&row.payload)?;
+        let identity = exact_json(&original.record_json)?;
+        let receipt = payload
+            .get("snapshot")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<RunContextReceipt>(value).ok());
+        if row.incarnation != member.old_incarnation
+            || original.incarnation != member.old_incarnation
+            || original.intent_revision.checked_add(1) != Some(member.reserved_revision)
+            || !(revision == member.reserved_revision
+                || (claim.state == RecoveryClaimState::Activated
+                    && member.reserved_revision.checked_add(1) == Some(revision)))
+            || receipt != original.snapshot
+            || payload.get("run_id").and_then(serde_json::Value::as_str)
+                != Some(member.run_id.as_str())
+            || payload
+                .get("incarnation")
+                .and_then(serde_json::Value::as_str)
+                != Some(member.old_incarnation.as_str())
+            || payload.get("role") != identity.get("role")
+            || payload.get("parent_run_id") != identity.get("parent")
+            || !revoked_projection(&payload)?
+        {
+            return Err(invalid("quarantine revocation evidence changed"));
+        }
+        crate::resume_intent::validate_payload(row)?;
+        covered.insert(member.run_id.as_str());
+    }
+    if covered != claimed
         || ids != supplied
         || ids.len() != expected.len()
         || ids.len() != stopped.len()
@@ -184,6 +232,8 @@ pub(super) fn stop_quarantined(
             ));
         }
         let mut payload = exact_json(&before.payload)?;
+        payload["replay_secret_detected"] =
+            crate::resume_intent::replay_secret_detected(&payload)?.into();
         if payload.get("run_id").and_then(serde_json::Value::as_str) != Some(before.run_id.as_str())
             || payload
                 .get("incarnation")
@@ -192,7 +242,9 @@ pub(super) fn stop_quarantined(
         {
             return Err(invalid("quarantine Stop payload identity mismatch"));
         }
-        let requested = exact_json(&after.payload)?;
+        let mut requested = exact_json(&after.payload)?;
+        requested["replay_secret_detected"] =
+            crate::resume_intent::replay_secret_detected(&requested)?.into();
         let reason = requested
             .get("stop_reason")
             .and_then(serde_json::Value::as_str);

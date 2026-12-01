@@ -55,12 +55,18 @@ impl AgentRuntime {
             return Err(error("prepared recovery evidence changed"));
         }
         let sources = self.prepared_sources(&current)?;
-        let resume = current
-            .claim()
-            .members
+        let resume = sources
             .iter()
-            .map(|m| m.run_id.parse::<RunId>().map_err(error))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .filter(|s| {
+                current
+                    .claim()
+                    .members
+                    .iter()
+                    .any(|m| m.run_id == s.record.run_id.to_string())
+                    && !s.intent.replay_secret_detected
+            })
+            .map(|s| s.record.run_id)
+            .collect::<BTreeSet<_>>();
         if authority.members.keys().copied().collect::<BTreeSet<_>>() != resume {
             return Err(error("current authority membership mismatch"));
         }
@@ -132,7 +138,9 @@ impl AgentRuntime {
             if admissions.contains_key(&id) || runs.contains_key(&id) {
                 return Err(error("recovery member already published"));
             }
-            let execution = if let Some(index) = indexes.get(&id) {
+            let execution = if !resume.contains(&id) {
+                None
+            } else if let Some(index) = indexes.get(&id) {
                 let same = index.paused_recovery.as_ref().is_some_and(|p| {
                     p.claim_id == current.claim().claim_id
                         && p.old_incarnation == source.intent.incarnation
@@ -240,7 +248,8 @@ impl AgentRuntime {
                 .iter()
                 .find(|i| i.run_id == member.run_id)
                 .ok_or_else(|| error("missing prepared intent"))?;
-            let intent = ResumeIntent::decode(row.clone()).map_err(error)?;
+            let replay_allowed = storage::resume_intent::validate_replay(row).map_err(error)?;
+            let mut intent = ResumeIntent::decode(row.clone()).map_err(error)?;
             if record.version != 1
                 || record.run_id.to_string() != member.run_id
                 || record.old_incarnation != member.incarnation
@@ -255,7 +264,10 @@ impl AgentRuntime {
                 return Err(error("invalid prepared domain record"));
             }
             Role::from_name(&record.role).map_err(error)?;
-            if member.resume && (!intent.active || intent.stop_reason.is_some()) {
+            if member.resume
+                && !intent.replay_secret_detected
+                && (!intent.active || intent.stop_reason.is_some())
+            {
                 return Err(error("prepared member has stopped"));
             }
             if !member.resume && intent.active && intent.stop_reason.is_none() {
@@ -297,11 +309,17 @@ impl AgentRuntime {
                 return Err(error("terminal endpoint cannot resume a wait"));
             }
             if member.resume
+                && !intent.replay_secret_detected
                 && (intent.checkpoint.as_ref().is_some_and(|c| {
                     c.boundary == crate::checkpoint::CheckpointBoundary::ToolsWaiting
                 }) != !record.waits.is_empty())
             {
                 return Err(error("prepared continuation boundary mismatch"));
+            }
+            if member.resume && !replay_allowed {
+                intent.revoke_replay();
+                intent.active = false;
+                intent.resume_requested = false;
             }
             sources.push(RecoverySource {
                 record,

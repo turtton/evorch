@@ -12,6 +12,13 @@ impl LoopState {
         let Some(runtime) = self.runtime() else {
             return true;
         };
+        if self
+            .intent_activity_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.finish_error("durable intent persistence failed".into());
+            return false;
+        }
         if runtime.shared.quiesce.running() && self.acknowledge_restart_shell_results().is_ok() {
             return true;
         }
@@ -95,11 +102,23 @@ impl LoopState {
                             .quiesce
                             .clear_blocker(self.task.run_id, &incarnation);
                         match self.capture_safe_point(boundary) {
-                            Ok(()) => runtime.shared.quiesce.acknowledge(
-                                self.task.run_id,
-                                &self.task.publication.incarnation(),
-                                generation,
-                            ),
+                            Ok(()) => {
+                                if runtime
+                                    .shared
+                                    .quiesce
+                                    .replay_revoked(self.task.run_id, &incarnation)
+                                {
+                                    self.finish_error(
+                                        storage::resume_intent::REPLAY_SECRET_REASON.into(),
+                                    );
+                                    return false;
+                                }
+                                runtime.shared.quiesce.acknowledge(
+                                    self.task.run_id,
+                                    &self.task.publication.incarnation(),
+                                    generation,
+                                );
+                            }
                             Err(error) => runtime.shared.quiesce.fail_with(error),
                         }
                     }

@@ -96,6 +96,7 @@ pub struct RecoveryClaimRequest {
 }
 #[derive(Debug)]
 pub(crate) enum Write {
+    RevokeReplay(Box<crate::resume_intent::ReplayRevocation>),
     #[cfg(any(test, feature = "recovery-test-support"))]
     RestartWriteFault {
         after_commit: bool,
@@ -140,6 +141,7 @@ pub(crate) enum Write {
 }
 #[derive(Debug)]
 pub(crate) enum Written {
+    ReplayRevoked(bool),
     Restart(Box<restart::RestartTransaction>),
     Saved,
     GraphControl(graph_control::GraphControlRecord),
@@ -158,6 +160,14 @@ fn exact_json(payload: &str) -> Result<serde_json::Value, StorageError> {
     if secret_guard::SecretRedactor::from_env().redact_json(&mut value) != 0 {
         return Err(invalid("recovery evidence contains credentials"));
     }
+    Ok(value)
+}
+
+/// Structural cut validation does not grant replay eligibility. The original
+/// intent is classified by the typed guard before reservation/publication.
+fn intent_json(payload: &str) -> Result<serde_json::Value, StorageError> {
+    let value = serde_json::from_str(payload).map_err(|_| invalid("invalid resume intent JSON"))?;
+    crate::resume_intent::replay_secret_detected(&value)?;
     Ok(value)
 }
 
@@ -447,6 +457,9 @@ pub(crate) fn write_after_barrier(
     let result = (|| {
         let tx = conn.unchecked_transaction()?;
         let result = match command {
+            Write::RevokeReplay(request) => {
+                Written::ReplayRevoked(crate::resume_intent::revoke_unowned_replay(&tx, &request)?)
+            }
             Write::DiscardLegacy(expected) => {
                 format::discard_legacy(&tx, &expected)?;
                 Written::Saved
@@ -626,6 +639,23 @@ fn evidence(
     m: &RecoveryMemberRecord,
     revision: u64,
 ) -> Result<(), StorageError> {
+    evidence_kind(conn, m, revision, false)
+}
+
+fn reserved_evidence(
+    conn: &Connection,
+    m: &RecoveryMemberRecord,
+    revision: u64,
+) -> Result<(), StorageError> {
+    evidence_kind(conn, m, revision, true)
+}
+
+fn evidence_kind(
+    conn: &Connection,
+    m: &RecoveryMemberRecord,
+    revision: u64,
+    allow_revocation: bool,
+) -> Result<(), StorageError> {
     let row:Option<(String,u64,String)>=conn.query_row("SELECT incarnation,revision,payload FROM resume_intents WHERE run_id=?1 AND NOT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?1)",[&m.run_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let Some((inc, rev, payload)) = row else {
         return Err(invalid("missing or tombstoned recovery member"));
@@ -633,13 +663,29 @@ fn evidence(
     if inc != m.incarnation || rev != revision {
         return Err(invalid("recovery intent revision conflict"));
     }
-    let value = exact_json(&payload)?;
+    let value = intent_json(&payload)?;
+    let revoked = allow_revocation
+        && m.intent_revision.checked_add(1) == Some(revision)
+        && revoked_projection(&value)?;
+    if m.resume && crate::resume_intent::replay_secret_detected(&value)? && !revoked {
+        return Err(invalid(
+            "recovery member has no reserved revocation evidence",
+        ));
+    }
+    if revoked {
+        crate::resume_intent::validate_payload(&crate::resume_intent::ResumeIntentRecord {
+            run_id: m.run_id.clone(),
+            incarnation: inc.clone(),
+            payload: payload.clone(),
+        })?;
+    }
     if value.get("run_id").and_then(|v| v.as_str()) != Some(m.run_id.as_str())
         || value.get("incarnation").and_then(|v| v.as_str()) != Some(inc.as_str())
     {
         return Err(invalid("recovery intent identity mismatch"));
     }
     if m.resume
+        && !revoked
         && (value.get("active").and_then(|v| v.as_bool()) != Some(true)
             || !value
                 .get("stop_reason")
@@ -684,6 +730,7 @@ fn evidence(
         }
         None => {
             if m.resume
+                && !revoked
                 && (value
                     .get("initial_input")
                     .is_none_or(serde_json::Value::is_null)
@@ -697,6 +744,37 @@ fn evidence(
         }
     }
     Ok(())
+}
+
+/// Accepted only together with the original identity, receipt and exactly the
+/// reserved revision. A flag or a terminal phase by itself is not evidence.
+fn revoked_projection(value: &serde_json::Value) -> Result<bool, StorageError> {
+    if !crate::resume_intent::replay_secret_detected(value)? {
+        return Ok(false);
+    }
+    Ok(value.get("active").and_then(|v| v.as_bool()) == Some(false)
+        && value.get("resume_requested").and_then(|v| v.as_bool()) == Some(false)
+        && value
+            .get("stop_reason")
+            .is_some_and(serde_json::Value::is_null)
+        && crate::resume_intent::replay_material_erased(value))
+}
+
+pub(crate) fn member_intent(
+    conn: &Connection,
+    id: &str,
+) -> Result<crate::resume_intent::ResumeIntentRecord, StorageError> {
+    Ok(conn.query_row(
+        "SELECT run_id,incarnation,payload FROM resume_intents WHERE run_id=?1",
+        [id],
+        |r| {
+            Ok(crate::resume_intent::ResumeIntentRecord {
+                run_id: r.get(0)?,
+                incarnation: r.get(1)?,
+                payload: r.get(2)?,
+            })
+        },
+    )?)
 }
 fn commit(conn: &Connection, id: &str) -> Result<(), StorageError> {
     let record = load(conn, id).map_err(|_| invalid("corrupt recovery manifest"))?;
@@ -751,6 +829,7 @@ fn prepare_claim(
         "INSERT INTO recovery_claims(claim_id,manifest_id,state) VALUES(?1,?2,'prepared')",
         params![request.claim_id, request.manifest_id],
     )?;
+    let mut executable = 0;
     for m in candidates {
         let new = request
             .incarnations
@@ -760,10 +839,24 @@ fn prepare_claim(
             .filter(|new| !new.is_empty() && *new != &m.incarnation)
             .ok_or_else(|| invalid("missing new recovery incarnation"))?;
         conn.execute("INSERT INTO recovery_claim_members(claim_id,run_id,old_incarnation,reserved_revision,new_incarnation) VALUES(?1,?2,?3,?4,?5)",params![request.claim_id,m.run_id,m.incarnation,m.intent_revision+1,new])?;
-        let changed=conn.execute("UPDATE resume_intents SET revision=revision+1 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",params![m.run_id,m.incarnation,m.intent_revision])?;
+        let original = member_intent(conn, &m.run_id)?;
+        let changed = if crate::resume_intent::validate_replay(&original)? {
+            executable += 1;
+            conn.execute("UPDATE resume_intents SET revision=revision+1 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",params![m.run_id,m.incarnation,m.intent_revision])?
+        } else {
+            let revoked = crate::resume_intent::revoke_replay(&original, true)?;
+            conn.execute("UPDATE resume_intents SET payload=?4 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",params![m.run_id,m.incarnation,m.intent_revision,revoked.payload])?
+        };
         if changed != 1 {
             return Err(invalid("recovery claim CAS conflict"));
         }
+    }
+    if executable == 0 {
+        return activation::release(
+            conn,
+            &request.claim_id,
+            crate::resume_intent::REPLAY_SECRET_REASON,
+        );
     }
     claim(conn, &request.claim_id)
 }
@@ -812,7 +905,7 @@ fn validate_claim(conn: &Connection, id: &str) -> Result<(), StorageError> {
         } else {
             m.intent_revision
         };
-        evidence(conn, m, revision)?;
+        reserved_evidence(conn, m, revision)?;
     }
     Ok(())
 }

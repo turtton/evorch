@@ -182,6 +182,7 @@ fn unobserved_jobs_reminder(jobs: &[String]) -> String {
 }
 
 pub(crate) struct LoopState {
+    pub(crate) intent_activity_failed: std::sync::atomic::AtomicBool,
     pub(crate) clean_retired: bool,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
@@ -320,6 +321,7 @@ impl LoopState {
             benchmark_replay: false,
             mcp_lease: None,
             clean_retired: false,
+            intent_activity_failed: std::sync::atomic::AtomicBool::new(false),
             inherited_mcp_snapshot: None,
             mcp_cancellation: None,
             task,
@@ -1818,6 +1820,13 @@ impl LoopState {
                 return;
             }
             self.activity(event_bus::RunActivity::Tools);
+            if self
+                .intent_activity_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.finish_error("durable intent persistence failed".into());
+                return;
+            }
             if !self
                 .execute_tools(tool_uses, &invocation, invocation_model.as_ref())
                 .await
@@ -2509,7 +2518,7 @@ impl LoopState {
         (!text.is_empty()).then_some(text)
     }
 
-    fn finish_error(&mut self, reason: String) {
+    pub(crate) fn finish_error(&mut self, reason: String) {
         let _ = self.transition(AgentRunPhase::Error, Some(reason));
     }
 

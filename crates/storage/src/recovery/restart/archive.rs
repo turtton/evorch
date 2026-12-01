@@ -157,6 +157,35 @@ impl Database {
             self.recovery_graph_cas(&expected.restart_id, &expected.manifest.manifest_id)?;
         let mut manifest = expected.manifest.clone();
         manifest.superseded = true;
+        for member in &expected.manifest.members {
+            let row = super::super::member_intent(&self.conn, &member.run_id)?;
+            let revision: u64 = self.conn.query_row(
+                "SELECT revision FROM resume_intents WHERE run_id=?1",
+                [&member.run_id],
+                |r| r.get(0),
+            )?;
+            let value = exact_json(&row.payload)?;
+            let revoked = super::super::revoked_projection(&value)?;
+            if row.incarnation != member.incarnation
+                || (if revoked {
+                    member.intent_revision.checked_add(1) != Some(revision)
+                } else {
+                    revision != member.intent_revision
+                })
+            {
+                return Ok(false);
+            }
+            if revoked {
+                crate::resume_intent::validate_payload(&row)?;
+                let receipt = value
+                    .get("snapshot")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<crate::RunContextReceipt>(v).ok());
+                if receipt != member.snapshot {
+                    return Ok(false);
+                }
+            }
+        }
         Ok(current.capture_id == expected.capture_id
             && current.successor_epoch == expected.successor_epoch
             && matches!(
@@ -303,6 +332,7 @@ pub(super) fn retain(
     if graph.manifest.members.iter().filter(|m| m.resume).count() != 1 {
         return Err(invalid("archive retention requires a single waiting root"));
     }
+    let mut rejected = None;
     for member in &graph.manifest.members {
         if member.resume != (member.run_id == thread.root_run_id)
             || (member.resume && member.snapshot.is_none())
@@ -325,7 +355,17 @@ pub(super) fn retain(
             [&member.run_id],
             |r| r.get(0),
         )?;
-        let intent = exact_json(&payload)?;
+        let intent = intent_json(&payload)?;
+        if member.resume {
+            let row = crate::resume_intent::ResumeIntentRecord {
+                run_id: member.run_id.clone(),
+                incarnation: member.incarnation.clone(),
+                payload: payload.clone(),
+            };
+            if !crate::resume_intent::validate_replay(&row)? {
+                rejected = Some((member, crate::resume_intent::revoke_replay(&row, true)?));
+            }
+        }
         if if member.resume {
             intent.get("active").and_then(|v| v.as_bool()) != Some(true)
                 || intent.get("resume_requested").and_then(|v| v.as_bool()) != Some(false)
@@ -370,6 +410,14 @@ pub(super) fn retain(
         )? != 1
     {
         return Err(invalid("archive retention revision changed"));
+    }
+    if let Some((member, row)) = rejected
+        && conn.execute(
+            "UPDATE resume_intents SET payload=?4 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",
+            params![member.run_id, member.incarnation, member.intent_revision, row.payload],
+        )? != 1
+    {
+        return Err(invalid("archive rejection revision changed"));
     }
     Ok(())
 }

@@ -41,6 +41,231 @@ pub enum ResumeIntentWriteOutcome {
     Replaced { current: String },
 }
 
+/// A registered execution may keep its in-memory prefix, but cannot replay a
+/// rejected prefix after losing that execution. The ACK covers both outcomes.
+pub struct LiveResumeIntentWrite {
+    pub outcome: ResumeIntentWriteOutcome,
+    pub replay_secret_detected: bool,
+}
+
+/// Read-only rejection is required for rows still owned by an unpublished cut
+/// or a claim. A retained endpoint additionally supplies its original wake CAS.
+#[derive(Debug)]
+pub struct ReplayRevocation {
+    pub expected: ResumeIntentRecord,
+    pub expected_revision: u64,
+    pub wake: Option<crate::recovery::restart::ArchivedWaitingWake>,
+}
+
+pub(crate) fn revoke_unowned_replay(
+    conn: &rusqlite::Connection,
+    request: &ReplayRevocation,
+) -> Result<bool, StorageError> {
+    let row = crate::recovery::member_intent(conn, &request.expected.run_id)?;
+    let revision: u64 = conn.query_row(
+        "SELECT revision FROM resume_intents WHERE run_id=?1",
+        [&row.run_id],
+        |r| r.get(0),
+    )?;
+    if row != request.expected || revision != request.expected_revision {
+        return Err(StorageError::StaleMutation);
+    }
+    let value: serde_json::Value = serde_json::from_str(&row.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    if replay_secret_detected(&value)? {
+        return Ok(true);
+    }
+    if validate_replay(&row)? {
+        return Ok(false);
+    }
+    let protected: bool = conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM recovery_members r JOIN recovery_manifests m USING(manifest_id)
+           WHERE r.run_id=?1 AND m.superseded=0
+         ) OR EXISTS (
+           SELECT 1 FROM recovery_claim_members c JOIN recovery_claims q USING(claim_id)
+           WHERE c.run_id=?1 AND q.state IN ('prepared','activated')
+         )",
+        [&row.run_id],
+        |r| r.get(0),
+    )?;
+    if protected {
+        return Ok(false);
+    }
+    if let Some(wake) = &request.wake {
+        wake.check(conn, &row.run_id, &row.incarnation, revision)?;
+    } else {
+        let retained: bool = conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM recovery_members r
+                JOIN restart_components c USING(manifest_id)
+                WHERE r.run_id=?1 AND r.incarnation=?2 AND r.intent_revision=?3
+                  AND c.disposition='archived_waiting'
+             )",
+            params![row.run_id, row.incarnation, revision],
+            |r| r.get(0),
+        )?;
+        if retained {
+            return Ok(false);
+        }
+    }
+    let replacement = revoke_replay(&row, true)?;
+    if conn.execute(
+        "UPDATE resume_intents SET payload=?1 WHERE run_id=?2 AND incarnation=?3 AND revision=?4
+          AND NOT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?2)",
+        params![replacement.payload, row.run_id, row.incarnation, revision],
+    )? != 1
+    {
+        return Err(StorageError::StaleMutation);
+    }
+    Ok(true)
+}
+
+pub const REPLAY_SECRET_REASON: &str = "送信済みの履歴に secret があるため再開できません。必要なら新しい thread でやり直してください。";
+
+pub fn replay_secret_detected(value: &serde_json::Value) -> Result<bool, StorageError> {
+    match value.get("replay_secret_detected") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        _ => Err(StorageError::Serialization(
+            "invalid replay revocation flag".into(),
+        )),
+    }
+}
+
+/// Inspect the original, unmodified payload with this process's guard.
+pub fn validate_replay(record: &ResumeIntentRecord) -> Result<bool, StorageError> {
+    let value: serde_json::Value = serde_json::from_str(&record.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    let revoked = replay_secret_detected(&value)?;
+    match crate::replay_secrets::validate_intent(&value, &secret_guard::SecretRedactor::from_env())
+    {
+        Ok(()) => Ok(!revoked),
+        Err(StorageError::ReplaySecretDetected { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Preserve receipts and side-effect evidence; only replay material is removed.
+pub(crate) fn revoke_replay(
+    record: &ResumeIntentRecord,
+    terminal: bool,
+) -> Result<ResumeIntentRecord, StorageError> {
+    let mut value: serde_json::Value = serde_json::from_str(&record.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    replay_secret_detected(&value)?;
+    if !value.is_object() {
+        return Err(StorageError::Serialization("invalid resume intent".into()));
+    }
+    value["replay_secret_detected"] = true.into();
+    for field in ["provider_input", "checkpoint"] {
+        value[field] = serde_json::Value::Null;
+    }
+    for field in ["compactions", "route_pins"] {
+        value[field] = serde_json::json!([]);
+    }
+    value["responses_replay"] = serde_json::json!({"floor": 0, "binding": {"mode": "unbound"}});
+    value["boundary_pending"] = false.into();
+    if terminal {
+        value["active"] = false.into();
+        value["resume_requested"] = false.into();
+    }
+    let record = ResumeIntentRecord {
+        payload: serde_json::to_string(&value)
+            .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?,
+        ..record.clone()
+    };
+    validate_payload(&record)?;
+    Ok(record)
+}
+
+/// Only registered same-incarnation writes use this API. Exact saves and new
+/// admissions retain their rejection contract. All decisions occur in the
+/// writer transaction, including sticky revocation and incarnation fencing.
+pub(crate) fn save_live(
+    conn: &rusqlite::Connection,
+    record: &ResumeIntentRecord,
+    terminal: Option<bool>,
+) -> Result<LiveResumeIntentWrite, StorageError> {
+    let tx = conn.unchecked_transaction()?;
+    let current: Option<ResumeIntentRecord> = tx
+        .query_row(
+            "SELECT run_id, incarnation, payload FROM resume_intents WHERE run_id=?1
+             AND NOT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?1)",
+            [&record.run_id],
+            |r| {
+                Ok(ResumeIntentRecord {
+                    run_id: r.get(0)?,
+                    incarnation: r.get(1)?,
+                    payload: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    let current = current.ok_or_else(|| StorageError::Io("missing live resume intent".into()))?;
+    if current.incarnation != record.incarnation {
+        if terminal.is_none() {
+            return Err(StorageError::StaleMutation);
+        }
+        return Ok(LiveResumeIntentWrite {
+            outcome: ResumeIntentWriteOutcome::Replaced {
+                current: current.incarnation,
+            },
+            replay_secret_detected: false,
+        });
+    }
+    let current_value: serde_json::Value = serde_json::from_str(&current.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    let candidate_value: serde_json::Value = serde_json::from_str(&record.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    let revoked = replay_secret_detected(&current_value)?
+        || replay_secret_detected(&candidate_value)?
+        || !validate_replay(record)?
+        || !validate_replay(&current)?;
+    let replacement;
+    let record = if revoked {
+        replacement = revoke_replay(record, false)?;
+        &replacement
+    } else {
+        record
+    };
+    let outcome = match terminal {
+        None => {
+            save(&tx, record, Some(&record.incarnation))?;
+            ResumeIntentWriteOutcome::Saved
+        }
+        Some(completed) => {
+            let value = validate_payload(record)?;
+            if completed && value.get("active").and_then(serde_json::Value::as_bool) != Some(false)
+            {
+                return Err(StorageError::Serialization(
+                    "retirement requires an inactive resume intent".into(),
+                ));
+            }
+            if !completed
+                && (value
+                    .get("resume_requested")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false)
+                    || !matches!(
+                        value.get("stop_reason").and_then(serde_json::Value::as_str),
+                        Some("operator_stopped" | "cancelled" | "cli_disconnected")
+                    ))
+            {
+                return Err(StorageError::Serialization(
+                    "unregistered stop requires a non-resuming stopped intent".into(),
+                ));
+            }
+            write_current_or_replaced_in_transaction(&tx, record)?
+        }
+    };
+    tx.commit()?;
+    Ok(LiveResumeIntentWrite {
+        outcome,
+        replay_secret_detected: revoked,
+    })
+}
+
 /// A human recovery Continue replaces exactly the released/activated revision.
 #[derive(Debug, Clone)]
 pub struct RecoveryContinueFence {
@@ -83,6 +308,7 @@ pub(crate) fn save_with_revision(
     revision: Option<u64>,
 ) -> Result<(), StorageError> {
     validate_payload(record)?;
+    validate_predecessor(conn, record, expected, revision.is_some())?;
     // Only the recovery release -> manual admission path adds a revision fence.
     // Ordinary saves, retirement, and unregistered stops retain their own CAS.
     let changed = if let (Some(expected), Some(revision)) = (expected, revision) {
@@ -107,18 +333,86 @@ pub(crate) fn replace_current(
     expected: &str,
 ) -> Result<(), StorageError> {
     validate_payload(record)?;
+    validate_predecessor(conn, record, Some(expected), true)?;
     if write(conn, record, Some(expected))? != 1 {
         return Err(StorageError::StaleMutation);
     }
     Ok(())
 }
 
-fn validate_payload(record: &ResumeIntentRecord) -> Result<serde_json::Value, StorageError> {
+pub(crate) fn validate_payload(
+    record: &ResumeIntentRecord,
+) -> Result<serde_json::Value, StorageError> {
     let value: serde_json::Value = serde_json::from_str(&record.payload)
         .map_err(|e| StorageError::Serialization(e.to_string()))?;
+    if replay_secret_detected(&value)? && !replay_material_erased(&value) {
+        return Err(StorageError::Serialization(
+            "revoked resume intent contains replay material".into(),
+        ));
+    }
     // Observational snapshots may redact; an exact replay prefix cannot.
     crate::replay_secrets::validate_intent(&value, &secret_guard::SecretRedactor::from_env())?;
     Ok(value)
+}
+
+pub(crate) fn replay_material_erased(value: &serde_json::Value) -> bool {
+    value
+        .get("provider_input")
+        .is_some_and(serde_json::Value::is_null)
+        && value
+            .get("checkpoint")
+            .is_some_and(serde_json::Value::is_null)
+        && value
+            .get("compactions")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+        && value
+            .get("route_pins")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+        && value.get("responses_replay")
+            == Some(&serde_json::json!({"floor": 0, "binding": {"mode": "unbound"}}))
+        && value.get("boundary_pending").and_then(|v| v.as_bool()) == Some(false)
+}
+
+fn validate_predecessor(
+    conn: &rusqlite::Connection,
+    record: &ResumeIntentRecord,
+    expected: Option<&str>,
+    admission: bool,
+) -> Result<(), StorageError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM resume_intents WHERE run_id=?1 AND incarnation=?2",
+            params![record.run_id, expected],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(payload) = previous else {
+        return Ok(());
+    };
+    let old = ResumeIntentRecord {
+        payload,
+        incarnation: expected.into(),
+        ..record.clone()
+    };
+    let value: serde_json::Value = serde_json::from_str(&old.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    if admission || record.incarnation != expected {
+        validate_payload(&old)?;
+        if replay_secret_detected(&value)? {
+            return Err(StorageError::Serialization(REPLAY_SECRET_REASON.into()));
+        }
+    }
+    let candidate: serde_json::Value = serde_json::from_str(&record.payload)
+        .map_err(|_| StorageError::Serialization("invalid resume intent".into()))?;
+    if replay_secret_detected(&value)? && !replay_secret_detected(&candidate)? {
+        return Err(StorageError::Serialization(REPLAY_SECRET_REASON.into()));
+    }
+    Ok(())
 }
 
 fn write(
@@ -177,12 +471,21 @@ fn write_current_or_replaced(
     record: &ResumeIntentRecord,
 ) -> Result<ResumeIntentWriteOutcome, StorageError> {
     let tx = conn.unchecked_transaction()?;
-    let outcome = if write(&tx, record, Some(&record.incarnation))? == 1 {
+    let outcome = write_current_or_replaced_in_transaction(&tx, record)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+fn write_current_or_replaced_in_transaction(
+    conn: &rusqlite::Connection,
+    record: &ResumeIntentRecord,
+) -> Result<ResumeIntentWriteOutcome, StorageError> {
+    let outcome = if write(conn, record, Some(&record.incarnation))? == 1 {
         ResumeIntentWriteOutcome::Saved
     } else {
         // The writer transaction distinguishes a real successor from missing or
         // tombstoned rows without a check/write race. I/O errors remain errors.
-        let current: Option<String> = tx
+        let current: Option<String> = conn
             .query_row(
                 "SELECT incarnation FROM resume_intents WHERE run_id=?1
                  AND run_id NOT IN (SELECT run_id FROM run_tombstones)",
@@ -195,7 +498,6 @@ fn write_current_or_replaced(
         };
         ResumeIntentWriteOutcome::Replaced { current }
     };
-    tx.commit()?;
     Ok(outcome)
 }
 
@@ -286,9 +588,40 @@ pub(crate) fn release_inactive_payloads(conn: &rusqlite::Connection) -> Result<u
     let releasable_row = releasable_row();
     let mut released = 0;
     for batch in candidates.chunks(RELEASE_BATCH_ROWS) {
-        let ids = vec!["?"; batch.len()].join(",");
+        let tx = conn.unchecked_transaction()?;
+        let mut allowed = Vec::new();
+        for run in batch {
+            let row = tx
+                .query_row(
+                    "SELECT run_id,incarnation,payload FROM resume_intents WHERE run_id=?1",
+                    [run],
+                    |r| {
+                        Ok(ResumeIntentRecord {
+                            run_id: r.get(0)?,
+                            incarnation: r.get(1)?,
+                            payload: r.get(2)?,
+                        })
+                    },
+                )
+                .optional();
+            let row = match row {
+                Ok(Some(row)) => row,
+                Ok(None) | Err(rusqlite::Error::InvalidColumnType(..)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // Maintenance must not erase the evidence before a later Continue
+            // checks the original payload. It has no execution ownership with
+            // which to revoke a rejected or malformed row.
+            if validate_replay(&row).unwrap_or(false) {
+                allowed.push(run);
+            }
+        }
+        if allowed.is_empty() {
+            continue;
+        }
+        let ids = vec!["?"; allowed.len()].join(",");
         // A fence may have appeared since the scan (direct writers share a lease).
-        released += conn.execute(
+        released += tx.execute(
             &format!(
                 "UPDATE resume_intents
                  SET payload = CASE
@@ -301,8 +634,9 @@ pub(crate) fn release_inactive_payloads(conn: &rusqlite::Connection) -> Result<u
                  END
                  WHERE run_id IN ({ids}) AND {releasable_row} AND {UNFENCED}"
             ),
-            rusqlite::params_from_iter(batch),
+            rusqlite::params_from_iter(allowed),
         )? as u64;
+        tx.commit()?;
     }
     Ok(released)
 }

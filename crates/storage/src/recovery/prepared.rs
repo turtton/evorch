@@ -192,6 +192,10 @@ pub(super) fn release(
                 payload.get("stop_reason").and_then(|v| v.as_str()),
                 Some("operator_stopped" | "cancelled")
             );
+            if revision == reserved && revoked_projection(&payload)? {
+                reserved_evidence(conn, member, reserved)?;
+                continue;
+            }
             if revision > reserved && active == Some(false) && stopped {
                 stopped_members.push(member.run_id.clone());
                 continue;

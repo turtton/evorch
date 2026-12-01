@@ -158,9 +158,6 @@ impl AgentRuntime {
                     caller_cancel: parent.execution.cancel_tx.subscribe(),
                 }));
             }
-            if let Some(reason) = self.continuation_refusal(child, entry) {
-                return Err(refused(&reason));
-            }
             if !matches!(
                 *parent.phase_rx.borrow(),
                 AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
@@ -176,6 +173,14 @@ impl AgentRuntime {
                 entry.map(|entry| entry.execution.publication().incarnation()),
             )
         };
+        self.ensure_replay_allowed(child)
+            .map_err(|error| ChildResumeError::Refused(error.to_string()))?;
+        if let Some(reason) = self.continuation_refusal(
+            child,
+            super::super::lock_runs(&self.shared.runs).get(&child),
+        ) {
+            return Err(refused(&reason));
+        }
         let bundle = store
             .restore_bundle(child)
             .map_err(read_failure)?
