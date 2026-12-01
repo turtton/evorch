@@ -53,6 +53,12 @@ async fn failure_of(response: ResponseTemplate) -> ProviderError {
         .expect_err("the backend refused the request")
 }
 
+fn stream_failure_event(error: Value) -> ResponseTemplate {
+    let event = json!({"type": "response.failed", "response": {
+        "id": "resp-denied", "status": "failed", "error": error}});
+    sse_response(&format!("event: response.failed\ndata: {event}\n\n"))
+}
+
 fn stream_failure(code: &str) -> ResponseTemplate {
     let event = json!({"type": "response.failed", "response": {
         "id": "resp-denied", "status": "failed",
@@ -87,6 +93,14 @@ async fn every_denial_shape_is_recognised_by_its_exact_code() {
         (
             "response.failed in the stream, flattened to HTTP 400",
             stream_failure(CODE),
+        ),
+        (
+            "detail.code wins over a different error.code",
+            http(
+                403,
+                &json!({"detail": {"code": CODE}, "error": {"code": "account_deactivated"}}),
+                &[],
+            ),
         ),
     ];
     for (name, response) in shapes {
@@ -167,6 +181,30 @@ async fn a_general_forbidden_stays_an_ordinary_authentication_failure() {
         (
             "the same code on a 401",
             http(401, &json!({"error": {"code": CODE}}), &[]),
+        ),
+        (
+            "detail.code wins over a matching error.code (the code read first decides)",
+            http(
+                403,
+                &json!({"detail": {"code": "account_deactivated"}, "error": {"code": CODE}}),
+                &[],
+            ),
+        ),
+        (
+            "detail.code wins over a matching top-level code",
+            http(
+                403,
+                &json!({"detail": {"code": "account_deactivated"}, "code": CODE}),
+                &[],
+            ),
+        ),
+        (
+            "a stream failure without a code whose message starts with it",
+            stream_failure_event(json!({"message": format!("{CODE}: not enabled")})),
+        ),
+        (
+            "a stream failure code that only starts with it before a colon",
+            stream_failure_event(json!({"code": format!("{CODE}: extra"), "message": "m"})),
         ),
         (
             "the invalid_access_program stream refusal observed for 0.166.0",

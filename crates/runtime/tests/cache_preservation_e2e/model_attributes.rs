@@ -7,7 +7,7 @@
 //! fixtures show how evorch reads those shapes, not what the subscription backend sends.
 use super::*;
 use base64::Engine as _;
-use mock_openai::HttpFailure;
+use mock_openai::{HttpFailure, ReasoningItem};
 use runtime::{AgentInvocationContext, ModelPreference, RoutePinRecord};
 
 const CODE: &str = "access_program_not_enabled";
@@ -749,47 +749,124 @@ fn age_model_system(db_path: &std::path::Path, run: RunId) -> usize {
     aged
 }
 
-// Given: a standard/off run saved in the form a build before the attributes wrote (two-element
-// member keys, no attribute fields), restarted by this build.
-// Then: the build update alone is no cache boundary. The resumed turn is the same member: no
-// fallback, the settings, tools and affinity key are unchanged, the history is append-only, and
-// the cache reuses the prefix the first turn sent.
+/// The process a restart moves to: a new runtime and routed model over the same mock backend,
+/// credentials and run database, with the routes the harness was configured with.
+fn restarted_process(
+    harness: &Harness,
+    db: &storage::Storage,
+    members: Vec<config::RouteCandidateConfig>,
+) -> (AgentRuntime, EventReceiver, Arc<dyn runtime::AgentModel>) {
+    let directory = harness._directory.path();
+    let mut settings = Config::load(&LoadOptions {
+        project_dir: Some(directory.into()),
+        user_config_dir: Some(directory.join(config::PROJECT_CONFIG_DIR)),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    settings.routing.routes.insert("worker".into(), members);
+    let bus = Arc::new(EventBus::new(1024));
+    let receiver = bus.subscribe();
+    let mut executor = ToolExecutor::new(bus.clone());
+    executor.register(Arc::new(BulkRead)).unwrap();
+    let credentials = Arc::new(FileCredentialStore::open(directory.join("credentials")).unwrap());
+    let catalog_cache = Arc::new(providers::CodexCatalogCache::new());
+    let model = codex_model_with_cache(
+        &settings,
+        &credentials,
+        &bus,
+        &harness.mock.codex_base_url(),
+        catalog_cache.clone(),
+    );
+    let storage_config = storage::StorageConfig {
+        db_path: directory.join("model-attributes.db"),
+        ..Default::default()
+    };
+    let runtime = runtime::compose_runtime_with_catalog_cache(
+        RuntimeComposition {
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+            user_config_dir: Some(directory.join("empty-user-config")),
+            config: &settings,
+            bus,
+            executor: Arc::new(executor),
+            credential_store: credentials,
+            env: Arc::new(MapEnv::default()),
+            model_source: ModelSource::Fixed(model.clone()),
+            workspace: None,
+        },
+        catalog_cache,
+    )
+    .unwrap()
+    .runtime
+    .with_sequential_run_ids()
+    .with_system_prompts(contract_prompts())
+    .with_compaction(settings.compaction.clone())
+    .with_run_store(runtime::RunStore::open(&storage_config, db.handle()).unwrap());
+    (runtime, receiver, model)
+}
+
+// Given: a standard/off run that the previous build sent and saved, with a reasoning item
+// the backend encrypted, then a restart into this build. The previous build's wire is the first
+// request recorded below (standard/off sends the same body in both builds, see the X1 test) and
+// its saved snapshot is rewritten to the old form: two-element member keys.
+// Then: the build update alone is no cache boundary. The new process's request carries the
+// previous request's history as its prefix with the encrypted reasoning kept, the same
+// settings, tools and affinity key, and the same pins; it does not fall back, and the cache
+// reuses the saved prefix.
 #[tokio::test]
 async fn a_run_saved_before_the_attributes_resumes_without_a_cache_boundary() {
-    let (mut harness, _db) = with_store(harness_for(
+    let reasoned_answer = ScriptedResponse::text_stream("reply", MODEL, ["one"])
+        .with_text_output_index(1)
+        .with_reasoning(ReasoningItem::new(0, "rs-before", "enc:rs-before:final"));
+    let (mut harness, db) = with_store(harness_for(
         vec![plain()],
         blue_only_catalog(),
-        vec![text_response("one"), text_response("two")],
+        vec![reasoned_answer, text_response("two")],
     ));
-    let (run, mut events) = first_turn(&mut harness, "legacy").await;
+    let (run, previous_events) = first_turn(&mut harness, "legacy").await;
+    let pins_before = pins(&harness, run);
     harness.runtime.cancel(run).unwrap();
-    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Error).await);
+    through_phase(&mut harness.receiver, run, AgentRunPhase::Error).await;
     harness.runtime.wait(run).await.unwrap();
     let aged = age_model_system(&harness._directory.path().join("model-attributes.db"), run);
     assert!(aged > 0, "the saved snapshot must have held member keys");
 
-    let resumed = harness.runtime.resume_chat(run, chat()).unwrap();
-    assert_eq!(resumed, run);
-    through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
-    events.extend(next_turn(&mut harness, run, "after the build update").await);
+    let (restarted, mut receiver, model) = restarted_process(&harness, &db, vec![plain()]);
+    assert_eq!(restarted.resume_chat(run, chat()).unwrap(), run);
+    through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(model.route_pins(&run.to_string()), pins_before);
+    restarted
+        .send_message(run, "after the build update".into())
+        .unwrap();
+    let events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
 
     let sent = posts(&harness);
     assert_eq!(sent.len(), 2);
-    assert_same_settings(&sent[0], &sent[1], "across the restart");
-    assert_append_only(Wire::Codex.protocol(), &sent[0], &sent[1]).unwrap();
-    assert!(sent.iter().all(|body| program_of(body).is_none()));
-    let usage = usage_of(&events, run);
-    assert_eq!(usage.len(), 2, "{usage:?}");
-    assert!(usage[0].1 == 0 && usage[0].0 > 0, "{usage:?}");
+    let (previous, resumed) = (&sent[0], &sent[1]);
+    assert!(previous.get("service_tier").is_none() && program_of(previous).is_none());
+    assert!(resumed.get("service_tier").is_none() && program_of(resumed).is_none());
+    assert_same_settings(previous, resumed, "across the restart");
+    assert_append_only(Wire::Codex.protocol(), previous, resumed).unwrap();
+    let reasoning_kept = resumed["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "reasoning" && item["encrypted_content"] == "enc:rs-before:final"
+    });
     assert!(
-        usage[1].1 >= usage[0].0,
-        "the restarted run reuses the saved prefix: {usage:?}"
+        reasoning_kept,
+        "the encrypted reasoning stays in the prefix"
+    );
+    let before = usage_of(&previous_events, run);
+    let after = usage_of(&events, run);
+    assert_eq!((before.len(), after.len()), (1, 1), "{before:?} {after:?}");
+    assert!(
+        after[0].1 >= before[0].0,
+        "the restarted run reuses the saved prefix: {before:?} {after:?}"
     );
     assert!(!events.iter().any(|event| matches!(
         &event.kind,
         EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
     )));
-    finish(&harness, run).await;
+    restarted.cancel(run).unwrap();
+    restarted.wait(run).await.unwrap();
 }
 
 // Given: the adapters other than Codex that carry a service tier (the official Responses API
@@ -837,4 +914,119 @@ async fn fast_reaches_the_other_dialects_as_a_priority_tier_and_never_as_a_progr
             finish(&harness, run).await;
         }
     }
+}
+
+async fn compact_once(harness: &Harness) -> Result<Option<providers::CompactionResult>, String> {
+    let invocation = AgentInvocationContext {
+        run_id: "compaction-run".into(),
+        purpose: event_bus::RequestPurpose::Compaction,
+        ..Default::default()
+    };
+    harness
+        .fixed_model
+        .as_ref()
+        .expect("routed Codex model")
+        .compact_context(&invocation, Role::Worker, &user_message(), &[], &[])
+        .await
+        .map_err(|error| error.to_string())
+}
+
+// Given: members the account's catalog rules out (a tier missing from a complete list, a
+// program missing from a complete list). The official compaction is judged like an ordinary
+// generation, before any scope resolution: no request reaches the backend, and the reason is
+// returned for the summarizer path. A member the catalog lists is sent, so the judgement is
+// what held the others back.
+#[tokio::test]
+async fn an_official_compaction_of_an_unsupported_member_sends_nothing() {
+    use config::{DaybreakAccess as D, ModelSpeed as S};
+    let cases = [
+        (json!({"service_tiers": []}), S::Fast, D::Off, false),
+        (
+            json!({"service_tiers": [{"id": "priority"}]}),
+            S::Ultrafast,
+            D::Off,
+            false,
+        ),
+        (
+            json!({"available_access_programs": {"cyber": ["standard"]}}),
+            S::Standard,
+            D::Blue,
+            false,
+        ),
+        (
+            json!({"service_tiers": [{"id": "priority"}]}),
+            S::Fast,
+            D::Off,
+            true,
+        ),
+        (
+            json!({"available_access_programs": {"cyber": ["daybreak_blue"]}}),
+            S::Standard,
+            D::Blue,
+            true,
+        ),
+    ];
+    for (catalog, speed, daybreak, listed) in cases {
+        let harness = harness_for(
+            vec![candidate(speed, daybreak)],
+            catalog.clone(),
+            vec![text_response("not a compaction")],
+        );
+        let outcome = compact_once(&harness).await;
+        let label = format!("{catalog} {speed:?} {daybreak:?}");
+        if listed {
+            assert_eq!(posts(&harness).len(), 1, "{label}: a listed member is sent");
+        } else {
+            let reason = outcome.expect_err(&label);
+            assert!(reason.contains("unsupported"), "{label}: {reason}");
+            assert!(posts(&harness).is_empty(), "{label}: no request is sent");
+        }
+    }
+}
+
+// Given: Blue first, then standard/off, and an official compaction that the backend refuses
+// with the exact denial code (in each shape). The compaction itself fails and goes to the
+// summarizer as before; the refusal also stops the Blue member for the run, so the next
+// compaction of the same run goes to the standard member without trying Blue again.
+// A 403 that is not the exact code stops nothing.
+#[tokio::test]
+async fn a_denied_official_compaction_stops_only_the_blue_member() {
+    for (shape, http, stream) in denial_shapes() {
+        let script = stream
+            .into_iter()
+            .chain([text_response("served by standard")])
+            .collect();
+        let harness = harness_for(vec![blue(), plain()], blue_only_catalog(), script);
+        if let Some(failure) = http {
+            harness.mock.fail_responses(0, 1, failure);
+        }
+        compact_once(&harness).await.expect_err(shape);
+        let _ = compact_once(&harness).await;
+        let sent = posts(&harness);
+        assert_eq!(sent.len(), 2, "{shape}: the compaction, then standard");
+        assert_eq!(program_of(&sent[0]), Some("daybreak_blue"), "{shape}");
+        assert_eq!(
+            program_of(&sent[1]),
+            None,
+            "{shape}: Blue is not tried again"
+        );
+    }
+
+    let harness = harness_for(
+        vec![blue(), plain()],
+        blue_only_catalog(),
+        vec![text_response("still Blue")],
+    );
+    harness.mock.fail_responses(
+        0,
+        1,
+        forbidden(
+            json!({"error": {"code": "account_deactivated"}}),
+            Vec::new(),
+        ),
+    );
+    compact_once(&harness).await.expect_err("a general 403");
+    let _ = compact_once(&harness).await;
+    let sent = posts(&harness);
+    assert_eq!(program_of(&sent[1]), Some("daybreak_blue"));
 }

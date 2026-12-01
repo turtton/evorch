@@ -1658,6 +1658,31 @@ impl AgentModel for RoutedModel {
         let Some(compactor) = provider.client.compactor() else {
             return Ok(None);
         };
+        // A compaction is sent with the member's speed and Daybreak, so it is judged first,
+        // from the same snapshot as an ordinary generation and before any scope resolution:
+        // a member the catalog rules out receives no compaction HTTP. The reason goes back
+        // to the summarizer path like any other official-compaction failure.
+        if let Some(reason) = self
+            .attribute_refusal(
+                provider,
+                &route,
+                replay_service_tier(route.attributes.speed),
+            )
+            .await?
+        {
+            return Err(RuntimeError::Model {
+                reason: format!(
+                    "profile={} model={}{}: unsupported: {reason}",
+                    route.profile,
+                    route.model_id,
+                    attributes_label(route.attributes)
+                        .map_or_else(String::new, |label| format!(" attributes={label}"))
+                )
+                .chars()
+                .take(500)
+                .collect(),
+            });
+        }
         let base_model_id = route.model_id.as_str();
         let model_allows_tools = !matches!(
             self.router
@@ -1729,7 +1754,18 @@ impl AgentModel for RoutedModel {
                         .collect();
                     request.responses_replay.as_mut().unwrap().expected_scope = Some(*actual);
                 }
-                Err(error) => return Err(provider_error(error)),
+                Err(error) => {
+                    // Only an exact refusal of the access program stops the member; the
+                    // summarizer fallback above this call is unchanged.
+                    if routing::is_access_program_denial(
+                        &error,
+                        &route,
+                        provider.profile.provider_type,
+                    ) {
+                        self.record_member_stop(&route, &invocation.run_id, None);
+                    }
+                    return Err(provider_error(error));
+                }
             }
         }
         Err(RuntimeError::Model {

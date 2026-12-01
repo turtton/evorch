@@ -136,7 +136,9 @@ pub const ACCESS_PROGRAM_NOT_ENABLED: &str = "access_program_not_enabled";
 /// 正規化する。code の読み方は Codex 0.171.0 (`codex-api/src/api_bridge.rs`) に合わせ、本文の
 /// `/detail/code`、`/error/code` の順で最初に見つかった文字列、無ければヘッダー `x-error-json`
 /// (標準 base64 の JSON の `error.code`) を使う。ヘッダーが壊れているときは無視する。
-/// 一致しないときは本文をそのまま返す (一般の 403 は従来どおり認証エラーのまま)。ヘッダー由来の
+/// 一致しないときは本文をそのまま返す (一般の 403 は従来どおり認証エラーのまま)。ただし、先に読んだ
+/// code が不一致なのに本文の `error.code` やトップレベルの `code` が拒否の code と一致する場合は、
+/// 後段の判定がこの結論を覆さないよう、本文の前に説明を付けて拒否として読めない形にする。ヘッダー由来の
 /// 自由文は本文へ入れず、固定の説明だけを付ける。
 pub(crate) fn normalize_access_program_denial(body: String, x_error_json: Option<&str>) -> String {
     use base64::Engine as _;
@@ -159,6 +161,10 @@ pub(crate) fn normalize_access_program_denial(body: String, x_error_json: Option
     });
     if code.as_deref() == Some(ACCESS_PROGRAM_NOT_ENABLED) {
         format!("{ACCESS_PROGRAM_NOT_ENABLED}: the requested access program is not enabled")
+    } else if body_error_code_is(&body, ACCESS_PROGRAM_NOT_ENABLED) {
+        format!(
+            "the first code read from detail.code, error.code or x-error-json is not exact, so this is not a denial of the access program {body}"
+        )
     } else {
         body
     }
