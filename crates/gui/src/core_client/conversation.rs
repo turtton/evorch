@@ -19,7 +19,7 @@ use super::connection::Action;
 use super::features::diagnostics::metrics::{
     RATE_HINT, TTFT_HINT, cache_hint, cache_text, context_metric, rate_text, ttft_text,
 };
-use super::features::diagnostics::{LaneCost, cost_hint, cost_text, total_cost};
+use super::features::diagnostics::{cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
 use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
@@ -232,8 +232,6 @@ pub struct ConversationIo<'a> {
     pub link_base: Option<&'a Path>,
     /// What the ledger holds for the selected thread, once the core answered.
     pub thread_usage: Option<&'a ThreadUsage>,
-    /// What the lanes the selected thread opened cost, as far as they were read.
-    pub lane_cost: &'a LaneCost,
     /// The branches being created from the selected project's conversations.
     pub branching: &'a Branching,
 }
@@ -678,11 +676,8 @@ fn header(
                     });
                 });
             });
-            let thread_total = io
-                .thread_usage
-                .filter(|usage| &usage.thread == thread)
-                .map(|usage| &usage.total);
-            let (total_text, total_hint) = total_cost(thread_total, io.lane_cost);
+            let usage = io.thread_usage.filter(|usage| &usage.thread == thread);
+            let (total_text, total_hint) = total_cost(usage);
             ui.label(muted(format!("Total cost {total_text}")))
                 .on_hover_text(total_hint);
         });
@@ -1295,6 +1290,7 @@ mod tests {
                 ttft_ms: Some(1_200),
                 ..Default::default()
             },
+            lanes: Default::default(),
         };
         let mut harness = Harness::builder()
             .with_size(egui::vec2(260.0, 160.0))
@@ -1345,6 +1341,7 @@ mod tests {
                 },
             }),
             conversation_average: Default::default(),
+            lanes: Default::default(),
         };
         let root = RunId::new("current").unwrap();
         for (latest_run, shown) in [("current", "cache 75.0%"), ("old", "cache —")] {

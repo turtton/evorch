@@ -5,7 +5,8 @@
 //! read for the selected thread, and the core's `usage_changed` event only says that
 //! asking again may give another answer: a notice that arrives while the read waits
 //! is asked once after it settled, never sooner than [`REASK_GAP`] after the last ask,
-//! and only when it names the selected thread (or a run the client does not know).
+//! and only when it names the selected thread, a lane (the cost holds the lanes the thread
+//! opened) or a run the client does not know.
 use std::time::{Duration, Instant};
 
 use workbench_protocol::{
@@ -16,9 +17,17 @@ use workbench_protocol::{
 };
 
 use super::read::{Phase, Read, retry_usage};
-use super::usage::cells;
+use super::usage::{add, cells, subtract};
 use crate::core_client::cache::Cache;
 use crate::model::telemetry::pricing::PARTIAL_COST_HINT;
+
+/// Whether `thread` is a lane thread, whoever manages it.
+fn is_lane(cache: &Cache, thread: &ThreadId) -> bool {
+    cache
+        .threads
+        .get(thread.as_str())
+        .is_some_and(|summary| summary.lane)
+}
 
 /// The shortest time between two asks made because of notices.
 pub(super) const REASK_GAP: Duration = Duration::from_secs(2);
@@ -61,11 +70,6 @@ impl ThreadUsageState {
 
     pub(super) fn read(&mut self) -> &mut Read {
         &mut self.read
-    }
-
-    /// Whether a read of the thread is in flight.
-    pub(super) fn waiting(&self) -> bool {
-        *self.read.phase() == Phase::Waiting
     }
 
     /// The usage of `thread`, when it is the thread this state read.
@@ -115,8 +119,9 @@ impl ThreadUsageState {
         }
     }
 
-    /// Whether the notices so far may concern the thread: every run of it, and every
-    /// run the cache does not know yet, since that run may be new in this thread.
+    /// Whether the notices so far may concern the thread: every run of it, a run of any lane
+    /// (the thread's lanes are in its cost, and the client does not know whose they are), and
+    /// every run the cache does not know yet, since that run may be new in this thread.
     fn absorb(&mut self, cache: &Cache) {
         let Some(thread) = &self.thread else {
             self.noticed.clear();
@@ -125,10 +130,9 @@ impl ThreadUsageState {
         };
         let concerned = std::mem::take(&mut self.noticed_all)
             || self.noticed.iter().any(|run| {
-                cache
-                    .runs
-                    .get(run.as_str())
-                    .is_none_or(|summary| &summary.thread == thread)
+                cache.runs.get(run.as_str()).is_none_or(|summary| {
+                    &summary.thread == thread || is_lane(cache, &summary.thread)
+                })
             });
         self.noticed.clear();
         self.dirty |= concerned;
@@ -255,6 +259,33 @@ pub(crate) fn cost_hint(scope: &str, value: Option<&UsageValue>) -> String {
     hint
 }
 
+/// The text and the hover of the conversation header's total cost: the thread, its subagents
+/// and the lanes it opened. A thread that opened no lane shows its own total as before; with
+/// lanes the hover splits the three, and each part keeps its lower-bound marking.
+pub(crate) fn total_cost(usage: Option<&ThreadUsage>) -> (String, String) {
+    const SCOPE: &str = "Main agent and all of its subagents in this thread";
+    let Some(usage) = usage.filter(|usage| usage.lanes.lanes > 0) else {
+        let total = usage.map(|usage| &usage.total);
+        return (cost_text(total), cost_hint(SCOPE, total));
+    };
+    let mut sum = usage.total.clone();
+    add(&mut sum.totals, &usage.lanes.total.totals);
+    sum.incomplete |= usage.lanes.total.incomplete;
+    let subagents = UsageValue {
+        totals: subtract(&usage.total.totals, &usage.conversation.totals),
+        incomplete: usage.total.incomplete,
+    };
+    let hint = format!(
+        "{}\nThis thread: {}\nSubagents: {}\nLanes opened from this thread ({}, closed ones included): {}",
+        cost_hint("Total cost", Some(&sum)),
+        cost_text(Some(&usage.conversation)),
+        cost_text(Some(&subagents)),
+        usage.lanes.lanes,
+        cost_text(Some(&usage.lanes.total)),
+    );
+    (cost_text(Some(&sum)), hint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +333,7 @@ mod tests {
                     latest: RequestTiming::default(),
                 }),
                 conversation_average: RequestTiming::default(),
+                lanes: Default::default(),
             }),
         };
         state.reply(state.generation(), outcome(read));
@@ -327,6 +359,43 @@ mod tests {
             },
             incomplete,
         }
+    }
+
+    // Given: a thread's usage with and without lanes / When: the header's total is told
+    // Then: without lanes it is the thread's own total as before; with lanes it adds them and
+    //       the hover names the thread, its subagents and the lanes apart, keeping a lower bound
+    #[test]
+    fn the_total_adds_the_lanes_and_the_hover_splits_thread_subagents_and_lanes() {
+        let usage = |lanes: u32, lane_value: UsageValue| ThreadUsage {
+            thread: ThreadId::new("t").unwrap(),
+            total: value(3, 2_000_000, 0, false),
+            conversation: value(1, 1_500_000, 0, false),
+            current_root_latest: None,
+            conversation_average: RequestTiming::default(),
+            lanes: workbench_protocol::namespaces::diagnostics::LaneUsage {
+                lanes,
+                total: lane_value,
+            },
+        };
+        let (text, hint) = total_cost(Some(&usage(0, UsageValue::default())));
+        assert_eq!(text, "$2.00");
+        assert!(hint.starts_with("Main agent and all of its subagents in this thread: $2.00"));
+        assert!(!hint.contains("Lanes"), "{hint}");
+        assert_eq!(total_cost(None).0, "$—");
+
+        let (text, hint) = total_cost(Some(&usage(2, value(2, 500_000, 0, false))));
+        assert_eq!(text, "$2.50");
+        assert!(hint.starts_with("Total cost: $2.50"), "{hint}");
+        assert!(hint.contains("This thread: $1.50"), "{hint}");
+        assert!(hint.contains("Subagents: $0.50"), "{hint}");
+        assert!(
+            hint.contains("Lanes opened from this thread (2, closed ones included): $0.50"),
+            "{hint}"
+        );
+
+        let (text, hint) = total_cost(Some(&usage(1, value(1, 500_000, 0, true))));
+        assert_eq!(text, "$2.50*");
+        assert!(hint.contains(RETENTION_HINT), "{hint}");
     }
 
     #[test]

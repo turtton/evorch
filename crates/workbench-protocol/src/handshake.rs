@@ -25,9 +25,11 @@ impl ProtocolVersion {
     /// (`ShellJobView::observed_seq`); version 4 adds the planned restart's
     /// interrupt policy (`RestartBinding::interrupt_on_timeout`), its typed
     /// diagnostic (`RestartManagementStatus::diagnostic`) and the typed refusal
-    /// reason (`ErrorDetails::RestartRefusal`). Earlier versions are not spoken at all, so
+    /// reason (`ErrorDetails::RestartRefusal`); version 5 adds the clean core stop; version 6
+    /// adds the latest request's token counts to `RequestTiming` and the cost of a thread's
+    /// lanes to `ThreadUsage`. Earlier versions are not spoken at all, so
     /// a mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(5);
+    pub const CURRENT: Self = Self(6);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

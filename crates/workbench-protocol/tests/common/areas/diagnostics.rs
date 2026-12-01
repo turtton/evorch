@@ -99,7 +99,8 @@ pub fn samples() -> AreaSamples {
                     "current_root_latest": {"run": "run-1", "latest": {
                         "tokens_per_second_x10": 333, "ttft_ms": 840,
                         "input_tokens": 1_000, "cache_read_tokens": 800}},
-                    "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200}}}),
+                    "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "lanes": {"lanes": 2, "total": {"totals": totals(), "incomplete": true}}}}),
             ),
             reply(
                 "run_usage",

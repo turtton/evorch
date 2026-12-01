@@ -3,8 +3,8 @@
 use super::*;
 use workbench_protocol::{
     namespaces::diagnostics::{
-        DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, GetThreadUsage, LIVE_USAGE_MINUTES,
-        LiveUsage, ReadOutcome, ThreadUsage, UsageTotals, UsageValue,
+        DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
+        ReadOutcome, ThreadUsage, UsageTotals, UsageValue,
     },
     operation::{OperationState, OperationView},
 };
@@ -130,6 +130,7 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
                 conversation: value(9, 750_000, false),
                 current_root_latest: None,
                 conversation_average: Default::default(),
+                lanes: Default::default(),
             }),
         })),
     );
@@ -138,51 +139,54 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
     screen.capture("conversation-cost");
 }
 
-// Given: the selected thread, which opened one lane (thr-4)
-// When: the core answers the usage of the thread and of the lane
-// Then: both were asked, the header's total adds the lane to the thread, and its hover
-//       gives the thread's and the lane's share; before the lane's answer the total is a
-//       lower bound
+// Given: the selected thread, whose usage answer carries a closed-or-detached lane's cost
+// When: the answer arrives
+// Then: the header's total adds the lane to the thread, and its hover splits the thread, its
+//       subagents and the lanes apart; no read of the lane thread itself is made
 #[test]
 fn the_header_total_adds_the_cost_of_the_lanes_the_thread_opened() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     let asked = diagnostics_asked(screen.settle());
-    let find = |thread: &str| {
-        asked
-            .iter()
-            .find_map(|(tag, query)| match query {
-                DiagnosticsQuery::GetThreadUsage(get) if get.thread.as_str() == thread => {
-                    Some((*tag, get.clone()))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("the usage of {thread} was asked"))
-    };
-    let answer = |screen: &mut Screen, (tag, get): (u64, GetThreadUsage), micro: u64| {
-        reply(
-            screen,
-            tag,
-            DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
-                operation: ready(get.operation_id),
-                data: Some(ThreadUsage {
-                    thread: get.thread,
-                    total: value(2, micro, false),
-                    conversation: value(1, micro, false),
-                    current_root_latest: None,
-                    conversation_average: Default::default(),
-                }),
-            })),
-        );
-    };
-    answer(&mut screen, find("thr-1"), 2_500_000);
-    screen.harness.get_by_label("Total cost $2.50*");
-    answer(&mut screen, find("thr-4"), 500_000);
-    screen.harness.get_by_label("Total cost $3.00");
-    screen.harness.get_by_label("Total cost $3.00").hover();
+    let (tag, get) = asked
+        .iter()
+        .find_map(|(tag, query)| match query {
+            DiagnosticsQuery::GetThreadUsage(get) if get.thread.as_str() == "thr-1" => {
+                Some((*tag, get.clone()))
+            }
+            _ => None,
+        })
+        .expect("the usage of the selected thread was asked");
+    assert!(
+        asked.iter().all(|(_, query)| !matches!(query,
+            DiagnosticsQuery::GetThreadUsage(get) if get.thread.as_str() != "thr-1")),
+        "the lanes come with the thread's answer, not with reads of their own"
+    );
+    reply(
+        &mut screen,
+        tag,
+        DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
+            operation: ready(get.operation_id),
+            data: Some(ThreadUsage {
+                thread: get.thread,
+                total: value(3, 2_000_000, false),
+                conversation: value(1, 1_500_000, false),
+                current_root_latest: None,
+                conversation_average: Default::default(),
+                lanes: LaneUsage {
+                    lanes: 2,
+                    total: value(2, 500_000, false),
+                },
+            }),
+        })),
+    );
+    screen.harness.get_by_label("Total cost $2.50");
+    screen.harness.get_by_label("Total cost $2.50").hover();
     screen.harness.run_steps(4);
+    screen.harness.get_by_label_contains("This thread: $1.50");
+    screen.harness.get_by_label_contains("Subagents: $0.50");
     screen
         .harness
-        .get_by_label_contains("Lanes opened from this thread (1, closed ones included): $0.50");
+        .get_by_label_contains("Lanes opened from this thread (2, closed ones included): $0.50");
 }
 
 // Given: the Usage tab opened from the footer

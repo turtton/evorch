@@ -32,7 +32,6 @@ use workbench_protocol::{
 };
 
 mod context;
-mod lane_cost;
 mod live;
 pub(crate) mod metrics;
 pub mod quota;
@@ -41,9 +40,7 @@ mod run_usage;
 mod thread_usage;
 mod usage;
 
-pub use lane_cost::LaneCost;
-pub(crate) use lane_cost::total_cost;
-pub(crate) use thread_usage::{cost_hint, cost_text};
+pub(crate) use thread_usage::{cost_hint, cost_text, total_cost};
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
 
@@ -94,7 +91,6 @@ enum Pending {
     Usage { generation: u64 },
     Today { generation: u64 },
     Thread { generation: u64 },
-    Lane { thread: ThreadId, generation: u64 },
     Run(GetRunUsage),
     Live { generation: u64 },
     Context { generation: u64, append: bool },
@@ -129,7 +125,6 @@ pub struct DiagnosticsFeature {
     today: Option<UsageTotals>,
     today_next: Option<Instant>,
     thread_usage: thread_usage::ThreadUsageState,
-    lane_costs: lane_cost::LaneCosts,
     run_usage: run_usage::RunUsageState,
     live_read: Read,
     live_request: Option<GetLiveUsage>,
@@ -171,7 +166,6 @@ impl Default for DiagnosticsFeature {
             today: None,
             today_next: None,
             thread_usage: thread_usage::ThreadUsageState::default(),
-            lane_costs: lane_cost::LaneCosts::default(),
             run_usage: run_usage::RunUsageState::default(),
             live_read: Read::default(),
             live_request: None,
@@ -256,11 +250,6 @@ impl DiagnosticsFeature {
         self.thread_usage.usage(thread)
     }
 
-    /// What the lanes `lead` opened cost, as far as they were read.
-    pub fn lane_cost(&self, lead: &ThreadId) -> LaneCost {
-        self.lane_costs.cost(lead)
-    }
-
     pub(super) fn observe_root(&mut self, thread: Option<&ThreadId>, root: Option<&RunId>) {
         self.thread_usage.observe_root(thread, root);
     }
@@ -293,10 +282,7 @@ impl DiagnosticsFeature {
     /// How long until a notice about the selected thread may be asked, so the screen
     /// wakes for it.
     pub fn thread_usage_wake_in(&self, now: Instant) -> Option<Duration> {
-        [self.thread_usage.wake_in(now), self.lane_costs.wake_in(now)]
-            .into_iter()
-            .flatten()
-            .min()
+        self.thread_usage.wake_in(now)
     }
 
     /// Lets a test that drives a real core read the thread again without waiting out the
@@ -320,19 +306,6 @@ impl DiagnosticsFeature {
         {
             let tag = self.tag(Pending::Thread {
                 generation: self.thread_usage.generation(),
-            });
-            ctx.query(
-                tag,
-                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(request)),
-            );
-        }
-        if let Some((request, generation)) =
-            self.lane_costs
-                .due(selected.as_ref(), ctx.cache(), now, active)
-        {
-            let tag = self.tag(Pending::Lane {
-                thread: request.thread.clone(),
-                generation,
             });
             ctx.query(
                 tag,
@@ -713,7 +686,6 @@ impl Feature for DiagnosticsFeature {
         self.usage_due = true;
         self.usage_next = None;
         self.thread_usage.forget();
-        self.lane_costs.forget();
         self.run_usage = run_usage::RunUsageState::default();
         self.live_read.forget();
         self.live = None;
@@ -735,7 +707,6 @@ impl Feature for DiagnosticsFeature {
                 self.context_read.event(view);
                 self.today_read.event(view);
                 self.thread_usage.read().event(view);
-                self.lane_costs.event(view);
                 self.run_usage.event(view);
                 self.live_read.event(view);
             }
@@ -744,7 +715,6 @@ impl Feature for DiagnosticsFeature {
                 // when the notice names it, which needs the cache and is decided when asking.
                 self.live_due = true;
                 self.thread_usage.notice(change);
-                self.lane_costs.notice(change);
                 self.run_usage.notice(change);
             }
             DiagnosticsEvent::ProviderQuotasChanged {} => self.live_due = true,
@@ -785,14 +755,6 @@ impl Feature for DiagnosticsFeature {
                         self.run_usage
                             .reply(&request, Err(error.code.unwrap_or(ErrorCode::Busy)));
                     }
-                    Pending::Lane { thread, generation } => {
-                        self.lane_costs.reject(
-                            &thread,
-                            generation,
-                            error.code.unwrap_or(ErrorCode::Busy),
-                            error.message,
-                        );
-                    }
                     Pending::Live { generation } => {
                         self.live_read.fail(generation, error.message);
                     }
@@ -822,9 +784,6 @@ impl Feature for DiagnosticsFeature {
             }
             (Pending::Thread { generation }, DiagnosticsReply::ThreadUsage(outcome)) => {
                 self.thread_usage.reply(generation, *outcome);
-            }
-            (Pending::Lane { thread, generation }, DiagnosticsReply::ThreadUsage(outcome)) => {
-                self.lane_costs.reply(&thread, generation, *outcome);
             }
             (Pending::Run(request), DiagnosticsReply::RunUsage(outcome)) => {
                 self.run_usage.reply(&request, Ok(*outcome));

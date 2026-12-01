@@ -321,6 +321,24 @@
             },
             "run": "run-1"
           },
+          "lanes": {
+            "lanes": 2,
+            "total": {
+              "incomplete": true,
+              "totals": {
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 100,
+                "failed": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "reasoning_tokens": 50,
+                "recorded_cost_micro_usd": 12500,
+                "requests": 3,
+                "unpriced_tokens": 0,
+                "unreported_requests": 0
+              }
+            }
+          },
           "thread": "thr-1",
           "total": {
             "incomplete": false,

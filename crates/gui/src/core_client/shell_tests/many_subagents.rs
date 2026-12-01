@@ -289,9 +289,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     let mut inspect = |screen: &Screen, queries: Vec<(u64, Query)>| {
         for (tag, query) in queries {
             match query {
-                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get))
-                    if get.thread.as_str() == "thr-1" =>
-                {
+                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get)) => {
                     assert!(
                         pending.is_empty(),
                         "thread usage should go before new card reads"
@@ -319,6 +317,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                     ttft_ms: Some(1_200),
                                     ..Default::default()
                                 },
+                                lanes: Default::default(),
                             }),
                         })),
                     );

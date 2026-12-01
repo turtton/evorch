@@ -162,11 +162,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 5);
-  assert(protocolMismatch({ protocol_version: 5 }) === null);
-  for (const version of [3, 4, 6]) {
+  assert(PROTOCOL_VERSION === 6);
+  assert(protocolMismatch({ protocol_version: 6 }) === null);
+  for (const version of [3, 4, 5, 7]) {
     const message = protocolMismatch({ protocol_version: version });
-    assert(message !== null && message.includes("v5") && message.includes(`v${version}`));
+    assert(message !== null && message.includes("v6") && message.includes(`v${version}`));
   }
 });
 

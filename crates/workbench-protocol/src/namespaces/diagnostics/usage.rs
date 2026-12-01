@@ -51,6 +51,20 @@ pub struct ThreadUsage {
     pub current_root_latest: Option<RootTiming>,
     /// Timing averaged over retained successful response requests of the conversation roots.
     pub conversation_average: RequestTiming,
+    /// The lanes opened from this thread, which `total` does not include.
+    pub lanes: LaneUsage,
+}
+
+/// What the lanes opened from a thread cost: every lane whose origin is the thread, closed
+/// ones included and whoever manages them now (a detach or a reattach to another thread
+/// does not move a lane's cost away from the thread that opened it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneUsage {
+    /// How many lanes the thread opened.
+    pub lanes: u32,
+    /// The usage of all their runs; `incomplete` when any lane's may have left the ledger.
+    pub total: UsageValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

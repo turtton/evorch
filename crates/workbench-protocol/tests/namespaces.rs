@@ -420,7 +420,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // is refused the same way instead of failing at its first restart request.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(5));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(6));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

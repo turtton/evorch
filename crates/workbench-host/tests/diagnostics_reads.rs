@@ -730,3 +730,97 @@ fn a_saved_run_without_a_thread_or_a_request_has_zero_usage_that_is_incomplete()
     assert_eq!(run.total.totals, Default::default());
     assert!(run.total.incomplete);
 }
+
+/// A lane of `origin` whose thread is `thread`, with one saved root run `root`.
+fn open_lane(w: &World, origin: &str, thread: &str, root: &str) {
+    use storage::lanes::{LaneBrief, LanePolicy, LaneWorkspaceDeclaration, NewLane};
+    let writer = w.store.handle();
+    writer
+        .create_lane(NewLane {
+            lane_id: format!("lane-of-{thread}"),
+            thread_id: thread.into(),
+            origin_thread_id: origin.into(),
+            origin_run_id: "root-1".into(),
+            creation_key: format!("open-{thread}"),
+            brief: LaneBrief {
+                objective: "work".into(),
+                inputs: vec![],
+                deliverables: vec!["artifact".into()],
+                acceptance_criteria: vec!["test".into()],
+                constraints: vec![],
+                workspace: LaneWorkspaceDeclaration {
+                    branch: None,
+                    worktree: None,
+                    notes: None,
+                },
+                report_policy: LanePolicy::Attached,
+                verification_requirements: Default::default(),
+            },
+            start_seed: "seed".into(),
+            project_id: None,
+            project_root: Some("/repo".into()),
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+    writer
+        .upsert_run_context(&run_row(root, None, thread))
+        .unwrap();
+    writer
+        .record_usage_requests(vec![request_of(
+            &format!("q-{root}"),
+            Some(root),
+            Some(0.5),
+            now_ns(),
+        )])
+        .unwrap();
+}
+
+// Given: thread `t` opened a lane that spent $0.50, and the lane is then detached
+// When: the usage of `t`, of another thread and of the lane thread itself is read
+// Then: the lane stays in what `t` opened (it is not in `total`, and not in another thread's)
+//       even though nobody manages it any more
+#[test]
+fn a_thread_reports_the_lanes_it_opened_even_after_they_are_detached() {
+    use storage::lane_management::{
+        LaneAttachGuard, LaneManagementAction, LaneManagementActor, LaneManagementRequest,
+    };
+    let w = seeded_world(now_ns());
+    open_lane(&w, "t", "lane-t", "lane-root");
+    let lanes_of = |id: &str, thread: &str| {
+        let usage = w.read(|| ask_thread_usage(&w, id, thread)).data.unwrap();
+        (usage.lanes, usage.total)
+    };
+
+    let (lanes, total) = lanes_of("opened", "t");
+    assert_eq!(lanes.lanes, 1);
+    assert_eq!(lanes.total.totals.requests, 1);
+    assert_eq!(lanes.total.totals.recorded_cost_micro_usd, 500_000);
+    assert_eq!(
+        total.totals.requests, 4,
+        "the lane is not in the thread's own total"
+    );
+    assert_eq!(lanes_of("other", "other").0.lanes, 0);
+    assert_eq!(lanes_of("itself", "lane-t").0.lanes, 0);
+
+    w.store
+        .handle()
+        .apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: "detach".into(),
+                lane_id: "lane-of-lane-t".into(),
+                expected_management_revision: 1,
+                action: LaneManagementAction::Detach,
+            },
+            LaneManagementActor::User,
+            Some(LaneAttachGuard {
+                pinned: false,
+                archived: false,
+            }),
+            2,
+        )
+        .unwrap();
+    let (lanes, _) = lanes_of("detached", "t");
+    assert_eq!(lanes.lanes, 1);
+    assert_eq!(lanes.total.totals.recorded_cost_micro_usd, 500_000);
+}

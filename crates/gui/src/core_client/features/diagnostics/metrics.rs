@@ -18,7 +18,7 @@ pub(crate) fn cache_text(latest: &RequestTiming) -> String {
 }
 
 /// What the cache hover says: the latest request's rate, and the cached and all input tokens
-/// the retained usage ledger holds for the scope, such as `1.20M / 1.50M`.
+/// the retained usage ledger holds for the scope, as exact counts such as `1,200,000 / 1,500,000`.
 pub(crate) fn cache_hint(cumulative: Option<&UsageValue>) -> String {
     let totals = cumulative
         .map(|value| &value.totals)
@@ -26,11 +26,24 @@ pub(crate) fn cache_hint(cumulative: Option<&UsageValue>) -> String {
     match totals {
         Some(totals) => format!(
             "{CACHE_HINT}\nCumulative cached / all input tokens: {} / {}",
-            crate::format::compact_count(totals.cache_read_tokens),
-            crate::format::compact_count(totals.input_tokens),
+            grouped(totals.cache_read_tokens),
+            grouped(totals.input_tokens),
         ),
         None => format!("{CACHE_HINT}\nCumulative cached / all input tokens: —"),
     }
+}
+
+/// A count with thousands separators, so the hover says the exact number of tokens.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn cache_percent(cached: u64, input: u64) -> String {
@@ -112,7 +125,7 @@ mod tests {
         };
         let hint = cache_hint(Some(&usage(1_500_000, 1_200_000)));
         assert!(hint.starts_with(CACHE_HINT), "{hint}");
-        assert!(hint.ends_with("1.20M / 1.50M"), "{hint}");
+        assert!(hint.ends_with("1,200,000 / 1,500,000"), "{hint}");
         assert!(cache_hint(Some(&usage(0, 0))).ends_with(": —"));
         assert!(cache_hint(None).ends_with(": —"));
     }
