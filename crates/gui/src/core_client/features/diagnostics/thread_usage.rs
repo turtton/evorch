@@ -260,13 +260,11 @@ pub(crate) fn cost_hint(scope: &str, value: Option<&UsageValue>) -> String {
 }
 
 /// The text and the hover of the conversation header's total cost: the thread, its subagents
-/// and the lanes it opened. A thread that opened no lane shows its own total as before; with
-/// lanes the hover splits the three, and each part keeps its lower-bound marking.
+/// and the lanes it opened. The hover always splits the thread from its subagents and adds
+/// a lanes line only when the thread opened a lane; each part keeps its lower-bound marking.
 pub(crate) fn total_cost(usage: Option<&ThreadUsage>) -> (String, String) {
-    const SCOPE: &str = "Main agent and all of its subagents in this thread";
-    let Some(usage) = usage.filter(|usage| usage.lanes.lanes > 0) else {
-        let total = usage.map(|usage| &usage.total);
-        return (cost_text(total), cost_hint(SCOPE, total));
+    let Some(usage) = usage else {
+        return (cost_text(None), cost_hint("Total cost", None));
     };
     let mut sum = usage.total.clone();
     add(&mut sum.totals, &usage.lanes.total.totals);
@@ -275,14 +273,19 @@ pub(crate) fn total_cost(usage: Option<&ThreadUsage>) -> (String, String) {
         totals: subtract(&usage.total.totals, &usage.conversation.totals),
         incomplete: usage.total.incomplete,
     };
-    let hint = format!(
-        "{}\nThis thread: {}\nSubagents: {}\nLanes opened from this thread ({}, closed ones included): {}",
+    let mut hint = format!(
+        "{}\nThis thread: {}\nSubagents: {}",
         cost_hint("Total cost", Some(&sum)),
         cost_text(Some(&usage.conversation)),
         cost_text(Some(&subagents)),
-        usage.lanes.lanes,
-        cost_text(Some(&usage.lanes.total)),
     );
+    if usage.lanes.lanes > 0 {
+        hint.push_str(&format!(
+            "\nLanes opened from this thread ({}, closed ones included): {}",
+            usage.lanes.lanes,
+            cost_text(Some(&usage.lanes.total)),
+        ));
+    }
     (cost_text(Some(&sum)), hint)
 }
 
@@ -362,8 +365,8 @@ mod tests {
     }
 
     // Given: a thread's usage with and without lanes / When: the header's total is told
-    // Then: without lanes it is the thread's own total as before; with lanes it adds them and
-    //       the hover names the thread, its subagents and the lanes apart, keeping a lower bound
+    // Then: the hover always gives the thread's and its subagents' share; the lanes line and
+    //       their addition to the total appear only with lanes, keeping a lower bound
     #[test]
     fn the_total_adds_the_lanes_and_the_hover_splits_thread_subagents_and_lanes() {
         let usage = |lanes: u32, lane_value: UsageValue| ThreadUsage {
@@ -379,7 +382,9 @@ mod tests {
         };
         let (text, hint) = total_cost(Some(&usage(0, UsageValue::default())));
         assert_eq!(text, "$2.00");
-        assert!(hint.starts_with("Main agent and all of its subagents in this thread: $2.00"));
+        assert!(hint.starts_with("Total cost: $2.00"), "{hint}");
+        assert!(hint.contains("This thread: $1.50"), "{hint}");
+        assert!(hint.contains("Subagents: $0.50"), "{hint}");
         assert!(!hint.contains("Lanes"), "{hint}");
         assert_eq!(total_cost(None).0, "$—");
 
