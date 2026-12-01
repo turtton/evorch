@@ -2910,3 +2910,47 @@ async fn the_loss_a_replay_entry_carries_leaves_with_the_entry() {
         })
     );
 }
+#[tokio::test]
+async fn a_scoped_terminal_leaves_a_sequence_gap_that_costs_other_scopes_a_snapshot_not_events() {
+    let limits = SubscriptionLimits {
+        replay_events: 2,
+        ..Default::default()
+    };
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    p.state.lock().unwrap().publish(event(0), limits);
+    let _scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let before = p
+        .subscribe_with_snapshot(&all(None))
+        .unwrap()
+        .started
+        .high_water;
+    {
+        // The terminal takes the sequence after `before` and is no replay
+        // entry; the entry that follows it evicts event(0) and becomes the head.
+        let mut s = p.state.lock().unwrap();
+        s.revoke_scopes(&[SubscriptionScope::Management], limits);
+        s.publish_losing(event(1), vec![SubscriptionScope::Management], limits);
+        s.publish(event(2), limits);
+        assert_eq!(s.replay.len(), 2);
+        assert_eq!(s.replay[0].cursor.sequence.get(), before.sequence.get() + 2);
+    }
+    // Not the scope that lost the question, but the continuity check cannot
+    // tell the gap from lost events: a new snapshot, never a silent skip.
+    let mut resumed = p.subscribe_with_snapshot(&all(Some(before))).unwrap();
+    assert!(resumed.started.snapshot_id.is_some());
+    assert_eq!(
+        resumed.recv().await.unwrap().event,
+        UiEvent::Projection(ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::CursorTooOld
+        })
+    );
+    // From the cursor of the gap itself, the events follow.
+    let gap = EventCursor {
+        sequence: Sequence(before.sequence.get() + 1),
+        ..before
+    };
+    let mut resumed = p.subscribe_with_snapshot(&all(Some(gap))).unwrap();
+    assert!(resumed.started.snapshot_id.is_none());
+    assert_eq!(resumed.recv().await.unwrap().event, event(1));
+    assert_eq!(resumed.recv().await.unwrap().event, event(2));
+}

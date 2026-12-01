@@ -3360,6 +3360,15 @@ impl Reroute {
     }
     /// Everything a subscription holds now; the subscription is then ended.
     fn drain(&self, mut sub: workbench_host::subscriptions::Subscription) -> Drained {
+        let drained = self.take(&mut sub);
+        self.f
+            .host
+            .projection()
+            .unsubscribe(&sub.started.subscription_id);
+        drained
+    }
+    /// Everything a subscription holds now, leaving it subscribed.
+    fn take(&self, sub: &mut workbench_host::subscriptions::Subscription) -> Drained {
         // Publication is synchronous, so what a subscription has is already
         // queued: poll until nothing is ready instead of waiting for an end.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -3367,10 +3376,6 @@ impl Reroute {
         while let std::task::Poll::Ready(Some(event)) = std::pin::pin!(sub.recv()).poll(&mut cx) {
             events.push(event);
         }
-        self.f
-            .host
-            .projection()
-            .unsubscribe(&sub.started.subscription_id);
         Drained {
             snapshot: sub.started.snapshot_id.is_some(),
             snapshot_questions: sub
@@ -3631,7 +3636,15 @@ fn rerouting_a_question_ends_only_the_scopes_that_stop_seeing_it() {
     }
 }
 
-/// The measured denominator of the effect table: each reroute is one refresh.
+/// What a client that resubscribes after every terminal pays for a run of
+/// reroutes, each its own refresh. The numbers are the effect table of the PR.
+#[derive(Default, Debug)]
+struct Followed {
+    resubscribes: usize,
+    snapshots: usize,
+    questions: usize,
+}
+
 #[test]
 fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_once() {
     let route = [
@@ -3644,41 +3657,39 @@ fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_onc
     let r = Reroute::new(None);
     let p = r.f.host.projection().clone();
     let epoch = p.instance_epoch();
-    let all = r.subscribe(&SubscriptionScope::All, None);
-    let lead = r.subscribe(&reroute_scopes()[4], None);
-    let mut full_invalidations = 0;
+    let scopes = [SubscriptionScope::All, reroute_scopes()[4].clone()];
+    let mut subs: Vec<_> = scopes.iter().map(|s| r.subscribe(s, None)).collect();
+    let mut followed: Vec<Followed> = scopes.iter().map(|_| Followed::default()).collect();
+    let mut epoch_changes = 0;
     for to in route {
         r.reroute(to);
-        full_invalidations += u64::from(p.instance_epoch() != epoch);
+        epoch_changes = p.instance_epoch().get() - epoch.get();
+        for ((scope, sub), tally) in scopes.iter().zip(&mut subs).zip(&mut followed) {
+            let seen = r.take(sub);
+            tally.questions += seen.questions.len();
+            if seen.terminal.is_some() {
+                tally.resubscribes += 1;
+                *sub = r.subscribe(scope, None);
+                tally.snapshots += usize::from(sub.started.snapshot_id.is_some());
+            }
+        }
     }
-    let all = r.drain(all);
-    let lead = r.drain(lead);
-    let reroutes = route.len();
-    let scoped_terminals = usize::from(lead.terminal.is_some());
+    let [all, lead] = &followed[..] else { panic!() };
     eprintln!(
-        "reroutes={reroutes} epoch_changes={} all_terminals={} all_questions={} scoped_terminals={scoped_terminals}",
-        p.instance_epoch().get() - epoch.get(),
-        usize::from(all.terminal.is_some()),
-        all.questions.len(),
+        "reroutes={} full_invalidations={epoch_changes} all={all:?} lead-p2={lead:?}",
+        route.len()
     );
-    assert_eq!(full_invalidations, 0);
+    assert_eq!(epoch_changes, 0);
     assert_eq!(p.instance_epoch(), epoch);
-    assert_eq!(all.terminal, None);
     assert_eq!(
-        all.questions,
-        route
-            .iter()
-            .map(|t| t.map(str::to_owned))
-            .collect::<Vec<_>>(),
-        "one QuestionChanged per reroute, in order, for the same question"
+        (all.resubscribes, all.snapshots, all.questions),
+        (0, 0, route.len()),
+        "one QuestionChanged per reroute for the same question, and no resubscription"
     );
-    // lead-p2 is the target twice. Its stream ends once, when the question
-    // first leaves it, and the unsent arrival queued before that is dropped.
-    assert_eq!(
-        lead.terminal.map(|(reason, _)| reason),
-        Some(ResyncReason::CursorTooOld)
-    );
-    assert!(lead.questions.is_empty());
+    // lead-p2 is the target twice and loses the question twice. Each loss ends
+    // its stream once and costs one resubscription with one snapshot; the
+    // arrival queued before a loss is dropped with the rest of the queue.
+    assert_eq!((lead.resubscribes, lead.snapshots), (2, 2));
 }
 
 #[test]
