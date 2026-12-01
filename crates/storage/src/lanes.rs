@@ -301,6 +301,19 @@ impl crate::Database {
         crate::repo::lanes::managed_lane_leads(&self.conn)
     }
 
+    /// The threads of the lanes opened from `origin_thread_id`, in lane ID order: every
+    /// live lane whose origin it is, closed ones included and whoever manages them now. A
+    /// detach or a reattach changes the lead, never the origin.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn lane_threads_opened_from(
+        &self,
+        origin_thread_id: &str,
+    ) -> Result<Vec<String>, crate::StorageError> {
+        crate::repo::lanes::live_thread_ids_opened_from(&self.conn, origin_thread_id)
+    }
+
     /// The lanes `lead_thread_id` currently manages, in lane ID order. A read
     /// only membership scan: unlike `lane_list` it stores no cursor listing.
     ///

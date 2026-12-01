@@ -220,6 +220,21 @@ pub(crate) fn get(conn: &Connection, lane_id: &str) -> Result<Option<LaneRecord>
         .optional()?)
 }
 
+/// The thread of every live lane opened from `origin_thread_id`, in lane ID order: whoever
+/// manages it now, closed or detached, since the origin does not change.
+pub(crate) fn live_thread_ids_opened_from(
+    conn: &Connection,
+    origin_thread_id: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT thread_id FROM lanes WHERE origin_thread_id = ?1 AND {LIVE} ORDER BY lane_id"
+    ))?;
+    statement
+        .query_map([origin_thread_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 /// The thread of every live lane, in lane ID order.
 pub(crate) fn live_thread_ids(conn: &Connection) -> Result<Vec<String>, StorageError> {
     let mut statement = conn.prepare_cached(&format!(

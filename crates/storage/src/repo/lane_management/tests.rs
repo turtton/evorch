@@ -681,3 +681,32 @@ fn report_cas_rejects_both_old_and_current_detached_revision() {
         None
     );
 }
+// Given: a lane opened from "lead", then detached and reattached to "target"
+// When: the threads each lead opened are listed at every step
+// Then: the lane stays listed under its origin and never moves to the lead that manages it now
+#[test]
+fn a_lane_stays_with_the_thread_that_opened_it_across_detach_and_reattach() {
+    let f = Fixture::new(LanePolicy::Attached);
+    let opened =
+        |origin: &str| crate::repo::lanes::live_thread_ids_opened_from(f.c(), origin).unwrap();
+    assert_eq!(opened("lead"), ["thread"]);
+    assert!(opened("target").is_empty());
+
+    f.apply("detach", 1, LaneManagementAction::Detach);
+    assert_eq!(
+        opened("lead"),
+        ["thread"],
+        "a detached lane is still its origin's"
+    );
+
+    f.apply(
+        "reattach",
+        2,
+        LaneManagementAction::Reattach {
+            lead_thread_id: "target".into(),
+            expected_lead_root_run_id: "target-root".into(),
+        },
+    );
+    assert_eq!(opened("lead"), ["thread"]);
+    assert!(opened("target").is_empty(), "the new lead did not open it");
+}

@@ -17,7 +17,7 @@ use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
     ids::{RunId, ThreadId},
     namespaces::diagnostics::{
-        RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageTotals, UsageValue,
+        LaneUsage, RequestTiming, RootTiming, RunUsage, ThreadUsage, UsageTotals, UsageValue,
     },
 };
 
@@ -89,6 +89,8 @@ impl<'a> Timing<'a> {
                     None
                 },
                 ttft_ms: row.ttft_ms,
+                input_tokens: row.usage_reported.then_some(row.input_tokens),
+                cache_read_tokens: row.usage_reported.then_some(row.cache_read_tokens),
             })
     }
 
@@ -96,6 +98,7 @@ impl<'a> Timing<'a> {
         RequestTiming {
             tokens_per_second_x10: rate(self.output, self.duration_ms),
             ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
+            ..RequestTiming::default()
         }
     }
 }
@@ -178,7 +181,46 @@ pub(super) fn thread_usage(
         },
         current_root_latest,
         conversation_average: conversation_timing.average(),
+        lanes: lane_usage(database, thread, now_ns, retention_days)?,
     })
+}
+
+/// What the lanes opened from `thread` cost. A lane belongs to the thread that opened it
+/// (its origin) for good, so a detach, a reattach to another lead or a close moves nothing.
+/// Each lane is read as a thread of its own, and is incomplete as such.
+fn lane_usage(
+    database: &Database,
+    thread: &ThreadId,
+    now_ns: i64,
+    retention_days: u32,
+) -> Result<LaneUsage, WorkbenchError> {
+    let mut usage = LaneUsage::default();
+    for lane in database
+        .lane_threads_opened_from(thread.as_str())
+        .map_err(storage_error)?
+    {
+        let ids: Vec<String> = database
+            .runs_of_thread(&lane)
+            .map_err(storage_error)?
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect();
+        let rows = if ids.is_empty() {
+            Vec::new()
+        } else {
+            database
+                .usage_requests_for_runs(&ids)
+                .map_err(storage_error)?
+        };
+        let created_at_ns = database
+            .thread(&lane)
+            .map_err(storage_error)?
+            .map(|row| row.created_at_ns);
+        usage.lanes += 1;
+        merge(&mut usage.total.totals, &totals_of(&rows));
+        usage.total.incomplete |= may_be_rolled_up(created_at_ns, now_ns, retention_days);
+    }
+    Ok(usage)
 }
 
 /// The usage of `run` alone. A run with no request, no thread and no saved context

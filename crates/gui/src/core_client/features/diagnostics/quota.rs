@@ -292,6 +292,8 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
         "Provider quota",
         "What the provider reports as left in each profile's allowance",
     );
+    let now_ms = now_ms();
+    let mut next_reset = false;
     egui::Grid::new("usage-provider-quota")
         .striped(true)
         .spacing(egui::vec2(16.0, 4.0))
@@ -325,25 +327,53 @@ pub fn provider_quota_table(ui: &mut egui::Ui, quotas: &[wire::ProviderQuota]) {
                         |basis_points| format!("{:.1}%", f64::from(basis_points) / 100.0),
                     ));
                     ui.label(window.usage_label.as_deref().unwrap_or("—"));
-                    ui.label(
-                        window
-                            .resets_at_ms
-                            .and_then(|ms| i64::try_from(ms).ok())
-                            .and_then(chrono::DateTime::from_timestamp_millis)
-                            .map_or_else(
-                                || "—".to_owned(),
-                                |at| {
-                                    at.with_timezone(&chrono::Local)
-                                        .format("%m-%d %H:%M")
-                                        .to_string()
-                                },
-                            ),
-                    );
+                    let resets = ui.label(resets_in(window.resets_at_ms, now_ms));
+                    if let Some(at) = window.resets_at_ms {
+                        next_reset |= at > now_ms;
+                        if let Some(at) = absolute_reset(at) {
+                            resets.on_hover_text(at);
+                        }
+                    }
                     ui.label(&status);
                     ui.end_row();
                 }
             }
         });
+    if next_reset {
+        ui.ctx().request_repaint_after(RESET_REPAINT);
+    }
+}
+
+/// How often the table is drawn again while a reset is still ahead, so the time left does
+/// not stand still.
+const RESET_REPAINT: Duration = Duration::from_secs(30);
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+/// The time left until a window resets, `1d 7h 3m`; `now` once the reset time has passed
+/// (the snapshot is then older than the reset), `—` when the provider names none.
+fn resets_in(resets_at_ms: Option<u64>, now_ms: u64) -> String {
+    let Some(at) = resets_at_ms else {
+        return "—".into();
+    };
+    let left = Duration::from_millis(at.saturating_sub(now_ms));
+    if left.as_secs() == 0 {
+        "now".into()
+    } else {
+        crate::format::duration(left)
+    }
+}
+
+/// The reset time of a window as local `%m-%d %H:%M`, for the hover.
+fn absolute_reset(resets_at_ms: u64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp_millis(i64::try_from(resets_at_ms).ok()?)?;
+    Some(
+        at.with_timezone(&chrono::Local)
+            .format("%m-%d %H:%M")
+            .to_string(),
+    )
 }
 
 fn provider_quota_status(quota: &wire::ProviderQuota) -> String {
@@ -360,6 +390,10 @@ fn provider_quota_status(quota: &wire::ProviderQuota) -> String {
 }
 
 fn tooltip(quota: &wire::ProviderQuota) -> String {
+    tooltip_at(quota, now_ms())
+}
+
+fn tooltip_at(quota: &wire::ProviderQuota, now_ms: u64) -> String {
     let mut text = format!("{} · {} quota", service_name(quota.provider), quota.profile);
     if quota.state == wire::QuotaState::Loading {
         text.push_str("\nLoading automatically…");
@@ -387,15 +421,16 @@ fn tooltip(quota: &wire::ProviderQuota) -> String {
         if let Some(usage) = &w.usage_label {
             text.push_str(&format!(" ({usage})"));
         }
-        if let Some(at) = w
-            .resets_at_ms
-            .and_then(|ms| i64::try_from(ms).ok())
-            .and_then(chrono::DateTime::from_timestamp_millis)
-        {
-            text.push_str(&format!(
-                "; resets {}",
-                at.with_timezone(&chrono::Local).format("%m-%d %H:%M")
-            ));
+        if let Some(at) = w.resets_at_ms {
+            let left = resets_in(Some(at), now_ms);
+            if left == "now" {
+                text.push_str("; resets now");
+            } else {
+                text.push_str(&format!("; resets in {left}"));
+            }
+            if let Some(absolute) = absolute_reset(at) {
+                text.push_str(&format!(" ({absolute})"));
+            }
         }
     }
     text
@@ -441,6 +476,47 @@ mod tests {
         assert!(quotas.profiles().is_empty());
         assert!(!quotas.take_due(now + RETRY));
     }
+    // Given: a fixed clock and reset times before it, at it, just after it, in minutes,
+    //        in hours and in days, and none
+    // When: each is formatted
+    // Then: the time left reads as `1d 7h 3m`; a past or imminent (under a second) reset
+    //       reads `now` and a missing one `—`
+    #[test]
+    fn the_time_to_a_reset_is_a_duration_and_a_passed_or_missing_one_is_told_apart() {
+        const NOW: u64 = 1_700_000_000_000;
+        let left = |ms: u64| resets_in(Some(NOW + ms), NOW);
+        assert_eq!(left((24 + 7) * 3_600_000 + 3 * 60_000), "1d 7h 3m");
+        assert_eq!(left(2 * 86_400_000), "2d");
+        assert_eq!(left(5 * 3_600_000 + 30 * 60_000), "5h 30m");
+        assert_eq!(left(3_599_000), "59m 59s");
+        assert_eq!(left(45_000), "45s");
+        assert_eq!(left(1_000), "1s");
+        assert_eq!(left(999), "now");
+        assert_eq!(left(0), "now");
+        assert_eq!(resets_in(Some(NOW - 60_000), NOW), "now");
+        assert_eq!(resets_in(None, NOW), "—");
+    }
+
+    // Given: a window resetting in 1d 7h 3m and one whose reset has passed
+    // When: the details are built at a fixed clock
+    // Then: they say how long is left and keep the absolute time; a passed reset says now
+    #[test]
+    fn the_details_tell_the_time_left_and_keep_the_absolute_reset_time() {
+        const NOW: u64 = 1_700_000_000_000;
+        let mut ahead = window("7d", Some(4000));
+        ahead.resets_at_ms = Some(NOW + (31 * 60 + 3) * 60_000);
+        let mut passed = window("5h", Some(7500));
+        passed.resets_at_ms = Some(NOW - 1);
+        let quota = ready("work", wire::QuotaProvider::Claude, vec![ahead, passed]);
+        let details = tooltip_at(&quota, NOW);
+        let absolute = absolute_reset(NOW + (31 * 60 + 3) * 60_000).unwrap();
+        assert!(
+            details.contains(&format!("; resets in 1d 7h 3m ({absolute})")),
+            "{details}"
+        );
+        assert!(details.contains("; resets now ("), "{details}");
+    }
+
     fn window(label: &str, remaining: Option<u16>) -> wire::QuotaWindow {
         wire::QuotaWindow {
             id: label.into(),

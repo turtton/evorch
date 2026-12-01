@@ -3,7 +3,7 @@
 use super::*;
 use workbench_protocol::{
     namespaces::diagnostics::{
-        DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, LIVE_USAGE_MINUTES, LiveUsage,
+        DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
         ReadOutcome, ThreadUsage, UsageTotals, UsageValue,
     },
     operation::{OperationState, OperationView},
@@ -116,9 +116,7 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
         })
         .expect("the usage of the selected thread was asked");
     assert_eq!(get.thread.as_str(), "thr-1");
-    screen
-        .harness
-        .get_by_label("Total cost (incl. subagents) $—");
+    screen.harness.get_by_label("Total cost $—");
     screen.harness.get_by_label("$—");
 
     reply(
@@ -132,14 +130,63 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
                 conversation: value(9, 750_000, false),
                 current_root_latest: None,
                 conversation_average: Default::default(),
+                lanes: Default::default(),
             }),
         })),
     );
-    screen
-        .harness
-        .get_by_label("Total cost (incl. subagents) $2.50*");
+    screen.harness.get_by_label("Total cost $2.50*");
     screen.harness.get_by_label("$0.75");
     screen.capture("conversation-cost");
+}
+
+// Given: the selected thread, whose usage answer carries a closed-or-detached lane's cost
+// When: the answer arrives
+// Then: the header's total adds the lane to the thread, and its hover splits the thread, its
+//       subagents and the lanes apart; no read of the lane thread itself is made
+#[test]
+fn the_header_total_adds_the_cost_of_the_lanes_the_thread_opened() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let asked = diagnostics_asked(screen.settle());
+    let (tag, get) = asked
+        .iter()
+        .find_map(|(tag, query)| match query {
+            DiagnosticsQuery::GetThreadUsage(get) if get.thread.as_str() == "thr-1" => {
+                Some((*tag, get.clone()))
+            }
+            _ => None,
+        })
+        .expect("the usage of the selected thread was asked");
+    assert!(
+        asked.iter().all(|(_, query)| !matches!(query,
+            DiagnosticsQuery::GetThreadUsage(get) if get.thread.as_str() != "thr-1")),
+        "the lanes come with the thread's answer, not with reads of their own"
+    );
+    reply(
+        &mut screen,
+        tag,
+        DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
+            operation: ready(get.operation_id),
+            data: Some(ThreadUsage {
+                thread: get.thread,
+                total: value(3, 2_000_000, false),
+                conversation: value(1, 1_500_000, false),
+                current_root_latest: None,
+                conversation_average: Default::default(),
+                lanes: LaneUsage {
+                    lanes: 2,
+                    total: value(2, 500_000, false),
+                },
+            }),
+        })),
+    );
+    screen.harness.get_by_label("Total cost $2.50");
+    screen.harness.get_by_label("Total cost $2.50").hover();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label_contains("This thread: $1.50");
+    screen.harness.get_by_label_contains("Subagents: $0.50");
+    screen
+        .harness
+        .get_by_label_contains("Lanes opened from this thread (2, closed ones included): $0.50");
 }
 
 // Given: the Usage tab opened from the footer

@@ -46,7 +46,7 @@ pub(super) fn add(into: &mut UsageTotals, other: &UsageTotals) {
     into.unreported_requests += other.unreported_requests;
 }
 
-fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
+pub(super) fn subtract(from: &UsageTotals, part: &UsageTotals) -> UsageTotals {
     UsageTotals {
         requests: from.requests.saturating_sub(part.requests),
         failed: from.failed.saturating_sub(part.failed),

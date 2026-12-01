@@ -424,7 +424,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // list's plan progress (`ThreadSummary::plan_progress`), which a version 6 client does not accept.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(7));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(8));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

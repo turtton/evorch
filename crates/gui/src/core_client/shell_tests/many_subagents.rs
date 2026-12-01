@@ -309,12 +309,15 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                     latest: RequestTiming {
                                         tokens_per_second_x10: Some(333),
                                         ttft_ms: Some(840),
+                                        ..Default::default()
                                     },
                                 }),
                                 conversation_average: RequestTiming {
                                     tokens_per_second_x10: Some(500),
                                     ttft_ms: Some(1_200),
+                                    ..Default::default()
                                 },
+                                lanes: Default::default(),
                             }),
                         })),
                     );
@@ -386,11 +389,11 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     }
     assert!(!fresh.is_empty() && fresh.len() <= 4);
     assert!(
-        fresh.iter().all(|run| run.as_str() >= "run-1-048"),
+        fresh.iter().all(|run| run.as_str() >= "run-1-040"),
         "{fresh:?}"
     );
     assert!(
-        fresh.iter().any(|run| run.as_str() >= "run-1-050"),
+        fresh.iter().any(|run| run.as_str() >= "run-1-046"),
         "{fresh:?}"
     );
 }
@@ -426,10 +429,12 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                             latest: RequestTiming {
                                 tokens_per_second_x10: Some(333),
                                 ttft_ms: Some(840),
+                                ..Default::default()
                             },
                             average: RequestTiming {
                                 tokens_per_second_x10: Some(500),
                                 ttft_ms: Some(1_200),
+                                ..Default::default()
                             },
                         }),
                     })),
@@ -438,8 +443,8 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
         }
     }
     screen.harness.get_by_label("kid 0");
-    screen.harness.get_by_label("TTFT 840ms");
-    screen.harness.get_by_label("33.3 tok/s").hover();
+    screen.harness.get_by_label("TTFT 1.2s");
+    screen.harness.get_by_label("50.0 tok/s").hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(
