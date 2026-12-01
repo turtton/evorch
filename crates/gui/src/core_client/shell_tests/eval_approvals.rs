@@ -1,6 +1,6 @@
 //! The Evaluator's approval requests: their whole input is read without the Show full input
 //! button, and once it is there the card lays out what an evaluation costs, which samples
-//! replay and what the candidate changes, with the request's text below and the raw input
+//! replay and what the candidate changes, with the request's text and the raw input
 //! folded. Only an approval of the Evaluator tool the input names is laid out.
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -12,28 +12,54 @@ const SUMMARY: &str = include_str!("../../../visual-support/eval-start-summary.t
 /// The overview sent with it: three samples and three role changes.
 const OVERVIEW: &str = include_str!("../../../visual-support/eval-start-overview.json");
 
-fn start_input_with(overview: serde_json::Value) -> String {
-    json!({"kind": "eval_start", "summary": SUMMARY, "overview": overview}).to_string()
+fn start_input_with(summary: &str, overview: serde_json::Value) -> String {
+    json!({"kind": "eval_start", "summary": summary, "overview": overview}).to_string()
 }
+
+/// The Evaluator's text for the target sample alone, as [`start_input`]'s overview says.
+const SINGLE_SUMMARY: &str = "Start an evaluation of a candidate configuration (ADR 0036).
+
+Target sample thr-1: ログイン後のリダイレクトが next を無視する
+  2 × baseline and candidate = 4 replays; original $0.4800 → estimated $1.9200
+  pinned: sample 3f9a2c41d0be, inputs 9c01e7aa52f3
+
+Estimated total: $1.9200
+
+Cost and limits:
+Runs: 4 replays (1 threads × baseline and candidate × repeat), each replaying the whole thread with a simulated user, then 2 judged pairs.
+Models the agents run on: codex/gpt-5.2, codex/gpt-5.3-codex
+Billed separately, in neither figure above: the simulated user (codex/gpt-5.2) and the judge (codex/gpt-5.2).
+
+Roles the candidate changes:
+  worker: codex/gpt-5.2 → codex/gpt-5.3-codex
+Roles the changes can reach: worker
+
+Candidate overlay:
+[agents.worker]
+profile = \"codex\"
+model = \"gpt-5.3-codex\"";
 
 /// A target sample alone, with one role change.
 fn start_input() -> String {
-    start_input_with(json!({
-        "estimated_total": "$1.9200",
-        "replays": 4,
-        "samples": [{
-            "thread_id": "thr-1", "purpose": "target",
-            "problem": "ログイン後のリダイレクトが next を無視する",
-            "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
-        }],
-        "changed_roles": [{
-            "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
-        }],
-        "changed_tool_descriptions": [],
-        "affected_roles": ["worker"],
-        "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
-        "common_overlay": false,
-    }))
+    start_input_with(
+        SINGLE_SUMMARY,
+        json!({
+            "estimated_total": "$1.9200",
+            "replays": 4,
+            "samples": [{
+                "thread_id": "thr-1", "purpose": "target",
+                "problem": "ログイン後のリダイレクトが next を無視する",
+                "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
+            }],
+            "changed_roles": [{
+                "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
+            }],
+            "changed_tool_descriptions": [],
+            "affected_roles": ["worker"],
+            "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
+            "common_overlay": false,
+        }),
+    )
 }
 
 /// Two regression samples beside the target, three role changes and a tool description.
@@ -41,7 +67,7 @@ fn start_input_with_regressions() -> String {
     let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
     overview["changed_tool_descriptions"] =
         json!([{"tool": "apply_patch", "model": "codex/gpt-5.3-codex"}]);
-    start_input_with(overview)
+    start_input_with(SUMMARY, overview)
 }
 
 /// thr-1, in a window of `size`, waiting on ap-1, an approval of `tool`, and nothing else;
@@ -201,59 +227,65 @@ fn assert_in_sight(screen: &Screen, labels: &[&str]) {
     }
 }
 
+/// Opens the folded section `header` of the card.
+fn unfold(screen: &mut Screen, header: &str) {
+    screen.harness.get_by_label(header).click();
+    screen.harness.run_steps(3);
+}
+
 // Given: thr-1 in a 1024×768 window, waiting on an eval_start approval
-// When: its whole input, with a full-length request text and the overview, has been read
-// Then: the cost with what it leaves out, the sample, the role change and Approve are in
-//       sight together, the request's text scrolls below the overview, the raw input is
-//       folded, and Approve is enabled
+// When: its whole input, with the overview, has been read
+// Then: the cost with what it leaves out, the target sample, the role change and Approve are
+//       in sight together, the request's text and the raw input are folded, and Approve is
+//       enabled; unfolded, they show the text with its line breaks and the raw input
 #[test]
 fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     let mut screen = screen_asking("eval_start", egui::vec2(1024.0, 768.0), true);
     settled(&mut screen);
     read(&mut screen, start_input());
     for label in [
-        "Estimated cost",
-        "$1.9200",
         "for 4 replays, baseline and candidate",
-        "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
-        "2 × baseline and candidate = 4 replays · original $0.4800 → estimated $1.9200",
-        "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+        "Samples",
+        "What the candidate changes · 1",
         "Models the agents run on: codex/gpt-5.2, codex/gpt-5.3-codex",
-        SUMMARY,
     ] {
         screen.harness.get_by_label(label);
     }
     screen
         .harness
         .get_by_label_contains("the simulated user and the judge are billed separately");
-    assert_in_sight(&screen, &["Estimated cost", "$1.9200", "Approve"]);
+    assert_in_sight(
+        &screen,
+        &[
+            "Estimated cost",
+            "$1.9200",
+            "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
+            "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+            "Approve",
+        ],
+    );
     let raw = start_input();
-    assert!(screen.harness.query_by_label(&raw).is_none());
+    for folded in [SINGLE_SUMMARY, raw.as_str()] {
+        assert!(screen.harness.query_by_label(folded).is_none());
+    }
     assert!(!approve_disabled(&screen));
     screen.capture("eval-start-approval");
-    screen.harness.get_by_label("Raw input").click();
-    screen.harness.run_steps(3);
+    unfold(&mut screen, "Full summary");
+    screen.harness.get_by_label(SINGLE_SUMMARY);
+    unfold(&mut screen, "Raw input");
     screen.harness.get_by_label(&raw);
 }
 
 // Given: thr-1 in a 1024×768 window, waiting on an eval_start approval with two regression
 //        samples, three role changes and a tool description change
 // When: its whole input has been read
-// Then: the cost, the target sample, the first role change and Approve are in sight
-//       together; the other samples and changes scroll within their lists
+// Then: the cost, the target sample, every change in full and Approve are in sight together;
+//       the regression samples' details are folded and unfold with their costs
 #[test]
 fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
     let mut screen = screen_asking("eval_start", egui::vec2(1024.0, 768.0), true);
     settled(&mut screen);
     read(&mut screen, start_input_with_regressions());
-    for label in [
-        "Samples · 2 regression",
-        "Regression · thr-4 — ランディングページの文言を更新する",
-        "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
-        "apply_patch tool description for codex/gpt-5.3-codex",
-    ] {
-        screen.harness.get_by_label(label);
-    }
     assert_in_sight(
         &screen,
         &[
@@ -261,12 +293,58 @@ fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
             "$2.8400",
             "Samples · 2 regression",
             "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
+            "What the candidate changes · 4",
             "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+            "roles.reviewer: claude/claude-sonnet-5-5 → codex/gpt-5.3-codex",
+            "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
+            "apply_patch tool description for codex/gpt-5.3-codex",
             "Approve",
         ],
     );
+    let regression = "Regression · thr-4 — ランディングページの文言を更新する";
+    assert!(screen.harness.query_by_label(regression).is_none());
     assert!(!approve_disabled(&screen));
     screen.capture("eval-start-approval-regressions");
+    unfold(&mut screen, "Sample details");
+    screen.harness.get_by_label(regression);
+    screen.harness.get_by_label(
+        "1 × baseline and candidate = 2 replays · original $0.1500 → estimated $0.3000",
+    );
+}
+
+// Given: an eval_start approval whose candidate changes six roles
+// When: its whole input has been read
+// Then: the first four changes are listed in full beside Approve and the other two fold
+//       under "+2 more", which unfolds them
+#[test]
+fn changes_beyond_four_fold_under_more() {
+    let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
+    overview["changed_roles"] = (1..=6)
+        .map(|n| json!({"role": format!("roles.r{n}"), "baseline": ["a/m"], "candidate": [format!("b/m{n}")]}))
+        .collect();
+    let mut screen = screen_asking("eval_start", egui::vec2(1024.0, 768.0), true);
+    settled(&mut screen);
+    read(&mut screen, start_input_with(SUMMARY, overview));
+    assert_in_sight(
+        &screen,
+        &[
+            "What the candidate changes · 6",
+            "roles.r1: a/m → b/m1",
+            "roles.r4: a/m → b/m4",
+            "+2 more",
+            "Approve",
+        ],
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label("roles.r5: a/m → b/m5")
+            .is_none()
+    );
+    unfold(&mut screen, "+2 more");
+    for label in ["roles.r5: a/m → b/m5", "roles.r6: a/m → b/m6"] {
+        screen.harness.get_by_label(label);
+    }
 }
 
 // Given: an eval_apply_config approval and an eval_start one whose overview is of another shape

@@ -68,18 +68,12 @@ struct Parsed {
     overview: Option<Overview>,
 }
 
-/// The request's text scrolls within this height, so the overview above it and the
-/// Approve button below it stay in sight together.
-const SUMMARY_MAX_HEIGHT: f32 = 80.0;
-
-/// The samples and the changes each scroll within this height (about three lines): the
-/// target sample and the first change are always in sight, however many follow; what the
-/// changes reach and the models come after the changes.
-const LIST_MAX_HEIGHT: f32 = 54.0;
+/// How many changes are listed in full; the rest fold under "+N more".
+const CHANGES_SHOWN: usize = 4;
 
 /// What the estimate leaves out, as the request's own cost section says.
 const BILLED_SEPARATELY: &str = "Replays only: the simulated user and the judge are billed \
-separately, outside this figure (see Cost and limits below)";
+separately, outside this figure (see Cost and limits in the full summary)";
 
 /// The Evaluator request of `input`, when the approval is of the Evaluator tool it
 /// names. Another tool's arguments can carry the same fields, so the shape alone
@@ -103,32 +97,25 @@ fn parse(tool_name: &str, input: &str) -> Option<Parsed> {
 }
 
 /// Draws `input` as the Evaluator request of an approval of `tool_name`; false when
-/// it is not one, so the caller draws it raw.
+/// it is not one, so the caller draws it raw. With an overview, the request's text
+/// folds so the overview and the Approve button stay in sight together.
 pub(super) fn show(ui: &mut Ui, tool_name: &str, input: &str) -> bool {
     let Some(parsed) = parse(tool_name, input) else {
         return false;
     };
-    if let Some(overview) = &parsed.overview {
-        overview_panel(ui, overview);
+    match &parsed.overview {
+        Some(overview) => {
+            overview_panel(ui, overview);
+            egui::CollapsingHeader::new("Full summary")
+                .id_salt("full-summary")
+                .show(ui, |ui| full_input(ui, &parsed.summary));
+        }
+        None => full_input(ui, &parsed.summary),
     }
-    bounded(ui, "request-text", SUMMARY_MAX_HEIGHT, |ui| {
-        full_input(ui, &parsed.summary);
-    });
     egui::CollapsingHeader::new("Raw input")
         .id_salt("raw-input")
         .show(ui, |ui| full_input(ui, input));
     true
-}
-
-/// `body` scrolling within `height`; the minimum keeps that height when the transcript's
-/// own viewport ends just below, where the available height would shrink it.
-fn bounded(ui: &mut Ui, id: &str, height: f32, body: impl FnOnce(&mut Ui)) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(height)
-        .min_scrolled_height(height)
-        .auto_shrink([false, true])
-        .show(ui, body);
 }
 
 fn models(list: &[String]) -> String {
@@ -141,6 +128,32 @@ fn models(list: &[String]) -> String {
 
 fn wrapped(ui: &mut Ui, text: RichText) {
     ui.add(egui::Label::new(text).wrap());
+}
+
+fn purpose(sample: &Sample) -> &str {
+    match sample.purpose.as_str() {
+        "target" => "Target",
+        "regression" => "Regression",
+        other => other,
+    }
+}
+
+/// Each change in one short line: a role's models before and after, or a tool whose
+/// description changes for a model.
+fn change_lines(overview: &Overview) -> Vec<String> {
+    let roles = overview.changed_roles.iter().map(|role| {
+        format!(
+            "{}: {} → {}",
+            role.role,
+            models(&role.baseline),
+            models(&role.candidate)
+        )
+    });
+    let tools = overview
+        .changed_tool_descriptions
+        .iter()
+        .map(|change| format!("{} tool description for {}", change.tool, change.model));
+    roles.chain(tools).collect()
 }
 
 fn overview_panel(ui: &mut Ui, overview: &Overview) {
@@ -164,95 +177,106 @@ fn overview_panel(ui: &mut Ui, overview: &Overview) {
             });
             wrapped(ui, muted(BILLED_SEPARATELY));
             ui.add_space(SP_1);
-            let regression = overview
-                .samples
-                .iter()
-                .filter(|sample| sample.purpose == "regression")
-                .count();
-            ui.label(
-                RichText::new(match regression {
-                    0 => "Samples".to_owned(),
-                    count => format!("Samples · {count} regression"),
-                })
-                .strong(),
-            );
-            bounded(ui, "samples", LIST_MAX_HEIGHT, |ui| {
-                for sample in &overview.samples {
-                    let purpose = match sample.purpose.as_str() {
-                        "target" => "Target",
-                        "regression" => "Regression",
-                        other => other,
-                    };
-                    wrapped(
-                        ui,
-                        RichText::new(format!(
-                            "{purpose} · {} — {}",
-                            sample.thread_id, sample.problem
-                        )),
-                    );
-                    wrapped(
-                        ui,
-                        muted(format!(
-                            "{} × baseline and candidate = {} replays · original {} → estimated {}",
-                            sample.repeat,
-                            sample.replays,
-                            sample.original_cost,
-                            sample.estimated_cost
-                        )),
-                    );
-                }
-            });
+            samples(ui, overview);
             ui.add_space(SP_1);
-            ui.label(RichText::new("What the candidate changes").strong());
-            bounded(ui, "changes", LIST_MAX_HEIGHT, |ui| {
-                for role in &overview.changed_roles {
-                    wrapped(
-                        ui,
-                        RichText::new(format!(
-                            "{}: {} → {}",
-                            role.role,
-                            models(&role.baseline),
-                            models(&role.candidate)
-                        )),
-                    );
-                }
-                for change in &overview.changed_tool_descriptions {
-                    wrapped(
-                        ui,
-                        RichText::new(format!(
-                            "{} tool description for {}",
-                            change.tool, change.model
-                        )),
-                    );
-                }
-                if overview.changed_roles.is_empty()
-                    && overview.changed_tool_descriptions.is_empty()
-                {
-                    wrapped(ui, muted("No role moves to another model, route or preset"));
-                }
-                wrapped(
-                    ui,
-                    muted(format!(
-                        "Roles the changes can reach: {}",
-                        models(&overview.affected_roles)
-                    )),
-                );
-                wrapped(
-                    ui,
-                    muted(format!(
-                        "Models the agents run on: {}",
-                        models(&overview.models)
-                    )),
-                );
-                if overview.common_overlay {
-                    wrapped(
-                        ui,
-                        muted("A common overlay applies to both baseline and candidate"),
-                    );
-                }
-            });
+            changes(ui, overview);
         });
     ui.add_space(SP_2);
+}
+
+/// The target sample in one line; every sample with its replays and costs folds below.
+fn samples(ui: &mut Ui, overview: &Overview) {
+    let regression = overview
+        .samples
+        .iter()
+        .filter(|sample| sample.purpose == "regression")
+        .count();
+    ui.label(
+        RichText::new(match regression {
+            0 => "Samples".to_owned(),
+            count => format!("Samples · {count} regression"),
+        })
+        .strong(),
+    );
+    if let Some(target) = overview
+        .samples
+        .iter()
+        .find(|sample| sample.purpose == "target")
+    {
+        let line = format!("Target · {} — {}", target.thread_id, target.problem);
+        ui.add(egui::Label::new(line.as_str()).truncate())
+            .on_hover_text(line.as_str());
+    }
+    egui::CollapsingHeader::new("Sample details")
+        .id_salt("sample-details")
+        .show(ui, |ui| {
+            for sample in &overview.samples {
+                wrapped(
+                    ui,
+                    RichText::new(format!(
+                        "{} · {} — {}",
+                        purpose(sample),
+                        sample.thread_id,
+                        sample.problem
+                    )),
+                );
+                wrapped(
+                    ui,
+                    muted(format!(
+                        "{} × baseline and candidate = {} replays · original {} → estimated {}",
+                        sample.repeat, sample.replays, sample.original_cost, sample.estimated_cost
+                    )),
+                );
+            }
+        });
+}
+
+/// The first [`CHANGES_SHOWN`] changes in full, the rest under "+N more", then what
+/// they reach and the models the agents run on.
+fn changes(ui: &mut Ui, overview: &Overview) {
+    let lines = change_lines(overview);
+    ui.label(
+        RichText::new(match lines.len() {
+            0 => "What the candidate changes".to_owned(),
+            count => format!("What the candidate changes · {count}"),
+        })
+        .strong(),
+    );
+    if lines.is_empty() {
+        wrapped(ui, muted("No role moves to another model, route or preset"));
+    }
+    for line in lines.iter().take(CHANGES_SHOWN) {
+        wrapped(ui, RichText::new(line));
+    }
+    if lines.len() > CHANGES_SHOWN {
+        egui::CollapsingHeader::new(format!("+{} more", lines.len() - CHANGES_SHOWN))
+            .id_salt("more-changes")
+            .show(ui, |ui| {
+                for line in &lines[CHANGES_SHOWN..] {
+                    wrapped(ui, RichText::new(line));
+                }
+            });
+    }
+    wrapped(
+        ui,
+        muted(format!(
+            "Roles the changes can reach: {}",
+            models(&overview.affected_roles)
+        )),
+    );
+    wrapped(
+        ui,
+        muted(format!(
+            "Models the agents run on: {}",
+            models(&overview.models)
+        )),
+    );
+    if overview.common_overlay {
+        wrapped(
+            ui,
+            muted("A common overlay applies to both baseline and candidate"),
+        );
+    }
 }
 
 #[cfg(test)]

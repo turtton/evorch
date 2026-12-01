@@ -107,6 +107,8 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Estimated cost",
             "$2.8400",
             "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+            "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
+            "Full summary",
             "Raw input",
             "Approve",
         ],
