@@ -146,6 +146,7 @@ mod tests {
             // Then: its text and accent match phase_label / phase_color, so the
             // badge cannot drift from rows, tooltips and the sidebar dot.
             harness.get_by_label(phase_label(phase));
+            assert_eq!(spinner_count(&harness), 0, "{phase:?} shows no spinner");
             let accent = if phase == ThreadRunPhase::Pending {
                 palette().SURFACE_RAISED
             } else {

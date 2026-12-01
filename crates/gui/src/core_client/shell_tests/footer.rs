@@ -386,7 +386,7 @@ fn the_status_line_reads_english_in_every_connection_state() {
 }
 
 #[test]
-fn a_new_session_replaces_the_previous_failure_and_cost_with_the_connected_status() {
+fn a_new_session_switches_to_the_connected_status_and_clears_the_previous_failure() {
     let mut shared = Shared {
         status_detail: Some("previous connection failure".into()),
         ..Default::default()
