@@ -457,9 +457,26 @@ impl Log {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .filter(|line| line.contains("stage=\"resync\""))
+            .filter(|line| line.contains("event=\"resubscribe_accepted\""))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// How many times the actor went into a pause before reading the session again.
+    fn pauses(&self) -> usize {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("event=\"pause\""))
+            .count()
+    }
+
+    /// A read of the session failed and the connection is dealt with as before.
+    fn rebuild_failed(&self) -> bool {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("could not rebuild the core session"))
     }
 
     /// The re-reads that ended in yet another one.
@@ -502,6 +519,7 @@ impl Gui {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.clone())
             .finish();
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -1173,4 +1191,283 @@ async fn a_pause_cut_short_by_a_stop_leaves_one_log_line_for_each_subscription_s
     core.state().park_snapshot_pages = false;
     core.release_snapshot_pages();
     core.stop();
+}
+
+/// The re-subscribes the core received on the first connection: every `Subscribe` it saw
+/// there but the first. A reference for the log, which counts what the client's send queue
+/// accepted, not what the core received.
+fn received_resubscribes(state: &fake_core::State) -> usize {
+    state
+        .seen
+        .iter()
+        .filter(|seen| {
+            seen.conn == 1
+                && matches!(
+                    &seen.body,
+                    workbench_protocol::envelope::RequestBody::Control(
+                        workbench_protocol::envelope::Control::Subscribe(_)
+                    )
+                )
+        })
+        .count()
+        .saturating_sub(1)
+}
+
+/// Spin, yielding, until the actor has logged what the test is waiting for. The log is the
+/// actor's own report of reaching the point; nothing here waits for a time to pass.
+async fn until_logged(log: &Log, ready: impl Fn(&Log) -> bool) {
+    while !ready(log) {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn admin_event() -> workbench_protocol::events::UiEvent {
+    workbench_protocol::events::UiEvent::Lifecycle(
+        workbench_protocol::namespaces::LifecycleEvent::AdminChanged {
+            revision: workbench_protocol::wire::Revision(2),
+            restarting: false,
+        },
+    )
+}
+
+/// Three reads of the session, each ended by the core while its first page is held, and a
+/// fourth that is waiting out its pause (800 ms) when this returns.
+async fn into_the_pause_before_the_fourth_read(core: &FakeCore, gui: &Gui, log: &Log) {
+    {
+        let mut state = core.state();
+        state.items_per_page = 1;
+        state.snapshot_continuations = 1;
+    }
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    core.state().park_snapshot_pages = true;
+    for held in 1..=3 {
+        core.push(slow_subscriber());
+        core.wait_for(|s| s.parked_pages.len() == held).await;
+    }
+    core.push(slow_subscriber());
+    until_logged(log, |log| log.pauses() == 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_that_ends_in_a_stop_a_reconnect_or_a_closed_connection_sends_nothing_and_logs_nothing()
+ {
+    for how in ["shutdown", "reconnect", "eof"] {
+        let world = world();
+        let core = world.core(7);
+        let (gui, log) = Gui::start_logged(world.launcher());
+        into_the_pause_before_the_fourth_read(&core, &gui, &log).await;
+        assert_eq!(log.resync_lines().len(), 3, "{how}: three reads were ended");
+        match how {
+            "shutdown" => {
+                gui.actions.send(Action::Shutdown).await.unwrap();
+                gui.actor.await.unwrap();
+            }
+            "reconnect" => {
+                core.state().park_snapshot_pages = false;
+                gui.actions.send(Action::Reconnect).await.unwrap();
+                core.wait_for(|s| s.handshakes >= 2).await;
+                gui.until(|s| s.connected && s.cache.threads.contains_key("snap-5-p1-i0"))
+                    .await;
+                gui.actions.send(Action::Shutdown).await.unwrap();
+                gui.actor.await.unwrap();
+            }
+            _ => {
+                core.state().park_snapshot_pages = false;
+                core.disconnect_clients();
+                // The reader task sees the end of the stream at once, long before the
+                // 800 ms pause is over (it is the product's own pause, not one of the
+                // test's); the read that follows it is then refused before it is queued.
+                until_logged(&log, Log::rebuild_failed).await;
+                gui.actions.send(Action::Shutdown).await.unwrap();
+                gui.actor.await.unwrap();
+            }
+        }
+        let lines = log.resync_lines();
+        assert_eq!(lines.len(), 3, "{how}: {lines:#?}");
+        assert_eq!(
+            received_resubscribes(&core.state()),
+            3,
+            "{how}: the fourth read was never sent"
+        );
+        assert!(
+            lines.iter().all(|line| line.contains("outcome=\"ended\"")),
+            "{how}: {lines:#?}"
+        );
+        assert_eq!(starts(&world), 0, "{how}");
+        core.state().park_snapshot_pages = false;
+        core.release_snapshot_pages();
+        core.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscribe_the_queue_accepted_is_one_line_whether_the_core_refuses_it_or_never_answers() {
+    for how in ["refused", "unanswered"] {
+        let world = world();
+        let core = world.core(7);
+        let (gui, log) = Gui::start_logged(world.launcher());
+        gui.until(|s| Gui::epoch(s) == Some(7)).await;
+        {
+            let mut state = core.state();
+            state.fail_subscribes = usize::from(how == "refused");
+            state.hold_subscribe = how == "unanswered";
+        }
+        core.push(slow_subscriber());
+        core.wait_for(|s| received_resubscribes(s) == 1).await;
+        if how == "refused" {
+            until_logged(&log, |log| !log.resync_lines().is_empty()).await;
+        }
+        gui.actions.send(Action::Shutdown).await.unwrap();
+        gui.actor.await.unwrap();
+        let lines = log.resync_lines();
+        assert_eq!(lines.len(), 1, "{how}: {lines:#?}");
+        assert_eq!(received_resubscribes(&core.state()), 1, "{how}");
+        let outcome = if how == "refused" { "failed" } else { "left" };
+        assert!(
+            lines[0].contains(&format!("outcome=\"{outcome}\"")),
+            "{how}: {}",
+            lines[0]
+        );
+        assert_eq!(field(&lines[0], "attempt"), "1");
+        assert_eq!(field(&lines[0], "reason"), "core_slow_subscriber");
+        // Nothing of the cut arrived before it ended.
+        assert_eq!(field(&lines[0], "pages"), "0", "{how}");
+        assert_eq!(field(&lines[0], "buffer_events"), "0", "{how}");
+        assert_eq!(field(&lines[0], "buffer_bytes"), "0", "{how}");
+        assert_eq!(starts(&world), 0, "{how}");
+        core.stop();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_line_carries_what_its_own_read_had_taken_and_the_one_before_it_apart() {
+    let world = world();
+    let core = world.core(7);
+    {
+        let mut state = core.state();
+        state.items_per_page = 1;
+        state.snapshot_continuations = 3;
+    }
+    let (gui, log) = Gui::start_logged(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    core.state().park_snapshot_pages = true;
+
+    // Read 1: the first page and two events, then the core ends it.
+    core.push(slow_subscriber());
+    core.wait_for(|s| s.parked_pages.len() == 1).await;
+    core.push(admin_event());
+    core.push(admin_event());
+    core.push(slow_subscriber());
+    until_logged(&log, |log| log.pauses() == 1).await;
+
+    // Read 2 (after its pause): the first page, one more page that the core answers, three
+    // events, then the core ends it.
+    core.wait_for(|s| s.parked_pages.len() == 2).await;
+    core.push(admin_event());
+    core.push(admin_event());
+    core.push(admin_event());
+    core.release_snapshot_pages();
+    core.wait_for(|s| s.parked_pages.len() == 1).await;
+    core.push(slow_subscriber());
+    until_logged(&log, |log| log.pauses() == 2).await;
+
+    // Read 3: only its first page, then the window is closed.
+    core.wait_for(|s| s.parked_pages.len() == 2).await;
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+
+    let lines = log.resync_lines();
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(received_resubscribes(&core.state()), 3);
+    let numbers = |line: &str, prefix: &str| {
+        [
+            field(line, &format!("{prefix}pages")),
+            field(line, &format!("{prefix}buffer_events")),
+        ]
+    };
+    for (index, line) in lines.iter().enumerate() {
+        assert_eq!(field(line, "attempt"), (index + 1).to_string());
+    }
+    assert!(lines[0].contains("outcome=\"ended\""));
+    assert_eq!(numbers(&lines[0], ""), ["1", "2"]);
+    assert_eq!(
+        numbers(&lines[0], "from_"),
+        ["0", "0"],
+        "the session it replaced"
+    );
+    assert!(lines[1].contains("outcome=\"ended\""));
+    assert_eq!(numbers(&lines[1], ""), ["2", "3"]);
+    assert_eq!(
+        numbers(&lines[1], "from_"),
+        ["1", "2"],
+        "the read before it, not its own"
+    );
+    assert!(lines[2].contains("outcome=\"left\""));
+    assert_eq!(numbers(&lines[2], ""), ["1", "0"]);
+    assert_eq!(numbers(&lines[2], "from_"), ["2", "3"]);
+    let bytes = |line: &str, name: &str| field(line, name).parse::<usize>().unwrap();
+    assert!(bytes(&lines[0], "buffer_bytes") > 0);
+    assert!(bytes(&lines[1], "buffer_bytes") > bytes(&lines[0], "buffer_bytes"));
+    assert_eq!(bytes(&lines[2], "buffer_bytes"), 0);
+    assert_eq!(
+        bytes(&lines[2], "from_buffer_bytes"),
+        bytes(&lines[1], "buffer_bytes")
+    );
+    assert!(lines.iter().all(|line| !line.contains("episode_ms")));
+    core.state().park_snapshot_pages = false;
+    core.release_snapshot_pages();
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_page_is_read_again_in_place_unless_a_restart_is_announced_and_then_it_is_left_to_the_restart_wait()
+ {
+    for announced in [false, true] {
+        let world = world();
+        let core = world.core(7);
+        {
+            let mut state = core.state();
+            state.items_per_page = 1;
+            state.snapshot_continuations = 1;
+        }
+        let gui = Gui::start(world.launcher());
+        gui.until(|s| Gui::epoch(s) == Some(7)).await;
+        gui.pass().await;
+        if announced {
+            announce_restart(&gui, &core).await;
+        }
+        // The next connection's first page query is refused as stale.
+        core.state().refuse_snapshot_pages = 1;
+        gui.actions.send(Action::Reconnect).await.unwrap();
+        if announced {
+            // A third connection: the restart wait, which is connect-only.
+            core.wait_for(|s| s.handshakes >= 3).await;
+        } else {
+            gui.until(|s| s.connected && s.cache.threads.contains_key("snap-3-p1-i0"))
+                .await;
+        }
+        let on_second_connection = core
+            .state()
+            .seen
+            .iter()
+            .filter(|seen| {
+                seen.conn == 2
+                    && matches!(
+                        &seen.body,
+                        workbench_protocol::envelope::RequestBody::Control(
+                            workbench_protocol::envelope::Control::Subscribe(_)
+                        )
+                    )
+            })
+            .count();
+        assert_eq!(
+            on_second_connection,
+            if announced { 1 } else { 2 },
+            "announced: {announced}"
+        );
+        assert_eq!(starts(&world), 0, "announced: {announced}");
+        gui.actions.send(Action::Shutdown).await.unwrap();
+        gui.actor.await.unwrap();
+        core.stop();
+    }
 }

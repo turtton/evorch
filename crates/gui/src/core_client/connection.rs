@@ -172,7 +172,7 @@ pub async fn snapshot(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
 ) -> Result<Cache, String> {
-    snapshot_delivering(client, subscription)
+    snapshot_delivering(client, subscription, &reread::Progress::default())
         .await
         .map(|(cache, ..)| cache)
         .map_err(|fault| fault.to_string())
@@ -219,6 +219,7 @@ impl From<&str> for SnapshotFault {
 async fn snapshot_delivering(
     client: &WorkbenchClient,
     subscription: &mut Subscription,
+    progress: &reread::Progress,
 ) -> Result<(Cache, Vec<UiEvent>, Read), SnapshotFault> {
     let started = subscription.started().clone();
     let mut cache = Cache::default();
@@ -230,6 +231,7 @@ async fn snapshot_delivering(
         pages: 1,
         ..Read::default()
     };
+    progress.set(read);
     let mut buffered = Vec::<EventEnvelope>::new();
     let mut bytes = 0;
     let mut visited = BTreeSet::new();
@@ -268,6 +270,7 @@ async fn snapshot_delivering(
                     bytes += serde_json::to_vec(&event).map_err(|e| e.to_string())?.len();
                     read.events = buffered.len() + 1;
                     read.bytes = bytes;
+                    progress.set(read);
                     if buffered.len() >= SNAPSHOT_BUFFER_EVENTS {
                         return Err(SnapshotFault::Resync(Cause::BufferEvents, read));
                     }
@@ -310,6 +313,7 @@ async fn snapshot_delivering(
                 if snapshot.snapshot_id == id && snapshot.high_water == started.high_water =>
             {
                 read.pages += 1;
+                progress.set(read);
                 page = snapshot.page
             }
             _ => return Err("snapshot cut changed while paging".into()),
@@ -317,6 +321,7 @@ async fn snapshot_delivering(
     }
     read.events = buffered.len();
     read.bytes = bytes;
+    progress.set(read);
     cache.at(started.high_water);
     let delivered = apply_snapshot_events(&mut cache, buffered)
         .ok_or("snapshot epoch changed; resync required")?;
@@ -461,6 +466,12 @@ pub async fn serve(
             resync = false;
             let pace = std::mem::take(&mut resync_pace);
             if !pace.is_zero() {
+                tracing::debug!(
+                    stage = "resync",
+                    event = "pause",
+                    delay_ms = u64::try_from(pace.as_millis()).unwrap_or(u64::MAX),
+                    "waiting before the session is read again"
+                );
                 match pause_for_reconnect(pace, &mut actions, &shared, &ctx).await {
                     Paused::Elapsed => (),
                     Paused::Reconnect => {
@@ -475,25 +486,32 @@ pub async fn serve(
                     }
                 }
             }
+            let progress = reread::Progress::default();
             let opened = match prebuilt.take() {
                 Some(opened) => Ok(opened),
                 None => {
                     launch_progress::note(&shared, &ctx, LaunchProgress::reading_state);
-                    resyncs.started();
                     // While a cut that is being replaced is still on screen, what is done
                     // on it is refused (and the input kept) for the whole read, pages
                     // included; Reconnect and Shutdown are still heard.
-                    match open_refusing(&client, resyncs.active(), &mut actions, &shared, &ctx)
-                        .await
+                    match open_refusing(
+                        &client,
+                        &progress,
+                        resyncs.active(),
+                        &mut actions,
+                        &shared,
+                        &ctx,
+                    )
+                    .await
                     {
                         Opening::Done(opened) => *opened,
                         Opening::Reconnect => {
-                            resyncs.left();
+                            resyncs.left(&progress);
                             reconnect_requested = true;
                             break 'session;
                         }
                         Opening::Stop => {
-                            resyncs.left();
+                            resyncs.left(&progress);
                             data.stop(&shared, &ctx).await;
                             discard_unused(&client, &shared).await;
                             release_own(&client, &shared).await;
@@ -507,18 +525,18 @@ pub async fn serve(
             // session again here. What is on screen stays as it was until the new cut is
             // complete; nothing disconnects, probes, starts or spends the crash budget.
             if let Err(failure) = &opened
-                && let Some((cause, read)) = resyncable(failure, &client, &shared)
+                && let Some(cause) = resyncable(failure, &client, &shared)
             {
-                if let OpenFailed::Ended(events, _) = failure
+                if let OpenFailed::Ended(events) = failure
                     && let Some(last) = events.last()
                 {
                     ended_by = Some(format!("{:?}", last.event));
                 }
-                resync_pace = resyncs.abandoned(
+                resync_pace = resyncs.ended(
                     std::time::Instant::now(),
                     reread::During::Snapshot,
                     cause,
-                    read,
+                    &progress,
                 );
                 update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
                 resync = true;
@@ -530,12 +548,30 @@ pub async fn serve(
                     capabilities,
                     cache,
                     delivered,
-                    read,
+                    ..
                 }) => {
-                    update(&shared, &ctx, |s| {
-                        s.begin_session(cache, capabilities, &delivered, std::mem::take(&mut held));
-                    });
-                    resyncs.installed(std::time::Instant::now(), read);
+                    let late = install(
+                        &shared,
+                        &ctx,
+                        &mut actions,
+                        resyncs.active(),
+                        std::mem::take(&mut held),
+                        (cache, capabilities, delivered),
+                    );
+                    resyncs.installed(std::time::Instant::now(), &progress);
+                    match late {
+                        Some(Action::Shutdown) => {
+                            data.stop(&shared, &ctx).await;
+                            discard_unused(&client, &shared).await;
+                            release_own(&client, &shared).await;
+                            return;
+                        }
+                        Some(_) => {
+                            reconnect_requested = true;
+                            break 'session;
+                        }
+                        None => {}
+                    }
                     session_at = Some(std::time::Instant::now());
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
@@ -547,6 +583,16 @@ pub async fn serve(
                     | OpenFailed::Snapshot(_)
                     | OpenFailed::Resync(..)),
                 ) => {
+                    if matches!(failure, OpenFailed::Resync(..))
+                        && planned_restart_seen(&client, &shared)
+                    {
+                        // A cut that could not be completed while the core has announced
+                        // its restart: the restart wait below takes the session over
+                        // before `disconnect` forgets the evidence, and this connection
+                        // is not asked for another subscription.
+                        resyncs.failed(&progress);
+                        break;
+                    }
                     let (stage, error) = match failure {
                         OpenFailed::Subscribe(error) => ("subscribe", error),
                         OpenFailed::Snapshot(error) => ("snapshot", error),
@@ -558,7 +604,7 @@ pub async fn serve(
                         OpenFailed::Ended(..) => unreachable!(),
                     };
                     tracing::warn!(stage, %error, "could not rebuild the core session");
-                    resyncs.failed();
+                    resyncs.failed(&progress);
                     auto.connect_only();
                     update(&shared, &ctx, |s| {
                         s.disconnect();
@@ -585,7 +631,8 @@ pub async fn serve(
                     }
                     continue;
                 }
-                Err(OpenFailed::Ended(events, _)) => {
+                Err(OpenFailed::Ended(events)) => {
+                    resyncs.failed(&progress);
                     // The core spoke while the snapshot was paged: its goodbye
                     // and the evidence of a restart count as if they had come
                     // through the session loop, and the session is over. Any
@@ -634,12 +681,8 @@ pub async fn serve(
                             // model was writing included) stays as it was until the new one
                             // is complete, and the session is read again on this connection.
                             let ending = format!("{:?}", event.event);
-                            resync_pace = resyncs.abandoned(
-                                std::time::Instant::now(),
-                                reread::During::Session,
-                                Cause::Core(*reason),
-                                Read::default(),
-                            );
+                            resync_pace = resyncs
+                                .session_ended(std::time::Instant::now(), Cause::Core(*reason));
                             update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
                             ended_by = Some(ending);
                             resync = true;
@@ -758,7 +801,7 @@ pub async fn serve(
                 }
             }
         }
-        resyncs.left();
+        resyncs.reset();
         // Read before the features are disconnected: only the core's own evidence
         // of a restart counts, never the loss of the connection alone.
         let mut intentional_stop = false;
@@ -994,7 +1037,6 @@ struct Opened {
     capabilities: Vec<workbench_protocol::handshake::Capability>,
     cache: Cache,
     delivered: Vec<UiEvent>,
-    read: Read,
 }
 
 enum OpenFailed {
@@ -1004,9 +1046,9 @@ enum OpenFailed {
     Snapshot(String),
     /// The core ended the subscription while the snapshot was paged; what it
     /// sent first, its ending last.
-    Ended(Vec<EventEnvelope>, Read),
+    Ended(Vec<EventEnvelope>),
     /// The cut could not be completed; a new one on this connection can.
-    Resync(Cause, Read),
+    Resync(Cause),
 }
 
 /// How [`open_refusing`] ended.
@@ -1023,12 +1065,13 @@ enum Opening {
 /// are heard. Dropping the read on either releases its subscription.
 async fn open_refusing(
     client: &WorkbenchClient,
+    progress: &reread::Progress,
     refusing: bool,
     actions: &mut mpsc::Receiver<Action>,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
 ) -> Opening {
-    let open = open_session(client);
+    let open = open_session(client, progress);
     tokio::pin!(open);
     loop {
         tokio::select! {
@@ -1042,29 +1085,48 @@ async fn open_refusing(
     }
 }
 
-async fn open_session(client: &WorkbenchClient) -> Result<Opened, OpenFailed> {
-    let mut stream = client
-        .subscribe(Subscribe {
-            scope: SubscriptionScope::All,
-            after: None,
-        })
-        .await
-        .map_err(|e| OpenFailed::Subscribe(e.to_string()))?;
+/// Subscribe and read the snapshot. `progress` says whether the client's send queue accepted
+/// the subscribe (the first poll of the request does the queuing before anything awaits, and
+/// a request refused there is ready with its error at once) and what the read took so far,
+/// also after this future is dropped.
+async fn open_session(
+    client: &WorkbenchClient,
+    progress: &reread::Progress,
+) -> Result<Opened, OpenFailed> {
+    let subscribe = client.subscribe(Subscribe {
+        scope: SubscriptionScope::All,
+        after: None,
+    });
+    tokio::pin!(subscribe);
+    let mut first = true;
+    let subscribed = std::future::poll_fn(|cx| {
+        let polled = subscribe.as_mut().poll(cx);
+        if std::mem::take(&mut first) && !matches!(polled, std::task::Poll::Ready(Err(_))) {
+            progress.accept();
+        }
+        polled
+    })
+    .await;
+    let mut stream = subscribed.map_err(|e| OpenFailed::Subscribe(e.to_string()))?;
     let capabilities = client.server_hello().capabilities.clone();
-    let (cache, delivered, read) =
-        snapshot_delivering(client, &mut stream)
-            .await
-            .map_err(|fault| match fault {
-                SnapshotFault::Failed(error) => OpenFailed::Snapshot(error),
-                SnapshotFault::Ended(events, read) => OpenFailed::Ended(events, read),
-                SnapshotFault::Resync(cause, read) => OpenFailed::Resync(cause, read),
-            })?;
+    let (cache, delivered, _) = snapshot_delivering(client, &mut stream, progress)
+        .await
+        .map_err(|fault| match fault {
+            SnapshotFault::Failed(error) => OpenFailed::Snapshot(error),
+            SnapshotFault::Ended(events, read) => {
+                progress.set(read);
+                OpenFailed::Ended(events)
+            }
+            SnapshotFault::Resync(cause, read) => {
+                progress.set(read);
+                OpenFailed::Resync(cause)
+            }
+        })?;
     Ok(Opened {
         stream,
         capabilities,
         cache,
         delivered,
-        read,
     })
 }
 
@@ -1076,15 +1138,15 @@ fn resyncable(
     failure: &OpenFailed,
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
-) -> Option<(Cause, Read)> {
+) -> Option<Cause> {
     if !stands(client, shared) {
         return None;
     }
     match failure {
-        OpenFailed::Resync(cause, read) => Some((*cause, *read)),
-        OpenFailed::Ended(events, read) => match events.last()?.event {
+        OpenFailed::Resync(cause) => Some(*cause),
+        OpenFailed::Ended(events) => match events.last()?.event {
             UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
-                Some((Cause::Core(reason), *read))
+                Some(Cause::Core(reason))
             }
             _ => None,
         },
@@ -1163,7 +1225,7 @@ async fn wait_for_successor(
         },
         |core| async move {
             let core_launcher::ConnectedCore { client, endpoint } = core;
-            match open_session(&client).await {
+            match open_session(&client, &reread::Progress::default()).await {
                 Ok(opened) => Ok((core_launcher::ConnectedCore { client, endpoint }, opened)),
                 Err(OpenFailed::Subscribe(error) | OpenFailed::Snapshot(error)) => Err(error),
                 Err(OpenFailed::Ended(..)) => Err("the core ended the subscription".into()),
@@ -1729,8 +1791,48 @@ pub(super) fn refuse_while_disconnected(
     ctx: &egui::Context,
     action: Action,
 ) {
-    let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
+    update(shared, ctx, |s| refuse_in(s, action));
+}
+
+/// Install a new cut. When it replaces one that is still on screen (`replacing`), what the
+/// window queued until now was made on that cut. The window queues under the shared lock (a
+/// frame, effects included, is one hold of it), so nothing can be queued from the old cut
+/// once this section holds it: those actions are refused here, input kept, and only then is
+/// the new cut installed. A Reconnect or a Shutdown among them is not dropped: it is returned
+/// (Shutdown first) for the caller to act on.
+fn install(
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    actions: &mut mpsc::Receiver<Action>,
+    replacing: bool,
+    held: Vec<HeldReply>,
+    (cache, capabilities, delivered): (
+        Cache,
+        Vec<workbench_protocol::handshake::Capability>,
+        Vec<UiEvent>,
+    ),
+) -> Option<Action> {
+    let mut late = None;
     update(shared, ctx, |s| {
+        while replacing && let Ok(action) = actions.try_recv() {
+            match action {
+                Action::Shutdown => late = Some(Action::Shutdown),
+                Action::Reconnect if !matches!(late, Some(Action::Shutdown)) => {
+                    late = Some(Action::Reconnect);
+                }
+                Action::Reconnect => {}
+                action => refuse_in(s, action),
+            }
+        }
+        s.begin_session(cache, capabilities, &delivered, held);
+    });
+    late
+}
+
+/// [`refuse_while_disconnected`] on a state that is already locked.
+fn refuse_in(s: &mut Shared, action: Action) {
+    let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
+    {
         match action {
             Action::CleanStop { observation, .. } => s.clean_stop.refuse(
                 "The confirmation belongs to a closed connection.".into(),
@@ -1788,7 +1890,7 @@ pub(super) fn refuse_while_disconnected(
         if say {
             s.status = NOT_SENT.into();
         }
-    });
+    }
 }
 
 fn failure_reason<T>(result: &Result<T, impl std::fmt::Display>) -> String {

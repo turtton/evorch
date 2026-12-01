@@ -151,7 +151,8 @@ async fn only_the_pages_after_the_first_are_asked_for_at_the_largest_size() {
     let mut subscription = subscription(&client, &mut core, 50, Some("c1")).await;
     // A page the core cut short of the limit (a byte-heavy one) still continues.
     let sizes = [(200, Some("c2")), (150, Some("c3")), (7, None)];
-    let reading = snapshot_delivering(&client, &mut subscription);
+    let progress = super::super::reread::Progress::default();
+    let reading = snapshot_delivering(&client, &mut subscription, &progress);
     let answering = async {
         for (index, (count, next)) in sizes.into_iter().enumerate() {
             let (request_id, asked) = next_page_query(&mut core).await;
@@ -180,7 +181,8 @@ async fn read_with(
 ) {
     let (client, mut core) = tests::connect().await;
     let mut subscription = subscription(&client, &mut core, 1, Some("c1")).await;
-    let reading = snapshot_delivering(&client, &mut subscription);
+    let progress = super::super::reread::Progress::default();
+    let reading = snapshot_delivering(&client, &mut subscription, &progress);
     let answering = async {
         let (request_id, _) = next_page_query(&mut core).await;
         for event in events {
@@ -359,15 +361,9 @@ async fn faults_that_are_not_stale_stay_failures_and_are_not_read_again_in_place
 async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_again_in_place() {
     let (client, mut core) = tests::connect().await;
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let read = Read::default();
-    let notice = |reason| {
-        OpenFailed::Ended(
-            vec![ending(1, ProjectionEvent::ResyncRequired { reason })],
-            read,
-        )
-    };
-    let again =
-        |failure: &OpenFailed| resyncable(failure, &client, &shared).map(|(cause, _)| cause);
+    let notice =
+        |reason| OpenFailed::Ended(vec![ending(1, ProjectionEvent::ResyncRequired { reason })]);
+    let again = |failure: &OpenFailed| resyncable(failure, &client, &shared);
 
     for reason in [
         ResyncReason::EpochChanged,
@@ -377,31 +373,25 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
         assert_eq!(again(&notice(reason)), Some(Cause::Core(reason)));
     }
     assert_eq!(
-        again(&OpenFailed::Resync(Cause::BufferBytes, read)),
+        again(&OpenFailed::Resync(Cause::BufferBytes)),
         Some(Cause::BufferBytes)
     );
-    let goodbye = OpenFailed::Ended(
-        vec![ending(
-            1,
-            ProjectionEvent::SubscriptionClosed {
-                reason: CloseReason::CoreShuttingDown,
-            },
-        )],
-        read,
-    );
-    let removed = OpenFailed::Ended(
-        vec![ending(
-            1,
-            ProjectionEvent::SubscriptionClosed {
-                reason: CloseReason::ScopeRemoved,
-            },
-        )],
-        read,
-    );
+    let goodbye = OpenFailed::Ended(vec![ending(
+        1,
+        ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::CoreShuttingDown,
+        },
+    )]);
+    let removed = OpenFailed::Ended(vec![ending(
+        1,
+        ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::ScopeRemoved,
+        },
+    )]);
     for failure in [
         goodbye,
         removed,
-        OpenFailed::Ended(vec![], read),
+        OpenFailed::Ended(vec![]),
         OpenFailed::Subscribe("refused".into()),
         OpenFailed::Snapshot("cut changed".into()),
     ] {
@@ -412,5 +402,100 @@ async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_aga
     core.close();
     client.closed().await;
     assert_eq!(again(&notice(ResyncReason::EpochChanged)), None);
-    assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents, read)), None);
+    assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents)), None);
+}
+
+fn stop_chat(thread: &str) -> Action {
+    Action::Command {
+        command: workbench_protocol::commands::Command::Execution(
+            workbench_protocol::namespaces::ExecutionCommand::StopChat(
+                workbench_protocol::commands::ThreadTarget {
+                    thread: ThreadId::new(thread).unwrap(),
+                },
+            ),
+        ),
+        draft: Some((thread.into(), 1)),
+    }
+}
+
+fn new_cut() -> (
+    Cache,
+    Vec<workbench_protocol::handshake::Capability>,
+    Vec<UiEvent>,
+) {
+    let mut cache = Cache::default();
+    cache.at(cursor(CUT));
+    (cache, Vec::new(), Vec::new())
+}
+
+#[tokio::test]
+async fn what_was_queued_on_the_replaced_cut_is_refused_before_the_new_one_is_installed() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    shared.lock().unwrap().sending.insert("old".into());
+    let projection = shared.lock().unwrap().projection;
+    // Made on the old cut, still in the queue when the new one is ready.
+    tx.send(stop_chat("old")).await.unwrap();
+    tx.send(Action::History(ThreadId::new("old").unwrap(), None, false))
+        .await
+        .unwrap();
+
+    let late = install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut());
+    assert!(late.is_none());
+    {
+        let shared = shared.lock().unwrap();
+        assert_eq!(
+            shared.projection,
+            projection + 1,
+            "the new cut is installed"
+        );
+        assert!(
+            !shared.sending.contains("old"),
+            "the command was refused, so its input is free to be sent again by the person"
+        );
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "nothing of the old cut is left to send"
+    );
+
+    // What the person does on the new cut is queued and reaches the actor as usual.
+    tx.send(stop_chat("new")).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Action::Command { .. })));
+}
+
+#[tokio::test]
+async fn a_reconnect_or_a_shutdown_in_the_queue_at_install_is_not_dropped() {
+    let ctx = egui::Context::default();
+    for (queued, expected) in [
+        (vec![Action::Reconnect], "reconnect"),
+        (vec![Action::Shutdown], "shutdown"),
+        (vec![Action::Shutdown, Action::Reconnect], "shutdown"),
+        (vec![Action::Reconnect, Action::Shutdown], "shutdown"),
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        for action in queued {
+            tx.send(action).await.unwrap();
+        }
+        let late = install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut());
+        let name = match late {
+            Some(Action::Reconnect) => "reconnect",
+            Some(Action::Shutdown) => "shutdown",
+            _ => "none",
+        };
+        assert_eq!(name, expected);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_taken_from_the_queue_when_no_cut_is_replaced() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    tx.send(stop_chat("t")).await.unwrap();
+    let late = install(&shared, &ctx, &mut rx, false, Vec::new(), new_cut());
+    assert!(late.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Action::Command { .. })));
 }
