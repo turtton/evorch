@@ -699,10 +699,10 @@ pub struct DisplayBody(String);
 impl DisplayBody {
     /// Cleans `raw`: control characters other than tab and line breaks, and invisible format
     /// characters (zero-width and bidirectional controls) are dropped, every line break
-    /// (`\r\n`, `\r`, `\n`) becomes `\n`, the whole text is redacted (so a credential that
-    /// crosses the limit is masked before anything is cut), and only then is it cut at
-    /// [`PULL_REQUEST_BODY_MAX_BYTES`] on a character boundary and stripped of trailing
-    /// white space and leading blank lines. `None` when nothing but white space is left.
+    /// (`\r\n`, `\r`, `\n`) becomes `\n`, the whole text is redacted until the masking itself
+    /// exposes nothing more (see [`settle`]; a credential that crosses the limit is masked before
+    /// anything is cut), and only then is it cut at [`PULL_REQUEST_BODY_MAX_BYTES`] on a
+    /// character boundary and stripped of trailing white space and leading blank lines. `None` when nothing but white space is left.
     /// Idempotent. The result always passes the wire's multi-line text check at the same size.
     ///
     /// Like [`DisplayTitle::from_untrusted`], it takes the safe side where masking exactly
@@ -722,15 +722,7 @@ impl DisplayBody {
         {
             return None;
         }
-        let mut text = redactor.redact(&visible).text;
-        if text.len() > PULL_REQUEST_BODY_MAX_BYTES {
-            let mut end = PULL_REQUEST_BODY_MAX_BYTES;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
-        text.truncate(text.trim_end().len());
+        let mut text = settle(&redactor, visible)?;
         let first = text.find(|ch: char| !ch.is_whitespace())?;
         // Leading blank lines carry nothing; the indentation of the first line stays.
         let keep_from = text[..first].rfind('\n').map_or(0, |at| at + 1);
@@ -742,6 +734,35 @@ impl DisplayBody {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Redacts `text` until the masking itself stops exposing anything (masking one credential can
+/// make a neighbouring one detectable), then cuts it at the size limit and trims its end. The
+/// cut and the trim can change what a pattern sees, and a longer mask than what it replaces can
+/// push the text back over the limit, so the two steps repeat until the text no longer
+/// changes. `None` when it does not settle: nothing is kept rather than a doubtful text.
+fn settle(redactor: &secret_guard::SecretRedactor, mut text: String) -> Option<String> {
+    const ROUNDS: usize = 4;
+    for _ in 0..ROUNDS {
+        let safe = secret_guard::redact_text_to_fixed_point(redactor, &text);
+        if safe.omitted {
+            return None;
+        }
+        let mut next = safe.text;
+        if next.len() > PULL_REQUEST_BODY_MAX_BYTES {
+            let mut end = PULL_REQUEST_BODY_MAX_BYTES;
+            while !next.is_char_boundary(end) {
+                end -= 1;
+            }
+            next.truncate(end);
+        }
+        next.truncate(next.trim_end().len());
+        if next == text {
+            return Some(next);
+        }
+        text = next;
+    }
+    None
 }
 
 fn normalize_line_breaks(raw: &str) -> String {

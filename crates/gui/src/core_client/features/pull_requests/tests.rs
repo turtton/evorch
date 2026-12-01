@@ -5,7 +5,7 @@ use crate::core_client::features::execution::tests::{
 use crate::core_client::features::{
     FeatureAction, FeatureError, FeatureFrame, FeatureReply, FeatureRequest, FeatureView,
 };
-use crate::panes::pull_request_widgets::{INPUT_LABEL, MOVE_LABEL, PrGlyph, PrTab};
+use crate::panes::pull_request_widgets::{INPUT_LABEL, MOVE_LABEL, PrGlyph, PrTab, VIEWPORT_PROBE};
 use egui::accesskit::Role;
 use egui_kittest::{
     Harness,
@@ -1469,6 +1469,7 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
             bar.run_steps(4);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
             let mut content_heights = Vec::new();
+            let mut viewport_heights = Vec::new();
             for name in ["Overview", "Checks", "Details"] {
                 open_tab(&mut bar, name);
                 let place = format!("{name} at {width} (inline {inline})");
@@ -1490,7 +1491,49 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
                     assert!(rect.left() < width + 1.0, "{rect:?} is outside, {place}");
                 }
                 content_heights.push(content_height(&bar, name));
+                let (viewport, content): (egui::Rect, egui::Vec2) = bar
+                    .ctx
+                    .data(|data| data.get_temp(egui::Id::new(VIEWPORT_PROBE)))
+                    .expect("the tab content reports its viewport");
+                assert!(
+                    viewport.left() >= -0.5 && viewport.right() <= width + 0.5,
+                    "the viewport leaves the card: {viewport:?}, {place}"
+                );
+                assert!(
+                    viewport.height() > 40.0 && viewport.height() <= 400.0,
+                    "the viewport is not a bounded area: {viewport:?}, {place}"
+                );
+                let refresh = bar.get_by_label("Refresh").rect();
+                assert!(
+                    !viewport.intersects(refresh),
+                    "the viewport runs under the controls: {viewport:?} {refresh:?}, {place}"
+                );
+                viewport_heights.push(viewport.height());
+                if name == "Overview" {
+                    assert!(
+                        content.y > viewport.height(),
+                        "a long description scrolls inside the viewport: {content:?}, {place}"
+                    );
+                    for node in bar.root().children_recursive() {
+                        if node.accesskit_node().label().is_none() {
+                            continue;
+                        }
+                        let rect = node.rect();
+                        if rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom() {
+                            assert!(
+                                rect.left() >= viewport.left() - 0.5,
+                                "{rect:?} starts left of {viewport:?}, {place}"
+                            );
+                        }
+                    }
+                }
             }
+            assert!(
+                viewport_heights
+                    .windows(2)
+                    .all(|pair| (pair[0] - pair[1]).abs() < 1.0),
+                "the viewport changes height with the tab: {viewport_heights:?}"
+            );
             assert!(
                 content_heights
                     .windows(2)

@@ -2073,3 +2073,55 @@ fn a_body_is_cleaned_without_flattening_its_markdown() {
     assert!(DisplayBody::from_untrusted(" \r\n\t\u{200b} \n").is_none());
     assert!(DisplayBody::from_untrusted("").is_none());
 }
+
+#[test]
+fn a_body_whose_masking_exposes_a_neighbouring_credential_is_masked_until_it_is_stable() {
+    // Given: two credentials written back to back, so that masking the first makes the second
+    // detectable (one pass leaves something for the next), and a key block after them.
+    let redactor = secret_guard::SecretRedactor::from_env();
+    let first = ["AK", "IA", &"A".repeat(16)].concat();
+    let second = ["gh", "o_", &"b".repeat(36)].concat();
+    let label = ["PRIVATE", " KEY"].concat();
+    let raw = format!(
+        "# Notes\r\n\r\ncreds {first}{second}\r\n-----BEGIN {label}-----\r\nline\r\n-----END {label}-----\r\n\r\ntail"
+    );
+    let one_pass = redactor.redact(&raw.replace("\r\n", "\n")).text;
+    assert!(
+        !redactor.redaction_counts(&one_pass).is_empty(),
+        "the fixture needs a second pass, or it proves nothing"
+    );
+
+    // When: the body is cleaned once, as the fetch does, and then stored.
+    let body = DisplayBody::from_untrusted(&raw).expect("the text around the secrets is kept");
+    assert!(
+        redactor.redaction_counts(body.as_str()).is_empty(),
+        "the first cleaning left a detectable credential"
+    );
+    let f = Fixture::new();
+    let h = f.handle();
+    let k = key(1);
+    let seq = h.begin_pull_request_fetch(&k).unwrap();
+    h.commit_pull_request_fetch_with_display(
+        &k,
+        seq,
+        facts(PullRequestState::Open),
+        PullRequestDisplay {
+            title: None,
+            body: Some(body.clone()),
+        },
+        5,
+    )
+    .unwrap();
+
+    // Then: the value in the column itself (not only what the reader makes of it) holds no
+    // credential, is the cleaned body unchanged, and reads back as it was written.
+    let column = column_body(&f, &k).expect("a body is stored");
+    for secret in [first.as_str(), second.as_str(), "line\n-----END"] {
+        assert!(!column.contains(secret), "{secret}");
+    }
+    assert!(redactor.redaction_counts(&column).is_empty());
+    assert_eq!(column, body.as_str());
+    assert!(column.starts_with("# Notes\n\ncreds ") && column.ends_with("tail"));
+    assert_eq!(stored_body(&h, &k).as_deref(), Some(column.as_str()));
+    assert_eq!(DisplayBody::from_untrusted(&column).unwrap(), body);
+}

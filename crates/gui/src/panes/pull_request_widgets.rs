@@ -1182,12 +1182,16 @@ fn tab_row(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, asked: &mut O
     });
 }
 
+/// Where a test finds the viewport of the tab content: its rect and the size of what it holds.
+#[cfg(test)]
+pub(crate) const VIEWPORT_PROBE: &str = "pull-request-tab-viewport";
+
 /// The selected tab, in a scroll area of the same height for every tab. Lines wrap at the
 /// width of the card; only what cannot (a wide table or code line) scrolls sideways, inside
 /// the viewport, so the card never grows wider than the room it was given.
 fn tab_content(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, viewport: f32) {
     let width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
-    egui::ScrollArea::both()
+    let area = egui::ScrollArea::both()
         .id_salt(("pull-request-tab", view.number, view.tab))
         .auto_shrink([false, false])
         .max_height(viewport)
@@ -1208,6 +1212,15 @@ fn tab_content(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, viewport:
                 PrTab::Details => facts_grid(ui, view, facts),
             }
         });
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(VIEWPORT_PROBE),
+            (area.inner_rect, area.content_size),
+        );
+    });
+    #[cfg(not(test))]
+    let _ = area;
 }
 
 /// A value that may have no break in it (a hash, a branch): it wraps anywhere.
