@@ -704,3 +704,137 @@ async fn moving_to_another_attribute_crosses_the_cache_boundary_once() {
     assert_eq!(fallbacks, 1);
     finish(&harness, run).await;
 }
+
+/// Rewrites what a build before the attributes saved for a standard/off run: the System
+/// preset snapshot names every member as the two-element `[profile, model]`. Returns how many
+/// keys were rewritten, so a test can tell the rewrite did something.
+fn age_model_system(db_path: &std::path::Path, run: RunId) -> usize {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let json: String = conn
+        .query_row(
+            "SELECT CAST(config_json AS TEXT) FROM run_contexts WHERE run_id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut descriptor: Value = serde_json::from_str(&json).unwrap();
+    let system = descriptor
+        .get_mut("model_system")
+        .expect("a Codex chat saves its System preset snapshot");
+    let mut aged = 0;
+    let mut legacy = |key: &mut Value| {
+        if key.is_null() {
+            return;
+        }
+        assert!(
+            key.get("attributes").is_none(),
+            "only standard/off members can be aged: {key}"
+        );
+        *key = json!([key["profile"], key["model"]]);
+        aged += 1;
+    };
+    legacy(&mut system["applied"]);
+    legacy(&mut system["e1_destination"]);
+    for member in system["table"]["members"].as_array_mut().unwrap() {
+        legacy(&mut member[0]);
+    }
+    let aged_json = descriptor.to_string();
+    let changed = conn
+        .execute(
+            "UPDATE run_contexts SET config_json = ?2, config_len = ?3 WHERE run_id = ?1",
+            rusqlite::params![run.to_string(), aged_json, aged_json.len()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    aged
+}
+
+// Given: a standard/off run saved in the form a build before the attributes wrote (two-element
+// member keys, no attribute fields), restarted by this build.
+// Then: the build update alone is no cache boundary. The resumed turn is the same member: no
+// fallback, the settings, tools and affinity key are unchanged, the history is append-only, and
+// the cache reuses the prefix the first turn sent.
+#[tokio::test]
+async fn a_run_saved_before_the_attributes_resumes_without_a_cache_boundary() {
+    let (mut harness, _db) = with_store(harness_for(
+        vec![plain()],
+        blue_only_catalog(),
+        vec![text_response("one"), text_response("two")],
+    ));
+    let (run, mut events) = first_turn(&mut harness, "legacy").await;
+    harness.runtime.cancel(run).unwrap();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Error).await);
+    harness.runtime.wait(run).await.unwrap();
+    let aged = age_model_system(&harness._directory.path().join("model-attributes.db"), run);
+    assert!(aged > 0, "the saved snapshot must have held member keys");
+
+    let resumed = harness.runtime.resume_chat(run, chat()).unwrap();
+    assert_eq!(resumed, run);
+    through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
+    events.extend(next_turn(&mut harness, run, "after the build update").await);
+
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 2);
+    assert_same_settings(&sent[0], &sent[1], "across the restart");
+    assert_append_only(Wire::Codex.protocol(), &sent[0], &sent[1]).unwrap();
+    assert!(sent.iter().all(|body| program_of(body).is_none()));
+    let usage = usage_of(&events, run);
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert!(usage[0].1 == 0 && usage[0].0 > 0, "{usage:?}");
+    assert!(
+        usage[1].1 >= usage[0].0,
+        "the restarted run reuses the saved prefix: {usage:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
+    )));
+    finish(&harness, run).await;
+}
+
+// Given: the adapters other than Codex that carry a service tier (the official Responses API
+// and Chat Completions). A fast member is sent as `service_tier = "priority"` over the same
+// model ID, and a standard member sends no tier. Neither carries Daybreak: `access_programs`
+// is a Codex field and must not leak into another dialect.
+#[tokio::test]
+async fn fast_reaches_the_other_dialects_as_a_priority_tier_and_never_as_a_program() {
+    for wire in [Wire::Responses, Wire::ChatCompletions] {
+        for (speed, tier) in [
+            (config::ModelSpeed::Fast, Some("priority")),
+            (config::ModelSpeed::Standard, None),
+        ] {
+            let member = candidate(speed, config::DaybreakAccess::Off);
+            let (mut harness, _db) = with_store(harness_with_catalog(
+                wire,
+                MODEL,
+                None,
+                vec![text_response("answer")],
+                1_000_000,
+                Arc::new(BulkRead),
+                Vec::new(),
+                None,
+                0.5,
+                |config| {
+                    config.routing.routes.insert("worker".into(), vec![member]);
+                },
+            ));
+            let (run, _) = first_turn(&mut harness, "other-dialect").await;
+            let bodies: Vec<Value> = harness
+                .mock
+                .recorded_requests()
+                .into_iter()
+                .filter(|request| request.method == "POST" && request.path == wire.path())
+                .map(|request| request.body)
+                .collect();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["model"], MODEL);
+            assert_eq!(
+                bodies[0].get("service_tier").and_then(Value::as_str),
+                tier,
+                "{speed:?}"
+            );
+            assert!(bodies[0].get("access_programs").is_none());
+            finish(&harness, run).await;
+        }
+    }
+}
