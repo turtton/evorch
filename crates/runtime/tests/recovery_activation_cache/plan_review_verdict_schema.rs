@@ -96,6 +96,16 @@ pub(super) fn assert_transition(
 #[tokio::test]
 async fn planned_plan_review_verdict_schema_boundary_reuses_the_successor_prefix() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        // The same build cannot claim a schema change: refused before any HTTP request.
+        recover_case(
+            false,
+            true,
+            false,
+            false,
+            wire,
+            SchemaCase::PlanReviewVerdict,
+        )
+        .await;
         recover_case(
             false,
             true,

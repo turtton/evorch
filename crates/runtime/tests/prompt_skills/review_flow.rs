@@ -47,6 +47,7 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
     let orchestrator = prompt(Role::Orchestrator, None);
     for term in [
         "承認・条件付き承認・差し戻しの三値",
+        "Worker と実装後の最終 Reviewer の両方に添付する",
         "旧形式の「修正要求」など）は差し戻しとして扱う",
         "新しい output_ref",
         "追加・緩和・言い換え",
@@ -96,9 +97,10 @@ fn each_role_receives_its_part_of_the_review_flow_contract() {
         "**Conditional approval**",
         "**Send back**",
         "replace the base approve / request-changes conclusion",
-        "exactly one fix and one place in the revised plan",
+        "exactly one fix and a named way to check its reflection",
         "needs no new design decision, investigation or user decision",
-        "Nobody re-reviews the revision",
+        "nobody re-reviews it; the parent checks that each condition is reflected",
+        "sends anything beyond them",
         "return no constraint list",
     ] {
         assert!(plan_reviewer.contains(term), "plan-review: {term}");
@@ -152,6 +154,8 @@ fn plan_case_follows_the_rules(id: &str, case: &Value) {
     let conditions = optional_strings(case, "conditions");
     let reviewer = strings(&case["reviewer_constraints"]);
     let passed = strings(&case["passed_to_worker"]);
+    // Whatever the Worker is given, the final Reviewer is given too, unchanged.
+    assert_eq!(strings(&case["passed_to_final_reviewer"]), passed, "{id}");
     let reflected = optional_strings(case, "reflected");
     let action = case["parent_action"].as_str().unwrap();
     let all_reflected = conditions.iter().all(|c| reflected.contains(c));
@@ -203,19 +207,23 @@ fn plan_case_follows_the_rules(id: &str, case: &Value) {
     assert_eq!(action, expected_action, "{id}");
 }
 
-/// ADR 0046 section 5: a failed final verdict is one out, whatever its must count; plan
-/// verdicts, redeliveries, CI notices and model failures are not outs.
+/// ADR 0046 section 5: the same Reviewer continues across rounds, so an out is a failed final
+/// verdict of one round, whatever its must count; a redelivery of that verdict, plan verdicts,
+/// CI notices and model failures are not outs.
 fn final_case_follows_the_rules(id: &str, case: &Value) {
-    let mut failed_runs = Vec::new();
+    let mut failed_rounds = Vec::new();
     for event in case["events"].as_array().unwrap() {
         if event["event"] == "verdict" && event["stage"] == "final" && event["result"] == "fail" {
-            let run = event["run"].as_str().unwrap();
-            if !failed_runs.contains(&run) {
-                failed_runs.push(run);
+            let round = (
+                event["reviewer"].as_str().unwrap(),
+                event["round"].as_u64().unwrap(),
+            );
+            if !failed_rounds.contains(&round) {
+                failed_rounds.push(round);
             }
         }
     }
-    let outs = failed_runs.len();
+    let outs = failed_rounds.len();
     assert_eq!(outs as u64, case["outs"].as_u64().unwrap(), "{id}");
     let expected = match outs {
         0 => "finish",
