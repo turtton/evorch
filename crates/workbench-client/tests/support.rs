@@ -196,6 +196,7 @@ pub fn thread_changed(id: &str, cursor: EventCursor, title: &str) -> EventEnvelo
                 lead_thread: None,
                 branch_origin: None,
                 lane: false,
+                plan_progress: None,
                 revision: Revision(1),
                 updated_at: UnixMillis(0),
             },

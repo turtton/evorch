@@ -6563,9 +6563,9 @@ fn lite_rejected_keys(value: &Value, path: &str, found: &mut Vec<String>) {
 }
 
 // Given: a Responses Lite profile and an Orchestrator, whose catalog carries `wait` (its
-// run_id / run_ids exclusivity is a oneOf of `not` branches in the canonical definition)
+// run_id / run_ids union carries no exclusivity combinator in the canonical definition)
 // When: the run makes several tool round trips and answers
-// Then: on every request the converted `wait` schema is the same bytes, has lost the oneOf /
+// Then: on every request the converted `wait` schema is the same bytes, has no oneOf /
 // `not` the backend rejects but keeps its properties, and tools, history and cache affinity stay
 // a stable prefix that the mock reports as cached
 #[tokio::test]

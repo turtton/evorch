@@ -18,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::conversation_plan::{
     Node, PLAN_HISTORY_DEFAULT_ENTRIES, PLAN_HISTORY_MAX_ENTRIES, PLAN_PAGE_DEFAULT_NODES,
     PLAN_PAGE_MAX_BYTES, PLAN_PAGE_MAX_NODES, PlanApplied, PlanHistoryEntry, PlanHistoryPage,
-    PlanNodeDetail, PlanNodeView, PlanOperation, PlanRejection, PlanSummary, PlanTaskRead,
-    PlanTree, PlanTreePage, PlanUpdate, operation_texts, plan_id_for_thread,
+    PlanLeafCounts, PlanNodeDetail, PlanNodeView, PlanOperation, PlanRejection, PlanSummary,
+    PlanTaskRead, PlanTree, PlanTreePage, PlanUpdate, operation_texts, plan_id_for_thread,
 };
 use crate::entity::SecretGuard;
 use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_event};
@@ -442,6 +442,53 @@ fn progress_of(conn: &Connection, plan_id: &str) -> Result<PlanProgress, Storage
         |row| row.get(0),
     )?;
     serde_json::from_str(&json).map_err(|error| StorageError::Serialization(error.to_string()))
+}
+
+/// The leaf counts of the plans of `thread_ids`, in one statement. A thread without a plan
+/// or whose plan has no tasks is absent from the result. A stored progress that does not
+/// decode, or whose counts are inconsistent, is skipped with a warning: one damaged row must
+/// not keep the whole listing from refreshing.
+pub(crate) fn leaf_counts_for_threads(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<HashMap<String, PlanLeafCounts>, StorageError> {
+    if thread_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(thread_ids)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let mut query = conn.prepare_cached(
+        "SELECT thread_id, progress_json FROM conversation_plans \
+         WHERE thread_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut counts = HashMap::new();
+    for row in query.query_map([ids], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (thread_id, json) = row?;
+        let progress = match serde_json::from_str::<PlanProgress>(&json) {
+            Ok(progress) => progress,
+            Err(error) => {
+                tracing::warn!(%error, "skipped a stored plan progress that does not decode");
+                continue;
+            }
+        };
+        if progress.leaf_count == 0 {
+            continue;
+        }
+        if progress.leaf_counts.completed > progress.leaf_count {
+            tracing::warn!("skipped a stored plan progress with more completed leaves than leaves");
+            continue;
+        }
+        counts.insert(
+            thread_id,
+            PlanLeafCounts {
+                completed: progress.leaf_counts.completed,
+                total: progress.leaf_count,
+            },
+        );
+    }
+    Ok(counts)
 }
 
 pub(crate) fn summary(conn: &Connection, thread_id: &str) -> Result<PlanSummary, StorageError> {

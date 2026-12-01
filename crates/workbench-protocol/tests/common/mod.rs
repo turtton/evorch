@@ -375,6 +375,7 @@ pub fn thread_summary() -> ThreadSummary {
         lead_thread: Some(ThreadId::new("thr-lead").unwrap()),
         branch_origin: None,
         lane: false,
+        plan_progress: None,
         revision: Revision(12),
         updated_at: UnixMillis(1_793_799_134_000),
     }
@@ -808,5 +809,17 @@ pub fn shell_job() -> workbench_protocol::namespaces::execution::shell::ShellJob
         state: ShellJobState::Running,
         exit_code: None,
         observed_seq: 7,
+    }
+}
+
+/// A thread whose plan has 3 of 7 tasks without subtasks completed.
+pub fn planned_thread() -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId::new("thr-planned").unwrap(),
+        plan_progress: Some(ThreadPlanProgress {
+            completed: 3,
+            total: 7,
+        }),
+        ..thread_summary()
     }
 }

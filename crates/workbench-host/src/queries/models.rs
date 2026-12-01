@@ -72,6 +72,12 @@ pub(crate) fn collect(
             let mut cursor = None;
             loop {
                 let page = db.threads_in_project(&root.to_string_lossy(), cursor.as_ref(), 200)?;
+                let page_ids: Vec<String> = page
+                    .threads
+                    .iter()
+                    .map(|row| row.thread_id.clone())
+                    .collect();
+                let plan_counts = db.conversation_plan_leaf_counts(&page_ids)?;
                 for row in page.threads {
                     let Some(project_id) = row
                         .project_id
@@ -117,6 +123,12 @@ pub(crate) fn collect(
                         lead_thread,
                         branch_origin,
                         lane: is_lane,
+                        plan_progress: plan_counts.get(&row.thread_id).map(|counts| {
+                            ThreadPlanProgress {
+                                completed: counts.completed,
+                                total: counts.total,
+                            }
+                        }),
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };

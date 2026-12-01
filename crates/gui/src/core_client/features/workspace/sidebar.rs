@@ -7,6 +7,7 @@ use egui::{Align, Layout, Ui};
 use std::collections::BTreeSet;
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
+use super::plan_bar;
 use super::tree::{self, ThreadRow};
 use super::{Dialog, Intent, Requests, SidebarModel, WorkspaceFeature};
 use crate::core_client::cache::Cache;
@@ -407,6 +408,14 @@ fn draw_tree(
                     &mut expansion,
                     row.id(),
                 );
+                if let Some(progress) = row.summary.plan_progress
+                    && rename
+                        .editing
+                        .as_ref()
+                        .is_none_or(|(editing, _)| editing != row.id())
+                {
+                    plan_bar::paint(ui, progress);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let note = if archived {
                         ui.spacing_mut().item_spacing.x = SP_1;
@@ -583,6 +592,10 @@ fn title(
     let hover = match note {
         Some(note) => format!("{note}\nthread ID: {id}"),
         None => format!("thread ID: {id}"),
+    };
+    let hover = match row.summary.plan_progress {
+        Some(progress) => format!("{hover}\n{}", plan_bar::hover_text(progress)),
+        None => hover,
     };
     let response = title_label(ui, row.title, color, !row.display_root, false, &hover);
     response.context_menu(|ui| {

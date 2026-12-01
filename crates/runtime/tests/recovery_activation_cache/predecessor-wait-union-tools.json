@@ -1,0 +1,75 @@
+[
+  {
+    "name": "wait",
+    "description": "Wait without a deadline. Explicit targets are direct parent/children only; terminal targets return immediately. Waiting alone isn't completion; status=turn_completed means an interactive turn finished. With no targets (mode any/all is ignored), discovers children, reviews/admissions, own questions, lanes and own shells; a live parent alone is not a source. any/all applies only to run completion; messages/replies, questions/answers, host input, lanes, parent termination and shell teardown interrupt either. Returns structured event runs and bounded correlated messages for both run_id and run_ids. Completed child snapshots include bounded output (4096 UTF-8 bytes) or reason. When present, output_ref and output_bytes identify the original output; use run_output to read it. Presentation ACKs returned child snapshots/messages only. Parent questions/idle/output excluded. Lane bodies/answers/input follow tools. Running shells stay sources; completion cites original call ID, no duplicate ToolResult. Non-error no_wait_sources explains absence: report status, don't poll.",
+    "input_schema": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "run_ids"
+            ]
+          },
+          "required": [
+            "run_id"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "run_id"
+            ]
+          },
+          "required": [
+            "run_ids"
+          ]
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "run_id"
+                ]
+              },
+              {
+                "required": [
+                  "run_ids"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "mode": {
+          "default": "any",
+          "enum": [
+            "any",
+            "all"
+          ],
+          "type": "string"
+        },
+        "run_id": {
+          "description": "Runtime run ID exactly as reported, such as run-01k6z3x2q4w8e9r0t1y2u3i4o5.",
+          "pattern": "^run-([0-9]+|[0-9a-hjkmnp-tv-z]{26})$",
+          "type": "string"
+        },
+        "run_ids": {
+          "items": {
+            "description": "Runtime run ID exactly as reported, such as run-01k6z3x2q4w8e9r0t1y2u3i4o5.",
+            "pattern": "^run-([0-9]+|[0-9a-hjkmnp-tv-z]{26})$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  }
+]
