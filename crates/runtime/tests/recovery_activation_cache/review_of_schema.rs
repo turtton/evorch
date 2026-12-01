@@ -37,7 +37,11 @@ pub(super) fn assert_transition(
             .remove("review_of")
             .is_some()
     );
-    assert_eq!(old_delegate.input_schema, expected);
+    // Later wording changes inside the schema (plan_review_verdict_schema) are not review_of's.
+    assert_eq!(
+        plan_review_verdict_schema::without_descriptions(&old_delegate.input_schema),
+        plan_review_verdict_schema::without_descriptions(&expected)
+    );
     assert_eq!(
         delegate.input_schema["properties"]["review_of"]["type"],
         "string"

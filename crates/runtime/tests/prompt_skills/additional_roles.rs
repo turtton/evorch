@@ -241,6 +241,7 @@ fn advisor_stuck_points_reach_the_orchestrator_once_and_the_advisor() {
         "食い違",
         "仕様では決まらない",
         "仮説を絞りきれない",
+        "R2 不合格",
     ] {
         assert!(guidance.contains(trigger), "keyTriggers: {trigger}");
         assert_eq!(

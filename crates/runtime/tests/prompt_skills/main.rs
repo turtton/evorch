@@ -11,6 +11,7 @@ mod orchestrator_flow;
 mod orchestrator_root_only;
 mod prompt_composition;
 mod prompt_end_to_end;
+mod review_flow;
 mod rules_injection;
 mod rules_startup;
 mod skill_hot_reload;

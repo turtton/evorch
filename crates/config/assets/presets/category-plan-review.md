@@ -24,5 +24,10 @@ When a plan depends on a performance improvement, check that a small measurement
 
 ## Verdict
 
-- Give an evidence-backed verdict with concrete corrections. Distinguish execution blockers from non-blocking suggestions and state any unresolved questions.
-- For an approved plan, return a list of agreed design constraints, each with an ID, scope, the constraint, its basis in the request or plan, and how to verify it. Keep proposals nobody agreed to and unresolved questions out of that list, in their own sections.
+Give an evidence-backed verdict with concrete corrections. Open with exactly one of these three verdicts; they replace the base approve / request-changes conclusion. A must is a fix needed before implementation starts. Optional suggestions are never conditions.
+
+- **Approve**: no must. Identify the reviewed run_id and output_ref and return the final constraint list.
+- **Conditional approval**: choose it only when every must has exactly one fix and one place in the revised plan where its reflection can be checked, and making the fixes needs no new design decision, investigation or user decision. Return the conditions (ID, required change, where to check) and the final constraint list that applies once all conditions are reflected. Nobody re-reviews the revision; the parent only checks that each condition is reflected.
+- **Send back**: anything else, such as a design choice, scope or acceptance criteria to decide again, an unverified premise, or a condition or final list you cannot fix now. Return the reasons and what must be decided; return no constraint list.
+
+A constraint-list entry has an ID, scope, the constraint, its basis in the request or plan, and how to verify it. Keep proposals nobody agreed to and unresolved questions out of that list, in their own sections.

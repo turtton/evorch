@@ -12,6 +12,7 @@ mod child_completion;
 mod cold_chat;
 mod lane_send_schema;
 mod output_attachment_schema;
+mod plan_review_verdict_schema;
 mod plan_schema;
 mod question_listing_schema;
 mod review_of_schema;
@@ -34,6 +35,8 @@ enum SchemaCase {
     OutputAttachmentsUnchanged,
     ReviewOf,
     ReviewOfUnchanged,
+    PlanReviewVerdict,
+    PlanReviewVerdictUnchanged,
     QuestionListing,
     AskUser,
     AskUserUnchanged,
@@ -300,6 +303,7 @@ async fn recover_case(
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let review_of = matches!(schema_case, SchemaCase::ReviewOf);
+    let plan_review_verdict = matches!(schema_case, SchemaCase::PlanReviewVerdict);
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let ask_user = matches!(schema_case, SchemaCase::AskUser);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
@@ -321,6 +325,7 @@ async fn recover_case(
         || wait_schema
         || output_attachments
         || review_of
+        || plan_review_verdict
         || question_listing
         || ask_user
         || lane_send
@@ -335,6 +340,7 @@ async fn recover_case(
             SchemaCase::LaneSendUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
+                | SchemaCase::PlanReviewVerdictUnchanged
                 | SchemaCase::ChildCompletionUnchanged
                 | SchemaCase::AskUserUnchanged
         );
@@ -364,7 +370,7 @@ async fn recover_case(
     if wait_liveness || child_completion {
         script.insert(0, wait_liveness::legacy_call());
     }
-    if output_attachments || review_of {
+    if output_attachments || review_of || plan_review_verdict {
         script.insert(0, output_attachment_schema::legacy_call());
     }
     if question_listing {
@@ -442,6 +448,7 @@ async fn recover_case(
             plan: plan_schema,
             output_attachments,
             review_of,
+            plan_review_verdict,
             question_listing,
             ask_user,
             lane_send,
@@ -738,6 +745,7 @@ async fn recover_case(
             || lane_send
             || categories
             || review_of
+            || plan_review_verdict
             || shell_poll
         {
             wait_schema::assert_evidence(&evidence);
@@ -1164,6 +1172,20 @@ async fn recover_case(
     }
     if review_of {
         review_of_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if plan_review_verdict {
+        plan_review_verdict_schema::assert_transition(
             h.wire,
             &requests,
             after_index,

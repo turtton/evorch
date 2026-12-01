@@ -169,7 +169,7 @@ define_categories! {
         role: "reviewer",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "review a plan before implementation, including design boundaries, performance premises and acceptance criteria; for an approved plan returns the agreed design constraints.",
+            guidance: "review a plan before implementation, including design boundaries, performance premises and acceptance criteria; returns approve, conditional approval or send back, with the final design constraints unless sent back.",
         },
         overlay_preset: "category-plan-review",
         overlay_body: include_str!("../assets/presets/category-plan-review.md"),

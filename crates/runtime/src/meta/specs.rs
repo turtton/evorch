@@ -361,7 +361,7 @@ fn delegate_target_schema() -> Value {
         let guidance = match *role {
             "explorer" => "Read-only local code investigation.".to_owned(),
             "worker" => "Implement, fix, run commands or commit; choose a category by how the work is explored (breadth, one focused line of inquiry, or routine work), as the category descriptions say.".to_owned(),
-            "reviewer" => format!("Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints; {} reviews a plan before implementation and also returns agreed design constraints.", CategoryId::PlanReview),
+            "reviewer" => "Independently compare implementation results or plans against requirements and give an acceptance verdict; consultation belongs to Advisor, in a separate context. Pass the requirements, the review target with its revision, and any agreed design constraints.".to_owned(),
             "web_researcher" => "Collect external source evidence.".to_owned(),
             "planner" => format!("Create a plan through read-only investigation and return it in the final response body. Cannot create/edit files, run shell commands or delegate. Omit category; {} belongs to reviewer.", CategoryId::PlanReview),
             "advisor" | "oracle" => "Read-only consultant for stepping back on a stuck decision. Pass the findings, fix history or collected evidence. It reads code and materials but runs nothing, compares design options or cause hypotheses, and returns options, trade-offs, recommendation, uncertainty, and information that would change the decision, including checks that discriminate hypotheses; when the crux is user intent, it returns a question for you to ask the user. Advice is not an acceptance verdict: use a separate context for the final independent Reviewer. oracle is a legacy alias for advisor.".to_owned(),
@@ -471,6 +471,9 @@ mod tests {
                     "disagree",
                     "requirements do not settle",
                     "permission",
+                    "R2",
+                    "second failure",
+                    "two outs",
                 ] {
                     assert!(!guidance.contains(trigger), "{trigger}");
                 }
@@ -521,6 +524,55 @@ mod tests {
         for name in ["background", "interactive"] {
             assert_eq!(schema["properties"][name]["type"], "boolean");
             assert_eq!(schema["properties"][name]["default"], false);
+        }
+    }
+
+    /// ADR 0046 PR4: the plan-review category says what a plan review returns (the three
+    /// verdicts), once; the reviewer branch and the planner branch do not repeat it.
+    #[test]
+    fn plan_review_verdicts_are_described_once_in_the_reviewer_category() {
+        let specs = crate::META_OPS.iter().map(|name| tool_spec(name)).collect();
+        let visible =
+            crate::ExecutionPolicy::for_role(agents::Role::Orchestrator).filter_tool_specs(specs);
+        let delegate = visible.iter().find(|spec| spec.name == "delegate").unwrap();
+        let branches = delegate.input_schema["properties"]["target"]["anyOf"]
+            .as_array()
+            .unwrap();
+        let branch = |role: &str| {
+            branches
+                .iter()
+                .find(|branch| branch["properties"]["role"]["const"] == role)
+                .unwrap()
+        };
+        let criteria = branch("reviewer")["properties"]["category"]["description"]
+            .as_str()
+            .unwrap();
+        let plan_review = criteria
+            .split("plan-review: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" tool-execution").next())
+            .unwrap();
+        for verdict in [
+            "approve",
+            "conditional approval",
+            "send back",
+            "final design constraints",
+        ] {
+            assert!(plan_review.contains(verdict), "{verdict}: {plan_review}");
+        }
+        assert!(!plan_review.contains("agreed design constraints"));
+        for role in ["reviewer", "planner"] {
+            let description = branch(role)["description"].as_str().unwrap();
+            for verdict in ["conditional approval", "send back"] {
+                assert!(!description.contains(verdict), "{role}: {verdict}");
+            }
+            assert!(!description.contains("returns agreed design constraints"));
+        }
+        // The planner stays a body-returning role; PR2's file submission is not described.
+        let planner = branch("planner")["description"].as_str().unwrap();
+        assert!(planner.contains("final response body"));
+        for later in ["submit_plan", "scratch"] {
+            assert!(!planner.contains(later), "{later}");
         }
     }
 

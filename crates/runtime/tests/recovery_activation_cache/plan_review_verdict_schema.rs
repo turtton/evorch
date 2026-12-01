@@ -1,0 +1,302 @@
+//! ADR 0046 PR4: the plan-review wording in the `delegate` schema changes (the three verdicts
+//! replace "returns the agreed design constraints"), so a restart onto this build is a tools-only
+//! boundary. `predecessor-plan-review-verdict-tool.json` is the actual predecessor spec.
+//! The role presets also change; a restored run keeps the system text it was sent, and only a
+//! run started by this build carries the new text.
+use super::*;
+use providers::ToolSpec;
+
+const OLD_ORCHESTRATOR_TEXT: &str = "再審査は改訂版を添付した新しい Reviewer への delegate で行い";
+const NEW_ORCHESTRATOR_TEXT: &str = "承認・条件付き承認・差し戻しの三値";
+
+pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("tests/recovery_activation_cache/predecessor-plan-review-verdict-tool.json");
+    let predecessor: ToolSpec = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    current
+        .iter()
+        .map(|tool| {
+            if tool.name == "delegate" {
+                predecessor.clone()
+            } else {
+                tool.clone()
+            }
+        })
+        .collect()
+}
+
+/// The schema with every `description` removed: what is left is the structure a model fills in.
+pub(super) fn without_descriptions(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, value)| !(*key == "description" && value.is_string()))
+                .map(|(key, value)| (key.clone(), without_descriptions(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_descriptions).collect()),
+        other => other.clone(),
+    }
+}
+
+fn reviewer_branch(tool: &ToolSpec) -> &Value {
+    tool.input_schema["properties"]["target"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["properties"]["role"]["const"] == "reviewer")
+        .unwrap()
+}
+
+pub(super) fn assert_transition(
+    wire: Wire,
+    requests: &[Value],
+    boundary: usize,
+    old: &[ToolSpec],
+    new: &[ToolSpec],
+) {
+    assert_eq!(old, old_tools(new));
+    let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(old), names(new));
+    let before = old.iter().find(|tool| tool.name == "delegate").unwrap();
+    let after = new.iter().find(|tool| tool.name == "delegate").unwrap();
+    // Only wording moved: same top-level text, same fields, enums and required lists.
+    assert_eq!(before.description, after.description);
+    assert_ne!(before.input_schema, after.input_schema);
+    assert_eq!(
+        without_descriptions(&before.input_schema),
+        without_descriptions(&after.input_schema)
+    );
+    let old_branch = reviewer_branch(before);
+    let new_branch = reviewer_branch(after);
+    let old_criteria = old_branch["properties"]["category"]["description"]
+        .as_str()
+        .unwrap();
+    let new_criteria = new_branch["properties"]["category"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(old_criteria.contains("for an approved plan returns the agreed design constraints"));
+    assert!(new_criteria.contains("conditional approval"));
+    assert!(!new_criteria.contains("agreed design constraints"));
+    assert!(
+        old_branch["description"]
+            .as_str()
+            .unwrap()
+            .contains("also returns agreed design constraints")
+    );
+    assert!(
+        !new_branch["description"]
+            .as_str()
+            .unwrap()
+            .contains("design constraints;")
+    );
+    output_attachment_schema::assert_tools_only(wire, requests, boundary, old, new);
+}
+
+#[tokio::test]
+async fn planned_plan_review_verdict_schema_boundary_reuses_the_successor_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        recover_case(
+            false,
+            true,
+            true,
+            false,
+            wire,
+            SchemaCase::PlanReviewVerdict,
+        )
+        .await;
+        for different_build in [false, true] {
+            recover_case(
+                false,
+                true,
+                different_build,
+                false,
+                wire,
+                SchemaCase::PlanReviewVerdictUnchanged,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_handoff_plan_review_verdict_schema_boundary_reuses_the_successor_prefix() {
+    output_attachment_schema::non_handoff_schema_case_with(
+        || wait_schema::PredecessorCatalog {
+            plan_review_verdict: true,
+            ..Default::default()
+        },
+        old_tools,
+        assert_transition,
+    )
+    .await;
+}
+
+fn production_prompts(user_dir: Option<&std::path::Path>) -> Arc<SystemPromptCatalog> {
+    Arc::new(
+        runtime::prompt::build_catalog(&runtime::prompt::CatalogBuildInput {
+            config: &Config::default(),
+            user_presets_dir: user_dir,
+            available_agents: &[],
+            available_skills: &[],
+        })
+        .unwrap(),
+    )
+}
+
+/// The bundled presets of the build that sent the history are replaced by the pre-PR4
+/// `role-orchestrator.md` (copied from origin/main a5710142). A restart onto the current
+/// bundled presets keeps that text on every request of the restored run, and changes neither
+/// tools nor prefix; a run the current build starts carries the new text.
+#[tokio::test]
+async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
+    let predecessor_presets =
+        std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("fixtures/adr0046-pr4/predecessor-presets");
+    let old_prompts = production_prompts(Some(&predecessor_presets));
+    let new_prompts = production_prompts(None);
+    let sample = |prompts: &SystemPromptCatalog| {
+        prompts
+            .system_prompt_for(Role::Orchestrator, None, MODEL)
+            .unwrap()
+    };
+    assert!(sample(&old_prompts).contains(OLD_ORCHESTRATOR_TEXT));
+    assert!(!sample(&old_prompts).contains(NEW_ORCHESTRATOR_TEXT));
+    assert!(sample(&new_prompts).contains(NEW_ORCHESTRATOR_TEXT));
+    assert!(!sample(&new_prompts).contains(OLD_ORCHESTRATOR_TEXT));
+
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        let mut h = harness_with_wire(
+            wire,
+            vec![
+                output_attachment_schema::legacy_call(),
+                read_response(0),
+                text_response("saved"),
+                read_response(2),
+                text_response("resumed"),
+                text_response("control"),
+            ],
+            1_000_000,
+            Arc::new(BulkRead),
+            Vec::new(),
+            None,
+            0.9,
+            |_| {},
+        );
+        let current = settings(&h);
+        let config = storage::StorageConfig {
+            db_path: h._directory.path().join("preset-restart.db"),
+            ..Default::default()
+        };
+        let db = storage::Storage::open(config.clone()).unwrap();
+        let (old, _model, mut receiver) = process_with_prompts(
+            &h,
+            &current,
+            &db,
+            &config,
+            Arc::new(BulkRead),
+            Vec::new(),
+            None,
+            old_prompts.clone(),
+        );
+        let run = old
+            .delegate_chat(
+                "wire-recovery-thread",
+                Role::Orchestrator,
+                "Original task".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
+        old.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
+        old.wait(run).await.unwrap();
+        let (new, _model, mut receiver) = process_with_prompts(
+            &h,
+            &current,
+            &db,
+            &config,
+            Arc::new(BulkRead),
+            Vec::new(),
+            None,
+            new_prompts.clone(),
+        );
+        new.resume_chat(
+            run,
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+        new.send_message(run, "Resume with current build".into())
+            .unwrap();
+        events.extend(through_phase(&mut receiver, run, AgentRunPhase::Waiting).await);
+        new.cancel(run).unwrap();
+        new.wait(run).await.unwrap();
+        let requests = h
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == wire.path())
+            .map(|r| r.body)
+            .collect::<Vec<_>>();
+        assert_eq!(requests.len(), 5);
+        for request in &requests {
+            let sent = request.to_string();
+            assert!(
+                sent.contains(OLD_ORCHESTRATOR_TEXT),
+                "the sent presets are kept"
+            );
+            assert!(
+                !sent.contains(NEW_ORCHESTRATOR_TEXT),
+                "the current build's presets must not reach a restored run"
+            );
+        }
+        // No boundary at all: same tools, append-only history, the prefix is reused.
+        for pair in requests.windows(2) {
+            assert_append_only(wire.protocol(), &pair[0], &pair[1]).unwrap();
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        }
+        let usage = completed_requests(&events, run);
+        assert_eq!(usage.len(), requests.len());
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            assert!(usage[b].1 >= usage[a].0, "request {b} reuses the prefix");
+        }
+        // Control: a run this build starts carries the new presets, so the absence above is the
+        // restored run keeping what was sent, not presets that never took effect.
+        let control = new
+            .delegate_chat(
+                "control-thread",
+                Role::Orchestrator,
+                "Control task".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        through_phase(&mut receiver, control, AgentRunPhase::Waiting).await;
+        let sent = h
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == wire.path())
+            .map(|r| r.body.to_string())
+            .collect::<Vec<_>>();
+        let control_request = sent.last().unwrap();
+        assert!(control_request.contains(NEW_ORCHESTRATOR_TEXT));
+        assert!(!control_request.contains(OLD_ORCHESTRATOR_TEXT));
+        new.cancel(control).unwrap();
+        new.wait(control).await.unwrap();
+        assert_eq!(h.mock.remaining_scripts(), 0);
+        h.runtime = new;
+    }
+}

@@ -17,6 +17,7 @@ pub(super) struct PredecessorCatalog {
     pub plan: bool,
     pub output_attachments: bool,
     pub review_of: bool,
+    pub plan_review_verdict: bool,
     pub question_listing: bool,
     pub ask_user: bool,
     pub lane_send: bool,
@@ -71,6 +72,9 @@ impl PredecessorCatalog {
         }
         if self.review_of {
             return super::review_of_schema::old_tools(successor);
+        }
+        if self.plan_review_verdict {
+            return super::plan_review_verdict_schema::old_tools(successor);
         }
         if self.output_attachments {
             return super::output_attachment_schema::old_tools(successor);
