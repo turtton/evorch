@@ -1,6 +1,6 @@
-//! The inputs an evaluation is approved on and then run on, pinned by hash
+//! The inputs an evaluation is started on and then run on, pinned by hash
 //! (ADR 0036 §5, §9). A later change to any of them is detected, not followed:
-//! the evaluation is refused, so what the user approved is what runs.
+//! the evaluation is refused, so what was pinned at the start is what runs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ fn merge(base: toml::Value, over: toml::Value) -> toml::Value {
 }
 
 /// Hashes of everything an evaluation's result depends on that can change
-/// between approval and the end of the run.
+/// between the start and the end of the run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inputs {
     /// The sample's [`storage::eval_sample::EvalSample::content_hash`]; its
@@ -73,7 +73,7 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// One hash of all of them: what an approval is bound to.
+    /// One hash of all of them: what a start is bound to.
     pub fn digest(&self) -> String {
         sha256_hex(serde_json::to_string(self).unwrap_or_default().as_bytes())
     }
@@ -252,7 +252,7 @@ impl Drop for Probe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pins {
     pub inputs: Inputs,
-    /// [`Inputs::digest`]: the value an approval carries.
+    /// [`Inputs::digest`]: the value a start carries.
     pub digest: String,
     pub build: Build,
     /// The models each side's starting role resolves to in its configuration;
@@ -312,7 +312,7 @@ impl Guard {
             [] => Ok(()),
             changed => Err(format!(
                 "{} changed after the evaluation started; nothing further was run, because the \
-                 replays would no longer compare what was approved",
+                 replays would no longer compare what was pinned",
                 changed.join(", ")
             )),
         }

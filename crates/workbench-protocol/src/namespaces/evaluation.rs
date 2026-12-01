@@ -127,7 +127,7 @@ pub struct StartEvaluationRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common: Option<String>,
     /// The digest of the sample, overlays, configuration and presets the
-    /// evaluation was approved on; the run is refused when they no longer
+    /// evaluation was pinned to at its start; the run is refused when they no longer
     /// hash to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_digest: Option<String>,

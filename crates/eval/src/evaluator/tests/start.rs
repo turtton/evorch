@@ -81,14 +81,19 @@ cp "{bin}/{manifest}" "{bin}/{report}" "$out/"
     cli
 }
 
-async fn approvals_requested(events: &mut EventReceiver) -> usize {
-    let mut requested = 0;
-    while let Ok(event) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
-        if let EventKind::Tool(ToolEvent::ApprovalRequested { .. }) = event.unwrap().kind {
-            requested += 1;
-        }
-    }
-    requested
+/// The approvals requested so far, read from what the bus already holds: a call has
+/// returned, so any it made are there.
+fn approvals_requested(events: &mut EventReceiver) -> usize {
+    events
+        .drain_pending_snapshot()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+            )
+        })
+        .count()
 }
 
 async fn finished_diagnostic(events: &mut EventReceiver) -> DiagnosticEvent {
@@ -176,7 +181,7 @@ async fn unpinned_threads_and_unusable_overlays_are_refused_without_asking() {
         unchanged.content
     );
     assert!(regression.is_error && regression.content.contains("thread-2"));
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
     assert!(!fixture.user.path().join("eval").exists());
 }
 
@@ -192,7 +197,6 @@ fn estimates_multiply_each_original_cost_by_its_replays() {
         cost,
         project_root: PathBuf::from("/project"),
         _probe: None,
-        sample_hash: "0123456789abcdef".into(),
     };
     let plan = [
         planned(
@@ -259,54 +263,46 @@ fn estimates_multiply_each_original_cost_by_its_replays() {
 }
 
 #[tokio::test]
-async fn shutdown_eval_start_approval() {
-    for early in [false, true] {
-        let fixture = Fixture::new();
-        fixture.with_routes();
-        fixture.thread("thread-1").await;
-        fixture.pin("thread-1", "skipped the failing test").await;
-        fixture
-            .shutdown_during_approval(
-                "eval_start",
-                json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 2}),
-                ApprovalWaitKind::EvalStart,
-                early,
-            )
-            .await;
-        assert!(!fixture.user.path().join("eval").exists());
-        assert_eq!(fixture.pending_notices(), 0);
-    }
-}
-
-#[tokio::test]
-async fn a_declined_evaluation_starts_nothing() {
+async fn an_evaluation_starts_without_approval_and_reports_its_cost_and_limits() {
     // Given: a pinned sample whose original cost $2.
     let fixture = Fixture::new();
     fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
+    let mut events = fixture.bus.subscribe();
 
-    // When: the user declines an evaluation of two repeats.
-    let approval = fixture.answer_approval(false);
+    // When: an evaluation of two repeats is started, with no one to answer an approval.
     let result = fixture
         .call_in_run(
             "eval_start",
             json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 2}),
         )
         .await;
-    let shown = approval.await.unwrap();
+    let value = started(&result);
+    let _ = fixture.notice().await;
 
-    // Then: the user saw the sample, the replays, the estimate and the overlay,
-    // and no process or group was started.
-    assert_eq!(shown["kind"], "eval_start");
-    let summary = shown["summary"].as_str().unwrap();
+    // Then: nothing was put to the user, and the result carries what the Evaluator tells
+    // the user: the estimate, the budget's conversion to money, what is billed outside it
+    // and when the evaluation stops.
+    assert_eq!(approvals_requested(&mut events), 0);
+    assert_eq!(value["estimate"]["total"]["usd"], 8.0);
+    assert_eq!(value["estimate"]["threads"][0]["replays"], 4);
+    assert_eq!(value["swapped_roles"][0]["role"], "worker");
+    let limits = value["user_cost_summary"].as_str().unwrap();
+    // The model sees the last 16 KiB of a long result, so this text is the last key.
+    let at = |key: &str| result.content.find(&format!("\"{key}\":")).unwrap();
+    for earlier in [
+        "changes",
+        "estimate",
+        "evaluations",
+        "group",
+        "note",
+        "swapped_roles",
+    ] {
+        assert!(at("user_cost_summary") > at(earlier), "{earlier}");
+    }
     for expected in [
-        "thread-1",
-        "4 replays",
         "Estimated total: $8.0000",
-        "  worker: ",
-        "temperature = 0.2",
-        "Cost and limits:",
         "Runs: 4 replays (1 threads × baseline and candidate × repeat)",
         "2 judged pairs",
         "Models the agents run on: main/gpt-test",
@@ -316,91 +312,29 @@ async fn a_declined_evaluation_starts_nothing() {
         "Billed separately, in neither figure above: the simulated user",
         "the judge (main/gpt-test; about 3 requests per pair, so about 6 in all",
         "Stops: a replay ends as incomplete when it reaches any budget limit",
-        "pinned: sample ",
     ] {
-        assert!(summary.contains(expected), "{expected:?} in {summary}");
+        assert!(limits.contains(expected), "{expected:?} in {limits}");
     }
-    // The same facts as fields, for a client to lay out at a glance.
-    let overview = &shown["overview"];
-    assert_eq!(overview["estimated_total"], "$8.0000");
-    assert_eq!(overview["replays"], 4);
-    let sample = &overview["samples"][0];
-    assert_eq!(sample["thread_id"], "thread-1");
-    assert_eq!(sample["purpose"], "target");
-    assert_eq!(sample["problem"], "skipped the failing test");
-    assert_eq!(
-        (&sample["repeat"], &sample["replays"]),
-        (&json!(2), &json!(4))
-    );
-    assert_eq!(sample["original_cost"], "$2.0000");
-    assert_eq!(sample["estimated_cost"], "$8.0000");
-    assert_eq!(overview["changed_roles"][0]["role"], "worker");
-    assert_eq!(overview["models"], json!(["main/gpt-test"]));
-    assert_eq!(overview["common_overlay"], false);
-    assert!(result.is_error && result.content.contains("nothing was started"));
-    assert!(!fixture.user.path().join("eval").exists());
-    assert_eq!(fixture.pending_notices(), 0);
 }
 
 #[tokio::test]
-async fn the_overview_lists_a_changed_role_s_models_in_the_order_it_tries_them() {
-    // Given: a pinned sample and a candidate whose worker route falls back from
-    // one model to an earlier-sorting one.
-    let fixture = Fixture::new();
-    fixture.with_routes();
-    fixture.thread("thread-1").await;
-    fixture.pin("thread-1", "skipped the failing test").await;
-    let candidate = "[routing.routes]\nworker = [{ profile = \"main\", model = \"zz-test\" }, { profile = \"main\", model = \"aa-test\" }]\n";
-
-    // When: the user is asked to approve the evaluation.
-    let approval = fixture.answer_approval(false);
-    fixture
-        .call_in_run(
-            "eval_start",
-            json!({"thread_id": "thread-1", "candidate": candidate}),
-        )
-        .await;
-    let shown = approval.await.unwrap();
-
-    // Then: the overview's worker change leads with the model the worker runs
-    // on, while the summary keeps its sorted list.
-    let worker = &shown["overview"]["changed_roles"][0];
-    assert_eq!(worker["role"], "worker");
-    assert_eq!(worker["baseline"], json!(["main/gpt-test"]));
-    assert_eq!(worker["candidate"], json!(["main/zz-test", "main/aa-test"]));
-    let summary = shown["summary"].as_str().unwrap();
-    assert!(
-        summary.contains("main/aa-test, main/zz-test"),
-        "sorted in {summary}"
-    );
-}
-
-#[tokio::test]
-async fn a_common_overlay_reaches_both_sides_and_is_shown_before_approval() {
+async fn a_common_overlay_reaches_both_sides() {
     // Given: a pinned sample, a common overlay that fixes the worker's effort and a candidate.
     let fixture = Fixture::new();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
     let common = "[agents.worker.generation]\nmax_tokens = 4000\n";
-    let approval = fixture.answer_approval(true);
 
-    // When: the evaluation is approved.
+    // When: the evaluation is started.
     let result = fixture
         .call_in_run(
             "eval_start",
             json!({"thread_id": "thread-1", "candidate": CANDIDATE, "common": common, "repeat": 1}),
         )
         .await;
-    let shown = approval.await.unwrap();
     let value = started(&result);
 
-    // Then: the user saw the common overlay, and the process got it as a file next to the candidate.
-    let summary = shown["summary"].as_str().unwrap();
-    assert!(
-        summary.contains("Common overlay (both baseline and candidate):"),
-        "{summary}"
-    );
-    assert!(summary.contains("max_tokens = 4000"), "{summary}");
+    // Then: the process got the common overlay as a file next to the candidate.
     let [target] = value["evaluations"].as_array().unwrap().as_slice() else {
         panic!("one evaluation: {value}");
     };
@@ -436,7 +370,7 @@ async fn a_common_overlay_may_set_only_models_and_roles() {
             result.content
         );
     }
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
 }
 
 #[tokio::test]
@@ -471,92 +405,41 @@ async fn invalid_description_candidates_and_a_candidate_with_no_effect_are_refus
         "{}",
         restated.content
     );
-    assert_eq!(approvals_requested(&mut events).await, 0);
+    assert_eq!(approvals_requested(&mut events), 0);
     assert!(!fixture.user.path().join("eval").exists());
 }
 
 #[tokio::test]
-async fn a_description_only_candidate_is_put_to_the_user_as_a_description_change() {
+async fn a_description_only_candidate_is_started_as_a_description_change() {
     // Given: a pinned sample, and a candidate that only rewrites the description of `read`
     // for the model the worker uses.
     let fixture = Fixture::new();
     fixture.with_routes();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
-    let approval = fixture.answer_approval(true);
     let candidate = "[model_tool_descriptions.main.gpt-test]\nread = \"Read files.\"\n";
 
-    // When: the evaluation is started and approved.
+    // When: the evaluation is started.
     let result = fixture
         .call_in_run(
             "eval_start",
             json!({"thread_id": "thread-1", "candidate": candidate, "repeat": 1}),
         )
         .await;
-    let shown = approval.await.unwrap();
     let value = started(&result);
 
-    // Then: no role is shown as swapped, the description change and the roles it reaches are.
-    let summary = shown["summary"].as_str().unwrap();
-    assert!(
-        summary.contains("Tool descriptions the candidate changes:\n  read for main/gpt-test"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("Roles the candidate moves to other models, routes or presets: none"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("Roles the changes can reach: orchestrator, worker"),
-        "{summary}"
-    );
+    // Then: no role is reported as swapped, the description change and the roles it reaches are.
     assert_eq!(value["swapped_roles"], json!([]));
     assert_eq!(value["changes"]["tool_descriptions"][0]["tool"], "read");
+    assert_eq!(
+        value["changes"]["affected_roles"],
+        json!(["orchestrator", "worker"])
+    );
     let _ = fixture.notice().await;
 }
 
 #[tokio::test]
-async fn a_sample_changed_while_the_approval_was_pending_starts_nothing() {
-    // Given: a pinned sample, and an approval that is being answered.
-    let fixture = Fixture::new();
-    fixture.thread("thread-1").await;
-    fixture.pin("thread-1", "skipped the failing test").await;
-    let mut events = fixture.bus.subscribe();
-    let bus = Arc::clone(&fixture.bus);
-
-    // When: the sample's problem is rewritten after the user was shown it, and then approved.
-    let start = fixture.call_in_run(
-        "eval_start",
-        json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 1}),
-    );
-    let answer = async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if let EventKind::Tool(ToolEvent::ApprovalRequested { call_id, .. }) = event.kind {
-                fixture.pin("thread-1", "a different problem").await;
-                sandbox::approval::ApprovalRegistry::for_bus(&bus)
-                    .resolve_presented(&call_id, true, sandbox::approval::ApprovalProvenance::CLI)
-                    .expect("resolve live approval");
-                return;
-            }
-        }
-    };
-    let (result, ()) = tokio::join!(start, answer);
-
-    // Then: what was approved is not what is there, so nothing was started.
-    assert!(
-        result.is_error
-            && result
-                .content
-                .contains("changed while the approval was pending"),
-        "{}",
-        result.content
-    );
-    assert!(!fixture.user.path().join("eval").exists());
-}
-
-#[tokio::test]
-async fn an_approved_evaluation_runs_every_sample_and_reports_once() {
+async fn an_evaluation_runs_every_sample_and_reports_once() {
     // Given: a pinned target sample and a pinned regression sample whose replay fails.
     let fixture = Fixture::new();
     fixture.thread("thread-1").await;
@@ -565,8 +448,7 @@ async fn an_approved_evaluation_runs_every_sample_and_reports_once() {
     fixture.pin("fail-2", "slow").await;
     let mut events = fixture.bus.subscribe();
 
-    // When: the user approves the evaluation.
-    let approval = fixture.answer_approval(true);
+    // When: the evaluation is started.
     let result = fixture
         .call_in_run(
             "eval_start",
@@ -578,7 +460,6 @@ async fn an_approved_evaluation_runs_every_sample_and_reports_once() {
             }),
         )
         .await;
-    approval.await.unwrap();
     let value = started(&result);
     let (run_id, notice) = fixture.notice().await;
     let diagnostic = finished_diagnostic(&mut events).await;
@@ -636,7 +517,7 @@ async fn an_approved_evaluation_runs_every_sample_and_reports_once() {
     }
     assert_ne!(
         target_digest, regression_digest,
-        "each sample is approved on its own inputs"
+        "each sample is pinned to its own inputs"
     );
     assert_eq!(
         args_of(&target["dir"]),
@@ -699,7 +580,6 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
     let fixture = Fixture::new();
     fixture.thread("slow-1").await;
     fixture.pin("slow-1", "slow").await;
-    let approval = fixture.answer_approval(true);
     let value = started(
         &fixture
             .call_in_run(
@@ -708,7 +588,6 @@ async fn running_groups_show_progress_and_unfinished_ones_from_earlier_sessions_
             )
             .await,
     );
-    approval.await.unwrap();
     let group = value["group"].as_str().unwrap();
     let running = PathBuf::from(value["evaluations"][0]["dir"].as_str().unwrap());
     std::fs::create_dir_all(&running).unwrap();
@@ -938,42 +817,44 @@ explorer = [{ profile = "child", model = "gpt-child" }]
 max_tokens = 123
 "#;
 
-/// What `eval_start` showed for a declined evaluation.
-async fn shown_summary(fixture: &Fixture, common: Option<&str>) -> String {
-    let approval = fixture.answer_approval(false);
+/// What `eval_start` reported of the cost and limits of an evaluation of thread-1, and the
+/// digest of the inputs it pinned for the run.
+async fn started_cost_and_digest(fixture: &Fixture, common: Option<&str>) -> (String, String) {
     let mut args = json!({"thread_id": "thread-1", "candidate": CANDIDATE, "repeat": 1});
     if let Some(common) = common {
         args["common"] = json!(common);
     }
-    let result = fixture.call_in_run("eval_start", args).await;
-    let shown = approval.await.unwrap();
-    assert!(result.content.contains("nothing was started"));
-    shown["summary"].as_str().unwrap().to_owned()
-}
-
-fn pinned_inputs(summary: &str) -> String {
-    let at = summary.find("inputs ").expect("pinned inputs shown");
-    summary[at..].lines().next().unwrap().to_owned()
+    let value = started(&fixture.call_in_run("eval_start", args).await);
+    let _ = fixture.notice().await;
+    let run = args_of(&value["evaluations"][0]["dir"]);
+    let at = run
+        .iter()
+        .position(|arg| arg == "--approved-digest")
+        .unwrap();
+    (
+        value["user_cost_summary"].as_str().unwrap().to_owned(),
+        run[at + 1].clone(),
+    )
 }
 
 #[tokio::test]
-async fn the_shown_models_and_the_approved_digest_follow_the_rebuilt_start_and_every_role() {
+async fn the_reported_models_and_the_pinned_digest_follow_the_rebuilt_start_and_every_role() {
     // Given: a pinned sample, and an explorer that runs on a model no change touches.
     let fixture = Fixture::new();
     std::fs::write(fixture.user.path().join("config.toml"), TWO_PROVIDERS).unwrap();
     fixture.thread("thread-1").await;
     fixture.pin("thread-1", "skipped the failing test").await;
-    let before = shown_summary(&fixture, None).await;
+    let (before, digest_before) = started_cost_and_digest(&fixture, None).await;
 
     // When: the live checkout selects a role profile after the thread's start was recorded.
     let live = fixture.project().join(".agents/evorch");
     std::fs::create_dir_all(&live).unwrap();
     std::fs::write(live.join("config.toml"), "role_profile = 'post_capture'\n").unwrap();
-    let after = shown_summary(&fixture, None).await;
+    let (_, digest_after) = started_cost_and_digest(&fixture, None).await;
 
-    // Then: the replays would not see it, so neither the digest the approval binds nor
-    // the shown models change, and the unchanged child role's model is shown and priced.
-    assert_eq!(pinned_inputs(&before), pinned_inputs(&after));
+    // Then: the replays would not see it, so neither the pinned digest nor the reported
+    // models change, and the unchanged child role's model is reported and priced.
+    assert_eq!(digest_before, digest_after);
     assert!(
         before.contains("Models the agents run on: child/gpt-child, main/gpt-test"),
         "{before}"
@@ -985,7 +866,7 @@ async fn the_shown_models_and_the_approved_digest_follow_the_rebuilt_start_and_e
 }
 
 #[tokio::test]
-async fn the_simulator_and_the_judge_shown_are_the_users_not_the_common_overlays() {
+async fn the_simulator_and_the_judge_reported_are_the_users_not_the_common_overlays() {
     // Given: a common overlay that moves the worker to another model for both groups.
     let fixture = Fixture::new();
     std::fs::write(fixture.user.path().join("config.toml"), TWO_PROVIDERS).unwrap();
@@ -994,12 +875,12 @@ async fn the_simulator_and_the_judge_shown_are_the_users_not_the_common_overlays
     let common = "[routing.routes]\nworker = [{ profile = \"child\", model = \"gpt-child\" }]\n\
                   orchestrator = [{ profile = \"child\", model = \"gpt-child\" }]\n";
 
-    // When: the evaluation is shown.
-    let summary = shown_summary(&fixture, Some(common)).await;
+    // When: the evaluation is started.
+    let (summary, _) = started_cost_and_digest(&fixture, Some(common)).await;
 
     // Then: the agents run on the common overlay's model, while the simulated user and the
     // judge, which the runner and the report resolve from the user's configuration alone,
-    // are shown on the user's models.
+    // are reported on the user's models.
     assert!(
         summary.contains("the simulated user (main/gpt-test;"),
         "{summary}"

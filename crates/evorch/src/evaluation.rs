@@ -49,7 +49,7 @@ is that with the candidate overlay merged over it): use it to fix the model unde
 sides. A candidate must change something the baseline does not have; it cannot change a role's model
 together with a tool description, and one that changes a tool description is not accepted yet.
 --approved-digest is set by eval_start: the run is refused if the sample, overlays, configuration or
-prompt presets no longer hash to the approved digest. --problem describes what went wrong in the thread and is judged as its own aspect.
+prompt presets no longer hash to the digest eval_start pinned at its start. --problem describes what went wrong in the thread and is judged as its own aspect.
 --verify runs a command in each replay's final workspace, without network, failing after
 --verify-timeout (default 600) s. The core reads its own database; there is no --db.
 The output is a directory of <user-config-dir>/eval, named by --output (a bare name, or an

@@ -10,15 +10,11 @@ use std::{
 };
 use workbench_client::WorkbenchClient;
 use workbench_protocol::{
-    commands::{ApprovalDecision, Command, ComposerRole, DecideToolApproval, SendChat},
+    commands::{Command, ComposerRole, SendChat},
     events::{Subscribe, SubscriptionScope, UiEvent},
     ids::*,
-    namespaces::{
-        ConversationCommand,
-        approvals::{ApprovalsCommand, ApprovalsEvent},
-        execution::ExecutionEvent,
-    },
-    views::{ApprovalState, RunPhase},
+    namespaces::{ConversationCommand, execution::ExecutionEvent},
+    views::RunPhase,
 };
 const LIMIT: Duration = Duration::from_secs(30);
 fn error(e: impl std::fmt::Debug) -> io::Error {
@@ -158,29 +154,7 @@ pub async fn enter(client: &WorkbenchClient) -> io::Result<()> {
         )))
         .await
         .map_err(error)?;
-    bounded(LIMIT, "eval_start approval", async {
-        while let Some(event) = events.next().await {
-            if let UiEvent::Approvals(ApprovalsEvent::ApprovalChanged { approval }) = event.event
-                && approval.tool_name == "eval_start"
-                && approval.state == ApprovalState::Pending
-            {
-                client
-                    .command(Command::Approvals(ApprovalsCommand::DecideToolApproval(
-                        DecideToolApproval {
-                            approval_id: approval.id,
-                            core_epoch: approval.core_epoch,
-                            approval_revision: approval.revision,
-                            decision: ApprovalDecision::Approve,
-                        },
-                    )))
-                    .await
-                    .map_err(error)?;
-                return Ok(());
-            }
-        }
-        Err(io::Error::other("eval approval events closed"))
-    })
-    .await
+    Ok(())
 }
 /// The flags the product launch passes to `evorch eval run`.
 fn check_argv(args: &[String]) -> io::Result<()> {

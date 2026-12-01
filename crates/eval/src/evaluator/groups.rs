@@ -69,7 +69,7 @@ pub(super) struct Launch {
     pub purpose: Purpose,
     pub repeat: u32,
     pub problem: String,
-    /// The inputs digest the user approved; the evaluation refuses to run on others.
+    /// The inputs digest pinned at the start; the evaluation refuses to run on others.
     pub approved_digest: String,
 }
 

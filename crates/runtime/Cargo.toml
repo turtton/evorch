@@ -88,6 +88,8 @@ rcgen = { workspace = true }
 reqwest = { workspace = true }
 tokio-rustls = { workspace = true }
 mock-openai = { path = "../mock-openai" }
+# The Evaluator's real tools, for the cache boundary of their catalog (eval depends on runtime; a dev-dependency cycle is allowed).
+eval = { path = "../eval" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true }

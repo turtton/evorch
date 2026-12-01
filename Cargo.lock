@@ -5936,6 +5936,7 @@ dependencies = [
  "config",
  "core-instance",
  "cssparser 0.36.0",
+ "eval",
  "event-bus",
  "futures-util",
  "getrandom 0.3.4",

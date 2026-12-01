@@ -14,7 +14,7 @@
 
 ## 守ること
 
-- **有料の実行は、毎回ユーザーの承認が必要である。** `evorch eval run`（replay、simulator、検証コマンド、judge）は provider の費用がかかる。対象、件数、budget、換算額を示して承認を得てから実行する。一度の承認を、別の実行や拡大した実行に使い回さない。
+- **有料の実行は、CLI から直接使うときは毎回ユーザーの承認が必要である。** `evorch eval run`（replay、simulator、検証コマンド、judge）は provider の費用がかかる。対象、件数、budget、換算額を示して承認を得てから実行する。一度の承認を、別の実行や拡大した実行に使い回さない。Evaluator の `eval_start` は例外で、起動に承認を要さない。費用の見込みは Evaluator が会話で伝える（設定への反映には承認が要る）。
 - 無料なのは、sample の保存（checks の採点）、`evorch eval report --checks-only`、`evorch eval clean` である。
 - 採用は人が判断する。設定は自動では変わらない。
 - 実 thread や設定、認証情報をリポジトリにコピーしない。
@@ -193,8 +193,8 @@ read = "fast の経路にだけ使う説明文"
 ```
 
 - 既定の budget は、1 replay の delegation 木全体で、5,000,000 token、500 tool 呼び出し、20 user turn、3,600 秒である。最高単価が $15/M なら、1 replay の換算上限は $75 になる。実測の参考値より大きい。
-- `eval_start` は、承認の前に次を示す: replay と judge の組の数、agent のモデル、budget、budget を最高単価で換算した額（replay ごと、全体）、simulator と judge の別枠、停止条件。価格が不明なら、換算も不明と示す。
-- `eval run` を CLI から直接使うときは、この提示は出ない。同じ項目を自分で計算して示し、承認を得てから実行する。
+- `eval_start` は、起動の結果に次を付け、Evaluator が会話でユーザーに伝える（起動に承認は要らない）: replay と judge の組の数、agent のモデル、budget、budget を最高単価で換算した額（replay ごと、全体）、simulator と judge の別枠、停止条件。価格が不明なら、換算も不明と示す。
+- `eval run` を CLI から直接使うときは、この結果は出ない。同じ項目を自分で計算して示し、承認を得てから実行する。
 - **この換算額は、厳密なドルの上限ではない。** budget は request の完了後に判定するため、進行中の request と並行する子 run は超えうる。simulator と judge は含まれない。
 - 元 thread の費用は、`eval_list_threads` で見られる（評価時点の価格表で付け直した値）。
 - 実測の参考値: `evals/run-js` の r4 は、72 run で $28.407、**1 run あたり約 $0.39** だった。これは固定課題のハーネスの実績で、thread replay の予測ではない。thread 全体、delegation、simulator、judge により増える。同じハーネスでは、暴走した 1 run が 487 request、約 $12.6 を使った。
@@ -264,9 +264,9 @@ evorch eval run --thread <thread-id> --common common.toml --candidate candidate.
   --repeat 2 --output desc-1 --problem "<観測した失敗>" [--verify "<検証コマンド>"]
 ```
 
-- 通常は、Evaluator の `eval_start` から起動する（承認の提示と digest の照合がある）。`common` と `candidate` は TOML の文字列で渡し、`regression_thread_ids` に回帰用の sample を指定する。
+- 通常は、Evaluator の `eval_start` から起動する（承認は要らない。起動時に固定した digest の照合がある）。`common` と `candidate` は TOML の文字列で渡し、`regression_thread_ids` に回帰用の sample を指定する。
 - CLI の主なフラグ: `--thread`（必須）、`--candidate`、`--common`、`--repeat`（既定は `eval.repeat_target`。`eval_start` は回帰 sample に `eval.repeat_regression` を使う）、`--output`（`<user-config-dir>/eval` 配下の名前。空か存在しないこと）、`--problem`、`--verify` と `--verify-timeout`、`--report` / `--no-report`、`--keep-workspace`、`--user-config`。`--approved-digest` は `eval_start` が使うので、手で付けない。
-- 承認の後に、sample、overlay、設定、preset が変わると、実行されない。承認をやり直す。
+- 起動の後に、sample、overlay、設定、preset が変わると、runner が実行を拒否する。`eval_start` をやり直す。
 - 説明または preset を 1 つずつ変えて比べる。何が効いたか分からない比較を避ける。
 - 説明の差が小さいとき、1 回の勝敗はノイズに埋もれやすい。`--repeat` を増やすか、複数の sample で見る。
 

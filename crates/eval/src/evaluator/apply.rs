@@ -286,15 +286,7 @@ impl Tool for ApplyConfig {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let diff = diff(&change);
-        match super::ask(
-            &self.0,
-            ctx,
-            super::ProtectedOperation::ApplyConfig,
-            summary(&change, &diff),
-            None,
-        )
-        .await
-        {
+        match super::ask(&self.0, ctx, summary(&change, &diff)).await {
             Ok(()) => {}
             Err(super::ApprovalFailure::Declined(declined)) => {
                 return Ok(ToolResult::error(format!(
