@@ -486,7 +486,7 @@ pub async fn serve(
                     match open_refusing(&client, resyncs.active(), &mut actions, &shared, &ctx)
                         .await
                     {
-                        Opening::Done(opened) => opened,
+                        Opening::Done(opened) => *opened,
                         Opening::Reconnect => {
                             resyncs.left();
                             reconnect_requested = true;
@@ -1011,7 +1011,7 @@ enum OpenFailed {
 
 /// How [`open_refusing`] ended.
 enum Opening {
-    Done(Result<Opened, OpenFailed>),
+    Done(Box<Result<Opened, OpenFailed>>),
     Reconnect,
     Stop,
 }
@@ -1032,7 +1032,7 @@ async fn open_refusing(
     tokio::pin!(open);
     loop {
         tokio::select! {
-            opened = &mut open => return Opening::Done(opened),
+            opened = &mut open => return Opening::Done(Box::new(opened)),
             action = actions.recv(), if refusing => match action {
                 None | Some(Action::Shutdown) => return Opening::Stop,
                 Some(Action::Reconnect) => return Opening::Reconnect,

@@ -19,8 +19,7 @@ use tracing::instrument::WithSubscriber;
 use workbench_client::ClientConfig;
 use workbench_protocol::handshake::{BuildInfo, Capability, LocalSurface};
 
-#[path = "../../../../evorch/tests/restart_admin/fake_core.rs"]
-mod fake_core;
+use super::super::clean_stop::actor_core as fake_core;
 use fake_core::FakeCore;
 
 const THREADS: usize = 328;

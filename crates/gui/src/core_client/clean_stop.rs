@@ -348,7 +348,7 @@ pub(super) enum Change {
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../evorch/tests/restart_admin/fake_core.rs"]
-mod actor_core;
+pub(super) mod actor_core;
 
 #[cfg(test)]
 mod tests {
