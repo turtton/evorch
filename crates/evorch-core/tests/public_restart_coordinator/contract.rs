@@ -1,5 +1,7 @@
 #[path = "approvals.rs"]
 mod approvals;
+#[path = "cancel_window.rs"]
+mod cancel_window;
 #[path = "fixture.rs"]
 mod fixture;
 #[path = "invocation.rs"]

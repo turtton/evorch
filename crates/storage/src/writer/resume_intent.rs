@@ -180,11 +180,27 @@ impl StorageHandle {
     ) -> Result<T, IntentCommitError<E>> {
         let mut admission = self.request_admission();
         let (reply, result) = mpsc::channel();
+        let command = command(reply);
+        #[cfg(feature = "test-support")]
+        let sent = match &command {
+            Command::SaveResumeIntent(record, ..) => self
+                .3
+                .resume_intent_sent
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|observer| (observer, record.run_id.clone())),
+            _ => None,
+        };
         let outcome = self
             .0
-            .send(command(reply))
+            .send(command)
             .map_err(|_| IntentCommitError::NotSent)
             .and_then(|()| {
+                #[cfg(feature = "test-support")]
+                if let Some((observer, run)) = sent {
+                    observer(&run);
+                }
                 result
                     .recv()
                     .map_err(|_| IntentCommitError::Write(StorageError::WriterClosed.into()))

@@ -297,6 +297,10 @@ impl PublicRestartCoordinator {
         if snapshot.id != Some(active.id) || snapshot.phase == super::RestartPhase::Running {
             return Ok(None);
         }
+        // Never join an attempt this core is cancelling: refuse, do not wait.
+        if snapshot.owned_cancel().is_some() {
+            return Err(join_refused());
+        }
         if same_conditions(&active.binding, binding) {
             Ok(Some(active.id))
         } else {
@@ -477,11 +481,11 @@ impl PublicRestartCoordinator {
                 .as_ref()
                 .is_some_and(|r| &r.identity.operation_id == owner),
         };
-        if !still_current {
-            return Err(refused(
-                RestartRefusalReason::ObservationChanged,
-                "the shared restart ended before this request could join",
-            ));
+        // A cancellation may also have begun after inspection: no alias for it.
+        if !still_current
+            || (matches!(join, DiagnosticJoin::Attempt(_)) && state.owned_cancel().is_some())
+        {
+            return Err(join_refused());
         }
         if !state.join_diagnostic(operation) {
             return Err(refused(
@@ -710,20 +714,27 @@ impl AdminFacade for PublicRestartCoordinator {
         if request.expected_core_epoch != self.epoch {
             return Err(conflict());
         }
-        let mut state = self.state.lock().unwrap();
-        if state.cancelled.as_ref() == Some(request) {
-            return Ok(AdminOutcome::Cancelled);
-        }
-        let id = state
-            .active
-            .as_ref()
-            .filter(|a| public_id(a.id).as_ref() == Ok(&request.restart_id))
-            .map(|a| a.id)
-            .ok_or_else(conflict)?;
+        let id = {
+            let state = self.state.lock().unwrap();
+            if state.cancelled.as_ref() == Some(request) {
+                return Ok(AdminOutcome::Cancelled);
+            }
+            state
+                .active
+                .as_ref()
+                .filter(|a| public_id(a.id).as_ref() == Ok(&request.restart_id))
+                .map(|a| a.id)
+                .ok_or_else(conflict)?
+        };
+        // The core may wait for a writer ACK: hold no public guard across it.
+        // A resend while this runs is refused by the core as a second owner.
         self.core
             .cancel_checked(id, Some(request.expected_revision.get()), None)
             .map_err(|_| conflict())?;
-        state.cancelled = Some(request.clone());
+        let mut state = self.state.lock().unwrap();
+        if state.active.as_ref().is_some_and(|a| a.id == id) {
+            state.cancelled = Some(request.clone());
+        }
         Ok(AdminOutcome::Cancelled)
     }
     fn status(&self, connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {
@@ -793,6 +804,12 @@ fn error(code: ErrorCode, message: &str) -> AdminFailure {
 }
 fn conflict() -> AdminFailure {
     error(ErrorCode::Conflict, "restart binding changed")
+}
+fn join_refused() -> AdminFailure {
+    refused(
+        RestartRefusalReason::ObservationChanged,
+        "the shared restart ended before this request could join",
+    )
 }
 fn invocation_refusal(running: usize) -> AdminFailure {
     classified(

@@ -207,7 +207,12 @@ impl RestartCoordinator {
 
     pub(super) fn preparation_stage(&self, id: RestartId, stage: PreparationStage) {
         let mut state = self.0.state.lock().unwrap();
-        if state.id == Some(id) && !state.capture_started && state.preparation_stage != stage {
+        // An owned cancellation keeps the stage it began at for its diagnostic.
+        if state.id == Some(id)
+            && !state.capture_started
+            && state.owned_cancel().is_none()
+            && state.preparation_stage != stage
+        {
             state.preparation_stage = stage;
             let phase = state.phase;
             self.publish(&mut state, phase);
@@ -220,21 +225,39 @@ impl RestartCoordinator {
         reason: PreparationFailure,
         reason_cause: Option<FailureCause>,
     ) {
+        if state.id.is_none() || self.has_attempt_diagnostic(state) {
+            return;
+        }
+        let blockers = self.0.runtime.restart_blockers();
+        self.record_observed_preparation_failure(state, reason, reason_cause, &blockers);
+    }
+
+    fn has_attempt_diagnostic(&self, state: &State) -> bool {
+        state
+            .diagnostics
+            .back()
+            .and_then(DiagnosticEntry::as_attempt)
+            .is_some_and(|d| Some(d.attempt) == state.id)
+    }
+
+    /// As `record_preparation_failure`, with blockers the caller observed under
+    /// the same guard so that a cancellation can also display them.
+    pub(super) fn record_observed_preparation_failure(
+        &self,
+        state: &mut State,
+        reason: PreparationFailure,
+        reason_cause: Option<FailureCause>,
+        blockers: &[runtime::quiesce::RestartBlocker],
+    ) {
         let Some(attempt) = state.id else {
             return;
         };
         // The first reason wins even when cancellation finishes asynchronously.
-        if state
-            .diagnostics
-            .back()
-            .and_then(DiagnosticEntry::as_attempt)
-            .is_some_and(|d| d.attempt == attempt)
-        {
+        if self.has_attempt_diagnostic(state) {
             return;
         }
         let pending = (reason == PreparationFailure::ApprovalPending)
             .then(|| self.0.runtime.pending_approvals());
-        let blockers = self.0.runtime.restart_blockers();
         let cause = |run, blocker| PreparationCause {
             run,
             // Only consult the in-memory thread directory here.
@@ -443,6 +466,7 @@ impl State {
     pub(super) fn attempt_diagnostic(
         &self,
         blockers: &[runtime::quiesce::RestartBlocker],
+        blocker_total: usize,
         operation: Option<&AdminId>,
     ) -> Option<AttemptDiagnostic> {
         let ended = |d: &PreparationDiagnostic| AttemptDiagnostic {
@@ -504,8 +528,8 @@ impl State {
             attempt,
             stage: self.preparation_stage,
             reason: None,
-            omitted: blockers.len() - causes.len(),
-            total: blockers.len(),
+            omitted: blocker_total - causes.len(),
+            total: blocker_total,
             causes,
             reopened: false,
         })

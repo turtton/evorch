@@ -94,6 +94,9 @@ pub struct RestartSnapshot {
     pub phase: RestartPhase,
     pub revision: u64,
     pub blockers: Vec<RestartBlocker>,
+    /// Blockers before truncation. While this coordinator owns a cancellation,
+    /// `blockers` is the bounded list fixed when it began, not a live value.
+    pub blocker_total: usize,
     pub active_producers: usize,
     pub cancel_reason: Option<RestartCancelReason>,
     /// The current attempt's wait, or how the last one ended.
@@ -140,8 +143,35 @@ struct State {
     operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
     joined_operations: Vec<workbench_protocol::namespaces::lifecycle::AdminId>,
     diagnostics: std::collections::VecDeque<diagnostic::DiagnosticEntry>,
+    /// Set while this coordinator itself runs `cancel_restart_quiesce` without
+    /// holding this mutex (#886). Its presence alone marks ownership.
+    owned_cancel: Option<OwnedCancel>,
+}
+/// The blockers observed when the owned cancellation began, bounded like the
+/// status projection, and their count before truncation.
+struct OwnedCancel {
+    id: RestartId,
+    blockers: Vec<RestartBlocker>,
+    total: usize,
+}
+impl OwnedCancel {
+    fn new(id: RestartId, mut blockers: Vec<RestartBlocker>) -> Self {
+        let total = blockers.len();
+        blockers.truncate(workbench_protocol::namespaces::lifecycle::MAX_RESTART_BLOCKERS);
+        Self {
+            id,
+            blockers,
+            total,
+        }
+    }
 }
 impl State {
+    /// The cancellation this coordinator is running for the current attempt.
+    fn owned_cancel(&self) -> Option<&OwnedCancel> {
+        self.owned_cancel
+            .as_ref()
+            .filter(|owned| Some(owned.id) == self.id)
+    }
     fn retains_process(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.resolution.is_some() {
@@ -164,6 +194,8 @@ struct Inner {
     preflight_hook: Mutex<Option<PreflightHook>>,
     #[cfg(test)]
     after_host_drain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    hooks: tests::CancelWindowHooks,
 }
 /// A revocable observation, NOT the consumable capture capability. Keeping any
 /// number of waiters alive cannot delay the coordinator's capture boundary.
@@ -256,12 +288,15 @@ impl RestartCoordinator {
                 operation: None,
                 joined_operations: Vec::new(),
                 diagnostics: Default::default(),
+                owned_cancel: None,
             }),
             changed: watch::channel(0).0,
             #[cfg(test)]
             preflight_hook: Mutex::new(None),
             #[cfg(test)]
             after_host_drain: Mutex::new(None),
+            #[cfg(test)]
+            hooks: Default::default(),
         }));
         coordinator
             .0
@@ -306,6 +341,8 @@ impl RestartCoordinator {
         }
         state.phase = phase;
         state.revision = state.revision.wrapping_add(1);
+        #[cfg(test)]
+        self.0.hooks.published(phase);
         self.0.changed.send_replace(state.revision);
     }
     pub fn snapshot(&self) -> RestartSnapshot {
@@ -316,13 +353,23 @@ impl RestartCoordinator {
         operation: Option<&workbench_protocol::namespaces::lifecycle::AdminId>,
     ) -> RestartSnapshot {
         let state = self.0.state.lock().unwrap();
-        let blockers = self.0.runtime.restart_blockers();
-        let diagnostic = state.attempt_diagnostic(&blockers, operation);
+        // An owned cancellation may hold runtime's quiesce mutex across a writer
+        // ACK: show the blockers fixed when it began instead of waiting for it.
+        let (blockers, blocker_total) = match state.owned_cancel() {
+            Some(owned) => (owned.blockers.clone(), owned.total),
+            None => {
+                let blockers = self.0.runtime.restart_blockers();
+                let total = blockers.len();
+                (blockers, total)
+            }
+        };
+        let diagnostic = state.attempt_diagnostic(&blockers, blocker_total, operation);
         RestartSnapshot {
             id: state.id,
             phase: state.phase,
             revision: state.revision,
             blockers,
+            blocker_total,
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
             diagnostic,
@@ -460,6 +507,7 @@ impl RestartCoordinator {
             state.resolution = None;
         }
         state.cancel_reason = None;
+        state.owned_cancel = None;
         state.generation = state
             .generation
             .checked_add(1)
@@ -506,9 +554,13 @@ impl RestartCoordinator {
             .runtime
             .fence_dispatch_restart_attempt(attempt)
             .await?;
+        #[cfg(test)]
+        self.0.hooks.before_sealing();
         {
             let mut state = self.0.state.lock().unwrap();
-            if state.id != Some(id) {
+            // An owned cancellation may hold runtime's quiesce mutex: never
+            // wait for it here, and never seal what is being cancelled.
+            if state.id != Some(id) || state.owned_cancel().is_some() {
                 return Err(RuntimeError::RestartBusy.into());
             }
             self.0.runtime.begin_restart_sealing(attempt)?;
@@ -647,7 +699,9 @@ impl RestartCoordinator {
             if state.id != Some(id) {
                 return;
             }
-            self.publish(&mut state, RestartPhase::WaitingSafePoint);
+            if state.owned_cancel().is_none() {
+                self.publish(&mut state, RestartPhase::WaitingSafePoint);
+            }
             state.preparation_deadline.unwrap()
         };
         let mut runtime_changes = self.0.runtime.subscribe_restart_state();
@@ -663,19 +717,34 @@ impl RestartCoordinator {
         let mut expired = false;
         let mut refused = false;
         loop {
-            {
+            let owned = {
                 let mut state = self.0.state.lock().unwrap();
                 if state.id != Some(id) {
                     return;
                 }
-                use runtime::quiesce::RestartAttemptState as Status;
-                if !matches!(
-                    self.synchronize_attempt(&mut state, &attempt),
-                    Status::Active | Status::Cancelling
-                ) {
-                    return;
+                if state.owned_cancel().is_some() {
+                    // The owner reports the cancellation's result. Subscribe
+                    // under this guard, then wait for it outside.
+                    Some(self.subscribe())
+                } else {
+                    use runtime::quiesce::RestartAttemptState as Status;
+                    if !matches!(
+                        self.synchronize_attempt(&mut state, &attempt),
+                        Status::Active | Status::Cancelling
+                    ) {
+                        return;
+                    }
+                    None
                 }
+            };
+            if let Some(mut changed) = owned {
+                #[cfg(test)]
+                self.0.hooks.worker_waits_for_owner();
+                let _ = changed.changed().await;
+                continue;
             }
+            #[cfg(test)]
+            self.0.hooks.worker_selects();
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if !expired => {
                     expired = true;
@@ -690,7 +759,9 @@ impl RestartCoordinator {
                     let cancellation = {
                         let mut state = self.0.state.lock().unwrap();
                         if state.id != Some(id) { return; }
-                        if self.synchronize_attempt(&mut state, &attempt) != runtime::quiesce::RestartAttemptState::Active {
+                        // An owned cancellation makes this result obsolete.
+                        if state.owned_cancel().is_some()
+                            || self.synchronize_attempt(&mut state, &attempt) != runtime::quiesce::RestartAttemptState::Active {
                             None
                         } else {
                             match result {
@@ -883,7 +954,13 @@ impl RestartCoordinator {
         {
             return Err(RuntimeError::RestartBusy);
         }
-        self.record_preparation_failure(&mut state, diagnostic, cause);
+        // One owner per attempt: neither a second cancellation nor its reason
+        // or diagnostic while the first runs outside this mutex.
+        if state.owned_cancel().is_some() {
+            return Err(RuntimeError::RestartBusy);
+        }
+        let blockers = self.0.runtime.restart_blockers();
+        self.record_observed_preparation_failure(&mut state, diagnostic, cause, &blockers);
         if reason.is_some() {
             state.cancel_reason = reason;
         }
@@ -896,16 +973,83 @@ impl RestartCoordinator {
                 Err(RuntimeError::RestartBusy)
             };
         };
-        self.0
-            .gate
-            .transition(id.generation, HostRestartPhase::Cancelling);
-        self.publish(&mut state, RestartPhase::Cancelling);
-        let result = self.0.runtime.cancel_restart_quiesce(&attempt);
-        self.synchronize_attempt(&mut state, &attempt);
-        if state.phase == RestartPhase::FailedClosed {
+        self.begin_owned_cancel(&mut state, id, blockers);
+        drop(state);
+        let (result, phase) = self.run_owned_cancel(id, &attempt);
+        if phase == Some(RestartPhase::FailedClosed) {
             return Err(RuntimeError::RestartBusy);
         }
         result.map(|_| ())
+    }
+    /// Fix the cancellation's owner, display and phase in one critical section.
+    /// The attempt and its pauses stay in place until the owner settles it.
+    fn begin_owned_cancel(&self, state: &mut State, id: RestartId, blockers: Vec<RestartBlocker>) {
+        state.owned_cancel = Some(OwnedCancel::new(id, blockers));
+        state.sealed = None;
+        self.0
+            .gate
+            .transition(id.generation, HostRestartPhase::Cancelling);
+        self.publish(state, RestartPhase::Cancelling);
+    }
+    /// Called with no coordinator or public guard held: runtime may wait for a
+    /// writer ACK while persisting the invalidation (#886). Returns runtime's
+    /// result and the phase it settled, `None` if the attempt was invalidated.
+    fn run_owned_cancel(
+        &self,
+        id: RestartId,
+        attempt: &RestartAttempt,
+    ) -> (
+        Result<runtime::quiesce::ResumeReceipt, RuntimeError>,
+        Option<RestartPhase>,
+    ) {
+        #[cfg(test)]
+        self.0.hooks.before_owned_cancel();
+        let result = self.0.runtime.cancel_restart_quiesce(attempt);
+        let phase = self.settle_owned_cancel(id, attempt, &result);
+        (result, phase)
+    }
+    /// Reflect the returned cancellation on the same attempt only.
+    fn settle_owned_cancel(
+        &self,
+        id: RestartId,
+        attempt: &RestartAttempt,
+        result: &Result<runtime::quiesce::ResumeReceipt, RuntimeError>,
+    ) -> Option<RestartPhase> {
+        use runtime::quiesce::RestartAttemptState as Status;
+        let mut state = self.0.state.lock().unwrap();
+        // Clean stop or shutdown invalidated the ID and discarded the owner;
+        // a later attempt keeps its own state.
+        if state.id != Some(id)
+            || state.attempt.is_none()
+            || state
+                .owned_cancel
+                .as_ref()
+                .is_none_or(|owned| owned.id != id)
+        {
+            return None;
+        }
+        state.owned_cancel = None;
+        let revision = state.revision;
+        let status = self.synchronize_attempt(&mut state, attempt);
+        if let (Err(error), Status::Active) = (result, status) {
+            // The attempt was not cancelled: fail it with the original error,
+            // then observe whichever transition actually won.
+            if self
+                .0
+                .runtime
+                .fail_restart_attempt_with(attempt, error.clone())
+                .is_ok()
+            {
+                self.record_preparation_failure(&mut state, classify_failure(error), None);
+            }
+            self.synchronize_attempt(&mut state, attempt);
+        }
+        if state.revision == revision {
+            // Wake waiters even though the phase stays Cancelling.
+            let phase = state.phase;
+            self.publish(&mut state, phase);
+        }
+        Some(state.phase)
     }
     /// Only operator shutdown calls the destructive host drain; this just closes admission.
     pub fn transition_to_shutdown(&self) {
@@ -916,6 +1060,8 @@ impl RestartCoordinator {
         #[cfg(target_os = "linux")]
         state.cancel_resolution();
         state.id = None;
+        // An owner still waiting in runtime must not settle a shut-down state.
+        state.owned_cancel = None;
         for producer in &self.0.producers {
             producer.close();
         }
@@ -984,8 +1130,8 @@ impl RestartSnapshot {
             }),
             phase,
             revision: self.revision,
-            blocker_total: self.blockers.len() as u64,
-            blocker_omitted: (self.blockers.len() - blockers.len()) as u64,
+            blocker_total: self.blocker_total as u64,
+            blocker_omitted: (self.blocker_total - blockers.len()) as u64,
             blockers,
             active_producers: self.active_producers as u64,
             cancel_reason: self.cancel_reason.map(|reason| match reason {

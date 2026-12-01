@@ -59,7 +59,9 @@ impl RestartCoordinator {
 
     pub(super) fn natural_deadline_reached(&self, id: RestartId, attempt: &RestartAttempt) {
         let mut state = self.0.state.lock().unwrap();
-        if state.id != Some(id) || state.capture_started {
+        // A deadline after an owned cancellation began neither cancels again
+        // nor replaces its reason, and must not wait for runtime here.
+        if state.id != Some(id) || state.capture_started || state.owned_cancel().is_some() {
             return;
         }
         let pending = self.0.runtime.pending_approvals().len();
@@ -105,7 +107,7 @@ impl RestartCoordinator {
 
     fn force_deadline_reached(&self, id: RestartId) {
         let mut state = self.0.state.lock().unwrap();
-        if state.id != Some(id) || !state.force.expired() {
+        if state.id != Some(id) || !state.force.expired() || state.owned_cancel().is_some() {
             return;
         }
         if state.capture_started {

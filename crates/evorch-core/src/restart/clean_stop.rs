@@ -280,6 +280,8 @@ impl RestartCoordinator {
             state.sealed = None;
             state.attempt = None;
             let prior = state.id.take();
+            // An owner still waiting in runtime must not settle this state.
+            state.owned_cancel = None;
             state.clean_stop = Some(operation.clone());
             self.publish(&mut state, RestartPhase::ShuttingDown);
             (operation, prior)
