@@ -430,7 +430,7 @@ async fn saved_provider_replaces_the_model_and_the_next_request_still_extends_th
             SettingsCommand::SaveProvider(Box::new(SaveProvider {
                 operation_id: save.clone(),
                 expected_revision: revision,
-                original_name: None,
+                original_name: Some("fixture".into()),
                 provider: provider_input(&second_url),
             })),
         )

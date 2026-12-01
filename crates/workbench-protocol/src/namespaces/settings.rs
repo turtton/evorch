@@ -539,8 +539,8 @@ impl ProviderInput {
     }
 }
 
-/// Write `provider`, replacing the profile named `original_name` (a rename) or,
-/// without it, the profile of the same name.
+/// Save a new `provider` or edit/rename the profile named `original_name`.
+/// A conflicting provider name is rejected rather than replacing another profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveProvider {

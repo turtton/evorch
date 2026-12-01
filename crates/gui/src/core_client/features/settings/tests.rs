@@ -1893,6 +1893,107 @@ fn fetching_models_names_the_provider_lists_the_result_and_adds_picked_ids_to_th
     );
 }
 
+// Given: a fetched model candidate is selected
+// When: the same id is entered manually in the provider form
+// Then: it is not counted as a remaining candidate or added a second time
+#[test]
+fn manually_adding_a_picked_candidate_removes_it_from_the_selected_count() {
+    let mut screen = loaded('a');
+    screen.set_size(egui::vec2(1100.0, 1700.0));
+    open_modal(&mut screen, "Providers");
+    let fetch = start_fetch(&mut screen);
+    screen.state_mut().feature.event(&completed(view(
+        &fetch.operation_id,
+        SettingsOperationKind::FetchProviderModels,
+        OperationState::Ready,
+    )));
+    let read = settings_asked(&mut screen);
+    let read = read
+        .iter()
+        .find(|a| {
+            matches!(
+                query_of_or_none(a),
+                Some(Query::Settings(SettingsQuery::GetProviderModels { .. }))
+            )
+        })
+        .expect("the fetched result is read");
+    answer(
+        &mut screen,
+        read.tag,
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
+            candidates(&fetch.operation_id, &["alpha"], false),
+        )))),
+    );
+    screen.get_by_label("alpha").scroll_to_me();
+    screen.run_steps(4);
+    screen.get_by_label("alpha").click();
+    screen.run_steps(2);
+    screen.get_by_label("Add selected (1)");
+
+    screen
+        .get_by_role_and_label(Role::TextInput, "Model ID to add")
+        .focus();
+    screen.run_steps(2);
+    screen
+        .get_by_role_and_label(Role::TextInput, "Model ID to add")
+        .type_text("alpha");
+    screen.run_steps(2);
+    screen.get_by_label("Add model").click();
+    screen.run_steps(4);
+
+    let add_selected = screen.get_by_label("Add selected (0)");
+    assert!(
+        add_selected.accesskit_node().is_disabled(),
+        "the manually added id is no longer a candidate to add"
+    );
+    screen.get_by_label("Save").click();
+    let sent = settings_asked(&mut screen);
+    let save = provider_save(&sent[0]);
+    let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
+        models, ..
+    } = &save.provider
+    else {
+        panic!("an OpenAI-compatible provider was expected");
+    };
+    assert_eq!(
+        models.iter().filter(|model| model.id == "alpha").count(),
+        1,
+        "the manually entered candidate is persisted only once"
+    );
+
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    screen.run_steps(4);
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+
+    let read = settings_asked(&mut screen);
+    let mut written = provider("local");
+    written.models.push(ModelView {
+        id: "alpha".into(),
+        ..written.models[0].clone()
+    });
+    answer_provider_read(&mut screen, &read[0], 'b', written);
+    screen.run_steps(4);
+    assert!(
+        screen
+            .get_by_label("Add selected (0)")
+            .accesskit_node()
+            .is_disabled(),
+        "the already-saved model stays out of the selected candidate count after the snapshot"
+    );
+}
+
 #[test]
 fn an_unsupported_kind_and_a_failed_fetch_leave_manual_entry_and_say_why() {
     for (state, message, shown) in [
