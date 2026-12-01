@@ -25,7 +25,8 @@ const EOF_WAIT: Duration = Duration::from_secs(3);
 pub(super) enum Launcher {
     #[default]
     Installed,
-    #[cfg(test)]
+    /// A sealed bundle and renderer named by a composition root (end-to-end tests).
+    /// A product window uses `Installed` only.
     Injected {
         runtime: GuardRuntime,
         executable: PathBuf,
@@ -122,7 +123,6 @@ impl Launcher {
                     .map_err(Error::Start)?;
                 Ok((runtime, executable))
             }
-            #[cfg(test)]
             Self::Injected {
                 runtime,
                 executable,

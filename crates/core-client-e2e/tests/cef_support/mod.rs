@@ -288,6 +288,31 @@ pub struct Window {
     pub actor: tokio::task::JoinHandle<()>,
 }
 
+/// Gives the window's Browser pane the renderer it runs pages in: the sealed guard bundle and
+/// `evorch-renderer` the job prepared. This is the production owner of the window's helper, with
+/// the bundle named by the test composition instead of the installed one.
+fn configure_local_preview(env: &Env, shared: &Arc<Mutex<Shared>>) {
+    let bundle = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
+        "EVORCH_PROCESS_GUARD_BUNDLE names the sealed guard bundle (scripts/guard-cargo.sh)",
+    );
+    let renderer = std::env::var_os("EVORCH_RENDERER_EXE")
+        .expect("EVORCH_RENDERER_EXE names the built evorch-renderer");
+    let config = env.root.join("gui-config");
+    std::fs::create_dir_all(&config).unwrap();
+    let mut state = shared.lock().unwrap();
+    let changed = state.changed.clone();
+    state
+        .features
+        .browser_mut()
+        .expect("the browser feature")
+        .configure_preview_with_bundle(
+            config,
+            Arc::new(move || changed.notify_one()),
+            bundle.into(),
+            renderer.into(),
+        );
+}
+
 pub fn open_window(
     env: &Env,
     size: egui::Vec2,
@@ -302,6 +327,7 @@ pub fn open_window(
     .unwrap();
     let (actions, rx) = tokio::sync::mpsc::channel(64);
     let shared = Arc::new(Mutex::new(Shared::default()));
+    configure_local_preview(env, &shared);
     let actor = tokio::spawn(serve(
         launcher,
         rx,
@@ -328,6 +354,16 @@ pub fn open_window(
 }
 
 impl Window {
+    /// How many previews of the Browser pane have a picture on screen.
+    pub fn pictures_shown(&self) -> usize {
+        self.shared
+            .lock()
+            .unwrap()
+            .features
+            .browser_mut()
+            .map_or(0, |browser| browser.pictures_shown())
+    }
+
     /// Waits for an explicit change of the shared client, then draws once more.
     pub async fn until(&mut self, mut done: impl FnMut(&mut Window) -> bool) {
         let changed = self.shared.lock().unwrap().changed.clone();

@@ -1,5 +1,6 @@
 //! Drawing of the feature: the tab strip, the toolbar, the preview area with
-//! its input, and the bounded results (Capture, notices, inspection).
+//! its input, the source shown when no renderer can run the page, and the
+//! bounded results (Capture, notices, inspection).
 //!
 //! Drawing changes state but sends nothing: what the user asked for is left in
 //! `requests` and applied by the drive step, which holds the context to send
@@ -7,7 +8,7 @@
 use egui::{
     Align2, Color32, EventFilter, FontId, Rect, Sense, Vec2, load::SizedTexture, pos2, vec2,
 };
-use workbench_protocol::namespaces::browser::RendererViewport;
+use renderer_ipc::Viewport;
 
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
@@ -20,7 +21,7 @@ use super::{
     BrowserFeature, MIN_VIEWPORT, UiRequest,
     frame::{MAX_HEIGHT, MAX_WIDTH},
     input::Surface,
-    preview::{Action, Capture, InspectKind, Phase, Preview, Stream},
+    preview::{Action, Capture, InspectKind, MAX_SOURCE_BYTES, Phase, Preview},
 };
 
 /// A visible part smaller than this does not count as shown (the area is
@@ -65,40 +66,24 @@ impl BrowserFeature {
         let Some(idx) = self.selected.and_then(|id| self.index(id)) else {
             return;
         };
-        let unknown =
-            matches!(self.previews[idx].phase, Phase::Opening(op) if self.ops.is_unknown(op));
         let mut requests = Vec::new();
-        draw_preview(ui, &mut self.previews[idx], unknown, &mut requests);
+        draw_preview(ui, &mut self.previews[idx], &mut requests);
         self.requests.extend(requests);
     }
 }
 
-fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mut Vec<UiRequest>) {
+fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, requests: &mut Vec<UiRequest>) {
     let id = p.id;
     let warn = palette().WARNING_FG;
     ui.horizontal_wrapped(|ui| match &p.phase {
         Phase::Waiting => {
-            ui.label(muted("Preparing the session…"));
+            ui.label(muted("Waiting to read the page…"));
         }
-        Phase::Opening(_) if unknown => {
-            reason_label(
-                ui,
-                warn,
-                "Not known whether it opened (not sent again). Waiting for the result…",
-            );
+        Phase::Reading(_) => {
+            ui.label(muted("Reading the page…"));
         }
-        Phase::Opening(_) => {
+        Phase::Starting | Phase::Opening => {
             ui.label(muted("Opening…"));
-        }
-        Phase::OpenUnknown => {
-            reason_label(
-                ui,
-                warn,
-                "Not known whether it opened. Checking the tab list…",
-            );
-        }
-        Phase::Suspended => {
-            ui.label(muted("Reconnecting…"));
         }
         Phase::Lost(why) => {
             reason_label(ui, warn, why);
@@ -106,20 +91,14 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mu
                 requests.push(UiRequest::Reopen(id));
             }
         }
-        Phase::Open => {
-            match &p.stream {
-                Stream::Blocked(why) => {
-                    reason_label(ui, warn, format!("Could not start the stream: {why}"));
-                    if ui.add(ghost("Retry")).clicked() {
-                        requests.push(UiRequest::Retry(id));
-                    }
-                }
-                Stream::Subscribing(_) | Stream::Binding { .. } => {
-                    ui.label(muted("Connecting…"));
-                }
-                Stream::Off | Stream::Live { .. } => {}
+        Phase::Unavailable(why) => {
+            reason_label(ui, warn, why);
+            if ui.add(ghost("Open again")).clicked() {
+                requests.push(UiRequest::Reopen(id));
             }
-            let capturing = matches!(p.capture, Capture::Receiving(_) | Capture::Decoding(_));
+        }
+        Phase::Open => {
+            let capturing = matches!(p.capture, Capture::Receiving | Capture::Decoding(_));
             let capture = ui.add_enabled(
                 !capturing,
                 ghost(icons::with_icon(icons::CAMERA, "Capture")),
@@ -146,21 +125,45 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mu
     // 16:9: the area of a 1280-wide window is 1280x720 and of a 3840-wide one 3840x2160,
     // the sizes the measurements name (docs/renderer-measurement.md).
     let height = (width * 9.0 / 16.0).clamp(200.0, MAX_HEIGHT as f32);
+    // One CSS pixel per frame pixel: the page is laid out at the size of the
+    // area in points, and shown stretched over it on a denser display.
+    // A texture may not be larger than the device allows (egui refuses it), so the page
+    // is never asked to be larger than that either. The size is known before the page
+    // opens, so it opens at its area's size and is not resized at once.
+    let side = ui.ctx().input(|i| i.max_texture_side) as u32;
+    p.want_viewport = Some(Viewport {
+        width: (width.round() as u32).clamp(MIN_VIEWPORT, MAX_WIDTH.min(side.max(MIN_VIEWPORT))),
+        height: (height.round() as u32).clamp(MIN_VIEWPORT, MAX_HEIGHT.min(side.max(MIN_VIEWPORT))),
+    });
+
+    if let Phase::Unavailable(_) = p.phase {
+        draw_source(ui, p);
+    } else if matches!(p.phase, Phase::Opening | Phase::Open) {
+        draw_page(ui, p, width, height);
+    }
+
+    if let Some(status) = &p.status {
+        reason_label(ui, warn, status);
+    }
+    match p.input.dropped() {
+        0 => {}
+        1 => {
+            ui.label(muted("1 input was dropped"));
+        }
+        n => {
+            ui.label(muted(format!("{n} inputs were dropped")));
+        }
+    }
+    draw_results(ui, p);
+}
+
+fn draw_page(ui: &mut egui::Ui, p: &mut Preview, width: f32, height: f32) {
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
     let clipped = rect.intersect(ui.clip_rect());
     p.visible = ui.is_visible()
         && clipped.is_positive()
         && clipped.width() >= MIN_VISIBLE_PX
         && clipped.height() >= MIN_VISIBLE_PX;
-    // One CSS pixel per frame pixel: the page is laid out at the size of the
-    // area in points, and shown stretched over it on a denser display.
-    // A texture may not be larger than the device allows (egui refuses it), so the page
-    // is never asked to be larger than that either.
-    let side = ui.ctx().input(|i| i.max_texture_side) as u32;
-    p.want_viewport = Some(RendererViewport {
-        width: (width.round() as u32).clamp(MIN_VIEWPORT, MAX_WIDTH.min(side.max(MIN_VIEWPORT))),
-        height: (height.round() as u32).clamp(MIN_VIEWPORT, MAX_HEIGHT.min(side.max(MIN_VIEWPORT))),
-    });
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::WHITE);
@@ -174,15 +177,10 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mu
             );
         }
         None => {
-            let text = if p.is_open() {
-                "Waiting for the first frame…"
-            } else {
-                "The preview cannot be shown"
-            };
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                text,
+                "Waiting for the first frame…",
                 FontId::proportional(14.0),
                 palette().TEXT_MUTED,
             );
@@ -192,30 +190,31 @@ fn draw_preview(ui: &mut egui::Ui, p: &mut Preview, unknown: bool, requests: &mu
     if p.is_open() {
         forward_input(ui, p, rect, &response);
     }
+}
 
-    if let Some(status) = &p.status {
-        reason_label(ui, warn, status);
+/// What a page that no renderer can run shows instead: its source, bounded, as text.
+fn draw_source(ui: &mut egui::Ui, p: &Preview) {
+    let Some(source) = &p.source else { return };
+    ui.label(muted("Showing the HTML source; it is not run here."));
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::both()
+        .id_salt(("preview-source", p.id))
+        .max_height(320.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, source.lines.len(), |ui, rows| {
+            for index in rows {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&source.lines[index]).monospace())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+        });
+    if source.cut {
+        ui.label(muted(format!(
+            "Showing the first {} KiB.",
+            MAX_SOURCE_BYTES / 1024
+        )));
     }
-    // A resize that failed or ended unknown is not sent again by itself for the same
-    // size; this is the explicit way to try it again.
-    if p.resize_failed.is_some()
-        && ui
-            .add(ghost("Retry resize"))
-            .on_hover_text("Sends the same size again")
-            .clicked()
-    {
-        requests.push(UiRequest::Retry(id));
-    }
-    match p.input.dropped() {
-        0 => {}
-        1 => {
-            ui.label(muted("1 input was dropped"));
-        }
-        n => {
-            ui.label(muted(format!("{n} inputs were dropped")));
-        }
-    }
-    draw_results(ui, p);
 }
 
 fn page_focus_key() -> egui::Id {
@@ -261,9 +260,9 @@ fn forward_input(ui: &mut egui::Ui, p: &mut Preview, rect: Rect, response: &egui
             })
         });
     }
-    let css = match (p.shown, &p.tab) {
+    let css = match (p.shown, p.viewport) {
         (Some([w, h]), _) => vec2(w as f32, h as f32),
-        (None, Some(tab)) => vec2(tab.viewport.width as f32, tab.viewport.height as f32),
+        (None, Some(viewport)) => vec2(viewport.width as f32, viewport.height as f32),
         _ => return,
     };
     let (events, time, hover_pos) = ui.input(|i| (i.events.clone(), i.time, i.pointer.hover_pos()));
@@ -280,7 +279,7 @@ fn forward_input(ui: &mut egui::Ui, p: &mut Preview, rect: Rect, response: &egui
 
 fn draw_results(ui: &mut egui::Ui, p: &Preview) {
     match &p.capture {
-        Capture::Receiving(_) => {
+        Capture::Receiving => {
             ui.label(muted("Receiving the capture…"));
         }
         Capture::Decoding(_) => {

@@ -15,11 +15,12 @@ pub use attachments::ClientAttachmentDraft;
 pub mod connection;
 pub mod conversation;
 pub mod features;
-// D wires the owner to the Browser pane. Keep the unused allowance local to C.
 pub mod launch_progress;
 pub mod local;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
+mod local_preview;
+#[cfg(not(target_os = "linux"))]
+#[path = "local_preview_unsupported.rs"]
 mod local_preview;
 pub mod notifications;
 pub mod persistence;
@@ -354,6 +355,18 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
                 launch: launch_progress::LaunchProgress::starting(),
                 ..Shared::default()
             }));
+            if let Some(browser) = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .features
+                .browser_mut()
+            {
+                let ctx = cc.egui_ctx.clone();
+                browser.configure_preview(
+                    config_dir.clone(),
+                    std::sync::Arc::new(move || ctx.request_repaint()),
+                );
+            }
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let task = runtime.spawn(connection::serve(
                 launcher,
@@ -734,6 +747,14 @@ impl CoreClientScreen {
 impl Drop for CoreClientApp {
     fn drop(&mut self) {
         let actions = self.screen.actions.clone();
+        let preview = self
+            .screen
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .features
+            .browser_mut()
+            .and_then(|browser| browser.shutdown_preview());
         // Give the actor a bounded best-effort chance to discard known unused
         // attachments. This is resource cleanup, never an agent stop command.
         self._runtime.block_on(async {
@@ -744,6 +765,16 @@ impl Drop for CoreClientApp {
             .await;
         });
         self.task.abort();
+        if let Some(worker) = preview {
+            // The helper's orderly stop and profile removal, bounded: process-guard owns the
+            // final cleanup if this window dies first.
+            for _ in 0..40 {
+                if worker.is_finished() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -760,6 +791,9 @@ fn apply_frame(
 ) -> bool {
     for action in frame.data {
         enqueue(tx, shared, Action::Data(action));
+    }
+    for action in frame.html {
+        enqueue(tx, shared, Action::Html(action));
     }
     for target in frame.observations {
         shared.features.observe_run(target);
@@ -985,8 +1019,7 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
         }
         _ => (),
     }
-    if let Err(error) = tx.try_send(action.scope_preview_open(shared.conversation_selection_epoch))
-    {
+    if let Err(error) = tx.try_send(action) {
         match error.into_inner() {
             Action::Data(action) => {
                 if shared.features.data.current(&action) {
@@ -999,10 +1032,16 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     );
                 }
             }
-            Action::Feature(action) | Action::PreviewOpen(action, _) => {
+            Action::Feature(action) => {
                 shared
                     .features
                     .refuse(&action, "client queue is full or closed");
+            }
+            Action::Html(connection::html_artifact::HtmlAction::Read(scope, _)) => {
+                shared.features.html_read(
+                    scope,
+                    Err(connection::html_artifact::HtmlReadError::Cancelled),
+                );
             }
             Action::Command {
                 draft: Some((thread, _)),
@@ -1848,6 +1887,7 @@ mod navigation_tests {
         let (mut project, mut selected) = (None, None);
         let frame = |navigation| FeatureFrame {
             data: Vec::new(),
+            html: Vec::new(),
             previews: Vec::new(),
             observations: Vec::new(),
             lanes: Vec::new(),

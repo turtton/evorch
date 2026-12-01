@@ -5,9 +5,7 @@ mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
 mod history;
-// The local preview action will wire up the reader in a later change.
-#[cfg_attr(not(test), allow(dead_code))]
-mod html_artifact;
+pub(in crate::core_client) mod html_artifact;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -24,8 +22,7 @@ use std::{
 use tokio::sync::mpsc;
 use workbench_client::{ClientError, Subscription, TransportError, WorkbenchClient};
 use workbench_protocol::namespaces::{
-    ApprovalsQuery, ApprovalsReply, ProjectionQuery, ProjectionReply, artifacts::ArtifactsCommand,
-    browser::BrowserCommand,
+    ApprovalsQuery, ApprovalsReply, ProjectionQuery, ProjectionReply, browser::BrowserCommand,
 };
 use workbench_protocol::{
     commands::{Command, CommandDisposition, CommandReply},
@@ -65,8 +62,8 @@ pub enum Action {
     /// A request of a feature (`features/`): typed, tagged, answered through
     /// `Shared::features`. The feature gets no connection of its own.
     Feature(FeatureAction),
-    /// A tab-creating Open, carrying the conversation selection epoch at enqueue.
-    PreviewOpen(FeatureAction, u64),
+    /// The one verified HTML read of the Browser pane (start or cancel), on this connection.
+    Html(html_artifact::HtmlAction),
     Data(DataAction),
     /// Read a thread's input receipts again (the retry of a read that failed).
     Receipts(ThreadId),
@@ -78,24 +75,6 @@ pub enum Action {
     },
     Reconnect,
     Shutdown,
-}
-
-impl Action {
-    pub(super) fn scope_preview_open(self, selection_epoch: u64) -> Self {
-        match self {
-            Self::Feature(action)
-                if matches!(
-                    action.request,
-                    FeatureRequest::Command(Command::Artifacts(
-                        ArtifactsCommand::OpenPreview { .. }
-                    ))
-                ) =>
-            {
-                Self::PreviewOpen(action, selection_epoch)
-            }
-            action => action,
-        }
-    }
 }
 
 fn update(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, f: impl FnOnce(&mut Shared)) {
@@ -423,6 +402,8 @@ pub async fn serve(
         };
         reconcile_uncertain(&client, &shared, &ctx, &mut uncertain, &mut held).await;
         let mut data = DataReaders::default();
+        // One transfer at a time, dropped with the connection it was started on.
+        let mut html = html_artifact::HtmlArtifactReader::default();
         let mut session_at = None;
         let mut resync = true;
         let mut reconnect_requested = false;
@@ -523,6 +504,7 @@ pub async fn serve(
                             Change::None => {}
                         }
                     }
+                    completion = html.next() => update(&shared, &ctx, |s| deliver_html(s, completion)),
                     () = std::future::ready(()), if upload.is_some() => {
                         let (command, pending) = upload.expect("upload branch enabled");
                         send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
@@ -564,9 +546,19 @@ pub async fn serve(
                                 let pending = Pending::command(&command, draft);
                                 send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
                             }
-                            action @ (Action::Feature(_) | Action::PreviewOpen(..)) => {
+                            Action::Feature(action) => {
                                 send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
                             }
+                            Action::Html(action) => match action {
+                                html_artifact::HtmlAction::Read(scope, artifact) => {
+                                    // A read the feature has already given up is not started.
+                                    let live = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).features.html_scope() == Some(scope);
+                                    if live {
+                                        html.start(&client, scope, artifact);
+                                    }
+                                }
+                                html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
+                            },
                             Action::Data(action) => data.handle(action, &endpoint, &client, &shared, &ctx).await,
                             Action::History(thread, run, older) => history::read(&client, &shared, &ctx, thread, run, older).await,
                             Action::Receipts(thread) => queue::read_receipts(&client, &shared, &ctx, thread).await,
@@ -1100,33 +1092,22 @@ async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryRe
     result.map_err(|error| feature_error(&error))
 }
 
+/// The outcome of the read reaches the Browser pane only while it is still the read it waits for.
+fn deliver_html(s: &mut Shared, completion: html_artifact::HtmlReadCompletion) {
+    let current = s.features.html_scope();
+    let result = completion.into_current(current);
+    if let Some(scope) = current {
+        s.features.html_read(scope, result);
+    }
+}
+
 async fn send_feature(
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
     ctx: &egui::Context,
     uncertain: &mut Vec<(RequestId, Pending)>,
-    action: Action,
+    action: FeatureAction,
 ) {
-    let action = match action {
-        Action::Feature(action) => action,
-        Action::PreviewOpen(action, epoch) => {
-            // Claim a queued Open against navigation, which uses the same lock.
-            let current_epoch = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .conversation_selection_epoch;
-            if epoch != current_epoch {
-                update(shared, ctx, |s| {
-                    s.features
-                        .refuse(&action, "The conversation changed before this was sent");
-                });
-                return;
-            }
-            action
-        }
-        _ => unreachable!("only feature actions are dispatched here"),
-    };
-
     let FeatureAction {
         feature,
         tag,
@@ -1542,8 +1523,12 @@ pub(super) fn refuse_while_disconnected(
                 &super::transcript_shell_output::key_of_request(&request),
                 "disconnected",
             ),
-            Action::Feature(action) | Action::PreviewOpen(action, _) => {
+            Action::Feature(action) => {
                 s.features.refuse(&action, "disconnected");
+            }
+            Action::Html(html_artifact::HtmlAction::Read(scope, _)) => {
+                s.features
+                    .html_read(scope, Err(html_artifact::HtmlReadError::Cancelled));
             }
             Action::Data(action) if s.features.data.current(&action) => {
                 s.features.data_notice(
@@ -2269,110 +2254,6 @@ pub(super) mod tests {
             core.handshake(&hello),
         );
         (client, core)
-    }
-
-    #[tokio::test]
-    async fn queued_preview_opens_do_not_reach_core_after_a_conversation_switch() {
-        use super::super::{apply_navigation, enqueue, features::Navigation};
-        use workbench_protocol::{
-            envelope::{ReplyPayload, ReplyResult, RequestBody},
-            namespaces::{
-                artifacts::ArtifactRef,
-                browser::{RendererId, RendererSessionRef, RendererViewport},
-            },
-        };
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let (mut project, mut selected) = (None, None);
-        let mut state = Shared {
-            connected: true,
-            ..Default::default()
-        };
-        let project_id = ProjectId::new("p").unwrap();
-        let mut select = |state: &mut Shared, thread: &ThreadId| {
-            apply_navigation(
-                &tx,
-                state,
-                &mut project,
-                &mut selected,
-                Navigation::SelectThread {
-                    project: project_id.clone(),
-                    thread: thread.clone(),
-                },
-            );
-        };
-        let open = |state: &mut Shared, thread: &ThreadId, tag: u64| {
-            let command = Command::Artifacts(ArtifactsCommand::OpenPreview {
-                artifact: ArtifactRef {
-                    project: project_id.clone(),
-                    thread: thread.clone(),
-                    artifact_id: format!("artifact-{tag:032x}"),
-                    digest: "0".repeat(64),
-                },
-                session: RendererSessionRef {
-                    core_epoch: 7,
-                    id: RendererId::new("1".repeat(32)).unwrap(),
-                },
-                viewport: RendererViewport {
-                    width: 640,
-                    height: 480,
-                },
-            });
-            enqueue(
-                &tx,
-                state,
-                Action::Feature(FeatureAction {
-                    feature: FeatureId::Browser,
-                    tag,
-                    request: FeatureRequest::Command(command.clone()),
-                }),
-            );
-            command
-        };
-        let a = ThreadId::new("a").unwrap();
-        let b = ThreadId::new("b").unwrap();
-
-        // Keep the receiver idle until navigation is done. Returning to A must
-        // not revive its stale Open; reselecting A must not cancel a fresh one.
-        select(&mut state, &a);
-        open(&mut state, &a, 1);
-        select(&mut state, &b);
-        open(&mut state, &b, 2);
-        select(&mut state, &a);
-        let fresh = open(&mut state, &a, 3);
-        select(&mut state, &a);
-        drop(tx);
-
-        let (client, mut core) = connect().await;
-        let shared = Arc::new(Mutex::new(state));
-        let ctx = egui::Context::default();
-        let mut uncertain = Vec::new();
-        tokio::join!(
-            async {
-                while let Some(action) = rx.recv().await {
-                    if !matches!(action, Action::History(..)) {
-                        send_feature(&client, &shared, &ctx, &mut uncertain, action).await;
-                    }
-                }
-                drop(client);
-            },
-            async {
-                let request = core
-                    .recv_request()
-                    .await
-                    .expect("a fresh Open reaches core");
-                assert_eq!(
-                    request.body,
-                    RequestBody::Command(fresh),
-                    "only the fresh Open may reach the core"
-                );
-                core.reply(
-                    &request.request_id,
-                    ReplyResult::Success(ReplyPayload::Command(CommandReply::accepted())),
-                );
-                assert!(core.recv_request().await.is_none());
-            },
-        );
     }
 
     #[tokio::test]

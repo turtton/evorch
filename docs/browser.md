@@ -209,8 +209,7 @@ layer matrix, where this test is layer L6.
 This section covers two different things. Keep them apart:
 
 - **The current desktop preview** (next subsection): what the GUI does today.
-  The core owns the renderer helper, and the GUI shows the frames in the
-  Browser pane.
+  The GUI owns the renderer helper and shows its frames in the Browser pane.
 - **The legacy in-process `CefView`** ("Isolation and the legacy `CefView`"
   below): the egui widget in `browser-cef` (`crates/browser-cef/src/view.rs`)
   that ran CEF
@@ -225,15 +224,20 @@ This section covers two different things. Keep them apart:
   Open preview in the Artifacts view, opens the artifact in the Browser pane.
   Other artifacts open in the Artifacts view. The conversation card shows no
   snapshot today, only the artifact's title, type and Open.
-- **Who renders it.** The core renders the page. It starts `evorch-renderer`
-  under process-guard when a preview or `inspect_artifact` first needs it
-  (see Building), and hands it the stored HTML. The GUI asks the core for a
-  renderer session and a tab (`OpenPreview`). It then receives the tab's
-  frames over the core's data plane and draws them as a texture. Every input,
-  resize and request goes through the core too.
+- **Who renders it.** The window renders the page in a helper it starts itself.
+  The GUI reads the stored HTML of the artifact from the core with the
+  artifact queries `Get` and `ReadContent` (the whole page, checked against
+  its reference, size and digest, one page at a time). It hands the bytes to
+  `evorch-renderer`, which it starts through process-guard on the first Open
+  (`bind_installed("gui")`) and stops 30 seconds after the last preview closed.
+  After that, frames, input, resize, Capture, Notices and Inspect go between the
+  GUI and its helper only: the core's renderer, its session and tab budget and
+  its data plane are not used. The core still owns the helper of
+  `inspect_artifact` and the agents' observation, which a window neither needs
+  nor affects.
 - **What the user can do.**
-  - Input: mouse, wheel, keys and IME are forwarded. A host paste is also
-    forwarded today, as `Input.insertText`.
+  - Input: mouse, wheel, keys and IME are forwarded. A host paste is not
+    forwarded: the page never reads the host clipboard (ADR 0034).
   - The page follows the size of the pane.
   - Capture, Notices (the requests the offline policy blocked, and the dialogs
     the page opened), and Inspect (Layout, Accessibility, DOM).
@@ -241,30 +245,18 @@ This section covers two different things. Keep them apart:
 - **JS dialogs.** The preview page is an offline artifact page with dialogs
   suppressed: `alert` is closed, `confirm` and `prompt` are dismissed, and
   Notices lists them. No modal is shown.
-- **When it cannot show the page.** If the renderer cannot open the page, or
-  the tab is lost (helper crash, core restart, expired reconnection grace), the
-  pane shows the reason and Open again. Nothing is sent to the XDG Portal or an
-  external application.
+- **When it cannot show the page.** If the page cannot be read, or the tab is
+  lost (helper crash, a disconnect from the core, a change of conversation), the
+  pane shows the reason and Open again. If no renderer can run at all (no CEF,
+  helper or guard bundle), the pane shows the reason and the page's HTML source,
+  bounded to the first 256 KiB, and runs nothing. Nothing is sent to the XDG
+  Portal, an external application or the core's renderer.
 - **Isolation.** The isolation is the same as below: the artifact origin,
   request and navigation filtering, the CSP, the unreachable proxy, and WebRTC
   removal.
 
-**Decided change (ADR 0034 and ADR 0045 §3, revised 2026-12-01; not implemented
-yet).**
-
-- The desktop preview moves to a renderer helper that the GUI owns. On Linux
-  the GUI starts it through process-guard.
-- The GUI reads the artifact's HTML from the core with the existing artifact
-  queries. After that, input, resize, frames, Capture, Notices and Inspect stay
-  between the GUI and its helper.
-- The Browser pane stays the place where the preview is shown.
-- Host pastes will no longer be forwarded to the page.
-- If CEF, the helper or its bundle is unavailable, the pane will show the reason
-  and a bounded HTML source view. The page goes to no external application, and
-  the core renderer is not used as a fallback.
-- `inspect_artifact` stays on the helper that the core owns.
-- Pre-migration figures for Open and wheel input are in
-  [renderer-measurement.md](renderer-measurement.md) §11.
+Figures for Open and wheel input before and after the move are in
+[renderer-measurement.md](renderer-measurement.md) §11.
 
 ### Isolation and the legacy `CefView`
 
@@ -469,8 +461,14 @@ renderer:
 - `a_conversation_reaches_the_artifact_its_preview_and_its_inspection_after_resync`:
   a conversation reaches an artifact's body, its preview (frames as a texture) and
   the preview's inspection result by clicks.
-- `a_window_that_exits_or_is_killed_releases_only_its_own_tab`: a client window that
-  exits cleanly or is killed lets go of its own tab only.
+- `a_full_core_renderer_does_not_stop_a_window_from_opening_a_preview`: every slot
+  of the core's renderer is taken, and a window still shows its preview.
+- `an_agents_inspection_works_without_a_gui_and_beside_one`: an agent's page answers
+  with no GUI, beside a window's preview, and after the window is gone.
+
+The first test also asserts that none of it reached the core's renderer (it stays
+stopped and holds no tab). The window starts its own helper under the guard bundle
+(`EVORCH_PROCESS_GUARD_BUNDLE`) that `scripts/guard-cargo.sh` supplies.
 
 The core of the test starts the renderer under a process-guard bundle, so prepare one
 and run through `scripts/guard-cargo.sh` as CI does (the `cef-e2e` job). The bundle

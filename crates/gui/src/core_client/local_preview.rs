@@ -1,8 +1,10 @@
 //! GUI-owned offline renderer. The handle exchanges state with one executor;
 //! it never binds, starts, calls into, or waits for the helper on the UI thread.
-//! D must invalidate the scope on disconnect or selection change, and discard
-//! its own textures then (or when a tab becomes unavailable).
+//! The Browser pane invalidates the scope on disconnect or selection change and
+//! discards its own textures then (or when a tab becomes unavailable).
 
+#[cfg(test)]
+pub(super) mod fake;
 mod interrupt;
 mod process;
 mod profile;
@@ -38,6 +40,10 @@ const IDLE: Duration = Duration::from_secs(30);
 // RendererClient offers nonblocking snapshots of each tab's latest frame and
 // of channel state, but not a combined wait with the owner mailbox.
 const OBSERVE: Duration = Duration::from_millis(16);
+// While a tab is shown and streaming, frames are looked for this often: at the 16 ms of an idle
+// helper the poll phase added a frame of delay to an input's reaction (a wheel step went from
+// 17-34 ms to 33-65 ms in the measurement of docs/renderer-measurement.md §11).
+const FRAME_POLL: Duration = Duration::from_millis(4);
 const CDP_TIMEOUT_MS: u32 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +89,7 @@ pub(super) enum Status {
     Ended(Error),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Capture { timeout_ms: u32 },
     Notices,
@@ -202,6 +208,27 @@ impl LocalPreview {
             config_dir,
             wake,
             Launcher::Installed,
+            Some(PreviewOwnerLease::acquire()?),
+        )
+    }
+
+    /// A window composed by an end-to-end test: the sealed bundle and renderer it names stand in
+    /// for the installed ones. A product window uses [`Self::new`], which never reads a bundle
+    /// from the environment.
+    pub fn from_bundle(
+        config_dir: PathBuf,
+        wake: impl Fn() + Send + 'static,
+        bundle: &std::path::Path,
+        executable: PathBuf,
+    ) -> std::io::Result<Self> {
+        let runtime = process_guard::GuardRuntime::from_bundle(bundle)?;
+        Self::start(
+            config_dir,
+            wake,
+            Launcher::Injected {
+                runtime,
+                executable,
+            },
             Some(PreviewOwnerLease::acquire()?),
         )
     }
@@ -384,6 +411,11 @@ struct Slot {
 }
 
 impl Slot {
+    /// Frames of this tab are wanted: shown, streaming, and not being closed.
+    fn wanted(&self) -> bool {
+        self.visible && self.streaming && !self.cancelled
+    }
+
     fn cancel(&mut self) {
         self.cancelled = true;
         self.inputs.clear();
@@ -497,8 +529,13 @@ impl Worker {
                 continue;
             }
             if worker.generation.is_some() {
-                let wait = worker.idle_until.map_or(OBSERVE, |until| {
-                    OBSERVE.min(until.saturating_duration_since(Instant::now()))
+                let observe = if state.tabs.values().any(|slot| slot.wanted()) {
+                    FRAME_POLL
+                } else {
+                    OBSERVE
+                };
+                let wait = worker.idle_until.map_or(observe, |until| {
+                    observe.min(until.saturating_duration_since(Instant::now()))
                 });
                 drop(shared.changed.wait_timeout(state, wait).unwrap());
             } else {
@@ -582,6 +619,7 @@ impl Worker {
             .client();
         let session = SessionId(tab.0);
         let disabling = matches!(work, Work::Streaming(false));
+        let enabling = matches!(work, Work::Streaming(true));
         let update = match work {
             Work::Open(open) => {
                 // Avoid sending the body if scope changed during bind or Hello.
@@ -636,17 +674,7 @@ impl Worker {
         };
         match update {
             Ok(update) => commit_update(shared, tab, update),
-            Err(error) => {
-                if let Some(slot) = shared.state.lock().unwrap().tabs.get_mut(&tab) {
-                    if !slot.cancelled {
-                        slot.end(error.into());
-                    }
-                    slot.cancelled = true;
-                    // Retire this session without retrying a failed disable
-                    // or overtaking another tab's pending disable.
-                    slot.disable_failed = disabling;
-                }
-            }
+            Err(error) => fail_update(shared, tab, error.into(), enabling, disabling),
         }
         true
     }
@@ -671,6 +699,22 @@ impl Worker {
             fail_all(shared, error, true);
         } else if let Some(error) = cause {
             fail_all(shared, error, false);
+        }
+    }
+}
+
+/// The helper did not confirm `work`: retire the tab. A disable that failed is not retried
+/// and does not overtake another tab's pending disable. An enable whose answer was lost may
+/// still have taken effect, so one disable is tried before the session is closed.
+fn fail_update(shared: &Shared, tab: TabId, error: Error, enabling: bool, disabling: bool) {
+    if let Some(slot) = shared.state.lock().unwrap().tabs.get_mut(&tab) {
+        if !slot.cancelled {
+            slot.end(error);
+        }
+        slot.cancelled = true;
+        slot.disable_failed = disabling;
+        if enabling {
+            slot.streaming = true;
         }
     }
 }

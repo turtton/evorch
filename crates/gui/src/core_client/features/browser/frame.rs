@@ -1,6 +1,6 @@
 //! Pixels: a raw BGRA frame to a texture, and a Capture PNG to a bounded image.
 //!
-//! Receiving is the shared connection's business; this runs on the GUI thread
+//! Receiving is the local renderer owner's business; this runs on the GUI thread
 //! at render time (a frame is converted and uploaded once, at most one frame
 //! per tab per render) except for the PNG decode, which runs on a helper
 //! thread (a few at most) and hands the image back through a channel the
@@ -12,7 +12,7 @@ use std::{
 
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use image::{ImageReader, Limits};
-use workbench_client::renderer::Frame;
+use renderer_ipc::ReceivedFrame;
 
 /// The largest image either side shows, the renderer's own viewport bound.
 pub(super) const MAX_WIDTH: u32 = 3840;
@@ -23,7 +23,6 @@ const MAX_DECODE_BYTES: u64 = MAX_WIDTH as u64 * MAX_HEIGHT as u64 * 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PixelError {
     Size,
-    Stride,
     Short,
     Decode(String),
 }
@@ -32,40 +31,28 @@ impl PixelError {
     pub fn describe(&self) -> String {
         match self {
             Self::Size => "image size is outside the supported range".to_owned(),
-            Self::Stride => "frame stride is smaller than its row".to_owned(),
             Self::Short => "frame is shorter than its size".to_owned(),
             Self::Decode(error) => format!("image could not be decoded: {error}"),
         }
     }
 }
 
-/// A frame of BGRA8 in `stride`-byte rows as an image. The rows are copied
-/// without their padding, so a stride wider than the row is accepted.
-pub(super) fn bgra_to_image(frame: &Frame) -> Result<ColorImage, PixelError> {
-    let (w, h) = (frame.start.width, frame.start.height);
+/// A frame of premultiplied BGRA8, `width * height * 4` bytes, as an image.
+pub(super) fn bgra_to_image(frame: &ReceivedFrame) -> Result<ColorImage, PixelError> {
+    let (w, h) = (frame.width, frame.height);
     if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
         return Err(PixelError::Size);
     }
-    let (w, h, stride) = (w as usize, h as usize, frame.start.stride as usize);
-    let row = w * 4;
-    if stride < row {
-        return Err(PixelError::Stride);
-    }
-    // The last row needs no padding after it.
-    if frame.bgra.len() < stride * (h - 1) + row {
+    let (w, h) = (w as usize, h as usize);
+    if frame.bgra.len() < w * h * 4 {
         return Err(PixelError::Short);
     }
-    let mut pixels = Vec::with_capacity(w * h);
-    for line in 0..h {
-        let start = line * stride;
-        pixels.extend(
-            frame.bgra[start..start + row]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|px| Color32::from_rgba_premultiplied(px[2], px[1], px[0], px[3])),
-        );
-    }
+    let pixels = frame.bgra[..w * h * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| Color32::from_rgba_premultiplied(px[2], px[1], px[0], px[3]))
+        .collect();
     Ok(ColorImage::new([w, h], pixels))
 }
 

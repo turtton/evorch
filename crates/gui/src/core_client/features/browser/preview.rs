@@ -1,17 +1,14 @@
-//! The state of one preview: the tab the core opened for an artifact, how its
-//! frames reach the screen, what is waiting to be sent for it and what it
-//! answered.
+//! The state of one preview: the artifact's verified page, the local renderer tab it runs in,
+//! what is waiting to be sent for it and what it answered.
 use std::{collections::VecDeque, time::Instant};
 
-use workbench_protocol::namespaces::{
-    artifacts::ArtifactRef,
-    browser::{RendererId, RendererTab, RendererViewport},
-};
+use renderer_ipc::Viewport;
+use workbench_protocol::namespaces::artifacts::ArtifactRef;
 
 use super::{
+    super::super::local_preview::Tab,
     frame::{DecodeJob, Picture},
     input::{InputQueue, Translator},
-    ops::OpId,
 };
 
 pub(super) type PreviewId = u64;
@@ -21,37 +18,26 @@ pub(super) const MAX_RESULT_BYTES: usize = 32 * 1024;
 /// Entries of the blocked-request and dialog notices that are shown.
 pub(super) const MAX_NOTICES: usize = 64;
 pub(super) const MAX_NOTICE_CHARS: usize = 512;
+/// How much of the page's source the fallback shows, as in the artifact's own source view.
+pub(super) const MAX_SOURCE_BYTES: usize = 256 * 1024;
+pub(super) const MAX_SOURCE_LINE_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Phase {
-    /// The artifact is known; a session is needed first.
+    /// The artifact is known; its page is read one at a time.
     Waiting,
-    /// `OpenPreview` was sent; its operation is not finished.
-    Opening(OpId),
-    /// The result of `OpenPreview` never came; the tab list may still hold it.
-    OpenUnknown,
+    /// The complete page is being read from the core (the read's id).
+    Reading(u64),
+    /// The verified page is held; the local renderer is asked for it at the next pass.
+    Starting,
+    /// The local renderer was asked and has not answered.
+    Opening,
     Open,
-    /// The connection was replaced and the tab is being found again.
-    Suspended,
     /// Gone for good: opening it again is the user's decision.
     Lost(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Stream {
-    Off,
-    Subscribing(OpId),
-    /// Subscribed; the data connection is being bound.
-    Binding {
-        subscription: RendererId,
-        tag: u64,
-    },
-    Live {
-        subscription: RendererId,
-        tag: u64,
-    },
-    /// Needs the user (or a fresh read of the state) before it starts again.
-    Blocked(String),
+    /// No renderer can show it here (no CEF, helper or bundle): the reason and the page's
+    /// source are shown, and nothing else runs it.
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,22 +71,18 @@ impl InspectKind {
     }
 }
 
-/// What the user asked for that goes out one at a time with the tab's other
-/// requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the user asked for; one at a time goes to the tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
-    Unsubscribe(RendererId),
-    StreamingOff,
     Capture,
     Notices,
     Inspect(InspectKind),
-    Close,
 }
 
 pub(super) enum Capture {
     Idle,
-    /// The operation is running or the bytes are on their way (data tag).
-    Receiving(Option<u64>),
+    /// The operation is running (the PNG is not here yet).
+    Receiving,
     Decoding(DecodeJob),
     Failed(String),
 }
@@ -119,34 +101,68 @@ pub(super) struct Inspection {
     pub truncated: bool,
 }
 
+/// The bounded head of a page's source, as lines.
+pub(super) struct Source {
+    pub lines: Vec<String>,
+    pub cut: bool,
+}
+
+impl Source {
+    /// The first [`MAX_SOURCE_BYTES`] of `html`, never cut inside a character.
+    pub fn head(html: &[u8]) -> Self {
+        let mut cut = html.len() > MAX_SOURCE_BYTES;
+        let text = String::from_utf8_lossy(&html[..html.len().min(MAX_SOURCE_BYTES)]);
+        let text = if cut {
+            // A character split by the cut reads as one replacement character at the end.
+            text.trim_end_matches('\u{FFFD}')
+        } else {
+            &text
+        };
+        let lines = text
+            .lines()
+            .map(
+                |line| match line.char_indices().nth(MAX_SOURCE_LINE_CHARS) {
+                    Some((end, _)) => {
+                        cut = true;
+                        format!("{}…", &line[..end])
+                    }
+                    None => line.to_owned(),
+                },
+            )
+            .collect();
+        Self { lines, cut }
+    }
+}
+
 pub(super) struct Preview {
     pub id: PreviewId,
     pub artifact: ArtifactRef,
     pub title: String,
     pub phase: Phase,
-    pub tab: Option<RendererTab>,
-    pub stream: Stream,
+    /// The verified page until the local renderer takes it.
+    pub page: Option<Vec<u8>>,
+    /// The head of the page, kept until the renderer shows it: the fallback needs it.
+    pub head: Option<Vec<u8>>,
+    pub source: Option<Source>,
+    pub tab: Option<Tab>,
+    /// The page size the renderer last confirmed.
+    pub viewport: Option<Viewport>,
     pub picture: Picture,
-    /// A `Ready` notice came: the latest frame is waiting to be taken.
-    pub frame_ready: bool,
     /// CSS size of the frame on screen (a frame has one pixel per CSS pixel).
     pub shown: Option<[u32; 2]>,
     pub visible: bool,
-    /// The stream is not started again before this instant.
-    pub cooldown: Option<Instant>,
-    pub attempts: u8,
-    /// `SetRendererStreaming(true)` was sent for the current subscription.
-    pub streaming_asked: bool,
-    /// The mutation in flight for the tab: one at a time keeps their order.
-    pub lane: Option<OpId>,
-    pub want_viewport: Option<RendererViewport>,
+    /// What the tab was last told about being shown.
+    pub told_visible: bool,
+    pub want_viewport: Option<Viewport>,
+    /// The size a resize was last asked for, until the renderer confirms it.
+    pub resize_sent: Option<Viewport>,
     pub last_resize: Option<Instant>,
-    /// A size whose resize failed or ended unknown: it is not sent again by itself.
-    pub resize_failed: Option<RendererViewport>,
     pub input: InputQueue,
     pub translator: Translator,
     pub focused: bool,
     pub actions: VecDeque<Action>,
+    /// The action the tab was given and has not answered.
+    pub in_flight: Option<Action>,
     pub capture: Capture,
     pub capture_picture: Picture,
     pub notices: Option<Notices>,
@@ -162,23 +178,23 @@ impl Preview {
             artifact,
             title,
             phase: Phase::Waiting,
+            page: None,
+            head: None,
+            source: None,
             tab: None,
-            stream: Stream::Off,
+            viewport: None,
             picture: Picture::default(),
-            frame_ready: false,
             shown: None,
             visible: false,
-            cooldown: None,
-            attempts: 0,
-            streaming_asked: false,
-            lane: None,
+            told_visible: false,
             want_viewport: None,
+            resize_sent: None,
             last_resize: None,
-            resize_failed: None,
             input: InputQueue::default(),
             translator: Translator::default(),
             focused: false,
             actions: VecDeque::new(),
+            in_flight: None,
             capture: Capture::Idle,
             capture_picture: Picture::default(),
             notices: None,
@@ -191,20 +207,21 @@ impl Preview {
         self.phase == Phase::Open
     }
 
-    /// What was derived from the connection that is gone: textures, the frame
-    /// waiting, unsent input and a capture on its way.
-    pub fn forget_connection(&mut self) {
+    /// Ends what ran for this preview: the tab (which closes its helper session), the
+    /// pictures, unsent input and a capture on its way.
+    pub fn drop_page(&mut self) {
+        self.tab = None;
+        self.page = None;
+        self.viewport = None;
+        self.resize_sent = None;
         self.picture.clear();
-        self.frame_ready = false;
         self.shown = None;
-        self.stream = Stream::Off;
-        self.attempts = 0;
-        self.streaming_asked = false;
-        self.cooldown = None;
+        self.visible = false;
+        self.told_visible = false;
         self.input.clear();
         self.translator = Translator::default();
-        self.actions
-            .retain(|a| !matches!(a, Action::Unsubscribe(_) | Action::StreamingOff));
+        self.actions.clear();
+        self.in_flight = None;
         self.capture = Capture::Idle;
         self.capture_picture.clear();
     }

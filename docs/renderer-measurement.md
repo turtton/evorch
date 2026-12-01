@@ -942,10 +942,11 @@ test: `s720_one_tab`、`s720_four_windows`、`s720_four_tabs_switching`、`s4k_o
   （`areas/browser/budget.rs`）。閉じる操作を頻繁に行う soak は、いずれ断られる。
   soak は preview を 5 round に 1 回だけ閉じる。
 
-## 11. 移行前の基準: 小さい HTML の Open と wheel（`open_and_scroll_small_artifact`、2026-12-01）
+## 11. 小さい HTML の Open と wheel: 移行前の基準と移行後の値（`open_and_scroll_small_artifact`、2026-12-01）
 
 desktop preview を GUI 所有の helper へ移す前に、**現行経路（core 所有の renderer）**の値を
-採った（ADR 0045 §3、ADR 0034 の 2026-12-01 改訂）。移行後に同じ test を新経路で流し、ここに併記する。
+採った（ADR 0045 §3、ADR 0034 の 2026-12-01 改訂）。移行後に同じ test を新経路で流した値は §11.4 に併記した。
+§11.1〜§11.3 は移行前の経路の記述である。
 
 **簡易版である。** 利用者の承認で性能関門を縮小したので、次の 3 点は行っていない。
 - 1 系列 20 サンプルを取ること。
@@ -1018,16 +1019,49 @@ EVORCH_RENDERER_EXE=$PWD/target/release/evorch-renderer EVORCH_MEASURE_OUT=out.j
   -E 'test(open_and_scroll_small_artifact)'
 ```
 
+- 移行後の経路では、窓が自分の helper を guard 経由で起動するので、sealed な guard bundle（`EVORCH_PROCESS_GUARD_BUNDLE`。上の wrapper が用意する）が要る。
 - 回数は `EVORCH_MEASURE_OPENS`（既定 3。1 回目が cold）と `EVORCH_MEASURE_SCROLLS`（Open ごと、既定 10）で変えられる。
 - 1 run は約 65 秒。
 - sandbox の中（`EVORCH_MEASURE_ADAPTER=cpu`）でも動くが、その値は llvmpipe のものなので、ここには載せない。
 
-### 11.4 未実施・移行後に行うこと
+### 11.4 移行後の値: GUI 所有の helper（同じ test、同じ fixture、同じ tick）
 
-- 新経路（GUI 所有の helper）でも、同じ test、同じ fixture、同じ tick で測る。
-  - ①の起点は、両経路とも `open_preview` の投入とする。新経路では、その後の本文の取得と照合も①の区間に含める。
-  - 終点の定義（§11.1、描画込み）は変えずに、この節に併記する。
-  - 新経路では、test の準備で GUI 所有の helper を起動できるようにする必要がある。
-- この test は、最初の Open を窓を開いてから固定の 2 秒後に投入する。接続の準備完了は確認していない。初期 snapshot がそれより遅れると、Open が消えて runner の timeout まで待ち続けることがありうる（2 run では起きていない）。新経路へ対応させるときに、接続の準備完了を観測してから Open を投入するように直す。
-- 画像込みの大文書、cold の系列の繰り返し、OS の page cache まで cold にする測定は行っていない。
-- p95 の run 間のばらつきも確かめていない（2 run のみ）。
+desktop preview を GUI 所有の helper へ移した後（単位 D・E の PR）に、§11.1 と同じ条件で測った。
+
+- **revision**: main `793ff2da` に単位 D・E の変更を載せたもの。計測 test の変更は、新経路の準備だけである。
+  - 窓の Browser pane に、test が用意した guard bundle と `evorch-renderer` を渡す（製品では `bind_installed("gui")` を使い、環境変数の bundle には落ちない）。
+  - 接続の準備完了を観測してから Open を投入する（その後の 2 秒の待ちは、基準と揃えるため残した）。
+  - 閉じてから開き直すまでの間隔は、基準と同じ 25 秒（helper の idle 終了の 30 秒より短い）。core の Busy を避けるための間隔ではなくなったが、条件を揃えるために変えていない。
+- **経路**: ① は `open_preview` の投入から、GUI が core から本文を読んで照合し、窓の helper が描いて、中央の画素が緑の picture を upload するまで。
+  新経路では本文の取得（一括、検証付き）と、cold では helper の bind・起動が区間に入る。終点の定義（描画込み）は基準と同じ。
+  ② は GUI から窓の helper へ直接で、core を経由しない。
+- 環境、fixture（424 byte）、窓（1314×1500 point）、16 ms の tick、release build は §11.1 と同じ。
+  開始直前の loadavg（1 分値）は 5.6 と 5.1。共有 workstation での簡易な計測である。
+
+| 指標 | 移行前 run 1 | 移行前 run 2 | 移行後 run 1 | 移行後 run 2 |
+|---|---|---|---|---|
+| ① cold Open → 内容の upload | 2083 ms | 580 ms | 498 ms | 499 ms |
+| ① warm Open → 内容の upload（2 回） | 145.9 / 145.6 ms | 145.5 / 144.9 ms | 97.7 / 98.4 ms | 113.1 / 97.6 ms |
+| ② wheel → 反応の upload（30 回）p50 / p95 / max | 32.9 / 34.0 / 49.7 ms | 33.3 / 33.8 / 49.0 ms | 33.1 / 33.9 / 34.0 ms | 33.4 / 34.1 / 34.7 ms |
+| 終了時 PSS（self / helper tree） | 128.8 / 328.0 MiB | 129.7 / 330.2 MiB | 118.5 / 329.3 MiB | 118.0 / 329.6 MiB |
+| helper tree の process 数 | 11 | 11 | 11 | 11 |
+
+- **移行前より遅くなった値は無い。** warm の Open は約 145 ms から約 98 ms へ、cold は基準の 2 run の範囲（580〜2083 ms）以下だった。
+  warm が速いのは、core の renderer の session・tab 作成・data plane の購読を経ないためと考えられる。原因の切り分けは行っていない。
+  cold の run 間の差は、基準と同様に切り分けていない。
+- 終了時の PSS は、self が約 10 MiB 減り、helper tree はほぼ同じだった。self の減った分の内訳は切り分けていない。
+- ②の値は、基準と同じく frame の周期（約 33 ms）で量子化されている。30 回のうち約 17〜18 ms が 4〜5 回、約 33 ms が 25〜26 回で、基準にあった約 49 ms は無かった。
+- **途中で見つけた問題と、その対処。** 最初の実装では、窓の worker が helper の frame を 16 ms ごとの poll で受け取っていた（`RendererClient` に、mailbox と frame を同時に待つ API が無いため）。
+  この poll の位相が GUI の tick の位相に重なり、②は p50 が 33.6 ms で変わらない一方、約 17 ms の速いサンプルが消え、約 49 ms と約 65 ms が 30 回中 12〜13 回に増えた（p95 は約 65.5 ms、2 run とも同じ傾向）。
+  warm の Open も約 113 ms 止まりだった。
+  frame を見る間隔を、**表示中で配信中の tab があるときだけ** 4 ms に縮めると（それ以外は 16 ms のまま）、上の表の値になった。
+  新しい API は足していない。`RendererClient` に待ち合わせの API を足せば poll は要らなくなるが、それは別件とした（§11.5）。
+- 元データ（jsonl）は、この PR に添付する。
+
+### 11.5 未実施・未確認
+
+- 画像込みの大文書（7.5〜8 MiB）、cold の系列の繰り返し、OS の page cache まで cold にする測定は行っていない。
+- p95 の run 間のばらつきは 2 run のみで、判定の閾値は使っていない（簡易版）。
+- worker の frame の受け取りは、4 ms 間隔の poll のままである。表示中の tab があれば約 250 回/秒起きる。
+  `renderer-ipc` の `RendererClient` に frame の到着を待てる API を足せば、poll を無くせる（別件の候補）。
+- 新経路の 4K、複数 GUI の drop、CPU、30 秒 idle 後の資源解放、非表示時の frame の継続は、この簡易版では測っていない（非表示で配信を止めることは単体試験で確かめた）。
