@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../../../docs/browser.md)）。
+Accepted（2026-10-18）。利用者との設計相談で方針に合意した。[ADR 0029](0029-conversation-artifacts.md) が保留した「egui内でのwebview埋め込みと、会話内での対話的なHTML表示」を閉じる。ADR 0029 段階2の「HTMLはChromiumのスナップショットを撮り、操作はBrowser paneで行う」のうち、Browser paneの実体をこのADRで決める。→ 2026-10-22 に、利用者との相談で配布の方針を変更した。Nixの既定パッケージ（x86_64-linux）はCEFを含み、`gui`の`browser` featureは既定で有効にする。cargoの`cef` featureはopt-inのまま残す（下記「配布」）。→ 2026-10-23 に、利用者との相談で手動のBrowser windowを廃止し、Agent browserはwindowから会話ごとのdockタブに移した（[docs/browser.md](../../../docs/browser.md)）。→ 2026-12-01 に、利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）で、desktop previewの描画をGUI所有のrenderer helperへ移す方針と、CEFが使えないときの扱い（Portal fallbackの廃止）を決めた（下記「2026-12-01 改訂」）。sidecarの未決事項も閉じた。
 
 ## Context
 
@@ -82,8 +82,19 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 
 - HTMLのカードは静的なスナップショットを表示する。スナップショットはCEFで撮る。
 - カードを開くと、アプリ内のCEF paneで対話的に操作できる。
-- CEFを含まないビルドでは、これまでどおりPortalで外部アプリに渡す。
+- ~~CEFを含まないビルドでは、これまでどおりPortalで外部アプリに渡す。~~ 2026-12-01 に廃止した（下記「2026-12-01 改訂」）。
 - 会話のスクロールの中に動くブラウザを複数並べることはしない。1つのブラウザごとにrendererプロセスが付き、メモリが膨らむためである。
+
+### 2026-12-01 改訂: desktop preview の描画元と、CEF が使えないときの扱い
+
+利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、表示先は question-07ebf19ba9a8622fcd46817100a78f0d）で次を決めた。所有の分担は[ADR 0045](0045-single-core-and-client-protocol.md) §3に書く。
+
+- **表示先**: 利用者が開いたHTML artifactは、現行の**Browser pane**に表示して操作する。会話カードは上記のとおり静的スナップショットを出し、Openでpaneに大きく表示する。カード内でのライブ操作は範囲外とする（カードの静的スナップショットは別の作業単位）。
+- **描画元**: desktop previewは、GUIが所有するrenderer helper（`evorch-renderer`）で描画する。GUIはartifactの本文をcoreから既存の読み取りで取得し、表示後の入力・resize・frame・Capture・Notices・Inspectはcoreを通さない。agentの`inspect_artifact`は引き続きcoreが所有するhelperで動く。
+- **CEFが使えないとき**: CEF、helper、必要なbundleが使えない場合は、理由と上限付きのHTMLソースをpaneに表示する。**XDG Portalや外部ブラウザには渡さない。coreのrendererにも自動では切り替えない。** 外部アプリは同じ遮断の下にないためである。これにより上記のPortal fallbackは廃止する。
+- **初回の範囲**: 自己完結したHTML（取り込み時に`<img src>`とCSS `url()`の画像をdata URIとして埋め込んだもの）と、現行のdesktop previewの入力・resize・Capture・Notices・Inspectとする。旧`CefView`の対話ダイアログ、ホストへのコピー連携、追加のHiDPI対応、切断をまたぐページ状態の保存は含めない。
+- **paste**: ホストのクリップボードからの貼り付けはページへ転送しない。現行のdesktop previewは貼り付けを`Input.insertText`として転送しているので、これは意図的な動作の変更である。上記の「ページはホストのクリップボードを読めない」を優先する。通常のキー入力と日本語IMEは維持する。
+- **遮断**: GUI所有のhelperも同じ`evorch-renderer`とofflineの設定（架空origin、request・navigationの遮断、CSP、到達不能なproxy、WebRTC APIの削除、Chromium sandbox）を通す。このADRの遮断の条件は変えない。
 
 ### 配布
 
@@ -112,4 +123,4 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 
 - niri上のfcitx5で、CEFでの実際の日本語入力（変換中の表示、候補窓の位置、確定のEnter）が正しく動くか。利用者が実機で確かめる。
 - GPU経路（dmabufの取り込み）を使うかどうか。dev shellのglibcとmesaの不整合を解消してから評価する。
-- CEFをsidecarプロセスに分けて、GUIを巻き込まないようにするか。
+- ~~CEFをsidecarプロセスに分けて、GUIを巻き込まないようにするか。~~ 解決済み。CEFはGUIと別プロセスの renderer helper（`evorch-renderer`）で動く（[ADR 0045](0045-single-core-and-client-protocol.md) §3）。desktop previewのhelperはGUIが所有し、agent用のhelperはcoreが所有する（2026-12-01）。libcefの異常終了はGUIを巻き込まない（上記Consequencesの「browserプロセスはGUIと同じプロセスで動く」は旧`CefView`の構成のもの）。

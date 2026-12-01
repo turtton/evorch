@@ -941,3 +941,86 @@ test: `s720_one_tab`、`s720_four_windows`、`s720_four_tabs_switching`、`s4k_o
 - 閉じた tab の high-water は generation の終わりまで helper の budget に残る
   （`areas/browser/budget.rs`）。閉じる操作を頻繁に行う soak は、いずれ断られる。
   soak は preview を 5 round に 1 回だけ閉じる。
+
+## 11. 移行前の基準: 小さい HTML の Open と wheel（`open_and_scroll_small_artifact`、2026-12-01）
+
+desktop preview を GUI 所有の helper へ移す前に、**現行経路（core 所有の renderer）**の値を
+採った（ADR 0045 §3、ADR 0034 の 2026-12-01 改訂）。移行後に同じ test を新経路で流し、ここに併記する。
+
+**簡易版である。** 利用者の承認で性能関門を縮小したので、次の 3 点は行っていない。
+- 1 系列 20 サンプルを取ること。
+- p95 の閾値で判定すること。
+- 開始関門とすること。
+
+画像込みの大文書（7.5〜8 MiB）も測っていない。向きを比べるための値として読むこと。
+
+### 11.1 区間と方法
+
+- **revision**: main `d4c1b858` に、計測 test だけを足した commit `5adf2092`
+  （PR #1199、`crates/core-client-e2e/tests/display_measure.rs` のみ。製品コードは変えていない）。
+  PR #1195（段階 1 の Busy 修正）は**含まない**。
+- **fixture**: 424 byte の静的 HTML。`position:fixed` の全面レイヤが緑で、下へのスクロールで青、上へのスクロールで緑になる。
+  文書の高さは 20000px。animation は無い。
+- **① Open → 内容の upload**: GUI の browser feature に `open_preview(ArtifactRef)` を渡した時刻から、
+  page の texture の**中央の画素がページ固有の緑**になった picture の upload 完了（§10.1 の B）まで。
+  ローディング表示や白い初期 frame は数えない。
+  - 参考に「最初の picture（色を問わない）」の値も取った。どの Open でも、内容の upload との差は 1.3ms 以下だった。この差は時刻の取り方の違いの範囲で、白い初期 frame が先に upload されたことはなかった。
+  - **cold**: その process で最初の Open。core が helper を起動し、CEF を初期化する時間を含む。
+  - **warm**: preview を閉じ（helper のタブは 0 になる）、25 秒後に同じ artifact を開き直す。core の helper の idle 終了（30 秒）より前なので、helper は再利用される。
+    25 秒は §10.3 の lifecycle と同じ間隔で、§10.7 の Busy を避けるためのもの。計画の「閉じて 5 秒後」とは違う。
+- **② wheel → 反応の upload**: page の上に pointer を置いてから、kittest で `MouseWheel`（400 point、上下を交互）を 1 つ入れた時刻から、
+  中央の画素が期待する色（下なら青、上なら緑）になった picture の upload 完了まで。
+  経路は、GUI の translator → core → CDP の `Input.dispatchMouseEvent` → CEF の scroll と `scroll` event → paint → helper → core の data plane → GUI → upload である。
+  1 Open あたり 10 回で、1 run あたり 30 サンプルとなる。
+- 窓は 1314×1500 point（page の領域は 1280×720）。GUI の tick は 16ms。release build で、実 CEF、実 GPU を使う。
+  1 test 1 process で、同時に 2 つ流していない。
+- 環境は §1 の「環境」と同じ機材である。
+  - CPU: Ryzen 9 7900
+  - GPU: AMD Radeon RX 7900 XTX（RADV NAVI31、Vulkan）
+  - OS: Linux 7.3.6-cachyos（NixOS）
+  - CEF: 154.0.34（cef-rs 154.5.0）
+  - 共有 workstation で計測した。run 1 の開始直前の loadavg は 1 分値で 32.9（直前まで同じ test の release ビルドと他の作業が動いていた）。run 2 の開始時は 6.9 だった。
+
+### 11.2 結果（release、2 run）
+
+| 指標 | run 1 | run 2 |
+|---|---|---|
+| ① cold Open → 内容の upload | 2083 ms | 580 ms |
+| ① warm Open → 内容の upload（2 回） | 145.9 / 145.6 ms | 145.5 / 144.9 ms |
+| ② wheel → 反応の upload（30 回）p50 / p95 / max | 32.9 / 34.0 / 49.7 ms | 33.3 / 33.8 / 49.0 ms |
+| 終了時 PSS（self = core + client + GUI / helper tree） | 128.8 MiB / 328.0 MiB | 129.7 MiB / 330.2 MiB |
+| helper tree の process 数 | 11 | 11 |
+
+- **②の値は frame の周期で量子化されている。** 30 回の内訳は、約 16.5〜18 ms が 6 回、32〜34 ms が 23 回、約 49 ms が 1 回（両 run とも、最初の Open 後の最初の wheel）だった。
+  CEF の offscreen 描画は 30fps（約 33 ms）、GUI は 16 ms の tick で動く。そのため、この区間の値は処理の遅延より、それらの位相でほぼ決まる。
+  新経路と比べるときも、同じ fps と tick で測ること。
+- **cold の 2 run の差（2083 と 580）は原因を切り分けていない。** run 1 はビルドの直後で、新しい binary と CEF のファイルの page cache が温まっていなかった可能性がある。負荷も高かった。
+  cold の値は、この程度の幅で揺れると見ておく。
+- warm の Open（約 145 ms）は、§10.3 の lifecycle の「閉じてから同じ preview を開き直す」（193〜278 ms）より短い。
+  ただし lifecycle は 30fps で描き続ける canvas の page で、resize などの操作の後に測っており、条件が違う。
+
+元データ（2 行の jsonl）は PR #1199 の comment に添付した。
+
+### 11.3 再現手順
+
+§10.6 と同じ。build は sandbox で行い、実行は `/dev/dri` が要るので sandbox の外で行う。
+
+```sh
+.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo build --release --offline -p evorch-renderer -p browser-cef --features browser-cef/cef --bin evorch-renderer --bin evorch-cef-helper
+.agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run --release --offline -p core-client-e2e --test display_measure --no-run
+
+EVORCH_RENDERER_EXE=$PWD/target/release/evorch-renderer EVORCH_MEASURE_OUT=out.jsonl \
+  .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo nextest run -P measure --release --offline \
+  -p core-client-e2e --test display_measure --run-ignored only --no-capture \
+  -E 'test(open_and_scroll_small_artifact)'
+```
+
+- 回数は `EVORCH_MEASURE_OPENS`（既定 3。1 回目が cold）と `EVORCH_MEASURE_SCROLLS`（Open ごと、既定 10）で変えられる。
+- 1 run は約 65 秒。
+- sandbox の中（`EVORCH_MEASURE_ADAPTER=cpu`）でも動くが、その値は llvmpipe のものなので、ここには載せない。
+
+### 11.4 未実施・移行後に行うこと
+
+- 新経路（GUI 所有の helper）では、同じ test、同じ fixture、同じ tick で測る。①は GUI が本文を取得するところから数え、この節に併記する。
+- 画像込みの大文書、cold の系列の繰り返し、OS の page cache まで cold にする測定は行っていない。
+- p95 の run 間のばらつきも確かめていない（2 run のみ）。

@@ -74,6 +74,11 @@ retention reason は `pending_reindex` とする。背景の discovery だけで
 - GUI プロセスの再起動や更新を、実行中のエージェント作業を停止させることなく行える。
 - GPU や CEF のクラッシュがエージェントの作業コンテキストを破壊しない。
 - CEF / browser は、オンデマンドで起動される renderer helper としてコアの外に分離する。これにより、GUI が存在しなくてもエージェントのブラウザ関連の能力を維持する。helper は監視プロセスではなく、コアや GUI の死活監視を行わない。
+- **renderer helper の所有の分担（2026-12-01）**: helper の実体（`evorch-renderer`）と offline の遮断（[ADR 0034](0034-browser-engine-split.md)）は共通とし、所有者を用途で分ける。
+  - **desktop preview（利用者が開いた HTML artifact）は GUI が所有する helper で描画する。** 表示先は現行の Browser pane とする。GUI は artifact の本文を既存の `ArtifactsQuery::Get` と `ReadContent` でコアから取得し（認可と整合性の照合はコアに残る）、表示後の入力・resize・frame・Capture・Notices・Inspect は GUI とその helper の間だけで行う。コアの renderer の資源枠を使わず、描画ごとにコアを往復しない。
+  - **agent の `inspect_artifact` と agent 用のページはコアが所有する helper で動かす。** GUI の有無にも GUI の寿命にも依存させない。
+  - CEF 同梱対象の Linux では、GUI は自分の helper を既存の `process-guard` を通してだけ起動する。GUI が強制終了しても、guard が所有者の終了を検知してその helper のプロセス群だけを終わらせる。helper 自身が GUI を監視するのではない。独自の監視 daemon や PID による掃除は作らない。
+  - CEF・helper・bundle が使えないときは、desktop preview は理由と上限付きの HTML ソースを表示し、外部アプリにもコアの renderer にも渡さない（ADR 0034 の 2026-12-01 改訂）。GUI 本体は止めない。
 
 ### 4. 共通 protocol の定義と通信方式
 
@@ -172,6 +177,11 @@ CLI（`evorch run` 等）は次の方針とする。
 
 - `crates/gui` や client crate が `crates/runtime` や `crates/storage` などのコア内部実装 crate に直接依存することを禁止する。
 - 移行期間中は、既存の依存違反を allowlist として固定し、移行ステップの進捗に合わせて allowlist を段階的に削減する。19b で allowlist をゼロにする。
+- **GUI 限定の依存（2026-12-01）**: §3 の GUI 所有 helper のため、`gui` に限って次の 2 つの workspace 依存だけを認める。
+  - `gui` → `renderer-ipc`（CEF に依存しない helper のクライアント、制御・frame の socket）。
+  - Linux の `gui` → `process-guard`（helper の起動と所有者の監視）。
+  - どちらも他の workspace crate に依存しない。これは例外の追加であって allowlist ではない。違反の allowlist は空のままとする。検査（`scripts/check-workbench-boundaries.sh`）はこの 2 つを `gui` にだけ許し、`evorch` など他の frontend や、これらを経由したコア内部への依存には広げない。
+  - `gui` は引き続き CEF をリンクしない。CEF をリンクするのは `evorch-renderer` と `browser-cef`（`cef` feature）だけである。
 
 ### 12. 段階的移行順序
 
@@ -262,6 +272,7 @@ CLI（`evorch run` 等）は次の方針とする。
 
 ## 改訂履歴
 
+- 2026-12-01: §3 に renderer helper の所有の分担を追記。desktop preview は GUI が所有する helper（Linux では `process-guard` 経由で起動）で描画し、agent の `inspect_artifact` と agent 用ページはコア所有の helper のままとする。§11 に GUI 限定の依存境界（`gui` → `renderer-ipc`、Linux の `gui` → `process-guard` のみ。allowlist は空のまま、他の frontend には広げない）を追記。利用者の回答（question-9a70f08204480fd4ce2eacb03e528ddb、question-07ebf19ba9a8622fcd46817100a78f0d）による。CEF が使えないときの扱いと paste の扱いは [ADR 0034](0034-browser-engine-split.md) の 2026-12-01 改訂。移行前の実測は `docs/renderer-measurement.md` §11。
 - 2026-11-29: §5 の利用者前提と出力保護を改訂。本人用クライアント（Unix socket の GUI、loopback / Tailscale 経由の Web）への出力には表示目的の伏せ字をかけず、第三者が見る空間（Discord 等）につなぐ adapter に限定すること、および ADR 0008 / 0018 / 0041 等による漏洩防止の契約を維持することを明記。
 - 2026-11-28: §12 に PR 20（ADR 0024 の撤去、#866、main `4f02becf`）の完了、単一 core 前提の排他、複数 core 非サポート、旧 core からの更新手順を追記。
 - 2026-11-10: §12 に PR 20 までの移行期間の既知制約（Stop の永続化遅延、一時的な二重 MCP 接続、MCP 結果と credential redaction の扱い）を追記。

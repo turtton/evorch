@@ -206,10 +206,73 @@ layer matrix, where this test is layer L6.
 
 ## In-app HTML preview (CEF)
 
-The CEF renderer (`browser-cef`'s `cef` feature, run by `evorch-renderer`) opens presented HTML artifacts (`.html`/`.htm`) in
-an in-app window rendered off-screen by CEF (`crates/browser-cef`, ADR 0034 B).
-Other artifacts, and every artifact when CEF cannot start, still go to the XDG
-Portal. The Nix default package includes it on x86_64-linux (see Building).
+This section covers two different things. Keep them apart:
+
+- **The current desktop preview** (next subsection): what the GUI does today.
+  The core owns the renderer helper, and the GUI shows the frames in the
+  Browser pane.
+- **The legacy in-process `CefView`** ("Isolation and the legacy `CefView`"
+  below): the egui
+  widget in `browser-cef` (`crates/browser-cef/src/view.rs`) that ran CEF
+  inside the GUI process. The product GUI no longer uses it. Its features
+  (native popups drawn over the pane, a modal for JS dialogs, copying to the
+  host clipboard) are covered only by the `interaction` test of `browser-cef`.
+  They are not features of the current desktop preview.
+
+### Current desktop preview
+
+- **Where it opens.** Open on an HTML artifact card in the conversation, or
+  Open preview in the Artifacts view, opens the artifact in the Browser pane.
+  Other artifacts open in the Artifacts view. The conversation card shows no
+  snapshot today, only the artifact's title, type and Open.
+- **Who renders it.** The core renders the page. It starts `evorch-renderer`
+  under process-guard when a preview or `inspect_artifact` first needs it
+  (see Building), and hands it the stored HTML. The GUI asks the core for a
+  renderer session and a tab (`OpenPreview`). It then receives the tab's
+  frames over the core's data plane and draws them as a texture. Every input,
+  resize and request goes through the core too.
+- **What the user can do.**
+  - Input: mouse, wheel, keys and IME are forwarded. A host paste is also
+    forwarded today, as `Input.insertText`.
+  - The page follows the size of the pane.
+  - Capture, Notices (the requests the offline policy blocked, and the dialogs
+    the page opened), and Inspect (Layout, Accessibility, DOM).
+  - At most four previews are open.
+- **JS dialogs.** The preview page is an offline artifact page with dialogs
+  suppressed: `alert` is closed, `confirm` and `prompt` are dismissed, and
+  Notices lists them. No modal is shown.
+- **When it cannot show the page.** If the renderer cannot open the page, or
+  the tab is lost (helper crash, core restart, expired reconnection grace), the
+  pane shows the reason and Open again. Nothing is sent to the XDG Portal or an
+  external application.
+- **Isolation.** The isolation is the same as below: the artifact origin,
+  request and navigation filtering, the CSP, the unreachable proxy, and WebRTC
+  removal.
+
+**Decided change (ADR 0034 and ADR 0045 §3, revised 2026-12-01; not implemented
+yet).**
+
+- The desktop preview moves to a renderer helper that the GUI owns. On Linux
+  the GUI starts it through process-guard.
+- The GUI reads the artifact's HTML from the core with the existing artifact
+  queries. After that, input, resize, frames, Capture, Notices and Inspect stay
+  between the GUI and its helper.
+- The Browser pane stays the place where the preview is shown.
+- Host pastes will no longer be forwarded to the page.
+- If CEF, the helper or its bundle is unavailable, the pane will show the reason
+  and a bounded HTML source view. The page goes to no external application, and
+  the core renderer is not used as a fallback.
+- `inspect_artifact` stays on the helper that the core owns.
+- Pre-migration figures for Open and wheel input are in
+  [renderer-measurement.md](renderer-measurement.md) §11.
+
+### Isolation and the legacy `CefView`
+
+The CEF renderer (`browser-cef`'s `cef` feature, run by `evorch-renderer`) renders presented HTML artifacts (`.html`/`.htm`)
+off-screen (`crates/browser-cef`, ADR 0034 B). The paragraphs on the user's
+pane below describe the legacy in-process `CefView` window and its Portal
+fallback. The current GUI has neither (see above). The Nix default package
+includes CEF on x86_64-linux (see Building).
 A cargo build of `evorch-renderer`, or of `browser-cef` with `--features cef`, needs the
 CEF distribution: it reads `CEF_PATH`, and downloads CEF there when the variable is
 unset (see Building). `gui` does not link CEF.
@@ -220,7 +283,8 @@ navigation is cancelled, a Content-Security-Policy is attached, the process
 proxy points at an unreachable address, and WebRTC constructors are deleted in
 each renderer. A crashed renderer is reloaded up to three times.
 
-What the user can do in the preview pane:
+What the user could do in the legacy `CefView` pane (not the current desktop
+preview):
 
 - Native popups: `<select>` dropdowns and other popup widgets are painted
   over the pane (kept inside it) and take pointer input.
@@ -241,7 +305,9 @@ In practice Chromium did not ask for a `beforeunload` dialog in this off-screen
 setup, whether the page or the browser reloaded, so the page leaves without a
 prompt. The modal is wired for when CEF does ask.
 
-Conversation cards show a snapshot of each HTML artifact. A throwaway browser
+Legacy `CefView` only: conversation cards showed a snapshot of each HTML
+artifact. The current GUI shows no snapshot on the card. ADR 0034 keeps the
+static snapshot as the card's intended design, as a separate unit of work. A throwaway browser
 renders it offline at 1024×768 DIP under the same isolation, waits for loading
 to finish and one more paint, and stores a PNG in
 `$XDG_CACHE_HOME/evorch/html-snapshots/<sha256>-v1.png`. Artifacts are
@@ -268,7 +334,8 @@ is therefore not shown to the agent.
   is checked against the artifact store as for `present`.
 - Pages: each run has one page, and at most four are open at once. A run's
   page closes when the run ends or on `close`.
-- Startup: CEF is not started with the GUI. At startup evorch only checks that
+- Startup (legacy in-process `CefView`; today the core starts
+  `evorch-renderer` on demand, see Building): CEF is not started with the GUI. At startup evorch only checks that
   the helper (`evorch-cef-helper`) exists and registers the artifact pages
   and the tool, so the tool schema does not change after startup. CEF is
   initialized on the GUI thread (which also shuts it down) when the first HTML
