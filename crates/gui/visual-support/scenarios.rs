@@ -469,6 +469,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 },
                 state: CredentialState::Missing,
                 login: None,
+                fingerprint: None,
             },
             CredentialSlot {
                 profile: "codex".into(),
@@ -476,6 +477,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 storage: keyring("codex"),
                 state: signed_in,
                 login: Some(LoginMethod::Codex),
+                fingerprint: None,
             },
             CredentialSlot {
                 profile: "claude".into(),
@@ -483,6 +485,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 storage: keyring("claude"),
                 state: signed_in,
                 login: Some(LoginMethod::Claude),
+                fingerprint: None,
             },
         ],
     }

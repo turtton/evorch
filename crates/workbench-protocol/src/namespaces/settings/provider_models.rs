@@ -49,6 +49,82 @@ pub struct ProviderModelCandidates {
     pub models: Vec<String>,
     /// The provider offered more than `models` holds.
     pub truncated: bool,
+    /// What the catalog says of each of `models`, for a provider whose catalog says more
+    /// than ids (a Codex subscription); empty otherwise. At most [`MAX_MODELS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<ModelCapabilities>,
+    /// What the whole catalog says of the account, counted before `models` was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountCapabilities>,
+}
+
+/// Whether a catalog establishes that a value can be used. `Unknown` is not a refusal:
+/// the catalog was silent, empty where emptiness proves nothing, or unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityState {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// What the catalog says of one model. Standard speed and Daybreak off are always usable and
+/// have no entry here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCapabilities {
+    /// The model id, one of `models`.
+    pub id: String,
+    /// The catalog's display name, for labels only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// At most [`MAX_EFFORTS`] reasoning efforts the model accepts, as the catalog names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    /// The `priority` service tier (fast).
+    pub fast: CapabilityState,
+    /// The `ultrafast` service tier.
+    pub ultrafast: CapabilityState,
+    pub daybreak_blue: CapabilityState,
+    pub daybreak_red: CapabilityState,
+}
+
+/// What the models of one account say, per Daybreak program: `Supported` when any model
+/// advertises it, `Unsupported` when every model lists programs and none holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountCapabilities {
+    pub daybreak_blue: CapabilityState,
+    pub daybreak_red: CapabilityState,
+}
+
+/// The most reasoning efforts one model carries.
+pub const MAX_EFFORTS: usize = 16;
+/// The longest effort name.
+pub const MAX_EFFORT_BYTES: usize = 32;
+
+impl ModelCapabilities {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line("details.id", &self.id, MAX_NAME_BYTES, false)?;
+        if let Some(name) = &self.display_name {
+            check_line("details.display_name", name, MAX_NAME_BYTES, false)?;
+        }
+        check_count(
+            "details.reasoning_efforts",
+            self.reasoning_efforts.len(),
+            MAX_EFFORTS,
+        )?;
+        for effort in self
+            .reasoning_efforts
+            .iter()
+            .chain(&self.default_reasoning_effort)
+        {
+            check_line("details.reasoning_effort", effort, MAX_EFFORT_BYTES, false)?;
+        }
+        Ok(())
+    }
 }
 
 impl ProviderModelCandidates {
@@ -58,6 +134,9 @@ impl ProviderModelCandidates {
         for model in &self.models {
             check_line("model", model, MAX_NAME_BYTES, false)?;
         }
-        Ok(())
+        check_count("details", self.details.len(), MAX_MODELS)?;
+        self.details
+            .iter()
+            .try_for_each(ModelCapabilities::validate)
     }
 }

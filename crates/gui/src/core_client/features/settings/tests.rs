@@ -1792,6 +1792,8 @@ fn candidates(
         provider: "local".into(),
         models: models.iter().map(|id| (*id).to_owned()).collect(),
         truncated,
+        details: Vec::new(),
+        account: None,
     }
 }
 
@@ -2216,4 +2218,1027 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
         settings_asked(&mut screen).is_empty(),
         "the remaining candidate needs no refetch"
     );
+}
+
+mod account {
+    use super::*;
+    use crate::core_client::features::{FeatureAction, FeatureRequest, FeatureView};
+    use workbench_protocol::handshake::Capability;
+    use workbench_protocol::namespaces::auth::{
+        AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
+        AuthResult, AuthStatus, CredentialFingerprint, CredentialSlot, CredentialState,
+        LoginMethod,
+    };
+    use workbench_protocol::namespaces::settings::{
+        AccountCapabilities, CapabilityState, FetchProviderModels, ProviderModelCandidates,
+    };
+
+    const CODEX_URL: &str = "https://chatgpt.example.test/codex";
+
+    fn codex(name: &str, base_url: &str) -> ProviderView {
+        ProviderView {
+            kind: ProviderKind::OpenaiCodex,
+            base_url: base_url.into(),
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: format!("{name}-account"),
+            },
+            ..provider(name)
+        }
+    }
+
+    fn snapshot_reply(providers: Vec<ProviderView>) -> FeatureReply {
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+            SettingsSnapshot {
+                revision: revision('a'),
+                applied_revision: Some(revision('a')),
+                apply_failure: None,
+                document: DOCUMENT.into(),
+                providers,
+                problem: None,
+                provider_templates: provider_templates(),
+            },
+        )))))
+    }
+
+    fn loaded_with(providers: Vec<ProviderView>) -> Harness<'static, Screen> {
+        let mut screen = screen(Box::<SettingsFeature>::default(), None);
+        let first = asked(&mut screen);
+        answer(&mut screen, first[0].tag, snapshot_reply(providers));
+        screen.set_size(egui::vec2(1100.0, 1700.0));
+        screen
+    }
+
+    /// The credential of `profile` as the core reads it: signed in (a fingerprint and an
+    /// expiry), or nothing stored.
+    fn signed_in(profile: &str, fingerprint: u64, expires_at_unix: u64) -> CredentialSlot {
+        CredentialSlot {
+            state: CredentialState::Present {
+                expires_at_unix: Some(expires_at_unix),
+            },
+            fingerprint: Some(CredentialFingerprint(fingerprint)),
+            ..signed_out(profile)
+        }
+    }
+
+    fn signed_out(profile: &str) -> CredentialSlot {
+        CredentialSlot {
+            profile: profile.into(),
+            kind: ProviderKind::OpenaiCodex,
+            storage: codex(profile, CODEX_URL).credential,
+            state: CredentialState::Missing,
+            login: Some(LoginMethod::Codex),
+            fingerprint: None,
+        }
+    }
+
+    fn status(slots: Vec<CredentialSlot>) -> FeatureReply {
+        FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+            revision: Revision(1),
+            slots,
+        }))))
+    }
+
+    /// Answers what the screen asks the core until it asks no more: the settings (`providers`),
+    /// the providers read again for the credentials, and the credential status (`status`).
+    /// Returns everything else it asked.
+    fn answer_core(
+        screen: &mut Harness<'static, Screen>,
+        providers: &[ProviderView],
+        status: &FeatureReply,
+    ) -> Vec<FeatureAction> {
+        let mut others = Vec::new();
+        for _ in 0..8 {
+            let sent = asked(screen);
+            if sent.is_empty() {
+                break;
+            }
+            for action in sent {
+                match &action.request {
+                    FeatureRequest::Query(Query::Settings(
+                        SettingsQuery::GetSettingsSnapshot {},
+                    )) => answer(screen, action.tag, snapshot_reply(providers.to_vec())),
+                    FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                        answer(screen, action.tag, status.clone());
+                    }
+                    FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(
+                        refresh,
+                    ))) => answer(
+                        screen,
+                        action.tag,
+                        auth_reply(auth_view(
+                            &refresh.operation_id,
+                            AuthOperationKind::RefreshStatus,
+                            OperationState::Ready,
+                        )),
+                    ),
+                    _ => others.push(action),
+                }
+            }
+        }
+        others
+    }
+
+    fn auth_view(
+        id: &OperationId,
+        kind: AuthOperationKind,
+        state: OperationState,
+    ) -> AuthOperationView {
+        AuthOperationView {
+            operation: OperationView {
+                operation_id: id.clone(),
+                state,
+                revision: Revision(1),
+                result: None,
+            },
+            kind,
+            profile: Some("work".into()),
+            message: None,
+        }
+    }
+
+    fn auth_reply(view: AuthOperationView) -> FeatureReply {
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+            AuthResult::Operation(view),
+        ))))
+    }
+
+    fn fetches_in(actions: &[FeatureAction]) -> Vec<(u64, FetchProviderModels)> {
+        actions
+            .iter()
+            .filter_map(|action| match &action.request {
+                FeatureRequest::Command(Command::Settings(
+                    SettingsCommand::FetchProviderModels(fetch),
+                )) => Some((action.tag, fetch.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fetches(screen: &mut Harness<'static, Screen>) -> Vec<(u64, FetchProviderModels)> {
+        fetches_in(&asked(screen))
+    }
+
+    fn settings<'a>(screen: &'a mut Harness<'static, Screen>) -> &'a mut SettingsFeature {
+        screen
+            .state_mut()
+            .feature
+            .as_settings_mut()
+            .expect("the settings feature")
+    }
+
+    /// Opens Providers over `providers` and answers the core with the credential `status`.
+    /// Returns the account reads asked, answered as pending.
+    fn open_settled(
+        screen: &mut Harness<'static, Screen>,
+        providers: &[ProviderView],
+        status: &FeatureReply,
+    ) -> Vec<FetchProviderModels> {
+        settings(screen).open_modal(SettingsTab::Providers);
+        screen.run_steps(4);
+        let sent = fetches_in(&answer_core(screen, providers, status));
+        for (tag, fetch) in &sent {
+            pending(screen, *tag, fetch);
+        }
+        sent.into_iter().map(|(_, fetch)| fetch).collect()
+    }
+
+    fn close(screen: &mut Harness<'static, Screen>) {
+        settings(screen).close_modal();
+        screen.run_steps(4);
+    }
+
+    /// The core announces a new credential status, and it is read as `reply`. Returns the
+    /// account reads asked after it, answered as pending.
+    fn status_changes(
+        screen: &mut Harness<'static, Screen>,
+        providers: &[ProviderView],
+        reply: &FeatureReply,
+    ) -> Vec<FetchProviderModels> {
+        screen
+            .state_mut()
+            .feature
+            .event(&UiEvent::Auth(AuthEvent::CredentialStatusChanged {
+                revision: Revision(2),
+            }));
+        let sent = fetches_in(&answer_core(screen, providers, reply));
+        for (tag, fetch) in &sent {
+            pending(screen, *tag, fetch);
+        }
+        sent.into_iter().map(|(_, fetch)| fetch).collect()
+    }
+
+    fn pending(screen: &mut Harness<'static, Screen>, tag: u64, fetch: &FetchProviderModels) {
+        answer(
+            screen,
+            tag,
+            command_reply(view(
+                &fetch.operation_id,
+                SettingsOperationKind::FetchProviderModels,
+                OperationState::Pending,
+            )),
+        );
+    }
+
+    fn ended(screen: &mut Harness<'static, Screen>, id: &OperationId, state: OperationState) {
+        let mut ended = view(id, SettingsOperationKind::FetchProviderModels, state);
+        ended.message = Some("the provider answered HTTP 502".into());
+        screen.state_mut().feature.event(&completed(ended));
+        screen.run_steps(2);
+    }
+
+    fn failed(screen: &mut Harness<'static, Screen>, id: &OperationId) {
+        ended(
+            screen,
+            id,
+            OperationState::Failed {
+                code: ErrorCode::Internal,
+            },
+        );
+    }
+
+    /// Answers the read of what finished fetch `id` found.
+    fn read_found(
+        screen: &mut Harness<'static, Screen>,
+        id: &OperationId,
+        account: Option<AccountCapabilities>,
+    ) {
+        let reads: Vec<_> = settings_asked(screen)
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    query_of(action),
+                    Query::Settings(SettingsQuery::GetProviderModels { operation_id }) if operation_id == id
+                )
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "the result is read once");
+        answer(
+            screen,
+            reads[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
+                ProviderModelCandidates {
+                    account,
+                    ..candidates(id, &["gpt-5-codex"], false)
+                },
+            )))),
+        );
+    }
+
+    /// The read `id` ended and found `blue` and `red`.
+    fn answered(
+        screen: &mut Harness<'static, Screen>,
+        id: &OperationId,
+        blue: CapabilityState,
+        red: CapabilityState,
+    ) {
+        ended(screen, id, OperationState::Ready);
+        read_found(screen, id, account_of(blue, red));
+    }
+
+    fn no_model_read(screen: &mut Harness<'static, Screen>) -> bool {
+        settings_asked(screen).iter().all(|action| {
+            !matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetProviderModels { .. }))
+            )
+        })
+    }
+
+    /// Runs `f` with the context a feature gets while it renders, as the headless screen builds it.
+    fn with_context(
+        screen: &mut Screen,
+        f: impl FnOnce(&mut dyn crate::core_client::features::Feature, &mut FeatureContext<'_>),
+    ) {
+        let capabilities = [Capability::Queries, Capability::Commands];
+        let view = FeatureView {
+            connected: true,
+            capabilities: &capabilities,
+            cache: &screen.cache,
+            selection: &screen.selection,
+        };
+        let mut ctx = FeatureContext {
+            data: &mut crate::core_client::features::data::DataInbox::default(),
+            feature: screen.feature.id(),
+            view,
+            frame: &mut screen.frame,
+        };
+        f(screen.feature.as_mut(), &mut ctx);
+    }
+
+    fn account_of(blue: CapabilityState, red: CapabilityState) -> Option<AccountCapabilities> {
+        Some(AccountCapabilities {
+            daybreak_blue: blue,
+            daybreak_red: red,
+        })
+    }
+
+    fn work() -> Vec<ProviderView> {
+        vec![codex("work", CODEX_URL)]
+    }
+
+    // Given: a saved Codex provider whose credential the core holds
+    // When: its ACCOUNT is opened and the screen is drawn again and again
+    // Then: the core is asked for its models once, by provider name and revision only
+    #[test]
+    fn opening_the_account_of_a_codex_provider_reads_its_models_once() {
+        let mut screen = loaded_with(work());
+        let sent = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].provider, "work");
+        assert_eq!(sent[0].expected_revision, revision('a'));
+        screen.get_by_label_contains("Reading the account's models");
+        screen.run_steps(8);
+        assert!(
+            fetches(&mut screen).is_empty(),
+            "drawing does not ask again"
+        );
+    }
+
+    // Given: Providers just opened, so the credential status is being read again
+    // When: the screen is drawn before that status is in, or the core has not read the
+    //       credential store yet
+    // Then: nothing is asked and no earlier answer is shown; the status that settles it asks
+    //       once
+    #[test]
+    fn nothing_is_asked_or_shown_while_the_credential_is_unsettled() {
+        let mut screen = loaded_with(work());
+        let first = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        );
+        answered(
+            &mut screen,
+            &first[0].operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        screen.get_by_label("Daybreak Blue: Available");
+        close(&mut screen);
+
+        settings(&mut screen).open_modal(SettingsTab::Providers);
+        screen.run_steps(6);
+        screen.get_by_label_contains("Checking the sign-in");
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+
+        let unread = CredentialSlot {
+            state: CredentialState::Unknown,
+            ..signed_out("work")
+        };
+        let others = answer_core(&mut screen, &work(), &status(vec![unread]));
+        assert!(
+            fetches_in(&others).is_empty(),
+            "nothing before the status is in, nor for a slot the core has not read"
+        );
+        screen.get_by_label_contains("Checking the sign-in");
+
+        let sent = status_changes(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 2, 100)]),
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+    }
+
+    // Given: providers that are not a Codex subscription
+    // When: Providers is opened
+    // Then: nothing is asked for their account
+    #[test]
+    fn other_providers_have_no_account_read() {
+        let mut screen = loaded('a');
+        screen.set_size(egui::vec2(1100.0, 1700.0));
+        let sent = open_settled(&mut screen, &[provider("local")], &status(vec![]));
+        assert!(sent.is_empty());
+        assert!(screen.query_by_label_contains("Daybreak").is_none());
+    }
+
+    // Given: the account's read ended
+    // Then: each program says what the core counted, Blue and Red apart; a core that
+    //       sent no summary reads as unknown
+    #[test]
+    fn each_daybreak_program_shows_what_the_account_offers() {
+        for (account, blue, red) in [
+            (
+                account_of(CapabilityState::Supported, CapabilityState::Unsupported),
+                "Available",
+                "Not offered",
+            ),
+            (
+                account_of(CapabilityState::Unknown, CapabilityState::Supported),
+                "Unknown",
+                "Available",
+            ),
+            (None, "Unknown", "Unknown"),
+        ] {
+            let mut screen = loaded_with(work());
+            let fetch = open_settled(
+                &mut screen,
+                &work(),
+                &status(vec![signed_in("work", 1, 100)]),
+            )
+            .remove(0);
+            ended(&mut screen, &fetch.operation_id, OperationState::Ready);
+            read_found(&mut screen, &fetch.operation_id, account);
+            screen.get_by_label(&format!("Daybreak Blue: {blue}"));
+            screen.get_by_label(&format!("Daybreak Red: {red}"));
+            screen.run_steps(6);
+            assert!(fetches(&mut screen).is_empty());
+        }
+    }
+
+    // Given: the read failed
+    // Then: the failure is shown, drawing does not repeat it, and Retry asks once more
+    #[test]
+    fn a_failed_read_is_repeated_only_by_retry() {
+        let mut screen = loaded_with(work());
+        let fetch = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        failed(&mut screen, &fetch.operation_id);
+        screen.get_by_label_contains("could not be read: the provider answered HTTP 502");
+        screen.run_steps(8);
+        assert!(
+            fetches(&mut screen).is_empty(),
+            "a failure is not repeated by drawing"
+        );
+
+        screen.get_by_label("Retry reading Daybreak access").click();
+        let again = fetches(&mut screen);
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0].1.operation_id, fetch.operation_id);
+        screen.get_by_label_contains("Reading the account's models");
+    }
+
+    // Given: a read in flight
+    // When: the saved connection of the provider changes
+    // Then: it is read again for the new connection, and the answer to the old one is dropped
+    #[test]
+    fn a_changed_connection_drops_the_old_answer_and_reads_again() {
+        let mut screen = loaded_with(work());
+        let old = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+
+        read_snapshot(
+            &mut screen,
+            'b',
+            vec![codex("work", "https://other.example.test/codex")],
+            None,
+        );
+        let (tag, new) = fetches(&mut screen).remove(0);
+        assert_eq!(new.expected_revision, revision('b'));
+        pending(&mut screen, tag, &new);
+
+        ended(&mut screen, &old.operation_id, OperationState::Ready);
+        assert!(no_model_read(&mut screen), "the replaced read is not read");
+        screen.get_by_label_contains("Reading the account's models");
+
+        answered(
+            &mut screen,
+            &new.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        screen.get_by_label("Daybreak Blue: Available");
+    }
+
+    // Given: a connection that does not change
+    // When: the model-list panel is used for the same provider
+    // Then: the account card keeps its own answer
+    #[test]
+    fn the_model_list_panel_and_the_account_do_not_take_each_others_answers() {
+        let mut screen = loaded_with(work());
+        let account = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+
+        screen.get_by_label("Fetch models").click();
+        let (tag, panel) = fetches(&mut screen).remove(0);
+        pending(&mut screen, tag, &panel);
+        assert_ne!(panel.operation_id, account.operation_id);
+
+        ended(&mut screen, &panel.operation_id, OperationState::Ready);
+        read_found(&mut screen, &panel.operation_id, None);
+        screen.get_by_label_contains("1 available");
+        screen.get_by_label_contains("Reading the account's models");
+
+        answered(
+            &mut screen,
+            &account.operation_id,
+            CapabilityState::Unsupported,
+            CapabilityState::Unsupported,
+        );
+        screen.get_by_label("Daybreak Blue: Not offered");
+        screen.get_by_label_contains("1 available");
+    }
+
+    // Given: a read in flight for the account of a saved provider
+    // When: another client signs in again to that profile: only a new fingerprint tells, the
+    //       state and the expiry read the same
+    // Then: the account is read again once, and the late answer of the old read is not shown
+    #[test]
+    fn a_sign_in_elsewhere_reads_again_and_does_not_show_the_old_answer() {
+        let mut screen = loaded_with(work());
+        let old = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        let new = status_changes(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 2, 100)]),
+        );
+        assert_eq!(new.len(), 1);
+        assert_ne!(new[0].operation_id, old.operation_id);
+
+        ended(&mut screen, &old.operation_id, OperationState::Ready);
+        assert!(no_model_read(&mut screen), "the replaced read is not read");
+        screen.get_by_label_contains("Reading the account's models");
+
+        answered(
+            &mut screen,
+            &new[0].operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Unsupported,
+        );
+        screen.get_by_label("Daybreak Blue: Available");
+        assert!(fetches(&mut screen).is_empty());
+    }
+
+    // Given: a read in flight
+    // When: another client signs in, and the read's answer arrives while the new status is
+    //       being read
+    // Then: nothing is shown or asked until that status is in; then the answer, which was made
+    //       with the earlier credential, is not shown and the account is read once
+    #[test]
+    fn an_answer_that_arrives_while_the_status_is_read_is_not_taken_for_the_new_credential() {
+        let mut screen = loaded_with(work());
+        let old = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        status_changed(&mut screen);
+        let status_query = asked(&mut screen)
+            .into_iter()
+            .find(|action| {
+                matches!(
+                    &action.request,
+                    FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {}))
+                )
+            })
+            .expect("the new status is read");
+        answered(
+            &mut screen,
+            &old.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+        screen.get_by_label_contains("Checking the sign-in");
+        assert!(fetches(&mut screen).is_empty());
+
+        answer(
+            &mut screen,
+            status_query.tag,
+            status(vec![signed_in("work", 2, 100)]),
+        );
+        let sent = fetches(&mut screen);
+        assert_eq!(sent.len(), 1);
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+    }
+
+    // Given: an answer for the account that is shown
+    // When: another client signs in again to that profile
+    // Then: the old answer is no longer shown and the account is read again
+    #[test]
+    fn a_sign_in_elsewhere_replaces_a_shown_answer() {
+        let mut screen = loaded_with(work());
+        let old = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &old.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        screen.get_by_label("Daybreak Blue: Available");
+
+        let sent = status_changes(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 2, 100)]),
+        );
+        assert_eq!(sent.len(), 1, "read again");
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+        screen.get_by_label_contains("Reading the account's models");
+    }
+
+    // Given: a shown answer
+    // When: the status changes with a new expiry but the same credential fingerprint
+    // Then: nothing is asked and the answer stays
+    #[test]
+    fn a_new_expiry_of_the_same_credential_reads_nothing() {
+        let mut screen = loaded_with(work());
+        let read = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        let sent = status_changes(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 900)]),
+        );
+        assert!(sent.is_empty());
+        screen.get_by_label("Daybreak Blue: Available");
+    }
+
+    // Given: the read failed
+    // When: the settings are closed and opened again, the connection and credential unchanged
+    // Then: nothing is asked and the failure is still shown; only Retry asks
+    #[test]
+    fn a_failed_read_survives_closing_and_opening_the_settings() {
+        let mut screen = loaded_with(work());
+        let signed = status(vec![signed_in("work", 1, 100)]);
+        let fetch = open_settled(&mut screen, &work(), &signed).remove(0);
+        failed(&mut screen, &fetch.operation_id);
+        close(&mut screen);
+        assert!(
+            open_settled(&mut screen, &work(), &signed).is_empty(),
+            "no read without Retry"
+        );
+        screen.get_by_label_contains("could not be read");
+        screen.get_by_label("Retry reading Daybreak access").click();
+        assert_eq!(fetches(&mut screen).len(), 1);
+    }
+
+    // Given: a read in flight when the settings are closed
+    // When: it fails while they are closed, and they are opened again with the same
+    //       connection and credential
+    // Then: the failure is shown and nothing is asked until Retry
+    #[test]
+    fn a_read_that_fails_after_the_settings_closed_keeps_its_failure() {
+        let mut screen = loaded_with(work());
+        let signed = status(vec![signed_in("work", 1, 100)]);
+        let fetch = open_settled(&mut screen, &work(), &signed).remove(0);
+        close(&mut screen);
+        failed(&mut screen, &fetch.operation_id);
+        assert!(
+            open_settled(&mut screen, &work(), &signed).is_empty(),
+            "no read without Retry"
+        );
+        screen.get_by_label_contains("could not be read: the provider answered HTTP 502");
+        screen.get_by_label("Retry reading Daybreak access").click();
+        assert_eq!(fetches(&mut screen).len(), 1);
+    }
+
+    // Given: a read in flight when the settings are closed
+    // When: it succeeds while they are closed, and they are opened again
+    // Then: its answer is shown and nothing is asked
+    #[test]
+    fn a_read_that_succeeds_after_the_settings_closed_is_shown_on_opening() {
+        let mut screen = loaded_with(work());
+        let signed = status(vec![signed_in("work", 1, 100)]);
+        let fetch = open_settled(&mut screen, &work(), &signed).remove(0);
+        close(&mut screen);
+        answered(
+            &mut screen,
+            &fetch.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Unsupported,
+        );
+        assert!(open_settled(&mut screen, &work(), &signed).is_empty());
+        screen.get_by_label("Daybreak Blue: Available");
+    }
+
+    /// A read that failed for a profile not signed in, then the settings closed and the core
+    /// restarted (this screen reconnects).
+    fn failed_then_reconnected() -> Harness<'static, Screen> {
+        let mut screen = loaded_with(work());
+        let fetch = open_settled(&mut screen, &work(), &status(vec![signed_out("work")])).remove(0);
+        failed(&mut screen, &fetch.operation_id);
+        close(&mut screen);
+        screen.state_mut().feature.reset();
+        assert!(fetches_in(&answer_core(&mut screen, &work(), &status(vec![]))).is_empty());
+        screen
+    }
+
+    // Given: a read that failed while the profile was not signed in, the settings closed and a
+    //        reconnect to a restarted core
+    // When: another client signs in, and ACCOUNT is opened again
+    // Then: the old failure is not shown and the account is read once
+    #[test]
+    fn a_sign_in_elsewhere_after_a_reconnect_reads_again() {
+        let mut screen = failed_then_reconnected();
+        let sent = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(
+            screen
+                .query_by_label_contains("could not be read")
+                .is_none()
+        );
+        screen.get_by_label_contains("Reading the account's models");
+    }
+
+    // Given: the same, but nobody signed in
+    // When: ACCOUNT is opened again
+    // Then: the failure is still shown and nothing is asked until Retry
+    #[test]
+    fn a_reconnect_without_a_new_sign_in_keeps_the_failure() {
+        let mut screen = failed_then_reconnected();
+        assert!(open_settled(&mut screen, &work(), &status(vec![signed_out("work")])).is_empty());
+        screen.get_by_label_contains("could not be read");
+    }
+
+    // Given: a shown answer for a signed-in profile
+    // When: the screen reconnects and the core holds the same credential
+    // Then: the answer is shown again and nothing is asked
+    #[test]
+    fn a_reconnect_with_the_same_credential_reads_nothing() {
+        let mut screen = loaded_with(work());
+        let signed = status(vec![signed_in("work", 1, 100)]);
+        let read = open_settled(&mut screen, &work(), &signed).remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        screen.state_mut().feature.reset();
+        assert!(fetches_in(&answer_core(&mut screen, &work(), &signed)).is_empty());
+        screen.get_by_label("Daybreak Blue: Available");
+    }
+
+    /// Signs `work` in from this screen and returns the login's operation, its end not seen.
+    fn sign_in_here(screen: &mut Harness<'static, Screen>) -> OperationId {
+        screen.get_by_label("Sign in to Codex").click();
+        let sent = asked(screen);
+        let start = sent
+            .iter()
+            .find_map(|action| match &action.request {
+                FeatureRequest::Command(Command::Auth(AuthCommand::StartLogin(start))) => {
+                    Some((action.tag, start.operation_id.clone()))
+                }
+                _ => None,
+            })
+            .expect("the login starts");
+        answer(
+            screen,
+            start.0,
+            auth_reply(auth_view(
+                &start.1,
+                AuthOperationKind::Login,
+                OperationState::Pending,
+            )),
+        );
+        // The login's page is asked for and not answered: what is tested is its end.
+        let _ = asked(screen);
+        start.1
+    }
+
+    fn login_ended(screen: &mut Harness<'static, Screen>, id: &OperationId) {
+        screen
+            .state_mut()
+            .feature
+            .event(&UiEvent::Auth(AuthEvent::AuthOperationCompleted {
+                operation: auth_view(id, AuthOperationKind::Login, OperationState::Ready),
+            }));
+    }
+
+    fn status_changed(screen: &mut Harness<'static, Screen>) {
+        screen
+            .state_mut()
+            .feature
+            .event(&UiEvent::Auth(AuthEvent::CredentialStatusChanged {
+                revision: Revision(2),
+            }));
+    }
+
+    // Given: a profile signed in from this screen, whose read failed while it was signed out
+    // When: the login's end, the status change and the status reply arrive in either order,
+    //       with the screen drawn between them
+    // Then: the account is read exactly once
+    #[test]
+    fn a_sign_in_here_is_read_once_whatever_the_order_of_its_notices() {
+        for login_first in [true, false] {
+            let mut screen = loaded_with(work());
+            let fetch =
+                open_settled(&mut screen, &work(), &status(vec![signed_out("work")])).remove(0);
+            failed(&mut screen, &fetch.operation_id);
+            let login = sign_in_here(&mut screen);
+            let new = status(vec![signed_in("work", 1, 100)]);
+            let mut sent = Vec::new();
+            if login_first {
+                login_ended(&mut screen, &login);
+                screen.run_steps(2);
+                status_changed(&mut screen);
+                sent.extend(fetches_in(&answer_core(&mut screen, &work(), &new)));
+            } else {
+                status_changed(&mut screen);
+                sent.extend(fetches_in(&answer_core(&mut screen, &work(), &new)));
+                login_ended(&mut screen, &login);
+                sent.extend(fetches_in(&answer_core(&mut screen, &work(), &new)));
+            }
+            screen.run_steps(6);
+            sent.extend(fetches(&mut screen));
+            assert_eq!(sent.len(), 1, "login first: {login_first}");
+        }
+    }
+
+    // Given: two saved Codex providers, the read of the first failed
+    // When: the second is chosen, then the first again
+    // Then: each is read once; the first's failure is shown again without a new read
+    #[test]
+    fn going_back_to_a_provider_does_not_read_it_again() {
+        let providers = vec![codex("home", CODEX_URL), codex("work", CODEX_URL)];
+        let signed = status(vec![signed_in("home", 1, 100), signed_in("work", 2, 100)]);
+        let mut screen = loaded_with(providers.clone());
+        let first = open_settled(&mut screen, &providers, &signed);
+        assert_eq!(first.len(), 1);
+        let shown = first[0].provider.clone();
+        let other = if shown == "home" { "work" } else { "home" };
+        failed(&mut screen, &first[0].operation_id);
+
+        screen.get_by_role_and_label(Role::Button, other).click();
+        screen.run_steps(4);
+        let second = fetches(&mut screen);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1.provider, other);
+
+        screen.get_by_role_and_label(Role::Button, &shown).click();
+        screen.run_steps(4);
+        assert!(fetches(&mut screen).is_empty());
+        screen.get_by_label_contains("could not be read");
+    }
+
+    // Given: a shown answer for a saved Codex provider
+    // When: another client saves the provider with another credential reference, and the
+    //       credential status follows it only once the core reads the providers again
+    // Then: nothing is asked with the credential of the old reference; the core is asked to
+    //       read the providers again, and the account is read once, with the new credential
+    #[test]
+    fn a_credential_reference_changed_elsewhere_is_read_once_after_the_status_follows() {
+        let mut screen = loaded_with(work());
+        let read = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        let moved = vec![ProviderView {
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "moved-account".into(),
+            },
+            ..codex("work", CODEX_URL)
+        }];
+        let followed = status(vec![CredentialSlot {
+            storage: moved[0].credential.clone(),
+            ..signed_in("work", 2, 100)
+        }]);
+        read_snapshot(&mut screen, 'b', moved.clone(), None);
+        let first = asked(&mut screen);
+        assert!(
+            fetches_in(&first).is_empty(),
+            "nothing with the old credential"
+        );
+        assert!(
+            first.iter().any(|action| matches!(
+                &action.request,
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(_)))
+            )),
+            "the core reads the providers again: {first:?}"
+        );
+        // Put back what was asked, to be answered as the core does.
+        screen.state_mut().frame.actions.extend(first);
+        let mut reads = fetches_in(&answer_core(&mut screen, &moved, &followed)).len();
+        reads += status_changes(&mut screen, &moved, &followed).len();
+        assert_eq!(reads, 1);
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+    }
+
+    // Given: a card shown through a sequence of changes
+    // Then: the reads asked are the changes of (connection, credential) while it is shown,
+    //       counting the first, plus each Retry; nothing else (a new expiry, a reconnect, a
+    //       close and open, a status read again) asks
+    #[test]
+    fn reads_are_the_changes_of_connection_and_credential_plus_retries() {
+        let other = vec![codex("work", "https://other.example.test/codex")];
+        let fingerprint = |n| status(vec![signed_in("work", n, 100)]);
+        let mut changes = 0;
+        let mut retries = 0;
+        let mut reads = 0;
+        let mut screen = loaded_with(work());
+
+        let sent = open_settled(&mut screen, &work(), &fingerprint(1));
+        changes += 1;
+        reads += sent.len();
+        answered(
+            &mut screen,
+            &sent[0].operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+
+        reads += status_changes(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 900)]),
+        )
+        .len();
+        reads += status_changes(&mut screen, &work(), &fingerprint(1)).len();
+
+        let sent = status_changes(&mut screen, &work(), &fingerprint(2));
+        changes += 1;
+        reads += sent.len();
+
+        screen.state_mut().feature.reset();
+        reads += fetches_in(&answer_core(&mut screen, &work(), &fingerprint(2))).len();
+        close(&mut screen);
+        reads += open_settled(&mut screen, &work(), &fingerprint(2)).len();
+
+        screen.get_by_label("Retry reading Daybreak access").click();
+        retries += 1;
+        let sent = fetches(&mut screen);
+        reads += sent.len();
+        for (tag, fetch) in &sent {
+            pending(&mut screen, *tag, fetch);
+        }
+
+        read_snapshot(&mut screen, 'b', other.clone(), None);
+        changes += 1;
+        reads += fetches(&mut screen).len();
+
+        reads += status_changes(&mut screen, &other, &fingerprint(2)).len();
+        assert_eq!(reads, changes + retries);
+        assert_eq!(reads, 4);
+    }
+
+    // Given: the screen of Routing or a picker, which draws no ACCOUNT card
+    // When: it asks for the account of a saved Codex provider whose credential is settled
+    // Then: the same command goes out once, and a later ask for the same connection joins it
+    #[test]
+    fn a_request_without_drawing_the_card_uses_the_same_path_and_joins() {
+        let providers = vec![codex("home", CODEX_URL), codex("work", CODEX_URL)];
+        let signed = status(vec![signed_in("home", 1, 100), signed_in("work", 2, 100)]);
+        let mut screen = loaded_with(providers.clone());
+        let shown = open_settled(&mut screen, &providers, &signed);
+        let other = if shown[0].provider == "home" {
+            "work"
+        } else {
+            "home"
+        };
+        let view = codex(other, CODEX_URL);
+        for _ in 0..2 {
+            with_context(screen.state_mut(), |feature, ctx| {
+                feature
+                    .as_settings_mut()
+                    .expect("the settings feature")
+                    .request_account_capabilities(ctx, &revision('a'), &view);
+            });
+        }
+        let sent = fetches(&mut screen);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1.provider, other);
+    }
 }

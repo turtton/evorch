@@ -351,6 +351,20 @@ pub fn samples() -> AreaSamples {
                 provider: "work".into(),
                 models: vec!["model-a".into(), "model-b".into()],
                 truncated: true,
+                details: vec![ModelCapabilities {
+                    id: "model-a".into(),
+                    display_name: Some("Model A".into()),
+                    reasoning_efforts: vec!["low".into(), "high".into()],
+                    default_reasoning_effort: Some("low".into()),
+                    fast: CapabilityState::Supported,
+                    ultrafast: CapabilityState::Unsupported,
+                    daybreak_blue: CapabilityState::Unknown,
+                    daybreak_red: CapabilityState::Unknown,
+                }],
+                account: Some(AccountCapabilities {
+                    daybreak_blue: CapabilityState::Supported,
+                    daybreak_red: CapabilityState::Unsupported,
+                }),
             })),
             QueryReply::Settings(SettingsReply::Operations {
                 operations: vec![

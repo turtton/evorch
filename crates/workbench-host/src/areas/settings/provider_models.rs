@@ -11,7 +11,11 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use workbench_protocol::{
     ids::OperationId,
     limits::MAX_NAME_BYTES,
-    namespaces::settings::{MAX_MODELS, ProviderModelCandidates},
+    namespaces::settings::{
+        AccountCapabilities, CapabilityState, MAX_MODELS, ModelCapabilities,
+        ProviderModelCandidates,
+        provider_models::{MAX_EFFORT_BYTES, MAX_EFFORTS},
+    },
 };
 
 /// The longest a fetch may take before it ends as failed.
@@ -26,7 +30,20 @@ pub enum FetchFailure {
     Failed(String),
 }
 
-pub type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<String>, FetchFailure>> + Send>>;
+/// What a provider offered: ids, and for a provider whose catalog says more, the catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedModels {
+    pub ids: Vec<String>,
+    pub catalog: Option<Vec<providers::CodexModelInfo>>,
+}
+
+impl From<Vec<String>> for FetchedModels {
+    fn from(ids: Vec<String>) -> Self {
+        Self { ids, catalog: None }
+    }
+}
+
+pub type FetchFuture = Pin<Box<dyn Future<Output = Result<FetchedModels, FetchFailure>> + Send>>;
 
 /// Ask the provider `name` (as the saved file holds it) for its model ids.
 pub type ModelFetcher =
@@ -68,7 +85,7 @@ async fn fetch(
     name: &str,
     profile: &config::ProviderProfileConfig,
     credentials: &Arc<dyn sandbox::CredentialStore>,
-) -> Result<Vec<String>, FetchFailure> {
+) -> Result<FetchedModels, FetchFailure> {
     let composed = routing::compose_provider(
         name,
         profile,
@@ -86,9 +103,18 @@ async fn fetch(
         }
         _ => failed("the provider could not be set up"),
     })?;
-    let listed = match composed.client.list_models(&composed.auth).await {
-        Ok(Some(models)) => Ok(models),
-        Ok(None) => providers::list_models(&composed.profile.base_url, &composed.auth).await,
+    let listed = match composed.client.list_model_catalog(&composed.auth).await {
+        Ok(Some(catalog)) => Ok(FetchedModels {
+            ids: catalog.iter().map(|model| model.slug.clone()).collect(),
+            catalog: Some(catalog),
+        }),
+        Ok(None) => match composed.client.list_models(&composed.auth).await {
+            Ok(Some(models)) => Ok(models.into()),
+            Ok(None) => providers::list_models(&composed.profile.base_url, &composed.auth)
+                .await
+                .map(Into::into),
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     listed.map_err(|error| match error {
@@ -119,15 +145,77 @@ pub(super) fn bound(models: Vec<String>) -> (Vec<String>, bool) {
 pub(super) fn candidates(
     operation_id: OperationId,
     provider: String,
-    models: Vec<String>,
+    fetched: FetchedModels,
 ) -> ProviderModelCandidates {
-    let (models, truncated) = bound(models);
+    let FetchedModels { ids, catalog } = fetched;
+    let (models, truncated) = bound(ids);
+    let (details, account) = match &catalog {
+        Some(catalog) => (details_of(catalog, &models), Some(account_of(catalog))),
+        None => (Vec::new(), None),
+    };
     ProviderModelCandidates {
         operation_id,
         provider,
         models,
         truncated,
+        details,
+        account,
     }
+}
+
+fn state_of(support: providers::CatalogSupport) -> CapabilityState {
+    match support {
+        providers::CatalogSupport::Supported => CapabilityState::Supported,
+        providers::CatalogSupport::Unsupported => CapabilityState::Unsupported,
+        providers::CatalogSupport::Unknown => CapabilityState::Unknown,
+    }
+}
+
+/// Counted over the whole catalog: a model the list hides or cuts still counts.
+fn account_of(catalog: &[providers::CodexModelInfo]) -> AccountCapabilities {
+    let state = |program| state_of(providers::account_daybreak_support(catalog, program));
+    AccountCapabilities {
+        daybreak_blue: state(providers::DaybreakProgram::Blue),
+        daybreak_red: state(providers::DaybreakProgram::Red),
+    }
+}
+
+/// One entry per offered id, with bounded labels and efforts.
+fn details_of(catalog: &[providers::CodexModelInfo], offered: &[String]) -> Vec<ModelCapabilities> {
+    let bounded = |text: &str, limit: usize| {
+        let text = text.trim();
+        (!text.is_empty() && text.len() <= limit && !text.contains(char::is_control))
+            .then(|| text.to_owned())
+    };
+    offered
+        .iter()
+        .filter_map(|id| {
+            let info = catalog.iter().find(|info| info.slug.trim() == id)?;
+            let tier = |tier| state_of(info.service_tier_support(tier));
+            let program = |program| state_of(info.daybreak_support(program));
+            Some(ModelCapabilities {
+                id: id.clone(),
+                display_name: info
+                    .display_name
+                    .as_deref()
+                    .and_then(|name| bounded(name, MAX_NAME_BYTES)),
+                reasoning_efforts: info
+                    .display_reasoning_levels
+                    .iter()
+                    .filter_map(|effort| bounded(effort, MAX_EFFORT_BYTES))
+                    .take(MAX_EFFORTS)
+                    .collect(),
+                default_reasoning_effort: info
+                    .display_default_reasoning_level
+                    .as_deref()
+                    .and_then(|effort| bounded(effort, MAX_EFFORT_BYTES)),
+                fast: tier(providers::SERVICE_TIER_PRIORITY),
+                ultrafast: tier(providers::SERVICE_TIER_ULTRAFAST),
+                daybreak_blue: program(providers::DaybreakProgram::Blue),
+                daybreak_red: program(providers::DaybreakProgram::Red),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -211,6 +299,180 @@ mod tests {
             expected_failure("the provider answered HTTP 502"),
             "the wire failure uses the status, not the provider body"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_candidates_carry_capabilities_and_count_the_account_before_the_cut() {
+        let server = MockServer::start().await;
+        let mut models: Vec<serde_json::Value> = (0..MAX_MODELS + 2)
+            .map(|i| serde_json::json!({"slug": format!("m{i:04}")}))
+            .collect();
+        models[0] = serde_json::json!({
+            "slug": "m0000", "display_name": " GPT Zero ",
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+            "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
+            "available_access_programs": {"cyber": ["standard", "daybreak_blue"]}
+        });
+        models[1] = serde_json::json!({
+            "slug": "m0001", "service_tiers": [],
+            "available_access_programs": {"cyber": ["standard"]}
+        });
+        // Past the cut, and hidden: only the account summary can see it.
+        let last = models.len() - 1;
+        models[last] = serde_json::json!({
+            "slug": "zz-hidden", "visibility": "hide",
+            "available_access_programs": {"cyber": ["daybreak_red"]}
+        });
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "models": models })),
+            )
+            .mount(&server)
+            .await;
+        let catalog = providers::list_codex_models_with_cache(
+            &providers::CodexCatalogCache::new(),
+            &server.uri(),
+            &providers::ProviderAuth::new("token"),
+            "account",
+        )
+        .await
+        .unwrap();
+        let ids = catalog.iter().map(|model| model.slug.clone()).collect();
+
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "codex".into(),
+            FetchedModels {
+                ids,
+                catalog: Some(catalog),
+            },
+        );
+
+        assert!(found.truncated);
+        assert!(!found.models.contains(&"zz-hidden".to_owned()));
+        assert_eq!(found.details.len(), MAX_MODELS);
+        let zero = &found.details[0];
+        assert_eq!(zero.display_name.as_deref(), Some("GPT Zero"));
+        assert_eq!(zero.reasoning_efforts, ["low", "high"]);
+        assert_eq!(zero.default_reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            (zero.fast, zero.ultrafast),
+            (CapabilityState::Supported, CapabilityState::Supported)
+        );
+        assert_eq!(
+            (zero.daybreak_blue, zero.daybreak_red),
+            (CapabilityState::Supported, CapabilityState::Unsupported)
+        );
+        let one = &found.details[1];
+        assert_eq!(
+            (one.fast, one.daybreak_blue),
+            (CapabilityState::Unsupported, CapabilityState::Unsupported),
+            "an advertised empty tier list is a refusal"
+        );
+        assert_eq!(
+            found.account,
+            Some(AccountCapabilities {
+                daybreak_blue: CapabilityState::Supported,
+                daybreak_red: CapabilityState::Supported,
+            }),
+            "counted over the whole catalog, hidden and cut models included"
+        );
+    }
+
+    async fn read_catalog(
+        models: serde_json::Value,
+        bearer: &str,
+    ) -> Vec<providers::CodexModelInfo> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "models": models })),
+            )
+            .mount(&server)
+            .await;
+        providers::list_codex_models_with_cache(
+            &providers::CodexCatalogCache::new(),
+            &server.uri(),
+            &providers::ProviderAuth::new(bearer),
+            "account",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_model_hidden_from_the_list_but_inside_the_bound_still_counts_for_the_account() {
+        let catalog = read_catalog(
+            serde_json::json!([
+                {"slug": "shown", "available_access_programs": {"cyber": ["daybreak_blue"]}},
+                {"slug": "hidden", "visibility": "hide",
+                 "available_access_programs": {"cyber": ["daybreak_red"]}},
+            ]),
+            "token",
+        )
+        .await;
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "codex".into(),
+            FetchedModels {
+                ids: vec!["shown".into()],
+                catalog: Some(catalog),
+            },
+        );
+        assert!(!found.truncated);
+        assert_eq!(found.details.len(), 1);
+        assert_eq!(
+            found.account,
+            Some(AccountCapabilities {
+                daybreak_blue: CapabilityState::Supported,
+                daybreak_red: CapabilityState::Supported,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_echoed_credential_does_not_reach_the_candidates() {
+        // Built at run time from parts: a value shaped like a real key never sits in the source.
+        let bearer = ["synthetic", "bearer", "5b80d4"].join("-");
+        let catalog = read_catalog(
+            serde_json::json!([{
+                "slug": "echo", "display_name": format!("Echo {bearer}"),
+                "default_reasoning_level": bearer,
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": bearer}],
+            }]),
+            &bearer,
+        )
+        .await;
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "codex".into(),
+            FetchedModels {
+                ids: vec!["echo".into()],
+                catalog: Some(catalog),
+            },
+        );
+        let detail = &found.details[0];
+        assert_eq!(detail.display_name, None);
+        assert_eq!(detail.default_reasoning_effort, None);
+        assert_eq!(detail.reasoning_efforts, ["low"]);
+        assert!(
+            !serde_json::to_string(&found).unwrap().contains(&bearer),
+            "no field of the candidates holds the credential"
+        );
+    }
+
+    #[test]
+    fn a_provider_without_a_catalog_has_no_capabilities_or_account() {
+        let found = candidates(
+            OperationId::new("op").unwrap(),
+            "plain".into(),
+            vec!["b".to_owned(), "a".to_owned()].into(),
+        );
+        assert_eq!(found.models, ["a", "b"]);
+        assert!(found.details.is_empty() && found.account.is_none());
     }
 
     #[test]

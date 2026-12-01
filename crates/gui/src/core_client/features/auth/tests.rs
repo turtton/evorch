@@ -34,6 +34,7 @@ fn slot(
         storage,
         state,
         login,
+        fingerprint: None,
     }
 }
 
@@ -864,6 +865,7 @@ fn a_sign_in_expiry_reads_as_time_left_in_the_account_card() {
             expires_at_unix: Some(at),
         },
         login: Some(login),
+        fingerprint: None,
     };
     let mut screen = opened(
         SettingsFeature::with_clock(|| NOW),
@@ -939,6 +941,7 @@ fn an_unreadable_credential_store_is_not_shown_as_a_sign_in() {
                 storage: keyring("claude"),
                 state: CredentialState::Unavailable,
                 login: Some(LoginMethod::Claude),
+                fingerprint: None,
             }],
         })))),
     );
@@ -1660,4 +1663,87 @@ fn a_status_asked_before_the_latest_refresh_does_not_allow_a_deletion() {
     );
     settle(&mut screen, &status_reply());
     assert!(!is_disabled(&screen, "Remove key"));
+}
+
+// Given: a credential status that names the fingerprint of a profile's credential
+// Then: the credential is settled only while that status is current (read after the latest
+//       refresh, no newer one announced or being read), the core has read the slot, and the
+//       slot is read from the place the saved provider names; a
+//       profile past the listed slots has no credential to tell apart
+#[test]
+fn a_credential_is_settled_only_by_a_current_status() {
+    let fingerprint = Some(CredentialFingerprint(7));
+    let mut auth = AuthFeature::default();
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Unsettled
+    );
+    auth.status = Some(AuthStatus {
+        revision: Revision(1),
+        slots: vec![
+            CredentialSlot {
+                fingerprint,
+                ..slot(
+                    "work",
+                    keyring("work"),
+                    CredentialState::Present {
+                        expires_at_unix: None,
+                    },
+                    None,
+                )
+            },
+            slot("unread", keyring("unread"), CredentialState::Unknown, None),
+        ],
+    });
+    let current = |auth: &mut AuthFeature| {
+        auth.trusted = true;
+        auth.status_stale = false;
+        auth.status_in_flight = false;
+    };
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Unsettled,
+        "not trusted"
+    );
+    current(&mut auth);
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Settled(fingerprint)
+    );
+    assert_eq!(
+        auth.credential_of("unread", &keyring("unread")),
+        CredentialNow::Unsettled
+    );
+    assert_eq!(
+        auth.credential_of("absent", &keyring("absent")),
+        CredentialNow::Settled(None)
+    );
+    assert_eq!(
+        auth.credential_of("work", &keyring("moved")),
+        CredentialNow::Unsettled,
+        "the status reads the slot from another place"
+    );
+    assert!(auth.storage_moved("work", &keyring("moved")));
+    assert!(!auth.storage_moved("work", &keyring("work")));
+
+    auth.status_stale = true;
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Unsettled,
+        "stale"
+    );
+    current(&mut auth);
+    auth.status_in_flight = true;
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Unsettled,
+        "being read"
+    );
+    current(&mut auth);
+    auth.distrust();
+    assert_eq!(
+        auth.credential_of("work", &keyring("work")),
+        CredentialNow::Unsettled,
+        "distrusted"
+    );
 }

@@ -34,9 +34,10 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::auth::{
         AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
-        AuthResult, AuthStatus, CancelLogin, CredentialSlot, CredentialState, DeleteCredential,
-        LoginInputOutcome, LoginInputRejection, LoginMethod, LoginPhase, LoginView,
-        RefreshCredentials, SaveApiKey, SecretValue, StartLogin, SubmitLoginInput,
+        AuthResult, AuthStatus, CancelLogin, CredentialFingerprint, CredentialSlot,
+        CredentialState, DeleteCredential, LoginInputOutcome, LoginInputRejection, LoginMethod,
+        LoginPhase, LoginView, RefreshCredentials, SaveApiKey, SecretValue, StartLogin,
+        SubmitLoginInput,
     },
     namespaces::settings::CredentialRef,
     operation::{CancelReason, OperationState, OperationView},
@@ -74,6 +75,15 @@ struct Session {
 
 /// The first tag of the auth controller; the settings' own tags stay below it.
 pub(super) const TAG_BASE: u64 = 1 << 32;
+
+/// What [`AuthFeature::credential_of`] can say of a profile's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialNow {
+    /// Not known yet, or a newer status is on its way.
+    Unsettled,
+    /// The core's fingerprint of the stored credential; none when nothing is stored.
+    Settled(Option<CredentialFingerprint>),
+}
 
 pub struct AuthFeature {
     next_tag: u64,
@@ -380,6 +390,36 @@ impl AuthFeature {
             (self.now)(),
         );
         (summary.tone.color(), summary.text, summary.tone == Tone::Ok)
+    }
+
+    /// Which credential the core holds for `profile` now, or `Unsettled` while that is not
+    /// known: the status has not been read since the core read the saved providers again (the
+    /// screen distrusts it on opening, on a save and on a reconnect), a newer status was
+    /// announced or is being read, the core has not read the slot yet, or the slot is read
+    /// from another place than `storage` (the saved reference changed and the status does not
+    /// follow it yet). It is the same value whichever client changed the credential and however
+    /// many notices told of it, so a caller compares it with the one it asked with and counts
+    /// nothing.
+    pub(super) fn credential_of(&self, profile: &str, storage: &CredentialRef) -> CredentialNow {
+        if !self.trusted || self.status_stale || self.status_in_flight {
+            return CredentialNow::Unsettled;
+        }
+        match self.slot(profile) {
+            Some(slot) if slot.state == CredentialState::Unknown || slot.storage != *storage => {
+                CredentialNow::Unsettled
+            }
+            Some(slot) => CredentialNow::Settled(slot.fingerprint),
+            // Past the slots a status lists: no credential the core tells apart.
+            None => CredentialNow::Settled(None),
+        }
+    }
+
+    /// Whether a status that is relied on reads `profile` from another place than `storage`.
+    pub(super) fn storage_moved(&self, profile: &str, storage: &CredentialRef) -> bool {
+        self.trusted
+            && self
+                .slot(profile)
+                .is_some_and(|slot| slot.storage != *storage)
     }
 
     /// Forget a question about deleting a credential.

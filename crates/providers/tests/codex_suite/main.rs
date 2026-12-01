@@ -8,6 +8,7 @@
 #![allow(clippy::duplicate_mod)]
 
 mod codex_browser_oauth_contract;
+mod codex_catalog_capabilities;
 mod codex_compaction;
 mod codex_contract;
 mod codex_empty_deltas;

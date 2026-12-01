@@ -42,6 +42,7 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
+mod account_capabilities;
 mod config_file;
 mod feature_options;
 mod modal;
@@ -155,6 +156,9 @@ pub struct SettingsFeature {
     /// The model fetch of the provider being edited, and the fetches whose result is to be read.
     fetch: Option<Fetch>,
     read_models: Vec<OperationId>,
+    /// The reads of what the accounts of saved Codex providers are offered, by profile. They
+    /// outlive the modal and a reconnect; whether one is shown is decided when it is drawn.
+    accounts: account_capabilities::AccountProbes,
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
@@ -193,6 +197,7 @@ impl Default for SettingsFeature {
             selected: None,
             login_after_save: None,
             fetch: None,
+            accounts: BTreeMap::new(),
             read_models: Vec::new(),
             auth: AuthFeature::default(),
             modal: None,
@@ -616,6 +621,15 @@ impl SettingsFeature {
         if let Some(modal) = &mut self.modal {
             modal.follow(&snapshot);
         }
+        // A Codex provider's credential reference changed elsewhere while the credential status
+        // still names the old one: the core is asked to read the providers again, and until
+        // then the ACCOUNT of that provider is not settled (`credential_of` compares both).
+        if snapshot.providers.iter().any(|view| {
+            view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
+                && self.auth.storage_moved(&view.name, &view.credential)
+        }) {
+            self.auth.distrust();
+        }
         self.ensure_selection(Some(&snapshot), true);
         self.snapshot = Some(snapshot);
     }
@@ -708,6 +722,7 @@ impl Feature for SettingsFeature {
         self.snapshot_in_flight = false;
         self.stale = true;
         self.read_models.clear();
+        self.account_reset();
         if let Some(fetch) = &mut self.fetch {
             fetch.phase = model_fetch::FetchPhase::Failed(
                 "The connection to the core was reset. Fetch again.".into(),
