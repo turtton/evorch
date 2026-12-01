@@ -19,7 +19,9 @@ pub(crate) async fn resume_wait(
     match &payload.kind {
         WaitKind::Runs | WaitKind::Events => {
             let mut input = payload.input.clone();
-            super::drop_ignored_arguments("wait", &mut input);
+            if let Err(reason) = super::drop_ignored_arguments("wait", &mut input) {
+                return vec![(wait.tool_call_id.clone(), error(reason))];
+            }
             let result = super::runs::waiting::wait(state, runtime, input).await;
             vec![(wait.tool_call_id.clone(), result)]
         }

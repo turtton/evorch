@@ -79,7 +79,7 @@ mod tests {
     use serde_json::json;
 
     fn normalized(name: &str, mut input: Value) -> Value {
-        drop_ignored_arguments(name, &mut input);
+        drop_ignored_arguments(name, &mut input).expect("arguments normalize");
         input
     }
 
@@ -184,25 +184,31 @@ mod tests {
     }
 
     #[test]
-    fn wait_accepts_empty_run_id_beside_run_ids_and_still_rejects_bad_values() {
+    fn wait_combines_and_deduplicates_targets_before_schema_validation() {
         let validator = jsonschema::validator_for(&tool_spec("wait").input_schema).unwrap();
         let accepted = normalized(
             "wait",
-            json!({"run_id":"","run_ids":["run-1"],"mode":"all"}),
+            json!({"run_id":"run-1","run_ids":["run-2","run-1","run-2"],"mode":"all"}),
         );
-        assert_eq!(accepted, json!({"run_ids":["run-1"],"mode":"all"}));
+        assert_eq!(accepted, json!({"run_ids":["run-1","run-2"],"mode":"all"}));
         assert!(validator.is_valid(&accepted));
+        let (runs, _, legacy) = crate::meta::wait_contract(&accepted).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(!legacy);
+
         let targetless = normalized("wait", json!({"run_id":"","run_ids":[],"mode":"all"}));
         assert_eq!(targetless, json!({}));
-        let (runs, _, legacy) =
-            crate::meta::wait_contract(&json!({"run_id":"","run_ids":["run-1"]})).unwrap();
-        assert_eq!(runs.len(), 1);
-        assert!(!legacy);
+
+        let too_many = json!({
+            "run_id":"run-9",
+            "run_ids":["run-1","run-2","run-3","run-4","run-5","run-6","run-7","run-8"]
+        });
+        let error = crate::meta::wait_contract(&too_many).unwrap_err();
+        assert!(error.contains("run_id") && error.contains("run_ids") && error.contains("8"));
+
         for input in [
-            json!({"run_id":"run-1","run_ids":["run-2"],"mode":""}),
             json!({"run_id":"not-a-run"}),
             json!({"run_id":"","unknown":""}),
-            json!({"run_id":"","run_ids":["run-1","run-1"]}),
             json!({"run_id":"","mode":"some"}),
         ] {
             let executable = normalized("wait", input.clone());

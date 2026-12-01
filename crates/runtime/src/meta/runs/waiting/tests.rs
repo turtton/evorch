@@ -148,9 +148,7 @@ fn wait_schema_and_argument_validation_agree() {
     for input in [
         json!({"mode":"some"}),
         json!({"mode":"all","unknown":true}),
-        json!({"run_id":"run-1","run_ids":["run-2"]}),
         json!({"run_ids":[]}),
-        json!({"run_ids":["run-1","run-1"]}),
         // A wait has no deadline; the agent loop drops a legacy timeout_ms
         // before validation, so it never reaches the schema or the handler.
         json!({"run_id":"run-1","timeout_ms":600000}),
@@ -169,6 +167,17 @@ fn wait_schema_and_argument_validation_agree() {
 }
 
 #[test]
+fn durable_contract_rejects_schema_invalid_normalized_wait_input() {
+    let input = json!({"run_id":"run-2","run_ids":["run-3"],"mode":null});
+    let mut normalized = input.clone();
+    drop_ignored_arguments("wait", &mut normalized).unwrap();
+    let validator =
+        jsonschema::validator_for(&crate::meta::tool_spec("wait").input_schema).unwrap();
+    assert!(!validator.is_valid(&normalized));
+    assert!(durable_contract(&input).is_err());
+}
+
+#[test]
 fn targetless_modes_normalize_without_hiding_invalid_arguments() {
     for input in [json!({}), json!({"mode":"any"}), json!({"mode":"all"})] {
         let original = input.clone();
@@ -180,18 +189,17 @@ fn targetless_modes_normalize_without_hiding_invalid_arguments() {
             (vec![], crate::quiesce::DurableWaitMode::Any, false)
         );
         let mut executable = input.clone();
-        drop_ignored_arguments("wait", &mut executable);
+        drop_ignored_arguments("wait", &mut executable).unwrap();
         assert_eq!(executable, json!({}));
         assert_eq!(input, original);
     }
     for input in [
         json!({"mode":"bad"}),
         json!({"run_id":null,"mode":"all"}),
-        json!({"run_id":"run-1","run_ids":["run-2"],"mode":"all"}),
         json!({"unknown":true,"mode":"all"}),
     ] {
         let mut executable = input.clone();
-        drop_ignored_arguments("wait", &mut executable);
+        drop_ignored_arguments("wait", &mut executable).unwrap();
         if input.get("unknown").is_some() {
             assert!(executable.get("unknown").is_some());
         } else {
@@ -202,7 +210,7 @@ fn targetless_modes_normalize_without_hiding_invalid_arguments() {
         assert!(!validator.is_valid(&executable));
     }
     let mut explicit = json!({"run_ids":["run-1"],"mode":"all","timeout_ms":42});
-    drop_ignored_arguments("wait", &mut explicit);
+    drop_ignored_arguments("wait", &mut explicit).unwrap();
     assert_eq!(explicit, json!({"run_ids":["run-1"],"mode":"all"}));
 }
 
