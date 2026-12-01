@@ -712,6 +712,11 @@ the budget window does not allow starts again: only an opened session or manual
 Reconnect does. Planned restarts still wait for their successor first. A
 compatibility mismatch is retried connect-only so an externally updated core can
 recover; this can add handshake info/warn logs every 30 seconds until repaired.
+A core that answers the post-loss probe Ready with an epoch its endpoint record does
+not hold yet (the core rewrites the record just after its projection invalidates) is
+alive, not missing: the GUI asks again connect-only on the same pace without spending
+an automatic attempt, never attaches on the mismatch, and logs
+`event="endpoint-record-behind"` with both epochs.
 The footer has no permanent Reconnect button: right-click its connection status.
 Failure details are hover-only, retained through retries and cleared when a
 session opens. Commands are never replayed; only uncertain receipts are queried.

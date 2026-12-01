@@ -41,6 +41,18 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(false).0
+}
+
+/// A world whose core directory is held the way a running core holds it: its lifetime
+/// lock is taken, so a launcher never finds the core dead and starts none, and the
+/// endpoint record is the owner's to write (`Instance::publish`, once a socket exists).
+fn owned_world() -> (World, core_instance::Instance) {
+    let (world, owner) = world_with(true);
+    (world, owner.unwrap())
+}
+
+fn world_with(owned: bool) -> (World, Option<core_instance::Instance>) {
     let config = tempfile::tempdir().unwrap();
     let sockets = tempfile::Builder::new()
         .prefix("ga")
@@ -51,7 +63,16 @@ fn world() -> World {
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();
-    let socket = std::fs::canonicalize(sockets.path()).unwrap().join("s");
+    let owner = owned.then(|| {
+        let identity = core_instance::ConfigIdentity::new(config.path()).unwrap();
+        let launch = core_instance::LaunchGuard::acquire(&identity).unwrap();
+        core_instance::Instance::acquire(&launch, &std::fs::canonicalize(sockets.path()).unwrap())
+            .unwrap()
+    });
+    let socket = owner.as_ref().map_or_else(
+        || std::fs::canonicalize(sockets.path()).unwrap().join("s"),
+        |owner| owner.socket.clone(),
+    );
     let marker = std::fs::canonicalize(sockets.path())
         .unwrap()
         .join("core-was-started");
@@ -67,14 +88,17 @@ fn world() -> World {
         .unwrap()
         .identity()
         .to_owned();
-    World {
-        config,
-        _sockets: sockets,
-        socket,
-        marker,
-        binary,
-        identity,
-    }
+    (
+        World {
+            config,
+            _sockets: sockets,
+            socket,
+            marker,
+            binary,
+            identity,
+        },
+        owner,
+    )
 }
 
 fn capabilities() -> Vec<Capability> {
@@ -453,6 +477,14 @@ impl std::io::Write for Log {
 }
 
 impl Log {
+    fn count(&self, needle: &str) -> usize {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
     fn resync_lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
@@ -1484,4 +1516,99 @@ async fn a_refused_page_is_read_again_in_place_unless_a_restart_is_announced_and
         gui.actor.await.unwrap();
         core.stop();
     }
+}
+
+/// A core of epoch 7 whose connection is then lost while it is already at epoch 8, with
+/// its endpoint record still at 7: what a client sees in the moment between a projection
+/// invalidating and the core rewriting its record. The owner of the config directory
+/// is the test's, so it alone decides when the record catches up.
+async fn connected_then_lost_while_the_record_lags(
+    world: &World,
+    owner: &core_instance::Instance,
+) -> (Gui, Log, FakeCore) {
+    let first = world.core(7);
+    owner.publish(7).unwrap();
+    let (gui, log) = Gui::start_logged(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    let second = world.core(8);
+    first.disconnect_clients();
+    until_logged(&log, |log| {
+        log.count("endpoint record has not caught up") > 0
+    })
+    .await;
+    (gui, log, second)
+}
+
+fn crashes(world: &World) -> u32 {
+    let config = core_instance::ConfigIdentity::new(world.config.path()).unwrap();
+    core_launcher::CrashBudget::recent_crashes(config.config_dir()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_whose_record_lags_is_asked_again_connect_only_and_joined_once_it_agrees() {
+    let (world, owner) = owned_world();
+    let (gui, log, core) = connected_then_lost_while_the_record_lags(&world, &owner).await;
+    // The core answered, so it is alive: not a crash to start over, and no automatic
+    // attempt of the allowance is spent on it.
+    assert_eq!(log.count("no running core answered"), 0);
+    assert_eq!(log.count("automatic reconnect attempt"), 0);
+    assert_eq!(starts(&world), 0);
+    assert_eq!(crashes(&world), 0);
+    assert!(!gui.shared.lock().unwrap().connected);
+    // The record catches up, with the same core at the same epoch.
+    owner.publish(8).unwrap();
+    gui.until(|s| Gui::epoch(s) == Some(8)).await;
+    assert_eq!(log.count("automatic reconnect attempt"), 0);
+    assert_eq!(starts(&world), 0);
+    assert_eq!(crashes(&world), 0);
+    assert!(core.commands().is_empty());
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_never_catches_up_attaches_nothing_and_a_reconnect_or_a_stop_is_heard() {
+    let (world, owner) = owned_world();
+    let (gui, log, core) = connected_then_lost_while_the_record_lags(&world, &owner).await;
+    {
+        let shared = gui.shared.lock().unwrap();
+        assert!(!shared.connected, "a mismatched hint is never attached to");
+        assert!(shared.status.contains("not ready to be joined"));
+    }
+    assert_eq!(log.count("automatic reconnect attempt"), 0);
+    // A person's reconnect is taken at once, and joins the core when its record agrees.
+    gui.actions.send(Action::Reconnect).await.unwrap();
+    owner.publish(8).unwrap();
+    gui.until(|s| Gui::epoch(s) == Some(8)).await;
+    assert_eq!(log.count("automatic reconnect attempt"), 0);
+    assert_eq!(starts(&world), 0);
+    assert_eq!(crashes(&world), 0);
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_is_heard_while_a_lagging_record_is_waited_for() {
+    let (world, owner) = owned_world();
+    let (gui, _log, core) = connected_then_lost_while_the_record_lags(&world, &owner).await;
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    assert_eq!(starts(&world), 0);
+    assert_eq!(crashes(&world), 0);
+    core.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_that_goes_away_while_its_record_lags_is_decided_as_before() {
+    let (world, owner) = owned_world();
+    let (gui, log, core) = connected_then_lost_while_the_record_lags(&world, &owner).await;
+    core.stop_by_ref();
+    // Nothing answers any more: the existing decision for a possibly dead core is made,
+    // which takes one automatic attempt of the allowance.
+    until_logged(&log, |log| log.count("automatic reconnect attempt") == 1).await;
+    assert_eq!(log.count("no running core answered"), 1);
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
 }

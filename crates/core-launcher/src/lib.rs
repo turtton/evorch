@@ -121,6 +121,19 @@ pub struct ConnectedCore {
     pub endpoint: PathBuf,
 }
 
+/// What [`Launcher::probe_existing`] found.
+pub enum Probe {
+    /// A core of this configuration answered, and the endpoint record agrees with it.
+    Connected(ConnectedCore),
+    /// Nothing listens, or the owner went away during the handshake.
+    NoCore,
+    /// A core of this configuration answered Ready, but the epoch in its endpoint record
+    /// is not the one in its hello. The core rewrites the record a moment after the
+    /// projection invalidates, so this is a live core that is not attachable yet, not a
+    /// missing one. Nothing was attached.
+    EpochMismatch { recorded: u64, hello: u64 },
+}
+
 pub struct Launcher {
     config: ConfigIdentity,
     binary: CoreBinary,
@@ -193,7 +206,16 @@ impl Launcher {
         &self,
         within: Duration,
     ) -> Result<Option<ConnectedCore>, LaunchError> {
-        tokio::time::timeout(within, self.connect())
+        Ok(match self.probe_existing(within).await? {
+            Probe::Connected(connected) => Some(connected),
+            Probe::NoCore | Probe::EpochMismatch { .. } => None,
+        })
+    }
+    /// [`Self::connect_existing`] that tells a core whose endpoint record has not caught
+    /// up (see [`Probe::EpochMismatch`]) from no core at all. Never starts a core, takes
+    /// no launch guard and touches no crash budget.
+    pub async fn probe_existing(&self, within: Duration) -> Result<Probe, LaunchError> {
+        tokio::time::timeout(within, self.probe())
             .await
             .map_err(|_| LaunchError::NotReady)?
     }
@@ -212,6 +234,12 @@ impl Launcher {
             .map_err(|_| LaunchError::NotReady)?
     }
     async fn connect(&self) -> Result<Option<ConnectedCore>, LaunchError> {
+        Ok(match self.probe().await? {
+            Probe::Connected(connected) => Some(connected),
+            Probe::NoCore | Probe::EpochMismatch { .. } => None,
+        })
+    }
+    async fn probe(&self) -> Result<Probe, LaunchError> {
         let mut candidates = Vec::new();
         if let Some(record) = self.config.read_record()? {
             candidates.push((record.socket, Some(record.epoch)));
@@ -234,7 +262,9 @@ impl Launcher {
                 Ok(client) => client,
                 // The owner can exit after accept, before replying to hello.
                 // Reenter launch arbitration and reread discovery under it.
-                Err(ClientError::Transport(TransportError::Disconnected)) => return Ok(None),
+                Err(ClientError::Transport(TransportError::Disconnected)) => {
+                    return Ok(Probe::NoCore);
+                }
                 Err(ClientError::HandshakeRejected(r))
                     if matches!(
                         r.reason,
@@ -272,17 +302,20 @@ impl Launcher {
                     "epoch or core state mismatch".into(),
                 ));
             }
-            if epoch.is_some_and(|e| e != hello.instance_epoch.0) {
+            if let Some(recorded) = epoch.filter(|e| *e != hello.instance_epoch.0) {
                 // The record may predate this connection. Never attach using a
                 // mismatched hint; reread it after acquiring launch instead.
-                return Ok(None);
+                return Ok(Probe::EpochMismatch {
+                    recorded,
+                    hello: hello.instance_epoch.0,
+                });
             }
-            return Ok(Some(ConnectedCore {
+            return Ok(Probe::Connected(ConnectedCore {
                 client,
                 endpoint: socket,
             }));
         }
-        Ok(None)
+        Ok(Probe::NoCore)
     }
     /// Sockets left by a core that died without dropping its `Instance`.
     /// Only meaningful while the launch guard is held and the lifetime lock is

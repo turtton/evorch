@@ -143,6 +143,17 @@ pub fn reconnecting_live(delay: Duration) -> String {
     }
 }
 
+pub fn awaiting_endpoint_record(delay: Duration) -> String {
+    if delay.is_zero() {
+        "The core is running but not ready to be joined yet. Checking again…".into()
+    } else {
+        format!(
+            "The core is running but not ready to be joined yet. Checking again in {} s…",
+            delay.as_secs().max(1)
+        )
+    }
+}
+
 pub fn gave_up() -> String {
     "Automatic core starts are paused. Waiting for a running core…".into()
 }

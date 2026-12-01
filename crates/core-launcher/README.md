@@ -172,5 +172,6 @@ belong to D and 5a, not this package's fixture.
 
 - core は正常終了（signal・idle exit・管理 stop）のとき、接続を閉じる前に各 subscription へ `CoreShuttingDown` を送り切る（待ちは2秒で打ち切る）。GUI actor は、その通知も予定 restart の証拠もなく接続が閉じた場合（異常切断）に限り、窓（5分）あたり最大3回まで `connect_or_start` を自動で呼ぶ。起動してよいかは上記の共有予算が決める。正常終了の通知後・予算超過・台帳異常・version不一致のあとは自動では何もせず、理由を表示して人の「再接続」だけを受け付ける。予定restartの後継待ちは connect-only で、予算を消費しない。
 - 稼働中coreが version / identity / capability で拒否した場合は `LaunchError::Incompatible`（coreは停止しない）。
+- 異常切断のあとの connect-only probe（`Launcher::probe_existing`）は、Ready な hello の epoch が endpoint record の epoch と食い違う場合を `Probe::EpochMismatch { recorded, hello }` として返し、無応答（`Probe::NoCore`）と区別する。core は projection の invalidate の少し後に record を書き直すので、これは「生きているがまだ attach できない core」で、不一致のまま attach はしない。`connect_existing` は従来どおりどちらも `None`。GUI actor はこの場合だけ自動試行枠を使わず、connect-only のまま既存の待機間隔（即時、1, 2, 4… 最大30秒）で再 probe する。record が同じ socket・同じ epoch で追いつけば通常どおり接続し、core が実際に消えていれば従来の死亡判定（上記の自動試行枠と共有予算）に戻る。
 - CLI は core を失ったら自分の invocation を失敗（exit 1）で終え、再接続も再送もしない。予算拒否は `CliError::StartRefused`、非互換は `CliError::Incompatible` として区別して表示する。
 - 実行中のCLI invocation は idle-exit を止め、status に `cli_invocation` として現れる。
