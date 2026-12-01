@@ -27,7 +27,7 @@ pub mod restart;
 mod subscription;
 mod transport;
 
-pub use client::{ClientConfig, ConnectionState, WorkbenchClient};
+pub use client::{ClientConfig, ConnectionState, StopUpdate, WorkbenchClient};
 pub use error::{ClientError, TransportError};
 pub use subscription::{Subscription, SubscriptionEnd};
 pub use transport::{FrameSink, FrameSource, Transport, UnixSink, UnixSource, UnixTransport};

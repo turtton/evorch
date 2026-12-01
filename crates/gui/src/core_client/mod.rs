@@ -5,6 +5,7 @@ mod attention;
 pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
+mod clean_stop;
 mod composing;
 mod disconnect_log;
 mod find;
@@ -71,6 +72,7 @@ enum TranscriptCut {
 
 #[derive(Default)]
 pub struct Shared {
+    clean_stop: clean_stop::Panel,
     pub cache: cache::Cache,
     /// The last displayable cut, owned separately while a replacement transcript loads.
     pub previous_transcript: Option<cache::Cache>,
@@ -1398,6 +1400,11 @@ impl CoreClientScreen {
                 effect,
             );
         }
+        let connected = shared.connected;
+        let projection = shared.projection;
+        shared
+            .clean_stop
+            .show(ui.ctx(), connected, projection, &self.actions);
         let shared_state: &mut Shared = &mut shared;
         shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
@@ -1673,6 +1680,7 @@ fn apply_effect(
             shell::Effect::Status(status) => shared.status = status,
             // The screen opens its own theme picker; nothing shared changes.
             shell::Effect::ThemeSettings => {}
+            shell::Effect::CleanStop => shared.clean_stop.open(),
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ModelSettings(tab)) => {
                 if let Some(settings) = shared.features.settings_mut() {

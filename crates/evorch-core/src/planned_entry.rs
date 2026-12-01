@@ -91,7 +91,8 @@ pub fn run(
         );
         evorch_core::admin_composition::install(
             &evorch_core::admin_composition::Inputs::new(&host, &backend)
-                .with_finalization(lifecycle.finalization(), &exit),
+                .with_finalization(lifecycle.finalization(), &exit)
+                .with_stop(lifecycle.stop_handle()),
         );
         let outcome = lifecycle
             .run_owned_with_web(&mut host, backend.clone(), listener, server, signals, &exit)

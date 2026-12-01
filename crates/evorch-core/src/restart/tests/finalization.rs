@@ -82,10 +82,22 @@ async fn atomic_capture_owns_sealed_rejects_both_stop_entries_and_never_grants_e
     let observation = core.wait_sealed(id).await.unwrap();
     let another = core.wait_sealed(id).await.unwrap();
     let tx = transaction(&host);
+    #[cfg(target_os = "linux")]
+    let clean_stop = super::clean_stop::metadata(&host);
     core.start_finalization_without_target(id, &mut host, tx)
         .unwrap();
     // No await: the memory boundary and Capturing are one synchronous action.
     assert_eq!(core.snapshot().phase, RestartPhase::Capturing);
+    #[cfg(target_os = "linux")]
+    {
+        use crate::restart::clean_stop::CleanStopOrigin;
+        assert!(core.clean_stop_status().1);
+        assert!(
+            core.request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, clean_stop)
+                .is_err()
+        );
+        assert!(core.clean_stop_status().0.is_none());
+    }
     assert!(observation.validate(&host.runtime).is_err());
     assert!(another.validate(&host.runtime).is_err());
     assert!(matches!(

@@ -9,7 +9,15 @@ use storage::recovery::restart::{
     clean_stop::{GenuineSeal, SealCommit},
 };
 use tokio::time::Instant;
+use workbench_host::admin::StopTerminalReader;
 use workbench_host::bootstrap::planned_exit::CleanStopExit;
+use workbench_protocol::{
+    namespaces::lifecycle::{
+        AdminId,
+        restart::{StopObservation, StopTerminal, StopTerminalReason},
+    },
+    wire::{InstanceEpoch, Revision},
+};
 
 const NATURAL_WAIT: Duration = Duration::from_secs(45);
 const SEAL_BUDGET: Duration = Duration::from_secs(75);
@@ -29,9 +37,18 @@ pub struct CleanStop {
 }
 
 struct Operation {
+    id: AdminId,
     accepted: Instant,
-    end_natural: watch::Sender<bool>,
+    natural_open: std::sync::Mutex<bool>,
+    end_natural: watch::Sender<Option<NaturalInterrupt>>,
     phase: watch::Sender<CleanStopProgress>,
+    terminal: watch::Sender<Option<StopTerminal>>,
+}
+
+#[derive(Clone, Copy)]
+enum NaturalInterrupt {
+    Signal,
+    Public,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,9 +76,13 @@ impl CleanStop {
     fn new(accepted: Instant, signal_count: u64) -> Self {
         Self {
             operation: Arc::new(Operation {
+                id: AdminId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is an admin ID"),
                 accepted,
-                end_natural: watch::channel(signal_count > 1).0,
+                natural_open: std::sync::Mutex::new(signal_count <= 1),
+                end_natural: watch::channel((signal_count > 1).then_some(NaturalInterrupt::Signal))
+                    .0,
                 phase: watch::channel(CleanStopProgress::NaturalWait).0,
+                terminal: watch::channel(None).0,
             }),
         }
     }
@@ -71,8 +92,50 @@ impl CleanStop {
     /// natural wait, whether the original request was internal or signal.
     pub fn observe_signals(&self, count: u64) {
         if count > 0 {
-            self.operation.end_natural.send_replace(true);
+            let mut open = self.operation.natural_open.lock().unwrap();
+            if *open {
+                *open = false;
+                self.operation
+                    .end_natural
+                    .send_replace(Some(NaturalInterrupt::Signal));
+            }
         }
+    }
+
+    fn end_natural(&self) {
+        *self.operation.natural_open.lock().unwrap() = false;
+    }
+
+    pub(crate) fn observation(&self, epoch: InstanceEpoch) -> Option<StopObservation> {
+        self.with_natural(|| StopObservation {
+            stop_id: self.operation.id.clone(),
+            connection_epoch: epoch,
+        })
+    }
+
+    pub(crate) fn with_natural<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let open = self.operation.natural_open.lock().unwrap();
+        (*open && Instant::now() < self.operation.accepted + NATURAL_WAIT).then(f)
+    }
+
+    pub(crate) fn finish_natural(&self, observed: &StopObservation, epoch: InstanceEpoch) -> bool {
+        let mut open = self.operation.natural_open.lock().unwrap();
+        if !*open
+            || Instant::now() >= self.operation.accepted + NATURAL_WAIT
+            || observed.stop_id != self.operation.id
+            || observed.connection_epoch != epoch
+        {
+            return false;
+        }
+        *open = false;
+        self.operation
+            .end_natural
+            .send_replace(Some(NaturalInterrupt::Public));
+        true
+    }
+
+    pub(crate) fn terminal(&self) -> StopTerminalReader {
+        self.operation.terminal.subscribe()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<CleanStopProgress> {
@@ -96,6 +159,30 @@ impl CleanStop {
     }
 
     fn stage(&self, progress: CleanStopProgress) {
+        let terminal = match &progress {
+            CleanStopProgress::Sealed { id, revision, .. } => {
+                Some(AdminId::new(id.clone()).map_or(
+                    StopTerminal::Unconfirmed {
+                        reason: StopTerminalReason::SealNotVerified,
+                    },
+                    |seal_id| StopTerminal::Sealed {
+                        seal_id,
+                        seal_revision: Revision(*revision),
+                    },
+                ))
+            }
+            CleanStopProgress::Unsealed { .. } => Some(StopTerminal::Unsealed {
+                reason: StopTerminalReason::SealNotCommitted,
+            }),
+            CleanStopProgress::Unconfirmed { .. } => Some(StopTerminal::Unconfirmed {
+                reason: StopTerminalReason::SealNotVerified,
+            }),
+            _ => None,
+        };
+        if let Some(terminal) = terminal {
+            self.end_natural();
+            self.operation.terminal.send_replace(Some(terminal));
+        }
         let stage = match progress {
             CleanStopProgress::NaturalWait => "natural",
             CleanStopProgress::Interrupted => "interrupt",
@@ -111,6 +198,26 @@ impl CleanStop {
 }
 
 impl RestartCoordinator {
+    pub(crate) fn clean_stop_status(&self) -> (Option<CleanStop>, bool) {
+        let state = self.0.state.lock().unwrap();
+        (
+            state.clean_stop.clone(),
+            state.capture_started
+                || matches!(
+                    state.phase,
+                    RestartPhase::ShuttingDown | RestartPhase::FailedClosed
+                ),
+        )
+    }
+
+    pub(crate) fn with_clean_stop_admission<T>(
+        &self,
+        f: impl FnOnce(Option<&CleanStop>) -> T,
+    ) -> T {
+        let state = self.0.state.lock().unwrap();
+        f(state.clean_stop.as_ref())
+    }
+
     pub(crate) fn host_restart_gate(&self) -> runtime::quiesce::HostRestartGate {
         self.0.gate.clone()
     }
@@ -192,6 +299,7 @@ impl RestartCoordinator {
             {
                 Ok(attempt) => attempt,
                 Err(reason) => {
+                    owner.end_natural();
                     owner.stage(CleanStopProgress::Reaping);
                     let _ = tokio::join!(
                         exit.reap(),
@@ -248,7 +356,12 @@ impl Finalizer {
         let mut runtime = self.core.0.runtime.subscribe_restart_state();
         let natural = tokio::time::sleep_until(self.owner.operation.accepted + NATURAL_WAIT);
         tokio::pin!(natural);
-        while !*stop.borrow_and_update() {
+        loop {
+            match *stop.borrow_and_update() {
+                Some(NaturalInterrupt::Signal) => return "signal",
+                Some(NaturalInterrupt::Public) => return "public_request",
+                None => {}
+            }
             if !matches!(
                 self.core.0.runtime.clean_stop_safe_points(&self.attempt),
                 Ok(false)
@@ -261,7 +374,6 @@ impl Finalizer {
                 _ = runtime.changed() => {},
             }
         }
-        "signal"
     }
 
     async fn run(mut self) {
@@ -279,6 +391,7 @@ impl Finalizer {
         } else {
             "unavailable"
         };
+        self.owner.end_natural();
         tracing::info!(target: "clean_stop", trigger, "clean stop natural wait ended");
         let runtime = self.core.0.runtime.clone();
         let interrupted = runtime
@@ -557,18 +670,76 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn natural_cut_refuses_late_audit_submission_even_before_the_owner_is_scheduled() {
+        let operation = CleanStop::new(Instant::now(), 0);
+        let epoch = InstanceEpoch(10);
+        let observed = operation.observation(epoch).unwrap();
+        let (writer, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (ack, received) = tokio::sync::oneshot::channel();
+        assert!(
+            operation
+                .with_natural(|| writer.send(("accept", ack)).unwrap())
+                .is_some()
+        );
+        let (name, held) = commands.recv().await.unwrap();
+        assert_eq!(name, "accept");
+        assert!(!operation.finish_natural(&observed, InstanceEpoch(11)));
+        assert!(operation.observation(epoch).is_some());
+        tokio::time::advance(NATURAL_WAIT).await;
+        held.send(()).unwrap();
+        received.await.unwrap();
+        assert!(
+            operation
+                .with_natural(|| panic!("a late ACK must not enqueue Start"))
+                .is_none()
+        );
+        assert!(!operation.finish_natural(&observed, epoch));
+        assert!(operation.observation(epoch).is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn stop_notices_expose_only_typed_terminal_facts_not_storage_errors() {
+        let operation = CleanStop::new(Instant::now(), 0);
+        let reader = operation.terminal();
+        operation.stage(CleanStopProgress::Unconfirmed {
+            id: Some("private-storage-id".into()),
+            reason: "sensitive error /db/path argv and tool arguments".into(),
+        });
+        let fact = reader.borrow().clone();
+        assert_eq!(
+            fact,
+            Some(StopTerminal::Unconfirmed {
+                reason: StopTerminalReason::SealNotVerified,
+            })
+        );
+        let wire = serde_json::to_string(&fact).unwrap();
+        for private in ["private-storage-id", "/db/path", "argv", "tool arguments"] {
+            assert!(!wire.contains(private), "{wire}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_real_following_signals_end_natural_wait() {
         let internal = CleanStop::new(Instant::now(), 0);
         let term = CleanStop::new(Instant::now(), 1);
         let pair = CleanStop::new(Instant::now(), 2);
-        assert!(*pair.operation.end_natural.borrow());
+        assert!(matches!(
+            *pair.operation.end_natural.borrow(),
+            Some(NaturalInterrupt::Signal)
+        ));
         for operation in [internal, term] {
             let mut seen = operation.operation.end_natural.subscribe();
-            assert!(!*seen.borrow());
+            assert!(seen.borrow().is_none());
             operation.observe_signals(0);
             assert!(!seen.has_changed().unwrap());
             operation.observe_signals(1);
-            seen.wait_for(|v| *v).await.unwrap();
+            seen.wait_for(|v| matches!(v, Some(NaturalInterrupt::Signal)))
+                .await
+                .unwrap();
             assert_eq!(
                 *operation.subscribe().borrow(),
                 CleanStopProgress::NaturalWait

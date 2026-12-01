@@ -103,6 +103,14 @@ fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
 }
 
 #[test]
+fn only_the_observing_connection_can_end_natural_wait_and_seal() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::PublicInterrupt,
+    );
+}
+
+#[test]
 fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
     // The shipped process uses its real 45-second grace; only its exit is
     // awaited. The fixture never releases the shell or sends a second signal.

@@ -1,5 +1,6 @@
 //! Pure common comparisons; no second lifecycle state machine or clock.
 use super::*;
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::namespaces::lifecycle::{
     GraphCas,
     owned_graphs::{OwnedGraphBinding, OwnedGraphsCommand},
@@ -16,7 +17,10 @@ pub enum AdminInspection {
 impl AdminInspection {
     pub fn matches(&self, intent: &AdminIntent) -> bool {
         match (self, intent) {
-            (Self::Restart(a), AdminIntent::Restart(RestartCommand::Request(b))) => a == &b.binding,
+            (
+                Self::Restart(a),
+                AdminIntent::Restart(RestartCommand::Request(RestartRequest::Planned(b))),
+            ) => a == &b.binding,
             (Self::Interrupt(a), AdminIntent::Restart(RestartCommand::Interrupt(b))) => {
                 a == &b.binding
             }

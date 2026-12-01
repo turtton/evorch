@@ -43,6 +43,20 @@ pub async fn run_process(parsed: Parsed) -> u8 {
     let mut ctrl_c = std::pin::pin!(async {
         let _ = tokio::signal::ctrl_c().await;
     });
+    let mut stop_confirmation = || -> super::flow::StopConfirmation {
+        let (reply, read) = tokio::sync::oneshot::channel();
+        // A blocked terminal read must not keep the Tokio runtime or process
+        // alive after Ctrl-C, the observation deadline, or the core's goodbye.
+        let _ = std::thread::Builder::new()
+            .name("stop-confirmation".into())
+            .spawn(move || {
+                let mut line = String::new();
+                let approved = std::io::stdin().lock().read_line(&mut line).is_ok()
+                    && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                let _ = reply.send(approved);
+            });
+        Box::pin(async { read.await.unwrap_or(false) })
+    };
     run(
         parsed.command,
         AdminEnv {
@@ -53,6 +67,7 @@ pub async fn run_process(parsed: Parsed) -> u8 {
             out: &mut out,
             err: &mut err,
             approve: &mut approve,
+            stop_confirmation: Some(&mut stop_confirmation),
             interrupt: ctrl_c.as_mut(),
         },
     )

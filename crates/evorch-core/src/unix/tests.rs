@@ -404,13 +404,38 @@ async fn goodbye_deadline_stops_writer_without_detaching_notice_and_pumps_end_fi
     ready.await.unwrap();
     let id = SubscriptionId::new("deadline-sub").unwrap();
     let gate = f.hold(Job::Goodbye, false);
-    let goodbye = say_goodbye(&f.backend, &output, writer, vec![id], &mut pumps, &log);
+    use workbench_protocol::namespaces::lifecycle::{
+        AdminId,
+        restart::{StopFact, StopNotice, StopTerminal, StopTerminalReason},
+    };
+    let terminal = StopNotice {
+        core_epoch: workbench_protocol::wire::InstanceEpoch(1),
+        operation_id: AdminId::new("local-stop").unwrap(),
+        fact: StopFact::Terminal {
+            outcome: StopTerminal::Unconfirmed {
+                reason: StopTerminalReason::SealNotVerified,
+            },
+        },
+    };
+    let goodbye = say_goodbye(
+        &f.backend,
+        &output,
+        writer,
+        vec![id],
+        vec![terminal.clone()],
+        &mut pumps,
+        &log,
+    );
     tokio::pin!(goodbye);
     tokio::select! {
         result = gate.started => result.unwrap(),
         _ = goodbye.as_mut() => panic!("goodbye ended before notice release"),
     }
     ended.await.unwrap();
+    tokio::select! {
+        frame = frames.recv() => assert_eq!(frame, Some(ServerFrame::Stop(terminal))),
+        _ = goodbye.as_mut() => panic!("shutdown notice overtook the stop terminal"),
+    }
     // Blocking jobs prevent automatic virtual clock advancement.
     tokio::time::advance(GOODBYE_BOUND + std::time::Duration::from_millis(1)).await;
     tokio::select! {

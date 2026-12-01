@@ -14,6 +14,7 @@ use workbench_host::{
     areas::tasks::AreaTasks,
     bootstrap::restart::{HostRestartGate, HostRestartPhase},
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     envelope::{Provenance, Surface},
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
@@ -28,20 +29,22 @@ fn fail(code: ErrorCode) -> WorkbenchError {
     WorkbenchError::new(code, "contract failure", RetryAdvice::Never)
 }
 fn request(n: &str) -> AdminIntent {
-    LifecycleCommand::Restart(RestartCommand::Request(RequestRestart {
-        binding: RestartBinding {
-            target_id: id("current"),
-            expected_core_epoch: InstanceEpoch(7),
-            target_revision: Revision(2),
-            operation_id: id(n),
-            interrupt_on_timeout: false,
+    LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+        RequestRestart {
+            binding: RestartBinding {
+                target_id: id("current"),
+                expected_core_epoch: InstanceEpoch(7),
+                target_revision: Revision(2),
+                operation_id: id(n),
+                interrupt_on_timeout: false,
+            },
+            confirmed: true,
         },
-        confirmed: true,
-    }))
+    )))
 }
 fn inspection(intent: &AdminIntent) -> AdminInspection {
     match intent {
-        LifecycleCommand::Restart(RestartCommand::Request(r)) => {
+        LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(r))) => {
             AdminInspection::Restart(r.binding.clone())
         }
         LifecycleCommand::Restart(RestartCommand::Interrupt(r)) => {
@@ -819,7 +822,9 @@ async fn reused_operation_id_with_different_contents_conflicts_without_second_ef
         .unwrap();
     h.event("finalize").await;
     let mut changed = request("idempotent");
-    let LifecycleCommand::Restart(RestartCommand::Request(ref mut r)) = changed else {
+    let LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(ref mut r))) =
+        changed
+    else {
         panic!()
     };
     r.binding.target_id = id("other-configured-id");
@@ -835,7 +840,9 @@ async fn reused_operation_id_with_different_contents_conflicts_without_second_ef
 async fn missing_owned_collection_and_old_epoch_fail_before_audit() {
     let h = Harness::new(&request("epoch"));
     let mut old = request("epoch");
-    let LifecycleCommand::Restart(RestartCommand::Request(ref mut r)) = old else {
+    let LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(ref mut r))) =
+        old
+    else {
         panic!()
     };
     r.binding.expected_core_epoch = InstanceEpoch(6);

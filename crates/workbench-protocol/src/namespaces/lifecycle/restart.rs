@@ -32,6 +32,113 @@ pub struct RequestRestart {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RequestCleanStop {
+    pub expected_core_epoch: InstanceEpoch,
+    pub operation_id: AdminId,
+    pub confirmed: bool,
+    /// Absent for the first intent; required to end an observed natural wait.
+    pub observation: Option<StopObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopObservation {
+    pub stop_id: AdminId,
+    pub connection_epoch: InstanceEpoch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "purpose",
+    content = "intent",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum RestartRequest {
+    Planned(RequestRestart),
+    CleanStop(RequestCleanStop),
+}
+
+impl RestartRequest {
+    pub fn core_epoch(&self) -> InstanceEpoch {
+        match self {
+            Self::Planned(r) => r.binding.expected_core_epoch,
+            Self::CleanStop(r) => r.expected_core_epoch,
+        }
+    }
+
+    fn operation_id(&self) -> &AdminId {
+        match self {
+            Self::Planned(r) => &r.binding.operation_id,
+            Self::CleanStop(r) => &r.operation_id,
+        }
+    }
+
+    fn confirmed(&self) -> bool {
+        match self {
+            Self::Planned(r) => r.confirmed,
+            Self::CleanStop(r) => r.confirmed,
+        }
+    }
+}
+
+/// Connection-local owner facts, independent of the management receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopNotice {
+    pub core_epoch: InstanceEpoch,
+    pub operation_id: AdminId,
+    pub fact: StopFact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StopFact {
+    OwnerAccepted {
+        observation: Option<StopObservation>,
+    },
+    AlreadyStopping {
+        observation: Option<StopObservation>,
+    },
+    OwnerRejected {
+        reason: StopRejection,
+    },
+    Terminal {
+        outcome: StopTerminal,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopRejection {
+    Busy,
+    Disconnected,
+    ObservationChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StopTerminal {
+    Sealed {
+        seal_id: AdminId,
+        seal_revision: Revision,
+    },
+    Unsealed {
+        reason: StopTerminalReason,
+    },
+    Unconfirmed {
+        reason: StopTerminalReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopTerminalReason {
+    SealNotCommitted,
+    SealNotVerified,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CancelRestart {
     pub restart_id: AdminId,
     pub expected_core_epoch: InstanceEpoch,
@@ -64,7 +171,7 @@ pub struct InterruptShell {
     deny_unknown_fields
 )]
 pub enum RestartCommand {
-    Request(RequestRestart),
+    Request(RestartRequest),
     Cancel(CancelRestart),
     Interrupt(InterruptShell),
 }
@@ -78,14 +185,14 @@ impl RestartCommand {
     }
     pub fn operation_id(&self) -> &AdminId {
         match self {
-            Self::Request(r) => &r.binding.operation_id,
+            Self::Request(r) => r.operation_id(),
             Self::Cancel(r) => &r.operation_id,
             Self::Interrupt(r) => &r.operation_id,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
-            Self::Request(r) => confirmation(r.confirmed),
+            Self::Request(r) => confirmation(r.confirmed()),
             Self::Interrupt(r) => confirmation(r.confirmed),
             Self::Cancel(_) => Ok(()),
         }
@@ -221,6 +328,36 @@ pub struct ShellBlockers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clean_stop_confirmation_does_not_admit_planned_or_private_fields() {
+        let mut wire = serde_json::json!({
+            "type": "request",
+            "payload": {
+                "purpose": "clean_stop",
+                "intent": {"expected_core_epoch": "2", "operation_id": "stop", "confirmed": true}
+            }
+        });
+        let parsed: RestartCommand = serde_json::from_value(wire.clone()).unwrap();
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.operation_id().as_str(), "stop");
+        for field in [
+            "binding",
+            "target_id",
+            "path",
+            "argv",
+            "interrupt_on_timeout",
+        ] {
+            let mut extra = wire.clone();
+            extra["payload"]["intent"][field] = serde_json::json!("marker");
+            assert!(
+                serde_json::from_value::<RestartCommand>(extra).is_err(),
+                "{field}"
+            );
+        }
+        wire["payload"]["intent"]["confirmed"] = serde_json::json!(false);
+        let parsed: RestartCommand = serde_json::from_value(wire).unwrap();
+        assert!(parsed.validate().is_err());
+    }
     fn blocker() -> ShellBlocker {
         ShellBlocker {
             run: crate::ids::RunId::new("run").unwrap(),

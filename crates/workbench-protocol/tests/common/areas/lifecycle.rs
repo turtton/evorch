@@ -14,7 +14,7 @@ pub fn samples() -> AreaSamples {
         name: "lifecycle",
         commands: vec![
             de(
-                json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"request","payload":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1","interrupt_on_timeout":false},"confirmed":true}}}}),
+                json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"request","payload":{"purpose":"planned","intent":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1","interrupt_on_timeout":false},"confirmed":true}}}}}),
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"quarantine","payload":{"type":"discard","payload":graph}}}),

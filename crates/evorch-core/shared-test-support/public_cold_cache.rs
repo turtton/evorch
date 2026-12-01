@@ -3,7 +3,7 @@ pub(crate) mod predecessor;
 
 use super::{
     product_exec::{artifact::ProductArtifact, env::IsolatedEnv, launch::KEY_ENV, wire},
-    public_clean_stop::{boot, observe_exit},
+    public_clean_stop::{boot, observe_exit, stop_on_socket},
     public_restart_product::{chat, connect, until_waiting, waiting_in_snapshot},
 };
 use mock_openai::{
@@ -80,7 +80,12 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
         (run, client, stream, epoch)
     });
     assert_eq!(requests().len(), 2);
-    assert!(old.signal(Signal::TERM));
+    let public_seal = if changed_catalog {
+        assert!(old.signal(Signal::TERM));
+        None
+    } else {
+        Some(rt.block_on(stop_on_socket(&socket, "responses-public-stop")))
+    };
     let exited = old.wait_exit_event().unwrap();
     let report = old.join();
     assert!(exited.success() && report.success(), "{report:?}");
@@ -89,6 +94,9 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
 
     let db =
         || storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();
+    if let Some(seal) = &public_seal {
+        seal.check_before_boot(&db());
+    }
     let cut = old_build.as_ref().map(|build| {
         let db = db();
         let mut transactions = db.restart_transactions().unwrap();
@@ -112,6 +120,12 @@ pub(super) fn drive(artifact: &ProductArtifact, changed_catalog: bool) {
     rt.block_on(async {
         let client = connect(&ready.socket, "responses-after-cold", LocalSurface::Desktop).await;
         assert_ne!(client.server_hello().instance_epoch, epoch);
+        if let Some(seal) = &public_seal {
+            seal.check_adopted(&db(), client.server_hello().instance_epoch.get());
+            let tx = db().restart_transaction(seal.id.as_str()).unwrap().unwrap();
+            assert_eq!(tx.components.len(), 1);
+            assert_eq!(tx.components[0].disposition, RestartDisposition::Activated);
+        }
         if let Some(id) = &cut {
             let tx = db().restart_transaction(id).unwrap().unwrap();
             assert_eq!(

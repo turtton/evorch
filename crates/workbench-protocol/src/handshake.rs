@@ -27,7 +27,7 @@ impl ProtocolVersion {
     /// diagnostic (`RestartManagementStatus::diagnostic`) and the typed refusal
     /// reason (`ErrorDetails::RestartRefusal`). Earlier versions are not spoken at all, so
     /// a mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(4);
+    pub const CURRENT: Self = Self(5);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

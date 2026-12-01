@@ -34,6 +34,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use workbench_host::admin::*;
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError},
     namespaces::lifecycle::{
@@ -655,9 +656,9 @@ impl AdminFacade for PublicRestartCoordinator {
                 return Err(conflict());
             }
             match intent {
-                LifecycleCommand::Restart(RestartCommand::Request(request)) => {
-                    self.inspect_request(&request.binding).await
-                }
+                LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+                    request,
+                ))) => self.inspect_request(&request.binding).await,
                 LifecycleCommand::Restart(RestartCommand::Interrupt(request)) => {
                     self.inspect_interrupt(&request.binding, connection)?;
                     Ok(AdminInspection::Interrupt(request.binding.clone()))
@@ -668,7 +669,10 @@ impl AdminFacade for PublicRestartCoordinator {
     }
     fn recheck_before_commit<'a>(&'a self, intent: &'a AdminIntent) -> AdminIo<'a, ()> {
         Box::pin(async move {
-            let LifecycleCommand::Restart(RestartCommand::Request(request)) = intent else {
+            let LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+                request,
+            ))) = intent
+            else {
                 return Ok(());
             };
             self.refresh_prepared(&request.binding).await
@@ -689,9 +693,9 @@ impl AdminFacade for PublicRestartCoordinator {
             return Err(conflict());
         }
         match intent {
-            LifecycleCommand::Restart(RestartCommand::Request(request)) => {
-                self.commit_request(request.binding, admission)
-            }
+            LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+                request,
+            ))) => self.commit_request(request.binding, admission),
             LifecycleCommand::Restart(RestartCommand::Interrupt(request)) => {
                 self.commit_interrupt(request.binding, admission, connection)
             }

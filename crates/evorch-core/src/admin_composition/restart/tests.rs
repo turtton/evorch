@@ -2,6 +2,7 @@
 mod replay_recipe_tests;
 use crate::admin_composition::{Inputs, capability::Publication};
 use crate::restart::tests::checked_target;
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     commands::Command,
     envelope::{
@@ -183,10 +184,10 @@ async fn installed_restart_is_published_and_unauthenticated_changes_never_reach_
     };
     let request = command(
         "published",
-        RestartCommand::Request(RequestRestart {
+        RestartCommand::Request(RestartRequest::Planned(RequestRestart {
             binding,
             confirmed: true,
-        }),
+        })),
     );
     let session = WebSession {
         session_id: SessionId::new("session").unwrap(),
@@ -254,10 +255,10 @@ async fn management_bindings_remain_fixed_when_hello_projection_is_invalidated()
     let reply = conn
         .call(&command(
             "request",
-            RestartCommand::Request(RequestRestart {
+            RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                 binding,
                 confirmed: true,
-            }),
+            })),
         ))
         .await;
     assert!(matches!(reply.result, ReplyResult::Success(_)), "{reply:?}");
@@ -290,10 +291,10 @@ async fn public_wire_request_deduplicates_and_cancel_before_capture_leaves_no_tr
     let binding = binding(&mut conn, "restart-once").await;
     let request = command(
         "request",
-        RestartCommand::Request(RequestRestart {
+        RestartCommand::Request(RestartRequest::Planned(RequestRestart {
             binding,
             confirmed: true,
-        }),
+        })),
     );
     let first = conn.call(&request).await;
     assert!(matches!(first.result, ReplyResult::Success(_)), "{first:?}");
@@ -451,10 +452,10 @@ async fn live_undisposed_in_the_composed_physical_host_refuses_before_gate_or_tr
     let reply = conn
         .call(&command(
             "request",
-            RestartCommand::Request(RequestRestart {
+            RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                 binding,
                 confirmed: true,
-            }),
+            })),
         ))
         .await;
     assert_eq!(error_of(&reply).0, ErrorCode::Conflict);
@@ -489,10 +490,10 @@ async fn changed_binding_during_preparing_drains_cancels_before_park_or_create()
     let reply = conn
         .call(&command(
             "request",
-            RestartCommand::Request(RequestRestart {
+            RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                 binding,
                 confirmed: true,
-            }),
+            })),
         ))
         .await;
     assert!(matches!(reply.result, ReplyResult::Success(_)), "{reply:?}");

@@ -52,6 +52,8 @@ pub struct Inputs<'a> {
         crate::lifecycle::finalization::FinalizationHandle,
         &'a crate::lifecycle::product_exit::ProductExitContext,
     )>,
+    #[cfg(target_os = "linux")]
+    stop: Option<crate::lifecycle::stop::StopHandle>,
 }
 impl<'a> Inputs<'a> {
     pub fn new(host: &'a BootstrappedHost, backend: &'a HostBackend) -> Self {
@@ -60,7 +62,14 @@ impl<'a> Inputs<'a> {
             backend,
             #[cfg(target_os = "linux")]
             finalization: None,
+            #[cfg(target_os = "linux")]
+            stop: None,
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn with_stop(mut self, handle: crate::lifecycle::stop::StopHandle) -> Self {
+        self.stop = Some(handle);
+        self
     }
     /// Trusted entry-only wiring. Tests/shared callers may omit it; restart
     /// finalization then remains unavailable. Leaf installation uses the same

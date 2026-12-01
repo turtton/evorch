@@ -1,5 +1,6 @@
 use super::args::AdminCommand;
 mod recovery;
+mod stop;
 use core_launcher::{
     ConnectedCore,
     handoff::diagnostics::{
@@ -51,9 +52,12 @@ pub struct AdminEnv<'a> {
     pub err: &'a mut dyn Write,
     /// Ask the person; only used when `terminal` and no `--yes` was given.
     pub approve: &'a mut dyn FnMut(&str) -> bool,
+    pub stop_confirmation: Option<&'a mut dyn FnMut() -> StopConfirmation>,
     /// Completes when the person pressed Ctrl-C.
     pub interrupt: Pin<&'a mut dyn Future<Output = ()>>,
 }
+
+pub type StopConfirmation = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 pub async fn run(command: AdminCommand, env: AdminEnv<'_>) -> u8 {
     Flow { env }.dispatch(command).await
@@ -109,8 +113,12 @@ impl Flow<'_> {
     }
 
     /// Connect to the running core. Never starts one.
-    async fn connect(&mut self) -> Result<WorkbenchClient, u8> {
-        match attempt(&self.env.target, &self.env.client).await {
+    async fn connect(&mut self, interruptible: bool) -> Result<WorkbenchClient, u8> {
+        let result = tokio::select! {
+            result = attempt(&self.env.target, &self.env.client) => result,
+            _ = self.env.interrupt.as_mut(), if interruptible => return Err(exit::INTERRUPTED),
+        };
+        match result {
             Ok(Attempt::Ready(core)) => Ok(core.client),
             Ok(Attempt::NotRunning) => {
                 self.warn(
@@ -132,11 +140,15 @@ impl Flow<'_> {
     }
 
     async fn dispatch(mut self, command: AdminCommand) -> u8 {
-        let client = match self.connect().await {
+        let client = match self
+            .connect(matches!(command, AdminCommand::Stop { .. }))
+            .await
+        {
             Ok(client) => client,
             Err(code) => return code,
         };
         match command {
+            AdminCommand::Stop { yes } => self.stop(&client, yes).await,
             AdminCommand::Targets => match RestartAdmin::new(&client).targets().await {
                 Ok(targets) => {
                     for line in describe_targets(&targets) {

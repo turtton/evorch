@@ -14,6 +14,7 @@ use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{Command, CommandDisposition, CommandReply, CommandResult},
@@ -524,7 +525,10 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 OnRequest::DropConnection => Reaction::Close,
                 OnRequest::Reject(error) => Reaction::Reply(ReplyResult::Error(error)),
                 OnRequest::Accept => {
-                    if let LifecycleCommand::Restart(RestartCommand::Request(_)) = command {
+                    if let LifecycleCommand::Restart(RestartCommand::Request(
+                        RestartRequest::Planned(_),
+                    )) = command
+                    {
                         state.restart_id = Some(RestartId::new("restart-1").unwrap());
                     }
                     let receipt = AdminReceipt {

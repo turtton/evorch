@@ -16,6 +16,8 @@ use std::{
 use storage::admin_audit::*;
 use tokio::sync::{Semaphore, oneshot};
 use workbench_authority::IngressContext;
+mod stop;
+pub use stop::{CleanStopIngress, StopDelivery, StopTerminalReader};
 use workbench_protocol::{
     errors::ErrorCode,
     namespaces::lifecycle::{
@@ -124,6 +126,7 @@ pub struct AdminService {
     requests: Arc<Semaphore>,
     continuations: Arc<Semaphore>,
     background: runtime::producer::ProducerGate,
+    stop: std::sync::OnceLock<Arc<dyn CleanStopIngress>>,
     epoch: InstanceEpoch,
     reader: Arc<AdminReader>,
     operation_reader: RwLock<Option<Arc<dyn OperationReader>>>,
@@ -146,6 +149,7 @@ impl AdminService {
             requests: Arc::new(Semaphore::new(64)),
             continuations: Arc::new(Semaphore::new(32)),
             background: Default::default(),
+            stop: Default::default(),
             epoch,
             reader: AdminReader::new(),
             operation_reader: RwLock::default(),
@@ -256,6 +260,19 @@ impl AdminService {
         intent: AdminIntent,
     ) -> Result<AuthorizedAdminRequest, AdminFailure> {
         self.ensure_published()?;
+        if let Some(stop) = stop::intent(&intent) {
+            stop::local(&context)?;
+            intent.validate().map_err(|_| {
+                failure(
+                    ErrorCode::InvalidRequest,
+                    "clean stop needs explicit confirmation",
+                )
+            })?;
+            if stop.expected_core_epoch != self.epoch {
+                return Err(conflict());
+            }
+            return Ok(AuthorizedAdminRequest { intent, context });
+        }
         self.authorize(&context, intent.action())?;
         intent.validate().map_err(|_| {
             self.refusal(
@@ -267,7 +284,7 @@ impl AdminService {
                 ),
             )
         })?;
-        let epoch=match &intent{LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Request(r))=>r.binding.expected_core_epoch,LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Cancel(r))=>r.expected_core_epoch,LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Interrupt(r))=>r.binding.core_epoch,LifecycleCommand::Quarantine(workbench_protocol::namespaces::lifecycle::quarantine::QuarantineCommand::Discard(r))=>r.binding.expected_core_epoch,LifecycleCommand::OwnedGraphs(workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Release(r)|workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Resume(r))=>r.binding.graph.expected_core_epoch};
+        let epoch=match &intent{LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Request(r))=>r.core_epoch(),LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Cancel(r))=>r.expected_core_epoch,LifecycleCommand::Restart(workbench_protocol::namespaces::lifecycle::restart::RestartCommand::Interrupt(r))=>r.binding.core_epoch,LifecycleCommand::Quarantine(workbench_protocol::namespaces::lifecycle::quarantine::QuarantineCommand::Discard(r))=>r.binding.expected_core_epoch,LifecycleCommand::OwnedGraphs(workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Release(r)|workbench_protocol::namespaces::lifecycle::owned_graphs::OwnedGraphsCommand::Resume(r))=>r.binding.graph.expected_core_epoch};
         if epoch != self.epoch {
             let error = if intent.action() == AdminAction::Request {
                 failure(ErrorCode::Conflict, "restart refused: core epoch changed").with_details(
@@ -311,6 +328,12 @@ impl AdminService {
         request: AuthorizedAdminRequest,
     ) -> Result<AdminReplyReceiver, AdminFailure> {
         self.ensure_published()?;
+        if stop::intent(&request.intent).is_some() {
+            return Err(failure(
+                ErrorCode::PermissionDenied,
+                "clean stop requires a local socket",
+            ));
+        }
         self.authorize(&request.context, request.intent.action())?;
         let facade = self
             .facade(request.intent.action(), false)

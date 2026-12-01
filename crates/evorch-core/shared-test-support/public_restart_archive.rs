@@ -362,8 +362,19 @@ pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
             .execute_batch("DROP TRIGGER refuse_retirement")
             .unwrap();
     }
-    let (report, _) = product.stop_on_exit_event();
-    assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+    let public_seal = if matches!(kind, RetainedStop::ColdCarry) {
+        let seal = rt.block_on(super::public_clean_stop::stop_on_socket(
+            &after.socket,
+            "public-stop-after-planned",
+        ));
+        super::public_clean_stop::observe_exit(product);
+        seal.check_before_boot(&read_db(&env));
+        Some(seal)
+    } else {
+        let (report, _) = product.stop_on_exit_event();
+        assert!(report.success(), "{:?}\n{}", report.status, report.stderr);
+        None
+    };
     if matches!(kind, RetainedStop::Explicit) {
         assert_retired(&env, run.as_str());
     } else {
@@ -371,7 +382,18 @@ pub fn stop_retained(artifact: &ProductArtifact, kind: RetainedStop) {
         let intent: runtime::quiesce::ResumeIntent = serde_json::from_str(&row.payload).unwrap();
         assert!(intent.active && intent.stop_reason.is_none());
         let mut cold = ProductLaunch::new(artifact, &env).start().unwrap();
-        cold.wait_ready_event().unwrap();
+        let cold_ready = cold.wait_ready_event().unwrap();
+        if let Some(seal) = &public_seal {
+            rt.block_on(async {
+                let client = common::connect(
+                    &cold_ready.socket,
+                    "archive-after-public-stop",
+                    LocalSurface::Desktop,
+                )
+                .await;
+                seal.check_adopted(&read_db(&env), client.server_hello().instance_epoch.get());
+            });
+        }
         let tx = read_db(&env).restart_transactions().unwrap();
         use storage::recovery::restart::{RestartDisposition, RestartPurpose};
         let clean = tx

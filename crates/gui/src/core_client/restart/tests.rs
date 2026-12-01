@@ -4,6 +4,7 @@ use workbench_client::{
     ClientError,
     restart::{intent::BlockerSelector, reconnect::Stage, view::ReconnectView},
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::Command,
@@ -103,7 +104,9 @@ fn nothing_is_sent_without_an_open_confirmation_and_it_is_single_use() {
     let mut panel = ready_panel();
     assert_eq!(panel.accept(id("i-1")), None);
     panel.begin_restart(id("op-1")).unwrap();
-    let RestartCommand::Request(sent) = as_restart(panel.accept(id("i-1")).unwrap()) else {
+    let RestartCommand::Request(RestartRequest::Planned(sent)) =
+        as_restart(panel.accept(id("i-1")).unwrap())
+    else {
         panic!("a request");
     };
     assert_eq!(sent.binding.target_revision, Revision(11));

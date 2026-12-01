@@ -22,6 +22,12 @@ use workbench_protocol::handshake::{
 };
 use workbench_protocol::ids::{ClientId, CoreIdentity, RequestId, SessionId, SubscriptionId};
 use workbench_protocol::limits::DEFAULT_FRAME_BYTES;
+use workbench_protocol::namespaces::lifecycle::{
+    AdminId, LifecycleCommand,
+    restart::{
+        RequestCleanStop, RestartCommand, RestartRequest, StopFact, StopNotice, StopTerminal,
+    },
+};
 use workbench_protocol::queries::{Query, QueryReply};
 use workbench_protocol::validation::ValidationError;
 use workbench_protocol::wire::Nonce;
@@ -125,6 +131,19 @@ struct State {
     closed: Option<TransportError>,
     /// Numbers each registration so a stale owner of a reused id can be told apart.
     next_generation: u64,
+    stops: HashMap<
+        AdminId,
+        (
+            workbench_protocol::wire::InstanceEpoch,
+            watch::Sender<StopUpdate>,
+        ),
+    >,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StopUpdate {
+    pub decision: Option<StopFact>,
+    pub terminal: Option<StopTerminal>,
 }
 
 pub(crate) struct Shared {
@@ -367,6 +386,33 @@ impl Shared {
                 self.handle_event(*event, payload.len());
                 Ok(())
             }
+            ServerFrame::Stop(StopNotice {
+                core_epoch,
+                operation_id,
+                fact,
+            }) => {
+                if let Some((epoch, tx)) = self.lock().stops.get(&operation_id)
+                    && *epoch == core_epoch
+                {
+                    tx.send_if_modified(|update| {
+                        match fact {
+                            StopFact::Terminal { outcome }
+                                if matches!(
+                                    update.decision,
+                                    Some(StopFact::OwnerAccepted { .. })
+                                ) && update.terminal.is_none() =>
+                            {
+                                update.terminal = Some(outcome);
+                            }
+                            StopFact::Terminal { .. } => return false,
+                            fact if update.decision.is_none() => update.decision = Some(fact),
+                            _ => return false,
+                        }
+                        true
+                    });
+                }
+                Ok(())
+            }
         }
     }
 
@@ -571,6 +617,39 @@ pub struct WorkbenchClient {
 }
 
 impl WorkbenchClient {
+    /// Register before sending this command; facts have no subscription and
+    /// may arrive before the management reply. A watch retains both facts
+    /// even if the owner sealed while the caller was waiting for the reply.
+    pub fn observe_clean_stop(
+        &self,
+        request: &RequestCleanStop,
+    ) -> Result<watch::Receiver<StopUpdate>, ClientError> {
+        let mut state = self.inner.shared.lock();
+        if let Some(reason) = &state.closed {
+            return Err(reason.clone().into());
+        }
+        if state.stops.len() >= 32 || state.stops.contains_key(&request.operation_id) {
+            return Err(
+                violation("clean-stop operation already registered or limit reached").into(),
+            );
+        }
+        let (tx, rx) = watch::channel(StopUpdate::default());
+        state.stops.insert(
+            request.operation_id.clone(),
+            (request.expected_core_epoch, tx),
+        );
+        Ok(rx)
+    }
+
+    pub async fn request_clean_stop(
+        &self,
+        request: RequestCleanStop,
+    ) -> Result<CommandReply, ClientError> {
+        self.command(Command::Lifecycle(LifecycleCommand::Restart(
+            RestartCommand::Request(RestartRequest::CleanStop(request)),
+        )))
+        .await
+    }
     /// Run the handshake over `transport` and start the connection tasks.
     ///
     /// The first frame sent is the [`ClientHello`]; nothing else is sent until

@@ -172,6 +172,7 @@ impl Run {
         run(
             command,
             AdminEnv {
+                stop_confirmation: None,
                 target: env.target.clone(),
                 client,
                 policy: ReconnectPolicy {

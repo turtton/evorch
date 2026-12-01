@@ -41,10 +41,10 @@ fn restart(operation: &str, epoch: &str, revision: &str) -> Value {
     envelope(
         "req-restart",
         "command",
-        json!({"type":"restart","payload":{"type":"request","payload":{
+        json!({"type":"restart","payload":{"type":"request","payload":{"purpose":"planned","intent":{
             "binding":{"target_id":"current","expected_core_epoch":epoch,
                        "target_revision":revision,"operation_id":operation,"interrupt_on_timeout":false},
-            "confirmed":true}}}),
+            "confirmed":true}}}}),
     )
 }
 
@@ -127,7 +127,7 @@ async fn a_target_is_an_id_only_never_a_path_argv_or_environment() {
     let (principal, _lease) = principal();
     let binding = |target: &str| {
         json!({"target_id": target, "expected_core_epoch": "2",
-               "target_revision": "1", "operation_id": "op-1"})
+               "target_revision": "1", "operation_id": "op-1", "interrupt_on_timeout": false})
     };
     let mut bodies: Vec<Value> = ["/usr/bin/evil", "../evil", "a b", "C:\\evil.exe", ""]
         .iter()
@@ -136,7 +136,7 @@ async fn a_target_is_an_id_only_never_a_path_argv_or_environment() {
                 "req-path",
                 "command",
                 json!({"type":"restart","payload":{"type":"request",
-                    "payload":{"binding":binding(target),"confirmed":true}}}),
+                    "payload":{"purpose":"planned","intent":{"binding":binding(target),"confirmed":true}}}}),
             )
         })
         .collect();
@@ -147,7 +147,7 @@ async fn a_target_is_an_id_only_never_a_path_argv_or_environment() {
             "req-extra",
             "command",
             json!({"type":"restart","payload":{"type":"request",
-                "payload":{"binding":value,"confirmed":true}}}),
+                "payload":{"purpose":"planned","intent":{"binding":value,"confirmed":true}}}}),
         ));
     }
     for body in &bodies {

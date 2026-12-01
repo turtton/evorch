@@ -200,6 +200,7 @@ impl Conn {
                 reply
             }
             ServerFrame::Event(event) => panic!("unexpected event: {event:?}"),
+            ServerFrame::Stop(fact) => panic!("unexpected stop fact: {fact:?}"),
         }
     }
 }

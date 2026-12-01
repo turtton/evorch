@@ -49,6 +49,9 @@ fn install_linux(inputs: &Inputs<'_>) -> Result<(), workbench_host::admin::Admin
             }),
             Arc::new(owner),
         )));
+    if let Some(stop) = &inputs.stop {
+        inputs.host.admin.install_clean_stop(Arc::new(stop.clone()));
+    }
     Ok(())
 }
 

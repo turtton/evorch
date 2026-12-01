@@ -51,19 +51,24 @@ function eq(actual, expected, message = "") {
 
 // ---- wire -------------------------------------------------------------------
 
-test("the web restart request uses v4 and never opts into deadline interruption", () => {
+test("the web restart request uses the v5 planned intent and never opts into deadline interruption", () => {
   const request = adminCommands.requestRestart(
     { id: "current", revision: "1", interrupt_on_timeout: true },
     "2",
     "op-1",
   );
-  eq(PROTOCOL_VERSION, 4);
-  eq(request.payload.payload.payload.payload.binding, {
-    target_id: "current",
-    expected_core_epoch: "2",
-    target_revision: "1",
-    operation_id: "op-1",
-    interrupt_on_timeout: false,
+  eq(request.payload.payload.payload.payload, {
+    purpose: "planned",
+    intent: {
+      binding: {
+        target_id: "current",
+        expected_core_epoch: "2",
+        target_revision: "1",
+        operation_id: "op-1",
+        interrupt_on_timeout: false,
+      },
+      confirmed: true,
+    },
   });
 });
 
@@ -157,11 +162,12 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 4);
-  assert(protocolMismatch({ protocol_version: 4 }) === null);
-  const v3 = protocolMismatch({ protocol_version: 3 });
-  assert(v3 !== null && v3.includes("v4") && v3.includes("v3"));
-  assert(protocolMismatch({ protocol_version: 5 }) !== null);
+  assert(PROTOCOL_VERSION === 5);
+  assert(protocolMismatch({ protocol_version: 5 }) === null);
+  for (const version of [3, 4, 6]) {
+    const message = protocolMismatch({ protocol_version: version });
+    assert(message !== null && message.includes("v5") && message.includes(`v${version}`));
+  }
 });
 
 // ---- store ------------------------------------------------------------------

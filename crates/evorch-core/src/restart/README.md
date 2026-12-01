@@ -194,11 +194,11 @@ capture reopens admission; expiry after capture fails closed.
 
 ### PR3b ③b: Linux product stop and cold startup
 
-The first operator signal or an internal stop request hands off to the same
-clean-stop owner. A later signal received by that owner ends the natural
-wait, including the first actual signal after an internal stop. Replaying
-the internal request cannot do so. The connection drain and final reap
-complete even if no seal can be confirmed. The legacy shutdown path must
+The first operator signal or stop request hands off to the same clean-stop
+owner. A later actual signal ends natural wait. A confirmed request with a new
+ID and an observation from the same existing connection can also end it;
+replays and requests from new connections cannot. The connection drain and final
+reap complete even if no seal can be confirmed. The legacy shutdown path must
 not synthesize Stops after the clean owner has taken the exit resources.
 
 Cold startup retains the real instance proof and writer startup leases
@@ -537,8 +537,8 @@ The command runs once after durable accept/start and before preparation closes
 business admission. Discovery and inspection do not run it. A matching request
 already resolving the same catalog revision joins; retries of the same
 operation read the audit row. The reservation retains the core when idle.
-Run Stop and core shutdown cancel the resolver and the owner waits for its
-process group to be reaped. That does not roll back external work (for example,
+Run Stop and core shutdown (including `evorch core stop`) cancel the resolver.
+The owner waits for its process group to be reaped. That does not roll back external work (for example,
 work already delegated to a Nix daemon). The existing public Cancel is only
 available after preparation starts. Restart status shows the registered target ID
 while resolving, without exposing its command or inventing a restart ID.

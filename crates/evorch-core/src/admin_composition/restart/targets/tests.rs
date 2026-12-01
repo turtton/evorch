@@ -5,6 +5,7 @@ use crate::restart::{
 };
 use workbench_host::admin::{AdminContinuation, AdminFacade};
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     errors::ErrorCode,
     namespaces::lifecycle::{
@@ -99,7 +100,9 @@ async fn only_current_and_local_ids_are_listed_without_paths_or_probes() {
         },
         confirmed: true,
     };
-    let intent = LifecycleCommand::Restart(RestartCommand::Request(request.clone()));
+    let intent = LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+        request.clone(),
+    )));
     assert_eq!(
         leaf.inspect(&intent, &verified).await.err().unwrap().code,
         ErrorCode::Conflict

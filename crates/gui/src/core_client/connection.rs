@@ -40,6 +40,10 @@ use super::{
 };
 
 pub enum Action {
+    CleanStop {
+        projection: u64,
+        observation: Option<workbench_protocol::namespaces::lifecycle::restart::StopObservation>,
+    },
     Command {
         command: Command,
         draft: Option<(String, u64)>,
@@ -419,6 +423,8 @@ pub async fn serve(
         let mut resync = true;
         let mut reconnect_requested = false;
         let mut orderly = false;
+        let mut stop = super::clean_stop::Requests::default();
+        update(&shared, &ctx, |s| s.clean_stop.reset());
         // The core's own notice that ended the subscription, for the log and
         // for the loss it is when it is not a goodbye.
         let mut ended_by: Option<String> = None;
@@ -503,6 +509,16 @@ pub async fn serve(
                 let upload = next_upload(&shared, &uncertain);
                 tokio::select! {
                     _ = client.closed() => break,
+                    change = stop.changed() => {
+                        use super::clean_stop::Change;
+                        match change {
+                            Change::Fact(followup, update_data) =>
+                                update(&shared, &ctx, |s| s.clean_stop.observe(update_data, followup)),
+                            Change::Refused(followup, reason) =>
+                                update(&shared, &ctx, |s| s.clean_stop.refuse(reason, followup)),
+                            Change::None => {}
+                        }
+                    }
                     () = std::future::ready(()), if upload.is_some() => {
                         let (command, pending) = upload.expect("upload branch enabled");
                         send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
@@ -518,7 +534,7 @@ pub async fn serve(
                                 tracing::info!(stage = "session", ended_by = %ending, "the core ended the subscription; reading the session again");
                                 ended_by = Some(ending);
                             }
-                            resync = true;
+                            resync = !orderly;
                             break;
                         }
                     }
@@ -527,6 +543,19 @@ pub async fn serve(
                         if matches!(action, Action::Reconnect) { reconnect_requested = true; break 'session; }
                         if matches!(action, Action::Shutdown) { data.stop(&shared, &ctx).await; discard_unused(&client, &shared).await; release_own(&client, &shared).await; return; }
                         match action {
+                            Action::CleanStop { projection, observation } => {
+                                let followup = observation.is_some();
+                                let current = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).projection == projection;
+                                let result = if current {
+                                    stop.submit(&client, observation).await
+                                } else {
+                                    Err("The confirmation belongs to a previous session.".into())
+                                };
+                                update(&shared, &ctx, |s| match result {
+                                    Ok(()) => s.clean_stop.waiting(),
+                                    Err(error) => s.clean_stop.refuse(error, followup),
+                                });
+                            }
                             Action::Command { command, draft } => {
                                 let pending = Pending::command(&command, draft);
                                 send_command(&client, &shared, &ctx, &mut uncertain, command, pending).await;
@@ -588,8 +617,20 @@ pub async fn serve(
         }
         // Read before the features are disconnected: only the core's own evidence
         // of a restart counts, never the loss of the connection alone.
+        let mut intentional_stop = false;
+        update(&shared, &ctx, |s| {
+            stop.drain_facts(
+                &mut s.clean_stop,
+                matches!(
+                    client.connection_state(),
+                    workbench_client::ConnectionState::Closed(_)
+                ),
+            );
+            intentional_stop = s.clean_stop.suppress_relaunch();
+        });
+        orderly |= intentional_stop;
         #[cfg(target_os = "linux")]
-        let evidence = (!reconnect_requested)
+        let evidence = (!reconnect_requested && !intentional_stop)
             .then(|| {
                 let epoch = client.server_hello().instance_epoch;
                 let now = core_launcher::handoff::diagnostics::reconnect::clock_now();
@@ -1426,6 +1467,10 @@ pub(super) fn refuse_while_disconnected(
     let say = matches!(&action, Action::Command { .. } | Action::Upload { .. });
     update(shared, ctx, |s| {
         match action {
+            Action::CleanStop { observation, .. } => s.clean_stop.refuse(
+                "The confirmation belongs to a closed connection.".into(),
+                observation.is_some(),
+            ),
             Action::Command {
                 draft: Some((thread, _)),
                 ..
@@ -1517,7 +1562,7 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2137,7 +2182,8 @@ mod tests {
         }
     }
 
-    pub(super) async fn connect() -> (WorkbenchClient, workbench_client::fake::FakeServer) {
+    pub(in crate::core_client) async fn connect()
+    -> (WorkbenchClient, workbench_client::fake::FakeServer) {
         connect_epoch(7).await
     }
 

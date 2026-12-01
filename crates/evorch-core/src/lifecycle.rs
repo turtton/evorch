@@ -115,13 +115,13 @@ impl LifecycleDriver {
             watchdog: None,
             control: control::ControlDrainHandle(send),
             control_requests,
-            restart,
+            restart: restart.clone(),
             #[cfg(target_os = "linux")]
             finalization,
             #[cfg(target_os = "linux")]
             finalization_inbox: Some(inbox),
             #[cfg(target_os = "linux")]
-            stop: stop::StopHandle(stop),
+            stop: stop::StopHandle(stop, restart),
             #[cfg(target_os = "linux")]
             stop_requests,
             #[cfg(test)]
@@ -298,6 +298,10 @@ impl LifecycleDriver {
         let mut restart = self.restart.subscribe();
         #[cfg(target_os = "linux")]
         let mut clean_stop = None;
+        #[cfg(target_os = "linux")]
+        let mut public_acceptance = None;
+        #[cfg(target_os = "linux")]
+        let mut initial_receipts = 0;
         let outcome = loop {
             host.get().host.lock().unwrap().service_mut().poll();
             let (web_count, web_busy) = web_activity.observe(&mut self.idle);
@@ -321,15 +325,35 @@ impl LifecycleDriver {
             tokio::select! {
                 _ = signals.received() => {
                     #[cfg(target_os = "linux")]
-                    { clean_stop = start_signal_stop(&mut host, &self.restart, &signals); }
+                    { initial_receipts = signals.receipts(); clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts); }
                     break Ok(());
                 },
                 request = stop_request => {
                     #[cfg(target_os = "linux")]
-                    if let Some(reply) = request {
-                        let accepted = host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0);
-                        clean_stop = accepted.as_ref().ok().cloned();
-                        let _ = reply.send(accepted);
+                    if let Some(request) = request {
+                        use workbench_protocol::namespaces::lifecycle::restart::StopRejection;
+                        match request {
+                            stop::Request::Internal(reply) => {
+                                let accepted = host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0);
+                                clean_stop = accepted.as_ref().ok().cloned();
+                                let _ = reply.send(accepted);
+                            }
+                            stop::Request::Public(request) => {
+                                if !request.connection.matches(request.connection.epoch()) {
+                                    request.reject(StopRejection::Disconnected);
+                                } else if request.intent.observation.is_some() {
+                                    request.reject(StopRejection::ObservationChanged);
+                                } else {
+                                    match host.clean_stop(&self.restart, CleanStopOrigin::Internal, 0) {
+                                        Ok(operation) => {
+                                            public_acceptance = Some(request);
+                                            clean_stop = Some(operation);
+                                        }
+                                        Err(_) => request.reject(StopRejection::Busy),
+                                    }
+                                }
+                            }
+                        }
                         if clean_stop.is_some() { break Ok(()); }
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -339,7 +363,8 @@ impl LifecycleDriver {
                     #[cfg(target_os = "linux")]
                     if let Some(command) = command
                         && !host.dispatch(command, &self.finalization, &mut signals).await {
-                        clean_stop = start_signal_stop(&mut host, &self.restart, &signals);
+                        initial_receipts = signals.receipts();
+                        clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts);
                         break Ok(());
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -450,7 +475,11 @@ impl LifecycleDriver {
         drop(listener);
         #[cfg(target_os = "linux")]
         if let Some(operation) = clean_stop {
-            self.finish_clean_stop(operation, &mut signals).await;
+            if let Some(request) = public_acceptance {
+                request.accept(&operation, true);
+            }
+            self.finish_clean_stop(operation, &mut signals, initial_receipts, &mut clients)
+                .await;
         } else {
             self.restart.transition_to_shutdown();
         }
@@ -468,8 +497,13 @@ impl LifecycleDriver {
     }
 
     #[cfg(target_os = "linux")]
-    async fn finish_clean_stop(&mut self, operation: CleanStop, signals: &mut OperatorSignals) {
-        let mut receipts = signals.receipts();
+    async fn finish_clean_stop(
+        &mut self,
+        operation: CleanStop,
+        signals: &mut OperatorSignals,
+        mut receipts: u64,
+        clients: &mut tokio::task::JoinSet<std::io::Result<()>>,
+    ) {
         let mut readable = true;
         let outcome = loop {
             tokio::select! {
@@ -481,11 +515,30 @@ impl LifecycleDriver {
                     }
                     None => readable = false,
                 },
-                Some(reply) = self.stop_requests.recv() => {
-                    let _ = reply.send(Ok(operation.clone()));
+                Some(request) = self.stop_requests.recv() => {
+                    match request {
+                        stop::Request::Internal(reply) => { let _ = reply.send(Ok(operation.clone())); }
+                        stop::Request::Public(request) => request.observe(&operation),
+                    }
+                }
+                joined = clients.join_next(), if !clients.is_empty() => {
+                    if let Some(Err(error)) = joined {
+                        tracing::error!(panicked = error.is_panic(), cancelled = error.is_cancelled(), "a connection handler panicked or was lost");
+                    }
                 }
             }
         };
+        // Admission has closed. Resolve any handoff that won the send race
+        // without keeping the owner alive for new work or for client I/O.
+        self.stop_requests.close();
+        while let Ok(request) = self.stop_requests.try_recv() {
+            match request {
+                stop::Request::Internal(reply) => {
+                    let _ = reply.send(Ok(operation.clone()));
+                }
+                stop::Request::Public(request) => request.observe(&operation),
+            }
+        }
         match outcome {
             CleanStopProgress::Sealed { id, revision, .. } => {
                 tracing::info!(%id, revision, "clean stop sealed");
@@ -503,9 +556,8 @@ impl LifecycleDriver {
 fn start_signal_stop(
     host: &mut LoopHost<'_>,
     coordinator: &crate::restart::RestartCoordinator,
-    signals: &OperatorSignals,
+    count: u64,
 ) -> Option<CleanStop> {
-    let count = signals.receipts();
     let origin = if count == 0 {
         CleanStopOrigin::SignalReaderFailed
     } else {

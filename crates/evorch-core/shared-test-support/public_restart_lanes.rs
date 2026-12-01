@@ -192,6 +192,7 @@ pub(super) enum Exit {
     Cold,
     ColdInterrupt,
     ColdDeadline,
+    PublicInterrupt,
 }
 
 pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
@@ -383,6 +384,19 @@ fn drive_exit(
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
         let stop_sent = Instant::now();
+        if exit == Exit::PublicInterrupt {
+            let seal =
+                super::public_clean_stop::interrupt_natural_wait(&ready.socket, &cli, &desktop)
+                    .await;
+            return (
+                root,
+                lane,
+                child,
+                old_epoch,
+                stop_sent,
+                ((desktop, cli, events), Some(seal)),
+            );
+        }
         if cold {
             assert!(product.process.signal(rustix::process::Signal::TERM));
         } else {
@@ -455,18 +469,33 @@ fn drive_exit(
             child,
             old_epoch,
             stop_sent,
-            (desktop, cli, events),
+            ((desktop, cli, events), None),
         )
     });
+    let (connections, public_seal) = connections;
     let (product, successor) = if cold {
         let exited = super::public_clean_stop::observe_exit(product);
         drop(connections);
-        if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
+        if let Some(seal) = &public_seal {
+            let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
+                .unwrap();
+            seal.check_before_boot(&db);
+            for id in ["foreign-observation", "late-first-intent"] {
+                assert!(
+                    db.admin_audit_record(id).unwrap().is_none(),
+                    "{id} wrote an audit row"
+                );
+            }
+        }
+        if matches!(
+            exit,
+            Exit::ColdInterrupt | Exit::ColdDeadline | Exit::PublicInterrupt
+        ) {
             let log = super::public_clean_stop::core_log(&env, pid);
-            let trigger = if exit == Exit::ColdInterrupt {
-                "signal"
-            } else {
-                "deadline"
+            let trigger = match exit {
+                Exit::ColdInterrupt => "signal",
+                Exit::PublicInterrupt => "public_request",
+                _ => "deadline",
             };
             assert!(log.contains(&format!("trigger=\"{trigger}\"")), "{log}");
         }
@@ -482,7 +511,10 @@ fn drive_exit(
             );
         }
         assert_ne!(product.pid(), pid);
-        if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
+        if matches!(
+            exit,
+            Exit::ColdInterrupt | Exit::ColdDeadline | Exit::PublicInterrupt
+        ) {
             let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
                 .unwrap();
             let excluded = db.restart_excluded_run_ids().unwrap();

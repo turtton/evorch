@@ -239,12 +239,10 @@ fn detail(fixture: &Fixture) -> ThreadDetail {
 }
 
 fn populated(attention: bool) -> Shared {
-    let mut shared = Shared {
-        connected: true,
-        status: "Connected".into(),
-        capabilities: Capability::IMPLEMENTED.to_vec(),
-        ..Shared::default()
-    };
+    let mut shared = Shared::default();
+    shared.connected = true;
+    shared.status = "Connected".into();
+    shared.capabilities = Capability::IMPLEMENTED.to_vec();
     let cache = &mut shared.cache;
     for (id, name, _) in PROJECTS {
         cache.projects.insert(id.into(), project(id, name));
@@ -556,6 +554,7 @@ pub struct Built {
 
 fn action_name(action: &Action) -> String {
     match action {
+        Action::CleanStop { .. } => "clean stop".into(),
         Action::Command { .. } => "command".into(),
         Action::History(thread, run, older) => {
             let run = run.as_ref().map(|(run, _)| run);

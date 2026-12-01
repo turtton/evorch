@@ -40,6 +40,7 @@ use workbench_client::{
         },
     },
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::Command,
@@ -98,7 +99,9 @@ impl RestartFeature {
             PanelRequest::Command(command) => {
                 if matches!(
                     command,
-                    Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(_)))
+                    Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
+                        RestartRequest::Planned(_,)
+                    )))
                 ) {
                     self.restart_requests.insert(tag);
                 }

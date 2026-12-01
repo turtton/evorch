@@ -55,6 +55,7 @@ pub enum CoreTab {
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
 pub enum Effect {
+    CleanStop,
     Send(Box<Action>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
     /// A mention started, or a send waits for the skill list: ask the core for the
@@ -917,6 +918,10 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
         && menu_item(ui, feature_icon(FeatureId::Restart), "Restart core", None)
     {
         open(effects, FeatureId::Restart);
+    }
+    if state.connected && shown(FeatureId::Restart) && menu_item(ui, icons::STOP, "Stop core", None)
+    {
+        effects.push(Effect::CleanStop);
     }
     if shown(FeatureId::Maintenance)
         && menu_item(

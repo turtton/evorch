@@ -1,4 +1,5 @@
 use super::confirmation::Confirmed;
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     commands::Command,
     ids::RestartId,
@@ -78,10 +79,10 @@ pub fn plan_restart(
 
 pub fn request_restart(binding: RestartBinding, _confirmed: Confirmed) -> Command {
     Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
-        RequestRestart {
+        RestartRequest::Planned(RequestRestart {
             binding,
             confirmed: true,
-        },
+        }),
     )))
 }
 

@@ -186,6 +186,17 @@ impl HostRestartGate {
         Ok(HostCommandPermit(Arc::new(HostCommandLease(self.clone()))))
     }
 
+    /// Only the clean-stop owner can serialize submission against its natural
+    /// cut. This permit fences that submission's callback in the existing drain.
+    pub fn enter_clean_stop_audit(&self) -> Result<HostCommandPermit, RuntimeError> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.phase != HostRestartPhase::ShuttingDown || state.clean_capture_closed {
+            return Err(RuntimeError::RestartBusy);
+        }
+        state.active += 1;
+        Ok(HostCommandPermit(Arc::new(HostCommandLease(self.clone()))))
+    }
+
     /// Unlike ordinary management writes, the planned Create is accepted
     /// at Sealed. A clean takeover closes this admission before draining it.
     pub fn enter_planned_creation(

@@ -13,6 +13,212 @@ use rustix::process::Signal;
 use std::time::{Duration, Instant};
 use workbench_protocol::handshake::LocalSurface;
 
+pub(super) struct PublicSeal {
+    pub id: workbench_protocol::namespaces::lifecycle::AdminId,
+    pub revision: u64,
+    operation: String,
+}
+
+pub(super) async fn interrupt_natural_wait(
+    socket: &std::path::Path,
+    cli: &workbench_client::WorkbenchClient,
+    desktop: &workbench_client::WorkbenchClient,
+) -> PublicSeal {
+    use workbench_client::{ClientError, restart::session::RestartAdmin};
+    use workbench_protocol::{
+        errors::ErrorCode,
+        namespaces::lifecycle::{
+            AdminId,
+            restart::{RequestCleanStop, StopFact, StopTerminal},
+        },
+    };
+    let admin = RestartAdmin::new(cli);
+    let epoch = admin.status().await.unwrap().core_epoch;
+    let request = |id, observation| RequestCleanStop {
+        expected_core_epoch: epoch,
+        operation_id: AdminId::new(id).unwrap(),
+        confirmed: true,
+        observation,
+    };
+    let initial = request("first-lane-stop", None);
+    let mut watched = cli.observe_clean_stop(&initial).unwrap();
+    cli.request_clean_stop(initial.clone()).await.unwrap();
+    let accepted = watched
+        .wait_for(|p| p.decision.is_some())
+        .await
+        .unwrap()
+        .clone();
+    let Some(StopFact::OwnerAccepted {
+        observation: Some(observation),
+    }) = accepted.decision
+    else {
+        panic!("natural wait not available: {accepted:?}")
+    };
+    // The listener has been dropped by the time the first acceptance is visible.
+    assert!(tokio::net::UnixStream::connect(socket).await.is_err());
+    cli.request_clean_stop(initial).await.unwrap();
+    let foreign = request("foreign-observation", Some(observation.clone()));
+    assert!(matches!(
+        desktop.request_clean_stop(foreign).await,
+        Err(ClientError::Server(error)) if error.code == ErrorCode::Conflict
+    ));
+    let observe_only = request("late-first-intent", None);
+    let mut late = desktop.observe_clean_stop(&observe_only).unwrap();
+    desktop.request_clean_stop(observe_only).await.unwrap();
+    let observed = late
+        .wait_for(|p| p.decision.is_some())
+        .await
+        .unwrap()
+        .clone();
+    assert!(matches!(observed.decision, Some(StopFact::AlreadyStopping {
+        observation: Some(bound),
+    }) if bound != observation));
+    assert!(
+        watched.borrow().terminal.is_none(),
+        "a replay or first intent ended natural wait"
+    );
+
+    let cut = request("end-lane-natural-wait", Some(observation));
+    let mut result = cli.observe_clean_stop(&cut).unwrap();
+    let terminal = async {
+        tokio::select! {
+            _ = cli.closed() => {},
+            _ = result.wait_for(|p| p.terminal.is_some() || matches!(p.decision,
+                Some(StopFact::OwnerRejected { .. })
+            )) => {},
+        }
+        result.borrow().clone()
+    };
+    let (reply, update) = tokio::join!(cli.request_clean_stop(cut.clone()), terminal);
+    assert!(!matches!(reply, Err(ClientError::Server(_))), "{reply:?}");
+    let Some(StopTerminal::Sealed {
+        seal_id,
+        seal_revision,
+    }) = update.terminal
+    else {
+        panic!("the explicit cut did not seal: {update:?}");
+    };
+    assert!(matches!(
+        update.decision,
+        Some(StopFact::OwnerAccepted { observation: None })
+    ));
+    PublicSeal {
+        id: seal_id,
+        revision: seal_revision.get(),
+        operation: cut.operation_id.as_str().into(),
+    }
+}
+
+pub(super) async fn stop_on_socket(socket: &std::path::Path, operation: &str) -> PublicSeal {
+    use workbench_client::{ClientError, restart::session::RestartAdmin};
+    use workbench_protocol::namespaces::lifecycle::{
+        AdminId,
+        restart::{RequestCleanStop, StopFact, StopTerminal},
+    };
+    let client = connect(socket, operation, LocalSurface::Cli).await;
+    let request = RequestCleanStop {
+        expected_core_epoch: RestartAdmin::new(&client)
+            .status()
+            .await
+            .unwrap()
+            .core_epoch,
+        operation_id: AdminId::new(operation).unwrap(),
+        confirmed: true,
+        observation: None,
+    };
+    let mut watch = client.observe_clean_stop(&request).unwrap();
+    let command = client.request_clean_stop(request);
+    tokio::pin!(command);
+    let mut pending = true;
+    loop {
+        let update = watch.borrow_and_update().clone();
+        if let Some(terminal) = update.terminal {
+            assert!(matches!(
+                update.decision,
+                Some(StopFact::OwnerAccepted { .. })
+            ));
+            let StopTerminal::Sealed {
+                seal_id,
+                seal_revision,
+            } = terminal
+            else {
+                panic!("expected genuine seal, got {terminal:?}");
+            };
+            return PublicSeal {
+                id: seal_id,
+                revision: seal_revision.get(),
+                operation: operation.into(),
+            };
+        }
+        assert!(
+            !matches!(update.decision, Some(StopFact::OwnerRejected { .. })),
+            "{update:?}"
+        );
+        if matches!(
+            client.connection_state(),
+            workbench_client::ConnectionState::Closed(_)
+        ) {
+            if matches!(watch.has_changed(), Ok(true)) {
+                continue;
+            }
+            panic!("EOF before confirmed seal: {update:?}");
+        }
+        tokio::select! {
+            changed = watch.changed() => changed.unwrap(),
+            _ = client.closed() => {},
+            reply = &mut command, if pending => {
+                pending = false;
+                if let Err(ClientError::Server(error)) = reply { panic!("clean stop refused: {error:?}") }
+            }
+        }
+    }
+}
+
+impl PublicSeal {
+    pub fn check_before_boot(&self, db: &storage::Database) {
+        use storage::admin_audit::{AuditOperation, AuditState};
+        let audit = db.admin_audit_record(&self.operation).unwrap().unwrap();
+        assert_eq!(audit.accepted.operation, AuditOperation::RestartRequest);
+        assert_eq!(audit.state, AuditState::Started);
+        assert_eq!(audit.restart_id, None);
+        assert_eq!(audit.outcome, None);
+        let header = db
+            .restart_headers()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.restart_id == self.id.as_str())
+            .unwrap();
+        let row = header.authority.unwrap();
+        let seal = db
+            .read_clean_stop_seal(self.id.as_str(), row.storage_version)
+            .unwrap();
+        assert_eq!(seal.id(), self.id.as_str());
+        assert_eq!(seal.revision(), self.revision);
+        assert_eq!(
+            row.adopted_epoch, None,
+            "no successor appeared before explicit boot"
+        );
+    }
+
+    pub fn check_adopted(&self, db: &storage::Database, epoch: u64) {
+        use storage::admin_audit::{AuditOutcome, AuditState};
+        let audit = db.admin_audit_record(&self.operation).unwrap().unwrap();
+        assert_eq!(audit.state, AuditState::Finished);
+        assert_eq!(audit.restart_id, None);
+        assert_eq!(audit.outcome, Some(AuditOutcome::Unknown));
+        let header = db
+            .restart_headers()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.restart_id == self.id.as_str())
+            .unwrap();
+        assert!(header.revision > self.revision);
+        let row = header.authority.unwrap();
+        assert_eq!(row.seal_revision, Some(self.revision));
+        assert_eq!(row.adopted_epoch, Some(epoch));
+    }
+}
+
 pub(super) fn boot<'a>(
     artifact: &'a ProductArtifact,
     env: &'a IsolatedEnv,
