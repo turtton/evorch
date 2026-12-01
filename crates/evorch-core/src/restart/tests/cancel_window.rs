@@ -133,11 +133,16 @@ async fn finished_run(runtime: &AgentRuntime) -> RunId {
     );
     run
 }
+/// From the publication that opened the window (`Cancelling`), nothing but
+/// `Cancelling` was published. Before the cancellation takes the state lock,
+/// the worker may still republish its earlier phase.
 fn assert_only_cancelling(phases: &[RestartPhase]) {
+    let window = phases
+        .iter()
+        .position(|phase| *phase == RestartPhase::Cancelling)
+        .map(|start| &phases[start..]);
     assert!(
-        phases
-            .iter()
-            .all(|phase| *phase == RestartPhase::Cancelling),
+        window.is_some_and(|window| window.iter().all(|p| *p == RestartPhase::Cancelling)),
         "the window published {phases:?}"
     );
 }
@@ -239,22 +244,33 @@ async fn stop_before_sealing_cancels_outside_the_coordinator_lock() {
     let other = finished_run(&host.runtime).await;
     let held = host.runtime.producer_gate().try_enter().unwrap();
     let (id, queued) = request_with_queued_run(&core).await;
-    let writer = host.storage_writer().clone();
-    let (mark, saves) = observe_saves_with(&writer);
+    // Unlike the explicit Cancel, this path does not pause the writer: after
+    // delivery the stopped run's own teardown may write while holding the
+    // checkpoint gate, so a paused writer can stop it before the cancellation
+    // reaches its save. Instead the owner itself is held after it sent its
+    // first save and before it reads the ACK; the hook below marks its thread
+    // once the Stop was delivered and the state guard released.
+    let owner = Arc::new(std::sync::OnceLock::new());
+    let (sent, saves) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let canceller = owner.clone();
+    host.storage_writer()
+        .observe_resume_intent_sent_for_test(Arc::new(move |run: &str| {
+            if canceller.get() == Some(&std::thread::current().id()) {
+                let _ = sent.send(run.to_owned());
+                // Returns at once after the release was dropped.
+                let _ = wait.lock().unwrap().recv();
+            }
+        }));
     let controller = core.clone();
     tokio::task::spawn_blocking(move || {
-        // Pause after the Stop's own delivery, before the cancellation saves.
-        // Saves before the mark belong to the delivery and were acknowledged.
-        let (paused, release) = mpsc::channel();
         *controller.0.hooks.owned.lock().unwrap() = Some(Box::new(move || {
-            paused.send(pause(&writer)).unwrap();
-            mark.send(String::new()).unwrap();
+            owner.set(std::thread::current().id()).unwrap();
         }));
         let start = published_len(&controller);
         let stopper = controller.clone();
         let stop = caller(move || stopper.stop(target, StopScope::SelfOnly));
-        let release = release.recv().unwrap();
-        while !saves.recv().unwrap().is_empty() {}
         let run = saves.recv().unwrap();
         assert!(
             [queued, target].iter().any(|r| r.to_string() == run),
@@ -277,11 +293,15 @@ async fn stop_before_sealing_cancels_outside_the_coordinator_lock() {
             controller.cancel(id),
             Err(RuntimeError::RestartBusy)
         ));
+        assert!(matches!(
+            controller.request(),
+            Err(RuntimeError::RestartBusy)
+        ));
         let again = controller.snapshot();
         assert_eq!(again.revision, fixed.revision);
         assert_eq!(again.blocker_total, fixed.blocker_total);
         assert_only_cancelling(&published_since(&controller, start));
-        release.send(()).unwrap();
+        drop(release);
         stop.join().unwrap().unwrap();
     })
     .await
