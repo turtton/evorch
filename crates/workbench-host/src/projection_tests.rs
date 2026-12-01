@@ -3150,3 +3150,34 @@ async fn a_scoped_revocation_is_logged_apart_from_an_epoch_change() {
     assert!(log_capture::epoch_changes(epoch).is_empty());
     assert_eq!(p.instance_epoch().get(), epoch);
 }
+
+#[tokio::test]
+async fn a_scoped_revocation_that_only_expires_a_cut_is_logged_without_moving_the_cursor() {
+    log_capture::install();
+    let limits = SubscriptionLimits::default();
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    // The subscription is gone; its frozen cut is not.
+    let scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let cut = scoped.started.snapshot_id.clone().unwrap();
+    drop(scoped);
+    p.state.lock().unwrap().subscribers.clear();
+    let epoch = p.instance_epoch().get();
+    let sequence = p.state.lock().unwrap().sequence;
+    p.state
+        .lock()
+        .unwrap()
+        .revoke_scopes(&[SubscriptionScope::Management], limits);
+
+    let lines = log_capture::scope_revocations(epoch);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].number("subscribers"), 0);
+    assert_eq!(lines[0].number("snapshots"), 1);
+    assert_eq!(lines[0].number("sequence"), sequence);
+    assert_eq!(p.state.lock().unwrap().sequence, sequence);
+    assert_eq!(
+        p.snapshot_page(&cut, &PageRequest::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::ResyncRequired
+    );
+}

@@ -671,6 +671,11 @@ stderr, which can hold credentials): the core's `evorch_core::connection_log`,
   (`live_attempt`) and the crash-budget attempts in the window; and, from the
   client library, the socket error (`core socket I/O failed`, with the
   `io::ErrorKind` and OS error) or `the peer ended the stream (end of file)`.
+  When the core ends the subscription (`ended_by=`, with `ResyncRequired`), the line also
+  has `ended_epoch=`, the epoch of the cursor of that notice. After an epoch change the
+  client library reports the last cursor it had seen, so this is the epoch the stream belonged
+  to: it equals `previous_epoch` of the one `core-<pid>.log` line that says why, and
+  the two lines are ordered by their timestamps (the core line first).
 - `core-<pid>.log`: per connection (`conn=N`), `connection accepted`,
   `handshake accepted` (a digest of the client instance id, never the id), and the end: the task that ended
   first (`role="reader"` / `"writer"`) with its I/O error, `connection closed`

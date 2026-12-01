@@ -1515,6 +1515,7 @@ dependencies = [
  "test-support",
  "tokio",
  "tools",
+ "tracing-subscriber",
  "workbench-client",
  "workbench-host",
  "workbench-protocol",

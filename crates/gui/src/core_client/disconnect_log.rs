@@ -28,6 +28,10 @@ pub struct SessionEnd<'a> {
     /// The core's notice that ended the subscription (`ResyncRequired`,
     /// `SubscriptionClosed`), when one did.
     pub ended_by: Option<&'a str>,
+    /// The epoch in the cursor of that notice. For an epoch change the client library
+    /// reports the last cursor it saw, so this is the epoch the subscription belonged
+    /// to: `previous_epoch` of the core line that says why the epoch changed.
+    pub ended_epoch: Option<u64>,
 }
 
 impl Episode {
@@ -51,6 +55,7 @@ impl Episode {
                 orderly = end.orderly,
                 planned_restart = end.planned_restart,
                 ended_by = ?end.ended_by,
+                ended_epoch = end.ended_epoch,
                 "lost the connection to the core"
             );
         } else {
@@ -63,6 +68,7 @@ impl Episode {
                 reconnect_requested = end.reconnect_requested,
                 resync = end.resync,
                 ended_by = ?end.ended_by,
+                ended_epoch = end.ended_epoch,
                 "the session with the core ended"
             );
         }
@@ -130,6 +136,7 @@ mod tests {
             resync: false,
             abnormal: true,
             ended_by: None,
+            ended_epoch: None,
         }
     }
 
@@ -187,12 +194,15 @@ mod tests {
                 Instant::now(),
                 &SessionEnd {
                     ended_by: Some("Projection(ResyncRequired { reason: SlowSubscriber })"),
+                    ended_epoch: Some(77),
                     ..lost(&TransportError::Disconnected, Duration::from_millis(774))
                 },
             );
         });
         assert!(
-            text.contains("lost the connection") && text.contains("SlowSubscriber"),
+            text.contains("lost the connection")
+                && text.contains("SlowSubscriber")
+                && text.contains("ended_epoch=77"),
             "{text}"
         );
     }

@@ -261,10 +261,16 @@ impl State {
             .into_iter()
             .partition(|s| lost.contains(&s.scope));
         self.subscribers = kept;
-        if revoked.is_empty() {
+        // Cuts alone are a revocation too (their pages now say the snapshot
+        // expired), but with no stream to end the cursor does not advance.
+        if revoked.is_empty() && cuts == 0 {
             return;
         }
-        let cursor = self.next_cursor();
+        let cursor = if revoked.is_empty() {
+            self.cursor()
+        } else {
+            self.next_cursor()
+        };
         // Not an epoch change: a separate event, so that a log reader never
         // counts it among the full invalidations.
         tracing::info!(
